@@ -64,6 +64,7 @@ import { claudeEffortForCli, claudeModelArgForContextWindow, defaultClaudeContex
 import { finalizingAgentRuns, startingAgentRuns } from './run-registry.js';
 import { execFileAsync, resolveCommandPath } from './shell-env.js';
 import { extractActivitiesFromJsonEvent, extractClaudeReasoningFromJsonEvent, extractClaudeTextFromJsonEvent, extractSessionIdFromJsonEvent, stringifySummary } from './stream-adapters.js';
+import { extractMcpAppFromToolResult, parseMcpQualifiedToolName } from './mcp-apps.js';
 import { claudeTaskOutputCandidates, createSubagentTracker, handleClaudeSubagentLine } from './subagent-trackers.js';
 
 export let claudeSdkModulePromise = null;
@@ -1951,6 +1952,26 @@ export const handleClaudeSessionMessage = async (session, message) => {
         // The result block carries what the tool returned; fold it onto the
         // original row so expanding it shows the call and its output.
         if (activity.output) known.output = activity.output;
+        const parsedKnown = parseMcpQualifiedToolName(known.toolName ?? '');
+        const resultMcpApp =
+          activity.mcpApp ??
+          extractMcpAppFromToolResult(message?.tool_use_result ?? (activity.output ? { text: activity.output } : null), {
+            serverName: known.mcpApp?.serverName ?? parsedKnown?.serverName ?? '',
+            toolName: known.mcpApp?.toolName ?? parsedKnown?.toolName ?? '',
+            meta: message?.tool_use_result?._meta,
+          });
+        if (resultMcpApp || known.mcpApp) {
+          known.mcpApp = {
+            ...(known.mcpApp ?? {}),
+            ...(resultMcpApp ?? {}),
+            ...(known.mcpApp?.toolInput ? { toolInput: known.mcpApp.toolInput } : {}),
+            ...(resultMcpApp?.toolResult
+              ? { toolResult: resultMcpApp.toolResult }
+              : activity.output
+                ? { toolResult: { content: [{ type: 'text', text: activity.output }], text: activity.output } }
+                : {}),
+          };
+        }
         emitAgentEvent(session.sender, {
           runId: turn.runId,
           threadId: session.threadId,

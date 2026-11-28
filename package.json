@@ -77,6 +77,7 @@
     "test:composer-drafts": "bun scripts/test-composer-drafts.ts && bun scripts/test-composer-drafts.ts --failed-backfill && bun scripts/test-composer-drafts.ts --cleared-backfill && bun scripts/test-composer-draft-controller.ts",
     "test:work-log": "bun scripts/test-work-log.tsx",
     "test:html-visuals": "bun scripts/test-html-visuals.tsx",
+    "test:mcp-apps": "bun scripts/test-mcp-apps.tsx",
     "test:steered-runs": "bun scripts/test-steered-runs.tsx",
     "test:ui-themes": "node --no-warnings scripts/test-ui-themes.mjs",
     "test:theme-community": "node --no-warnings scripts/test-theme-community.mjs",

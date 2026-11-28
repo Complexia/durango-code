@@ -148,6 +148,8 @@ contextBridge.exposeInMainWorld('orion', {
   cancelOrionMcpSignIn: (input) => ipcRenderer.invoke('orionMcps:cancelSignIn', input),
   listProviderMcps: (input) => ipcRenderer.invoke('providerMcps:list', input),
   shareProviderMcp: (input) => ipcRenderer.invoke('providerMcps:share', input),
+  // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui)
+  readMcpAppResource: (input) => ipcRenderer.invoke('mcpApps:readResource', input),
   // Dev servers (Settings > Dev Servers)
   listDevServers: (input) => ipcRenderer.invoke('devServers:list', input),
   usageReport: (input) => ipcRenderer.invoke('usage:report', input),

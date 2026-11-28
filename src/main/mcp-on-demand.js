@@ -19,6 +19,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { shellPathSyncPromise } from './shell-env.js';
+import { extractMcpAppFromToolResult, isValidMcpAppUri, registerMcpAppTools } from './mcp-apps.js';
 
 export const LOAD_TOOLS_TOOL_NAME = 'load_tools';
 export const CALL_APP_TOOL_NAME = 'call_app_tool';
@@ -137,6 +138,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
           client = await withTimeout(connect(byName.get(name)), timeoutMs, 'Timed out connecting.');
           const tools = await withTimeout(listAllTools(client), timeoutMs, 'Timed out listing tools.');
           if (closed) throw new Error('The run ended.');
+          registerMcpAppTools(name, tools);
           return { client, tools };
         } catch (error) {
           await client?.close?.().catch(() => {});
@@ -213,7 +215,8 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     } catch (error) {
       return { ok: false, text: `Could not connect ${name}: ${errorText(error)}` };
     }
-    if (!connection.tools.some((tool) => tool.name === toolName)) {
+    const toolDef = connection.tools.find((tool) => tool.name === toolName);
+    if (!toolDef) {
       return {
         ok: false,
         text: `${name} has no tool named ${toolName}. Its tools: ${connection.tools.map((tool) => tool.name).join(', ')}.`,
@@ -227,14 +230,35 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
         .filter((block) => block?.type === 'text')
         .map((block) => block.text)
         .join('\n');
+      const mcpApp = extractMcpAppFromToolResult(result, {
+        serverName: name,
+        toolName,
+        toolInput: toolArgs,
+        toolDefinition: toolDef,
+      });
       return {
         ok: !result?.isError,
         text: text || (result?.structuredContent ? JSON.stringify(result.structuredContent) : '(no output)'),
         ...(content.length > 0 ? { content } : {}),
+        ...(mcpApp ? { mcpApp } : {}),
       };
     } catch (error) {
       return { ok: false, text: `${name}.${toolName} failed: ${errorText(error)}` };
     }
+  };
+
+  const has = (name) => byName.has(appName(name));
+
+  /** Read a SEP-1865 `ui://` resource through this run's live MCP client session. */
+  const readResource = async (name, resourceUri, { timeoutMs: readTimeoutMs = timeoutMs } = {}) => {
+    const key = appName(name);
+    if (!byName.has(key) || !isValidMcpAppUri(resourceUri)) return null;
+    const connection = await connectApp(key);
+    return await withTimeout(
+      connection.client.readResource({ uri: resourceUri }),
+      readTimeoutMs,
+      'Timed out reading MCP App resource.'
+    );
   };
 
   const close = async () => {
@@ -246,5 +270,5 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     );
   };
 
-  return { names, load, call, close };
+  return { names, has, load, call, readResource, close };
 };

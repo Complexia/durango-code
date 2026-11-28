@@ -14,6 +14,8 @@ import { DURANGO_TOOL_NAMES, runDurangoTool } from './durango-tools.js';
 import { USER_ACTION_TOOL_NAMES, runUserActionTool } from './user-actions.js';
 import { SECRET_TOOL_NAMES, cancelSecretRequests, redactSecrets, resolveSecretRefs, runSecretTool } from './secret-requests.js';
 import { VISUAL_TOOL_NAMES, runVisualTool } from './visual-tools.js';
+import { emitAgentEvent } from './events.js';
+import { formatToolInput } from './stream-adapters.js';
 import { THEME_TOOL_NAMES, runThemeTool, themeMcpToolDefinitions } from './theme-tools.js';
 import { APP_TOOL_NAMES, appBridgeToolDefinitions, runAppTool } from './app-tools.js';
 import { PROJECT_NOTES_TOOL_NAMES, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
@@ -188,6 +190,23 @@ export const requestSubagentStop = ({ getSender, threadId }, args) =>
 // path carries an exact token, so concurrent runs never route by cwd.
 export const mcpBridgeSessions = new Map(); // token -> { getSender, threadId, runId, projectPath, accessMode }
 
+/**
+ * Read a SEP-1865 `ui://` resource from an already-connected on-demand MCP
+ * session when one is active for `serverName`. Returns `null` if no active
+ * session carries `serverName`.
+ */
+export const readMcpResourceFromActiveSessions = async (serverName, resourceUri, options = {}) => {
+  if (typeof serverName !== 'string' || !serverName.trim()) return null;
+  for (const session of mcpBridgeSessions.values()) {
+    if (session?.released || !session?.onDemandMcps?.has?.(serverName)) continue;
+    try {
+      const result = await session.onDemandMcps.readResource(serverName, resourceUri, options);
+      if (result) return result;
+    } catch {}
+  }
+  return null;
+};
+
 let mcpBridgeInstanceIdCache = null;
 // The single-instance lock already prevents two processes from sharing one
 // profile. Hashing userData keeps dev and packaged profiles distinct while
@@ -291,10 +310,36 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       alsoValues = resolved.values;
     }
     try {
-      const { ok, text, content } =
+      const { ok, text, content, mcpApp } =
         tool === LOAD_TOOLS_TOOL_NAME
           ? await session.onDemandMcps.load(args)
           : await session.onDemandMcps.call(appArgs, { accessMode: session.accessMode });
+      if (tool === CALL_APP_TOOL_NAME && mcpApp && session.runId && session.threadId) {
+        const sender = session.getSender?.();
+        if (sender && !sender.isDestroyed?.()) {
+          const safeMcpApp = redactSecrets(mcpApp, { alsoValues });
+          const safeText = redactSecrets(text, { alsoValues });
+          const safeInput = formatToolInput(safeMcpApp.toolInput);
+          try {
+            emitAgentEvent(sender, {
+              runId: session.runId,
+              threadId: session.threadId,
+              type: 'activity',
+              activity: {
+                key: `mcp-app:${crypto.randomUUID().slice(0, 8)}`,
+                type: 'tool',
+                kind: 'mcp-app',
+                title: safeMcpApp.title || `${safeMcpApp.toolName} · ${safeMcpApp.serverName}`,
+                toolName: `mcp__${safeMcpApp.serverName}__${safeMcpApp.toolName}`,
+                status: ok ? 'done' : 'error',
+                ...(safeInput ? { input: safeInput } : {}),
+                ...(typeof safeText === 'string' && safeText ? { output: safeText } : {}),
+                mcpApp: safeMcpApp,
+              },
+            });
+          } catch {}
+        }
+      }
       return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
     } catch (error) {
       return finish(false, `${tool} failed: ${error?.message ?? error}`);

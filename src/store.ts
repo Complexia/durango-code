@@ -403,6 +403,49 @@ export type AgentVisual = {
   height?: number;
 };
 
+/** Optional SEP-1865 (`io.modelcontextprotocol/ui`) CSP domain allowlists. */
+export type McpAppCsp = {
+  connectDomains?: string[];
+  resourceDomains?: string[];
+  frameDomains?: string[];
+  baseUriDomains?: string[];
+};
+
+/** Optional SEP-1865 permission declarations from an MCP App resource. */
+export type McpAppPermissions = {
+  camera?: Record<string, unknown>;
+  microphone?: Record<string, unknown>;
+  geolocation?: Record<string, unknown>;
+  clipboardWrite?: Record<string, unknown>;
+};
+
+/** Structured MCP tool call result forwarded to an MCP App via `ui/notifications/tool-result`. */
+export type McpAppToolResult = {
+  content?: Array<{ type: string; text?: string; mimeType?: string; data?: string; resource?: unknown }>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+  text?: string;
+};
+
+/**
+ * SEP-1865 (`io.modelcontextprotocol/ui`) interactive UI attached to an MCP
+ * tool call activity, rendered inline in a sandboxed iframe (`McpAppVisual`).
+ */
+export type McpAppDescriptor = {
+  resourceUri: string;
+  serverName: string;
+  serverId?: string;
+  toolName: string;
+  title?: string;
+  toolInput?: Record<string, unknown>;
+  toolResult?: McpAppToolResult;
+  csp?: McpAppCsp;
+  permissions?: McpAppPermissions;
+  /** Optional inline HTML when the tool result itself embedded a ui:// resource. */
+  inlineHtml?: string;
+  mimeType?: string;
+};
+
 export type AgentActivity = {
   id: string;
   key?: string;
@@ -434,6 +477,8 @@ export type AgentActivity = {
   status?: 'running' | 'done' | 'error' | 'waiting';
   /** An inline HTML page from show_html, rendered as its own block (HtmlVisual). */
   visual?: AgentVisual;
+  /** An interactive SEP-1865 MCP App attached to a tool call (McpAppVisual). */
+  mcpApp?: McpAppDescriptor;
   /** A theme an agent applied (src/main/theme-tools.js), rendered as a card (ThemeCard). */
   theme?: import('./ui-themes.js').ThemeSummary;
   ts: string;

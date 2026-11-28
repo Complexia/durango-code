@@ -730,3 +730,27 @@ export const withoutCodexNativeMcps = async (servers, options = {}) => {
   }
   return withoutNativeMcps(servers, sources, 'codex', options.cwd);
 };
+
+/**
+ * Resolve a provider-configured MCP server (Claude Code or Codex) by name in
+ * the main process so `mcpApps:readResource` can fetch `ui://` HTML resources
+ * for tools invoked directly via a provider's native MCP connection.
+ */
+export const resolveProviderMcpConnection = async ({ serverName, projectPaths = [] } = {}) => {
+  if (typeof serverName !== 'string' || !serverName.trim()) return { ok: false, notFound: true };
+  const target = serverName.trim();
+  const [claudeSources, codexSourcesList] = await Promise.all([
+    readClaudeCodeMcpSources({ projectPaths }).catch(() => []),
+    readCodexMcpSources({ fresh: false }).catch(() => []),
+  ]);
+  const all = [...claudeSources, ...codexSourcesList];
+  const candidate = all.find((source) => {
+    if (!source?.enabled) return false;
+    const qualified = source.scope === 'plugin' ? `plugin:${source.plugin}:${source.name}` : source.name;
+    return source.name === target || qualified === target;
+  });
+  if (!candidate) return { ok: false, notFound: true };
+  const resolved = await orionInputForSource(candidate);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  return { ok: true, server: { name: target, ...resolved.input } };
+};

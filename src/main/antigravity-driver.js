@@ -35,6 +35,7 @@ import {
   sanitizeAntigravityToolPayload,
 } from './antigravity-protocol.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
+import { extractMcpAppFromAntigravityUpdate } from './mcp-apps.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId } from './models.js';
 
 // ---------------------------------------------------------------------------
@@ -341,6 +342,7 @@ export const createAntigravityAcpDriver = ({
     if (state.output) activity.output = formatToolOutput(state.output);
     if (typeof state.exitCode === 'number') activity.exitCode = state.exitCode;
     if (state.diff) activity.diff = state.diff;
+    if (state.mcpApp) activity.mcpApp = state.mcpApp;
     return activity;
   };
 
@@ -511,8 +513,16 @@ export const createAntigravityAcpDriver = ({
       markChildDone(children.get(id), { status: 'error' });
     }
 
+    const previousMcpApp = state.mcpApp;
+    const nextMcpApp = extractMcpAppFromAntigravityUpdate(update, {
+      existing: state.mcpApp ?? null,
+      toolName: state.toolName ?? '',
+      rawInput: state.rawInput ?? rawInput ?? null,
+    });
+    if (nextMcpApp) state.mcpApp = nextMcpApp;
+
     refreshToolPresentation(state);
-    emitToolActivity(state, created || state.status !== previousStatus);
+    emitToolActivity(state, created || state.status !== previousStatus || Boolean(nextMcpApp && !previousMcpApp));
   };
 
   const handlePlanUpdate = (entries) => {

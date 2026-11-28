@@ -6840,6 +6840,25 @@ const App: React.FC = () => {
     [startTurnForThread, updateThreadMessage]
   );
 
+  const handleSendMcpAppMessage = useCallback(
+    async (threadId: string, text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const state = useOrionStore.getState();
+      const thread = state.threads.find((candidate) => candidate.id === threadId);
+      if (!thread) return;
+      if (thread.status === 'running' || activeRunsByThreadRef.current[threadId]) {
+        toast.info('Wait for the current turn to finish before sending that MCP App message.');
+        return;
+      }
+      const result = await startTurnForThread(threadId, trimmed, []);
+      if (!result.ok && 'error' in result && result.error) {
+        toast.error(result.error);
+      }
+    },
+    [startTurnForThread]
+  );
+
   // Orchestrator spawn_subagent requests from main: create a hidden child
   // thread in the driver's project, run the prompt on the requested model,
   // and report the final output back (which unblocks the driver's MCP tool
@@ -12212,6 +12231,7 @@ const App: React.FC = () => {
                         onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
                         onSteerQueuedMessage={steerQueuedMessage}
                         onEditMessage={beginEditMessage}
+                        onSendMcpAppMessage={handleSendMcpAppMessage}
                       />
                     )}
                     {pane.focused ? composerNode : null}

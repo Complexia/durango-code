@@ -1,5 +1,6 @@
 import { shell } from 'electron';
 import path from 'node:path';
+import { extractMcpAppFromToolResult, parseMcpQualifiedToolName } from './mcp-apps.js';
 
 // Pull the harness's session/thread id out of its stream so follow-up turns
 // can resume the same conversation.
@@ -266,6 +267,15 @@ export const codexActivityFromItem = (item, eventType) => {
     };
     const output = formatToolOutput(item.result ?? item.output);
     if (output) activity.output = output;
+    if (!(item.server === 'orion' && item.tool === 'call_app_tool')) {
+      const mcpApp = extractMcpAppFromToolResult(item.result ?? item.output ?? null, {
+        serverName: item.server ?? '',
+        toolName: item.tool ?? '',
+        toolInput: item.arguments,
+        meta: item._meta ?? item.result?._meta,
+      });
+      if (mcpApp) activity.mcpApp = mcpApp;
+    }
     return activity;
   }
   if (item.type === 'web_search') {
@@ -587,6 +597,20 @@ export const activityFromCandidate = (candidate) => {
   }
   if (isResult && typeof candidate.tool_use_id === 'string' && candidate.tool_use_id) {
     activity.updateForKey = candidate.tool_use_id;
+  }
+
+  const parsedMcp = parseMcpQualifiedToolName(rawName);
+  const skipOrionCallAppTool =
+    rawName === 'call_app_tool' ||
+    (parsedMcp?.serverName === 'orion' && parsedMcp?.toolName === 'call_app_tool');
+  if (!skipOrionCallAppTool) {
+    const mcpApp = extractMcpAppFromToolResult(isResult ? output : null, {
+      serverName: parsedMcp?.serverName ?? '',
+      toolName: parsedMcp?.toolName ?? rawName,
+      toolInput: !isResult && input && typeof input === 'object' ? input : undefined,
+      meta: candidate._meta ?? candidate.tool_use_result?._meta ?? (output && typeof output === 'object' ? output._meta : null),
+    });
+    if (mcpApp) activity.mcpApp = mcpApp;
   }
 
   return activity;

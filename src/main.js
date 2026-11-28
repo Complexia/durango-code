@@ -91,7 +91,7 @@ import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiS
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
 import { subagentReportsMessage } from './main/background-subagents.js';
-import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
+import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromActiveSessions, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from './main/thread-reader-routing.js';
 import { DurangoError, accountKeyOf, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createBoardTasks, durangoTasksEnabled } from './main/board-tasks.js';
@@ -155,9 +155,10 @@ import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvi
 import { syncOrchestrationInstructionFiles } from './main/orchestration-files.js';
 import { deleteSkill, ensureBundledSkills, importSkills, listSkills, openSkillsFolder, revealSkill, setSkillEnabled } from './main/skills.js';
 import { listMcps, readMcpRuntimeConfig, setMcpEnabled } from './main/mcps.js';
-import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
+import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
 import { createAccountConnectors } from './main/account-connectors.js';
-import { listProviderMcps, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
+import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
+import { readMcpAppResource } from './main/mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from './main/session-fork.js';
 import { addAgentEventListener, emitAgentEvent, sendToAllWindows } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
@@ -10203,6 +10204,21 @@ ipcMain.handle('orionMcps:cancelSignIn', async (_event, input) => cancelOrionMcp
 // into Orion so every provider loads it.
 ipcMain.handle('providerMcps:list', async (_event, input) => listProviderMcps(input));
 ipcMain.handle('providerMcps:share', async (_event, input) => shareProviderMcp(input));
+
+// MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): fetch `ui://` HTML
+// resources safely in main from the owning configured/connected MCP server.
+ipcMain.handle('mcpApps:readResource', async (_event, input) =>
+  readMcpAppResource(input, {
+    clientVersion: app.getVersion(),
+    readFromActiveSession: readMcpResourceFromActiveSessions,
+    resolveOrionServer: resolveOrionMcpServerConnection,
+    resolveAccountConnector: async (serverName) => {
+      const connectors = await accountConnectors.forRun({ taken: [] }).catch(() => []);
+      return connectors.find((entry) => entry.name === serverName) ?? null;
+    },
+    resolveProviderServer: resolveProviderMcpConnection,
+  })
+);
 
 // --- Dev servers (Settings → Dev Servers) --------------------------------------
 

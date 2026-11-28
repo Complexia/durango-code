@@ -299,6 +299,31 @@ export type AddOrionMcpInput = {
   enabled?: boolean;
 };
 
+/** Input to `mcpApps:readResource` — fetches a `ui://` HTML resource from its owning MCP server. */
+export type McpAppReadResourceInput = {
+  resourceUri: string;
+  serverName?: string;
+  serverId?: string;
+  projectPaths?: string[];
+};
+
+/** Result of `mcpApps:readResource` (SEP-1865 / io.modelcontextprotocol/ui). */
+export type McpAppReadResourceResult =
+  | {
+      ok: true;
+      resourceUri: string;
+      html: string;
+      mimeType: string;
+      csp?: import('./store').McpAppCsp;
+      permissions?: import('./store').McpAppPermissions;
+      prefersBorder?: boolean;
+      title?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
 // A process holding a listening TCP socket inside one of the user's project
 // or workspace roots (Settings > Dev Servers). Rebuilt from lsof/ps on every scan.
 export type DevServerEntry = {
@@ -1502,6 +1527,8 @@ type OrionCodexBrowserIntegrationStatus = {
         tools?: string[];
         error?: string;
       }>;
+      /** Reads a SEP-1865 `ui://` HTML resource from its owning MCP server in main. */
+      readMcpAppResource?: (input: McpAppReadResourceInput) => Promise<McpAppReadResourceResult>;
       /** `roots` are project/workspace directories; servers outside them (and unattributed to a thread) are excluded. */
       listDevServers?: (input?: { roots?: string[] }) => Promise<DevServersListResult>;
       /** Usage view report built from the agents' session logs (see src/main/usage-stats.js). */

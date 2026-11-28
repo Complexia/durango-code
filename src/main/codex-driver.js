@@ -10,6 +10,7 @@ import { loginShell } from './shell-env.js';
 import { formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
+import { extractMcpAppFromToolResult } from './mcp-apps.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 
 // ---------------------------------------------------------------------------
@@ -214,6 +215,15 @@ export const codexAppServerActivityFromItem = (item, completed) => {
     };
     const output = formatToolOutput(item.result ?? item.output);
     if (output) activity.output = output;
+    if (!(item.server === 'orion' && item.tool === 'call_app_tool')) {
+      const mcpApp = extractMcpAppFromToolResult(item.result ?? item.output ?? null, {
+        serverName: item.server ?? '',
+        toolName: item.tool ?? '',
+        toolInput: item.arguments,
+        meta: item._meta ?? item.result?._meta,
+      });
+      if (mcpApp) activity.mcpApp = mcpApp;
+    }
     return activity;
   }
   if (item.type === 'webSearch') {

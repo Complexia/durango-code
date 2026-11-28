@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
-import { type AgentActivity, type AgentVisual, type BtwExchange, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
+import { type AgentActivity, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
+import { McpAppVisual } from './McpAppVisual';
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
   if (!startedAt) return '';
@@ -707,11 +708,24 @@ const AgentActivityRow: React.FC<{
   onToggle: (id: string) => void;
   /** Clickable even without details of its own (the live row opens its group). */
   expandable?: boolean;
-}> = React.memo(({ activity, runRunning, live = false, open, onToggle, expandable: forceExpandable }) => {
+  onSendMcpAppMessage?: (text: string) => void;
+}> = React.memo(({ activity, runRunning, live = false, open, onToggle, expandable: forceExpandable, onSendMcpAppMessage }) => {
   const status = effectiveStatus(activity, runRunning);
   const failed = activityFailed(activity);
   const label = activityLabel(activity);
   const expandable = forceExpandable ?? hasActivityDetails(activity);
+
+  if (activity.mcpApp) {
+    return (
+      <McpAppVisual
+        mcpApp={activity.mcpApp}
+        rawInput={activity.input}
+        rawOutput={activity.output}
+        status={status}
+        onSendMessage={onSendMcpAppMessage}
+      />
+    );
+  }
 
   if (activity.type === 'plan') {
     return (
@@ -772,7 +786,7 @@ type ActivityChunk = { kind: 'steps'; activities: AgentActivity[] } | { kind: 's
 const chunkActivities = (activities: AgentActivity[]): ActivityChunk[] => {
   const chunks: ActivityChunk[] = [];
   for (const activity of activities) {
-    if (activity.type === 'plan' || activity.type === 'error') {
+    if (activity.type === 'plan' || activity.type === 'error' || activity.mcpApp) {
       chunks.push({ kind: 'standalone', activity });
       continue;
     }
@@ -950,7 +964,8 @@ export const AgentActivityCard: React.FC<{
   live?: boolean;
   /** The agent is between steps: end the stretch with the Thinking line. */
   thinking?: boolean;
-}> = ({ activities, runStatus, runRunning = runStatus === 'running', live = false, thinking = false }) => {
+  onSendMcpAppMessage?: (text: string) => void;
+}> = ({ activities, runStatus, runRunning = runStatus === 'running', live = false, thinking = false, onSendMcpAppMessage }) => {
   const [openRows, toggleRow] = useToggleSet();
   if (activities.length === 0) return null;
   const chunks = chunkActivities(activities);
@@ -964,6 +979,7 @@ export const AgentActivityCard: React.FC<{
             runRunning={runRunning}
             open={openRows.has(chunk.activity.id)}
             onToggle={toggleRow}
+            onSendMcpAppMessage={onSendMcpAppMessage}
           />
         ) : (
           <ActivityGroup
@@ -999,6 +1015,7 @@ export type AgentRunSegment =
   | { kind: 'text'; text: string }
   | { kind: 'activities'; activities: AgentActivity[] }
   | { kind: 'visual'; activity: AgentActivity & { visual: AgentVisual } }
+  | { kind: 'mcp-app'; activity: AgentActivity & { mcpApp: McpAppDescriptor } }
   | { kind: 'theme'; activity: AgentActivity & { theme: NonNullable<AgentActivity['theme']> } }
   | { kind: 'btw'; exchange: BtwExchange };
 
@@ -1040,6 +1057,11 @@ export const buildAgentRunSegments = (
     // A show_html page stands on its own between the steps around it.
     if (marker.value.visual) {
       segments.push({ kind: 'visual', activity: marker.value as AgentActivity & { visual: AgentVisual } });
+      continue;
+    }
+    // An interactive SEP-1865 MCP App card stands on its own too.
+    if (marker.value.mcpApp) {
+      segments.push({ kind: 'mcp-app', activity: marker.value as AgentActivity & { mcpApp: McpAppDescriptor } });
       continue;
     }
     // So does a theme an agent applied (set_app_theme), with its Save toggle.
