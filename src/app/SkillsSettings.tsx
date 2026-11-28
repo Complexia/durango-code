@@ -1,13 +1,24 @@
 import React from 'react';
 import { FileCode2, FolderOpen, FolderPlus, RefreshCw, Trash2 } from 'lucide-react';
-import type { SkillEntry, SkillImportResult } from '../types';
+import type { SkillEntry, SkillImportResult, SkillProviderId } from '../types';
 
-// Skills are managed straight on disk (~/.claude/skills), so this panel keeps
-// its own state instead of routing through App: nothing here is shared with
-// the rest of the shell, and the tab is only mounted while it is open.
+// Skills are managed straight on disk (~/.claude/skills, ~/.agents/skills,
+// ~/.gemini/config/skills), so this panel keeps its own state instead of
+// routing through App: nothing here is shared with the rest of the shell, and
+// the tab is only mounted while it is open.
 export type SkillsSettingsProps = {
   formatBytes: (bytes: number | null | undefined) => string;
   onOpenInEditor: (skill: { path: string; skillFile?: string; name: string }) => void;
+};
+
+const SKILL_PROVIDER_LABELS: Record<SkillProviderId, string> = {
+  claude: 'Claude',
+  antigravity: 'Antigravity',
+};
+
+const formatSkillPathTooltip = (skill: SkillEntry) => {
+  const paths = skill.locations?.length ? skill.locations.map((loc) => loc.path) : [skill.path];
+  return paths.join('\n');
 };
 
 const summarizeImport = (results: SkillImportResult[]) => {
@@ -29,7 +40,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   const [skillsPath, setSkillsPath] = React.useState('~/.claude/skills');
   const [loading, setLoading] = React.useState(true);
   const [importing, setImporting] = React.useState(false);
-  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [busyPath, setBusyPath] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [search, setSearch] = React.useState('');
@@ -98,13 +109,13 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   const handleToggle = React.useCallback(
     async (skill: SkillEntry, enabled: boolean) => {
       if (!window.orion?.setSkillEnabled) return;
-      setBusyId(skill.id);
+      setBusyPath(skill.path);
       // Optimistic: the move is a rename, so the only realistic failure is a
       // name collision, which the refresh below puts right.
-      setSkills((current) => current.map((entry) => (entry.id === skill.id ? { ...entry, enabled } : entry)));
+      setSkills((current) => current.map((entry) => (entry.path === skill.path ? { ...entry, enabled } : entry)));
       let failed = false;
       try {
-        const result = await window.orion.setSkillEnabled({ id: skill.id, enabled });
+        const result = await window.orion.setSkillEnabled({ id: skill.id, path: skill.path, enabled });
         if (!mountedRef.current) return;
         failed = !result?.ok;
         if (failed) setError(result?.error ?? `Could not ${enabled ? 'activate' : 'deactivate'} ${skill.name}.`);
@@ -113,7 +124,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         failed = true;
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current) setBusyId(null);
+        if (mountedRef.current) setBusyPath(null);
         await refresh({ preserveMessage: failed });
       }
     },
@@ -123,7 +134,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   const handleDelete = React.useCallback(
     async (skill: SkillEntry) => {
       if (!window.orion?.deleteSkill) return;
-      setBusyId(skill.id);
+      setBusyPath(skill.path);
       let failed = false;
       try {
         const result = await window.orion.deleteSkill({ id: skill.id, path: skill.path, enabled: skill.enabled });
@@ -139,7 +150,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         failed = true;
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current) setBusyId(null);
+        if (mountedRef.current) setBusyPath(null);
         await refresh({ preserveMessage: failed });
       }
     },
@@ -148,9 +159,10 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   const query = search.trim().toLowerCase();
   const visibleSkills = query
-    ? skills.filter((skill) =>
-        `${skill.name} ${skill.id} ${skill.description}`.toLowerCase().includes(query)
-      )
+    ? skills.filter((skill) => {
+        const providerNames = (skill.providers ?? []).map((provider) => SKILL_PROVIDER_LABELS[provider]).join(' ');
+        return `${skill.name} ${skill.id} ${skill.description} ${providerNames}`.toLowerCase().includes(query);
+      })
     : skills;
   const activeCount = skills.filter((skill) => skill.enabled).length;
 
@@ -166,9 +178,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                 : `${skills.length} skill${skills.length === 1 ? '' : 's'} · ${activeCount} active`}
             </div>
             <div className="skills-toolbar-caption">
-              Skills are folders in <span className="skills-path">{skillsPath}</span>, each with a SKILL.md that tells
-              agents when to use it. Active skills are offered to every agent Durango Code runs, in every project.
-              Deactivating one parks its folder next door so nothing loads it.
+              Skills are discovered from <span className="skills-path">{skillsPath}</span>,{' '}
+              <span className="skills-path">~/.agents/skills</span>, and{' '}
+              <span className="skills-path">~/.gemini/config/skills</span>. Imported skills are stored in{' '}
+              <span className="skills-path">{skillsPath}</span> and linked for Antigravity. Deactivating a skill parks
+              its folder and links next door so nothing loads it.
             </div>
           </div>
           <div className="skills-toolbar-actions">
@@ -241,10 +255,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         {visibleSkills.length > 0 && (
           <div className="skills-list">
             {visibleSkills.map((skill) => {
-              const busy = busyId === skill.id;
+              const busy = busyPath === skill.path;
+              const providers = skill.providers?.length ? skill.providers : [];
               return (
-                // Keyed by path, not id: the same id can exist in both roots if
-                // the folders were moved by hand.
+                // Keyed by path, not id: the same id can exist in multiple roots
+                // when distinct folders are installed separately.
                 <div key={skill.path} className={`skills-row${skill.enabled ? '' : ' inactive'}`}>
                   <div className="skills-row-main">
                     <div className="skills-row-head">
@@ -257,12 +272,17 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                         {skill.name}
                       </button>
                       {skill.version && <span className="provider-version">v{skill.version}</span>}
+                      {providers.map((provider) => (
+                        <span key={provider} className="skills-provider-badge">
+                          {SKILL_PROVIDER_LABELS[provider]}
+                        </span>
+                      ))}
                       {!skill.enabled && <span className="provider-status-chip">Inactive</span>}
                     </div>
                     <div className="skills-row-desc" title={skill.description || undefined}>
                       {skill.description || 'No description in SKILL.md — agents will rarely pick this skill.'}
                     </div>
-                    <div className="skills-row-meta truncate" title={skill.path}>
+                    <div className="skills-row-meta truncate" title={formatSkillPathTooltip(skill)}>
                       {skill.id} · {skill.files} file{skill.files === 1 ? '' : 's'} · {formatBytes(skill.bytes)}
                     </div>
                   </div>

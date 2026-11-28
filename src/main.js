@@ -6075,15 +6075,49 @@ ipcMain.handle('agent:readThreadsForMention', async (_event, input) => {
 });
 
 const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
+const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
 const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
   { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
   { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
   { name: 'plan', description: 'Plan carefully before executing', argumentHint: '' },
 ];
 
+const refreshAntigravityAfterSkillChange = async () => {
+  const projectPaths = new Set([
+    ...antigravityKnownSlashCommandProjects,
+    ...antigravityLiveSlashCommandsByProject.keys(),
+  ]);
+  // Live ACP command snapshots came from pre-mutation `agy acp` processes;
+  // drop them so removed/disabled skills don't linger in the slash menu.
+  antigravityLiveSlashCommandsByProject.clear();
+
+  await antigravitySessionManager.recycleIdleSessions().catch(() => {});
+
+  const windows = BrowserWindow.getAllWindows().filter(
+    (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
+  );
+  if (windows.length === 0 || projectPaths.size === 0) return;
+
+  await Promise.all(
+    [...projectPaths].map(async (projectPath) => {
+      const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+      const commands = mergeAntigravitySlashCommands(ANTIGRAVITY_FALLBACK_SLASH_COMMANDS, skills);
+      for (const win of windows) {
+        if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+        win.webContents.send('agent:slashCommands', {
+          projectPath,
+          providerId: 'antigravity',
+          commands,
+        });
+      }
+    })
+  );
+};
+
 ipcMain.handle('agent:listSlashCommands', async (event, input) => {
   const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
   if (input?.providerId === 'antigravity') {
+    if (projectPath) antigravityKnownSlashCommandProjects.add(projectPath);
     const live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
     const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
     const base = live.length > 0 ? live : ANTIGRAVITY_FALLBACK_SLASH_COMMANDS;
@@ -8479,6 +8513,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               },
               onSlashCommands: (commands) => {
                 if (typeof input.projectPath !== 'string' || !input.projectPath) return;
+                antigravityKnownSlashCommandProjects.add(input.projectPath);
                 antigravityLiveSlashCommandsByProject.set(input.projectPath, commands);
                 void discoverAntigravitySkills({ cwd: input.projectPath })
                   .catch(() => [])
@@ -10153,26 +10188,46 @@ ipcMain.handle('skills:list', async () => {
   return listSkills();
 });
 
-ipcMain.handle('skills:import', async (event, input) =>
-  importSkills({
+ipcMain.handle('skills:import', async (event, input) => {
+  const result = await importSkills({
     window: BrowserWindow.fromWebContents(event.sender),
     paths: input?.paths,
-  })
-);
+  });
+  const mutated =
+    !result?.cancelled &&
+    Array.isArray(result?.results) &&
+    result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced');
+  if (mutated) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:setEnabled', async (_event, input) =>
-  setSkillEnabled({ id: input?.id, enabled: input?.enabled })
-);
+ipcMain.handle('skills:setEnabled', async (_event, input) => {
+  const result = await setSkillEnabled({
+    id: input?.id,
+    skillPath: input?.path,
+    enabled: input?.enabled,
+  });
+  if (result?.ok) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:delete', async (event, input) =>
-  deleteSkill({
+ipcMain.handle('skills:delete', async (event, input) => {
+  const result = await deleteSkill({
     window: BrowserWindow.fromWebContents(event.sender),
     id: input?.id,
     skillPath: input?.path,
     enabled: input?.enabled,
     confirm: input?.confirm !== false,
-  })
-);
+  });
+  if (result?.ok && !result?.cancelled) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
 ipcMain.handle('skills:reveal', async (_event, input) =>
   revealSkill({ id: input?.id, skillPath: input?.path, enabled: input?.enabled })

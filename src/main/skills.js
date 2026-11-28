@@ -4,16 +4,56 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { execFileAsync } from './shell-env.js';
 
-// Agent skills are plain directories under ~/.claude/skills, each holding a
-// SKILL.md with YAML frontmatter. Every provider that reads Claude's user
-// settings (the Claude SDK driver passes settingSources: ['user', ...])
-// discovers them by listing that directory, so "deactivate" moves the
-// directory into a sibling folder nothing scans rather than writing extra
-// state we would then have to keep in sync with the filesystem.
+// Agent skills are plain directories holding a SKILL.md with YAML frontmatter.
+// Durango Code unifies the documented user skill roots across Claude Code
+// (~/.claude/skills) and Antigravity (~/.agents/skills, ~/.gemini/config/skills,
+// ~/.gemini/skills), deduplicating symlinked skills by canonical realpath.
+// "Deactivate" moves a skill's canonical folder and any companion symlinks into
+// each root's sibling `*-disabled` directory so nothing scans them and zero
+// dangling symlinks are left behind.
 const claudeHomeDirectory = () => path.join(os.homedir(), '.claude');
+const agentsHomeDirectory = () => path.join(os.homedir(), '.agents');
+const geminiHomeDirectory = () => path.join(os.homedir(), '.gemini');
+
 export const skillsDirectory = () => path.join(claudeHomeDirectory(), 'skills');
 export const disabledSkillsDirectory = () => path.join(claudeHomeDirectory(), 'skills-disabled');
+export const agentsSkillsDirectory = () => path.join(agentsHomeDirectory(), 'skills');
+export const agentsDisabledSkillsDirectory = () => path.join(agentsHomeDirectory(), 'skills-disabled');
+export const geminiSkillsDirectory = () => path.join(geminiHomeDirectory(), 'config', 'skills');
+export const geminiDisabledSkillsDirectory = () => path.join(geminiHomeDirectory(), 'config', 'skills-disabled');
+export const geminiUserSkillsDirectory = () => path.join(geminiHomeDirectory(), 'skills');
+export const geminiUserDisabledSkillsDirectory = () => path.join(geminiHomeDirectory(), 'skills-disabled');
+
 const bundledSkillsReceiptPath = () => path.join(claudeHomeDirectory(), '.orion-bundled-skills.json');
+
+const PROVIDER_ORDER = ['claude', 'antigravity'];
+
+export const managedSkillRoots = () => [
+  {
+    key: 'claude',
+    provider: 'claude',
+    activeDir: skillsDirectory(),
+    disabledDir: disabledSkillsDirectory(),
+  },
+  {
+    key: 'gemini',
+    provider: 'antigravity',
+    activeDir: geminiSkillsDirectory(),
+    disabledDir: geminiDisabledSkillsDirectory(),
+  },
+  {
+    key: 'gemini-user',
+    provider: 'antigravity',
+    activeDir: geminiUserSkillsDirectory(),
+    disabledDir: geminiUserDisabledSkillsDirectory(),
+  },
+  {
+    key: 'agents',
+    provider: 'antigravity',
+    activeDir: agentsSkillsDirectory(),
+    disabledDir: agentsDisabledSkillsDirectory(),
+  },
+];
 
 const skillFileName = 'SKILL.md';
 const archiveExtensions = new Set(['.zip']);
@@ -21,6 +61,7 @@ const archiveExtensions = new Set(['.zip']);
 // directory) from being walked or copied wholesale.
 const maxTreeEntries = 5000;
 const maxSearchDepth = 3;
+const maxSymlinkHops = 4;
 
 const pathExists = async (target) => {
   try {
@@ -31,11 +72,50 @@ const pathExists = async (target) => {
   }
 };
 
+const safeLstat = async (target) => {
+  try {
+    return await fs.lstat(target);
+  } catch {
+    return null;
+  }
+};
+
+const lstatExists = async (target) => Boolean(await safeLstat(target));
+
 const isDirectory = async (target) => {
   try {
     return (await fs.stat(target)).isDirectory();
   } catch {
     return false;
+  }
+};
+
+/**
+ * Resolve `targetPath` to its canonical realpath. When the target itself does
+ * not exist (for example, a dangling symlink pointing into an active folder
+ * whose real directory was moved to `*-disabled`), canonicalize the deepest
+ * existing ancestor so symlinked OS prefixes like `/var` -> `/private/var`
+ * compare identically.
+ */
+const canonicalizePath = async (targetPath) => {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    const tail = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = await fs.realpath(current);
+        return path.join(realParent, ...tail);
+      } catch {
+        // Keep walking up.
+      }
+    }
   }
 };
 
@@ -70,6 +150,70 @@ const sanitizeSkillId = (value) => {
   return isSafeSkillId(slug) ? slug : '';
 };
 
+const createDirectorySymlink = async (target, linkPath) => {
+  await fs.mkdir(path.dirname(linkPath), { recursive: true });
+  await fs.symlink(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+};
+
+/**
+ * Create a managed symlink in `~/.agents/skills/<id>` pointing to the canonical
+ * folder in `~/.claude/skills/<id>` so Antigravity discovers bundled and
+ * imported skills automatically. Never clobbers an existing real folder or a
+ * symlink pointing elsewhere.
+ */
+const ensureAgentsSymlink = async (id, canonicalTarget) => {
+  if (!isSafeSkillId(id)) return false;
+  const linkPath = path.join(agentsSkillsDirectory(), id);
+  const existing = await safeLstat(linkPath);
+  if (existing) return false;
+  try {
+    await createDirectorySymlink(canonicalTarget, linkPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * When a disabled skill in `~/.claude/skills-disabled/<id>` is replaced and
+ * reactivated at `enabledTarget`, restore any companion symlinks parked in
+ * other roots' `*-disabled` directories back into their active roots if their
+ * active slot is free.
+ */
+const restoreCompanionDisabledSymlinks = async (enabledTarget, previousTargets = []) => {
+  const matchSet = new Set([await canonicalizePath(enabledTarget)]);
+  for (const prev of previousTargets) {
+    if (prev) matchSet.add(await canonicalizePath(prev));
+  }
+
+  for (const root of managedSkillRoots()) {
+    if (root.key === 'claude') continue;
+    let entries;
+    try {
+      entries = await fs.readdir(root.disabledDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isSymbolicLink() || !isSafeSkillId(entry.name)) continue;
+      const disabledLink = path.join(root.disabledDir, entry.name);
+      let rawTarget;
+      try {
+        rawTarget = await fs.readlink(disabledLink);
+      } catch {
+        continue;
+      }
+      const logicalTarget = path.resolve(path.dirname(disabledLink), rawTarget);
+      const canonTarget = await canonicalizePath(logicalTarget);
+      if (!matchSet.has(canonTarget)) continue;
+
+      const activeLink = path.join(root.activeDir, entry.name);
+      if (await lstatExists(activeLink)) continue;
+      await movePath(disabledLink, activeLink).catch(() => {});
+    }
+  }
+};
+
 /**
  * Install first-party skills exactly once. Existing active or inactive skills
  * win, so the Settings toggle is authoritative and deleting a bundled skill
@@ -100,6 +244,7 @@ export const installBundledSkillsFrom = async (sourceRoot) => {
       const staged = path.join(staging, entry.name);
       await fs.cp(source, staged, { recursive: true, dereference: true });
       await fs.rename(staged, active);
+      await ensureAgentsSymlink(entry.name, active);
       receipts.add(entry.name);
       installed.push(entry.name);
     } finally {
@@ -190,69 +335,252 @@ const measureTree = async (root) => {
   return { bytes, files };
 };
 
-const readSkillAt = async (directory, enabled) => {
+const getCanonicalRoots = async () => {
+  const roots = managedSkillRoots();
+  return Promise.all(
+    roots.map(async (root, index) => ({
+      ...root,
+      order: index,
+      canonActiveDir: await canonicalizePath(root.activeDir),
+      canonDisabledDir: await canonicalizePath(root.disabledDir),
+    }))
+  );
+};
+
+/**
+ * Map a managed active path to its sibling disabled path (or vice versa) when
+ * resolving a symlink whose immediate target has been parked in `*-disabled`.
+ */
+const findManagedSiblingPath = (canonTarget, canonicalRoots) => {
+  const parent = path.dirname(canonTarget);
+  const name = path.basename(canonTarget);
+  if (!name || name === '.' || name === '..') return null;
+  for (const root of canonicalRoots) {
+    if (parent === root.canonActiveDir) return path.join(root.disabledDir, name);
+    if (parent === root.canonDisabledDir) return path.join(root.activeDir, name);
+  }
+  return null;
+};
+
+/**
+ * Resolve a dangling symlink to the canonical realpath of a skill parked in a
+ * managed root's sibling `*-disabled` (or active) folder, following up to
+ * `maxSymlinkHops` chained symlinks safely without cycles.
+ */
+const resolveDanglingSymlinkCanonical = async (linkPath, canonicalRoots) => {
+  const visited = new Set([path.resolve(linkPath)]);
+  let currentLink = linkPath;
+
+  for (let hop = 0; hop < maxSymlinkHops; hop += 1) {
+    let rawTarget;
+    try {
+      rawTarget = await fs.readlink(currentLink);
+    } catch {
+      return null;
+    }
+    const logicalTarget = path.resolve(path.dirname(currentLink), rawTarget);
+    const canonTarget = await canonicalizePath(logicalTarget);
+    const sibling = findManagedSiblingPath(canonTarget, canonicalRoots);
+    if (!sibling) return null;
+
+    const siblingResolved = path.resolve(sibling);
+    if (visited.has(siblingResolved)) return null;
+    visited.add(siblingResolved);
+
+    const siblingLstat = await safeLstat(sibling);
+    if (!siblingLstat) return null;
+
+    if (siblingLstat.isSymbolicLink()) {
+      const liveReal = await fs.realpath(sibling).catch(() => null);
+      if (liveReal) {
+        return (await isDirectory(liveReal)) && (await hasSkillFile(liveReal)) ? liveReal : null;
+      }
+      currentLink = sibling;
+      continue;
+    }
+
+    if (siblingLstat.isDirectory() && (await hasSkillFile(sibling))) {
+      return canonicalizePath(sibling);
+    }
+    return null;
+  }
+
+  return null;
+};
+
+const scanRootDirectory = async (root, dir, enabled, canonicalRoots) => {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+
+  const found = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const fullPath = path.join(dir, entry.name);
+
+    if (entry.isSymbolicLink()) {
+      const liveReal = await fs.realpath(fullPath).catch(() => null);
+      if (liveReal) {
+        if (!(await isDirectory(liveReal)) || !(await hasSkillFile(liveReal))) continue;
+        found.push({
+          root,
+          id: entry.name,
+          path: fullPath,
+          enabled,
+          isSymlink: true,
+          dangling: false,
+          canonicalPath: liveReal,
+        });
+        continue;
+      }
+
+      // Dangling symlink: associate it with its sibling disabled/active skill
+      // if it points into a managed root, rather than creating a ghost row.
+      const parkedCanonical = await resolveDanglingSymlinkCanonical(fullPath, canonicalRoots);
+      if (!parkedCanonical) continue;
+      found.push({
+        root,
+        id: entry.name,
+        path: fullPath,
+        enabled,
+        isSymlink: true,
+        dangling: true,
+        canonicalPath: parkedCanonical,
+      });
+      continue;
+    }
+
+    if (!entry.isDirectory()) continue;
+    if (!(await hasSkillFile(fullPath))) continue;
+    const canonical = await canonicalizePath(fullPath);
+    found.push({
+      root,
+      id: entry.name,
+      path: fullPath,
+      enabled,
+      isSymlink: false,
+      dangling: false,
+      canonicalPath: canonical,
+    });
+  }
+  return found;
+};
+
+const scanSkillGroups = async () => {
+  const canonicalRoots = await getCanonicalRoots();
+  const scanTasks = [];
+  for (const root of canonicalRoots) {
+    scanTasks.push(scanRootDirectory(root, root.activeDir, true, canonicalRoots));
+    scanTasks.push(scanRootDirectory(root, root.disabledDir, false, canonicalRoots));
+  }
+  const perDirResults = await Promise.all(scanTasks);
+  const byCanonical = new Map();
+
+  for (const items of perDirResults) {
+    for (const item of items) {
+      let group = byCanonical.get(item.canonicalPath);
+      if (!group) {
+        group = { canonicalPath: item.canonicalPath, entries: [] };
+        byCanonical.set(item.canonicalPath, group);
+      }
+      group.entries.push(item);
+    }
+  }
+
+  const groups = [];
+  for (const group of byCanonical.values()) {
+    group.entries.sort((a, b) => {
+      if (a.isSymlink !== b.isSymlink) return a.isSymlink ? 1 : -1;
+      if (a.root.order !== b.root.order) return a.root.order - b.root.order;
+      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
+    const canonicalEntry = group.entries.find((entry) => !entry.isSymlink) ?? null;
+    const primaryEntry = canonicalEntry ?? group.entries[0];
+    const enabled = group.entries.some((entry) => entry.enabled && !entry.dangling);
+    const providerSet = new Set(group.entries.map((entry) => entry.root.provider));
+    const providers = PROVIDER_ORDER.filter((provider) => providerSet.has(provider));
+
+    groups.push({
+      canonicalPath: group.canonicalPath,
+      canonicalEntry,
+      primaryEntry,
+      entries: group.entries,
+      enabled,
+      providers,
+    });
+  }
+
+  return groups;
+};
+
+const buildSkillEntry = async (group) => {
   let raw;
   try {
-    raw = await fs.readFile(path.join(directory, skillFileName), 'utf-8');
+    raw = await fs.readFile(path.join(group.canonicalPath, skillFileName), 'utf-8');
   } catch {
     return null;
   }
   const fields = parseSkillFrontmatter(raw);
-  const stats = await fs.stat(directory).catch(() => null);
-  const { bytes, files } = await measureTree(directory);
-  const id = path.basename(directory);
+  const stats = await fs.stat(group.canonicalPath).catch(() => null);
+  const { bytes, files } = await measureTree(group.canonicalPath);
+  const primary = group.primaryEntry;
+  const id = primary.id;
+  const locations = [...group.entries]
+    .sort((a, b) => a.root.order - b.root.order || a.id.localeCompare(b.id))
+    .map((entry) => ({
+      root: entry.root.key,
+      provider: entry.root.provider,
+      id: entry.id,
+      path: entry.path,
+      enabled: entry.enabled && !entry.dangling,
+      isSymlink: entry.isSymlink,
+    }));
+
   return {
     id,
     name: String(fields.name || id).trim() || id,
     description: String(fields.description || '').trim(),
     version: fields.version ? String(fields.version) : null,
     license: fields.license ? String(fields.license) : null,
-    path: directory,
+    path: primary.path,
+    canonicalPath: group.canonicalPath,
     // Handed to the renderer so opening a skill in the Code tab doesn't have
     // to join paths itself.
-    skillFile: path.join(directory, skillFileName),
-    enabled,
+    skillFile: path.join(group.canonicalPath, skillFileName),
+    enabled: group.enabled,
     scope: 'user',
+    providers: group.providers,
+    locations,
     bytes,
     files,
     updatedAt: stats?.mtime ? stats.mtime.toISOString() : null,
   };
 };
 
-const readSkillsIn = async (root, enabled) => {
-  let entries;
-  try {
-    entries = await fs.readdir(root, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
-  const skills = [];
-  for (const entry of entries) {
-    if (entry.name.startsWith('.')) continue;
-    const directory = path.join(root, entry.name);
-    // Symlinked skill directories are common for skills developed elsewhere.
-    if (!entry.isDirectory() && !(entry.isSymbolicLink() && (await isDirectory(directory)))) continue;
-    const skill = await readSkillAt(directory, enabled);
-    if (skill) skills.push(skill);
-  }
-  return skills;
-};
-
 export const listSkills = async () => {
+  const roots = managedSkillRoots();
   try {
-    const [active, inactive] = await Promise.all([
-      readSkillsIn(skillsDirectory(), true),
-      readSkillsIn(disabledSkillsDirectory(), false),
-    ]);
-    const skills = [...active, ...inactive].sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-    );
+    const groups = await scanSkillGroups();
+    const built = await Promise.all(groups.map((group) => buildSkillEntry(group)));
+    const skills = built
+      .filter(Boolean)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     return {
       ok: true,
       skills,
       skillsPath: skillsDirectory(),
       disabledPath: disabledSkillsDirectory(),
+      roots: roots.map((root) => ({
+        key: root.key,
+        provider: root.provider,
+        activePath: root.activeDir,
+        disabledPath: root.disabledDir,
+      })),
     };
   } catch (error) {
     return {
@@ -260,30 +588,53 @@ export const listSkills = async () => {
       skills: [],
       skillsPath: skillsDirectory(),
       disabledPath: disabledSkillsDirectory(),
+      roots: roots.map((root) => ({
+        key: root.key,
+        provider: root.provider,
+        activePath: root.activeDir,
+        disabledPath: root.disabledDir,
+      })),
       error: error?.message || String(error),
     };
   }
 };
 
+const matchManagedSlot = (id, skillPath) => {
+  if (!isSafeSkillId(id) || typeof skillPath !== 'string' || !skillPath) return null;
+  const resolved = path.resolve(skillPath);
+  for (const root of managedSkillRoots()) {
+    const activeCandidate = path.join(root.activeDir, id);
+    if (path.resolve(activeCandidate) === resolved) {
+      return { root, directory: activeCandidate, enabled: true };
+    }
+    const disabledCandidate = path.join(root.disabledDir, id);
+    if (path.resolve(disabledCandidate) === resolved) {
+      return { root, directory: disabledCandidate, enabled: false };
+    }
+  }
+  return null;
+};
+
 export const locateSkillDirectory = async ({ id, skillPath, enabled }) => {
   if (!isSafeSkillId(id)) return null;
   if (typeof skillPath === 'string') {
-    const resolved = path.resolve(skillPath);
-    const candidates = [
-      { directory: path.join(skillsDirectory(), id), enabled: true },
-      { directory: path.join(disabledSkillsDirectory(), id), enabled: false },
-    ];
-    const exact = candidates.find(
-      (candidate) =>
-        path.resolve(candidate.directory) === resolved &&
-        (typeof enabled !== 'boolean' || candidate.enabled === enabled)
-    );
-    if (!exact || !(await pathExists(exact.directory))) return null;
-    return exact;
+    const matched = matchManagedSlot(id, skillPath);
+    if (!matched) return null;
+    if (typeof enabled === 'boolean' && matched.enabled !== enabled) return null;
+    if (!(await lstatExists(matched.directory))) return null;
+    return { directory: matched.directory, enabled: matched.enabled };
   }
   if (typeof enabled === 'boolean') {
-    const expected = path.join(enabled === false ? disabledSkillsDirectory() : skillsDirectory(), id);
-    if (await pathExists(expected)) return { directory: expected, enabled: enabled !== false };
+    const claudeExpected = path.join(enabled === false ? disabledSkillsDirectory() : skillsDirectory(), id);
+    if (await lstatExists(claudeExpected)) return { directory: claudeExpected, enabled: enabled !== false };
+
+    const otherMatches = [];
+    for (const root of managedSkillRoots()) {
+      if (root.key === 'claude') continue;
+      const candidate = path.join(enabled === false ? root.disabledDir : root.activeDir, id);
+      if (await lstatExists(candidate)) otherMatches.push(candidate);
+    }
+    if (otherMatches.length === 1) return { directory: otherMatches[0], enabled: enabled !== false };
   }
   // Never guess active-first: duplicate IDs can legitimately exist after a
   // manual filesystem move, and guessing can delete or reveal the wrong row.
@@ -295,36 +646,129 @@ const movePath = async (from, to) => {
   try {
     await fs.rename(from, to);
   } catch (error) {
-    // Both roots live under ~/.claude, so EXDEV only happens when a skill was
-    // installed on another volume and symlinked/bind-mounted in.
+    // Active and disabled roots are siblings, so EXDEV only happens on unusual
+    // mounts/bind-mounts. Preserve symlinks verbatim instead of copying targets.
     if (error?.code !== 'EXDEV') throw error;
+    const stat = await fs.lstat(from);
+    if (stat.isSymbolicLink()) {
+      const target = await fs.readlink(from);
+      await createDirectorySymlink(target, to);
+      await fs.unlink(from);
+      return;
+    }
     await fs.cp(from, to, { recursive: true });
     await fs.rm(from, { recursive: true, force: true });
   }
 };
 
-export const setSkillEnabled = async ({ id, enabled }) => {
+const findGroupForToggle = (groups, { id, skillPath, want }) => {
+  if (typeof skillPath === 'string' && skillPath) {
+    const slot = matchManagedSlot(id, skillPath);
+    if (!slot) return { error: 'Invalid skill path.' };
+    const resolved = path.resolve(slot.directory);
+    const exact = groups.find((group) =>
+      group.entries.some((entry) => entry.id === id && path.resolve(entry.path) === resolved)
+    );
+    if (exact) return { group: exact };
+
+    // Idempotent check: already moved to the target sibling slot in the same root.
+    const siblingDir = want ? slot.root.activeDir : slot.root.disabledDir;
+    const siblingResolved = path.resolve(path.join(siblingDir, id));
+    const already = groups.find(
+      (group) =>
+        group.enabled === want &&
+        group.entries.some((entry) => entry.id === id && path.resolve(entry.path) === siblingResolved)
+    );
+    if (already) return { alreadyInState: true };
+    return { error: `"${id}" is no longer installed.` };
+  }
+
+  // Legacy `{ id, enabled }` without `skillPath`: prefer Claude root match,
+  // or a unique match across other roots.
+  const matchingGroups = groups.filter((group) => group.entries.some((entry) => entry.id === id));
+  if (matchingGroups.length === 0) return { error: `"${id}" is no longer installed.` };
+
+  const needingMove = matchingGroups.filter((group) =>
+    group.entries.some((entry) => entry.enabled !== want || (want && entry.dangling))
+  );
+  if (needingMove.length === 0) return { alreadyInState: true };
+
+  const claudeMatch = needingMove.find((group) =>
+    group.entries.some((entry) => entry.root.key === 'claude' && entry.id === id)
+  );
+  if (claudeMatch) return { group: claudeMatch };
+  if (needingMove.length === 1) return { group: needingMove[0] };
+  return { error: `Multiple skills named "${id}" exist; specify which one to update.` };
+};
+
+export const setSkillEnabled = async ({ id, skillPath, enabled }) => {
   if (!isSafeSkillId(id)) return { ok: false, error: 'Invalid skill name.' };
   const want = enabled !== false;
-  const from = path.join(want ? disabledSkillsDirectory() : skillsDirectory(), id);
-  const to = path.join(want ? skillsDirectory() : disabledSkillsDirectory(), id);
   try {
-    if (!(await pathExists(from))) {
-      // Already in the requested state is a success, not an error.
-      if (await pathExists(to)) return { ok: true };
-      return { ok: false, error: `"${id}" is no longer installed.` };
+    const groups = await scanSkillGroups();
+    const resolved = findGroupForToggle(groups, { id, skillPath, want });
+    if (resolved.alreadyInState) return { ok: true };
+    if (resolved.error || !resolved.group) return { ok: false, error: resolved.error || `"${id}" is no longer installed.` };
+
+    const group = resolved.group;
+    const moves = [];
+    for (const entry of group.entries) {
+      if (!isSafeSkillId(entry.id)) {
+        return { ok: false, error: `Invalid skill name "${entry.id}".` };
+      }
+      const targetDir = want ? entry.root.activeDir : entry.root.disabledDir;
+      const to = path.join(targetDir, entry.id);
+      if (path.resolve(entry.path) === path.resolve(to)) continue;
+      moves.push({ from: entry.path, to, isSymlink: entry.isSymlink });
     }
-    if (await pathExists(to)) {
-      return {
-        ok: false,
-        error: `Another skill folder named "${id}" already exists in ${path.dirname(to)}.`,
-      };
+
+    if (moves.length === 0) return { ok: true };
+
+    // Disable: move symlinks out of active roots BEFORE moving the canonical
+    // folder so no active root ever holds a dangling symlink even transiently.
+    // Enable: restore the canonical folder FIRST so companion symlinks resolve
+    // immediately upon returning to their active roots.
+    moves.sort((a, b) => {
+      if (a.isSymlink === b.isSymlink) return 0;
+      return want ? (a.isSymlink ? 1 : -1) : a.isSymlink ? -1 : 1;
+    });
+
+    for (const move of moves) {
+      if (await lstatExists(move.to)) {
+        return {
+          ok: false,
+          error: `Another skill folder named "${path.basename(move.to)}" already exists in ${path.dirname(move.to)}.`,
+        };
+      }
     }
-    await movePath(from, to);
-    return { ok: true };
+
+    const completed = [];
+    try {
+      for (const move of moves) {
+        await movePath(move.from, move.to);
+        completed.push(move);
+      }
+      return { ok: true };
+    } catch (error) {
+      for (let i = completed.length - 1; i >= 0; i -= 1) {
+        const done = completed[i];
+        await movePath(done.to, done.from).catch(() => {});
+      }
+      return { ok: false, error: error?.message || String(error) };
+    }
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
+};
+
+const isDirectManagedChild = (targetPath) => {
+  const resolved = path.resolve(targetPath);
+  const parent = path.dirname(resolved);
+  const base = path.basename(resolved);
+  if (!isSafeSkillId(base)) return false;
+  return managedSkillRoots().some(
+    (root) => path.resolve(root.activeDir) === parent || path.resolve(root.disabledDir) === parent
+  );
 };
 
 export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = true }) => {
@@ -332,14 +776,39 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
   const located = await locateSkillDirectory({ id, skillPath, enabled });
   if (!located) return { ok: false, error: `"${id}" is no longer installed.` };
 
+  const groups = await scanSkillGroups().catch(() => []);
+  const locatedResolved = path.resolve(located.directory);
+  const group = groups.find((candidate) =>
+    candidate.entries.some((entry) => path.resolve(entry.path) === locatedResolved)
+  );
+
+  const canonicalEntry = group?.canonicalEntry ?? null;
+  const symlinkEntries = group ? group.entries.filter((entry) => entry.isSymlink) : [];
+  const locatedStat = await safeLstat(located.directory);
+  if (!locatedStat) return { ok: false, error: `"${id}" is no longer installed.` };
+
+  const targetDirectory = canonicalEntry ? canonicalEntry.path : located.directory;
+  const isSymlinkOnly = !canonicalEntry && locatedStat.isSymbolicLink();
+
   if (confirm) {
+    const companionCount = canonicalEntry ? symlinkEntries.length : Math.max(0, symlinkEntries.length - 1);
+    const detailLines = [targetDirectory, ''];
+    if (isSymlinkOnly) {
+      detailLines.push('Only the symlink in your skills folder will be removed; the linked folder itself stays intact.');
+    } else if (companionCount > 0) {
+      detailLines.push(
+        `The folder is moved to the Trash and ${companionCount} linked shortcut${companionCount === 1 ? '' : 's'} will be removed.`
+      );
+    } else {
+      detailLines.push('The folder is moved to the Trash.');
+    }
     const options = {
       type: 'warning',
       buttons: ['Delete', 'Cancel'],
       defaultId: 0,
       cancelId: 1,
       message: `Delete the "${id}" skill?`,
-      detail: `${located.directory}\n\nThe folder is moved to the Trash.`,
+      detail: detailLines.join('\n'),
     };
     const { response } = window
       ? await dialog.showMessageBox(window, options)
@@ -347,17 +816,47 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
     if (response !== 0) return { ok: true, cancelled: true };
   }
 
-  try {
-    await shell.trashItem(located.directory);
-  } catch {
-    // Trash can be unavailable (no Finder session, a network volume) — the
-    // user asked for the skill to be gone either way.
+  if (isSymlinkOnly) {
+    const linksToRemove = symlinkEntries.length > 0 ? symlinkEntries.map((entry) => entry.path) : [located.directory];
     try {
-      await fs.rm(located.directory, { recursive: true, force: true });
+      for (const linkPath of linksToRemove) {
+        if (!isDirectManagedChild(linkPath)) continue;
+        const stat = await safeLstat(linkPath);
+        if (stat?.isSymbolicLink()) {
+          await fs.unlink(linkPath);
+        }
+      }
+      return { ok: true };
     } catch (error) {
       return { ok: false, error: error?.message || String(error) };
     }
   }
+
+  try {
+    // Electron's `shell.trashItem` blocks indefinitely if invoked before the app
+    // finishes booting (for example, inside top-level-await Electron test
+    // harnesses); fall through to direct removal when not ready.
+    if (!app?.isReady?.()) throw new Error('Electron app not ready');
+    await shell.trashItem(targetDirectory);
+  } catch {
+    // Trash can be unavailable (no Finder session, a network volume) — the
+    // user asked for the skill to be gone either way.
+    try {
+      await fs.rm(targetDirectory, { recursive: true, force: true });
+    } catch (error) {
+      return { ok: false, error: error?.message || String(error) };
+    }
+  }
+
+  // Clean up any companion symlinks across managed roots so zero dangling
+  // symlinks are left behind.
+  for (const entry of symlinkEntries) {
+    if (!isDirectManagedChild(entry.path)) continue;
+    const stat = await safeLstat(entry.path);
+    if (!stat?.isSymbolicLink()) continue;
+    await fs.unlink(entry.path).catch(() => {});
+  }
+
   return { ok: true };
 };
 
@@ -430,9 +929,11 @@ const extractArchive = async (archivePath) => {
 
 const isInsideManagedRoots = (target) => {
   const resolved = path.resolve(target);
-  return [skillsDirectory(), disabledSkillsDirectory()].some(
-    (root) => resolved === root || resolved.startsWith(`${root}${path.sep}`)
-  );
+  const dirs = managedSkillRoots().flatMap((root) => [root.activeDir, root.disabledDir]);
+  return dirs.some((root) => {
+    const resolvedRoot = path.resolve(root);
+    return resolved === resolvedRoot || resolved.startsWith(`${resolvedRoot}${path.sep}`);
+  });
 };
 
 export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }) => {
@@ -510,6 +1011,10 @@ export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }
       }
       throw installError;
     }
+    if (existing === disabledTarget) {
+      await restoreCompanionDisabledSymlinks(enabledTarget, [disabledTarget]);
+    }
+    await ensureAgentsSymlink(id, enabledTarget);
     return {
       result: { id, name, status: existing ? 'replaced' : 'imported' },
       overwriteAll: nextOverwriteAll,

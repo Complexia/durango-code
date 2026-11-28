@@ -17,6 +17,7 @@ import {
   mergeAntigravitySlashCommands,
   parseAntigravitySkillFrontmatter,
 } from '../src/main/antigravity-skills.js';
+import { createAntigravitySessionManager } from '../src/main/antigravity-session-manager.js';
 
 const check = async (name, fn) => {
   try {
@@ -377,6 +378,152 @@ await check('discoverAntigravitySkills handles pathological ReDoS filter pattern
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+await check('discoverAntigravitySkills discovers ~/.gemini/skills and ~/.agents/skills with correct precedence and symlink handling', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-skills-user-roots-'));
+  try {
+    const homeDir = path.join(root, 'home');
+    const cwd = path.join(root, 'project');
+
+    // User-global ~/.gemini/config/skills wins over ~/.gemini/skills and ~/.agents/skills.
+    await writeSkill(
+      path.join(homeDir, '.gemini', 'config', 'skills', 'config-wins'),
+      '---\nname: config-wins\ndescription: from gemini config\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.gemini', 'skills', 'config-wins'),
+      '---\nname: config-wins\ndescription: from gemini skills\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.agents', 'skills', 'config-wins'),
+      '---\nname: config-wins\ndescription: from agents skills\n---\n'
+    );
+
+    // User-global ~/.gemini/skills wins over ~/.agents/skills.
+    await writeSkill(
+      path.join(homeDir, '.gemini', 'skills', 'gemini-wins'),
+      '---\nname: gemini-wins\ndescription: from gemini skills\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.agents', 'skills', 'gemini-wins'),
+      '---\nname: gemini-wins\ndescription: from agents skills\n---\n'
+    );
+
+    // Project-local <cwd>/.agents/skills wins over user-global ~/.gemini/skills and ~/.agents/skills.
+    await writeSkill(
+      path.join(cwd, '.agents', 'skills', 'project-wins'),
+      '---\nname: project-wins\ndescription: from project agents\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.gemini', 'skills', 'project-wins'),
+      '---\nname: project-wins\ndescription: from user gemini skills\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.agents', 'skills', 'project-wins'),
+      '---\nname: project-wins\ndescription: from user agents skills\n---\n'
+    );
+
+    // Standalone skills in ~/.gemini/skills and ~/.agents/skills.
+    await writeSkill(
+      path.join(homeDir, '.gemini', 'skills', 'only-gemini-skills'),
+      '---\nname: only-gemini-skills\ndescription: user gemini skills\n---\n'
+    );
+    await writeSkill(
+      path.join(homeDir, '.agents', 'skills', 'only-agents-skills'),
+      '---\nname: only-agents-skills\ndescription: user agents skills\n---\n'
+    );
+
+    // Symlinked skills from ~/.claude/skills -> ~/.gemini/config/skills and ~/.agents/skills.
+    const claudeDesign = path.join(homeDir, '.claude', 'skills', 'gemini-frontend-design');
+    const claudeShared = path.join(homeDir, '.claude', 'skills', 'shared-agent-skill');
+    await writeSkill(claudeDesign, '---\nname: gemini-frontend-design\ndescription: Linked from Claude\n---\n');
+    await writeSkill(claudeShared, '---\nname: shared-agent-skill\ndescription: Linked into ~/.agents/skills\n---\n');
+    await fs.symlink(claudeDesign, path.join(homeDir, '.gemini', 'config', 'skills', 'gemini-frontend-design'));
+    await fs.symlink(claudeShared, path.join(homeDir, '.agents', 'skills', 'shared-agent-skill'));
+
+    // Dangling symlinks must be skipped cleanly without errors.
+    await fs.symlink(
+      path.join(homeDir, '.claude', 'skills', 'does-not-exist'),
+      path.join(homeDir, '.gemini', 'config', 'skills', 'broken-config-link')
+    );
+    await fs.symlink(
+      path.join(homeDir, '.claude', 'skills', 'also-missing'),
+      path.join(homeDir, '.agents', 'skills', 'broken-agents-link')
+    );
+
+    const skills = await discoverAntigravitySkills({ cwd, homeDir });
+    const byName = Object.fromEntries(skills.map((s) => [s.name, s]));
+
+    assert.equal(byName['config-wins']?.description, 'from gemini config');
+    assert.equal(byName['config-wins']?.scope, 'user');
+    assert.equal(byName['gemini-wins']?.description, 'from gemini skills');
+    assert.equal(byName['gemini-wins']?.scope, 'user');
+    assert.equal(byName['project-wins']?.description, 'from project agents');
+    assert.equal(byName['project-wins']?.scope, 'project');
+    assert.equal(byName['only-gemini-skills']?.scope, 'user');
+    assert.equal(byName['only-agents-skills']?.scope, 'user');
+    assert.equal(byName['gemini-frontend-design']?.description, 'Linked from Claude');
+    assert.equal(byName['shared-agent-skill']?.description, 'Linked into ~/.agents/skills');
+    assert.equal(byName['broken-config-link'], undefined);
+    assert.equal(byName['broken-agents-link'], undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+await check('antigravitySessionManager.recycleIdleSessions recycles idle sessions immediately and busy sessions on release', async () => {
+  const { EventEmitter } = await import('node:events');
+  const terminated = [];
+  const makeFakeChild = (id) => {
+    const child = new EventEmitter();
+    child.id = id;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { write: () => true };
+    return child;
+  };
+  let nextId = 1;
+  const manager = createAntigravitySessionManager({
+    spawnProcess: () => makeFakeChild(`child-${nextId++}`),
+    terminateProcess: (child) => {
+      child.killed = true;
+      terminated.push(child.id);
+    },
+    idleTimeoutMs: 60_000,
+    maxIdleSessions: 5,
+  });
+
+  const idleLease = await manager.acquire({
+    threadId: 'thread-idle',
+    cwd: '/tmp/p',
+    accessMode: 'full-access',
+    commandArgs: ['agy', 'acp'],
+  });
+  idleLease.entry.initialized = { ok: true };
+  idleLease.entry.sessionId = 'sess-idle';
+  await idleLease.release({ keepAlive: true });
+
+  const busyLease = await manager.acquire({
+    threadId: 'thread-busy',
+    cwd: '/tmp/p',
+    accessMode: 'full-access',
+    commandArgs: ['agy', 'acp'],
+  });
+  busyLease.entry.initialized = { ok: true };
+  busyLease.entry.sessionId = 'sess-busy';
+
+  const recycled = await manager.recycleIdleSessions();
+  assert.equal(recycled, 1);
+  assert.deepEqual(terminated, ['child-1']);
+  assert.equal(manager.snapshot().count, 1, 'busy session must not be killed mid-turn');
+
+  await busyLease.release({ keepAlive: true });
+  assert.deepEqual(terminated, ['child-1', 'child-2'], 'busy session must recycle immediately upon release');
+  assert.equal(manager.snapshot().count, 0);
 });
 
 console.log('antigravity skills and limits: ok');

@@ -149,6 +149,17 @@ export type SlashCommandInfo = {
   aliases?: string[];
 };
 
+export type SkillProviderId = 'claude' | 'antigravity';
+
+export type SkillLocation = {
+  root: 'claude' | 'agents' | 'gemini' | 'gemini-user';
+  provider: SkillProviderId;
+  id: string;
+  path: string;
+  enabled: boolean;
+  isSymlink: boolean;
+};
+
 export type SkillEntry = {
   /** Directory name; mutations also carry `path` and `enabled` to identify duplicate IDs exactly. */
   id: string;
@@ -158,10 +169,16 @@ export type SkillEntry = {
   version: string | null;
   license: string | null;
   path: string;
+  /** Canonical resolved path on disk (shared across symlinked roots). */
+  canonicalPath?: string;
   /** Absolute path of the skill's SKILL.md — always present. */
   skillFile: string;
   enabled: boolean;
   scope: 'user';
+  /** Providers whose user skill roots include this skill. */
+  providers?: SkillProviderId[];
+  /** Every managed root location pointing at this skill. */
+  locations?: SkillLocation[];
   bytes: number;
   files: number;
   updatedAt: string | null;
@@ -172,6 +189,12 @@ export type SkillsListResult = {
   skills: SkillEntry[];
   skillsPath: string;
   disabledPath: string;
+  roots?: Array<{
+    key: 'claude' | 'agents' | 'gemini' | 'gemini-user';
+    provider: SkillProviderId;
+    activePath: string;
+    disabledPath: string;
+  }>;
   error?: string;
 };
 
@@ -1465,7 +1488,7 @@ type OrionCodexBrowserIntegrationStatus = {
         cancelled?: boolean;
         results: SkillImportResult[];
       }>;
-      setSkillEnabled?: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
+      setSkillEnabled?: (input: { id: string; path?: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
       deleteSkill?: (input: { id: string; path: string; enabled: boolean; confirm?: boolean }) => Promise<{
         ok: boolean;
         cancelled?: boolean;

@@ -179,6 +179,7 @@ export const createAntigravitySessionManager = ({
       orionMcp,
       busy: true,
       destroyed: false,
+      recycleOnRelease: false,
       idleTimer: null,
       idleSince: 0,
       exitFallbackTimer: null,
@@ -299,6 +300,7 @@ export const createAntigravitySessionManager = ({
         const canKeep =
           keepAlive &&
           !shuttingDown &&
+          !entry.recycleOnRelease &&
           entry.threadId &&
           sessions.get(entry.threadId) === entry &&
           isAlive(entry) &&
@@ -318,6 +320,26 @@ export const createAntigravitySessionManager = ({
     if (!entry) return false;
     await destroyEntry(entry);
     return true;
+  };
+
+  /**
+   * Recycle all idle warm `agy acp` processes immediately (and mark any
+   * currently busy ones to recycle once their active turn finishes) so
+   * changes to user skills take effect on the very next turn.
+   */
+  const recycleIdleSessions = async () => {
+    const idleEntries = [];
+    for (const entry of sessions.values()) {
+      if (entry.destroyed) continue;
+      if (entry.busy) {
+        entry.recycleOnRelease = true;
+      } else {
+        idleEntries.push(entry);
+      }
+    }
+    if (idleEntries.length === 0) return 0;
+    await Promise.all(idleEntries.map((entry) => destroyEntry(entry)));
+    return idleEntries.length;
   };
 
   const shutdown = async () => {
@@ -340,6 +362,7 @@ export const createAntigravitySessionManager = ({
   return {
     acquire,
     disposeThread,
+    recycleIdleSessions,
     shutdown,
     snapshot,
   };
