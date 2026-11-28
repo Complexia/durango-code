@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 
-import { deriveTitle, getGoalTitleSeed, tryGenerateBetterTitle } from '../src/app/titles.ts';
+import {
+  deriveTitle,
+  getGoalTitleSeed,
+  shouldApplyNativeSessionTitle,
+  tryGenerateBetterTitle,
+} from '../src/app/titles.ts';
 
 const freshThread = {
   title: 'Thread 09:22 PM',
@@ -82,6 +87,27 @@ assert.deepEqual(
   titleUpdates,
   [{ threadId: 'thread-1', updates: { title: 'Generated Release Plan' } }],
   'a generated title should still replace the unchanged heuristic title'
+);
+
+assert.equal(
+  shouldApplyNativeSessionTitle('Ship The Release Safely', 'Ship The Release Safely', '"Refactor ACP Session Lifecycle"'),
+  'Refactor ACP Session Lifecycle',
+  'native session_info_update title replaces the unchanged heuristic title and strips quotes'
+);
+assert.equal(
+  shouldApplyNativeSessionTitle('Thread 09:22 PM', undefined, 'Fix Subagent Approval Flow'),
+  'Fix Subagent Approval Flow',
+  'native session_info_update title replaces a default title even without a heuristic seed'
+);
+assert.equal(
+  shouldApplyNativeSessionTitle('Manual Custom Name', 'Ship The Release Safely', 'Refactor ACP Session Lifecycle'),
+  null,
+  'native session_info_update title preserves a user manual rename'
+);
+assert.equal(
+  shouldApplyNativeSessionTitle('Ship The Release Safely', 'Ship The Release Safely', 'Thread 10:15 AM'),
+  null,
+  'native session_info_update rejects implausible default-like titles'
 );
 
 console.log('Thread title regression checks passed.');

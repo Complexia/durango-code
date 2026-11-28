@@ -13,6 +13,7 @@ import {
   antigravityStatsFromPromptResult,
   antigravityToolLabel,
   createAntigravityAcpDriver,
+  isAntigravityVersionAtLeast,
 } from '../src/main/antigravity-driver.js';
 import { createAntigravitySessionManager } from '../src/main/antigravity-session-manager.js';
 import { EventEmitter } from 'node:events';
@@ -105,6 +106,27 @@ await check('per-turn usage from the prompt result', () => {
     }),
     { inputTokens: 11095, outputTokens: 38, cachedReadTokens: 6911, reasoningTokens: 0, totalTokens: 18044 }
   );
+  assert.deepEqual(
+    antigravityStatsFromPromptResult({
+      stopReason: 'end_turn',
+      usage: { inputTokens: 500, outputTokens: 50, cachedReadTokens: 100, thoughtTokens: 10, totalTokens: 660 },
+      contextTokens: 25000,
+      contextWindow: 1000000,
+    }),
+    {
+      inputTokens: 500,
+      outputTokens: 50,
+      cachedReadTokens: 100,
+      reasoningTokens: 10,
+      totalTokens: 660,
+      contextTokens: 25000,
+      contextWindow: 1000000,
+    }
+  );
+  assert.deepEqual(
+    antigravityStatsFromPromptResult({ contextTokens: 12000, contextWindow: 200000 }),
+    { contextTokens: 12000, contextWindow: 200000 }
+  );
   assert.equal(antigravityStatsFromPromptResult({}), null);
 });
 
@@ -121,14 +143,31 @@ await check('command and labels', () => {
       { providerId: 'antigravity', slug: 'gemini-3.8-flash-low' },
       { prompt: 'x', projectPath: '/tmp', accessMode: 'workspace-write', providerOptions: { extraArgs: '--add-dir /a' } }
     ),
-    ['agy', 'acp', '--add-dir', '/a']
+    ['agy', 'acp', '--process-per-session', '--add-dir', '/a']
   );
   assert.deepEqual(
     commandForModel({ providerId: 'antigravity', slug: 'x' }, { prompt: 'x', projectPath: '/tmp', accessMode: 'full-access' }),
-    ['agy', 'acp', '--dangerously-skip-permissions']
+    ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions']
+  );
+  assert.deepEqual(
+    commandForModel(
+      { providerId: 'antigravity', slug: 'x' },
+      { prompt: 'x', projectPath: '/tmp', accessMode: 'workspace-write', providerOptions: { extraArgs: '--process-per-session' } }
+    ),
+    ['agy', 'acp', '--process-per-session']
   );
   assert.equal(antigravityToolLabel('run_command'), 'Command');
   assert.equal(antigravityToolLabel('mcp_orion_read_thread'), 'orion · read thread');
+  assert.equal(antigravityToolLabel('update_steps'), 'Steps');
+  assert.equal(antigravityToolLabel('run_workflow'), 'Workflow');
+  assert.equal(antigravityToolLabel('manage_task'), 'Task');
+  assert.equal(antigravityToolLabel('manage_subagents'), 'Subagents');
+  assert.equal(antigravityToolLabel('define_subagent'), 'Define subagent');
+  assert.equal(antigravityToolLabel('swarm'), 'Swarm');
+  assert.equal(antigravityToolLabel('read_file'), 'Read');
+  assert.equal(antigravityToolLabel('list_resources'), 'List resources');
+  assert.equal(antigravityToolLabel('read_resource'), 'Read resource');
+  assert.equal(antigravityToolLabel('call_mcp_tool'), 'MCP tool');
 });
 
 await check('version gate', () => {
@@ -137,12 +176,32 @@ await check('version gate', () => {
   assert.equal(antigravityVersionError('1.5.14'), null);
   assert.equal(antigravityVersionError('2.0.0'), null);
   assert.equal(antigravityVersionError(undefined), null);
+  assert.equal(isAntigravityVersionAtLeast('1.5.16', '1.5.16'), true);
+  assert.equal(isAntigravityVersionAtLeast('1.5.19', '1.5.15'), true);
+  assert.equal(isAntigravityVersionAtLeast('1.5.14', '1.5.15'), false);
+  assert.equal(isAntigravityVersionAtLeast('1.5.15', '1.5.16'), false);
+  assert.equal(isAntigravityVersionAtLeast(null, '1.5.15'), false);
 });
 
 await check('classifies error steps', () => {
   const quota = antigravityFailureFromErrorText('RESOURCE_EXHAUSTED (code 429): out of quota reason:QUOTA_EXHAUSTED quotaResetDelay:1h30m ]', { now: 0 });
   assert.match(quota.message, /quota for this period/);
+  assert.match(quota.message, /\/usage/);
+  assert.doesNotMatch(quota.message, /Settings → Usage/);
   assert.equal(antigravityFailureFromErrorText('', { stopReason: 'refusal' }).brokenSession, false);
+  const prepaid = antigravityFailureFromErrorText(
+    "RESOURCE_EXHAUSTED (code 429): Your organization's prepaid balance is insufficient. Contact your administrator to add funds."
+  );
+  assert.match(prepaid.message, /prepaid balance is insufficient/i);
+  assert.equal(prepaid.retryable, false);
+  assert.equal(prepaid.brokenSession, false);
+  const prepaidReason = antigravityFailureFromErrorText(
+    'RESOURCE_EXHAUSTED (code 429): empty wallet reason:INSUFFICIENT_PREPAID_BALANCE ]',
+    { stopReason: 'refusal' }
+  );
+  assert.match(prepaidReason.message, /prepaid balance is insufficient/i);
+  assert.equal(prepaidReason.retryable, false);
+  assert.equal(prepaidReason.brokenSession, false);
   const broken = antigravityFailureFromErrorText('messages.3.content.0.thinking.signature: Field required');
   assert.equal(broken.brokenSession, true);
   assert.match(antigravityFailureFromErrorText('NOT_FOUND (code 404): model not found\u0012').message, /can't use this model: model not found/);
@@ -220,7 +279,18 @@ const fakeAgent = ({
 }) => {
   const sent = [];
   const answers = [];
-  const events = { text: '', turnEnds: [], fatal: null, fatalMeta: null, done: [], spawned: [], slashCommands: [], activities: new Map() };
+  const events = {
+    text: '',
+    turnEnds: [],
+    fatal: null,
+    fatalMeta: null,
+    done: [],
+    spawned: [],
+    slashCommands: [],
+    sessionTitles: [],
+    resumeFallbacks: 0,
+    activities: new Map(),
+  };
   let driver;
   const child = {
     stdin: {
@@ -273,6 +343,10 @@ const fakeAgent = ({
       onSubagentSpawn: (meta) => events.spawned.push(meta),
       onSubagentDone: (id, info) => events.done.push([id, info]),
       onSlashCommands: (commands) => events.slashCommands.push(commands),
+      onSessionTitle: (title) => events.sessionTitles.push(title),
+      onResumeFallback: () => {
+        events.resumeFallbacks += 1;
+      },
       ...(onUserInput ? { onUserInput: () => onUserInput(driver) } : {}),
     },
   });
@@ -991,7 +1065,21 @@ await check('session manager: reuses warm process and rebinds MCP across turns, 
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
-    child.stdin = { write: () => true };
+    child.writes = [];
+    child.stdin = {
+      write: (line) => {
+        child.writes.push(line);
+        try {
+          const msg = JSON.parse(line);
+          if (msg.method === 'session/close' && msg.id !== undefined) {
+            queueMicrotask(() => {
+              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            });
+          }
+        } catch {}
+        return true;
+      },
+    };
     child.exitCode = null;
     child.signalCode = null;
     child.killed = false;
@@ -1051,12 +1139,17 @@ await check('session manager: reuses warm process and rebinds MCP across turns, 
   await lease2.release({ keepAlive: true });
 
   assert.equal(await manager.disposeThread('t-warm'), true);
+  assert.ok(
+    lease1.child.writes.some((w) => w.includes('"session/close"') && w.includes('"s-1"')),
+    'session manager sends session/close before terminating warm process'
+  );
   assert.equal(kills, 1);
   assert.equal(mcpReleases, 1);
 });
 
 await check('ACP model probe: discovers per-model thought_level options and cleans up session files', async () => {
   const removed = [];
+  const probeMethods = [];
   let terminated = 0;
   const modelOptions = [
     { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
@@ -1086,6 +1179,7 @@ await check('ACP model probe: discovers per-model thought_level options and clea
       child.stdin = {
         write: (line) => {
           const msg = JSON.parse(line);
+          probeMethods.push(msg.method);
           queueMicrotask(() => {
             if (msg.method === 'initialize') {
               child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { version: '1.5.15' } } })}\n`);
@@ -1108,6 +1202,10 @@ await check('ACP model probe: discovers per-model thought_level options and clea
                   ? makeConfig('gemini-4-carbon', ['low', 'medium', 'high'], 'medium')
                   : makeConfig(value, null, null);
               child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions } })}\n`);
+            } else if (msg.method === 'session/close') {
+              assert.equal(terminated, 0, 'probe sends session/close before terminateProcess');
+              assert.equal(msg.params?.sessionId, 'probe-sess-1');
+              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
             }
           });
           return true;
@@ -1132,6 +1230,7 @@ await check('ACP model probe: discovers per-model thought_level options and clea
   assert.equal(models[1].defaultReasoningEffort, 'medium');
   assert.equal(models[2].reasoningEfforts, undefined, 'non-thinking model has no reasoningEfforts');
   assert.equal(models[3].label, 'Orchestrator (gemini-pro-orchestrator-alt)', 'disambiguates duplicate model labels');
+  assert.ok(probeMethods.includes('session/close'), 'probe sent session/close');
   assert.equal(terminated, 1);
   assert.equal(removed.length, 1);
   assert.equal(removed[0].sessionId, 'probe-sess-1');
@@ -1316,7 +1415,7 @@ await check('fake: review regressions (elicitation typing/bounds/optional, ordin
     const p2 = deferred();
     const agent = fakeAgent({
       respond: (method) => {
-        if (method === 'initialize') return { agentInfo: { version: '1.5.15' }, agentCapabilities: {} };
+        if (method === 'initialize') return { agentInfo: { version: '1.5.14' }, agentCapabilities: {} };
         if (method === 'session/new') return { sessionId: sid };
         if (method === 'session/set_model' || method === 'session/set_mode') return {};
         if (method === 'session/prompt') return p2.promise;
@@ -1349,7 +1448,20 @@ await check('fake: review regressions (elicitation typing/bounds/optional, ordin
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
     child.writes = [];
-    child.stdin = { write: (line) => { child.writes.push(line); return true; } };
+    child.stdin = {
+      write: (line) => {
+        child.writes.push(line);
+        try {
+          const msg = JSON.parse(line);
+          if (msg.method === 'session/close' && msg.id !== undefined) {
+            queueMicrotask(() => {
+              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+            });
+          }
+        } catch {}
+        return true;
+      },
+    };
     child.exitCode = null;
     child.signalCode = null;
     child.killed = false;
@@ -1469,6 +1581,370 @@ await check('fake: review regressions (elicitation typing/bounds/optional, ordin
   } finally {
     fs.rmSync(sweepRoot, { recursive: true, force: true });
   }
+});
+
+await check('fake: QW1 skips subagent stall kill when user input is pending or on agy 1.5.16+', async () => {
+  await withAgyHome(async ({ home, conversation }) => {
+    const setupChild = (sessionId, childId) => {
+      const brain = (id, ...parts) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts);
+      fs.mkdirSync(brain(sessionId, 'subagents'), { recursive: true });
+      fs.mkdirSync(brain(childId, 'messages'), { recursive: true });
+      fs.writeFileSync(brain(sessionId, 'subagents', `${childId}.json`), JSON.stringify({ conversationId: childId, state: 'SUBAGENT_STATE_ALIVE' }));
+      fs.writeFileSync(
+        brain(childId, 'messages', 'launch.json'),
+        JSON.stringify({ id: 'launch', sender: sessionId, sourceMetadata: { tool: { toolCall: { id: 'sub-1' } } } })
+      );
+      const child = conversation(childId);
+      child.step(0, 3, 15);
+      child.step(1, 9); // WAITING
+      return { brain, child };
+    };
+
+    // Case A: Even on agy 1.5.14, pendingUserInputs.size > 0 prevents false stall kill.
+    const sidA = '61111111-2222-4333-8444-555555555555';
+    const cidA = '71111111-2222-4333-8444-555555555555';
+    const { brain: brainA, child: childA } = setupChild(sidA, cidA);
+    const promptA = deferred();
+    const respondA = baseRespond([promptA]);
+    const agentA = fakeAgent({
+      accessMode: 'workspace-write',
+      onUserInput: () => {}, // keep approval card pending
+      respond: (method, params) => (method === 'session/new' ? { sessionId: sidA } : respondA(method, params)),
+    });
+    void agentA.driver.start();
+    await tick(20);
+    agentA.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-1', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Helper', Prompt: 'run' } });
+    agentA.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-1', name: 'invoke_subagent', status: 'completed' });
+    // User is actively being asked for approval
+    agentA.ask('perm-pending', 'session/request_permission', {
+      toolCall: { toolCallId: 'cmd-sub', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls' } },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    promptA.resolve({ stopReason: 'end_turn' });
+    await tick(2600);
+    assert.deepEqual(agentA.events.done, [], 'must not stall-kill subagent while user input is pending');
+    // Now user approves and child completes with report
+    agentA.driver.answerUserInput('perm-pending', { permission: ['Allow once'] });
+    childA.step(1, 3);
+    fs.mkdirSync(brainA(sidA, 'messages'), { recursive: true });
+    fs.writeFileSync(
+      brainA(sidA, 'messages', 'reply.json'),
+      JSON.stringify({ id: 'reply', sender: cidA, content: 'All done cleanly.' })
+    );
+    await tick(4500);
+    assert.deepEqual(agentA.events.done, [['sub-1', { status: 'done', summary: 'All done cleanly.' }]]);
+    assert.doesNotMatch(agentA.events.text, /subagent stopped: it needed an approval/);
+
+    // Case B: On agy 1.5.16+, waiting child is never stall-killed during reconciliation.
+    const sidB = '81111111-2222-4333-8444-555555555555';
+    const cidB = '91111111-2222-4333-8444-555555555555';
+    setupChild(sidB, cidB);
+    const promptB = deferred();
+    const agentB = fakeAgent({
+      accessMode: 'workspace-write',
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { name: 'agy', version: '1.5.16' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sidB };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return promptB.promise;
+        return {};
+      },
+    });
+    void agentB.driver.start();
+    await tick(20);
+    agentB.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-1', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Helper', Prompt: 'run' } });
+    promptB.resolve({ stopReason: 'end_turn' });
+    await tick(60);
+    assert.equal(agentB.events.turnEnds.length, 1);
+    assert.doesNotMatch(agentB.events.text, /subagent stopped: it needed an approval/, '1.5.16+ must never inject false stall notice');
+  });
+});
+
+await check('fake: QW4 multi-block tool_call_update.content, QW5 usage_update context stats, QW9 skipped/failed plan steps, QW7 driver.closeSession', async () => {
+  const prompt = deferred();
+  const agent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { name: 'agy', version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-19' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/close') return { error: { code: -32601, message: 'Method not found' } };
+      if (method === 'session/prompt') return prompt.promise;
+      return {};
+    },
+  });
+  void agent.driver.start();
+  await tick(20);
+
+  // QW4: multi-block content array + diff block preserved without overwriting earlier blocks
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'multi-1',
+    name: 'call_mcp_tool',
+    kind: 'edit',
+    status: 'in_progress',
+  });
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'multi-1',
+    status: 'completed',
+    content: [
+      { type: 'content', content: { type: 'text', text: 'Block 1: header' } },
+      { type: 'diff', path: path.join(fakeWorkspace, 'out.txt'), oldText: 'old\n', newText: 'new1\nnew2\n' },
+      { type: 'content', content: { type: 'text', text: 'Block 2: details' } },
+      { type: 'content', content: { type: 'resource', resource: { text: 'Block 3: resource' } } },
+    ],
+  });
+  const multiAct = agent.events.activities.get('multi-1');
+  assert.equal(multiAct?.output, 'Block 1: header\nBlock 2: details\nBlock 3: resource');
+  assert.equal(multiAct?.diff?.additions, 2);
+  assert.equal(multiAct?.diff?.deletions, 1);
+
+  // QW9 bonus: preserve skipped and failed plan step statuses
+  agent.notify({
+    sessionUpdate: 'plan',
+    entries: [
+      { content: 'Read code', status: 'completed' },
+      { content: 'Optional lint', status: 'skipped' },
+      { content: 'Deploy step', status: 'failed' },
+      { content: 'Cleanup', status: 'pending' },
+    ],
+  });
+  const planAct = agent.events.activities.get('plan');
+  assert.deepEqual(
+    planAct?.plan?.map((e) => e.status),
+    ['completed', 'skipped', 'failed', 'pending']
+  );
+  assert.equal(planAct?.status, 'running');
+
+  agent.notify({
+    sessionUpdate: 'plan',
+    entries: [
+      { content: 'Read code', status: 'completed' },
+      { content: 'Optional lint', status: 'skipped' },
+    ],
+  });
+  assert.equal(agent.events.activities.get('plan')?.status, 'done');
+
+  // QW5: usage_update feeds contextTokens + contextWindow into onTurnEnd and stats
+  agent.notify({ sessionUpdate: 'usage_update', used: 42000, size: 1000000 });
+  prompt.resolve({
+    stopReason: 'end_turn',
+    usage: { inputTokens: 1000, outputTokens: 200, cachedReadTokens: 300, thoughtTokens: 50, totalTokens: 1550 },
+  });
+  await tick(30);
+  assert.equal(agent.events.turnEnds.length, 1);
+  assert.equal(agent.events.turnEnds[0].contextTokens, 42000);
+  assert.equal(agent.events.turnEnds[0].contextWindow, 1000000);
+  assert.deepEqual(antigravityStatsFromPromptResult(agent.events.turnEnds[0]), {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cachedReadTokens: 300,
+    reasoningTokens: 50,
+    totalTokens: 1550,
+    contextTokens: 42000,
+    contextWindow: 1000000,
+  });
+
+  // QW7: driver.closeSession sends session/close once (idempotent) and tolerates method-not-found
+  assert.equal(await agent.driver.closeSession(), false);
+  assert.equal(await agent.driver.closeSession(), false);
+  assert.equal(agent.sent.filter((m) => m.method === 'session/close').length, 1);
+  assert.deepEqual(agent.sent.find((m) => m.method === 'session/close')?.params, { sessionId: 'sess-19' });
+});
+
+await check('fake: QW11 strict -32002 session-not-found fallback on agy 1.5.15+ vs error surfacing', async () => {
+  // 1. 1.5.15+: -32002 on session/resume falls back cleanly to session/new
+  const p1 = deferred();
+  const missing = fakeAgent({
+    resumeSessionId: 'gone-session',
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.15' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/resume') return { error: { code: -32002, message: 'Session not found' } };
+      if (method === 'session/new') return { sessionId: 'fresh-1' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return p1.promise;
+      return {};
+    },
+  });
+  void missing.driver.start();
+  await tick(20);
+  assert.equal(missing.events.resumeFallbacks, 1);
+  assert.ok(missing.sent.some((m) => m.method === 'session/new'), 'falls back to session/new on -32002');
+  assert.ok(!missing.sent.some((m) => m.method === 'session/load'), 'skips redundant session/load when resume already reported -32002');
+  p1.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // 2. 1.5.15+: -32601 on session/resume tries session/load; -32002 on session/load falls back to session/new
+  const p2 = deferred();
+  const methodMissing = fakeAgent({
+    resumeSessionId: 'gone-session-2',
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.15' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/resume') return { error: { code: -32601, message: 'Method not found' } };
+      if (method === 'session/load') return { error: { code: -32002, message: 'Session not found' } };
+      if (method === 'session/new') return { sessionId: 'fresh-2' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return p2.promise;
+      return {};
+    },
+  });
+  void methodMissing.driver.start();
+  await tick(20);
+  assert.ok(methodMissing.sent.some((m) => m.method === 'session/load'), 'falls through to session/load on -32601');
+  assert.equal(methodMissing.events.resumeFallbacks, 1);
+  p2.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // 3. 1.5.15+: unexpected error (-32603) on session/load surfaces fatal error instead of silently wiping history
+  const transient = fakeAgent({
+    resumeSessionId: 'real-session',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.15' }, agentCapabilities: {} };
+      if (method === 'session/load') return { error: { code: -32603, message: 'database is locked' } };
+      return {};
+    },
+  });
+  void transient.driver.start();
+  await tick(20);
+  assert.match(transient.events.fatal ?? '', /database is locked/);
+  assert.equal(transient.events.resumeFallbacks, 0);
+  assert.ok(!transient.sent.some((m) => m.method === 'session/new'), 'must not wipe history on transient load error');
+
+  // 4. < 1.5.15: preserves backward-compatible fallback on generic session/load error
+  const p4 = deferred();
+  const legacy = fakeAgent({
+    resumeSessionId: 'old-session',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.14' }, agentCapabilities: {} };
+      if (method === 'session/load') return { error: { code: -32603, message: 'not found' } };
+      if (method === 'session/new') return { sessionId: 'legacy-fresh' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return p4.promise;
+      return {};
+    },
+  });
+  void legacy.driver.start();
+  await tick(20);
+  assert.equal(legacy.events.resumeFallbacks, 1);
+  assert.ok(legacy.sent.some((m) => m.method === 'session/new'));
+  p4.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+});
+
+await check('fake: QW12 native accept-edits & plan modes and session_info_update titles', async () => {
+  const allModes = { availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'auto' }, { id: 'plan' }] };
+
+  // workspace-write selects accept-edits when advertised
+  const pWs = deferred();
+  const ws = fakeAgent({
+    accessMode: 'workspace-write',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-ws', modes: allModes };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return pWs.promise;
+      return {};
+    },
+  });
+  void ws.driver.start();
+  await tick(20);
+  assert.equal(ws.sent.find((m) => m.method === 'session/set_mode')?.params?.modeId, 'accept-edits');
+  ws.notify({ sessionUpdate: 'session_info_update', title: 'Fix ACP Modes And Titles' });
+  assert.deepEqual(ws.events.sessionTitles, ['Fix ACP Modes And Titles']);
+  pWs.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // read-only selects plan when advertised
+  const pRo = deferred();
+  const ro = fakeAgent({
+    accessMode: 'read-only',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-ro', modes: allModes };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return pRo.promise;
+      return {};
+    },
+  });
+  void ro.driver.start();
+  await tick(20);
+  assert.equal(ro.sent.find((m) => m.method === 'session/set_mode')?.params?.modeId, 'plan');
+  pRo.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // falls back to default when accept-edits is rejected by server
+  const pFb = deferred();
+  const fb = fakeAgent({
+    accessMode: 'workspace-write',
+    respond: (method, params) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-fb', modes: allModes };
+      if (method === 'session/set_mode' && params?.modeId === 'accept-edits') {
+        return { error: { code: -32602, message: 'unsupported mode' } };
+      }
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return pFb.promise;
+      return {};
+    },
+  });
+  void fb.driver.start();
+  await tick(20);
+  assert.deepEqual(
+    fb.sent.filter((m) => m.method === 'session/set_mode').map((m) => m.params?.modeId),
+    ['accept-edits', 'default']
+  );
+  pFb.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+});
+
+await check('fake: BB3 version-gates post-prompt SQLite settle loop on agy 1.5.15+ while keeping error inspection & subagent reconciliation', async () => {
+  await withAgyHome(async ({ home, conversation }) => {
+    const sessionId = 'a1111111-2222-4333-8444-555555555555';
+    const childId = 'b1111111-2222-4333-8444-555555555555';
+    const brain = (id, ...parts) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts);
+    fs.mkdirSync(brain(sessionId, 'subagents'), { recursive: true });
+    fs.mkdirSync(brain(sessionId, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(childId, 'messages'), { recursive: true });
+    fs.writeFileSync(brain(sessionId, 'subagents', `${childId}.json`), JSON.stringify({ conversationId: childId, state: 'SUBAGENT_STATE_ALIVE' }));
+    fs.writeFileSync(
+      brain(childId, 'messages', 'launch.json'),
+      JSON.stringify({ id: 'launch', sender: sessionId, sourceMetadata: { tool: { toolCall: { id: 'sub-bb3' } } } })
+    );
+    fs.writeFileSync(
+      brain(sessionId, 'messages', 'done.json'),
+      JSON.stringify({ id: 'done', sender: childId, content: 'Subagent finished natively.' })
+    );
+    const session = conversation(sessionId);
+    const prompt = deferred();
+    const agent = fakeAgent({
+      promptText: '/goal finish work',
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return prompt.promise;
+        return {};
+      },
+    });
+    void agent.driver.start();
+    await tick(20);
+    agent.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-bb3', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Worker', Prompt: 'work' } });
+    // Even with a stale RUNNING DB row and /goal prompt, 1.5.15+ finishes immediately on prompt resolution
+    session.step(1, 2);
+    agent.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Goal done.\n<!-- GOAL_COMPLETE -->' } });
+    prompt.resolve({ stopReason: 'end_turn' });
+    await tick(80);
+    assert.equal(agent.events.turnEnds.length, 1, '1.5.15+ ends turn immediately without 3s+ SQLite settle loop');
+    assert.equal(agent.events.text, 'Goal done.');
+    assert.deepEqual(agent.events.done, [['sub-bb3', { status: 'done', summary: 'Subagent finished natively.' }]], 'reconciles completed subagent cleanly');
+  });
 });
 
 // Drives one real turn and records what the driver reported.

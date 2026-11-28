@@ -306,15 +306,21 @@ export const commandForModel = (model, input) => {
   }
 
   if (model.providerId === 'antigravity') {
-    // agy always speaks ACP (`agy acp`): the prompt, cwd, session resume
-    // (session/resume / session/load), model (session/set_model) and permission
-    // mode (`auto` or `default`) travel over the dialog, and every approval is
-    // answered by the driver's access-mode policy. Flags such as --add-dir
-    // follow the subcommand. Full access also skips agy's own approvals: its
-    // subagents' requests never reach ACP, so without this a child stalls on
-    // its first command.
+    // agy always speaks ACP (`agy acp --process-per-session`): the prompt, cwd,
+    // session resume (session/resume / session/load), model (session/set_model)
+    // and permission mode (`auto`, `accept-edits`, `plan`, or `default`) travel
+    // over the dialog, and every approval is answered by the driver's
+    // access-mode policy. `--process-per-session` isolates each session in its
+    // own worker and enables direct HTTP MCP (`mcpCapabilities.http: true`).
+    // Flags such as --add-dir follow the subcommand. Full access also passes
+    // `--dangerously-skip-permissions` to auto-approve every tool call without
+    // round-trips (and avoids stalls on pre-1.5.16 builds whose subagents did
+    // not forward approval requests over ACP).
+    const processPerSessionArgs = extraArgs.includes('--process-per-session')
+      ? []
+      : ['--process-per-session'];
     const skipArgs = accessMode === 'full-access' ? ['--dangerously-skip-permissions'] : [];
-    return ['agy', 'acp', ...skipArgs, ...extraArgs];
+    return ['agy', 'acp', ...processPerSessionArgs, ...skipArgs, ...extraArgs];
   }
 
   if (model.providerId === 'fx') {

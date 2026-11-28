@@ -38,6 +38,7 @@ import {
   splitMemorySection,
 } from './bot-sessions.js';
 import { selectFinalMessage } from '../report-clip.js';
+import { closeAntigravitySession } from './antigravity-protocol.js';
 
 // Bot replies on this machine's other harnesses: Codex (GPT), Antigravity
 // (Gemini), Grok and Muse Code, the ones Durango Code threads already use.
@@ -483,7 +484,7 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
     if (signal?.aborted) throw new HarnessError(`The reply was stopped before ${provider} started.`);
     const argv =
       provider === 'antigravity'
-        ? ['agy', 'acp', '--dangerously-skip-permissions']
+        ? ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions']
         : ['grok', '--always-approve', 'agent', '-m', model.slug, ...(effort ? ['--reasoning-effort', effort] : []), 'stdio'];
     const child = spawnProcess(argv, { cwd });
     let replaying = false;
@@ -697,7 +698,12 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       async cancel() {
         peer.notify('session/cancel', { sessionId });
       },
-      close: () => peer.close(),
+      async close() {
+        if (provider === 'antigravity' && sessionId && !peer.closed) {
+          await closeAntigravitySession({ sessionId, request: peer.request });
+        }
+        peer.close();
+      },
     };
   },
 });
@@ -1203,7 +1209,7 @@ export const createHarnessLaneRunner = ({
     }
     // Stopped (or moved elsewhere) while it opened: nothing is sent.
     if (ctx.signal?.aborted) {
-      current.close?.();
+      await Promise.resolve(current.close?.()).catch(() => {});
       current = null;
       attempt.error = 'The reply was stopped.';
       return attempt;
@@ -1212,7 +1218,9 @@ export const createHarnessLaneRunner = ({
     const session = current;
     const onAbort = () => {
       void session.cancel?.().catch(() => {});
-      setTimeout(() => session.close?.(), 1_500).unref?.();
+      setTimeout(() => {
+        void Promise.resolve(session.close?.()).catch(() => {});
+      }, 1_500).unref?.();
     };
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -1267,7 +1275,7 @@ export const createHarnessLaneRunner = ({
     } finally {
       ctx.signal?.removeEventListener('abort', onAbort);
       attempt.sessionId = current?.sessionId ?? attempt.sessionId;
-      current?.close?.();
+      await Promise.resolve(current?.close?.()).catch(() => {});
       current = null;
     }
     return attempt;

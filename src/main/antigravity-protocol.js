@@ -13,6 +13,7 @@ export const TOOL_TEXT_TRUNCATED = '[Earlier output truncated]\n\n';
 export const COMMAND_LINE_TRUNCATED = '\n\n[Command truncated]';
 export const QUESTION_LABEL_LIMIT = 512;
 export const SECURITY_WARNING_META_KEY = 'agy.security.warning';
+export const ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS = 750;
 
 const PAYLOAD_NODE_BUDGET = 512;
 const PAYLOAD_TEXT_BUDGET = 64_000;
@@ -687,3 +688,104 @@ export const antigravityEditDiff = ({
 
 /** Returns the unified diff patch string for an Antigravity edit tool call, or null. */
 export const antigravityEditPatch = (options) => antigravityEditDiff(options)?.patch ?? null;
+
+/**
+ * Best-effort ACP `session/close` before terminating an `agy acp` process.
+ * Allows agy 1.5.10+ to stop child subagents and background daemons cleanly.
+ * Ignores method-not-found, transport, and timeout errors.
+ *
+ * Callers with an active JSON-RPC dispatcher pass `request(method, params, { timeoutMs })`;
+ * otherwise pass `child` (and optional `requestId`) to send directly over stdio.
+ */
+export const closeAntigravitySession = async ({
+  sessionId,
+  request = null,
+  child = null,
+  requestId = 0,
+  timeoutMs = ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS,
+} = {}) => {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  const effectiveTimeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS;
+
+  if (typeof request === 'function') {
+    let timer = null;
+    try {
+      const result = await Promise.race([
+        Promise.resolve(request('session/close', { sessionId }, { timeoutMs: effectiveTimeout })),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), effectiveTimeout);
+        }),
+      ]);
+      return Boolean(result && !result.error && !result.timedOut);
+    } catch {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (
+    !child ||
+    child.killed ||
+    (child.exitCode !== null && child.exitCode !== undefined) ||
+    (child.signalCode !== null && child.signalCode !== undefined) ||
+    typeof child.stdin?.write !== 'function'
+  ) {
+    return false;
+  }
+
+  const id = typeof requestId === 'number' && requestId > 0 ? requestId : `close-${Date.now()}`;
+  const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method: 'session/close', params: { sessionId } })}\n`;
+
+  return await new Promise((resolve) => {
+    let done = false;
+    let buffer = '';
+    let timer = null;
+
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      child.stdout?.off?.('data', onData);
+      child.off?.('close', onExit);
+      child.off?.('exit', onExit);
+      child.off?.('error', onExit);
+      resolve(ok);
+    };
+
+    const onExit = () => finish(false);
+    const onData = (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (parsed && parsed.id === id && !parsed.method) {
+          finish(!parsed.error);
+          return;
+        }
+      }
+    };
+
+    child.stdout?.on?.('data', onData);
+    child.on?.('close', onExit);
+    child.on?.('exit', onExit);
+    child.on?.('error', onExit);
+    timer = setTimeout(() => finish(false), effectiveTimeout);
+
+    try {
+      child.stdin.write(payload);
+    } catch {
+      finish(false);
+    }
+  });
+};

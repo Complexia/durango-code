@@ -42,6 +42,27 @@ export const deriveTitle = (prompt: string): string => {
   return t || 'New thread';
 };
 
+export const cleanThreadTitle = (raw: string): string =>
+  String(raw ?? '')
+    .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+    .trim()
+    .split(/[\n\r]/)[0]
+    .trim();
+
+export const shouldApplyNativeSessionTitle = (
+  currentTitle: string | undefined,
+  expectedTitle: string | undefined,
+  incomingTitle: string
+): string | null => {
+  const cleaned = cleanThreadTitle(incomingTitle);
+  if (!isPlausibleTitle(cleaned)) return null;
+  if (currentTitle === undefined) return null;
+  if (isDefaultTitle(currentTitle) || (expectedTitle !== undefined && currentTitle === expectedTitle)) {
+    return cleaned;
+  }
+  return null;
+};
+
 export const tryGenerateBetterTitle = async (
   threadId: string,
   prompt: string,
@@ -60,7 +81,7 @@ export const tryGenerateBetterTitle = async (
       projectPath,
     });
     if (title && typeof title === 'string') {
-      const cleaned = title.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim().split(/[\n\r]/)[0].trim();
+      const cleaned = cleanThreadTitle(title);
       if (isPlausibleTitle(cleaned) && getCurrentTitle(threadId) === expectedTitle) {
         update(threadId, { title: cleaned });
       }

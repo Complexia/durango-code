@@ -8169,6 +8169,9 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       // A Codex recovery may have rolled back the failed user turn while its
       // compaction is still active. Let the driver restore that prompt before
       // closing its app-server transport.
+      if (model.providerId === 'antigravity' && !persistentAntigravity) {
+        await acpDriver?.closeSession?.().catch(() => {});
+      }
       await acpDriver?.dispose?.();
       // Persistent Antigravity sessions stay warm across clean turns and own
       // their MCP bridge lease; error/stop/broken turns tear the process down.
@@ -8396,8 +8399,11 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     const finishDriverRun = () => {
       turnCompleted = true;
       if (!terminalEventTimer && !finalized) {
-        terminalEventTimer = setTimeout(() => {
+        terminalEventTimer = setTimeout(async () => {
           terminalEventTimer = null;
+          if (model.providerId === 'antigravity' && !persistentAntigravity) {
+            await acpDriver?.closeSession?.().catch(() => {});
+          }
           if (!persistentAntigravity) killAgentChild(child);
           finalizeRun(0);
         }, 400);
@@ -8475,6 +8481,21 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
                   threadId: input.threadId,
                   type: 'session-broken',
                   providerId: 'antigravity',
+                });
+              },
+              onSessionTitle: (title) => {
+                const cleaned = titleFromResponseText(title);
+                if (!cleaned) return;
+                // Cancel any redundant title-generation subprocess for this thread.
+                for (const generation of titleGenerationsByThread.get(input.threadId) ?? []) {
+                  if (generation.kind === 'title') generation.controller.abort();
+                }
+                emitAgentEvent(event.sender, {
+                  runId,
+                  threadId: input.threadId,
+                  type: 'session-title',
+                  providerId: 'antigravity',
+                  title: cleaned,
                 });
               },
               onSlashCommands: (commands) => {
@@ -9878,7 +9899,7 @@ ipcMain.handle('agent:generateTitle', async (_event, input) => {
   const threadId = typeof input?.threadId === 'string' ? input.threadId : '';
   if (!threadId || !input?.prompt || !input?.modelId) return '';
   const controller = new AbortController();
-  const generation = { controller, promise: null };
+  const generation = { kind: 'title', controller, promise: null };
   let threadGenerations = titleGenerationsByThread.get(threadId);
   if (!threadGenerations) {
     threadGenerations = new Set();
@@ -9944,7 +9965,7 @@ ipcMain.handle('agent:explainApproval', async (_event, input) => {
   const cached = approvalExplanations.get(key);
   if (cached) return cached;
   const controller = new AbortController();
-  const generation = { controller, promise: null };
+  const generation = { kind: 'approval', controller, promise: null };
   let threadGenerations = titleGenerationsByThread.get(threadId);
   if (!threadGenerations) {
     threadGenerations = new Set();

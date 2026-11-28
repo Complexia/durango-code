@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
 import { loginShell } from './shell-env.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
+import { closeAntigravitySession } from './antigravity-protocol.js';
 
 // Dynamic ACP model & thinking-level discovery for Antigravity (`agy acp`).
 //
@@ -218,6 +219,7 @@ export const probeAntigravityModelsOverAcp = async ({
   let child = null;
   let capturedSessionId = null;
   let deadlineTimer = null;
+  let closeProbeSession = null;
 
   try {
     child = spawnProcess({ cwd: tempCwd });
@@ -286,6 +288,10 @@ export const probeAntigravityModelsOverAcp = async ({
     const session = await rpc('session/new', { cwd: tempCwd, mcpServers: [] });
     if (session.error || typeof session.result?.sessionId !== 'string') return [];
     capturedSessionId = session.result.sessionId;
+    closeProbeSession = () =>
+      closed
+        ? Promise.resolve(false)
+        : closeAntigravitySession({ sessionId: capturedSessionId, request: rpc });
 
     const sessionSetup = session.result;
     const modelSelect = extractAntigravityModelSelectConfig(sessionSetup.configOptions);
@@ -324,6 +330,9 @@ export const probeAntigravityModelsOverAcp = async ({
     return [];
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer);
+    if (closeProbeSession) {
+      await closeProbeSession().catch(() => {});
+    }
     if (child) {
       await Promise.resolve(terminateProcess(child)).catch(() => {});
     }

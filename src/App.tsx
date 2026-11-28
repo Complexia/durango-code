@@ -261,6 +261,7 @@ import {
   getGoalTitleSeed,
   isDefaultTitle,
   isPlausibleTitle,
+  shouldApplyNativeSessionTitle,
   tryGenerateBetterTitle,
 } from './app/titles';
 import type { SidebarFooterProps } from './app/SidebarFooter';
@@ -1247,6 +1248,15 @@ const App: React.FC = () => {
   const threadMenuRef = useRef<HTMLDivElement>(null);
   const goalMenuRef = useRef<HTMLDivElement>(null);
   const runOutputMessages = useRef(new Map<string, { threadId: string; messageId: string }>());
+  // Tracks auto-seeded first-turn titles waiting on a provider-native title
+  // (e.g. Antigravity ACP `session_info_update`) so we never cold-spawn a
+  // redundant title subprocess when the provider names the session itself.
+  const pendingNativeTitles = useRef(
+    new Map<
+      string,
+      { expectedTitle: string; titleSeed: string; workingDir: string; deferFallback: boolean }
+    >()
+  );
   // Threads whose next turn starts from a queued answer to the agent's own
   // request: that turn's run continues the agent's work (Message.continuation).
   const continuationTurnsRef = useRef(new Set<string>());
@@ -5085,6 +5095,21 @@ const App: React.FC = () => {
       if (event.type === 'session' && event.sessionId && event.providerId) {
         setThreadAgentSession(tracked.threadId, event.providerId as ProviderId, event.sessionId);
       }
+      if (event.type === 'session-title' && event.title) {
+        const pendingTitle = pendingNativeTitles.current.get(tracked.threadId);
+        const currentTitle = useOrionStore
+          .getState()
+          .threads.find((candidate) => candidate.id === tracked.threadId)?.title;
+        const nextTitle = shouldApplyNativeSessionTitle(
+          currentTitle,
+          pendingTitle?.expectedTitle,
+          event.title
+        );
+        pendingNativeTitles.current.delete(tracked.threadId);
+        if (nextTitle) {
+          updateThread(tracked.threadId, { title: nextTitle });
+        }
+      }
       // The provider's native session can't continue (Antigravity's saved
       // thinking no longer validates): the next turn starts a fresh one and
       // carries this thread's conversation, as after an edit.
@@ -5195,6 +5220,24 @@ const App: React.FC = () => {
           pushLinkedTaskStatus(tracked.threadId, 'finished', finalResponse || undefined);
         }
         runOutputMessages.current.delete(event.runId);
+        const pendingTitle = pendingNativeTitles.current.get(tracked.threadId);
+        if (pendingTitle) {
+          pendingNativeTitles.current.delete(tracked.threadId);
+          const currentTitle = useOrionStore
+            .getState()
+            .threads.find((candidate) => candidate.id === tracked.threadId)?.title;
+          if (pendingTitle.deferFallback && currentTitle === pendingTitle.expectedTitle) {
+            void tryGenerateBetterTitle(
+              tracked.threadId,
+              pendingTitle.titleSeed,
+              resolveUtilityTurn(),
+              pendingTitle.workingDir,
+              updateThread,
+              pendingTitle.expectedTitle,
+              (id) => useOrionStore.getState().threads.find((candidate) => candidate.id === id)?.title
+            );
+          }
+        }
         // Awaited agents keep the run mapping so Stop/queue UI remains active.
         // Shell monitors use the intervention card's run id directly and do
         // not make the completed turn look active.
@@ -5230,6 +5273,7 @@ const App: React.FC = () => {
         updateThread(tracked.threadId, { status: 'error' });
         notifyThreadFinished(tracked.threadId, 'error');
         pushLinkedTaskStatus(tracked.threadId, 'error');
+        pendingNativeTitles.current.delete(tracked.threadId);
         runOutputMessages.current.delete(event.runId);
         clearActiveRun(event.runId);
       }
@@ -5275,6 +5319,7 @@ const App: React.FC = () => {
     flushChunkBuffers,
     notifyThreadFinished,
     pushLinkedTaskStatus,
+    resolveUtilityTurn,
     setThreadAgentSession,
     updateBtwExchange,
     updateThread,
@@ -6567,18 +6612,30 @@ const App: React.FC = () => {
         if (isPlausibleTitle(initialTitle)) {
           updateThread(threadId, { title: initialTitle });
         }
-        // Kick off async LLM refinement for a nicer title. The thread's own
-        // model may be a slow reasoning one (or Orion, which can't run a
-        // one-shot), so this goes through the text-generation model instead.
-        void tryGenerateBetterTitle(
-          threadId,
-          titleSeed,
-          resolveUtilityTurn(),
-          workingDir,
-          updateThread,
+        // Antigravity streams native thread titles via ACP `session_info_update`,
+        // so defer the separate utility-turn title subprocess until turn end
+        // (and skip it completely once a native title arrives).
+        const deferToNativeTitle = model.providerId === 'antigravity';
+        pendingNativeTitles.current.set(threadId, {
           expectedTitle,
-          getStoredThreadTitle
-        );
+          titleSeed,
+          workingDir,
+          deferFallback: deferToNativeTitle,
+        });
+        if (!deferToNativeTitle) {
+          // Kick off async LLM refinement for a nicer title. The thread's own
+          // model may be a slow reasoning one (or Orion, which can't run a
+          // one-shot), so this goes through the text-generation model instead.
+          void tryGenerateBetterTitle(
+            threadId,
+            titleSeed,
+            resolveUtilityTurn(),
+            workingDir,
+            updateThread,
+            expectedTitle,
+            getStoredThreadTitle
+          );
+        }
       }
 
       pinThreadToBottom(threadId);

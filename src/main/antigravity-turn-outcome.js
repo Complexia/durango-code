@@ -17,6 +17,8 @@ const PAYLOAD_BYTES = 16384;
 
 const API_ERROR = /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+const PREPAID_WALLET_EMPTY =
+  /\breason:[A-Z_]*PREPAID[A-Z_]*\b|prepaid\s+(?:balance\s+(?:is\s+)?insufficient|wallet\s+(?:is\s+)?empty|credits?\s+(?:are\s+)?(?:depleted|exhausted|insufficient))|insufficient\s+prepaid\s+(?:balance|credits?)|empty\s+prepaid\s+wallet/i;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
@@ -230,9 +232,17 @@ export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel
     const match = STATUS_ERROR.exec(value);
     return match ? [match[0], match[2], match[3], match[1]] : null;
   })();
+  if (PREPAID_WALLET_EMPTY.test(value)) {
+    return {
+      message:
+        "Your organization's Antigravity prepaid balance is insufficient. Contact your administrator to add funds.",
+      brokenSession: false,
+      retryable: false,
+    };
+  }
   if (stopReason === 'refusal' || QUOTA_EXHAUSTED.test(value)) {
     return {
-      message: `You have reached your Antigravity quota for this period.${resetSuffix(resetAtFrom(value, now))} Check Settings → Usage.`,
+      message: `You have reached your Antigravity quota for this period.${resetSuffix(resetAtFrom(value, now))} Check \`/usage\` in \`agy\` or the Antigravity app.`,
       brokenSession: false,
       retryable: false,
     };

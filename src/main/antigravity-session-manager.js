@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
 import { loginShell, shellQuote } from './shell-env.js';
+import { ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS, closeAntigravitySession } from './antigravity-protocol.js';
 
 // Persistent per-thread `agy acp` process pool.
 //
@@ -34,6 +35,7 @@ export const createAntigravitySessionManager = ({
   terminateProcess = killAgentChild,
   idleTimeoutMs = ANTIGRAVITY_SESSION_IDLE_MS,
   maxIdleSessions = MAX_IDLE_ANTIGRAVITY_SESSIONS,
+  sessionCloseTimeoutMs = ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS,
 } = {}) => {
   /** @type {Map<string, any>} */
   const sessions = new Map();
@@ -53,11 +55,20 @@ export const createAntigravitySessionManager = ({
 
   const destroyEntry = async (entry) => {
     if (!entry || entry.destroyed) return;
+    const aliveBeforeDestroy = isAlive(entry);
     entry.destroyed = true;
     clearIdleTimer(entry);
     clearExitTimer(entry);
     if (sessions.get(entry.threadId) === entry) {
       sessions.delete(entry.threadId);
+    }
+    if (aliveBeforeDestroy && entry.sessionId) {
+      await closeAntigravitySession({
+        child: entry.child,
+        sessionId: entry.sessionId,
+        requestId: entry.nextRequestId++,
+        timeoutMs: sessionCloseTimeoutMs,
+      });
     }
     const mcp = entry.orionMcp;
     entry.orionMcp = null;
