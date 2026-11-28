@@ -229,9 +229,12 @@ contextBridge.exposeInMainWorld('orion', {
     ipcRenderer.on('providers:updateProgress', listener);
     return () => ipcRenderer.removeListener('providers:updateProgress', listener);
   },
-  authenticateProvider: (providerId) => ipcRenderer.invoke('providers:authenticate', providerId),
+  authenticateProvider: (providerId, options) =>
+    ipcRenderer.invoke('providers:authenticate', options ? { providerId, ...options } : providerId),
   submitProviderAuthCode: (input) => ipcRenderer.invoke('providers:submitAuthCode', input),
   cancelProviderAuth: (providerId) => ipcRenderer.invoke('providers:cancelAuth', providerId),
+  logoutProvider: (providerId) => ipcRenderer.invoke('providers:logout', providerId),
+  getAntigravityInfo: (input) => ipcRenderer.invoke('providers:getAntigravityInfo', input),
   getFxConnections: () => ipcRenderer.invoke('fx:getConnections'),
   installFx: () => ipcRenderer.invoke('fx:install'),
   connectFx: (target) => ipcRenderer.invoke('fx:connect', target),

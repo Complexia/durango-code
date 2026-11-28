@@ -75,7 +75,7 @@ import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { spawnCodexServerProcess } from './main/codex-server-process.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
-import { commandForModel } from './main/command-for-model.js';
+import { antigravityEnvForOptions, commandForModel } from './main/command-for-model.js';
 import { durangoAgentEnv } from './main/durango-agent-env.js';
 import { validateAgentWorkspace } from './main/agent-run-preflight.js';
 import { captureGitChangeSnapshot, commandSucceeds, commitMessageForEntries, getCurrentGitBranch, getDetachedGitHead, getGitRoot, getGitStateForPath, getGitStatusMap, invalidateTreeGitStatusCache, readGitStatusEntries, summarizeChangedFiles, validateNewBranchName } from './main/git-utils.js';
@@ -84,6 +84,7 @@ import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } fr
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
 import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
+import { clearCachedAntigravityAcpInfo } from './main/antigravity-models-probe.js';
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from './main/antigravity-skills.js';
 import { createReasoningStream } from './main/reasoning-stream.js';
@@ -147,7 +148,7 @@ import {
   resolveLegacyAntigravityModelId,
 } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getNoProjectDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
-import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { checkCommandAvailable, execFileAsync, loginShell, runShellCommand, shellPathSyncPromise, shellQuote, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
@@ -1514,10 +1515,14 @@ app.whenReady().then(async () => {
     getAgentModels().catch(() => {})
   );
   // A sign-in changed in a terminal (another account, or signed out) shows up
-  // when the user comes back to the window: refresh that provider's models
-  // and status as if it had signed in here (providers:authenticated).
-  const providerSignInWatch = createProviderSignInWatch({
+  // when the user comes back to the window or edits a watched auth/config file:
+  // refresh that provider's models, plan tier and status as if it had signed in here.
+  providerSignInWatch = createProviderSignInWatch({
     onChange: (providerIds) => {
+      if (providerIds.includes('antigravity')) {
+        clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        void antigravitySessionManager.disposeAll();
+      }
       invalidateAgentModelsCache();
       clearProviderUsageLimitsCache(providerIds);
       getAgentModels({ fresh: true }).catch(() => {});
@@ -1525,8 +1530,9 @@ app.whenReady().then(async () => {
     },
   });
   void providerSignInWatch.check();
+  providerSignInWatch.start();
   app.on('browser-window-focus', () => {
-    void providerSignInWatch.check();
+    void providerSignInWatch?.check();
   });
 
   // Workspace sync (opt-in, off by default).
@@ -1954,11 +1960,15 @@ app.on('window-all-closed', () => {
   }
 });
 
+let providerSignInWatch = null;
+
 // Persistent claude sessions outlive individual turns; kill their CLI
 // processes (and any background subagents inside them) when Orion exits.
 const disposeForQuit = (reason = 'quit') => {
   appShutdownRequested = true;
   appShutdownReason ??= reason;
+  providerSignInWatch?.close?.();
+  providerSignInWatch = null;
   disposeAllClaudeSdkSessions();
   disposeAllTerminalSessions();
   disposeAllCodexGoalOps();
@@ -6340,8 +6350,10 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
   }
 });
 
-ipcMain.handle('providers:authenticate', async (event, providerId) => {
-  const { result, completion } = await authenticateProviderTool(providerId);
+ipcMain.handle('providers:authenticate', async (event, input) => {
+  const providerId = typeof input === 'string' ? input : input?.providerId;
+  const methodId = typeof input === 'object' && input && typeof input.methodId === 'string' ? input.methodId : undefined;
+  const { result, completion } = await authenticateProviderTool(providerId, { methodId });
   // Antigravity's sign-in waits for a code the user pastes from the page
   // this link lands on (submitAuthCode below).
   const safeAuthUrl = result?.url ? externalWebUrl(result.url) : null;
@@ -6353,6 +6365,10 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
       ? { ...result, url: safeAuthUrl ?? undefined }
       : result;
   if (result?.ok) {
+    if (providerId === 'antigravity') {
+      clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+      void antigravitySessionManager.disposeAll();
+    }
     invalidateAgentModelsCache();
     const sender = event.sender;
     const generation = (providerAuthenticationGenerations.get(providerId) ?? 0) + 1;
@@ -6361,6 +6377,10 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
       if (providerAuthenticationGenerations.get(providerId) !== generation) return;
       providerAuthenticationGenerations.delete(providerId);
       if (!authenticated) return;
+      if (providerId === 'antigravity') {
+        clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        void antigravitySessionManager.disposeAll();
+      }
       invalidateAgentModelsCache();
       if (!sender.isDestroyed()) {
         sender.send('providers:authenticated', { providerId });
@@ -6373,13 +6393,39 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
 ipcMain.handle('providers:submitAuthCode', async (_event, input) => {
   if (input?.providerId !== 'antigravity') return { ok: false, error: 'This provider takes no sign-in code.' };
   const result = await submitAntigravityLoginCode(input?.code);
-  if (result.ok) invalidateAgentModelsCache();
+  if (result.ok) {
+    clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+    void antigravitySessionManager.disposeAll();
+    invalidateAgentModelsCache();
+  }
   return result;
 });
 
 ipcMain.handle('providers:cancelAuth', (_event, providerId) =>
   providerId === 'antigravity' ? cancelAntigravityLogin() : { ok: true }
 );
+
+ipcMain.handle('providers:logout', async (_event, providerId) => {
+  const result = await logoutProviderTool(providerId);
+  if (result.ok && providerId === 'antigravity') {
+    clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+    void antigravitySessionManager.disposeAll();
+    invalidateAgentModelsCache();
+    getAgentModels({ fresh: true }).catch(() => {});
+    sendToAllWindows('providers:authenticated', { providerId: 'antigravity' });
+  }
+  return result;
+});
+
+ipcMain.handle('providers:getAntigravityInfo', async (_event, input) => {
+  const force = input?.force === true;
+  const info = await getAntigravityProviderInfo({ force });
+  if (force && info.tierChanged) {
+    invalidateAgentModelsCache();
+    getAgentModels({ fresh: true }).catch(() => {});
+  }
+  return info;
+});
 
 // fx connections (Settings → Providers → fx): subscription logins run fx's
 // own browser sign-in, detached like other provider logins.
@@ -7780,6 +7826,8 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
                 ? await codexMcpServers()
                 : [...orionMcps.servers, ...accountMcps],
           });
+    const antigravityEnv =
+      model.providerId === 'antigravity' ? antigravityEnvForOptions(runtimeInput.providerOptions) : {};
     let antigravityLease = usePersistentAntigravity
       ? await antigravitySessionManager.acquire({
           threadId: input.threadId,
@@ -7794,11 +7842,15 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             ...process.env,
             FORCE_COLOR: '0',
             NO_COLOR: '1',
+            ...antigravityEnv,
             ...runAgentEnv,
           }),
-          // A warm process keeps its environment: a new model needs a new one
-          // so DURANGO_MODEL stays right.
-          envKey: runAgentEnv.DURANGO_MODEL ?? '',
+          // A warm process keeps its environment: a new model or auto-compact
+          // override needs a new one so the env stays right.
+          envKey: JSON.stringify([
+            runAgentEnv.DURANGO_MODEL ?? '',
+            antigravityEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '',
+          ]),
           mcpKey: JSON.stringify({
             servers: [...orionMcps.servers, ...accountMcps],
             projectId: typeof input.projectId === 'string' ? input.projectId : null,
@@ -7934,6 +7986,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             ...(openCodeConfig ? { OPENCODE_CONFIG_CONTENT: openCodeConfig } : {}),
             ...(museConfigRoot ? { XDG_CONFIG_HOME: museConfigRoot } : {}),
             ...(fxLaunch ? fxLaunch.env : {}),
+            ...antigravityEnv,
             // A per-run process; the shared Codex app-server gets these as
             // per-thread config instead (codexAgentEnvConfig).
             ...(useCodexAppServer ? {} : runAgentEnv),

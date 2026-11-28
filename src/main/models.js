@@ -253,7 +253,11 @@ export const parseAntigravityEffortVariant = (slug, label) => {
   return { baseSlug, baseLabel, effort };
 };
 
-export const antigravityFavoriteModelSlugs = new Set(['gemini-4-neon', 'gemini-3.8-flash']);
+export const antigravityFavoriteModelSlugs = new Set([
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
+  'gemini-pro-orchestrator-neon',
+]);
 
 export const groupAntigravityModelRows = (rows) => {
   const entries = [];
@@ -339,15 +343,80 @@ export const resolveLegacyAntigravityModelId = (models, modelId) => {
   return { model, effort };
 };
 
-const antigravityFallbackRows = [
-  ['gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)'],
-  ['gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)'],
-  ['gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)'],
-  ['claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)'],
-  ['claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)'],
-  ['gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)'],
+// Current live Antigravity lineup (agy 1.5.19), replacing the Nov 30, 2026
+// deprecated models (gemini-4-argon, gemini-3.8-flash, gpt-oss-120b, Claude 4.6).
+export const antigravityFallbackModels = [
+  {
+    id: 'antigravity:gemini-4-neon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Neon',
+    slug: 'gemini-4-neon',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘1',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:gemini-4-hydrogen',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Hydrogen',
+    slug: 'gemini-4-hydrogen',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘2',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:gemini-4-carbon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Carbon',
+    slug: 'gemini-4-carbon',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'medium',
+    shortcut: '⌘3',
+    favorite: false,
+  },
+  {
+    id: 'antigravity:gemini-pro-orchestrator-neon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Orchestrator (Neon)',
+    slug: 'gemini-pro-orchestrator-neon',
+    command: 'agy',
+    shortcut: '⌘4',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:claude-sonnet-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Sonnet 5.5',
+    slug: 'claude-sonnet-5-5',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘5',
+    favorite: false,
+  },
+  {
+    id: 'antigravity:claude-opus-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Opus 5.5',
+    slug: 'claude-opus-5-5',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘6',
+    favorite: false,
+  },
 ];
-export const antigravityFallbackModels = groupAntigravityModelRows(antigravityFallbackRows);
 
 // Kimi Code's managed models (K3.1 Pro shipped 2026-10-23), in the order
 // listKimiModels pins them; the live list (including any user-added

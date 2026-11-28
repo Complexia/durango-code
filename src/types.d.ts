@@ -1573,6 +1573,17 @@ type OrionCodexBrowserIntegrationStatus = {
             label: string;
             detail?: string;
           };
+          planTier?: {
+            name: string;
+            id?: string | null;
+            upgradeUri?: string | null;
+          } | null;
+          authMethods?: Array<{
+            id: string;
+            name: string;
+            description?: string;
+          }>;
+          supportsLogout?: boolean;
           error?: string;
         }>;
       }>;
@@ -1596,6 +1607,17 @@ type OrionCodexBrowserIntegrationStatus = {
             label: string;
             detail?: string;
           };
+          planTier?: {
+            name: string;
+            id?: string | null;
+            upgradeUri?: string | null;
+          } | null;
+          authMethods?: Array<{
+            id: string;
+            name: string;
+            description?: string;
+          }>;
+          supportsLogout?: boolean;
           error?: string;
         }>;
       }>;
@@ -1636,6 +1658,17 @@ type OrionCodexBrowserIntegrationStatus = {
               label: string;
               detail?: string;
             };
+            planTier?: {
+              name: string;
+              id?: string | null;
+              upgradeUri?: string | null;
+            } | null;
+            authMethods?: Array<{
+              id: string;
+              name: string;
+              description?: string;
+            }>;
+            supportsLogout?: boolean;
             error?: string;
           }>;
         };
@@ -1648,9 +1681,13 @@ type OrionCodexBrowserIntegrationStatus = {
       onProviderUpdateProgress: (
         callback: (event: ProviderUpdateProgress) => void
       ) => () => void;
-      authenticateProvider: (providerId: string) => Promise<{
+      authenticateProvider: (
+        providerId: string,
+        options?: { methodId?: string }
+      ) => Promise<{
         ok: boolean;
         error?: string;
+        methodId?: string;
         /** The sign-in finishes on a page showing a code to paste back (Antigravity). */
         codeRequired?: boolean;
         url?: string;
@@ -1660,6 +1697,25 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       cancelProviderAuth?: (providerId: string) => Promise<{ ok: boolean }>;
+      logoutProvider?: (providerId: string) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
+      getAntigravityInfo?: (input?: { force?: boolean }) => Promise<{
+        installed: boolean;
+        planTier: {
+          name: string;
+          id?: string | null;
+          upgradeUri?: string | null;
+        } | null;
+        authMethods: Array<{
+          id: string;
+          name: string;
+          description?: string;
+        }>;
+        supportsLogout: boolean;
+        tierChanged?: boolean;
+      }>;
       onProviderAuthenticated: (
         callback: (event: { providerId: string }) => void
       ) => () => void;
@@ -1819,6 +1875,10 @@ type OrionCodexBrowserIntegrationStatus = {
           browserAutoConnect?: boolean;
           browserUseMode?: 'disabled' | 'builtin' | 'extension' | 'mcp';
           browser?: 'builtin' | 'chrome' | 'off';
+          antigravitySandbox?: boolean;
+          antigravityAgent?: string;
+          antigravityAdditionalDirectories?: string[];
+          antigravityAutoCompactOverride?: number | null;
           extraArgs?: string;
         };
         /** Set when the thread runs the Orion pseudo-model: the roles it may delegate to. */

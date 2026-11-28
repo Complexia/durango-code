@@ -4121,16 +4121,20 @@ const App: React.FC = () => {
   } | null>(null);
 
   const handleAuthenticateProvider = useCallback(
-    async (providerId: string) => {
+    async (providerId: string, methodId?: string) => {
       if (!window.orion?.authenticateProvider || authenticatingProviderId) return;
 
       setAuthenticatingProviderId(providerId);
       try {
-        const result = await window.orion.authenticateProvider(providerId);
+        const result = await window.orion.authenticateProvider(
+          providerId,
+          methodId ? { methodId } : undefined
+        );
         if (result.ok && result.codeRequired && result.url) {
           setProviderAuthCodePrompt({ providerId, url: result.url });
         } else if (result.ok) {
-          toast.info('Authentication started');
+          if (methodId) toast.success('Signed in');
+          else toast.info('Authentication started');
         } else {
           toast.error(result.error ?? 'Could not start authentication');
         }

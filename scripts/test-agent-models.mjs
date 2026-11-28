@@ -8,6 +8,7 @@ import path from 'node:path';
 import {
   agentModels,
   antigravityFallbackModels,
+  antigravityFavoriteModelSlugs,
   antigravityReasoningEffortForModel,
   antigravityWireModelId,
   claudeModelsFromCatalog,
@@ -696,9 +697,13 @@ assert.deepEqual(
   await rm(dir, { recursive: true, force: true });
 }
 
-// Antigravity: flat `<model>-<effort>` rows group into one model with
-// `reasoningEfforts`, singletons stay ungrouped, and legacy flat ids still
-// resolve to their grouped model + effort.
+// Antigravity: current live fallback lineup (no Nov 30, 2026 deprecated models),
+// updated favorites, flat `<model>-<effort>` grouping, and legacy flat id resolution.
+assert.deepEqual(
+  [...antigravityFavoriteModelSlugs],
+  ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator-neon'],
+  'Antigravity favorites should highlight Gemini 4 Neon, Gemini 4 Hydrogen, and Orchestrator (Neon)'
+);
 assert.deepEqual(
   antigravityFallbackModels.map(({ id, label, reasoningEfforts, defaultReasoningEffort, shortcut, favorite }) => ({
     id,
@@ -710,40 +715,69 @@ assert.deepEqual(
   })),
   [
     {
-      id: 'antigravity:gemini-3.8-flash',
-      label: 'Gemini 3.8 Flash',
-      reasoningEfforts: ['low', 'medium', 'high'],
+      id: 'antigravity:gemini-4-neon',
+      label: 'Gemini 4 Neon',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
       defaultReasoningEffort: 'high',
       shortcut: '⌘1',
       favorite: true,
     },
     {
-      id: 'antigravity:claude-sonnet-4-6',
-      label: 'Claude Sonnet 4.6 (Thinking)',
-      reasoningEfforts: undefined,
-      defaultReasoningEffort: undefined,
+      id: 'antigravity:gemini-4-hydrogen',
+      label: 'Gemini 4 Hydrogen',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high',
       shortcut: '⌘2',
-      favorite: false,
+      favorite: true,
     },
     {
-      id: 'antigravity:claude-opus-4-6-thinking',
-      label: 'Claude Opus 4.6 (Thinking)',
-      reasoningEfforts: undefined,
-      defaultReasoningEffort: undefined,
+      id: 'antigravity:gemini-4-carbon',
+      label: 'Gemini 4 Carbon',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'medium',
       shortcut: '⌘3',
       favorite: false,
     },
     {
-      id: 'antigravity:gpt-oss-120b-medium',
-      label: 'GPT-OSS 120B (Medium)',
+      id: 'antigravity:gemini-pro-orchestrator-neon',
+      label: 'Orchestrator (Neon)',
       reasoningEfforts: undefined,
       defaultReasoningEffort: undefined,
       shortcut: '⌘4',
+      favorite: true,
+    },
+    {
+      id: 'antigravity:claude-sonnet-5-5',
+      label: 'Claude Sonnet 5.5',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'high',
+      shortcut: '⌘5',
+      favorite: false,
+    },
+    {
+      id: 'antigravity:claude-opus-5-5',
+      label: 'Claude Opus 5.5',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'high',
+      shortcut: '⌘6',
       favorite: false,
     },
   ],
-  'the Antigravity fallback should group Gemini 3.8 Flash tiers and leave single-tier models ungrouped'
+  'the Antigravity fallback should carry the current live models without Nov 30 deprecated models'
 );
+for (const deprecated of [
+  'gemini-4-argon',
+  'gemini-3.8-flash',
+  'claude-sonnet-4-6',
+  'claude-opus-4-6-thinking',
+  'gpt-oss-120b-medium',
+]) {
+  assert.equal(
+    antigravityFallbackModels.some((model) => model.slug === deprecated),
+    false,
+    `Antigravity fallback must not include deprecated model ${deprecated}`
+  );
+}
 const parsedAntigravity = parseAntigravityModelsOutput(`
 Fetching available models...
 gemini-4-neon-high\tGemini 4 Neon (High)

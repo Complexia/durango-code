@@ -35,6 +35,12 @@ import {
   sanitizeAntigravityToolPayload,
 } from './antigravity-protocol.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
+import {
+  extractAntigravityAuthCapabilities,
+  extractAntigravityPlanTier,
+  setCachedAntigravityAuthInfo,
+  setCachedAntigravityPlanTier,
+} from './antigravity-models-probe.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId } from './models.js';
 
 // ---------------------------------------------------------------------------
@@ -1317,6 +1323,7 @@ export const createAntigravityAcpDriver = ({
       if (init.error) return fail(init.error);
       agentVersion = init.result?.agentInfo?.version ?? null;
       agentCapabilities = init.result?.agentCapabilities ?? {};
+      setCachedAntigravityAuthInfo(extractAntigravityAuthCapabilities(init.result));
       const versionError = antigravityVersionError(agentVersion);
       if (versionError) return fail(versionError);
       const unsupported = mcpServers.filter((server) => server?.type === 'http');
@@ -1417,6 +1424,11 @@ export const createAntigravityAcpDriver = ({
       if (sessionState) sessionState.availableModes = availableModes;
       if (Array.isArray(sessionSetupResult.configOptions)) {
         callbacks.onConfigOptions?.(sessionSetupResult.configOptions);
+      }
+      const planTier = extractAntigravityPlanTier(sessionSetupResult);
+      if (planTier) {
+        setCachedAntigravityPlanTier(planTier);
+        callbacks.onPlanTier?.(planTier);
       }
     }
     if (sessionState) sessionState.sessionId = sessionId;

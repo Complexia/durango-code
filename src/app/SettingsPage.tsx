@@ -60,6 +60,7 @@ import { InstructionsSetting } from './InstructionsSetting';
 import { RoleModelPicker } from './RoleModelPicker';
 import { resolveOrionMainDriverModel } from './orionDriver';
 import { BuiltinBrowserSettings } from './BrowserSettings';
+import { AntigravityProviderPanel } from './AntigravityProviderPanel';
 import { FxConnectionsPanel } from './FxConnectionsPanel';
 import { DurangoDispatchSettings } from './DurangoDispatchSettings';
 import { DurangoDeployWatcherSetting } from './DurangoDeployWatcherSetting';
@@ -75,6 +76,8 @@ import RemoteControlSettings from './RemoteControlSettings';
 const UsageSettings = React.lazy(() => import('./UsageSettings'));
 import { orchestrationRoleMeta } from './promptContext';
 import type {
+  AntigravityAuthMethod,
+  AntigravityPlanTier,
   AppUpdateState,
   OrionAccountState,
   ProviderUpdateItem,
@@ -193,7 +196,7 @@ export type SettingsPageProps = {
   handleOpenChromeDebugSetup: () => Promise<void>;
   handleStartAccountAuth: () => Promise<void>;
   handleSignOutAccount: () => Promise<void>;
-  handleAuthenticateProvider: (providerId: string) => Promise<void>;
+  handleAuthenticateProvider: (providerId: string, methodId?: string) => Promise<void>;
   formatCheckedTime: (iso: string) => string;
   formatBytes: (bytes: number | null | undefined) => string;
 };
@@ -324,6 +327,35 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
   // in its setup card.
   const [fxInstallOnOpen, setFxInstallOnOpen] = React.useState(false);
   const clearFxInstallOnOpen = React.useCallback(() => setFxInstallOnOpen(false), []);
+  // Live Antigravity ACP metadata (plan tier + advertised authMethods / logout)
+  // refreshed whenever the user opens Settings → Providers or finishes auth.
+  const [antigravityInfo, setAntigravityInfo] = React.useState<{
+    planTier: AntigravityPlanTier | null;
+    authMethods: AntigravityAuthMethod[];
+    supportsLogout: boolean;
+  } | null>(null);
+  React.useEffect(() => {
+    if (settingsTab !== 'providers' || normalizedProviderSettings.antigravity?.enabled === false) return undefined;
+    let cancelled = false;
+    const loadInfo = async (force: boolean) => {
+      const info = await window.orion?.getAntigravityInfo?.({ force }).catch(() => null);
+      if (!cancelled && info) {
+        setAntigravityInfo({
+          planTier: info.planTier ?? null,
+          authMethods: info.authMethods ?? [],
+          supportsLogout: Boolean(info.supportsLogout),
+        });
+      }
+    };
+    void loadInfo(true);
+    const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
+      if (event.providerId === 'antigravity') void loadInfo(true);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [settingsTab, normalizedProviderSettings.antigravity?.enabled]);
   const configuredCodexBrowserMode = providerSettings.codex?.options?.browserUseMode;
   // Mirrors codexBrowserUseMode (main/codex-config.js): no choice means the
   // built-in browser.
@@ -1161,6 +1193,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   const optionDefs = providerOptionDefs[provider.id] ?? [];
                   const optionsExpanded = !!expandedProviderOptions[provider.id];
                   const optionValues = providerSettings[provider.id as ProviderId]?.options ?? {};
+                  const antigravityPlanTier =
+                    provider.id === 'antigravity' && providerEnabled && status?.installed !== false && status?.auth?.authenticated !== false
+                      ? (antigravityInfo?.planTier ?? status?.planTier ?? null)
+                      : null;
 
                   return (
                     <div key={provider.id} className="provider-row-wrap">
@@ -1174,6 +1210,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                             <div className="provider-head">
                               <span className="provider-name">{provider.label}</span>
                               {version && <span className="provider-version">v{version}</span>}
+                              {antigravityPlanTier?.name && (
+                                <span className="usage-pill">{antigravityPlanTier.name}</span>
+                              )}
                               {hasUpdate && (
                                 <span className="provider-update-arrow" title="Update available">
                                   ↑
@@ -1259,6 +1298,20 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               onSignInToDurango={() => void handleStartAccountAuth()}
                               installOnOpen={fxInstallOnOpen}
                               onInstallStarted={clearFxInstallOnOpen}
+                            />
+                          )}
+                          {provider.id === 'antigravity' && (
+                            <AntigravityProviderPanel
+                              options={optionValues}
+                              setOptions={(patch) => setProviderOptions('antigravity', patch)}
+                              installed={status?.installed !== false}
+                              authenticated={authenticated}
+                              initialPlanTier={antigravityPlanTier}
+                              initialAuthMethods={antigravityInfo?.authMethods ?? status?.authMethods}
+                              initialSupportsLogout={antigravityInfo?.supportsLogout ?? status?.supportsLogout}
+                              authenticating={authenticatingProviderId === 'antigravity'}
+                              onAuthenticate={(methodId) => handleAuthenticateProvider('antigravity', methodId)}
+                              onRefreshStatus={refreshProviderUpdates}
                             />
                           )}
                           {optionDefs.map((option) => {

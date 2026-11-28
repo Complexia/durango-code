@@ -320,11 +320,15 @@ export const createAntigravitySessionManager = ({
     return true;
   };
 
-  const shutdown = async () => {
-    shuttingDown = true;
+  const disposeAll = async () => {
     const all = [...sessions.values()];
     sessions.clear();
     await Promise.all(all.map((entry) => destroyEntry(entry)));
+  };
+
+  const shutdown = async () => {
+    shuttingDown = true;
+    await disposeAll();
   };
 
   const snapshot = () => ({
@@ -340,6 +344,7 @@ export const createAntigravitySessionManager = ({
   return {
     acquire,
     disposeThread,
+    disposeAll,
     shutdown,
     snapshot,
   };

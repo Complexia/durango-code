@@ -5,6 +5,32 @@ import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
 import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
 import { browserModeFor } from './browser-tools.js';
 
+export const normalizeAntigravityAdditionalDirectories = (value) => {
+  const rawList = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(/\r?\n/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of rawList) {
+    const trimmed = typeof entry === 'string' ? entry.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+};
+
+export const antigravityEnvForOptions = (options) => {
+  if (!options || typeof options !== 'object') return {};
+  const raw = options.antigravityAutoCompactOverride;
+  if (raw === null || raw === undefined || raw === '') return {};
+  const parsed = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return {};
+  return { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(parsed) };
+};
+
 export const commandForModel = (model, input) => {
   const prompt =
     model.providerId === 'claude' && input.claudeReasoningEffort === 'ultrathink'
@@ -309,12 +335,19 @@ export const commandForModel = (model, input) => {
     // agy always speaks ACP (`agy acp`): the prompt, cwd, session resume
     // (session/resume / session/load), model (session/set_model) and permission
     // mode (`auto` or `default`) travel over the dialog, and every approval is
-    // answered by the driver's access-mode policy. Flags such as --add-dir
-    // follow the subcommand. Full access also skips agy's own approvals: its
-    // subagents' requests never reach ACP, so without this a child stalls on
-    // its first command.
+    // answered by the driver's access-mode policy. Documented `agy acp` flags
+    // (--sandbox, --agent, repeatable --add-dir, plus extraArgs) follow the
+    // subcommand. Full access also skips agy's own approvals: its subagents'
+    // requests never reach ACP, so without this a child stalls on its first
+    // command.
     const skipArgs = accessMode === 'full-access' ? ['--dangerously-skip-permissions'] : [];
-    return ['agy', 'acp', ...skipArgs, ...extraArgs];
+    const sandboxArgs = options.antigravitySandbox === true ? ['--sandbox'] : [];
+    const agentName = typeof options.antigravityAgent === 'string' ? options.antigravityAgent.trim() : '';
+    const agentArgs = agentName ? ['--agent', agentName] : [];
+    const addDirArgs = normalizeAntigravityAdditionalDirectories(
+      options.antigravityAdditionalDirectories
+    ).flatMap((dir) => ['--add-dir', dir]);
+    return ['agy', 'acp', ...skipArgs, ...sandboxArgs, ...agentArgs, ...addDirArgs, ...extraArgs];
   }
 
   if (model.providerId === 'fx') {

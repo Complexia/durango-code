@@ -1234,6 +1234,14 @@ export type ProviderRuntimeOptions = {
   fxDurangoInference?: boolean;
   /** fx: billed provider tried first when no subscription serves the model */
   fxBilledProvider?: 'durango' | 'gateway';
+  /** antigravity: run `agy acp` with `--sandbox` */
+  antigravitySandbox?: boolean;
+  /** antigravity: named agent passed via `--agent <name>` */
+  antigravityAgent?: string;
+  /** antigravity: extra directories passed via repeatable `--add-dir <dir>` */
+  antigravityAdditionalDirectories?: string[];
+  /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` */
+  antigravityAutoCompactOverride?: number | null;
   /** any provider: extra CLI flags appended to every run */
   extraArgs?: string;
 };

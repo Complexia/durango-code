@@ -23,6 +23,8 @@ import {
 } from '../src/main/models.js';
 import {
   buildAntigravityModelsFromAcpProbe,
+  clearCachedAntigravityAcpInfo,
+  getCachedAntigravityAcpInfo,
   probeAntigravityModelsOverAcp,
 } from '../src/main/antigravity-models-probe.js';
 import {
@@ -30,7 +32,11 @@ import {
   sweepOrphanAntigravityTempSessions,
 } from '../src/main/antigravity-session-files.js';
 import { parseAntigravityLoginUrl, parseAntigravityModelRows } from '../src/main/provider-updates.js';
-import { commandForModel } from '../src/main/command-for-model.js';
+import {
+  antigravityEnvForOptions,
+  commandForModel,
+  normalizeAntigravityAdditionalDirectories,
+} from '../src/main/command-for-model.js';
 import { createProviderSignInWatch } from '../src/main/provider-sign-in-watch.js';
 import { antigravityVersionError } from '../src/main/antigravity-driver.js';
 import { antigravityFailureFromErrorText } from '../src/main/antigravity-turn-outcome.js';
@@ -118,7 +124,7 @@ await check('finds the Google sign-in link', () => {
 await check('command and labels', () => {
   assert.deepEqual(
     commandForModel(
-      { providerId: 'antigravity', slug: 'gemini-3.8-flash-low' },
+      { providerId: 'antigravity', slug: 'gemini-4-neon' },
       { prompt: 'x', projectPath: '/tmp', accessMode: 'workspace-write', providerOptions: { extraArgs: '--add-dir /a' } }
     ),
     ['agy', 'acp', '--add-dir', '/a']
@@ -127,6 +133,47 @@ await check('command and labels', () => {
     commandForModel({ providerId: 'antigravity', slug: 'x' }, { prompt: 'x', projectPath: '/tmp', accessMode: 'full-access' }),
     ['agy', 'acp', '--dangerously-skip-permissions']
   );
+  assert.deepEqual(
+    commandForModel(
+      { providerId: 'antigravity', slug: 'gemini-4-neon' },
+      {
+        prompt: 'x',
+        projectPath: '/tmp',
+        accessMode: 'workspace-write',
+        providerOptions: {
+          antigravitySandbox: true,
+          antigravityAgent: '  reviewer  ',
+          antigravityAdditionalDirectories: ['/dir/one', '/dir/two', '/dir/one', '   '],
+          extraArgs: '--disable-telemetry',
+        },
+      }
+    ),
+    [
+      'agy',
+      'acp',
+      '--sandbox',
+      '--agent',
+      'reviewer',
+      '--add-dir',
+      '/dir/one',
+      '--add-dir',
+      '/dir/two',
+      '--disable-telemetry',
+    ]
+  );
+  assert.deepEqual(
+    normalizeAntigravityAdditionalDirectories('/a\n\n /b \n/a'),
+    ['/a', '/b']
+  );
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 0.75 }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '0.75',
+  });
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: '120000' }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '120000',
+  });
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: null }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 0 }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: -5 }), {});
   assert.equal(antigravityToolLabel('run_command'), 'Command');
   assert.equal(antigravityToolLabel('mcp_orion_read_thread'), 'orion · read thread');
 });
@@ -1088,7 +1135,18 @@ await check('ACP model probe: discovers per-model thought_level options and clea
           const msg = JSON.parse(line);
           queueMicrotask(() => {
             if (msg.method === 'initialize') {
-              child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { version: '1.5.15' } } })}\n`);
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    agentInfo: { version: '1.5.19' },
+                    agentCapabilities: { auth: { logout: {} } },
+                    authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+                  },
+                })}\n`
+              );
             } else if (msg.method === 'session/new') {
               child.stdout.emit(
                 'data',
@@ -1098,6 +1156,11 @@ await check('ACP model probe: discovers per-model thought_level options and clea
                   result: {
                     sessionId: 'probe-sess-1',
                     configOptions: makeConfig('gemini-4-neon', ['low', 'medium', 'high', 'xhigh'], 'high'),
+                    _meta: {
+                      antigravity: {
+                        tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' },
+                      },
+                    },
                   },
                 })}\n`
               );
@@ -1135,6 +1198,11 @@ await check('ACP model probe: discovers per-model thought_level options and clea
   assert.equal(terminated, 1);
   assert.equal(removed.length, 1);
   assert.equal(removed[0].sessionId, 'probe-sess-1');
+  const cachedInfo = getCachedAntigravityAcpInfo();
+  assert.deepEqual(cachedInfo.planTier, { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: null });
+  assert.equal(cachedInfo.supportsLogout, true);
+  assert.deepEqual(cachedInfo.authMethods.map((m) => m.id), ['oauth-personal']);
+  clearCachedAntigravityAcpInfo();
 
   // Legacy fallback when configOptions lacks a model selector
   const legacy = buildAntigravityModelsFromAcpProbe(
@@ -1552,6 +1620,84 @@ const runTurn = ({ cwd, accessMode, promptText, resumeSessionId = null, answer =
     child.stderr.resume();
     driver.start();
   });
+
+await check('fake: driver captures _meta.antigravity.tier and auth capabilities', async () => {
+  clearCachedAntigravityAcpInfo();
+  const observedTiers = [];
+  const child = {
+    stdin: {
+      write: (line) => {
+        const msg = JSON.parse(line);
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                agentInfo: { version: '1.5.19' },
+                agentCapabilities: { auth: { logout: {} } },
+                authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+              },
+            });
+          } else if (msg.method === 'session/new') {
+            driver.handleMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'tier-session-1',
+                _meta: {
+                  antigravity: {
+                    tier: {
+                      name: 'Google AI Pro',
+                      id: 'g1-pro-tier',
+                      upgradeUri: 'https://one.google.com/ai',
+                    },
+                  },
+                },
+              },
+            });
+          } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+            driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        });
+        return true;
+      },
+    },
+  };
+  let driver;
+  await new Promise((resolve, reject) => {
+    driver = createAntigravityAcpDriver({
+      child,
+      cwd: '/tmp',
+      model: { providerId: 'antigravity', slug: 'gemini-4-neon' },
+      promptText: 'hi',
+      accessMode: 'full-access',
+      callbacks: {
+        onSessionId: () => {},
+        onReasoning: () => {},
+        onActivity: () => {},
+        onText: () => {},
+        onPlanTier: (tier) => observedTiers.push(tier),
+        onTurnEnd: () => resolve(),
+        onFatal: (message) => reject(new Error(message)),
+      },
+    });
+    void driver.start();
+  });
+  assert.deepEqual(observedTiers, [
+    { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri: 'https://one.google.com/ai' },
+  ]);
+  const cached = getCachedAntigravityAcpInfo();
+  assert.deepEqual(cached.planTier, {
+    name: 'Google AI Pro',
+    id: 'g1-pro-tier',
+    upgradeUri: 'https://one.google.com/ai',
+  });
+  assert.equal(cached.supportsLogout, true);
+  clearCachedAntigravityAcpInfo();
+});
 
 if (process.env.AGY_LIVE === '1') {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-driver-')));
