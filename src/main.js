@@ -84,7 +84,11 @@ import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } fr
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
 import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
-import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
+import {
+  cleanAntigravityConversations,
+  listAntigravityConversations,
+  sweepOrphanAntigravityTempSessions,
+} from './main/antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from './main/antigravity-skills.js';
 import { createReasoningStream } from './main/reasoning-stream.js';
 import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiStatsFromSessionDisk, watchKimiSubagentSpawns } from './main/kimi-driver.js';
@@ -10313,6 +10317,32 @@ ipcMain.handle('usage:liveLimits', async (_event, input) => {
     };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+// Antigravity conversation storage & cleanup (`agy conversations list` / `clean`).
+ipcMain.handle('antigravity:listConversations', async (_event, input) => {
+  try {
+    return await listAntigravityConversations({
+      limit: input?.limit,
+      sort: input?.sort,
+    });
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
+  try {
+    return await cleanAntigravityConversations({
+      dryRun: input?.dryRun !== false,
+      olderThan: input?.olderThan,
+      keepRecent: input?.keepRecent,
+      minSize: input?.minSize,
+      ids: Array.isArray(input?.ids) ? input.ids : undefined,
+    });
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }
 });
 

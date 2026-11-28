@@ -763,11 +763,11 @@ export type Thread = {
   /** Monotonic run-index offset bumped when a message edit truncates the transcript so `seq` never repeats. */
   botThreadTurnSeqBase?: number;
   /**
-   * Set on threads imported from a Claude Code or Codex session the user ran
-   * outside Orion. The session id doubles as the dedupe key for re-imports;
-   * agentSessionIds carries the same id so the next turn resumes it.
+   * Set on threads imported from a Claude Code, Codex, or Antigravity session
+   * the user ran outside Orion. The session id doubles as the dedupe key for
+   * re-imports; agentSessionIds carries the same id so the next turn resumes it.
    */
-  importedFrom?: { providerId: 'claude' | 'codex'; sessionId: string; importedAt: string };
+  importedFrom?: { providerId: 'claude' | 'codex' | 'antigravity'; sessionId: string; importedAt: string };
   /** Imported but not opened yet: the sidebar shows the source provider's icon until then. */
   importedUnseen?: boolean;
   /**

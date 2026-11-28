@@ -152,6 +152,8 @@ contextBridge.exposeInMainWorld('orion', {
   listDevServers: (input) => ipcRenderer.invoke('devServers:list', input),
   usageReport: (input) => ipcRenderer.invoke('usage:report', input),
   usageLiveLimits: (input) => ipcRenderer.invoke('usage:liveLimits', input),
+  listAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:listConversations', input),
+  cleanAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:cleanConversations', input),
   onUsageProgress: (callback) => {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('usage:progress', listener);

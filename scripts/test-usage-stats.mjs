@@ -191,6 +191,122 @@ const after = buildUsageReport(reopened.entries(), { range: '24h', links, now })
 assert.equal(after.providers.find((row) => row.id === 'claude').tokens.output, 7 * 50);
 assert.equal(reopened.entries().get(path.join(roots.claude, '-repo', 'sess-a.jsonl')).records.length, 4);
 
+// Antigravity incremental cache (BB3): unchanged transcripts are never re-opened,
+// while appended, modified-in-place, added (including nested subagents/ updates),
+// and deleted transcripts update totals accurately.
+const agyParentTranscript = path.join(roots.antigravity, agyParent, '.system_generated', 'logs', 'transcript.jsonl');
+const agyChildTranscript = path.join(roots.antigravity, agyChild, '.system_generated', 'logs', 'transcript.jsonl');
+const persistedCache = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+assert.equal(persistedCache.version, 2, 'cache uses schema version 2');
+assert.ok(persistedCache.antigravity?.sessions?.[agyParent]?.hasSubagentsDir, 'persists Antigravity subagent directory index');
+
+const openedPaths = [];
+const originalFsOpen = fs.open;
+fs.open = async function patchedOpen(targetPath, ...rest) {
+  openedPaths.push(String(targetPath));
+  return originalFsOpen.call(this, targetPath, ...rest);
+};
+try {
+  // 1. Clean cache hit on reopen: zero fs.open calls on unchanged transcripts.
+  const cachedStore = createUsageStore({ roots, cacheFile });
+  await cachedStore.scan({ force: true });
+  assert.equal(openedPaths.length, 0, 'unchanged transcripts are served from cache without opening files');
+  assert.equal(cachedStore.stats().parsedFiles, 0);
+  assert.ok(cachedStore.stats().cacheHits >= 2, 'reports cache hits for unchanged transcripts');
+  assert.ok(cachedStore.stats().antigravitySubagentCacheHits >= 1, 'reuses cached Antigravity subagent dir listing');
+
+  // 2. Append to Antigravity parent transcript: only parent transcript is opened and parsed.
+  await fs.appendFile(
+    agyParentTranscript,
+    jsonl([
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: at(1), model: 'gemini-4-neon-high', input_tokens: 500, cache_read_tokens: 2000, output_tokens: 60 },
+    ])
+  );
+  await cachedStore.scan({ force: true });
+  assert.deepEqual(openedPaths, [agyParentTranscript], 'only the modified Antigravity transcript is opened');
+  assert.equal(cachedStore.stats().parsedFiles, 1);
+  let agyReport = buildUsageReport(cachedStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity');
+  assert.equal(agyReport.tokens.input, 1000 + 500 + 400);
+  assert.equal(agyReport.tokens.output, 100 + 60 + 40);
+
+  // 3. In-place modification with identical byte size and newer mtimeMs: re-parsed accurately.
+  openedPaths.length = 0;
+  const modifiedLine = jsonl([
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(1.5), model: 'gemini-3.8-flash-low', input_tokens: 777, cache_read_tokens: 600, output_tokens: 55 },
+  ]);
+  const prevChildSize = (await fs.stat(agyChildTranscript)).size;
+  assert.equal(Buffer.byteLength(modifiedLine), prevChildSize, 'fixture keeps exact same byte length');
+  await fs.writeFile(agyChildTranscript, modifiedLine);
+  const futureTime = new Date(Date.now() + 5000);
+  await fs.utimes(agyChildTranscript, futureTime, futureTime);
+  await cachedStore.scan({ force: true });
+  assert.deepEqual(openedPaths, [agyChildTranscript], 'same-size mtime change triggers re-parse');
+  agyReport = buildUsageReport(cachedStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity');
+  assert.equal(agyReport.tokens.input, 1000 + 500 + 777);
+  assert.equal(agyReport.tokens.output, 100 + 60 + 55);
+
+  // 4. Add a new subagent inside existing parent's subagents/ subdir (without touching parent dir mtime).
+  openedPaths.length = 0;
+  const agyChild2 = 'agy-child-2';
+  const agyChild2Transcript = path.join(roots.antigravity, agyChild2, '.system_generated', 'logs', 'transcript.jsonl');
+  await fs.mkdir(path.dirname(agyChild2Transcript), { recursive: true });
+  await fs.writeFile(
+    agyChild2Transcript,
+    jsonl([
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(0.5), model: 'gemini-3.8-flash-low', input_tokens: 250, cache_read_tokens: 100, output_tokens: 25 },
+    ])
+  );
+  const subagentsDir = path.join(roots.antigravity, agyParent, '.system_generated', 'subagents');
+  await fs.writeFile(path.join(subagentsDir, `${agyChild2}.json`), JSON.stringify({ state: 'SUBAGENT_STATE_DONE' }));
+  // Bump subagents/ dir mtime explicitly to be immune to coarse filesystem timestamp resolution.
+  const subFuture = new Date(Date.now() + 10_000);
+  await fs.utimes(subagentsDir, subFuture, subFuture);
+
+  await cachedStore.scan({ force: true });
+  assert.deepEqual(openedPaths, [agyChild2Transcript], 'only the newly added subagent transcript is opened');
+  const withChild2Report = buildUsageReport(cachedStore.entries(), { range: '24h', links, now });
+  const agyWithChild2 = withChild2Report.providers.find((r) => r.id === 'antigravity');
+  assert.equal(agyWithChild2.sessions, 3);
+  assert.equal(agyWithChild2.tokens.output, 100 + 60 + 55 + 25);
+  assert.equal(cachedStore.entries().get(agyChild2Transcript).parentSessionId, agyParent, 'detects subagent added inside nested subagents/ dir');
+
+  // 5. Delete an Antigravity session: pruned from cache & totals drop accurately.
+  openedPaths.length = 0;
+  await fs.rm(path.join(roots.antigravity, agyChild2), { recursive: true, force: true });
+  await cachedStore.scan({ force: true });
+  assert.equal(openedPaths.length, 0, 'pruning deleted session does not re-read remaining transcripts');
+  assert.equal(cachedStore.stats().prunedFiles, 1);
+  assert.equal(cachedStore.entries().has(agyChild2Transcript), false);
+  const afterDelete = buildUsageReport(cachedStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity');
+  assert.equal(afterDelete.sessions, 2);
+  assert.equal(afterDelete.tokens.output, 100 + 60 + 55);
+  const prunedCacheDisk = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+  assert.equal(prunedCacheDisk.antigravity.sessions[agyChild2], undefined, 'deleted session pruned from persisted index');
+} finally {
+  fs.open = originalFsOpen;
+}
+
+// 6. Corrupt cache file & unwritable cache path fall back gracefully without throwing.
+const corruptCacheFile = path.join(root, 'corrupt-cache.json');
+await fs.writeFile(corruptCacheFile, '{not valid json');
+const corruptStore = createUsageStore({ roots, cacheFile: corruptCacheFile });
+await corruptStore.scan({ force: true });
+assert.equal(
+  buildUsageReport(corruptStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity').tokens.output,
+  100 + 60 + 55,
+  'corrupt cache falls back to full scan'
+);
+
+const blockerFile = path.join(root, 'not-a-dir');
+await fs.writeFile(blockerFile, 'x');
+const unwritableStore = createUsageStore({ roots, cacheFile: path.join(blockerFile, 'nested', 'cache.json') });
+await unwritableStore.scan({ force: true });
+assert.equal(
+  buildUsageReport(unwritableStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity').tokens.output,
+  100 + 60 + 55,
+  'unwritable cache path falls back to in-memory store'
+);
+
 // Claude limits from SDK rate_limit_event messages.
 configureUsageLimits(() => root);
 recordClaudeRateLimit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed_warning', rateLimitType: 'seven_day', utilization: 0.82, resetsAt: 1795649182 } }, now);

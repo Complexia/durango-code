@@ -131,7 +131,7 @@ import {
   type GrokReasoningEffort,
   type MuseReasoningEffort,
 } from './agentCatalog';
-import { ClaudeBrandIcon, CodexBrandIcon } from './providerIcons';
+import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon } from './providerIcons';
 import { removeBootSkeleton } from './app/bootSkeleton';
 
 // Reuses public/icon.png emitted next to index.html (avoids a duplicate PNG in app.asar).
@@ -800,11 +800,21 @@ const renderThreadStatusDot = (thread: Thread) => {
   if (thread.status === 'running') {
     return <span className="thread-working-dot" title="Working" />;
   }
-  // Imported from Claude Code / Codex and not opened yet: the source
+  // Imported from Claude Code / Codex / Antigravity and not opened yet: the source
   // provider's mark takes the unseen dot's place until the thread is opened.
   if (thread.importedUnseen && thread.importedFrom) {
-    const source = thread.importedFrom.providerId === 'claude' ? 'Claude Code' : 'Codex';
-    const Icon = thread.importedFrom.providerId === 'claude' ? ClaudeBrandIcon : CodexBrandIcon;
+    const source =
+      thread.importedFrom.providerId === 'claude'
+        ? 'Claude Code'
+        : thread.importedFrom.providerId === 'antigravity'
+          ? 'Antigravity'
+          : 'Codex';
+    const Icon =
+      thread.importedFrom.providerId === 'claude'
+        ? ClaudeBrandIcon
+        : thread.importedFrom.providerId === 'antigravity'
+          ? AntigravityBrandIcon
+          : CodexBrandIcon;
     return (
       <span
         className={`thread-import-badge ${thread.importedFrom.providerId}`}

@@ -3,6 +3,7 @@ import { Check, ChevronDown, Info, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from '../providerIcons';
+import { AntigravityStorageCard } from './AntigravityStorageCard';
 import type { LiveProviderLimits, LiveUsageLimits, UsageRange, UsageReport, UsageScanProgress, UsageSourceFilter } from '../types';
 
 // Settings → Usage: plan limits across every provider plus token usage and
@@ -1072,6 +1073,10 @@ const UsageSettings = React.memo(function UsageSettings() {
               ` No list price for ${report.unpricedModels.join(', ')}: ${formatUsageTokens(report.totals.unpricedTokens)} tokens are counted without a cost.`}
           </p>
         </div>
+      )}
+
+      {(provider === 'all' || provider === 'antigravity') && (
+        <AntigravityStorageCard onCleaned={() => void load(true)} />
       )}
     </div>
   );

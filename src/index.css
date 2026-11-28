@@ -3073,6 +3073,10 @@ body {
   color: var(--text-primary);
 }
 
+.thread-import-badge.antigravity {
+  color: var(--usage-antigravity, #4285f4);
+}
+
 .thread-import-badge svg {
   display: block;
 }
@@ -4177,6 +4181,12 @@ body {
 
 .session-import-logo.codex {
   color: var(--text-primary);
+  margin-left: -12px;
+  box-shadow: -3px 0 0 var(--bg-base);
+}
+
+.session-import-logo.antigravity {
+  color: var(--usage-antigravity, #4285f4);
   margin-left: -12px;
   box-shadow: -3px 0 0 var(--bg-base);
 }

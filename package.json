@@ -25,6 +25,7 @@
     "test:dev-servers": "node scripts/test-dev-servers.mjs",
     "test:usage-stats": "node --no-warnings scripts/test-usage-stats.mjs",
     "test:antigravity-driver": "node scripts/run-electron-test.mjs scripts/test-antigravity-driver.mjs",
+    "test:antigravity-session-files": "node --no-warnings scripts/test-antigravity-session-files.mjs",
     "test:antigravity-skills-and-limits": "node --no-warnings scripts/test-antigravity-skills-and-limits.mjs",
     "test:acp-prompt-blocks": "node --no-warnings scripts/test-acp-prompt-blocks.mjs",
     "test:mcp-http-bridge": "node scripts/run-electron-test.mjs scripts/test-mcp-http-bridge.mjs",

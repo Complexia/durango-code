@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { app } from 'electron';
 
-import { readImportableSessions, scanImportableSessions } from '../src/main/session-import.js';
+import {
+  listAntigravityAcpSessions,
+  readImportableSessions,
+  scanImportableSessions,
+} from '../src/main/session-import.js';
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-session-import-'));
 const originalProviderEnv = {
   CODEX_HOME: process.env.CODEX_HOME,
   CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+  ANTIGRAVITY_CLI_HOME: process.env.ANTIGRAVITY_CLI_HOME,
 };
 // Keep the default-root fixtures independent of the developer's environment.
 delete process.env.CODEX_HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
+delete process.env.ANTIGRAVITY_CLI_HOME;
 try {
   const project = path.join(home, 'work', 'my-app');
   await fs.mkdir(project, { recursive: true });
@@ -358,6 +366,247 @@ try {
         `${imageFormat}: rewinding the sole image turn leaves no importable conversation`);
     }
   }
+
+  // --- Antigravity ACP `session/list` + transcript import (BB5) --------------
+  const makeFakeAgySpawn = (handler) => {
+    const state = { requests: [], killed: false, argv: null };
+    const spawnFn = (_cmd, args) => {
+      state.argv = args;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {
+        state.killed = true;
+        child.stdout.end();
+        child.emit('close', 0);
+      };
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += String(chunk);
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const req = JSON.parse(line);
+          state.requests.push(req);
+          const reply = handler(req);
+          if (reply) {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, ...reply })}\n`);
+          }
+        }
+      });
+      return child;
+    };
+    return { spawnFn, state };
+  };
+
+  const agyProject2 = path.join(home, 'work', 'other-app');
+  await fs.mkdir(agyProject2, { recursive: true });
+  const agyTempWs = path.join(home, 'work', 'durango-agy-oneshot-abc123');
+  await fs.mkdir(agyTempWs, { recursive: true });
+
+  // 1. Multi-page `session/list` with pagination, clientInfo verification, and clean shutdown.
+  const pagedAgy = makeFakeAgySpawn((req) => {
+    if (req.method === 'initialize') {
+      return {
+        result: {
+          agentCapabilities: { sessionCapabilities: { list: {}, resume: {}, load: {} } },
+        },
+      };
+    }
+    if (req.method === 'session/list') {
+      if (!req.params?.cursor) {
+        return {
+          result: {
+            sessions: [
+              {
+                sessionId: 'agy-sess-1',
+                cwd: project,
+                title: 'Refactor auth middleware',
+                updatedAt: '2026-11-28T12:00:00Z',
+              },
+              {
+                sessionId: 'agy-sess-temp',
+                cwd: agyTempWs,
+                title: 'Temporary one-shot',
+                updatedAt: '2026-11-28T11:00:00Z',
+              },
+              {
+                sessionId: 'agy-sess-missing',
+                cwd: missingProject,
+                title: 'Deleted repo session',
+                updatedAt: '2026-11-28T10:00:00Z',
+              },
+            ],
+            nextCursor: 'page-2',
+          },
+        };
+      }
+      return {
+        result: {
+          sessions: [
+            {
+              sessionId: 'agy-sess-2',
+              cwd: agyProject2,
+              title: 'Resume-only Antigravity session',
+              updatedAt: '2026-11-27T09:00:00Z',
+            },
+            {
+              sessionId: 'agy-known',
+              cwd: project,
+              title: 'Already imported',
+              updatedAt: '2026-11-27T08:00:00Z',
+            },
+          ],
+        },
+      };
+    }
+    return { error: { code: -32601, message: 'Method not found' } };
+  });
+
+  const agyListed = await listAntigravityAcpSessions({ spawnFn: pagedAgy.spawnFn, command: 'agy' });
+  assert.equal(agyListed.ok, true);
+  assert.deepEqual(pagedAgy.state.argv, ['acp']);
+  assert.equal(pagedAgy.state.requests[0].params.clientInfo.name, 'durango-code', 'uses honest clientInfo');
+  assert.equal(pagedAgy.state.killed, true, 'terminates agy acp cleanly after listing');
+  assert.equal(agyListed.sessions.length, 5, 'collects both pages via nextCursor');
+
+  // 2. Graceful handling: auth error, unsupported capability, and missing binary.
+  const authFailAgy = makeFakeAgySpawn((req) =>
+    req.method === 'initialize'
+      ? { result: { agentCapabilities: { sessionCapabilities: { list: {} } } } }
+      : { error: { code: -32000, message: 'Unauthenticated: please sign in' } }
+  );
+  const authRes = await listAntigravityAcpSessions({ spawnFn: authFailAgy.spawnFn, command: 'agy' });
+  assert.equal(authRes.ok, false);
+  assert.equal(authRes.reason, 'not-signed-in');
+
+  const noCapAgy = makeFakeAgySpawn(() => ({ result: { agentCapabilities: {} } }));
+  const noCapRes = await listAntigravityAcpSessions({ spawnFn: noCapAgy.spawnFn, command: 'agy' });
+  assert.equal(noCapRes.ok, false);
+  assert.equal(noCapRes.reason, 'unsupported');
+
+  const enoentRes = await listAntigravityAcpSessions({
+    spawnFn: () => {
+      const err = new Error('spawn ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    },
+    command: 'agy',
+  });
+  assert.equal(enoentRes.ok, false);
+  assert.equal(enoentRes.reason, 'not-installed');
+
+  // 3. Scan with Antigravity filters excluded IDs, temp cwds, and missing directories; supports cwd matching.
+  const agyTranscriptPath = path.join(
+    home,
+    '.gemini',
+    'antigravity-cli',
+    'brain',
+    'agy-sess-1',
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  await writeFile(
+    agyTranscriptPath,
+    jsonl([
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-11-28T11:55:00Z',
+        content: '<USER_REQUEST>\nRefactor auth middleware\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-28T11:55:05Z',
+        model: 'gemini-4-neon-high',
+        thinking: 'Inspect auth files first.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls src/auth"', toolSummary: '"List auth files"' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        created_at: '2026-11-28T11:55:06Z',
+        content: 'auth.ts\nmiddleware.ts',
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-28T11:55:10Z',
+        model: 'gemini-4-neon-high',
+        content: 'Refactored the auth middleware cleanly.',
+      },
+    ])
+  );
+
+  const agyScan = await scanImportableSessions({
+    home,
+    excludeSessionIds: ['claude-known', 'agy-known'],
+    spawnAgy: pagedAgy.spawnFn,
+    agyCommand: 'agy',
+  });
+  const agySummaries = agyScan.sessions.filter((session) => session.providerId === 'antigravity');
+  assert.deepEqual(
+    agySummaries.map((session) => session.sessionId),
+    ['agy-sess-1', 'agy-sess-2'],
+    'filters out known sessions, Durango temp probe cwds, and missing directories'
+  );
+  assert.equal(agySummaries[0].title, 'Refactor auth middleware');
+  assert.equal(agySummaries[0].cwd, project);
+  assert.equal(agySummaries[0].filePath, agyTranscriptPath);
+
+  const agyCwdFiltered = await scanImportableSessions({
+    home,
+    cwd: agyProject2,
+    spawnAgy: pagedAgy.spawnFn,
+    agyCommand: 'agy',
+  });
+  assert.deepEqual(
+    agyCwdFiltered.sessions.map((session) => session.sessionId),
+    ['agy-sess-2'],
+    'cwd matching filters Antigravity sessions accurately'
+  );
+
+  // 4. Read Antigravity sessions: full transcript.jsonl, resume-only fallback, and path containment.
+  const [agyFull, agyResumeOnly, agyTraversal] = await readImportableSessions({
+    home,
+    sessions: [
+      agySummaries[0],
+      agySummaries[1],
+      {
+        providerId: 'antigravity',
+        sessionId: 'agy-sess-1',
+        filePath: path.join(home, 'elsewhere', 'transcript.jsonl'),
+        cwd: project,
+      },
+    ],
+  });
+  assert.equal(agyTraversal, null, 'paths outside Antigravity brain store are refused');
+
+  assert.equal(agyFull.providerId, 'antigravity');
+  assert.equal(agyFull.sessionId, 'agy-sess-1');
+  assert.equal(agyFull.model, 'gemini-4-neon-high');
+  assert.deepEqual(
+    agyFull.messages.map((message) => [message.role, message.content]),
+    [
+      ['user', 'Refactor auth middleware'],
+      ['agent', 'Refactored the auth middleware cleanly.'],
+    ]
+  );
+  assert.equal(agyFull.messages[1].modelId, 'antigravity:gemini-4-neon-high');
+  assert.equal(agyFull.messages[1].activities[0].type, 'thought');
+  assert.equal(agyFull.messages[1].activities[1].type, 'command');
+  assert.equal(agyFull.messages[1].activities[1].output, 'auth.ts\nmiddleware.ts');
+
+  assert.equal(agyResumeOnly.providerId, 'antigravity');
+  assert.equal(agyResumeOnly.sessionId, 'agy-sess-2');
+  assert.equal(agyResumeOnly.cwd, agyProject2);
+  assert.equal(agyResumeOnly.title, 'Resume-only Antigravity session');
+  assert.equal(agyResumeOnly.messages.length, 1, 'missing transcript.jsonl still yields a resume-ready thread');
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

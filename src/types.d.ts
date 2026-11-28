@@ -65,9 +65,9 @@ type ProviderUpdateProgress = {
   updatedAt: string;
 };
 
-/** A Claude Code / Codex session found on disk that Orion can import. */
+/** A Claude Code, Codex, or Antigravity session found locally that Orion can import. */
 export type ImportableSessionSummary = {
-  providerId: 'claude' | 'codex';
+  providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   filePath: string;
   cwd: string;
@@ -77,7 +77,7 @@ export type ImportableSessionSummary = {
 };
 
 export type ImportedSessionTranscript = {
-  providerId: 'claude' | 'codex';
+  providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   cwd: string;
   title: string;
@@ -86,6 +86,73 @@ export type ImportedSessionTranscript = {
   model: string | null;
   messages: import('./store').Message[];
 };
+
+export type AntigravityConversationItem = {
+  id: string;
+  sizeLabel: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  status: string;
+  title: string;
+};
+
+export type AntigravityConversationsListResult =
+  | {
+      ok: true;
+      supported: true;
+      version: string | null;
+      totalCount: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      shownCount: number;
+      conversations: AntigravityConversationItem[];
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'error';
+      version?: string | null;
+      error: string;
+    };
+
+export type AntigravityCleanMatchedItem = {
+  id: string;
+  sizeLabel: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  role: 'main' | 'subagent';
+  parentId: string | null;
+  title: string;
+};
+
+export type AntigravityConversationsCleanInput = {
+  dryRun?: boolean;
+  olderThan?: string;
+  keepRecent?: number;
+  minSize?: string;
+  ids?: string[];
+};
+
+export type AntigravityConversationsCleanResult =
+  | {
+      ok: true;
+      supported: true;
+      version: string | null;
+      dryRun: boolean;
+      matchedMain: number;
+      matchedSubagents: number;
+      totalMatched: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      items: AntigravityCleanMatchedItem[];
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'error';
+      version?: string | null;
+      error: string;
+    };
 
 export type DurangoCliStatus = {
   /** This build ships the durango-code CLI. */
@@ -1177,7 +1244,7 @@ type OrionCodexBrowserIntegrationStatus = {
       /** Blocking quit-time flush — see preload. */
       saveThreadsSync?: (value: import('./store').ThreadsPatch) => boolean;
       clearStore: () => Promise<boolean>;
-      /** Lists Claude Code / Codex sessions the user ran outside Orion. */
+      /** Lists Claude Code / Codex / Antigravity sessions the user ran outside Orion. */
       scanImportableSessions?: (input: {
         excludeSessionIds: string[];
       }) => Promise<
@@ -1186,7 +1253,10 @@ type OrionCodexBrowserIntegrationStatus = {
       >;
       /** Converts scanned sessions to transcripts; null entries could not be read. */
       readImportableSessions?: (input: {
-        sessions: Array<Pick<ImportableSessionSummary, 'providerId' | 'filePath'>>;
+        sessions: Array<
+          Pick<ImportableSessionSummary, 'providerId' | 'filePath'> &
+            Partial<Pick<ImportableSessionSummary, 'sessionId' | 'cwd' | 'title' | 'createdAt' | 'updatedAt'>>
+        >;
       }) => Promise<
         | { ok: true; sessions: Array<ImportedSessionTranscript | null> }
         | { ok: false; error: string }
@@ -1508,6 +1578,10 @@ type OrionCodexBrowserIntegrationStatus = {
       usageReport?: (input: UsageReportInput) => Promise<{ ok: true; report: UsageReport } | { ok: false; error: string }>;
       /** Plan limits read live from the providers (src/main/provider-usage-limits.js). */
       usageLiveLimits?: (input?: { force?: boolean; providers?: string[] }) => Promise<{ ok: true; limits: LiveUsageLimits } | { ok: false; error: string }>;
+      /** Antigravity conversation storage listing via `agy conversations list`. */
+      listAntigravityConversations?: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
+      /** Antigravity conversation cleanup (dry-run preview or explicit delete) via `agy conversations clean`. */
+      cleanAntigravityConversations?: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
       onUsageProgress?: (callback: (progress: UsageScanProgress) => void) => () => void;
       /** Opens a validated localhost HTTP URL for a listed dev-server port. */
       openDevServer?: (input: { port: number }) => Promise<{ ok: boolean; error?: string }>;

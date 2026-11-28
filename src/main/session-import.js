@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { antigravityToolLabel } from './antigravity-tool-labels.js';
+import {
+  DURANGO_ANTIGRAVITY_TEMP_PREFIXES,
+  isSafeAntigravitySessionId,
+} from './antigravity-session-files.js';
+import { resolveCommandPath } from './shell-env.js';
 import {
   activityFromCandidate,
   clampToolText,
@@ -12,14 +19,15 @@ import {
   summarizeToolInput,
 } from './stream-adapters.js';
 
-// Imports conversations the user had directly in Claude Code or Codex into
-// Orion threads. The thread keeps the provider's session id, so the next turn
-// resumes the original conversation instead of starting over.
+// Imports conversations the user had directly in Claude Code, Codex, or
+// Antigravity into Orion threads. The thread keeps the provider's session id,
+// so the next turn resumes the original conversation instead of starting over.
 //
 // Only sessions the user drove interactively are offered. Orion's own runs
 // (Claude Agent SDK / `claude -p`, codex app-server with originator "orion"),
-// `codex exec` one-shots, and provider subagents all write to the same stores
-// and would otherwise come back as duplicate or meaningless threads.
+// `codex exec` one-shots, Durango temp probe sessions, and provider subagents
+// all write to the same stores and would otherwise come back as duplicate or
+// meaningless threads.
 
 const SCAN_HEAD_BYTES = 256 * 1024;
 const SCAN_TAIL_BYTES = 64 * 1024;
@@ -27,12 +35,19 @@ const TITLE_MAX_CHARS = 80;
 // Imports can bring in hundreds of transcripts at once, and Orion keeps every
 // thread in memory, so tool rows keep less text than a live run's 4000.
 const IMPORT_TOOL_TEXT_LIMIT = 1500;
+const ANTIGRAVITY_LIST_TIMEOUT_MS = 10_000;
+const ANTIGRAVITY_LIST_MAX_PAGES = 20;
 
 const claudeProjectsRoot = (home) =>
   path.join(path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')), 'projects');
 const codexHome = (home) => path.resolve(process.env.CODEX_HOME || path.join(home, '.codex'));
 const codexSessionsRoot = (home) => path.join(codexHome(home), 'sessions');
 const codexSessionIndexPath = (home) => path.join(codexHome(home), 'session_index.jsonl');
+const antigravityHome = (home) =>
+  path.resolve(process.env.ANTIGRAVITY_CLI_HOME || path.join(home, '.gemini', 'antigravity-cli'));
+const antigravityBrainRoot = (home) => path.join(antigravityHome(home), 'brain');
+const antigravityTranscriptPath = (home, sessionId) =>
+  path.join(antigravityBrainRoot(home), sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 
 const parseJsonLines = (text) => {
   const values = [];
@@ -753,21 +768,413 @@ const convertCodexSession = async (filePath, names) => {
 };
 
 // ---------------------------------------------------------------------------
+// Antigravity (ACP `session/list` + local read-only `transcript.jsonl`)
+// ---------------------------------------------------------------------------
+
+const isAntigravityAuthError = (error) =>
+  error?.code === -32000 || /auth|sign.?in|log.?in|credential|unauthenticated/i.test(error?.message ?? '');
+
+const isDurangoTempCwd = (cwd) => {
+  if (typeof cwd !== 'string' || !cwd) return false;
+  const base = path.basename(cwd);
+  return DURANGO_ANTIGRAVITY_TEMP_PREFIXES.some((prefix) => base.startsWith(prefix));
+};
+
+const normalizePathForCompare = (value) => {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const resolved = path.resolve(value.trim());
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+/**
+ * Lists Antigravity conversations via ACP `session/list` over `agy acp`.
+ * Handles pagination (`nextCursor`), optional `cwd` filtering, clean shutdown,
+ * and graceful fallback when `agy` is missing, older, or not signed in.
+ */
+export const listAntigravityAcpSessions = async ({
+  cwd = null,
+  timeoutMs = ANTIGRAVITY_LIST_TIMEOUT_MS,
+  maxPages = ANTIGRAVITY_LIST_MAX_PAGES,
+  command = null,
+  spawnFn = spawn,
+  clientVersion = '0.0.0',
+} = {}) => {
+  const agyBin = command || (spawnFn === spawn ? await resolveCommandPath('agy') : 'agy');
+  if (!agyBin) {
+    return { ok: false, reason: 'not-installed', sessions: [] };
+  }
+
+  let child = null;
+  let timer = null;
+  const pending = new Map();
+  let nextId = 1;
+  let closed = false;
+
+  const failAll = (error) => {
+    for (const entry of pending.values()) {
+      entry.reject(error);
+    }
+    pending.clear();
+  };
+
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!child) return;
+    try {
+      child.stdin?.end();
+    } catch {}
+    try {
+      child.kill();
+    } catch {}
+  };
+
+  try {
+    child = spawnFn(agyBin, ['acp'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error?.code === 'ENOENT' ? 'not-installed' : 'error',
+      sessions: [],
+    };
+  }
+
+  let buffer = '';
+  child.stdout?.on('data', (chunk) => {
+    buffer += String(chunk);
+    let newlineIndex;
+    while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newlineIndex).trim();
+      buffer = buffer.slice(newlineIndex + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg && Object.prototype.hasOwnProperty.call(msg, 'id') && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          const err = new Error(msg.error.message || 'ACP request failed');
+          err.code = msg.error.code;
+          entry.reject(err);
+        } else {
+          entry.resolve(msg.result);
+        }
+      }
+    }
+  });
+  // Drain stderr so the child never blocks on a full pipe.
+  child.stderr?.on('data', () => {});
+  child.on('error', (error) => {
+    closed = true;
+    failAll(error);
+  });
+  child.on('close', () => {
+    closed = true;
+    failAll(new Error('Antigravity ACP process exited unexpectedly'));
+  });
+
+  const request = (method, params) =>
+    new Promise((resolve, reject) => {
+      if (closed || !child?.stdin) {
+        reject(new Error('Antigravity ACP connection closed'));
+        return;
+      }
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
+    });
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('Timed out listing Antigravity sessions');
+      err.code = 'ETIMEDOUT';
+      failAll(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  try {
+    const run = async () => {
+      const initResult = await request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'durango-code', version: clientVersion },
+      });
+      const caps = initResult?.agentCapabilities;
+      const canList = Boolean(caps?.sessionCapabilities?.list || caps?.session_capabilities?.list);
+      if (!canList) {
+        return { ok: false, reason: 'unsupported', sessions: [] };
+      }
+
+      const sessions = [];
+      const seenIds = new Set();
+      const seenCursors = new Set();
+      let cursor = null;
+
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+        const params = {};
+        if (typeof cwd === 'string' && cwd.trim()) params.cwd = cwd.trim();
+        if (cursor) params.cursor = cursor;
+        const page = await request('session/list', params);
+        const rawSessions = Array.isArray(page?.sessions) ? page.sessions : [];
+        for (const item of rawSessions) {
+          const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
+          if (!isSafeAntigravitySessionId(sessionId) || seenIds.has(sessionId)) continue;
+          seenIds.add(sessionId);
+          sessions.push({
+            sessionId,
+            cwd: typeof item?.cwd === 'string' ? item.cwd.trim() : '',
+            title: typeof item?.title === 'string' ? item.title.trim() : '',
+            createdAt: typeof item?.createdAt === 'string' ? item.createdAt.trim() : '',
+            updatedAt: typeof item?.updatedAt === 'string' ? item.updatedAt.trim() : '',
+          });
+        }
+        const nextCursor =
+          typeof page?.nextCursor === 'string' && page.nextCursor.trim()
+            ? page.nextCursor.trim()
+            : null;
+        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+
+      return { ok: true, sessions };
+    };
+
+    return await Promise.race([run(), timeoutPromise]);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: false, reason: 'not-installed', sessions: [] };
+    if (isAntigravityAuthError(error)) return { ok: false, reason: 'not-signed-in', sessions: [] };
+    return { ok: false, reason: error?.code === 'ETIMEDOUT' ? 'timeout' : 'error', sessions: [] };
+  } finally {
+    cleanup();
+  }
+};
+
+const unwrapAntigravityUserText = (raw) => {
+  if (typeof raw !== 'string') return '';
+  const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const text = (match ? match[1] : raw).trim();
+  return text;
+};
+
+const unquoteAntigravityArg = (value) => {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
+    } catch {}
+  }
+  return value;
+};
+
+const normalizeAntigravityToolArgs = (args) => {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const out = {};
+  for (const [key, value] of Object.entries(args)) {
+    out[key] = unquoteAntigravityArg(value);
+  }
+  return out;
+};
+
+const antigravityToolActivity = (call) => {
+  const name = typeof call?.name === 'string' ? call.name.trim() : '';
+  const args = normalizeAntigravityToolArgs(call?.args);
+  if (name === 'run_command') {
+    const command = args?.CommandLine ?? args?.command ?? args?.commandLine ?? '';
+    const summary = String(args?.toolSummary || command || 'Command');
+    return {
+      type: 'command',
+      kind: 'execute',
+      title: `Command - ${stringifySummary(summary, 80)}`,
+      detail: stringifySummary(command || summary),
+      input: formatToolInput(command || args),
+    };
+  }
+  const label = antigravityToolLabel(name);
+  const candidate = activityFromCandidate({ name: name || 'tool', input: args });
+  if (label && candidate) {
+    return {
+      ...candidate,
+      title: candidate.title || label,
+    };
+  }
+  return (
+    candidate ?? {
+      type: 'tool',
+      title: label || `Tool - ${name || 'tool'}`,
+      detail: summarizeToolInput(args),
+      input: formatToolInput(args),
+    }
+  );
+};
+
+const extractAntigravitySessionIdFromPath = (brainRoot, resolvedPath) => {
+  const relative = path.relative(brainRoot, resolvedPath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  const segments = relative.split(path.sep);
+  // <sessionId>/.system_generated/logs/transcript.jsonl
+  if (
+    segments.length !== 4 ||
+    segments[1] !== '.system_generated' ||
+    segments[2] !== 'logs' ||
+    segments[3] !== 'transcript.jsonl'
+  ) {
+    return null;
+  }
+  return isSafeAntigravitySessionId(segments[0]) ? segments[0] : null;
+};
+
+const convertAntigravitySession = async (filePath, summary = null) => {
+  const sessionId =
+    (isSafeAntigravitySessionId(summary?.sessionId) ? summary.sessionId : null) ??
+    null;
+  if (!sessionId) return null;
+
+  const builder = createTranscriptBuilder('antigravity');
+  let model = null;
+  let firstTs = null;
+  let pendingCallIds = [];
+
+  if (filePath) {
+    let raw = null;
+    try {
+      raw = await fs.readFile(filePath, 'utf8');
+    } catch {
+      raw = null;
+    }
+    if (raw) {
+      const values = parseJsonLines(raw);
+      for (const value of values) {
+        const ts = typeof value?.created_at === 'string' ? value.created_at : undefined;
+        if (ts && !firstTs) firstTs = ts;
+        if (value?.type === 'USER_INPUT') {
+          pendingCallIds = [];
+          const text = unwrapAntigravityUserText(value.content);
+          if (text) builder.userPrompt(text, ts);
+          continue;
+        }
+        if (value?.type === 'PLANNER_RESPONSE') {
+          pendingCallIds = [];
+          if (typeof value.model === 'string' && value.model.trim()) {
+            model = value.model.trim();
+          }
+          if (typeof value.thinking === 'string' && value.thinking.trim()) {
+            builder.activity(
+              { type: 'thought', title: 'Reasoning', detail: value.thinking.trim() },
+              ts,
+              null,
+              model
+            );
+          }
+          if (Array.isArray(value.tool_calls)) {
+            for (const call of value.tool_calls) {
+              const callId = newMessageId();
+              builder.activity(antigravityToolActivity(call), ts, callId, model);
+              pendingCallIds.push(callId);
+            }
+          }
+          const replyText =
+            typeof value.content === 'string' && value.content.trim()
+              ? value.content
+              : typeof value.response === 'string' && value.response.trim()
+                ? value.response
+                : typeof value.text === 'string' && value.text.trim()
+                  ? value.text
+                  : '';
+          if (replyText) {
+            builder.agentText(replyText, ts, model);
+          }
+          continue;
+        }
+        if (value?.type === 'GENERIC' && pendingCallIds.length > 0 && typeof value.content === 'string') {
+          const callId = pendingCallIds.shift();
+          builder.toolResult(callId, value.content);
+        }
+      }
+    }
+  }
+
+  let messages = builder.finish();
+  if (messages.length === 0) {
+    if (!summary?.cwd) return null;
+    const fallbackTs = summary.updatedAt || summary.createdAt || new Date().toISOString();
+    messages = [
+      {
+        id: newMessageId(),
+        role: 'agent',
+        kind: 'agent-run',
+        status: 'done',
+        content: 'Imported Antigravity conversation. Send a message below to resume it.',
+        activities: [],
+        ts: fallbackTs,
+        startedAt: fallbackTs,
+        completedAt: fallbackTs,
+      },
+    ];
+  }
+
+  return {
+    providerId: 'antigravity',
+    sessionId,
+    cwd: summary?.cwd ?? null,
+    title:
+      titleFromText(summary?.title) ||
+      titleFromPrompts(builder.userPrompts()) ||
+      'Antigravity conversation',
+    createdAt:
+      summary?.createdAt ||
+      firstTs ||
+      messages[0]?.ts ||
+      summary?.updatedAt ||
+      new Date().toISOString(),
+    model,
+    messages,
+  };
+};
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
 /**
- * List importable Claude Code and Codex sessions, newest first. Sessions whose
- * id is in excludeSessionIds (already linked to an Orion thread) are skipped,
- * as are sessions whose working directory no longer exists.
+ * List importable Claude Code, Codex, and Antigravity sessions, newest first.
+ * Sessions whose id is in excludeSessionIds (already linked to an Orion thread)
+ * are skipped, as are sessions whose working directory no longer exists.
  */
-export const scanImportableSessions = async ({ excludeSessionIds = [], home = os.homedir() } = {}) => {
+export const scanImportableSessions = async ({
+  excludeSessionIds = [],
+  home = os.homedir(),
+  cwd = null,
+  includeAntigravity = true,
+  listAntigravitySessions = null,
+  spawnAgy = null,
+  agyCommand = null,
+} = {}) => {
   const excluded = new Set(excludeSessionIds);
   const sessions = [];
   let missingDirectory = 0;
+  const cwdFilter = cwd ? normalizePathForCompare(cwd) : '';
   const consider = async (session) => {
     if (!session || excluded.has(session.sessionId)) return;
     excluded.add(session.sessionId);
+    if (cwdFilter && normalizePathForCompare(session.cwd) !== cwdFilter) return;
     if (!(await pathExists(session.cwd))) {
       missingDirectory += 1;
       return;
@@ -801,6 +1208,50 @@ export const scanImportableSessions = async ({ excludeSessionIds = [], home = os
     if (++scanned % 50 === 0) await yieldToEventLoop();
   }
 
+  // `agy acp` reads the OS user's own Antigravity store, so only invoke the
+  // real CLI when scanning the user's real home (unless a test injects a mock).
+  const usingRealHome = path.resolve(home) === path.resolve(os.homedir());
+  const shouldScanAntigravity =
+    includeAntigravity !== false &&
+    (typeof listAntigravitySessions === 'function' ||
+      typeof spawnAgy === 'function' ||
+      usingRealHome);
+  if (shouldScanAntigravity) {
+    try {
+      const agyResult =
+        typeof listAntigravitySessions === 'function'
+          ? await listAntigravitySessions({ cwd })
+          : await listAntigravityAcpSessions({
+              cwd,
+              ...(typeof spawnAgy === 'function' ? { spawnFn: spawnAgy } : {}),
+              ...(agyCommand ? { command: agyCommand } : {}),
+            });
+      const agyList = Array.isArray(agyResult)
+        ? agyResult
+        : Array.isArray(agyResult?.sessions)
+          ? agyResult.sessions
+          : [];
+      for (const item of agyList) {
+        const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
+        if (!isSafeAntigravitySessionId(sessionId) || excluded.has(sessionId)) continue;
+        if (!item?.cwd || isDurangoTempCwd(item.cwd)) continue;
+        const updatedAt = item.updatedAt || item.createdAt || new Date().toISOString();
+        const createdAt = item.createdAt || updatedAt;
+        await consider({
+          providerId: 'antigravity',
+          sessionId,
+          filePath: antigravityTranscriptPath(home, sessionId),
+          cwd: item.cwd,
+          title: titleFromText(item.title) || 'Antigravity conversation',
+          createdAt,
+          updatedAt,
+        });
+      }
+    } catch (error) {
+      console.warn('session-import: could not scan Antigravity sessions', error);
+    }
+  }
+
   sessions.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   return { sessions, missingDirectory };
 };
@@ -816,6 +1267,36 @@ export const readImportableSessions = async ({ sessions = [], home = os.homedir(
   const results = [];
   for (const session of sessions) {
     try {
+      if (session?.providerId === 'antigravity') {
+        const brainRoot = antigravityBrainRoot(home);
+        const resolved = typeof session?.filePath === 'string' && session.filePath ? path.resolve(session.filePath) : '';
+        if (resolved) {
+          const idFromPath = extractAntigravitySessionIdFromPath(brainRoot, resolved);
+          if (!idFromPath) {
+            results.push(null);
+            continue;
+          }
+          if (session.sessionId && session.sessionId !== idFromPath) {
+            results.push(null);
+            continue;
+          }
+          results.push(
+            await convertAntigravitySession(resolved, {
+              ...session,
+              sessionId: idFromPath,
+            })
+          );
+        } else if (isSafeAntigravitySessionId(session.sessionId)) {
+          results.push(
+            await convertAntigravitySession(antigravityTranscriptPath(home, session.sessionId), session)
+          );
+        } else {
+          results.push(null);
+        }
+        await yieldToEventLoop();
+        continue;
+      }
+
       const allowedRoot =
         session?.providerId === 'claude'
           ? claudeProjectsRoot(home)
