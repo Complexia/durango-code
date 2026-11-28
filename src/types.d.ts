@@ -121,9 +121,10 @@ export type DurangoWorkspaceStatus = {
 };
 
 /**
- * One agent skill directory under ~/.claude/skills (active) or
- * ~/.claude/skills-disabled (deactivated by Orion). The filesystem is the only
- * source of truth — nothing about skills is persisted in the Orion store.
+ * One agent skill deduplicated across ~/.claude/skills, ~/.agents/skills, and
+ * ~/.gemini/config/skills (and their sibling skills-disabled directories). The
+ * filesystem is the only source of truth — nothing about skills is persisted in
+ * the Orion store.
  */
 /** A slash command reported by the Claude CLI (mirror of the SDK's SlashCommand). */
 /** One workspace in `durango-code ws prune --json`: removed with a reason code, or kept with a sentence. */
@@ -149,6 +150,25 @@ export type SlashCommandInfo = {
   aliases?: string[];
 };
 
+export type SkillProvider = 'claude' | 'antigravity' | 'codex';
+
+export type SkillRootId = 'claude' | 'agents' | 'gemini';
+
+export type SkillLocation = {
+  root: SkillRootId;
+  path: string;
+  enabled: boolean;
+  isSymlink: boolean;
+};
+
+export type SkillRootInfo = {
+  id: SkillRootId;
+  label: string;
+  path: string;
+  disabledPath: string;
+  providers: SkillProvider[];
+};
+
 export type SkillEntry = {
   /** Directory name; mutations also carry `path` and `enabled` to identify duplicate IDs exactly. */
   id: string;
@@ -158,10 +178,18 @@ export type SkillEntry = {
   version: string | null;
   license: string | null;
   path: string;
+  /** Canonical resolved path on disk (shared across deduplicated symlinked locations). */
+  realPath?: string;
   /** Absolute path of the skill's SKILL.md — always present. */
   skillFile: string;
   enabled: boolean;
   scope: 'user';
+  /** Providers that see this skill (ordered Claude · Antigravity · Codex). */
+  providers?: SkillProvider[];
+  /** Every managed root location (active or disabled) pointing to this skill. */
+  locations?: SkillLocation[];
+  /** True when all locations are symlinks pointing to an external directory outside managed roots. */
+  isExternalSymlink?: boolean;
   bytes: number;
   files: number;
   updatedAt: string | null;
@@ -172,6 +200,7 @@ export type SkillsListResult = {
   skills: SkillEntry[];
   skillsPath: string;
   disabledPath: string;
+  roots?: SkillRootInfo[];
   error?: string;
 };
 
@@ -179,6 +208,7 @@ export type SkillImportResult = {
   id: string;
   name: string;
   status: 'imported' | 'replaced' | 'skipped' | 'error';
+  warning?: string;
   error?: string;
 };
 
@@ -1465,10 +1495,15 @@ type OrionCodexBrowserIntegrationStatus = {
         cancelled?: boolean;
         results: SkillImportResult[];
       }>;
-      setSkillEnabled?: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
+      setSkillEnabled?: (input: {
+        id: string;
+        path?: string;
+        enabled: boolean;
+      }) => Promise<{ ok: boolean; error?: string }>;
       deleteSkill?: (input: { id: string; path: string; enabled: boolean; confirm?: boolean }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
+        permanentlyDeleted?: boolean;
         error?: string;
       }>;
       revealSkill?: (input: { id: string; path: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;

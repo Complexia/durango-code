@@ -1392,6 +1392,19 @@ await check('fake: review regressions (elicitation typing/bounds/optional, ordin
     await tick(5);
   }
   assert.equal(mgr.snapshot().count, 2, 'LRU cap bounds idle warm sessions');
+
+  // recycleIdleSessions() destroys idle sessions immediately and marks busy ones to recycle after release.
+  const busyLease = await mgr.acquire({ threadId: 'busy-skill-t', cwd: fakeWorkspace, accessMode: 'full-access', commandArgs: ['agy', 'acp'] });
+  busyLease.entry.initialized = { agentVersion: '1.5.15', agentCapabilities: {} };
+  busyLease.entry.sessionId = 's-busy-skill';
+  const recycleOutcome = await mgr.recycleIdleSessions();
+  assert.equal(recycleOutcome.recycled, 2, 'recycleIdleSessions destroys both idle sessions immediately');
+  assert.equal(recycleOutcome.deferred, 1, 'recycleIdleSessions defers the busy session');
+  assert.equal(busyLease.child.killed, false, 'busy session is not interrupted mid-turn');
+  assert.equal(mgr.snapshot().count, 1, 'only the busy session remains while active');
+  await busyLease.release({ keepAlive: true });
+  assert.equal(busyLease.child.killed, true, 'deferred busy session is recycled upon turn release');
+  assert.equal(mgr.snapshot().count, 0, 'no stale warm sessions remain after release');
   await mgr.shutdown();
 
   // 5. Warm systemPrompt.append dedup with Turn-1 instructions + memory vs Turn-2 instructions-only.

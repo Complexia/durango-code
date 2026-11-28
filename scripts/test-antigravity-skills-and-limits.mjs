@@ -150,6 +150,16 @@ await check('discoverAntigravitySkills respects root priority order, scopes, and
     );
     await writeSkill(path.join(cwd, '.agent', 'skills', 'fallback-dir-name'), '# No frontmatter\n');
 
+    // Root 6: <home>/.agents/skills (user) — open Agent Skills directory (including symlinks)
+    await writeSkill(path.join(homeDir, '.agents', 'skills', 's-collide-4'), '---\nname: collide-4\ndescription: from root 6 (loses to project)\n---\n');
+    const mirroredTarget = path.join(homeDir, '.claude', 'skills', 'shared-agent-skill');
+    await writeSkill(mirroredTarget, '---\nname: shared-agent-skill\ndescription: Mirrored via ~/.agents/skills\n---\n');
+    await fs.symlink(
+      mirroredTarget,
+      path.join(homeDir, '.agents', 'skills', 'shared-agent-skill'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+
     const skills = await discoverAntigravitySkills({ cwd, homeDir });
     const byName = Object.fromEntries(skills.map((s) => [s.name, s]));
 
@@ -167,6 +177,8 @@ await check('discoverAntigravitySkills respects root priority order, scopes, and
     assert.equal(byName['collide-3'].scope, 'user');
     assert.equal(byName['collide-4'].description, 'from root 4');
     assert.equal(byName['collide-4'].scope, 'project');
+    assert.equal(byName['shared-agent-skill'].description, 'Mirrored via ~/.agents/skills');
+    assert.equal(byName['shared-agent-skill'].scope, 'user');
     assert.equal(byName['large-doc'].description, 'Leading frontmatter');
     assert.equal(byName['large-doc'].argumentHint, '');
     assert.equal(byName['fallback-dir-name'].description, '');

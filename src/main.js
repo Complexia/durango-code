@@ -1485,7 +1485,11 @@ app.whenReady().then(async () => {
     send: (snapshot) => sendToAllWindows('themes:changed', snapshot),
   });
   bundledSkillsReady = ensureBundledSkills()
-    .then(() => {})
+    .then(async (result) => {
+      if (result?.installed?.length || result?.mirrored) {
+        await notifySkillsChanged();
+      }
+    })
     .catch((error) => console.error('Could not install bundled agent skills', error));
   // Secret files (request_secret) expire after 24 hours: swept now (left
   // over from earlier runs) and hourly while the app runs.
@@ -6075,15 +6079,52 @@ ipcMain.handle('agent:readThreadsForMention', async (_event, input) => {
 });
 
 const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
+const antigravitySlashCommandProjects = new Set();
+const MAX_TRACKED_ANTIGRAVITY_SKILL_PROJECTS = 12;
+let skillsChangeGeneration = 0;
+
+const trackAntigravitySlashCommandProject = (projectPath) => {
+  if (!projectPath) return;
+  antigravitySlashCommandProjects.delete(projectPath);
+  antigravitySlashCommandProjects.add(projectPath);
+  while (antigravitySlashCommandProjects.size > MAX_TRACKED_ANTIGRAVITY_SKILL_PROJECTS) {
+    const oldest = antigravitySlashCommandProjects.values().next().value;
+    if (!oldest) break;
+    antigravitySlashCommandProjects.delete(oldest);
+    antigravityLiveSlashCommandsByProject.delete(oldest);
+  }
+};
+
 const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
   { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
   { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
   { name: 'plan', description: 'Plan carefully before executing', argumentHint: '' },
 ];
 
+const notifySkillsChanged = async () => {
+  const gen = ++skillsChangeGeneration;
+  await antigravitySessionManager.recycleIdleSessions().catch(() => {});
+  if (gen !== skillsChangeGeneration) return;
+  antigravityLiveSlashCommandsByProject.clear();
+  const projects = [...antigravitySlashCommandProjects];
+  await Promise.all(
+    projects.map(async (projectPath) => {
+      const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+      if (gen !== skillsChangeGeneration) return;
+      const commands = mergeAntigravitySlashCommands(ANTIGRAVITY_FALLBACK_SLASH_COMMANDS, skills);
+      sendToAllWindows('agent:slashCommands', {
+        projectPath,
+        providerId: 'antigravity',
+        commands,
+      });
+    })
+  );
+};
+
 ipcMain.handle('agent:listSlashCommands', async (event, input) => {
   const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
   if (input?.providerId === 'antigravity') {
+    trackAntigravitySlashCommandProject(projectPath);
     const live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
     const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
     const base = live.length > 0 ? live : ANTIGRAVITY_FALLBACK_SLASH_COMMANDS;
@@ -7780,6 +7821,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
                 ? await codexMcpServers()
                 : [...orionMcps.servers, ...accountMcps],
           });
+    const runSkillsGeneration = skillsChangeGeneration;
     let antigravityLease = usePersistentAntigravity
       ? await antigravitySessionManager.acquire({
           threadId: input.threadId,
@@ -8479,11 +8521,14 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               },
               onSlashCommands: (commands) => {
                 if (typeof input.projectPath !== 'string' || !input.projectPath) return;
+                if (runSkillsGeneration !== skillsChangeGeneration) return;
+                const gen = skillsChangeGeneration;
+                trackAntigravitySlashCommandProject(input.projectPath);
                 antigravityLiveSlashCommandsByProject.set(input.projectPath, commands);
                 void discoverAntigravitySkills({ cwd: input.projectPath })
                   .catch(() => [])
                   .then((skills) => {
-                    if (event.sender.isDestroyed()) return;
+                    if (gen !== skillsChangeGeneration || event.sender.isDestroyed()) return;
                     event.sender.send('agent:slashCommands', {
                       projectPath: input.projectPath,
                       providerId: 'antigravity',
@@ -10153,26 +10198,47 @@ ipcMain.handle('skills:list', async () => {
   return listSkills();
 });
 
-ipcMain.handle('skills:import', async (event, input) =>
-  importSkills({
+ipcMain.handle('skills:import', async (event, input) => {
+  const result = await importSkills({
     window: BrowserWindow.fromWebContents(event.sender),
     paths: input?.paths,
-  })
-);
+  });
+  if (
+    result?.ok &&
+    !result?.cancelled &&
+    Array.isArray(result.results) &&
+    result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced')
+  ) {
+    await notifySkillsChanged();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:setEnabled', async (_event, input) =>
-  setSkillEnabled({ id: input?.id, enabled: input?.enabled })
-);
+ipcMain.handle('skills:setEnabled', async (_event, input) => {
+  const result = await setSkillEnabled({
+    id: input?.id,
+    skillPath: input?.path,
+    enabled: input?.enabled,
+  });
+  if (result?.ok) {
+    await notifySkillsChanged();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:delete', async (event, input) =>
-  deleteSkill({
+ipcMain.handle('skills:delete', async (event, input) => {
+  const result = await deleteSkill({
     window: BrowserWindow.fromWebContents(event.sender),
     id: input?.id,
     skillPath: input?.path,
     enabled: input?.enabled,
     confirm: input?.confirm !== false,
-  })
-);
+  });
+  if (result?.ok && !result?.cancelled) {
+    await notifySkillsChanged();
+  }
+  return result;
+});
 
 ipcMain.handle('skills:reveal', async (_event, input) =>
   revealSkill({ id: input?.id, skillPath: input?.path, enabled: input?.enabled })

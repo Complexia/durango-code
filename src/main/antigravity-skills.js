@@ -687,13 +687,14 @@ export const discoverAntigravitySkills = async ({ cwd, homeDir = os.homedir(), g
     budget: { bytes: 0, entries: 0 },
   };
 
-  // 1–5. Scan skill directory roots in priority order (first skill with a given name wins).
+  // 1–6. Scan skill directory roots in priority order (first skill with a given name wins).
   const roots = [
     { dir: path.join(resolvedGeminiHome, 'config', 'skills'), scope: 'user' },
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.gemini', 'skills'), scope: 'project' }] : []),
     { dir: path.join(resolvedGeminiHome, 'antigravity-cli', 'skills'), scope: 'user' },
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.agents', 'skills'), scope: 'project' }] : []),
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.agent', 'skills'), scope: 'project' }] : []),
+    { dir: path.join(resolvedHome, '.agents', 'skills'), scope: 'user' },
   ];
 
   for (const root of roots) {
