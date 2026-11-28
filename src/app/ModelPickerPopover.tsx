@@ -30,6 +30,8 @@ type ModelPickerPopoverProps = {
   markedProviderIds?: ReadonlySet<string>;
   markTitle?: string;
   searchPlaceholder?: string;
+  /** Subtle note shown below the search bar (e.g. mid-turn next-turn hint). */
+  hint?: string;
 };
 
 const MarkDot = ({ title }: { title?: string }) => (
@@ -58,6 +60,7 @@ export const ModelPickerPopover = ({
   markedProviderIds,
   markTitle,
   searchPlaceholder = 'Search models...',
+  hint,
 }: ModelPickerPopoverProps) => {
   const visibleModels = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -305,6 +308,11 @@ export const ModelPickerPopover = ({
             placeholder={searchPlaceholder}
           />
         </div>
+        {hint && (
+          <div className="model-picker-hint" role="note">
+            {hint}
+          </div>
+        )}
         <div className="model-list" ref={listRef}>
           {fxMissing && (
             <div className="mx-1 mb-1.5 mt-1 flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2.5">

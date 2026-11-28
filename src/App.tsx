@@ -213,6 +213,8 @@ import { InlineRenameInput } from './app/fileTree';
 import {
   claudeOneMillionOnlyModelSlugs,
   getEffectiveClaudeContextWindow,
+  MID_TURN_PICKER_HINT,
+  resolveActiveRunModelId,
 } from './app/modelPrefs';
 import { resolveOrionMainDriverModel } from './app/orionDriver';
 import {
@@ -1246,7 +1248,9 @@ const App: React.FC = () => {
   const threadSearchRef = useRef<HTMLDivElement>(null);
   const threadMenuRef = useRef<HTMLDivElement>(null);
   const goalMenuRef = useRef<HTMLDivElement>(null);
-  const runOutputMessages = useRef(new Map<string, { threadId: string; messageId: string }>());
+  const runOutputMessages = useRef(
+    new Map<string, { threadId: string; messageId: string; modelId?: string }>()
+  );
   // Threads whose next turn starts from a queued answer to the agent's own
   // request: that turn's run continues the agent's work (Message.continuation).
   const continuationTurnsRef = useRef(new Set<string>());
@@ -5042,6 +5046,7 @@ const App: React.FC = () => {
           runOutputMessages.current.set(event.runId, {
             threadId: event.threadId,
             messageId,
+            modelId: backgroundModelId,
           });
           setActiveRunsByThread((current) => ({
             ...current,
@@ -5214,7 +5219,11 @@ const App: React.FC = () => {
         const contentTail =
           loadedMessages(tracked.threadId)?.find((message) => message.id === tracked.messageId)?.content.slice(-1200) ?? '';
         const looksLoggedOut = isProviderAuthErrorText(event.error) || isProviderAuthErrorText(contentTail);
-        const rawAuthProviderId = looksLoggedOut ? (event.providerId ?? errorThread?.modelId.split(':')[0]) : undefined;
+        const activeRunModelId = resolveActiveRunModelId({
+          trackedRunModelId: tracked.modelId,
+          threadModelId: errorThread?.modelId,
+        });
+        const rawAuthProviderId = looksLoggedOut ? (event.providerId ?? activeRunModelId?.split(':')[0]) : undefined;
         // The Orion pseudo-provider has no CLI of its own to authenticate.
         const authProviderId = rawAuthProviderId === 'orion' ? undefined : rawAuthProviderId;
         updateThreadMessage(tracked.threadId, tracked.messageId, {
@@ -6618,7 +6627,7 @@ const App: React.FC = () => {
         ...(continuationTurnsRef.current.has(threadId) ? { continuation: true } : {}),
       });
       const runId = crypto.randomUUID();
-      runOutputMessages.current.set(runId, { threadId, messageId });
+      runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
 
       const startup = window.orion.runAgentTurn({
@@ -6709,6 +6718,7 @@ const App: React.FC = () => {
             runOutputMessages.current.set(result.runId, {
               threadId,
               messageId,
+              modelId: model.id,
             });
             setActiveRunsByThread((current) =>
               current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
@@ -7418,7 +7428,7 @@ const App: React.FC = () => {
         modelId: model.id,
       });
       const runId = crypto.randomUUID();
-      runOutputMessages.current.set(runId, { threadId, messageId });
+      runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
       pinThreadToBottom(threadId);
 
@@ -7454,6 +7464,7 @@ const App: React.FC = () => {
               runOutputMessages.current.set(result.runId, {
                 threadId,
                 messageId,
+                modelId: model.id,
               });
               setActiveRunsByThread((current) =>
                 current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
@@ -7582,7 +7593,7 @@ const App: React.FC = () => {
         modelId: model.id,
       });
       const runId = crypto.randomUUID();
-      runOutputMessages.current.set(runId, { threadId, messageId });
+      runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
       pinThreadToBottom(threadId);
 
@@ -7616,6 +7627,7 @@ const App: React.FC = () => {
               runOutputMessages.current.set(result.runId, {
                 threadId,
                 messageId,
+                modelId: model.id,
               });
               setActiveRunsByThread((current) =>
                 current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
@@ -8573,12 +8585,9 @@ const App: React.FC = () => {
       return;
     }
 
-    // `/model` — open the model picker instead of sending anything.
+    // `/model` — open the model picker instead of sending anything. Allowed
+    // mid-turn: the new pick applies to the next turn or /btw.
     if (/^\/model$/i.test(promptText)) {
-      if (isSending) {
-        toast.error('Stop the run before switching models.');
-        return;
-      }
       composerDraft.setText('');
       const providerId = selectedAgentModel?.providerId;
       if (providerId) setActiveProviderTab(providerId);
@@ -8701,10 +8710,23 @@ const App: React.FC = () => {
   // orchestrated thread would bypass the driver resolution), so treat it as
   // unsupported instead of crashing mid-run.
   const selectedRemoteRunning = Boolean(selectedThread?.remote) && selectedThread?.status === 'running';
+  // A thread on another machine is busy while its run goes on there: the
+  // composer queues follow-ups and its Stop button stops that run.
+  const composerIsSending = isSending || selectedRemoteRunning;
+  const activeRunModel = (() => {
+    if (!selectedThread) return undefined;
+    const activeModelId = resolveActiveRunModelId({
+      trackedRunModelId: activeRunId ? runOutputMessages.current.get(activeRunId)?.modelId : undefined,
+      remoteHostModelId: selectedThread.remote?.hostSettings?.modelId,
+      remoteRunning: selectedRemoteRunning,
+      threadModelId: selectedThread.modelId ?? defaultAgentModelId,
+    });
+    return findAgentModel(agentModels, activeModelId ?? defaultAgentModelId);
+  })();
   const steerSupported =
-    (isSending || selectedRemoteRunning) &&
-    !!selectedAgentModel &&
-    providerFollowUpSupport[selectedAgentModel.providerId]?.steer === true;
+    composerIsSending &&
+    !!activeRunModel &&
+    providerFollowUpSupport[activeRunModel.providerId]?.steer === true;
   const steerReady =
     steerSupported &&
     (selectedRemoteRunning
@@ -8714,9 +8736,13 @@ const App: React.FC = () => {
   const steerTargetForThread = (threadId: string) => {
     const runId = activeRunsByThreadRef.current[threadId];
     const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-    const agentModel = thread
-      ? findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId)
+    const activeModelId = runId
+      ? resolveActiveRunModelId({
+          trackedRunModelId: runOutputMessages.current.get(runId)?.modelId,
+          threadModelId: thread?.modelId ?? defaultAgentModelId,
+        })
       : undefined;
+    const agentModel = activeModelId ? findAgentModel(agentModels, activeModelId) : undefined;
     if (
       !runId ||
       !thread ||
@@ -8734,7 +8760,12 @@ const App: React.FC = () => {
     const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
     const remote = thread?.remote;
     if (!thread || !remote?.threadId || thread.status !== 'running' || !window.orion?.remoteSteerTurn) return null;
-    const agentModel = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+    const activeModelId = resolveActiveRunModelId({
+      remoteHostModelId: remote.hostSettings?.modelId,
+      remoteRunning: true,
+      threadModelId: thread.modelId ?? defaultAgentModelId,
+    });
+    const agentModel = findAgentModel(agentModels, activeModelId ?? defaultAgentModelId);
     if (!agentModel || providerFollowUpSupport[agentModel.providerId]?.steer !== true) return null;
     return { machineId: remote.machineId, machineName: remote.machineName, threadId: remote.threadId };
   };
@@ -8946,6 +8977,7 @@ const App: React.FC = () => {
       runOutputMessages.current.set(runId, {
         threadId,
         messageId: continuationMessageId,
+        modelId: splitMessage.modelId ?? trackedRun?.modelId,
       });
     }
   };
@@ -10893,10 +10925,18 @@ const App: React.FC = () => {
       if (!thread) return [];
       const context = threadViewContext(thread);
       const agentModel = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
-      const paneSending =
-        Boolean(activeRunsByThread[threadId]) || (Boolean(thread.remote) && thread.status === 'running');
+      const paneRunId = activeRunsByThread[threadId];
+      const paneRemoteRunning = Boolean(thread.remote) && thread.status === 'running';
+      const paneSending = Boolean(paneRunId) || paneRemoteRunning;
+      const paneRunModelId = resolveActiveRunModelId({
+        trackedRunModelId: paneRunId ? runOutputMessages.current.get(paneRunId)?.modelId : undefined,
+        remoteHostModelId: thread.remote?.hostSettings?.modelId,
+        remoteRunning: paneRemoteRunning,
+        threadModelId: thread.modelId ?? defaultAgentModelId,
+      });
+      const paneRunModel = findAgentModel(agentModels, paneRunModelId ?? defaultAgentModelId);
       const paneSteerSupported =
-        paneSending && !!agentModel && providerFollowUpSupport[agentModel.providerId]?.steer === true;
+        paneSending && !!paneRunModel && providerFollowUpSupport[paneRunModel.providerId]?.steer === true;
       const focused = threadId === selectedThreadId;
       return [
         {
@@ -11110,7 +11150,7 @@ const App: React.FC = () => {
 
   // Popover bodies, lifted out of their chips so the overflow menu can show the
   // same options inline instead of duplicating them.
-  const agentSettingsOptions = selectedThread && shouldShowAgentSettings ? (
+  const agentSettingsOptionsBody = selectedThread && shouldShowAgentSettings ? (
     selectedAgentModel?.providerId === 'opencode' ? (
       <div className="codex-settings-section">
         <div className="codex-settings-heading">Variant</div>
@@ -11345,6 +11385,30 @@ const App: React.FC = () => {
     )
   ) : null;
 
+  const agentSettingsOptions = agentSettingsOptionsBody ? (
+    <>
+      {composerIsSending && (
+        <div className="codex-settings-hint" role="note">
+          {MID_TURN_PICKER_HINT}
+        </div>
+      )}
+      {agentSettingsOptionsBody}
+    </>
+  ) : null;
+
+  const agentSettingsBaseTitle =
+    selectedAgentModel?.providerId === 'claude'
+      ? 'Claude reasoning and context window'
+      : selectedAgentModel?.providerId === 'grok'
+        ? 'Grok reasoning effort'
+        : selectedAgentModel?.providerId === 'muse'
+          ? 'Muse reasoning effort'
+          : selectedAgentModel?.providerId === 'antigravity'
+            ? 'Antigravity reasoning effort'
+            : selectedAgentModel?.providerId === 'opencode'
+              ? 'OpenCode model variant'
+              : 'Codex reasoning and service tier';
+
   const accessModeList = selectedThread ? (
     <div className="codex-settings-options">
       {selectedAccessModeOptions.map((option) => {
@@ -11558,9 +11622,6 @@ const App: React.FC = () => {
     (isOrionModelId(selectedThread?.modelId ?? '') &&
       findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId === 'claude');
 
-  // A thread on another machine is busy while its run goes on there: the
-  // composer queues follow-ups and its Stop button stops that run.
-  const composerIsSending = isSending || (Boolean(selectedThread?.remote) && selectedThread?.status === 'running');
   const composerNode = selectedThread ? (
     <div className="chat-input-area">
       <UserActionCards
@@ -11735,7 +11796,8 @@ const App: React.FC = () => {
                 }
                 setModelPickerOpen(!modelPickerOpen);
               }}
-              disabled={composerIsSending}
+              disabled={isNativeSubagentThread}
+              title={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
             >
               {selectedAgentModel &&
                 (() => {
@@ -11760,6 +11822,7 @@ const App: React.FC = () => {
                 search={modelSearch}
                 onSearchChange={setModelSearch}
                 selectedModelId={selectedAgentModel?.id ?? selectedThread.modelId}
+                hint={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
                 onSelect={async (model) => {
                   if (
                     selectedThread.modelId === claudeCodeCliModelId &&
@@ -11806,10 +11869,12 @@ const App: React.FC = () => {
                         setModelPickerOpen(false);
                         setModelSearch('');
                       }}
-                      disabled={claudeCodeCliModel.available === false}
+                      disabled={claudeCodeCliModel.available === false || composerIsSending}
                       title={
-                        claudeCodeCliModel.unavailableReason ??
-                        'Open an interactive Claude Code terminal in this thread'
+                        composerIsSending
+                          ? 'Stop the current turn before switching to Claude Code CLI'
+                          : (claudeCodeCliModel.unavailableReason ??
+                            'Open an interactive Claude Code terminal in this thread')
                       }
                     >
                       <span className="model-cli-overlay-glow" aria-hidden />
@@ -11860,7 +11925,12 @@ const App: React.FC = () => {
                               section === 'agent' ? null : 'agent'
                             )
                           }
-                          disabled={isSending}
+                          disabled={isNativeSubagentThread}
+                          title={
+                            composerIsSending
+                              ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
+                              : agentSettingsBaseTitle
+                          }
                         >
                           <SlidersHorizontal size={14} />
                           <span className="composer-menu-row-label">
@@ -11960,19 +12030,11 @@ const App: React.FC = () => {
                   <button
                     className="codex-settings-trigger"
                     onClick={() => setCodexSettingsOpen((open) => !open)}
-                    disabled={isSending}
+                    disabled={isNativeSubagentThread}
                     title={
-                      selectedAgentModel?.providerId === 'claude'
-                        ? 'Claude reasoning and context window'
-                        : selectedAgentModel?.providerId === 'grok'
-                          ? 'Grok reasoning effort'
-                        : selectedAgentModel?.providerId === 'muse'
-                          ? 'Muse reasoning effort'
-                          : selectedAgentModel?.providerId === 'antigravity'
-                            ? 'Antigravity reasoning effort'
-                            : selectedAgentModel?.providerId === 'opencode'
-                              ? 'OpenCode model variant'
-                              : 'Codex reasoning and service tier'
+                      composerIsSending
+                        ? `${agentSettingsBaseTitle} — ${MID_TURN_PICKER_HINT}`
+                        : agentSettingsBaseTitle
                     }
                   >
                     <span>

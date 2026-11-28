@@ -4555,6 +4555,26 @@ body {
   text-decoration-color: rgb(255 255 255 / 25%);
 }
 
+.agent-plan-entry.skipped .agent-plan-marker {
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+.agent-plan-entry.skipped .agent-plan-content {
+  color: var(--text-muted);
+  opacity: 0.78;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
+
+.agent-plan-entry.failed .agent-plan-marker {
+  color: var(--danger);
+}
+
+.agent-plan-entry.failed .agent-plan-content {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
 .agent-plan-entry.in_progress .agent-plan-content {
   color: var(--text-primary);
 }
@@ -4912,6 +4932,18 @@ body {
   letter-spacing: 0.02em;
 }
 
+.tasks-float-count {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--text-muted);
+}
+
+.tasks-float-count.failed {
+  color: var(--danger);
+}
+
 .tasks-float-state.done {
   display: inline-flex;
   align-items: center;
@@ -5022,6 +5054,10 @@ body {
   color: var(--text-secondary);
 }
 
+.tasks-float-current.failed .tasks-float-current-text {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
 .tasks-float-current-label {
   flex-shrink: 0;
   font-size: 10px;
@@ -5029,6 +5065,10 @@ body {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-muted);
+}
+
+.tasks-float-current-label.failed {
+  color: var(--danger);
 }
 
 .tasks-float-card.ended .tasks-float-meter-fill {
@@ -6332,6 +6372,16 @@ html.theme-light .setting-row .release-notes-list {
   overflow: hidden;
 }
 
+.model-picker-hint {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 /* Claude tab: floating Claude Code CLI entry — glass pill, top-right so the
    model rows stay unobstructed. Sits over the search strip only. */
 .model-cli-overlay {
@@ -6689,6 +6739,22 @@ html.theme-light .setting-row .release-notes-list {
   box-shadow: var(--shadow-lg);
   z-index: 110;
   animation: popover-in 220ms var(--ease-out) both;
+}
+
+.codex-settings-hint {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.composer-menu-panel .codex-settings-hint {
+  margin-bottom: 8px;
+  font-size: 11px;
 }
 
 .codex-settings-section {

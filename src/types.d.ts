@@ -2017,7 +2017,7 @@ type OrionCodexBrowserIntegrationStatus = {
           exitCode?: number;
           diff?: { path: string; additions: number; deletions: number; patch?: string };
           sources?: Array<{ url: string; title?: string }>;
-          plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>;
+          plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
           status?: 'running' | 'done' | 'error' | 'waiting';
         };
         /** goal events: the codex goal's latest state (null after clear). */

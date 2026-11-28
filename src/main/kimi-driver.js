@@ -8,7 +8,14 @@ import { killAgentChild } from './run-registry.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { findKimiSessionIndexEntry } from './session-fork.js';
 import { loginShell } from './shell-env.js';
-import { countDiffLines, formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
+import {
+  countDiffLines,
+  formatToolInput,
+  formatToolOutput,
+  normalizePlanStepStatus,
+  stringifySummary,
+  summarizePlanProgress,
+} from './stream-adapters.js';
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 
 // ---------------------------------------------------------------------------
@@ -525,26 +532,21 @@ export const createKimiAcpDriver = ({
 
   const handlePlanUpdate = (entries) => {
     const list = Array.isArray(entries) ? entries : [];
-    const total = list.length;
-    const completed = list.filter((entry) => entry?.status === 'completed').length;
-    const active = list.find((entry) => entry?.status === 'in_progress');
+    const plan = list.map((entry) => ({
+      content: String(entry?.content ?? ''),
+      status: normalizePlanStepStatus(entry?.status),
+    }));
+    const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+    const active = plan.find((entry) => entry.status === 'in_progress');
     callbacks.onActivity({
       key: 'plan',
       type: 'plan',
       kind: 'plan',
       title: active
-        ? `Tasks (${completed}/${total}) - ${stringifySummary(active.content, 60)}`
-        : `Tasks (${completed}/${total})`,
-      status: total > 0 && completed === total ? 'done' : 'running',
-      plan: list.map((entry) => ({
-        content: String(entry?.content ?? ''),
-        status:
-          entry?.status === 'completed'
-            ? 'completed'
-            : entry?.status === 'in_progress'
-              ? 'in_progress'
-              : 'pending',
-      })),
+        ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+        : `Tasks (${summaryText})`,
+      status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
+      plan,
     });
   };
 

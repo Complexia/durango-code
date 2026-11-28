@@ -390,9 +390,11 @@ export const defaultRemoteControlSettings: RemoteControlSettings = {
 
 export type AgentToolSource = { url: string; title?: string };
 
+export type AgentPlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
+
 export type AgentPlanEntry = {
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: AgentPlanEntryStatus;
 };
 
 /** A page an agent showed with show_html (src/main/visual-tools.js). */
@@ -3576,12 +3578,17 @@ export const useOrionStore = create<OrionState>()(
                       : entry
                   );
                   const completed = plan.filter((entry) => entry.status === 'completed').length;
-                  const allDone = completed === plan.length;
+                  const skipped = plan.filter((entry) => entry.status === 'skipped').length;
+                  const failed = plan.filter((entry) => entry.status === 'failed').length;
+                  const allSettled = plan.length > 0 && completed + skipped + failed === plan.length;
+                  const parts = [`${completed}/${plan.length}`];
+                  if (failed > 0) parts.push(`${failed} failed`);
+                  if (skipped > 0) parts.push(`${skipped} skipped`);
                   return {
                     ...activity,
                     plan,
-                    ...(allDone ? { status: 'done' as const } : {}),
-                    title: `Tasks (${completed}/${plan.length})`,
+                    ...(allSettled ? { status: (failed > 0 ? 'error' : 'done') as 'error' | 'done' } : {}),
+                    title: `Tasks (${parts.join(' · ')})`,
                   };
                 });
                 return changed ? { ...message, activities } : message;

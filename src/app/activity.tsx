@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
-import { type AgentActivity, type AgentVisual, type BtwExchange, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
+import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
+import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
   if (!startedAt) return '';
@@ -99,9 +99,55 @@ export const goalSummaryLine = (goal: ThreadGoal) => {
   return `${goalStatusLabels[goal.status] ?? goal.status}: ${goal.objective}${usage ? ` · ${usage}` : ''}`;
 };
 
-// Live task checklist streamed by the agent (grok ACP plan updates). Once the
-// run ends the in-progress task keeps its place in the list but stops
+export type PlanProgressSummary = {
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  inProgress: number;
+  pending: number;
+  settled: number;
+  allSettled: boolean;
+  allDone: boolean;
+  progressPercent: number;
+};
+
+export const summarizePlanEntries = (entries: AgentPlanEntry[]): PlanProgressSummary => {
+  let completed = 0;
+  let skipped = 0;
+  let failed = 0;
+  let inProgress = 0;
+  let pending = 0;
+  for (const entry of entries) {
+    if (entry.status === 'completed') completed += 1;
+    else if (entry.status === 'skipped') skipped += 1;
+    else if (entry.status === 'failed') failed += 1;
+    else if (entry.status === 'in_progress') inProgress += 1;
+    else pending += 1;
+  }
+  const total = entries.length;
+  const settled = completed + skipped + failed;
+  const allSettled = total > 0 && settled === total;
+  const allDone = allSettled && failed === 0;
+  const progressPercent = total > 0 ? (settled / total) * 100 : 0;
+  return {
+    total,
+    completed,
+    skipped,
+    failed,
+    inProgress,
+    pending,
+    settled,
+    allSettled,
+    allDone,
+    progressPercent,
+  };
+};
+
+// Live task checklist streamed by the agent (ACP / Codex / Claude plan updates).
+// Once the run ends the in-progress task keeps its place in the list but stops
 // spinning — it marks where the agent got to, not work still happening.
+// Terminal skipped and failed entries keep their own states regardless of run status.
 export const AgentPlanChecklist: React.FC<{ activity: AgentActivity; running: boolean }> = ({
   activity,
   running,
@@ -109,11 +155,27 @@ export const AgentPlanChecklist: React.FC<{ activity: AgentActivity; running: bo
   <div className="agent-plan-list">
     {(activity.plan ?? []).map((entry, index) => {
       const halted = entry.status === 'in_progress' && !running;
+      const markerTitle =
+        entry.status === 'completed'
+          ? 'Completed'
+          : entry.status === 'skipped'
+            ? 'Skipped'
+            : entry.status === 'failed'
+              ? 'Failed'
+              : halted
+                ? 'Stopped here'
+                : entry.status === 'in_progress'
+                  ? 'In progress'
+                  : 'Pending';
       return (
         <div key={index} className={`agent-plan-entry ${entry.status}${halted ? ' halted' : ''}`}>
-          <span className="agent-plan-marker">
+          <span className="agent-plan-marker" title={markerTitle}>
             {entry.status === 'completed' ? (
               <Check size={12} />
+            ) : entry.status === 'skipped' ? (
+              <CircleDashed size={12} className="agent-plan-skipped" aria-hidden="true" />
+            ) : entry.status === 'failed' ? (
+              <CircleX size={12} className="agent-plan-failed" aria-hidden="true" />
             ) : halted ? (
               <span className="agent-plan-halted" aria-hidden="true" />
             ) : entry.status === 'in_progress' ? (
@@ -237,19 +299,28 @@ export const FloatingTasksCard: React.FC<{
   );
 
   const entries = activity.plan ?? [];
-  const completed = entries.filter((entry) => entry.status === 'completed').length;
-  const allDone = entries.length > 0 && completed === entries.length;
+  const summary = summarizePlanEntries(entries);
   const activeEntry = entries.find((entry) => entry.status === 'in_progress');
+  const failedEntry = !activeEntry ? entries.find((entry) => entry.status === 'failed') : undefined;
+  const collapsedEntry = activeEntry ?? (!runRunning ? failedEntry : undefined);
+  const cardFailed = runStatus === 'error' || (!runRunning && summary.failed > 0);
   // A finished-but-incomplete plan is the interesting case: say the run ended
-  // and keep pointing at the task it never got past.
-  const endedLabel = !runRunning && !allDone ? endedRunLabel(runStatus) : null;
+  // and keep pointing at the task it never got past. When all steps resolved
+  // as completed/skipped with no failures, treat the checklist as done rather
+  // than ended mid-run.
+  const endedLabel =
+    !runRunning && !summary.allDone
+      ? summary.failed > 0 && runStatus !== 'stopped'
+        ? 'Failed'
+        : endedRunLabel(runStatus)
+      : null;
 
   return (
     <div
       ref={cardRef}
       className={`tasks-float-card${collapsed ? ' collapsed' : ''}${dragging ? ' dragging' : ''}${
         endedLabel ? ' ended' : ''
-      }${runStatus === 'error' ? ' failed' : ''}`}
+      }${cardFailed ? ' failed' : ''}`}
       style={{
         ...(position ? { left: position.x, top: position.y, right: 'auto' } : {}),
         ...(hostMaxHeight !== null ? { maxHeight: hostMaxHeight } : {}),
@@ -265,9 +336,15 @@ export const FloatingTasksCard: React.FC<{
           <ListChecks size={13} />
           <span>Tasks</span>
           <span className="tasks-float-progress">
-            {completed}/{entries.length}
+            {summary.completed}/{summary.total}
           </span>
-          {allDone ? (
+          {summary.failed > 0 && (
+            <span className="tasks-float-count failed">{summary.failed} failed</span>
+          )}
+          {summary.skipped > 0 && (
+            <span className="tasks-float-count skipped">{summary.skipped} skipped</span>
+          )}
+          {summary.allDone ? (
             <span className="tasks-float-state done">
               <Check size={12} />
             </span>
@@ -293,14 +370,22 @@ export const FloatingTasksCard: React.FC<{
       <div className="tasks-float-meter" aria-hidden="true">
         <span
           className="tasks-float-meter-fill"
-          style={{ width: `${entries.length > 0 ? (completed / entries.length) * 100 : 0}%` }}
+          style={{ width: `${summary.progressPercent}%` }}
         />
       </div>
       {collapsed ? (
-        activeEntry && (
-          <div className={`tasks-float-current${endedLabel ? ' ended' : ''}`}>
-            {endedLabel && <span className="tasks-float-current-label">{endedLabel} at</span>}
-            <span className="tasks-float-current-text">{activeEntry.content}</span>
+        collapsedEntry && (
+          <div
+            className={`tasks-float-current${endedLabel ? ' ended' : ''}${
+              collapsedEntry.status === 'failed' ? ' failed' : ''
+            }`}
+          >
+            {collapsedEntry.status === 'failed' ? (
+              <span className="tasks-float-current-label failed">Failed</span>
+            ) : (
+              endedLabel && <span className="tasks-float-current-label">{endedLabel} at</span>
+            )}
+            <span className="tasks-float-current-text">{collapsedEntry.content}</span>
           </div>
         )
       ) : (

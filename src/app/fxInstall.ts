@@ -44,4 +44,4 @@ export const installFx = (): Promise<boolean> => {
   return pending;
 };
 
-export const useFxInstall = () => useSyncExternalStore(subscribe, () => state);
+export const useFxInstall = () => useSyncExternalStore(subscribe, () => state, () => state);

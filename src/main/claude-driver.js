@@ -63,7 +63,14 @@ import {
 import { claudeEffortForCli, claudeModelArgForContextWindow, defaultClaudeContextWindow, defaultClaudeReasoningEffort, parseExtraArgs } from './models.js';
 import { finalizingAgentRuns, startingAgentRuns } from './run-registry.js';
 import { execFileAsync, resolveCommandPath } from './shell-env.js';
-import { extractActivitiesFromJsonEvent, extractClaudeReasoningFromJsonEvent, extractClaudeTextFromJsonEvent, extractSessionIdFromJsonEvent, stringifySummary } from './stream-adapters.js';
+import {
+  extractActivitiesFromJsonEvent,
+  extractClaudeReasoningFromJsonEvent,
+  extractClaudeTextFromJsonEvent,
+  extractSessionIdFromJsonEvent,
+  stringifySummary,
+  summarizePlanProgress,
+} from './stream-adapters.js';
 import { claudeTaskOutputCandidates, createSubagentTracker, handleClaudeSubagentLine } from './subagent-trackers.js';
 
 export let claudeSdkModulePromise = null;
@@ -1128,7 +1135,7 @@ export const claudeMessageOpensTurn = (message) =>
 // tool_use row and its tool_result update) so the plan card is the only
 // surface, matching the Claude Code TUI.
 export const CLAUDE_TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite']);
-export const CLAUDE_TASK_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+export const CLAUDE_TASK_STATUSES = new Set(['pending', 'in_progress', 'completed', 'skipped', 'failed']);
 
 // Returns true when the session's task list changed.
 export const processClaudeTaskMessage = (session, message) => {
@@ -1203,18 +1210,18 @@ export const processClaudeTaskMessage = (session, message) => {
 // (checklist + "Tasks (n/m)" header) applies unchanged.
 export const claudeTaskPlanActivity = (session) => {
   const list = [...session.tasks.values()];
-  const total = list.length;
-  const completed = list.filter((task) => task.status === 'completed').length;
-  const active = list.find((task) => task.status === 'in_progress');
+  const plan = list.map((task) => ({ content: task.subject, status: task.status }));
+  const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+  const active = plan.find((task) => task.status === 'in_progress');
   return {
     key: 'plan',
     type: 'plan',
     kind: 'plan',
     title: active
-      ? `Tasks (${completed}/${total}) - ${stringifySummary(active.subject, 60)}`
-      : `Tasks (${completed}/${total})`,
-    status: total > 0 && completed === total ? 'done' : 'running',
-    plan: list.map((task) => ({ content: task.subject, status: task.status })),
+      ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+      : `Tasks (${summaryText})`,
+    status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
+    plan,
   };
 };
 

@@ -5,13 +5,17 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   activityAction,
   activityLabel,
+  AgentPlanChecklist,
+  FloatingTasksCard,
   liveThoughtPreview,
   partitionLiveActivities,
   summarizeActivities,
+  summarizePlanEntries,
 } from '../src/app/activity';
 import { ChatMessage } from '../src/app/chat';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
-import type { AgentActivity, Message } from '../src/store';
+import { useOrionStore, type AgentActivity, type AgentPlanEntry, type Message } from '../src/store';
+import { summarizeThreadMessages } from '../src/thread-shell.js';
 
 const step = (id: string, fields: Partial<AgentActivity>): AgentActivity => ({
   id,
@@ -252,6 +256,209 @@ const stretch = renderToStaticMarkup(
   />
 );
 assert.ok(stretch.length > 0);
+
+// --- Live task checklists: skipped (dashed circle + strikethrough) & failed states ----------
+const mixedPlanEntries: AgentPlanEntry[] = [
+  { content: 'Read codebase', status: 'completed' },
+  { content: 'Run legacy migration', status: 'skipped' },
+  { content: 'Execute integration tests', status: 'failed' },
+  { content: 'Apply fix', status: 'in_progress' },
+  { content: 'Open change', status: 'pending' },
+];
+const mixedPlanActivity = step('plan-mixed', {
+  key: 'plan',
+  type: 'plan',
+  kind: 'plan',
+  title: 'Tasks (1/5 · 1 failed · 1 skipped)',
+  status: 'running',
+  plan: mixedPlanEntries,
+});
+
+const liveChecklistHtml = renderToStaticMarkup(
+  <AgentPlanChecklist activity={mixedPlanActivity} running />
+);
+assert.match(liveChecklistHtml, /agent-plan-entry completed[\s\S]*Read codebase/);
+assert.match(liveChecklistHtml, /agent-plan-entry skipped[\s\S]*agent-plan-skipped[\s\S]*Run legacy migration/, 'skipped step renders dashed circle icon');
+assert.match(liveChecklistHtml, /agent-plan-entry failed[\s\S]*agent-plan-failed[\s\S]*Execute integration tests/, 'failed step renders error icon');
+assert.match(liveChecklistHtml, /agent-plan-entry in_progress[\s\S]*agent-plan-spinner[\s\S]*Apply fix/);
+assert.match(liveChecklistHtml, /agent-plan-entry pending[\s\S]*agent-plan-dot[\s\S]*Open change/);
+assert.doesNotMatch(liveChecklistHtml, /stopped here/, 'running checklist has no halted steps');
+
+// When a run stops early, only in_progress becomes halted — skipped and failed keep their states.
+const stoppedChecklistHtml = renderToStaticMarkup(
+  <AgentPlanChecklist activity={mixedPlanActivity} running={false} />
+);
+assert.match(stoppedChecklistHtml, /agent-plan-entry in_progress halted[\s\S]*stopped here/);
+assert.doesNotMatch(stoppedChecklistHtml, /agent-plan-entry skipped halted/, 'skipped step is never marked halted');
+assert.doesNotMatch(stoppedChecklistHtml, /agent-plan-entry failed halted/, 'failed step is never marked halted');
+assert.match(stoppedChecklistHtml, /agent-plan-entry skipped"[\s\S]*agent-plan-skipped[\s\S]*Run legacy migration/);
+assert.match(stoppedChecklistHtml, /agent-plan-entry failed"[\s\S]*agent-plan-failed[\s\S]*Execute integration tests/);
+
+// Summary calculations & FloatingTasksCard behavior:
+const skippedDoneEntries: AgentPlanEntry[] = [
+  { content: 'Inspect files', status: 'completed' },
+  { content: 'Optional cleanup', status: 'skipped' },
+  { content: 'Verify tests', status: 'completed' },
+];
+const skippedSummary = summarizePlanEntries(skippedDoneEntries);
+assert.equal(skippedSummary.completed, 2);
+assert.equal(skippedSummary.skipped, 1);
+assert.equal(skippedSummary.failed, 0);
+assert.equal(skippedSummary.allSettled, true);
+assert.equal(skippedSummary.allDone, true, 'completed + skipped with zero failures counts as allDone');
+assert.equal(skippedSummary.progressPercent, 100);
+
+const noop = () => {};
+const skippedDoneCardHtml = renderToStaticMarkup(
+  <FloatingTasksCard
+    activity={{ ...mixedPlanActivity, plan: skippedDoneEntries }}
+    runStatus="done"
+    runRunning={false}
+    position={null}
+    onMove={noop}
+    collapsed={false}
+    onToggleCollapsed={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(skippedDoneCardHtml, /tasks-float-progress">2\/3</);
+assert.match(skippedDoneCardHtml, /tasks-float-count skipped">1 skipped</);
+assert.match(skippedDoneCardHtml, /tasks-float-state done/, 'all completed/skipped checklist shows done check');
+assert.doesNotMatch(skippedDoneCardHtml, /tasks-float-state ended/, 'skipped steps do not cause false Ended badge');
+assert.match(skippedDoneCardHtml, /width:100%/, 'meter reaches 100% when all steps are completed or skipped');
+
+// A finished run with a failed step surfaces Failed rather than Done or Ended.
+const failedDoneEntries: AgentPlanEntry[] = [
+  { content: 'Build app', status: 'completed' },
+  { content: 'Run smoke tests', status: 'failed' },
+  { content: 'Deploy preview', status: 'skipped' },
+];
+const failedSummary = summarizePlanEntries(failedDoneEntries);
+assert.equal(failedSummary.allSettled, true);
+assert.equal(failedSummary.allDone, false, 'checklist with failed step is not allDone');
+const failedCardHtml = renderToStaticMarkup(
+  <FloatingTasksCard
+    activity={{ ...mixedPlanActivity, plan: failedDoneEntries }}
+    runStatus="done"
+    runRunning={false}
+    position={null}
+    onMove={noop}
+    collapsed={false}
+    onToggleCollapsed={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(failedCardHtml, /tasks-float-card ended failed/);
+assert.match(failedCardHtml, /tasks-float-count failed">1 failed</);
+assert.match(failedCardHtml, /tasks-float-count skipped">1 skipped</);
+assert.match(failedCardHtml, /tasks-float-state ended">Failed</);
+
+// Collapsed finished card with a failed step surfaces that failed step.
+const collapsedFailedHtml = renderToStaticMarkup(
+  <FloatingTasksCard
+    activity={{ ...mixedPlanActivity, plan: failedDoneEntries }}
+    runStatus="done"
+    runRunning={false}
+    position={null}
+    onMove={noop}
+    collapsed
+    onToggleCollapsed={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(collapsedFailedHtml, /tasks-float-current ended failed[\s\S]*Failed[\s\S]*Run smoke tests/);
+
+// Store completeInProgressPlanEntries preserves skipped & failed entries while finishing in_progress.
+{
+  const store = useOrionStore.getState();
+  const prevThreads = store.threads;
+  const prevTranscripts = store.transcripts;
+  const threadId = 'plan-test-thread';
+  const msgId = 'plan-test-msg';
+  useOrionStore.setState({
+    threads: [
+      ...prevThreads,
+      {
+        id: threadId,
+        projectId: 'p1',
+        title: 'Plan test',
+        status: 'running',
+        modelId: 'antigravity:gemini-3-flash',
+        accessMode: 'full-access',
+        createdAt: '2026-11-28T00:00:00.000Z',
+        summary: summarizeThreadMessages([]),
+      },
+    ],
+    transcripts: {
+      ...prevTranscripts,
+      [threadId]: {
+        messages: [
+          {
+            id: msgId,
+            role: 'agent',
+            kind: 'agent-run',
+            status: 'done',
+            content: '',
+            ts: '2026-11-28T00:00:00.000Z',
+            activities: [
+              {
+                ...mixedPlanActivity,
+                plan: [
+                  { content: 'Step 1', status: 'completed' },
+                  { content: 'Step 2', status: 'skipped' },
+                  { content: 'Step 3', status: 'in_progress' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  useOrionStore.getState().completeInProgressPlanEntries(threadId, msgId);
+  const updatedPlan = useOrionStore.getState().transcripts[threadId]?.messages[0]?.activities?.[0];
+  assert.deepEqual(
+    updatedPlan?.plan?.map((e) => e.status),
+    ['completed', 'skipped', 'completed'],
+    'completeInProgressPlanEntries flips only in_progress and preserves skipped'
+  );
+  assert.equal(updatedPlan?.status, 'done');
+  assert.equal(updatedPlan?.title, 'Tasks (2/3 · 1 skipped)');
+
+  // With a failed entry present, status resolves to error instead of done.
+  useOrionStore.setState((state) => ({
+    transcripts: {
+      ...state.transcripts,
+      [threadId]: {
+        messages: [
+          {
+            ...state.transcripts[threadId].messages[0],
+            activities: [
+              {
+                ...mixedPlanActivity,
+                plan: [
+                  { content: 'Step 1', status: 'failed' },
+                  { content: 'Step 2', status: 'skipped' },
+                  { content: 'Step 3', status: 'in_progress' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  }));
+  useOrionStore.getState().completeInProgressPlanEntries(threadId, msgId);
+  const failedPlan = useOrionStore.getState().transcripts[threadId]?.messages[0]?.activities?.[0];
+  assert.deepEqual(
+    failedPlan?.plan?.map((e) => e.status),
+    ['failed', 'skipped', 'completed'],
+    'completeInProgressPlanEntries preserves failed and skipped entries'
+  );
+  assert.equal(failedPlan?.status, 'error');
+  assert.equal(failedPlan?.title, 'Tasks (1/3 · 1 failed · 1 skipped)');
+  useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
+}
 
 if (process.env.WORK_LOG_PREVIEW) {
   const { readFile, writeFile } = await import('node:fs/promises');

@@ -3,7 +3,14 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
-import { countDiffLines, formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
+import {
+  countDiffLines,
+  formatToolInput,
+  formatToolOutput,
+  normalizePlanStepStatus,
+  stringifySummary,
+  summarizePlanProgress,
+} from './stream-adapters.js';
 import { grokSessionModeForAccessMode } from './grok-access-mode.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 
@@ -52,22 +59,18 @@ export const handleGrokSubagentLine = (value, api, ctx) => {
   }
   if (kind === 'plan') {
     const list = Array.isArray(update.entries) ? update.entries : [];
-    const completed = list.filter((entry) => entry?.status === 'completed').length;
+    const plan = list.map((entry) => ({
+      content: String(entry?.content ?? ''),
+      status: normalizePlanStepStatus(entry?.status),
+    }));
+    const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
     api.activity({
       key: 'plan',
       type: 'plan',
       kind: 'plan',
-      title: `Tasks (${completed}/${list.length})`,
-      status: list.length > 0 && completed === list.length ? 'done' : 'running',
-      plan: list.map((entry) => ({
-        content: String(entry?.content ?? ''),
-        status:
-          entry?.status === 'completed'
-            ? 'completed'
-            : entry?.status === 'in_progress'
-              ? 'in_progress'
-              : 'pending',
-      })),
+      title: `Tasks (${summaryText})`,
+      status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
+      plan,
     });
     return;
   }
@@ -429,26 +432,21 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
 
   const handlePlanUpdate = (entries) => {
     const list = Array.isArray(entries) ? entries : [];
-    const total = list.length;
-    const completed = list.filter((entry) => entry?.status === 'completed').length;
-    const active = list.find((entry) => entry?.status === 'in_progress');
+    const plan = list.map((entry) => ({
+      content: String(entry?.content ?? ''),
+      status: normalizePlanStepStatus(entry?.status),
+    }));
+    const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+    const active = plan.find((entry) => entry.status === 'in_progress');
     callbacks.onActivity({
       key: 'plan',
       type: 'plan',
       kind: 'plan',
       title: active
-        ? `Tasks (${completed}/${total}) - ${stringifySummary(active.content, 60)}`
-        : `Tasks (${completed}/${total})`,
-      status: total > 0 && completed === total ? 'done' : 'running',
-      plan: list.map((entry) => ({
-        content: String(entry?.content ?? ''),
-        status:
-          entry?.status === 'completed'
-            ? 'completed'
-            : entry?.status === 'in_progress'
-              ? 'in_progress'
-              : 'pending',
-      })),
+        ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+        : `Tasks (${summaryText})`,
+      status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
+      plan,
     });
   };
 

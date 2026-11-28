@@ -180,24 +180,58 @@ export const extractCodexReasoningFromJsonEvent = (value) => {
   return typeof text === 'string' && text ? `${text}\n\n` : '';
 };
 
+// Normalize a raw plan/checklist step status across ACP, Codex, Claude, and
+// Antigravity drivers into the renderer's canonical union.
+export const normalizePlanStepStatus = (rawStatus, completedFlag = false) => {
+  if (completedFlag === true) return 'completed';
+  const value = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+  if (value === 'completed' || value === 'done') return 'completed';
+  if (value === 'in_progress' || value === 'inprogress' || value === 'active') return 'in_progress';
+  if (value === 'skipped') return 'skipped';
+  if (value === 'failed' || value === 'error') return 'failed';
+  return 'pending';
+};
+
+export const summarizePlanProgress = (plan) => {
+  const list = Array.isArray(plan) ? plan : [];
+  const total = list.length;
+  let completed = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const entry of list) {
+    if (entry?.status === 'completed') completed += 1;
+    else if (entry?.status === 'skipped') skipped += 1;
+    else if (entry?.status === 'failed') failed += 1;
+  }
+  const settled = completed + skipped + failed;
+  const allSettled = total > 0 && settled === total;
+  const allDone = allSettled && failed === 0;
+  const parts = [`${completed}/${total}`];
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (skipped > 0) parts.push(`${skipped} skipped`);
+  return {
+    total,
+    completed,
+    skipped,
+    failed,
+    settled,
+    allSettled,
+    allDone,
+    summaryText: parts.join(' · '),
+  };
+};
+
 // Normalize codex's plan surfaces onto the same activity shape used by grok
 // and kimi. `codex exec --json` currently flattens update_plan statuses to
 // `{ text, completed }`; app-server and rollout records can retain explicit
-// pending/in-progress/completed statuses. When the stream only has booleans,
-// the first unfinished step is the best available active-step signal.
+// pending/in-progress/completed/skipped/failed statuses. When the stream only
+// has booleans, the first unfinished step is the best available active-step signal.
 export const codexPlanActivity = (items) => {
   const plan = (Array.isArray(items) ? items : [])
-    .map((item) => {
-      const content = String(item?.text ?? item?.step ?? item?.content ?? '').trim();
-      const rawStatus = item?.status;
-      const completed = item?.completed === true || rawStatus === 'completed';
-      const inProgress =
-        rawStatus === 'in_progress' || rawStatus === 'inProgress' || rawStatus === 'active';
-      return {
-        content,
-        status: completed ? 'completed' : inProgress ? 'in_progress' : 'pending',
-      };
-    })
+    .map((item) => ({
+      content: String(item?.text ?? item?.step ?? item?.content ?? '').trim(),
+      status: normalizePlanStepStatus(item?.status, item?.completed === true),
+    }))
     .filter((item) => item.content);
   if (plan.length === 0) return null;
 
@@ -206,13 +240,13 @@ export const codexPlanActivity = (items) => {
     if (firstPending) firstPending.status = 'in_progress';
   }
 
-  const completed = plan.filter((item) => item.status === 'completed').length;
+  const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
   return {
     key: 'plan',
     type: 'plan',
     kind: 'plan',
-    title: `Plan - ${completed}/${plan.length} done`,
-    status: completed === plan.length ? 'done' : 'running',
+    title: `Plan - ${summaryText} done`,
+    status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
     plan,
   };
 };
