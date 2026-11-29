@@ -104,7 +104,7 @@ export const SweepView: React.FC<{
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[840px] px-6 pb-12 pt-6">
+        <div className="mx-auto w-full max-w-[1040px] px-6 pb-12 pt-6">
           {/* Quick filter strip */}
           <div className="mb-6 flex flex-wrap items-center gap-1.5">
             {(

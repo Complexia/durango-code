@@ -109,7 +109,7 @@ export const BotWorkRadarRail: React.FC<{
   return (
     <aside
       aria-label={isPrimary ? 'Fleet Radar' : `Active work for ${bot.name}`}
-      className="flex h-full w-[300px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-raised)] xl:w-[324px]"
+      className="flex h-full w-[360px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-raised)] xl:w-[400px]"
     >
       {/* Rail header */}
       <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">

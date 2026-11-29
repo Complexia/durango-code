@@ -1852,7 +1852,7 @@ export const BotFormModal: React.FC<{
         role="dialog"
         aria-modal="true"
         aria-label={modalTitle}
-        className="relative w-full max-w-[460px] rounded-2xl border border-white/10 bg-[#18181b] p-5 text-neutral-100 shadow-[0_24px_64px_rgb(0_0_0_/_0.65)]"
+        className="relative w-full max-w-[680px] rounded-2xl border border-white/10 bg-[#18181b] p-6 text-neutral-100 shadow-[0_24px_64px_rgb(0_0_0_/_0.65)]"
       >
         <button
           type="button"
