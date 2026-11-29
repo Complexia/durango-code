@@ -10385,29 +10385,57 @@ ipcMain.handle('openWith:open', async (_event, input) => {
 
 // --- Agent skills (Settings → Skills) -----------------------------------------
 
+const registeredSkillProjectDirs = async () => {
+  await storageSaveQueue.catch(() => {});
+  const persistedPaths = await trustedDurangoProjectPaths();
+  const threadsIndex = await readThreadsIndex().catch(() => null);
+  const workspacePaths = Array.isArray(threadsIndex?.entries)
+    ? threadsIndex.entries
+        .map((entry) => entry?.shell?.durangoWorkspace?.workingDir ?? entry?.shell?.durangoWorkspace?.path)
+        .filter(isPathInput)
+    : [];
+  return [...new Set([...persistedPaths, ...workspacePaths])];
+};
+
+const resolveRegisteredSkillProjectDir = async (projectDir, allowedProjectDirs) => {
+  if (typeof projectDir !== 'string' || !projectDir.trim()) return undefined;
+  const targetReal = await fs.realpath(path.resolve(projectDir.trim())).catch(() => null);
+  if (!targetReal) return undefined;
+  for (const candidate of allowedProjectDirs) {
+    const candidateReal = await fs.realpath(path.resolve(candidate)).catch(() => null);
+    if (candidateReal && candidateReal === targetReal) return candidateReal;
+  }
+  return undefined;
+};
+
 ipcMain.handle('skills:list', async (_event, input) => {
   await bundledSkillsReady;
-  return listSkills({ projectDir: input?.projectDir });
+  const allowedProjectDirs = await registeredSkillProjectDirs();
+  return listSkills({ projectDir: input?.projectDir, allowedProjectDirs });
 });
 
 ipcMain.handle('skills:import', async (event, input) => {
+  const allowedProjectDirs = await registeredSkillProjectDirs();
   const result = await importSkills({
     window: BrowserWindow.fromWebContents(event.sender),
     paths: input?.paths,
     scope: input?.scope,
     projectDir: input?.projectDir,
+    allowedProjectDirs,
   });
   const mutated =
     !result?.cancelled &&
     Array.isArray(result?.results) &&
     result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced');
   if (mutated) {
-    void refreshAntigravityAfterSkillChange(input?.projectDir);
+    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
+    void refreshAntigravityAfterSkillChange(validatedDir);
   }
   return result;
 });
 
 ipcMain.handle('skills:setEnabled', async (_event, input) => {
+  const allowedProjectDirs = await registeredSkillProjectDirs();
   const result = await setSkillEnabled({
     id: input?.id,
     skillPath: input?.path,
@@ -10416,14 +10444,18 @@ ipcMain.handle('skills:setEnabled', async (_event, input) => {
     providers: input?.providers,
     scope: input?.scope,
     projectDir: input?.projectDir,
+    allowedProjectDirs,
+    knownProjectDirs: allowedProjectDirs,
   });
   if (result?.ok) {
-    void refreshAntigravityAfterSkillChange(input?.projectDir);
+    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
+    void refreshAntigravityAfterSkillChange(validatedDir);
   }
   return result;
 });
 
 ipcMain.handle('skills:delete', async (event, input) => {
+  const allowedProjectDirs = await registeredSkillProjectDirs();
   const result = await deleteSkill({
     window: BrowserWindow.fromWebContents(event.sender),
     id: input?.id,
@@ -10432,26 +10464,31 @@ ipcMain.handle('skills:delete', async (event, input) => {
     confirm: input?.confirm !== false,
     scope: input?.scope,
     projectDir: input?.projectDir,
+    allowedProjectDirs,
   });
   if (result?.ok && !result?.cancelled) {
-    void refreshAntigravityAfterSkillChange(input?.projectDir);
+    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
+    void refreshAntigravityAfterSkillChange(validatedDir);
   }
   return result;
 });
 
-ipcMain.handle('skills:reveal', async (_event, input) =>
-  revealSkill({
+ipcMain.handle('skills:reveal', async (_event, input) => {
+  const allowedProjectDirs = await registeredSkillProjectDirs();
+  return revealSkill({
     id: input?.id,
     skillPath: input?.path,
     enabled: input?.enabled,
     scope: input?.scope,
     projectDir: input?.projectDir,
-  })
-);
+    allowedProjectDirs,
+  });
+});
 
-ipcMain.handle('skills:openFolder', async (_event, input) =>
-  openSkillsFolder({ scope: input?.scope, projectDir: input?.projectDir })
-);
+ipcMain.handle('skills:openFolder', async (_event, input) => {
+  const allowedProjectDirs = await registeredSkillProjectDirs();
+  return openSkillsFolder({ scope: input?.scope, projectDir: input?.projectDir, allowedProjectDirs });
+});
 
 // --- MCP servers (Settings → Skills & MCPs) ----------------------------------
 

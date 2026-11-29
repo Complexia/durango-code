@@ -26,7 +26,13 @@ import type {
 // so this panel keeps its own state instead of routing through App.
 export type SkillsSettingsProps = {
   formatBytes: (bytes: number | null | undefined) => string;
-  onOpenInEditor: (skill: { path: string; skillFile?: string; name: string }) => void;
+  onOpenInEditor: (skill: {
+    path: string;
+    skillFile?: string | null;
+    name: string;
+    readOnly?: boolean;
+    readOnlyReason?: string;
+  }) => void;
 };
 
 type ScopeFilter = 'all' | 'user' | 'project';
@@ -141,19 +147,33 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   }, [uniqueProjects, selectedStoreProjectId]);
 
   const [selectedProjectPath, setSelectedProjectPath] = React.useState<string | null>(defaultProjectPath);
+  const [loadedProjectDir, setLoadedProjectDir] = React.useState<string | null>(null);
   const [scopeFilter, setScopeFilter] = React.useState<ScopeFilter>('all');
   const [skills, setSkills] = React.useState<SkillEntry[]>([]);
   const [skillsPath, setSkillsPath] = React.useState('~/.claude/skills');
   const [projectDirError, setProjectDirError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [importingScope, setImportingScope] = React.useState<SkillScope | null>(null);
-  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = React.useState<Set<string>>(() => new Set());
   const [expandedConflicts, setExpandedConflicts] = React.useState<Record<string, boolean>>({});
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [search, setSearch] = React.useState('');
   const mountedRef = React.useRef(true);
   const requestSeqRef = React.useRef(0);
+  const selectedProjectPathRef = React.useRef<string | null>(selectedProjectPath);
+  selectedProjectPathRef.current = selectedProjectPath;
+
+  const setRowBusy = React.useCallback((key: string, busy: boolean) => {
+    setBusyKeys((current) => {
+      const hasKey = current.has(key);
+      if (busy === hasKey) return current;
+      const next = new Set(current);
+      if (busy) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
 
   // Keep selectedProjectPath synced if the store's projects change or the
   // previously chosen project was removed.
@@ -190,7 +210,8 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   // `preserveMessage` keeps an action's failure on screen: every mutation
   // re-lists afterwards, and a bare refresh would otherwise clear the error it
-  // was called to report.
+  // was called to report. Always read the latest `selectedProjectPathRef` so a
+  // finishing mutation never refreshes a stale project after switching.
   const refresh = React.useCallback(
     async (options?: { preserveMessage?: boolean; projectDir?: string | null }) => {
       if (!window.orion?.listSkills) {
@@ -198,13 +219,14 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         setError('This build of Durango Code cannot manage skills. Restart the app after updating.');
         return;
       }
-      const targetProjectDir = options && 'projectDir' in options ? options.projectDir : selectedProjectPath;
+      const targetProjectDir = options && 'projectDir' in options ? options.projectDir : selectedProjectPathRef.current;
       const seq = ++requestSeqRef.current;
       setLoading(true);
       try {
         const result = await window.orion.listSkills(targetProjectDir ? { projectDir: targetProjectDir } : undefined);
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setSkills(result?.skills ?? []);
+        setLoadedProjectDir(targetProjectDir ?? null);
         if (result?.skillsPath) setSkillsPath(result.skillsPath);
         setProjectDirError(result?.projectDirError ?? null);
         if (result?.ok === false) setError(result.error ?? 'Could not read your skills folder.');
@@ -216,12 +238,12 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (mountedRef.current && seq === requestSeqRef.current) setLoading(false);
       }
     },
-    [selectedProjectPath]
+    []
   );
 
   React.useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void refresh({ projectDir: selectedProjectPath });
+  }, [refresh, selectedProjectPath]);
 
   // Notices report a finished action; they shouldn't linger over the next one.
   React.useEffect(() => {
@@ -235,7 +257,8 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   const handleImport = React.useCallback(
     async (scope: SkillScope) => {
       if (!window.orion?.importSkills) return;
-      if (scope === 'project' && !selectedProjectPath) {
+      const targetProjectDir = selectedProjectPathRef.current;
+      if (scope === 'project' && !targetProjectDir) {
         setError('Select a project first to import a project-scoped skill.');
         return;
       }
@@ -243,7 +266,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
       try {
         const result = await window.orion.importSkills({
           scope,
-          ...(scope === 'project' ? { projectDir: selectedProjectPath } : {}),
+          ...(scope === 'project' ? { projectDir: targetProjectDir } : {}),
         });
         if (!mountedRef.current) return;
         if (result?.cancelled) return;
@@ -260,14 +283,15 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (mountedRef.current) setImportingScope(null);
       }
     },
-    [refresh, selectedProjectPath]
+    [refresh]
   );
 
   const handleGlobalToggle = React.useCallback(
     async (skill: SkillEntry, enabled: boolean) => {
       if (!window.orion?.setSkillEnabled) return;
       const key = rowKeyOf(skill);
-      setBusyKey(key);
+      const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
+      setRowBusy(key, true);
       setSkills((current) =>
         current.map((entry) => (rowKeyOf(entry) === key ? { ...entry, enabled } : entry))
       );
@@ -278,7 +302,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           path: skill.path,
           enabled,
           scope: skill.scope,
-          ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPath } : {}),
+          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
         });
         if (!mountedRef.current) return;
         failed = !result?.ok;
@@ -288,11 +312,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         failed = true;
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current) setBusyKey(null);
+        if (mountedRef.current) setRowBusy(key, false);
         await refresh({ preserveMessage: failed });
       }
     },
-    [refresh, selectedProjectPath]
+    [refresh, setRowBusy]
   );
 
   const handleProviderToggle = React.useCallback(
@@ -300,7 +324,8 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
       if (!window.orion?.setSkillEnabled) return;
       const key = rowKeyOf(skill);
       const nextEnabled = !isProviderEnabled(skill, provider);
-      setBusyKey(key);
+      const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
+      setRowBusy(key, true);
       setSkills((current) =>
         current.map((entry) => {
           if (rowKeyOf(entry) !== key) return entry;
@@ -334,7 +359,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           enabled: nextEnabled,
           provider,
           scope: skill.scope,
-          ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPath } : {}),
+          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
         });
         if (!mountedRef.current) return;
         failed = !result?.ok;
@@ -350,18 +375,19 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         failed = true;
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current) setBusyKey(null);
+        if (mountedRef.current) setRowBusy(key, false);
         await refresh({ preserveMessage: failed });
       }
     },
-    [refresh, selectedProjectPath]
+    [refresh, setRowBusy]
   );
 
   const handleDelete = React.useCallback(
     async (skill: SkillEntry) => {
       if (!window.orion?.deleteSkill) return;
       const key = rowKeyOf(skill);
-      setBusyKey(key);
+      const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
+      setRowBusy(key, true);
       let failed = false;
       try {
         const result = await window.orion.deleteSkill({
@@ -369,7 +395,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           path: skill.path,
           enabled: skill.enabled,
           scope: skill.scope,
-          ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPath } : {}),
+          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
         });
         if (!mountedRef.current) return;
         if (result?.cancelled) return;
@@ -389,32 +415,78 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         failed = true;
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current) setBusyKey(null);
+        if (mountedRef.current) setRowBusy(key, false);
         await refresh({ preserveMessage: failed });
       }
     },
-    [refresh, selectedProjectPath]
+    [refresh, setRowBusy]
   );
+
+  const handleReveal = React.useCallback(async (skill: SkillEntry) => {
+    if (!window.orion?.revealSkill) return;
+    try {
+      const result = await window.orion.revealSkill({
+        id: skill.id,
+        path: skill.path,
+        enabled: skill.enabled,
+        scope: skill.scope,
+        ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPathRef.current } : {}),
+      });
+      if (!mountedRef.current) return;
+      if (result?.ok === false) {
+        setError(result.error ?? `Could not reveal ${skill.name}.`);
+      } else {
+        setError(null);
+      }
+    } catch (caught) {
+      if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  }, []);
+
+  const handleOpenFolder = React.useCallback(async (scope: SkillScope, projectDir?: string | null) => {
+    if (!window.orion?.openSkillsFolder) return;
+    try {
+      const result = await window.orion.openSkillsFolder({
+        scope,
+        ...(scope === 'project' ? { projectDir: projectDir ?? selectedProjectPathRef.current } : {}),
+      });
+      if (!mountedRef.current) return;
+      if (result?.ok === false) {
+        setError(result.error ?? 'Could not open skills folder.');
+      } else {
+        setError(null);
+      }
+    } catch (caught) {
+      if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  }, []);
 
   const toggleConflictDetails = React.useCallback((key: string) => {
     setExpandedConflicts((current) => ({ ...current, [key]: !current[key] }));
   }, []);
 
+  const projectSkillsReady = !selectedProjectPath || loadedProjectDir === selectedProjectPath;
   const userSkills = React.useMemo(() => skills.filter((skill) => skill.scope !== 'project'), [skills]);
-  const projectSkills = React.useMemo(() => skills.filter((skill) => skill.scope === 'project'), [skills]);
+  const projectSkills = React.useMemo(
+    () => (selectedProjectPath && loadedProjectDir === selectedProjectPath ? skills.filter((skill) => skill.scope === 'project') : []),
+    [skills, selectedProjectPath, loadedProjectDir]
+  );
+  const displaySkills = React.useMemo(() => [...userSkills, ...projectSkills], [userSkills, projectSkills]);
 
   const query = search.trim().toLowerCase();
   const visibleUserSkills = React.useMemo(() => filterSkillsByQuery(userSkills, query), [userSkills, query]);
   const visibleProjectSkills = React.useMemo(() => filterSkillsByQuery(projectSkills, query), [projectSkills, query]);
 
-  const totalActiveCount = skills.filter((skill) => skill.enabled).length;
+  const totalActiveCount = displaySkills.filter((skill) => skill.enabled).length;
   const userActiveCount = userSkills.filter((skill) => skill.enabled).length;
   const projectActiveCount = projectSkills.filter((skill) => skill.enabled).length;
-  const conflictCount = skills.filter((skill) => (skill.conflicts?.length ?? 0) > 0).length;
+  const conflictCount = displaySkills.filter((skill) => (skill.conflicts?.length ?? 0) > 0).length;
 
   const renderSkillRow = (skill: SkillEntry) => {
     const key = rowKeyOf(skill);
-    const busy = busyKey === key;
+    const busy = busyKeys.has(key);
+    const isReadOnly = Boolean(skill.readOnly);
+    const canOpenInEditor = Boolean(skill.skillFile) && !isReadOnly;
     const conflictBadge = getConflictSummaryBadge(skill);
     const conflictsExpanded = Boolean(expandedConflicts[key]);
     const conflicts = skill.conflicts ?? [];
@@ -426,12 +498,24 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             <button
               type="button"
               className="skills-row-name truncate"
-              title={`Edit ${skill.id}/SKILL.md in the Code tab`}
-              onClick={() => onOpenInEditor(skill)}
+              disabled={!canOpenInEditor}
+              title={
+                canOpenInEditor
+                  ? `Edit ${skill.id}/SKILL.md in the Code tab`
+                  : skill.readOnlyReason || 'Cannot open SKILL.md because it points outside the project directory'
+              }
+              onClick={() => {
+                if (canOpenInEditor) onOpenInEditor(skill);
+              }}
             >
               {skill.name}
             </button>
             {skill.version && <span className="provider-version">v{skill.version}</span>}
+            {isReadOnly && (
+              <span className="provider-status-chip" title={skill.readOnlyReason}>
+                Read-only
+              </span>
+            )}
             {!skill.enabled && <span className="provider-status-chip">Inactive</span>}
             {conflictBadge && (
               <button
@@ -447,8 +531,10 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </button>
             )}
           </div>
-          <div className="skills-row-desc" title={skill.description || undefined}>
-            {skill.description || 'No description in SKILL.md — agents will rarely pick this skill.'}
+          <div className="skills-row-desc" title={skill.description || skill.readOnlyReason || undefined}>
+            {isReadOnly
+              ? skill.readOnlyReason || 'Points outside the project directory and cannot be read or modified.'
+              : skill.description || 'No description in SKILL.md — agents will rarely pick this skill.'}
           </div>
           <div className="skills-row-subbar">
             <div className="skills-provider-toggles" role="group" aria-label={`Providers for ${skill.name}`}>
@@ -456,16 +542,18 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                 const active = isProviderEnabled(skill, provider);
                 const shadowed = active && isProviderShadowed(skill, provider);
                 const providerLabel = SKILL_PROVIDER_LABELS[provider];
-                const title = shadowed
-                  ? `${providerLabel}: enabled here, but overridden by a higher-priority skill — click to disable for ${providerLabel}`
-                  : active
-                    ? `Enabled for ${providerLabel} — click to disable for ${providerLabel} only`
-                    : `Disabled for ${providerLabel} — click to enable for ${providerLabel}`;
+                const title = isReadOnly
+                  ? skill.readOnlyReason || 'Read-only skill cannot be modified'
+                  : shadowed
+                    ? `${providerLabel}: enabled here, but overridden by a higher-priority skill — click to disable for ${providerLabel}`
+                    : active
+                      ? `Enabled for ${providerLabel} — click to disable for ${providerLabel} only`
+                      : `Disabled for ${providerLabel} — click to enable for ${providerLabel}`;
                 return (
                   <button
                     key={provider}
                     type="button"
-                    disabled={busy}
+                    disabled={busy || isReadOnly}
                     aria-pressed={active}
                     title={title}
                     onClick={() => void handleProviderToggle(skill, provider)}
@@ -502,12 +590,18 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         <div className="skills-row-actions">
           <label
             className="provider-toggle"
-            title={skill.enabled ? 'Deactivate for all providers' : 'Activate for all installed providers'}
+            title={
+              isReadOnly
+                ? skill.readOnlyReason || 'Read-only skill cannot be modified'
+                : skill.enabled
+                  ? 'Deactivate for all providers'
+                  : 'Activate for all installed providers'
+            }
           >
             <input
               type="checkbox"
               checked={skill.enabled}
-              disabled={busy}
+              disabled={busy || isReadOnly}
               onChange={(event) => void handleGlobalToggle(skill, event.target.checked)}
             />
             <span />
@@ -515,34 +609,33 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           <button
             type="button"
             className="settings-item-action"
-            title="Open in the Code tab"
-            disabled={busy}
-            onClick={() => onOpenInEditor(skill)}
+            title={
+              canOpenInEditor
+                ? 'Open in the Code tab'
+                : skill.readOnlyReason || 'Cannot open SKILL.md because it points outside the project directory'
+            }
+            disabled={busy || !canOpenInEditor}
+            onClick={() => {
+              if (canOpenInEditor) onOpenInEditor(skill);
+            }}
           >
             <FileCode2 size={13} />
           </button>
           <button
             type="button"
             className="settings-item-action"
-            title="Reveal in Finder"
-            disabled={busy}
-            onClick={() =>
-              void window.orion?.revealSkill?.({
-                id: skill.id,
-                path: skill.path,
-                enabled: skill.enabled,
-                scope: skill.scope,
-                ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPath } : {}),
-              })
-            }
+            title={isReadOnly ? skill.readOnlyReason || 'Cannot reveal outside project directory' : 'Reveal'}
+            aria-label={`Reveal ${skill.name}`}
+            disabled={busy || isReadOnly}
+            onClick={() => void handleReveal(skill)}
           >
             <FolderOpen size={13} />
           </button>
           <button
             type="button"
             className="settings-item-action danger"
-            title="Delete this skill"
-            disabled={busy}
+            title={isReadOnly ? skill.readOnlyReason || 'Read-only skill cannot be deleted' : 'Delete this skill'}
+            disabled={busy || isReadOnly}
             onClick={() => void handleDelete(skill)}
           >
             <Trash2 size={13} />
@@ -558,13 +651,13 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   return (
     <>
       <div className="settings-group-label">Skills overview</div>
-      <div className="settings-group">
+      <div className="settings-group settings-group-overflowing">
         <div className="skills-toolbar">
           <div className="skills-toolbar-main">
             <div className="skills-toolbar-total">
-              {loading && skills.length === 0
+              {loading && displaySkills.length === 0
                 ? 'Reading skills...'
-                : `${skills.length} skill${skills.length === 1 ? '' : 's'} · ${totalActiveCount} active${
+                : `${displaySkills.length} skill${displaySkills.length === 1 ? '' : 's'} · ${totalActiveCount} active${
                     conflictCount > 0 ? ` · ${conflictCount} with overrides` : ''
                   }`}
             </div>
@@ -588,19 +681,18 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         </div>
 
         <div className="skills-scope-bar">
-          <div className="mcp-add-segmented" role="tablist" aria-label="Skill scope filter">
+          <div className="mcp-add-segmented" role="group" aria-label="Skill scope filter">
             {(
               [
-                { id: 'all', label: `All (${skills.length})` },
+                { id: 'all', label: `All (${displaySkills.length})` },
                 { id: 'user', label: `User (${userSkills.length})` },
-                { id: 'project', label: `Project (${projectSkills.length})` },
+                { id: 'project', label: projectSkillsReady ? `Project (${projectSkills.length})` : 'Project (...)' },
               ] as Array<{ id: ScopeFilter; label: string }>
             ).map((option) => (
               <button
                 key={option.id}
                 type="button"
-                role="tab"
-                aria-selected={scopeFilter === option.id}
+                aria-pressed={scopeFilter === option.id}
                 className={`skills-scope-pill${scopeFilter === option.id ? ' active' : ''}`}
                 onClick={() => setScopeFilter(option.id)}
               >
@@ -633,7 +725,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           <div className={`skills-message${error ? ' error' : ''}`}>{error || notice}</div>
         )}
 
-        {skills.length > 0 && (
+        {displaySkills.length > 0 && (
           <div className="skills-filter">
             <input
               type="text"
@@ -655,9 +747,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             <div className="skills-toolbar skills-toolbar-compact">
               <div className="skills-toolbar-main">
                 <div className="skills-toolbar-total skills-toolbar-subtitle">
-                  {selectedProject
-                    ? `${projectSkills.length} project skill${projectSkills.length === 1 ? '' : 's'} · ${projectActiveCount} active`
-                    : 'No project selected'}
+                  {!selectedProject
+                    ? 'No project selected'
+                    : !projectSkillsReady
+                      ? `Reading skills for ${selectedProject.name}...`
+                      : `${projectSkills.length} project skill${projectSkills.length === 1 ? '' : 's'} · ${projectActiveCount} active`}
                 </div>
                 <div className="skills-toolbar-caption">
                   {selectedProject ? (
@@ -687,9 +781,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                   <button
                     type="button"
                     className="btn secondary small"
-                    onClick={() =>
-                      void window.orion?.openSkillsFolder?.({ scope: 'project', projectDir: selectedProject.path })
-                    }
+                    onClick={() => void handleOpenFolder('project', selectedProject.path)}
                     title="Open this project's .claude/skills folder"
                   >
                     <FolderOpen size={13} />
@@ -699,7 +791,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               )}
             </div>
 
-            {projectDirError && <div className="skills-message error">{projectDirError}</div>}
+            {projectSkillsReady && projectDirError && <div className="skills-message error">{projectDirError}</div>}
 
             {!selectedProject && (
               <div className="setting-row">
@@ -711,7 +803,15 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </div>
             )}
 
-            {selectedProject && !loading && projectSkills.length === 0 && !projectDirError && (
+            {selectedProject && !projectSkillsReady && (
+              <div className="setting-row">
+                <div className="setting-label">
+                  <div className="setting-label-desc">Reading project skills for {selectedProject.name}...</div>
+                </div>
+              </div>
+            )}
+
+            {selectedProject && projectSkillsReady && !loading && projectSkills.length === 0 && !projectDirError && (
               <div className="setting-row">
                 <div className="setting-label">
                   <div className="setting-label-desc">
@@ -723,7 +823,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </div>
             )}
 
-            {selectedProject && projectSkills.length > 0 && visibleProjectSkills.length === 0 && (
+            {selectedProject && projectSkillsReady && projectSkills.length > 0 && visibleProjectSkills.length === 0 && (
               <div className="setting-row">
                 <div className="setting-label">
                   <div className="setting-label-desc">No project skill matches “{search.trim()}”.</div>
@@ -731,7 +831,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </div>
             )}
 
-            {visibleProjectSkills.length > 0 && (
+            {selectedProject && projectSkillsReady && visibleProjectSkills.length > 0 && (
               <div className="skills-list">{visibleProjectSkills.map(renderSkillRow)}</div>
             )}
           </div>
@@ -771,7 +871,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                 <button
                   type="button"
                   className="btn secondary small"
-                  onClick={() => void window.orion?.openSkillsFolder?.({ scope: 'user' })}
+                  onClick={() => void handleOpenFolder('user')}
                   title="Open your user skills folder"
                 >
                   <FolderOpen size={13} />

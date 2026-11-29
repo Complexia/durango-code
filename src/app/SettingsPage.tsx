@@ -152,7 +152,13 @@ export type SettingsPageProps = {
   settingsTab: SettingsTab;
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTab>>;
   /** Opens a skill's folder in the Code tab with its SKILL.md active. */
-  handleOpenSkillInEditor: (skill: { path: string; skillFile?: string; name: string }) => void;
+  handleOpenSkillInEditor: (skill: {
+    path: string;
+    skillFile?: string | null;
+    name: string;
+    readOnly?: boolean;
+    readOnlyReason?: string;
+  }) => void;
   /** Themes: a new thread with this prompt in its composer. */
   handleCustomizeWithAgent?: (prompt: string) => void;
   /** Themes: open the thread a theme was made in. */

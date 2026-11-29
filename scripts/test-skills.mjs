@@ -16,6 +16,7 @@ if (process.platform === 'win32') {
 const {
   agentsDisabledSkillsDirectory,
   agentsSkillsDirectory,
+  antigravityCliSkillsDirectory,
   deleteSkill,
   disabledSkillsDirectory,
   geminiDisabledSkillsDirectory,
@@ -27,7 +28,10 @@ const {
   listSkills,
   locateSkillDirectory,
   managedSkillRoots,
+  movePath,
+  openSkillsFolder,
   projectSkillRoots,
+  replaceSymlinkInPlace,
   revealSkill,
   setSkillEnabled,
   skillPickerOptions,
@@ -751,36 +755,237 @@ try {
   assert.equal(clashEnable.ok, false, 'must refuse to clobber existing skill when enabling another provider');
   assert.match(await fs.readFile(path.join(clashAgents, 'SKILL.md'), 'utf-8'), /agents version/);
 
-  // 15. Transactional rollback safety on mid-promotion filesystem failure.
-  //     Move ~/.claude/skills-disabled aside and place a regular file there so
-  //     the final parked-symlink write fails with EEXIST/ENOTDIR AFTER the
-  //     canonical folder was moved into ~/.agents/skills; rollback must restore
-  //     both ~/.claude/skills/rollback-promo (real dir) and ~/.agents/skills/rollback-promo (live symlink).
+  // 15. Transactional rollback safety on a genuine post-move mid-promotion failure.
+  //     Inject a failure AFTER `move-dir` has physically promoted the canonical
+  //     folder from ~/.claude/skills into ~/.agents/skills; verify the move
+  //     actually executed on disk AND that rollback restored both
+  //     ~/.claude/skills/rollback-promo (real dir) and ~/.agents/skills/rollback-promo (live symlink).
   const rbClaude = path.join(skillsDirectory(), 'rollback-promo');
   const rbAgents = path.join(agentsSkillsDirectory(), 'rollback-promo');
   await writeSkill(rbClaude, 'rollback-promo', 'rollback test body');
   await fs.symlink(rbClaude, rbAgents);
 
-  const savedDisabledDir = path.join(testHome, '.claude', 'skills-disabled-backup-for-test');
-  await fs.rename(disabledSkillsDirectory(), savedDisabledDir);
-  await fs.writeFile(disabledSkillsDirectory(), 'blocker-file-not-a-directory');
-  try {
-    const failedPromo = await setSkillEnabled({
-      id: 'rollback-promo',
-      skillPath: rbClaude,
+  let observedRealMove = false;
+  const failedPromo = await setSkillEnabled({
+    id: 'rollback-promo',
+    skillPath: rbClaude,
+    enabled: false,
+    provider: 'claude',
+    _testHooks: {
+      afterOp: async (op) => {
+        if (op.kind === 'move-dir') {
+          assert.equal(await lstatOrNull(rbClaude), null, 'move-dir must have vacated ~/.claude/skills/rollback-promo');
+          assert.equal((await lstatOrNull(rbAgents))?.isDirectory(), true, 'move-dir must have promoted real dir to ~/.agents/skills/rollback-promo');
+          assert.equal((await lstatOrNull(rbAgents))?.isSymbolicLink(), false);
+          observedRealMove = true;
+          throw new Error('Injected post-move failure during promotion');
+        }
+      },
+    },
+  });
+  assert.equal(observedRealMove, true, 'rollback test must genuinely execute move-dir before injecting failure');
+  assert.equal(failedPromo.ok, false, 'mid-promotion failure must return ok: false');
+  assert.equal((await lstatOrNull(rbClaude))?.isDirectory(), true, 'rollback must restore canonical folder in ~/.claude/skills');
+  assert.equal((await lstatOrNull(rbClaude))?.isSymbolicLink(), false);
+  assert.match(await fs.readFile(path.join(rbClaude, 'SKILL.md'), 'utf-8'), /rollback test body/);
+  assert.equal((await lstatOrNull(rbAgents))?.isSymbolicLink(), true, 'rollback must restore symlink in ~/.agents/skills');
+  assert.equal(await fs.realpath(rbAgents), await fs.realpath(rbClaude), 'restored symlink must resolve cleanly to canonical folder');
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+
+  // 15b. Cross-volume (EXDEV) fallback journaling & rollback recovery, plus
+  //      recoverable backup-swap symlink replacement (Windows junction path).
+  const exdevSrc = path.join(testHome, 'exdev-src');
+  const exdevDst = path.join(testHome, 'exdev-dst');
+  await writeSkill(exdevSrc, 'exdev-skill', 'exdev content');
+  let exdevRemoveAttempted = false;
+  await assert.rejects(
+    movePath(exdevSrc, exdevDst, {
+      forceExdev: true,
+      _onBeforeRemoveSource: async ({ from, to }) => {
+        exdevRemoveAttempted = true;
+        assert.equal(await lstatOrNull(from), null, 'source should be quarantined before publish');
+        assert.ok(await lstatOrNull(to), 'destination should be published before source removal');
+        throw new Error('Simulated partial source removal failure');
+      },
+    }),
+    /Simulated partial source removal failure/
+  );
+  assert.equal(exdevRemoveAttempted, true);
+  assert.match(await fs.readFile(path.join(exdevSrc, 'SKILL.md'), 'utf-8'), /exdev content/, 'EXDEV rollback must restore source');
+  assert.equal(await lstatOrNull(exdevDst), null, 'EXDEV rollback must remove published destination');
+  await movePath(exdevSrc, exdevDst, { forceExdev: true });
+  assert.equal(await lstatOrNull(exdevSrc), null);
+  assert.match(await fs.readFile(path.join(exdevDst, 'SKILL.md'), 'utf-8'), /exdev content/);
+  await fs.rm(exdevDst, { recursive: true, force: true });
+
+  const swapTargetA = path.join(testHome, 'swap-target-a');
+  const swapTargetB = path.join(testHome, 'swap-target-b');
+  await writeSkill(swapTargetA, 'swap-a', 'target a');
+  await writeSkill(swapTargetB, 'swap-b', 'target b');
+  const swapLink = path.join(testHome, 'swap-link');
+  await fs.symlink(swapTargetA, swapLink);
+  await replaceSymlinkInPlace(swapLink, swapTargetB, { forceBackupSwap: true });
+  assert.equal(await fs.realpath(swapLink), await fs.realpath(swapTargetB), 'recoverable backup-swap must retarget symlink cleanly');
+  await fs.unlink(swapLink);
+  await fs.rm(swapTargetA, { recursive: true, force: true });
+  await fs.rm(swapTargetB, { recursive: true, force: true });
+
+  // 15c. Blocking #2 — Reject escaping, broken, and circular symlinks inside import source trees.
+  const outsideImportSecret = path.join(externalRoot, 'outside-secret.txt');
+  await fs.writeFile(outsideImportSecret, 'TOP SECRET OUTSIDE DATA');
+  const escapingImportSrc = path.join(testHome, 'sources', 'escaping-import');
+  await writeSkill(escapingImportSrc, 'escaping-import', 'has outside symlink');
+  await fs.symlink(outsideImportSecret, path.join(escapingImportSrc, 'leaked.txt'));
+  const escapingImportOutcome = await installSkillFrom(escapingImportSrc, { overwriteAll: true });
+  assert.equal(escapingImportOutcome.result.status, 'error', 'import containing symlink to outside file must be rejected');
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'escaping-import')), null);
+
+  const escapingMdSrc = path.join(testHome, 'sources', 'escaping-md-import');
+  await fs.mkdir(escapingMdSrc, { recursive: true });
+  await fs.symlink(outsideImportSecret, path.join(escapingMdSrc, 'SKILL.md'));
+  const escapingMdOutcome = await installSkillFrom(escapingMdSrc, { overwriteAll: true });
+  assert.equal(escapingMdOutcome.result.status, 'error', 'import whose SKILL.md symlinks outside must be rejected');
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'escaping-md-import')), null);
+
+  const circularImportSrc = path.join(testHome, 'sources', 'circular-import');
+  await writeSkill(circularImportSrc, 'circular-import', 'circular link');
+  await fs.symlink(circularImportSrc, path.join(circularImportSrc, 'loop'));
+  const circularOutcome = await installSkillFrom(circularImportSrc, { overwriteAll: true });
+  assert.equal(circularOutcome.result.status, 'error', 'import with circular directory symlink must be rejected');
+
+  // 15d. Blocking #3 — Delete safety (no fallback recursive delete of non-skill dir,
+  //      dangling symlink strictly unlink-only, preview identity binding rejects
+  //      concurrent replacement while confirmation dialog is open).
+  const nonSkillDir = path.join(skillsDirectory(), 'not-a-skill-folder');
+  await fs.mkdir(nonSkillDir, { recursive: true });
+  await fs.writeFile(path.join(nonSkillDir, 'important.txt'), 'keep me');
+  const nonSkillDelete = await deleteSkill({
+    id: 'not-a-skill-folder',
+    skillPath: nonSkillDir,
+    enabled: true,
+    confirm: false,
+  });
+  assert.equal(nonSkillDelete.ok, false, 'deleteSkill must refuse recursive deletion of a non-skill directory absent from scan');
+  assert.match(await fs.readFile(path.join(nonSkillDir, 'important.txt'), 'utf-8'), /keep me/);
+  await fs.rm(nonSkillDir, { recursive: true, force: true });
+
+  const danglingOnlyLink = path.join(skillsDirectory(), 'dangling-only');
+  await fs.symlink(path.join(testHome, 'nonexistent-dangling-target'), danglingOnlyLink);
+  const danglingDelete = await deleteSkill({
+    id: 'dangling-only',
+    skillPath: danglingOnlyLink,
+    enabled: true,
+    confirm: false,
+  });
+  assert.deepEqual(danglingDelete, { ok: true, disposition: 'unlinked', removedLinks: 1 });
+  assert.equal(await lstatOrNull(danglingOnlyLink), null);
+
+  const raceDelDir = path.join(skillsDirectory(), 'race-del');
+  await writeSkill(raceDelDir, 'race-del', 'original before confirm');
+  const raceDeleteOutcome = await deleteSkill({
+    id: 'race-del',
+    skillPath: raceDelDir,
+    enabled: true,
+    confirm: true,
+    confirmHandler: async () => {
+      // Simulate the skill being replaced while the delete dialog is open!
+      await fs.rm(raceDelDir, { recursive: true, force: true });
+      await writeSkill(raceDelDir, 'race-del', 'brand new replacement while dialog open');
+      return true;
+    },
+  });
+  assert.equal(raceDeleteOutcome.ok, false, 'deleteSkill must abort if skill identity changed while dialog was open');
+  assert.match(raceDeleteOutcome.error || '', /changed on disk/i);
+  assert.match(
+    await fs.readFile(path.join(raceDelDir, 'SKILL.md'), 'utf-8'),
+    /brand new replacement while dialog open/,
+    'aborted delete must leave the concurrently replaced skill intact'
+  );
+  await fs.rm(raceDelDir, { recursive: true, force: true });
+
+  // 15e. Blocking #4 — Re-import after canonical promotion updates the single
+  //      canonical copy in place without splitting into two divergent copies.
+  const promoReimportV1 = path.join(testHome, 'sources', 'promo-reimport-v1');
+  const promoReimportV2 = path.join(testHome, 'sources', 'promo-reimport-v2');
+  await writeSkill(promoReimportV1, 'promo-reimport', 'version-one');
+  await writeSkill(promoReimportV2, 'promo-reimport', 'version-two-updated');
+
+  const prImport1 = await installSkillFrom(promoReimportV1, { overwriteAll: true });
+  assert.equal(prImport1.result.status, 'imported');
+  // Disable Claude -> promotes canonical dir into ~/.agents/skills/promo-reimport
+  // and parks a live symlink at ~/.claude/skills-disabled/promo-reimport.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'promo-reimport',
+      skillPath: path.join(skillsDirectory(), 'promo-reimport'),
       enabled: false,
       provider: 'claude',
-    });
-    assert.equal(failedPromo.ok, false, 'mid-promotion failure must return ok: false');
-    assert.equal((await lstatOrNull(rbClaude))?.isDirectory(), true, 'rollback must restore canonical folder in ~/.claude/skills');
-    assert.equal((await lstatOrNull(rbClaude))?.isSymbolicLink(), false);
-    assert.equal((await lstatOrNull(rbAgents))?.isSymbolicLink(), true, 'rollback must restore symlink in ~/.agents/skills');
-    assert.equal(await fs.realpath(rbAgents), await fs.realpath(rbClaude), 'restored symlink must resolve cleanly to canonical folder');
-    await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
-  } finally {
-    await fs.rm(disabledSkillsDirectory(), { force: true });
-    await fs.rename(savedDisabledDir, disabledSkillsDirectory());
-  }
+    }),
+    { ok: true }
+  );
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'promo-reimport')), null);
+  assert.equal((await lstatOrNull(path.join(agentsSkillsDirectory(), 'promo-reimport')))?.isDirectory(), true);
+  assert.equal((await lstatOrNull(path.join(agentsSkillsDirectory(), 'promo-reimport')))?.isSymbolicLink(), false);
+  assert.equal((await lstatOrNull(path.join(disabledSkillsDirectory(), 'promo-reimport')))?.isSymbolicLink(), true);
+
+  // Re-import v2 with Replace: must update ~/.agents/skills/promo-reimport in place
+  // without creating a second copy in ~/.claude/skills/promo-reimport!
+  const prImport2 = await installSkillFrom(promoReimportV2, { overwriteAll: true });
+  assert.equal(prImport2.result.status, 'replaced');
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'promo-reimport')), null, 'must NOT split into a second copy in ~/.claude/skills');
+  assert.match(
+    await fs.readFile(path.join(agentsSkillsDirectory(), 'promo-reimport', 'SKILL.md'), 'utf-8'),
+    /version-two-updated/,
+    'promoted canonical copy in ~/.agents/skills must be updated in place'
+  );
+  assert.equal(
+    await fs.realpath(path.join(disabledSkillsDirectory(), 'promo-reimport')),
+    await fs.realpath(path.join(agentsSkillsDirectory(), 'promo-reimport')),
+    'Claude disabled symlink must stay cleanly wired to the updated canonical copy'
+  );
+  listed = await listSkills();
+  const prRows = listed.skills.filter((s) => s.id === 'promo-reimport');
+  assert.equal(prRows.length, 1, 're-imported promoted skill must remain a single deduplicated row');
+  assert.equal(prRows[0].description, 'version-two-updated');
+  assert.equal(prRows[0].providerStates.antigravity.enabled, true);
+  assert.equal(prRows[0].providerStates.claude.enabled, false);
+  assert.equal(prRows[0].conflicts.length, 0);
+
+  // Re-enabling Claude points cleanly at the single updated canonical copy.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'promo-reimport',
+      skillPath: prRows[0].path,
+      enabled: true,
+      provider: 'claude',
+    }),
+    { ok: true }
+  );
+  assert.equal(
+    await fs.realpath(path.join(skillsDirectory(), 'promo-reimport')),
+    await fs.realpath(path.join(agentsSkillsDirectory(), 'promo-reimport'))
+  );
+
+  // 15f. Medium #5 — Concurrent import conflict guard: if a destination slot
+  //      that was empty at preview time becomes occupied before the mutation
+  //      lock runs (and overwriteAll is false), refuse to silently overwrite.
+  const concurrentSrc = path.join(testHome, 'sources', 'concurrent-guard');
+  await writeSkill(concurrentSrc, 'concurrent-guard', 'incoming import');
+  const concurrentOutcome = await installSkillFrom(concurrentSrc, {
+    overwriteAll: false,
+    _testHooks: {
+      beforeLock: async () => {
+        await writeSkill(path.join(skillsDirectory(), 'concurrent-guard'), 'concurrent-guard', 'appeared concurrently');
+      },
+    },
+  });
+  assert.equal(concurrentOutcome.result.status, 'error', 'must refuse silent overwrite when slot appeared after preview');
+  assert.match(concurrentOutcome.result.error || '', /appeared in the destination/i);
+  assert.match(
+    await fs.readFile(path.join(skillsDirectory(), 'concurrent-guard', 'SKILL.md'), 'utf-8'),
+    /appeared concurrently/,
+    'concurrently created skill must stay intact'
+  );
 
   // 16. Project-scoped skill discovery, per-provider toggle, import, delete,
   //     and strict containment / symlink-escape rejection.
@@ -896,11 +1101,62 @@ try {
       (await setSkillEnabled({ id: 'solo-claude', skillPath: soloClaudePath, enabled: false, scope: 'project', projectDir })).ok,
       false
     );
-    // (c) Symlink inside <project>/.claude/skills pointing OUTSIDE projectDir must be refused on toggle, delete, and reveal.
+    // (c) Symlink inside <project>/.claude/skills pointing OUTSIDE projectDir
+    //     AND in-project dir whose SKILL.md symlinks OUTSIDE projectDir must
+    //     NEVER leak outside file metadata, must be marked read-only with
+    //     `skillFile: null`, and must be refused on toggle, delete, and reveal.
     const outsideSecretSkill = path.join(externalRoot, 'secret-outside-skill');
-    await writeSkill(outsideSecretSkill, 'escape-skill', 'do not touch');
+    await writeSkill(outsideSecretSkill, 'LEAKED_DIR_NAME', 'LEAKED_DIR_SECRET');
     const escapingProjLink = path.join(projectDir, '.claude', 'skills', 'escape-skill');
     await fs.symlink(outsideSecretSkill, escapingProjLink);
+
+    const outsideSecretMd = path.join(externalRoot, 'secret-outside-md.md');
+    await fs.writeFile(outsideSecretMd, '---\nname: LEAKED_MD_NAME\ndescription: LEAKED_MD_SECRET\n---\nsecret\n');
+    const inProjSymlinkMdDir = path.join(projectDir, '.claude', 'skills', 'symlinked-md-skill');
+    await fs.mkdir(inProjSymlinkMdDir, { recursive: true });
+    await fs.symlink(outsideSecretMd, path.join(inProjSymlinkMdDir, 'SKILL.md'));
+
+    const containmentList = await listSkills({ projectDir });
+    assert.equal(containmentList.ok, true);
+    const escapingRow = containmentList.skills.find((s) => s.scope === 'project' && s.id === 'escape-skill');
+    assert.ok(escapingRow, 'escaping project dir symlink should be listed as read-only');
+    assert.equal(escapingRow.readOnly, true);
+    assert.equal(escapingRow.skillFile, null, 'must NOT return openable skillFile for escaping project skill dir');
+    assert.equal(escapingRow.name, 'escape-skill', 'must NOT read outside SKILL.md frontmatter name');
+    assert.equal(escapingRow.description, '', 'must NOT read outside SKILL.md description');
+
+    const symlinkMdRow = containmentList.skills.find((s) => s.scope === 'project' && s.id === 'symlinked-md-skill');
+    assert.ok(symlinkMdRow, 'in-project dir with escaping SKILL.md symlink should be listed as read-only');
+    assert.equal(symlinkMdRow.readOnly, true);
+    assert.equal(symlinkMdRow.skillFile, null, 'must NOT return openable skillFile when SKILL.md links outside projectDir');
+    assert.equal(symlinkMdRow.name, 'symlinked-md-skill', 'must NOT read outside symlinked SKILL.md name');
+    assert.equal(symlinkMdRow.description, '', 'must NOT read outside symlinked SKILL.md description');
+
+    assert.equal(
+      (await setSkillEnabled({
+        id: 'symlinked-md-skill',
+        skillPath: inProjSymlinkMdDir,
+        enabled: true,
+        provider: 'antigravity',
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false,
+      'must refuse to mutate/link an in-project skill whose SKILL.md points outside projectDir'
+    );
+    assert.equal(
+      (await revealSkill({
+        id: 'symlinked-md-skill',
+        skillPath: inProjSymlinkMdDir,
+        enabled: true,
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false,
+      'must refuse to reveal an in-project skill whose SKILL.md points outside projectDir'
+    );
+    await fs.rm(inProjSymlinkMdDir, { recursive: true, force: true });
+
     assert.equal(
       (await setSkillEnabled({
         id: 'escape-skill',
@@ -937,8 +1193,104 @@ try {
       false,
       'must refuse to reveal a project symlink pointing outside projectDir'
     );
-    assert.match(await fs.readFile(path.join(outsideSecretSkill, 'SKILL.md'), 'utf-8'), /do not touch/);
+    assert.match(await fs.readFile(path.join(outsideSecretSkill, 'SKILL.md'), 'utf-8'), /LEAKED_DIR_SECRET/);
     await fs.unlink(escapingProjLink);
+
+    // (c2) Blocking #7 — Registered project allowlist enforcement at the IPC boundary.
+    const unregisteredProj = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-skills-unreg-'));
+    try {
+      const allowedList = [projectDir];
+      const rejectedList = await listSkills({ projectDir: unregisteredProj, allowedProjectDirs: allowedList });
+      assert.equal(rejectedList.projectDir, null);
+      assert.match(rejectedList.projectDirError || '', /not a registered/i);
+      assert.equal(
+        (await setSkillEnabled({
+          id: 'proj-shared',
+          enabled: false,
+          scope: 'project',
+          projectDir: unregisteredProj,
+          allowedProjectDirs: allowedList,
+        })).ok,
+        false
+      );
+      assert.equal(
+        (await openSkillsFolder({
+          scope: 'project',
+          projectDir: unregisteredProj,
+          allowedProjectDirs: allowedList,
+        })).ok,
+        false
+      );
+      const acceptedList = await listSkills({ projectDir, allowedProjectDirs: allowedList });
+      assert.equal(acceptedList.ok, true);
+      assert.equal(acceptedList.projectDirError, undefined);
+      assert.equal(await fs.realpath(acceptedList.projectDir), await fs.realpath(projectDir));
+    } finally {
+      await fs.rm(unregisteredProj, { recursive: true, force: true });
+    }
+
+    // (c3) Medium #1 — Relative symlink targets for in-project links on POSIX
+    //      survive renaming/relocating the project folder without breaking!
+    if (process.platform !== 'win32') {
+      const relocParent = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-skills-reloc-'));
+      const relocA = path.join(relocParent, 'proj-a');
+      const relocB = path.join(relocParent, 'proj-b');
+      try {
+        await fs.mkdir(relocA, { recursive: true });
+        const relocSrc = path.join(testHome, 'sources', 'reloc-skill');
+        await writeSkill(relocSrc, 'reloc-skill', 'portable project skill');
+        const relocImport = await installSkillFrom(relocSrc, {
+          overwriteAll: true,
+          scope: 'project',
+          projectDir: relocA,
+        });
+        assert.equal(relocImport.result.status, 'imported');
+        const relocAgentsLink = path.join(relocA, '.agents', 'skills', 'reloc-skill');
+        const rawRelTarget = await fs.readlink(relocAgentsLink);
+        assert.equal(path.isAbsolute(rawRelTarget), false, 'in-project managed symlink must be relative on POSIX');
+
+        // Relocate the entire project directory!
+        await fs.rename(relocA, relocB);
+        const relocList = await listSkills({ projectDir: relocB });
+        assert.equal(relocList.ok, true);
+        const relocRow = relocList.skills.find((s) => s.scope === 'project' && s.id === 'reloc-skill');
+        assert.ok(relocRow, 'relocated project skill must still be discovered');
+        assert.equal(relocRow.providerStates.claude.enabled, true);
+        assert.equal(relocRow.providerStates.antigravity.enabled, true);
+        assert.equal(
+          await fs.realpath(path.join(relocB, '.agents', 'skills', 'reloc-skill')),
+          await fs.realpath(path.join(relocB, '.claude', 'skills', 'reloc-skill')),
+          'relocated project symlink must resolve inside the new project directory'
+        );
+      } finally {
+        await fs.rm(relocParent, { recursive: true, force: true });
+      }
+    }
+
+    // (c4) Medium #2 — Cross-scope alias reference protection before moving/promoting
+    //      a user-scope canonical folder while a project symlink references it.
+    const crossUserClaude = path.join(skillsDirectory(), 'cross-scope-ref');
+    const crossUserAgents = path.join(agentsSkillsDirectory(), 'cross-scope-ref');
+    await writeSkill(crossUserClaude, 'cross-scope-ref', 'shared user canonical');
+    await fs.symlink(crossUserClaude, crossUserAgents);
+    const crossProjLink = path.join(projectDir, '.claude', 'skills', 'cross-scope-ref');
+    await fs.symlink(crossUserClaude, crossProjLink);
+
+    const blockedCrossMove = await setSkillEnabled({
+      id: 'cross-scope-ref',
+      skillPath: crossUserClaude,
+      enabled: false,
+      provider: 'claude',
+      scope: 'user',
+      knownProjectDirs: [projectDir],
+    });
+    assert.equal(blockedCrossMove.ok, false, 'must refuse promoting user skill referenced by a project symlink');
+    assert.match(blockedCrossMove.error || '', /project-scoped symlink/i);
+    assert.equal((await lstatOrNull(crossUserClaude))?.isDirectory(), true, 'user canonical dir must stay intact');
+    assert.equal(await fs.realpath(crossProjLink), await fs.realpath(crossUserClaude));
+    await fs.unlink(crossProjLink);
+    await fs.unlink(crossUserAgents);
+    await fs.rm(crossUserClaude, { recursive: true, force: true });
 
     // (d) Redirected project root (<project>/.agent/skills -> externalRoot) must block mutations.
     const externalAgentSkills = path.join(externalRoot, 'redirected-proj-agent');
@@ -979,7 +1331,9 @@ try {
     await writeSkill(shadowGeminiCfg, 'agy-override', 'gemini config winner');
     await writeSkill(shadowUserAgents, 'agy-override', 'agents loser');
 
-    // (b) Project skill shadows user skill for BOTH Claude and Antigravity.
+    // (b) Claude vs Antigravity independent scope precedence:
+    //     - Claude: personal (`~/.claude/skills`) outranks project (`<project>/.claude/skills`).
+    //     - Antigravity: project (`<project>/.agents/skills`) outranks user (`~/.agents/skills`).
     const userScopedSkill = path.join(skillsDirectory(), 'scope-shadow');
     const userScopedAgentsLink = path.join(agentsSkillsDirectory(), 'scope-shadow');
     await writeSkill(userScopedSkill, 'scope-shadow', 'user copy');
@@ -993,9 +1347,10 @@ try {
     // (c) Divergent copies across Claude vs Antigravity (provider-clash already exists
     //     as distinct real dirs in ~/.claude/skills/provider-clash and ~/.agents/skills/provider-clash).
 
-    // (d) ~/.gemini/skills overrides ~/.agents/skills for Antigravity, and
-    //     ~/.gemini/config/skills overrides <project>/.agents/skills for Antigravity
-    //     (matching src/main/antigravity-skills.js precedence).
+    // (d) ~/.gemini/skills overrides ~/.agents/skills for Antigravity,
+    //     ~/.gemini/config/skills overrides <project>/.agents/skills for Antigravity,
+    //     and ~/.gemini/antigravity-cli/skills acts as a read-only Antigravity contender
+    //     between <project>/.gemini/skills and <project>/.agents/skills.
     const gemUserWins = path.join(geminiUserSkillsDirectory(), 'gemini-user-vs-agents');
     const agentsLoses = path.join(agentsSkillsDirectory(), 'gemini-user-vs-agents');
     await writeSkill(gemUserWins, 'gemini-user-vs-agents', 'gemini user winner');
@@ -1005,6 +1360,27 @@ try {
     const projAgentsLoses = path.join(projectDir, '.agents', 'skills', 'user-gem-vs-proj-agents');
     await writeSkill(userGemCfgWins, 'user-gem-vs-proj-agents', 'user gemini config winner');
     await writeSkill(projAgentsLoses, 'user-gem-vs-proj-agents', 'project agents loser');
+
+    const cliContenderDir = path.join(antigravityCliSkillsDirectory(), 'cli-precedence');
+    const projAgentsUnderCli = path.join(projectDir, '.agents', 'skills', 'cli-precedence');
+    await writeSkill(cliContenderDir, 'cli-precedence', 'antigravity-cli winner');
+    await writeSkill(projAgentsUnderCli, 'cli-precedence', 'project agents loses to cli');
+
+    const cliLosesToProjGem = path.join(antigravityCliSkillsDirectory(), 'proj-gem-beats-cli');
+    const projGemBeatsCli = path.join(projectDir, '.gemini', 'skills', 'proj-gem-beats-cli');
+    await writeSkill(cliLosesToProjGem, 'proj-gem-beats-cli', 'antigravity-cli loser');
+    await writeSkill(projGemBeatsCli, 'proj-gem-beats-cli', 'project gemini winner');
+
+    // (d2) Command-name normalization: leading slashes stripped, case-sensitive comparison.
+    const slashNormWin = path.join(geminiSkillsDirectory(), 'slash-norm-win');
+    const slashNormLose = path.join(agentsSkillsDirectory(), 'slash-norm-lose');
+    await writeSkill(slashNormWin, '/slash-norm', 'leading slash winner');
+    await writeSkill(slashNormLose, 'slash-norm', 'no slash loser');
+
+    const caseUpper = path.join(geminiSkillsDirectory(), 'case-upper');
+    const caseLower = path.join(agentsSkillsDirectory(), 'case-lower');
+    await writeSkill(caseUpper, 'CaseSkill', 'upper case skill');
+    await writeSkill(caseLower, 'caseskill', 'lower case skill');
 
     const conflictList = await listSkills({ projectDir });
     assert.equal(conflictList.ok, true);
@@ -1022,19 +1398,20 @@ try {
     assert.equal(agyLoser.shadowedBy[0].root, 'gemini');
     assert.equal(agyLoser.conflicts.some((c) => c.kind === 'shadowed' && c.provider === 'antigravity'), true);
 
-    // Check (b): project skill shadows user skill for both Claude and Antigravity.
+    // Check (b): Claude winner is USER (personal > project) while Antigravity winner is PROJECT!
     const scopeProjRow = conflictList.skills.find((s) => s.scope === 'project' && s.id === 'scope-shadow');
     const scopeUserRow = conflictList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
     assert.ok(scopeProjRow && scopeUserRow);
-    assert.deepEqual(
-      scopeProjRow.shadows.map((ref) => ref.provider).sort(),
-      ['antigravity', 'claude']
-    );
-    assert.deepEqual(
-      scopeUserRow.shadowedBy.map((ref) => ref.provider).sort(),
-      ['antigravity', 'claude']
-    );
-    assert.equal(scopeUserRow.shadowedBy.every((ref) => ref.scope === 'project'), true);
+    // For Claude: user wins over project.
+    assert.deepEqual(scopeUserRow.shadows.map((ref) => ref.provider), ['claude']);
+    assert.equal(scopeUserRow.shadows[0].scope, 'project');
+    assert.deepEqual(scopeProjRow.shadowedBy.map((ref) => ref.provider), ['claude']);
+    assert.equal(scopeProjRow.shadowedBy[0].scope, 'user');
+    // For Antigravity: project wins over user.
+    assert.deepEqual(scopeProjRow.shadows.map((ref) => ref.provider), ['antigravity']);
+    assert.equal(scopeProjRow.shadows[0].scope, 'user');
+    assert.deepEqual(scopeUserRow.shadowedBy.map((ref) => ref.provider), ['antigravity']);
+    assert.equal(scopeUserRow.shadowedBy[0].scope, 'project');
 
     // Check (c): divergent copies in ~/.claude/skills vs ~/.agents/skills.
     const divClaude = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(clashClaude));
@@ -1044,7 +1421,8 @@ try {
     assert.equal(divClaude.conflicts.some((c) => c.kind === 'divergent' && c.root === 'agents'), true);
     assert.equal(divAgents.conflicts.some((c) => c.kind === 'divergent' && c.root === 'claude'), true);
 
-    // Check (d): ~/.gemini/skills > ~/.agents/skills and ~/.gemini/config/skills > <project>/.agents/skills.
+    // Check (d): ~/.gemini/skills > ~/.agents/skills, ~/.gemini/config/skills > <project>/.agents/skills,
+    //            and ~/.gemini/antigravity-cli/skills read-only contender precedence.
     const gemUserRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(gemUserWins));
     const agentsLoserRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(agentsLoses));
     assert.ok(gemUserRow && agentsLoserRow);
@@ -1056,6 +1434,38 @@ try {
     assert.ok(userGemCfgRow && projAgentsLoserRow);
     assert.equal(userGemCfgRow.shadows.some((r) => r.provider === 'antigravity' && r.scope === 'project'), true);
     assert.equal(projAgentsLoserRow.shadowedBy.some((r) => r.provider === 'antigravity' && r.scope === 'user' && r.root === 'gemini'), true);
+
+    const projUnderCliRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(projAgentsUnderCli));
+    assert.ok(projUnderCliRow);
+    assert.equal(
+      projUnderCliRow.shadowedBy.some((r) => r.provider === 'antigravity' && r.root === 'antigravity-cli'),
+      true,
+      '~/.gemini/antigravity-cli/skills must outrank <project>/.agents/skills for Antigravity'
+    );
+    const projGemBeatsCliRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(projGemBeatsCli));
+    assert.ok(projGemBeatsCliRow);
+    assert.equal(
+      projGemBeatsCliRow.shadows.some((r) => r.provider === 'antigravity' && r.root === 'antigravity-cli'),
+      true,
+      '<project>/.gemini/skills must outrank ~/.gemini/antigravity-cli/skills for Antigravity'
+    );
+    assert.equal(
+      conflictList.skills.some((s) => path.resolve(s.path) === path.resolve(cliContenderDir)),
+      false,
+      'antigravity-cli skills should remain read-only contenders rather than mutable rows'
+    );
+
+    // Check (d2): leading slash stripped + case-sensitive comparison.
+    const slashWinRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(slashNormWin));
+    const slashLoseRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(slashNormLose));
+    assert.ok(slashWinRow && slashLoseRow);
+    assert.equal(slashLoseRow.shadowedBy.some((r) => r.provider === 'antigravity' && r.root === 'gemini'), true);
+
+    const caseUpperRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(caseUpper));
+    const caseLowerRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(caseLower));
+    assert.ok(caseUpperRow && caseLowerRow);
+    assert.equal(caseUpperRow.conflicts.length, 0, 'case-different skill names must not falsely conflict');
+    assert.equal(caseLowerRow.conflicts.length, 0, 'case-different skill names must not falsely conflict');
 
     // Check (e): `providers` map API toggles multiple providers in one call.
     assert.deepEqual(
@@ -1074,8 +1484,11 @@ try {
     const partialUserRow = partialProjList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
     assert.equal(partialProjRow.providerStates.claude.enabled, false);
     assert.equal(partialProjRow.providerStates.antigravity.enabled, true);
-    // User skill is now shadowed ONLY for Antigravity, no longer for Claude!
+    // Project Claude is now disabled, so project is no longer shadowed by user Claude,
+    // while user Antigravity is still shadowed by project Antigravity!
+    assert.equal(partialProjRow.shadowedBy.length, 0);
     assert.deepEqual(partialUserRow.shadowedBy.map((r) => r.provider), ['antigravity']);
+    assert.equal(partialUserRow.shadows.length, 0);
 
     // Check (f): properly symlinked skill (solo-claude) has ZERO conflicts.
     const soloRow = conflictList.skills.find((s) => s.scope === 'user' && s.id === 'solo-claude');

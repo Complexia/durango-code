@@ -243,7 +243,7 @@ export type SlashCommandInfo = {
 };
 
 export type SkillProviderId = 'claude' | 'antigravity';
-export type SkillRootKey = 'claude' | 'agents' | 'agent' | 'gemini' | 'gemini-user';
+export type SkillRootKey = 'claude' | 'agents' | 'agent' | 'gemini' | 'gemini-user' | 'antigravity-cli';
 export type SkillScope = 'user' | 'project';
 
 export type SkillProviderState = {
@@ -299,8 +299,12 @@ export type SkillEntry = {
   path: string;
   /** Canonical resolved path on disk (shared across symlinked roots). */
   canonicalPath?: string;
-  /** Absolute path of the skill's SKILL.md — always present. */
-  skillFile: string;
+  /** Absolute verified path of the skill's SKILL.md, or `null` when non-openable (e.g. symlink escaping project). */
+  skillFile: string | null;
+  /** True when the skill cannot be opened or modified (for example, a project symlink pointing outside the project). */
+  readOnly?: boolean;
+  /** Human-readable explanation when `readOnly` is true. */
+  readOnlyReason?: string;
   enabled: boolean;
   scope: SkillScope;
   /** Present for project-scoped skills. */
