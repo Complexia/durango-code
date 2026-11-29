@@ -134,12 +134,12 @@ contextBridge.exposeInMainWorld('orion', {
   },
 
   // Agent skills and MCP servers (Settings > Skills & MCPs)
-  listSkills: () => ipcRenderer.invoke('skills:list'),
+  listSkills: (input) => ipcRenderer.invoke('skills:list', input),
   importSkills: (input) => ipcRenderer.invoke('skills:import', input),
   setSkillEnabled: (input) => ipcRenderer.invoke('skills:setEnabled', input),
   deleteSkill: (input) => ipcRenderer.invoke('skills:delete', input),
   revealSkill: (input) => ipcRenderer.invoke('skills:reveal', input),
-  openSkillsFolder: () => ipcRenderer.invoke('skills:openFolder'),
+  openSkillsFolder: (input) => ipcRenderer.invoke('skills:openFolder', input),
   listMcps: () => ipcRenderer.invoke('mcps:list'),
   setMcpEnabled: (input) => ipcRenderer.invoke('mcps:setEnabled', input),
   listOrionMcps: () => ipcRenderer.invoke('orionMcps:list'),

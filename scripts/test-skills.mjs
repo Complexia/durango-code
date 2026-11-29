@@ -27,6 +27,8 @@ const {
   listSkills,
   locateSkillDirectory,
   managedSkillRoots,
+  projectSkillRoots,
+  revealSkill,
   setSkillEnabled,
   skillPickerOptions,
   skillsDirectory,
@@ -588,6 +590,515 @@ try {
   assert.deepEqual(linuxDirectory.properties, ['openDirectory', 'multiSelections']);
   assert.equal(linuxFiles.properties.includes('openDirectory'), false);
   assert.equal(linuxDirectory.properties.includes('openFile'), false);
+
+  // 14. Independent per-provider toggles + canonical promotion + zero dangling symlinks.
+  const promoClaude = path.join(skillsDirectory(), 'per-provider-promo');
+  const promoAgents = path.join(agentsSkillsDirectory(), 'per-provider-promo');
+  const promoGemini = path.join(geminiSkillsDirectory(), 'per-provider-promo');
+  await writeSkill(promoClaude, 'per-provider-promo', 'promoted skill body');
+  await fs.mkdir(agentsSkillsDirectory(), { recursive: true });
+  await fs.mkdir(geminiSkillsDirectory(), { recursive: true });
+  await fs.symlink(promoClaude, promoAgents);
+  await fs.symlink(promoClaude, promoGemini);
+
+  // Disable ONLY Claude while Antigravity remains active: canonical folder must
+  // promote into ~/.agents/skills, ~/.gemini/config/skills symlink must retarget
+  // to the promoted canonical folder, and ~/.claude/skills must have no entry.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'per-provider-promo',
+      skillPath: promoClaude,
+      enabled: false,
+      provider: 'claude',
+    }),
+    { ok: true }
+  );
+  assert.equal(await lstatOrNull(promoClaude), null, 'Claude active slot must be cleared');
+  assert.equal((await lstatOrNull(promoAgents))?.isDirectory(), true, 'canonical folder should promote to ~/.agents/skills');
+  assert.equal((await lstatOrNull(promoAgents))?.isSymbolicLink(), false);
+  assert.equal((await lstatOrNull(promoGemini))?.isSymbolicLink(), true, 'second Antigravity link must remain a symlink');
+  assert.equal(await fs.realpath(promoGemini), await fs.realpath(promoAgents), 'second Antigravity link must retarget to promoted canonical');
+  assert.equal(
+    (await lstatOrNull(path.join(disabledSkillsDirectory(), 'per-provider-promo')))?.isSymbolicLink(),
+    true,
+    'Claude disabled slot should hold a non-dangling parked symlink'
+  );
+  assert.equal(
+    await fs.realpath(path.join(disabledSkillsDirectory(), 'per-provider-promo')),
+    await fs.realpath(promoAgents)
+  );
+  await assertNoDanglingSymlinksIn(skillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiSkillsDirectory());
+
+  listed = await listSkills();
+  let promoRow = listed.skills.find((s) => s.id === 'per-provider-promo');
+  assert.ok(promoRow);
+  assert.equal(promoRow.enabled, true);
+  assert.equal(promoRow.providerStates.claude.enabled, false);
+  assert.equal(promoRow.providerStates.antigravity.enabled, true);
+
+  // Re-enable ONLY Claude: restores ~/.claude/skills symlink pointing to promoted canonical.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'per-provider-promo',
+      skillPath: promoRow.path,
+      enabled: true,
+      provider: 'claude',
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(promoClaude))?.isSymbolicLink(), true);
+  assert.equal(await fs.realpath(promoClaude), await fs.realpath(promoAgents));
+  await assertNoDanglingSymlinksIn(skillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiSkillsDirectory());
+
+  // Now disable ONLY Antigravity while Claude stays active: canonical promotes
+  // back into ~/.claude/skills, and BOTH Antigravity roots park cleanly.
+  listed = await listSkills();
+  promoRow = listed.skills.find((s) => s.id === 'per-provider-promo');
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'per-provider-promo',
+      skillPath: promoRow.path,
+      enabled: false,
+      provider: 'antigravity',
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(promoClaude))?.isDirectory(), true);
+  assert.equal((await lstatOrNull(promoClaude))?.isSymbolicLink(), false);
+  assert.equal(await lstatOrNull(promoAgents), null);
+  assert.equal(await lstatOrNull(promoGemini), null);
+  assert.equal(
+    await fs.realpath(path.join(agentsDisabledSkillsDirectory(), 'per-provider-promo')),
+    await fs.realpath(promoClaude)
+  );
+  assert.equal(
+    await fs.realpath(path.join(geminiDisabledSkillsDirectory(), 'per-provider-promo')),
+    await fs.realpath(promoClaude)
+  );
+  await assertNoDanglingSymlinksIn(skillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiSkillsDirectory());
+
+  listed = await listSkills();
+  promoRow = listed.skills.find((s) => s.id === 'per-provider-promo');
+  assert.equal(promoRow.enabled, true);
+  assert.equal(promoRow.providerStates.claude.enabled, true);
+  assert.equal(promoRow.providerStates.antigravity.enabled, false);
+
+  // Disable Claude too -> both disabled; then enable ONLY Antigravity from disabled state.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'per-provider-promo',
+      skillPath: promoRow.path,
+      enabled: false,
+      provider: 'claude',
+    }),
+    { ok: true }
+  );
+  listed = await listSkills();
+  promoRow = listed.skills.find((s) => s.id === 'per-provider-promo');
+  assert.equal(promoRow.enabled, false);
+  assert.equal(promoRow.providerStates.claude.enabled, false);
+  assert.equal(promoRow.providerStates.antigravity.enabled, false);
+
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'per-provider-promo',
+      skillPath: promoRow.path,
+      enabled: true,
+      provider: 'antigravity',
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(promoAgents))?.isDirectory(), true, 'enabling Antigravity from disabled state promotes canonical to active ~/.agents/skills');
+  assert.equal(await lstatOrNull(path.join(agentsDisabledSkillsDirectory(), 'per-provider-promo')), null, 'old parked symlink in promoted root must be removed');
+  assert.equal(await lstatOrNull(promoClaude), null, 'Claude must remain disabled');
+  assert.equal(await fs.realpath(promoGemini), await fs.realpath(promoAgents));
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiSkillsDirectory());
+
+  // Enabling a provider that had NO previous entry creates a clean symlink.
+  const soloClaudePath = path.join(skillsDirectory(), 'solo-claude');
+  await writeSkill(soloClaudePath, 'solo-claude', 'claude only initially');
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'solo-claude',
+      skillPath: soloClaudePath,
+      enabled: true,
+      provider: 'antigravity',
+    }),
+    { ok: true }
+  );
+  const soloAgentsLink = path.join(agentsSkillsDirectory(), 'solo-claude');
+  assert.equal((await lstatOrNull(soloAgentsLink))?.isSymbolicLink(), true);
+  assert.equal(await fs.realpath(soloAgentsLink), await fs.realpath(soloClaudePath));
+
+  // Enabling a provider when its active slot already holds a DIFFERENT skill aborts cleanly.
+  const clashClaude = path.join(skillsDirectory(), 'provider-clash');
+  const clashAgents = path.join(agentsSkillsDirectory(), 'provider-clash');
+  await writeSkill(clashClaude, 'provider-clash', 'claude version');
+  await writeSkill(clashAgents, 'provider-clash', 'agents version');
+  const clashEnable = await setSkillEnabled({
+    id: 'provider-clash',
+    skillPath: clashClaude,
+    enabled: true,
+    provider: 'antigravity',
+  });
+  assert.equal(clashEnable.ok, false, 'must refuse to clobber existing skill when enabling another provider');
+  assert.match(await fs.readFile(path.join(clashAgents, 'SKILL.md'), 'utf-8'), /agents version/);
+
+  // 15. Transactional rollback safety on mid-promotion filesystem failure.
+  //     Move ~/.claude/skills-disabled aside and place a regular file there so
+  //     the final parked-symlink write fails with EEXIST/ENOTDIR AFTER the
+  //     canonical folder was moved into ~/.agents/skills; rollback must restore
+  //     both ~/.claude/skills/rollback-promo (real dir) and ~/.agents/skills/rollback-promo (live symlink).
+  const rbClaude = path.join(skillsDirectory(), 'rollback-promo');
+  const rbAgents = path.join(agentsSkillsDirectory(), 'rollback-promo');
+  await writeSkill(rbClaude, 'rollback-promo', 'rollback test body');
+  await fs.symlink(rbClaude, rbAgents);
+
+  const savedDisabledDir = path.join(testHome, '.claude', 'skills-disabled-backup-for-test');
+  await fs.rename(disabledSkillsDirectory(), savedDisabledDir);
+  await fs.writeFile(disabledSkillsDirectory(), 'blocker-file-not-a-directory');
+  try {
+    const failedPromo = await setSkillEnabled({
+      id: 'rollback-promo',
+      skillPath: rbClaude,
+      enabled: false,
+      provider: 'claude',
+    });
+    assert.equal(failedPromo.ok, false, 'mid-promotion failure must return ok: false');
+    assert.equal((await lstatOrNull(rbClaude))?.isDirectory(), true, 'rollback must restore canonical folder in ~/.claude/skills');
+    assert.equal((await lstatOrNull(rbClaude))?.isSymbolicLink(), false);
+    assert.equal((await lstatOrNull(rbAgents))?.isSymbolicLink(), true, 'rollback must restore symlink in ~/.agents/skills');
+    assert.equal(await fs.realpath(rbAgents), await fs.realpath(rbClaude), 'restored symlink must resolve cleanly to canonical folder');
+    await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  } finally {
+    await fs.rm(disabledSkillsDirectory(), { force: true });
+    await fs.rename(savedDisabledDir, disabledSkillsDirectory());
+  }
+
+  // 16. Project-scoped skill discovery, per-provider toggle, import, delete,
+  //     and strict containment / symlink-escape rejection.
+  const projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-skills-project-'));
+  try {
+    const projClaude = path.join(projectDir, '.claude', 'skills', 'proj-shared');
+    const projAgents = path.join(projectDir, '.agents', 'skills', 'proj-shared');
+    const projGeminiOnly = path.join(projectDir, '.gemini', 'skills', 'proj-gemini');
+    await writeSkill(projClaude, 'proj-shared', 'project shared skill');
+    await fs.mkdir(path.join(projectDir, '.agents', 'skills'), { recursive: true });
+    await fs.symlink(projClaude, projAgents);
+    await writeSkill(projGeminiOnly, 'proj-gemini', 'project gemini only');
+
+    // Verify projectSkillRoots stays strictly inside projectDir.
+    const resolvedProj = path.resolve(projectDir);
+    for (const root of projectSkillRoots(projectDir)) {
+      assert.ok(path.resolve(root.activeDir).startsWith(`${resolvedProj}${path.sep}`));
+      assert.ok(path.resolve(root.disabledDir).startsWith(`${resolvedProj}${path.sep}`));
+    }
+
+    const projList = await listSkills({ projectDir });
+    assert.equal(projList.ok, true);
+    assert.equal(path.resolve(projList.projectDir), path.resolve(projectDir));
+    const projSharedRow = projList.skills.find((s) => s.scope === 'project' && s.id === 'proj-shared');
+    const projGeminiRow = projList.skills.find((s) => s.scope === 'project' && s.id === 'proj-gemini');
+    assert.ok(projSharedRow, 'project .claude + .agents symlinked skill should be discovered as one row');
+    assert.equal(projSharedRow.scope, 'project');
+    assert.equal(projSharedRow.providerStates.claude.enabled, true);
+    assert.equal(projSharedRow.providerStates.antigravity.enabled, true);
+    assert.ok(projGeminiRow, 'project .gemini/skills skill should be discovered');
+    assert.equal(projGeminiRow.providerStates.claude.enabled, false);
+    assert.equal(projGeminiRow.providerStates.antigravity.enabled, true);
+
+    // Per-provider toggle in project scope: disable Claude while keeping Antigravity active.
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-shared',
+        skillPath: projClaude,
+        enabled: false,
+        provider: 'claude',
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    assert.equal(await lstatOrNull(projClaude), null);
+    assert.equal((await lstatOrNull(projAgents))?.isDirectory(), true);
+    assert.equal((await lstatOrNull(projAgents))?.isSymbolicLink(), false);
+    await assertNoDanglingSymlinksIn(path.join(projectDir, '.agents', 'skills'));
+    await assertNoDanglingSymlinksIn(path.join(projectDir, '.claude', 'skills'));
+
+    // Enable Claude on project .gemini/skills-only skill -> creates <project>/.claude/skills/proj-gemini symlink.
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-gemini',
+        skillPath: projGeminiOnly,
+        enabled: true,
+        provider: 'claude',
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    const projGeminiClaudeLink = path.join(projectDir, '.claude', 'skills', 'proj-gemini');
+    assert.equal((await lstatOrNull(projGeminiClaudeLink))?.isSymbolicLink(), true);
+    assert.equal(await fs.realpath(projGeminiClaudeLink), await fs.realpath(projGeminiOnly));
+
+    // Import into project scope installs into <project>/.claude/skills and links into <project>/.agents/skills.
+    const projImportSrc = path.join(testHome, 'sources', 'proj-imported');
+    await writeSkill(projImportSrc, 'proj-imported', 'imported into project');
+    const projImported = await installSkillFrom(projImportSrc, {
+      overwriteAll: true,
+      scope: 'project',
+      projectDir,
+    });
+    assert.equal(projImported.result.status, 'imported');
+    assert.ok(await lstatOrNull(path.join(projectDir, '.claude', 'skills', 'proj-imported', 'SKILL.md')));
+    assert.equal(
+      (await lstatOrNull(path.join(projectDir, '.agents', 'skills', 'proj-imported')))?.isSymbolicLink(),
+      true
+    );
+
+    // Delete project-scoped skill removes canonical + companion symlink.
+    const projDeleted = await deleteSkill({
+      id: 'proj-imported',
+      skillPath: path.join(projectDir, '.claude', 'skills', 'proj-imported'),
+      enabled: true,
+      confirm: false,
+      scope: 'project',
+      projectDir,
+    });
+    assert.equal(projDeleted.ok, true);
+    assert.equal(projDeleted.removedLinks, 1);
+    assert.equal(await lstatOrNull(path.join(projectDir, '.claude', 'skills', 'proj-imported')), null);
+    assert.equal(await lstatOrNull(path.join(projectDir, '.agents', 'skills', 'proj-imported')), null);
+
+    // Strict containment & symlink-escape rejection for project scope:
+    // (a) Invalid / missing / relative / home projectDir rejected.
+    assert.equal(
+      (await setSkillEnabled({ id: 'proj-shared', enabled: false, scope: 'project', projectDir: path.join(projectDir, 'does-not-exist') })).ok,
+      false
+    );
+    assert.equal(
+      (await setSkillEnabled({ id: 'proj-shared', enabled: false, scope: 'project', projectDir: 'relative/path' })).ok,
+      false
+    );
+    assert.equal(
+      (await setSkillEnabled({ id: 'proj-shared', enabled: false, scope: 'project', projectDir: testHome })).ok,
+      false
+    );
+    // (b) Passing a user skill path under scope: 'project' rejected.
+    assert.equal(
+      (await setSkillEnabled({ id: 'solo-claude', skillPath: soloClaudePath, enabled: false, scope: 'project', projectDir })).ok,
+      false
+    );
+    // (c) Symlink inside <project>/.claude/skills pointing OUTSIDE projectDir must be refused on toggle, delete, and reveal.
+    const outsideSecretSkill = path.join(externalRoot, 'secret-outside-skill');
+    await writeSkill(outsideSecretSkill, 'escape-skill', 'do not touch');
+    const escapingProjLink = path.join(projectDir, '.claude', 'skills', 'escape-skill');
+    await fs.symlink(outsideSecretSkill, escapingProjLink);
+    assert.equal(
+      (await setSkillEnabled({
+        id: 'escape-skill',
+        skillPath: escapingProjLink,
+        enabled: true,
+        provider: 'antigravity',
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false,
+      'must refuse to enable/re-link a project symlink pointing outside projectDir'
+    );
+    assert.equal(await lstatOrNull(path.join(projectDir, '.agents', 'skills', 'escape-skill')), null);
+    assert.equal(
+      (await deleteSkill({
+        id: 'escape-skill',
+        skillPath: escapingProjLink,
+        enabled: true,
+        confirm: false,
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false,
+      'must refuse to delete a project symlink pointing outside projectDir'
+    );
+    assert.equal(
+      (await revealSkill({
+        id: 'escape-skill',
+        skillPath: escapingProjLink,
+        enabled: true,
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false,
+      'must refuse to reveal a project symlink pointing outside projectDir'
+    );
+    assert.match(await fs.readFile(path.join(outsideSecretSkill, 'SKILL.md'), 'utf-8'), /do not touch/);
+    await fs.unlink(escapingProjLink);
+
+    // (d) Redirected project root (<project>/.agent/skills -> externalRoot) must block mutations.
+    const externalAgentSkills = path.join(externalRoot, 'redirected-proj-agent');
+    await writeSkill(path.join(externalAgentSkills, 'ext-proj-skill'), 'ext-proj-skill', 'external proj skill');
+    await fs.mkdir(path.join(projectDir, '.agent'), { recursive: true });
+    await fs.symlink(externalAgentSkills, path.join(projectDir, '.agent', 'skills'));
+    assert.equal(
+      (await setSkillEnabled({
+        id: 'ext-proj-skill',
+        skillPath: path.join(projectDir, '.agent', 'skills', 'ext-proj-skill'),
+        enabled: false,
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false
+    );
+    assert.equal(
+      (await deleteSkill({
+        id: 'ext-proj-skill',
+        skillPath: path.join(projectDir, '.agent', 'skills', 'ext-proj-skill'),
+        enabled: true,
+        confirm: false,
+        scope: 'project',
+        projectDir,
+      })).ok,
+      false
+    );
+    assert.match(
+      await fs.readFile(path.join(externalAgentSkills, 'ext-proj-skill', 'SKILL.md'), 'utf-8'),
+      /external proj skill/
+    );
+    await fs.unlink(path.join(projectDir, '.agent', 'skills'));
+
+    // 17. Conflict & shadowing detection across roots and scopes.
+    // (a) ~/.gemini/config/skills overrides ~/.agents/skills for Antigravity.
+    const shadowGeminiCfg = path.join(geminiSkillsDirectory(), 'agy-override');
+    const shadowUserAgents = path.join(agentsSkillsDirectory(), 'agy-override');
+    await writeSkill(shadowGeminiCfg, 'agy-override', 'gemini config winner');
+    await writeSkill(shadowUserAgents, 'agy-override', 'agents loser');
+
+    // (b) Project skill shadows user skill for BOTH Claude and Antigravity.
+    const userScopedSkill = path.join(skillsDirectory(), 'scope-shadow');
+    const userScopedAgentsLink = path.join(agentsSkillsDirectory(), 'scope-shadow');
+    await writeSkill(userScopedSkill, 'scope-shadow', 'user copy');
+    await fs.symlink(userScopedSkill, userScopedAgentsLink);
+
+    const projScopedSkill = path.join(projectDir, '.claude', 'skills', 'scope-shadow');
+    const projScopedAgentsLink = path.join(projectDir, '.agents', 'skills', 'scope-shadow');
+    await writeSkill(projScopedSkill, 'scope-shadow', 'project override copy');
+    await fs.symlink(projScopedSkill, projScopedAgentsLink);
+
+    // (c) Divergent copies across Claude vs Antigravity (provider-clash already exists
+    //     as distinct real dirs in ~/.claude/skills/provider-clash and ~/.agents/skills/provider-clash).
+
+    // (d) ~/.gemini/skills overrides ~/.agents/skills for Antigravity, and
+    //     ~/.gemini/config/skills overrides <project>/.agents/skills for Antigravity
+    //     (matching src/main/antigravity-skills.js precedence).
+    const gemUserWins = path.join(geminiUserSkillsDirectory(), 'gemini-user-vs-agents');
+    const agentsLoses = path.join(agentsSkillsDirectory(), 'gemini-user-vs-agents');
+    await writeSkill(gemUserWins, 'gemini-user-vs-agents', 'gemini user winner');
+    await writeSkill(agentsLoses, 'gemini-user-vs-agents', 'user agents loser');
+
+    const userGemCfgWins = path.join(geminiSkillsDirectory(), 'user-gem-vs-proj-agents');
+    const projAgentsLoses = path.join(projectDir, '.agents', 'skills', 'user-gem-vs-proj-agents');
+    await writeSkill(userGemCfgWins, 'user-gem-vs-proj-agents', 'user gemini config winner');
+    await writeSkill(projAgentsLoses, 'user-gem-vs-proj-agents', 'project agents loser');
+
+    const conflictList = await listSkills({ projectDir });
+    assert.equal(conflictList.ok, true);
+
+    // Check (a): ~/.gemini/config/skills wins over ~/.agents/skills for Antigravity.
+    const agyWinner = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(shadowGeminiCfg));
+    const agyLoser = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(shadowUserAgents));
+    assert.ok(agyWinner && agyLoser);
+    assert.equal(agyWinner.shadowedBy.length, 0);
+    assert.equal(agyWinner.shadows.length, 1);
+    assert.equal(agyWinner.shadows[0].provider, 'antigravity');
+    assert.equal(agyWinner.shadows[0].root, 'agents');
+    assert.equal(agyLoser.shadowedBy.length, 1);
+    assert.equal(agyLoser.shadowedBy[0].provider, 'antigravity');
+    assert.equal(agyLoser.shadowedBy[0].root, 'gemini');
+    assert.equal(agyLoser.conflicts.some((c) => c.kind === 'shadowed' && c.provider === 'antigravity'), true);
+
+    // Check (b): project skill shadows user skill for both Claude and Antigravity.
+    const scopeProjRow = conflictList.skills.find((s) => s.scope === 'project' && s.id === 'scope-shadow');
+    const scopeUserRow = conflictList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
+    assert.ok(scopeProjRow && scopeUserRow);
+    assert.deepEqual(
+      scopeProjRow.shadows.map((ref) => ref.provider).sort(),
+      ['antigravity', 'claude']
+    );
+    assert.deepEqual(
+      scopeUserRow.shadowedBy.map((ref) => ref.provider).sort(),
+      ['antigravity', 'claude']
+    );
+    assert.equal(scopeUserRow.shadowedBy.every((ref) => ref.scope === 'project'), true);
+
+    // Check (c): divergent copies in ~/.claude/skills vs ~/.agents/skills.
+    const divClaude = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(clashClaude));
+    const divAgents = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(clashAgents));
+    assert.ok(divClaude && divAgents);
+    assert.equal(divClaude.shadowedBy.length, 0);
+    assert.equal(divClaude.conflicts.some((c) => c.kind === 'divergent' && c.root === 'agents'), true);
+    assert.equal(divAgents.conflicts.some((c) => c.kind === 'divergent' && c.root === 'claude'), true);
+
+    // Check (d): ~/.gemini/skills > ~/.agents/skills and ~/.gemini/config/skills > <project>/.agents/skills.
+    const gemUserRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(gemUserWins));
+    const agentsLoserRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(agentsLoses));
+    assert.ok(gemUserRow && agentsLoserRow);
+    assert.equal(gemUserRow.shadows.some((r) => r.provider === 'antigravity' && r.root === 'agents'), true);
+    assert.equal(agentsLoserRow.shadowedBy.some((r) => r.provider === 'antigravity' && r.root === 'gemini-user'), true);
+
+    const userGemCfgRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(userGemCfgWins));
+    const projAgentsLoserRow = conflictList.skills.find((s) => path.resolve(s.path) === path.resolve(projAgentsLoses));
+    assert.ok(userGemCfgRow && projAgentsLoserRow);
+    assert.equal(userGemCfgRow.shadows.some((r) => r.provider === 'antigravity' && r.scope === 'project'), true);
+    assert.equal(projAgentsLoserRow.shadowedBy.some((r) => r.provider === 'antigravity' && r.scope === 'user' && r.root === 'gemini'), true);
+
+    // Check (e): `providers` map API toggles multiple providers in one call.
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'scope-shadow',
+        skillPath: projScopedSkill,
+        enabled: true,
+        providers: { claude: false, antigravity: true },
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    const partialProjList = await listSkills({ projectDir });
+    const partialProjRow = partialProjList.skills.find((s) => s.scope === 'project' && s.id === 'scope-shadow');
+    const partialUserRow = partialProjList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
+    assert.equal(partialProjRow.providerStates.claude.enabled, false);
+    assert.equal(partialProjRow.providerStates.antigravity.enabled, true);
+    // User skill is now shadowed ONLY for Antigravity, no longer for Claude!
+    assert.deepEqual(partialUserRow.shadowedBy.map((r) => r.provider), ['antigravity']);
+
+    // Check (f): properly symlinked skill (solo-claude) has ZERO conflicts.
+    const soloRow = conflictList.skills.find((s) => s.scope === 'user' && s.id === 'solo-claude');
+    assert.ok(soloRow);
+    assert.equal(soloRow.conflicts.length, 0);
+
+    // Disabling the shadowing project skill completely clears shadowedBy on the user skill.
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'scope-shadow',
+        skillPath: partialProjRow.path,
+        enabled: false,
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    const afterDisableList = await listSkills({ projectDir });
+    const userRowAfter = afterDisableList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
+    assert.equal(userRowAfter.shadowedBy.length, 0, 'disabled project skill must no longer shadow user skill');
+  } finally {
+    await fs.rm(projectDir, { recursive: true, force: true });
+  }
 
   console.log('Skill management regression checks passed.');
 } finally {

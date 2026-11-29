@@ -6161,12 +6161,15 @@ const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
   { name: 'plan', description: 'Plan carefully before executing', argumentHint: '' },
 ];
 
-const refreshAntigravityAfterSkillChange = async () => {
+const refreshAntigravityAfterSkillChange = async (extraProjectPath) => {
   const generation = ++antigravitySkillsGeneration;
   const projectPaths = new Set([
     ...antigravityKnownSlashCommandProjects,
     ...antigravityLiveSlashCommandsByProject.keys(),
   ]);
+  if (typeof extraProjectPath === 'string' && extraProjectPath.trim()) {
+    projectPaths.add(extraProjectPath.trim());
+  }
   // Live ACP command snapshots came from pre-mutation `agy acp` processes;
   // drop them so removed/disabled skills don't linger in the slash menu.
   antigravityLiveSlashCommandsByProject.clear();
@@ -10382,22 +10385,24 @@ ipcMain.handle('openWith:open', async (_event, input) => {
 
 // --- Agent skills (Settings → Skills) -----------------------------------------
 
-ipcMain.handle('skills:list', async () => {
+ipcMain.handle('skills:list', async (_event, input) => {
   await bundledSkillsReady;
-  return listSkills();
+  return listSkills({ projectDir: input?.projectDir });
 });
 
 ipcMain.handle('skills:import', async (event, input) => {
   const result = await importSkills({
     window: BrowserWindow.fromWebContents(event.sender),
     paths: input?.paths,
+    scope: input?.scope,
+    projectDir: input?.projectDir,
   });
   const mutated =
     !result?.cancelled &&
     Array.isArray(result?.results) &&
     result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced');
   if (mutated) {
-    void refreshAntigravityAfterSkillChange();
+    void refreshAntigravityAfterSkillChange(input?.projectDir);
   }
   return result;
 });
@@ -10407,9 +10412,13 @@ ipcMain.handle('skills:setEnabled', async (_event, input) => {
     id: input?.id,
     skillPath: input?.path,
     enabled: input?.enabled,
+    provider: input?.provider,
+    providers: input?.providers,
+    scope: input?.scope,
+    projectDir: input?.projectDir,
   });
   if (result?.ok) {
-    void refreshAntigravityAfterSkillChange();
+    void refreshAntigravityAfterSkillChange(input?.projectDir);
   }
   return result;
 });
@@ -10421,18 +10430,28 @@ ipcMain.handle('skills:delete', async (event, input) => {
     skillPath: input?.path,
     enabled: input?.enabled,
     confirm: input?.confirm !== false,
+    scope: input?.scope,
+    projectDir: input?.projectDir,
   });
   if (result?.ok && !result?.cancelled) {
-    void refreshAntigravityAfterSkillChange();
+    void refreshAntigravityAfterSkillChange(input?.projectDir);
   }
   return result;
 });
 
 ipcMain.handle('skills:reveal', async (_event, input) =>
-  revealSkill({ id: input?.id, skillPath: input?.path, enabled: input?.enabled })
+  revealSkill({
+    id: input?.id,
+    skillPath: input?.path,
+    enabled: input?.enabled,
+    scope: input?.scope,
+    projectDir: input?.projectDir,
+  })
 );
 
-ipcMain.handle('skills:openFolder', async () => openSkillsFolder());
+ipcMain.handle('skills:openFolder', async (_event, input) =>
+  openSkillsFolder({ scope: input?.scope, projectDir: input?.projectDir })
+);
 
 // --- MCP servers (Settings → Skills & MCPs) ----------------------------------
 

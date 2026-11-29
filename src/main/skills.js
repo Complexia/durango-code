@@ -5,12 +5,15 @@ import fs from 'node:fs/promises';
 import { execFileAsync } from './shell-env.js';
 
 // Agent skills are plain directories holding a SKILL.md with YAML frontmatter.
-// Durango Code unifies the documented user skill roots across Claude Code
-// (~/.claude/skills) and Antigravity (~/.agents/skills, ~/.gemini/config/skills,
-// ~/.gemini/skills), deduplicating symlinked skills by canonical realpath.
-// "Deactivate" moves a skill's canonical folder and any companion symlinks into
+// Durango Code unifies the documented user and project skill roots across
+// Claude Code (.claude/skills) and Antigravity (.agents/skills, .agent/skills,
+// ~/.gemini/config/skills, .gemini/skills), deduplicating symlinked skills by
+// canonical realpath within each scope.
+// "Deactivate" moves a skill's canonical folder and/or provider symlinks into
 // each root's sibling `*-disabled` directory so nothing scans them and zero
-// dangling symlinks are left behind.
+// dangling symlinks are left behind. Per-provider toggles promote the canonical
+// folder cleanly when disabling the provider that hosted it while keeping
+// another provider active.
 const claudeHomeDirectory = () => path.join(os.homedir(), '.claude');
 const agentsHomeDirectory = () => path.join(os.homedir(), '.agents');
 const geminiHomeDirectory = () => path.join(os.homedir(), '.gemini');
@@ -27,33 +30,122 @@ export const geminiUserDisabledSkillsDirectory = () => path.join(geminiHomeDirec
 const bundledSkillsReceiptPath = () => path.join(claudeHomeDirectory(), '.orion-bundled-skills.json');
 
 const PROVIDER_ORDER = ['claude', 'antigravity'];
+const VALID_PROVIDERS = new Set(PROVIDER_ORDER);
 
-export const managedSkillRoots = () => [
-  {
-    key: 'claude',
-    provider: 'claude',
-    activeDir: skillsDirectory(),
-    disabledDir: disabledSkillsDirectory(),
+const ROOT_DISPLAY_LABELS = {
+  user: {
+    claude: '~/.claude/skills',
+    gemini: '~/.gemini/config/skills',
+    'gemini-user': '~/.gemini/skills',
+    agents: '~/.agents/skills',
   },
-  {
-    key: 'gemini',
-    provider: 'antigravity',
-    activeDir: geminiSkillsDirectory(),
-    disabledDir: geminiDisabledSkillsDirectory(),
+  project: {
+    claude: '.claude/skills',
+    gemini: '.gemini/skills',
+    agents: '.agents/skills',
+    agent: '.agent/skills',
   },
-  {
-    key: 'gemini-user',
-    provider: 'antigravity',
-    activeDir: geminiUserSkillsDirectory(),
-    disabledDir: geminiUserDisabledSkillsDirectory(),
+};
+
+const PROVIDER_DISPLAY_LABELS = {
+  claude: 'Claude',
+  antigravity: 'Antigravity',
+};
+
+// Matches Claude Code precedence (project > user) and Antigravity precedence
+// from `src/main/antigravity-skills.js` (`~/.gemini/config/skills` >
+// `<project>/.gemini/skills` > `<project>/.agents/skills` >
+// `<project>/.agent/skills` > `~/.gemini/skills` > `~/.agents/skills`).
+const PROVIDER_PRECEDENCE = {
+  claude: {
+    'project:claude': 1,
+    'user:claude': 2,
   },
-  {
-    key: 'agents',
-    provider: 'antigravity',
-    activeDir: agentsSkillsDirectory(),
-    disabledDir: agentsDisabledSkillsDirectory(),
+  antigravity: {
+    'user:gemini': 1,
+    'project:gemini': 2,
+    'project:agents': 3,
+    'project:agent': 4,
+    'user:gemini-user': 5,
+    'user:agents': 6,
   },
-];
+};
+
+export const managedSkillRoots = () => {
+  const home = os.homedir();
+  return [
+    {
+      key: 'claude',
+      scope: 'user',
+      provider: 'claude',
+      activeDir: skillsDirectory(),
+      disabledDir: disabledSkillsDirectory(),
+      baseDir: home,
+    },
+    {
+      key: 'gemini',
+      scope: 'user',
+      provider: 'antigravity',
+      activeDir: geminiSkillsDirectory(),
+      disabledDir: geminiDisabledSkillsDirectory(),
+      baseDir: home,
+    },
+    {
+      key: 'gemini-user',
+      scope: 'user',
+      provider: 'antigravity',
+      activeDir: geminiUserSkillsDirectory(),
+      disabledDir: geminiUserDisabledSkillsDirectory(),
+      baseDir: home,
+    },
+    {
+      key: 'agents',
+      scope: 'user',
+      provider: 'antigravity',
+      activeDir: agentsSkillsDirectory(),
+      disabledDir: agentsDisabledSkillsDirectory(),
+      baseDir: home,
+    },
+  ];
+};
+
+export const projectSkillRoots = (projectDir) => {
+  const resolved = path.resolve(projectDir);
+  return [
+    {
+      key: 'claude',
+      scope: 'project',
+      provider: 'claude',
+      activeDir: path.join(resolved, '.claude', 'skills'),
+      disabledDir: path.join(resolved, '.claude', 'skills-disabled'),
+      baseDir: resolved,
+    },
+    {
+      key: 'gemini',
+      scope: 'project',
+      provider: 'antigravity',
+      activeDir: path.join(resolved, '.gemini', 'skills'),
+      disabledDir: path.join(resolved, '.gemini', 'skills-disabled'),
+      baseDir: resolved,
+    },
+    {
+      key: 'agents',
+      scope: 'project',
+      provider: 'antigravity',
+      activeDir: path.join(resolved, '.agents', 'skills'),
+      disabledDir: path.join(resolved, '.agents', 'skills-disabled'),
+      baseDir: resolved,
+    },
+    {
+      key: 'agent',
+      scope: 'project',
+      provider: 'antigravity',
+      activeDir: path.join(resolved, '.agent', 'skills'),
+      disabledDir: path.join(resolved, '.agent', 'skills-disabled'),
+      baseDir: resolved,
+    },
+  ];
+};
 
 const skillFileName = 'SKILL.md';
 const archiveExtensions = new Set(['.zip']);
@@ -100,6 +192,12 @@ const isDirectory = async (target) => {
   }
 };
 
+const isPathInside = (target, container) => {
+  const resolvedTarget = path.resolve(target);
+  const resolvedContainer = path.resolve(container);
+  return resolvedTarget === resolvedContainer || resolvedTarget.startsWith(`${resolvedContainer}${path.sep}`);
+};
+
 /**
  * Resolve `targetPath` to its canonical realpath. When the target itself does
  * not exist (for example, a dangling symlink pointing into an active folder
@@ -129,20 +227,58 @@ const canonicalizePath = async (targetPath) => {
   }
 };
 
+const canonicalizeSlotPath = async (slotPath) => {
+  const resolved = path.resolve(slotPath);
+  const realParent = await canonicalizePath(path.dirname(resolved));
+  return path.join(realParent, path.basename(resolved));
+};
+
 /**
- * Check whether a managed root directory chain below `os.homedir()` traverses
- * a symlink/junction or resolves outside the user's home directory. Redirected
- * roots are treated as discovery-only so Durango Code never mutates or deletes
- * external directories behind a user-managed dotfiles symlink.
+ * Validate a project directory for project-scoped skill discovery/mutations.
+ * Requires an existing directory path and rejects `$HOME` itself so project
+ * roots never alias user roots.
  */
-const isRootRedirected = async (dirPath) => {
-  const home = path.resolve(os.homedir());
+const validateProjectDir = async (projectDir) => {
+  if (typeof projectDir !== 'string') return { ok: false, error: 'Project directory is required.' };
+  const trimmed = projectDir.trim();
+  if (!trimmed || trimmed.includes('\0') || !path.isAbsolute(trimmed)) {
+    return { ok: false, error: 'Project directory must be an absolute path.' };
+  }
+  const resolved = path.resolve(trimmed);
+  let stat;
+  try {
+    stat = await fs.stat(resolved);
+  } catch {
+    return { ok: false, error: 'Project directory does not exist.' };
+  }
+  if (!stat.isDirectory()) {
+    return { ok: false, error: 'Project path is not a directory.' };
+  }
+  const [canonicalProjectDir, canonicalHome] = await Promise.all([
+    canonicalizePath(resolved),
+    canonicalizePath(os.homedir()),
+  ]);
+  if (canonicalProjectDir === canonicalHome) {
+    return { ok: false, error: 'Project directory matches your home directory; manage those skills under User scope.' };
+  }
+  return { ok: true, projectDir: resolved, canonicalProjectDir };
+};
+
+/**
+ * Check whether a managed root directory chain below `baseDir` (defaults to
+ * `os.homedir()` for user roots, or `projectDir` for project roots) traverses
+ * a symlink/junction or resolves outside `baseDir`. Redirected roots are
+ * treated as discovery-only so Durango Code never mutates or deletes external
+ * directories behind a user-managed dotfiles symlink.
+ */
+const isRootRedirected = async (dirPath, baseDir = os.homedir()) => {
+  const base = path.resolve(baseDir);
   const resolved = path.resolve(dirPath);
-  const rel = path.relative(home, resolved);
+  const rel = path.relative(base, resolved);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true;
 
   const segments = rel.split(path.sep).filter(Boolean);
-  let cursor = home;
+  let cursor = base;
   for (const segment of segments) {
     cursor = path.join(cursor, segment);
     const stat = await safeLstat(cursor);
@@ -150,8 +286,8 @@ const isRootRedirected = async (dirPath) => {
     if (stat.isSymbolicLink()) return true;
   }
 
-  const [canonHome, canonDir] = await Promise.all([canonicalizePath(home), canonicalizePath(resolved)]);
-  if (canonDir !== canonHome && !canonDir.startsWith(`${canonHome}${path.sep}`)) return true;
+  const [canonBase, canonDir] = await Promise.all([canonicalizePath(base), canonicalizePath(resolved)]);
+  if (canonDir !== canonBase && !canonDir.startsWith(`${canonBase}${path.sep}`)) return true;
   return false;
 };
 
@@ -207,15 +343,17 @@ const replaceSymlinkInPlace = async (linkPath, newTarget) => {
 };
 
 /**
- * Create a managed symlink in `~/.agents/skills/<id>` pointing to the canonical
- * folder in `~/.claude/skills/<id>` so Antigravity discovers bundled and
- * imported skills automatically. Never clobbers an existing real folder, a
- * symlink pointing elsewhere, or an externally symlinked `~/.agents/skills`.
+ * Create a managed symlink in the scope's `.agents/skills/<id>` root pointing
+ * to `canonicalTarget` so Antigravity discovers bundled and imported skills
+ * automatically. Never clobbers an existing real folder, a symlink pointing
+ * elsewhere, or an externally symlinked `.agents/skills`.
  */
-const ensureAgentsSymlink = async (id, canonicalTarget) => {
+const ensureAgentsSymlink = async (id, canonicalTarget, roots = managedSkillRoots()) => {
   if (!isSafeSkillId(id)) return false;
-  if (await isRootRedirected(agentsSkillsDirectory())) return false;
-  const linkPath = path.join(agentsSkillsDirectory(), id);
+  const agentsRoot = roots.find((root) => root.key === 'agents');
+  if (!agentsRoot) return false;
+  if (await isRootRedirected(agentsRoot.activeDir, agentsRoot.baseDir)) return false;
+  const linkPath = path.join(agentsRoot.activeDir, id);
   const existing = await safeLstat(linkPath);
   if (existing) return false;
   try {
@@ -227,21 +365,23 @@ const ensureAgentsSymlink = async (id, canonicalTarget) => {
 };
 
 /**
- * When a disabled skill in `~/.claude/skills-disabled/<id>` is replaced and
+ * When a disabled skill in `.claude/skills-disabled/<id>` is replaced and
  * reactivated at `enabledTarget`, restore any companion symlinks parked in
  * other roots' `*-disabled` directories back into their active roots if their
  * active slot is free, retargeting links that pointed into `skills-disabled`.
  */
-const restoreCompanionDisabledSymlinks = async (enabledTarget, previousTargets = []) => {
+const restoreCompanionDisabledSymlinks = async (enabledTarget, previousTargets = [], roots = managedSkillRoots()) => {
   const canonEnabled = await canonicalizePath(enabledTarget);
   const matchSet = new Set([canonEnabled]);
   for (const prev of previousTargets) {
     if (prev) matchSet.add(await canonicalizePath(prev));
   }
 
-  for (const root of managedSkillRoots()) {
+  for (const root of roots) {
     if (root.key === 'claude') continue;
-    if ((await isRootRedirected(root.activeDir)) || (await isRootRedirected(root.disabledDir))) continue;
+    if ((await isRootRedirected(root.activeDir, root.baseDir)) || (await isRootRedirected(root.disabledDir, root.baseDir))) {
+      continue;
+    }
     let entries;
     try {
       entries = await fs.readdir(root.disabledDir, { withFileTypes: true });
@@ -419,17 +559,16 @@ const measureTree = async (root) => {
   return { bytes, files };
 };
 
-const getCanonicalRoots = async () => {
-  const roots = managedSkillRoots();
-  return Promise.all(
+const getCanonicalRoots = async (roots = managedSkillRoots()) =>
+  Promise.all(
     roots.map(async (root, index) => ({
       ...root,
       order: index,
       canonActiveDir: await canonicalizePath(root.activeDir),
       canonDisabledDir: await canonicalizePath(root.disabledDir),
+      canonBaseDir: await canonicalizePath(root.baseDir),
     }))
   );
-};
 
 /**
  * Map a managed active path to its sibling disabled path (or vice versa) when
@@ -554,8 +693,25 @@ const scanRootDirectory = async (root, dir, enabled, canonicalRoots) => {
   return found;
 };
 
-const scanSkillGroups = async () => {
-  const canonicalRoots = await getCanonicalRoots();
+const buildProviderStates = (entries) => {
+  const states = {};
+  for (const provider of PROVIDER_ORDER) {
+    const providerEntries = entries.filter((entry) => entry.root.provider === provider);
+    states[provider] = {
+      enabled: providerEntries.some((entry) => entry.enabled && !entry.dangling),
+      installed: providerEntries.length > 0,
+      roots: [...new Set(providerEntries.map((entry) => entry.root.key))],
+    };
+  }
+  return states;
+};
+
+const scanSkillGroups = async (roots = managedSkillRoots()) => {
+  const canonicalRoots = await getCanonicalRoots(roots);
+  const scope = canonicalRoots[0]?.scope ?? 'user';
+  const baseDir = canonicalRoots[0]?.baseDir ?? os.homedir();
+  const canonBaseDir = canonicalRoots[0]?.canonBaseDir ?? (await canonicalizePath(baseDir));
+
   const scanTasks = [];
   for (const root of canonicalRoots) {
     scanTasks.push(scanRootDirectory(root, root.activeDir, true, canonicalRoots));
@@ -588,14 +744,19 @@ const scanSkillGroups = async () => {
     const enabled = group.entries.some((entry) => entry.enabled && !entry.dangling);
     const providerSet = new Set(group.entries.map((entry) => entry.root.provider));
     const providers = PROVIDER_ORDER.filter((provider) => providerSet.has(provider));
+    const providerStates = buildProviderStates(group.entries);
 
     groups.push({
+      scope,
+      baseDir,
+      canonBaseDir,
       canonicalPath: group.canonicalPath,
       canonicalEntry,
       primaryEntry,
       entries: group.entries,
       enabled,
       providers,
+      providerStates,
     });
   }
 
@@ -618,6 +779,7 @@ const buildSkillEntry = async (group) => {
     .sort((a, b) => a.root.order - b.root.order || a.id.localeCompare(b.id))
     .map((entry) => ({
       root: entry.root.key,
+      scope: group.scope,
       provider: entry.root.provider,
       id: entry.id,
       path: entry.path,
@@ -637,30 +799,228 @@ const buildSkillEntry = async (group) => {
     // to join paths itself.
     skillFile: path.join(group.canonicalPath, skillFileName),
     enabled: group.enabled,
-    scope: 'user',
+    scope: group.scope,
+    ...(group.scope === 'project' ? { projectDir: group.baseDir } : {}),
     providers: group.providers,
+    providerStates: group.providerStates,
     locations,
+    shadowedBy: [],
+    shadows: [],
+    conflicts: [],
     bytes,
     files,
     updatedAt: stats?.mtime ? stats.mtime.toISOString() : null,
   };
 };
 
-export const listSkills = async () => {
-  const roots = managedSkillRoots();
+const formatRootDisplay = (scope, rootKey) => {
+  const base = ROOT_DISPLAY_LABELS[scope]?.[rootKey] || rootKey;
+  return scope === 'project' ? `project ${base}` : base;
+};
+
+const getBestActiveLocationForProvider = (skill, provider) => {
+  const ranks = PROVIDER_PRECEDENCE[provider] || {};
+  let best = null;
+  let bestRank = Infinity;
+  for (const loc of skill.locations || []) {
+    if (loc.provider !== provider || !loc.enabled) continue;
+    const rank = ranks[`${loc.scope}:${loc.root}`] ?? 999;
+    if (rank < bestRank) {
+      bestRank = rank;
+      best = loc;
+    }
+  }
+  return best ? { loc: best, rank: bestRank } : null;
+};
+
+/**
+ * Annotate all discovered skills (across user and project scopes) with
+ * structured shadowing (`shadowedBy`, `shadows`) and divergent-copy
+ * (`conflicts`) metadata.
+ *
+ * Precedence follows each provider's actual discovery rules:
+ * - Claude: project `.claude/skills` > user `~/.claude/skills`
+ * - Antigravity: `~/.gemini/config/skills` > `<project>/.gemini/skills` >
+ *   `<project>/.agents/skills` > `<project>/.agent/skills` >
+ *   `~/.gemini/skills` > `~/.agents/skills`
+ */
+const annotateSkillConflicts = (skills) => {
+  const byName = new Map();
+  for (const skill of skills) {
+    skill.shadowedBy = [];
+    skill.shadows = [];
+    skill.conflicts = [];
+    const nameKey = String(skill.name || skill.id || '')
+      .trim()
+      .toLowerCase();
+    if (!nameKey) continue;
+    let bucket = byName.get(nameKey);
+    if (!bucket) {
+      bucket = [];
+      byName.set(nameKey, bucket);
+    }
+    bucket.push(skill);
+  }
+
+  for (const bucket of byName.values()) {
+    if (bucket.length < 2) continue;
+
+    // Track pairs already related by provider-level shadowing so we don't also
+    // emit redundant `divergent` entries for the same pair.
+    const shadowedPairs = new Set();
+    const pairKey = (a, b) =>
+      a.canonicalPath < b.canonicalPath
+        ? `${a.scope}:${a.canonicalPath}||${b.scope}:${b.canonicalPath}`
+        : `${b.scope}:${b.canonicalPath}||${a.scope}:${a.canonicalPath}`;
+
+    for (const provider of PROVIDER_ORDER) {
+      const contenders = [];
+      for (const skill of bucket) {
+        const best = getBestActiveLocationForProvider(skill, provider);
+        if (!best) continue;
+        contenders.push({ skill, loc: best.loc, rank: best.rank });
+      }
+      if (contenders.length < 2) continue;
+
+      contenders.sort((a, b) => a.rank - b.rank || a.skill.path.localeCompare(b.skill.path));
+      const winner = contenders[0];
+      const winnerLabel = formatRootDisplay(winner.skill.scope, winner.loc.root);
+      const providerLabel = PROVIDER_DISPLAY_LABELS[provider] || provider;
+
+      for (let i = 1; i < contenders.length; i += 1) {
+        const loser = contenders[i];
+        // Identical canonical targets (e.g. a project symlink pointing at a
+        // user skill) load the exact same SKILL.md and are not a conflict.
+        if (loser.skill.canonicalPath === winner.skill.canonicalPath) continue;
+
+        shadowedPairs.add(pairKey(winner.skill, loser.skill));
+        const loserLabel = formatRootDisplay(loser.skill.scope, loser.loc.root);
+
+        const shadowedRef = {
+          provider,
+          scope: winner.skill.scope,
+          root: winner.loc.root,
+          id: winner.skill.id,
+          name: winner.skill.name,
+          path: winner.loc.path,
+          canonicalPath: winner.skill.canonicalPath,
+          reason: `Overridden by ${winnerLabel} for ${providerLabel}`,
+        };
+        loser.skill.shadowedBy.push(shadowedRef);
+        loser.skill.conflicts.push({ kind: 'shadowed', ...shadowedRef });
+
+        const shadowsRef = {
+          provider,
+          scope: loser.skill.scope,
+          root: loser.loc.root,
+          id: loser.skill.id,
+          name: loser.skill.name,
+          path: loser.loc.path,
+          canonicalPath: loser.skill.canonicalPath,
+          reason: `Overrides ${loserLabel} for ${providerLabel}`,
+        };
+        winner.skill.shadows.push(shadowsRef);
+        winner.skill.conflicts.push({ kind: 'shadows', ...shadowsRef });
+      }
+    }
+
+    // Detect divergent active copies across different roots/providers (e.g.
+    // separate directories in `.claude/skills` and `.agents/skills` with the
+    // same name) that don't already shadow each other within one provider.
+    const activeSkills = bucket.filter((skill) => skill.enabled);
+    for (let i = 0; i < activeSkills.length; i += 1) {
+      for (let j = i + 1; j < activeSkills.length; j += 1) {
+        const a = activeSkills[i];
+        const b = activeSkills[j];
+        if (a.canonicalPath === b.canonicalPath) continue;
+        if (shadowedPairs.has(pairKey(a, b))) continue;
+
+        const aLoc = (a.locations || []).find((loc) => loc.enabled) ?? a.locations?.[0];
+        const bLoc = (b.locations || []).find((loc) => loc.enabled) ?? b.locations?.[0];
+        if (!aLoc || !bLoc) continue;
+
+        const aLabel = formatRootDisplay(a.scope, aLoc.root);
+        const bLabel = formatRootDisplay(b.scope, bLoc.root);
+        const aProviderLabel = PROVIDER_DISPLAY_LABELS[aLoc.provider] || aLoc.provider;
+        const bProviderLabel = PROVIDER_DISPLAY_LABELS[bLoc.provider] || bLoc.provider;
+
+        a.conflicts.push({
+          kind: 'divergent',
+          provider: bLoc.provider,
+          scope: b.scope,
+          root: bLoc.root,
+          id: b.id,
+          name: b.name,
+          path: bLoc.path,
+          canonicalPath: b.canonicalPath,
+          reason: `Separate copy in ${bLabel} (${bProviderLabel}); providers load different versions`,
+        });
+        b.conflicts.push({
+          kind: 'divergent',
+          provider: aLoc.provider,
+          scope: a.scope,
+          root: aLoc.root,
+          id: a.id,
+          name: a.name,
+          path: aLoc.path,
+          canonicalPath: a.canonicalPath,
+          reason: `Separate copy in ${aLabel} (${aProviderLabel}); providers load different versions`,
+        });
+      }
+    }
+  }
+};
+
+export const listSkills = async ({ projectDir } = {}) => {
+  const userRoots = managedSkillRoots();
+  let validatedProject = null;
+  let projectDirError;
+
+  if (typeof projectDir === 'string' && projectDir.trim()) {
+    const check = await validateProjectDir(projectDir);
+    if (check.ok) validatedProject = check;
+    else projectDirError = check.error;
+  }
+
+  const projRoots = validatedProject ? projectSkillRoots(validatedProject.projectDir) : [];
+
   try {
-    const groups = await scanSkillGroups();
-    const built = await Promise.all(groups.map((group) => buildSkillEntry(group)));
-    const skills = built
-      .filter(Boolean)
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    const [userGroups, projectGroups] = await Promise.all([
+      scanSkillGroups(userRoots),
+      validatedProject ? scanSkillGroups(projRoots) : Promise.resolve([]),
+    ]);
+    const [builtUser, builtProject] = await Promise.all([
+      Promise.all(userGroups.map((group) => buildSkillEntry(group))),
+      Promise.all(projectGroups.map((group) => buildSkillEntry(group))),
+    ]);
+
+    const sortByName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    const userSkills = builtUser.filter(Boolean).sort(sortByName);
+    const projectSkills = builtProject.filter(Boolean).sort(sortByName);
+    const allSkills = [...userSkills, ...projectSkills];
+
+    annotateSkillConflicts(allSkills);
+
     return {
       ok: true,
-      skills,
+      skills: allSkills,
+      userSkills,
+      projectSkills,
+      projectDir: validatedProject ? validatedProject.projectDir : null,
+      ...(projectDirError ? { projectDirError } : {}),
       skillsPath: skillsDirectory(),
       disabledPath: disabledSkillsDirectory(),
-      roots: roots.map((root) => ({
+      projectSkillsPath: validatedProject ? path.join(validatedProject.projectDir, '.claude', 'skills') : null,
+      roots: userRoots.map((root) => ({
         key: root.key,
+        scope: 'user',
+        provider: root.provider,
+        activePath: root.activeDir,
+        disabledPath: root.disabledDir,
+      })),
+      projectRoots: projRoots.map((root) => ({
+        key: root.key,
+        scope: 'project',
         provider: root.provider,
         activePath: root.activeDir,
         disabledPath: root.disabledDir,
@@ -670,10 +1030,23 @@ export const listSkills = async () => {
     return {
       ok: false,
       skills: [],
+      userSkills: [],
+      projectSkills: [],
+      projectDir: validatedProject ? validatedProject.projectDir : null,
+      ...(projectDirError ? { projectDirError } : {}),
       skillsPath: skillsDirectory(),
       disabledPath: disabledSkillsDirectory(),
-      roots: roots.map((root) => ({
+      projectSkillsPath: validatedProject ? path.join(validatedProject.projectDir, '.claude', 'skills') : null,
+      roots: userRoots.map((root) => ({
         key: root.key,
+        scope: 'user',
+        provider: root.provider,
+        activePath: root.activeDir,
+        disabledPath: root.disabledDir,
+      })),
+      projectRoots: projRoots.map((root) => ({
+        key: root.key,
+        scope: 'project',
         provider: root.provider,
         activePath: root.activeDir,
         disabledPath: root.disabledDir,
@@ -683,10 +1056,10 @@ export const listSkills = async () => {
   }
 };
 
-const matchManagedSlot = (id, skillPath) => {
+const matchManagedSlot = (id, skillPath, roots = managedSkillRoots()) => {
   if (!isSafeSkillId(id) || typeof skillPath !== 'string' || !skillPath) return null;
   const resolved = path.resolve(skillPath);
-  for (const root of managedSkillRoots()) {
+  for (const root of roots) {
     const activeCandidate = path.join(root.activeDir, id);
     if (path.resolve(activeCandidate) === resolved) {
       return { root, directory: activeCandidate, enabled: true };
@@ -699,21 +1072,80 @@ const matchManagedSlot = (id, skillPath) => {
   return null;
 };
 
-export const locateSkillDirectory = async ({ id, skillPath, enabled }) => {
+/**
+ * Resolve which scope + roots an operation targets.
+ * - Explicit `scope: 'project'` requires a valid existing `projectDir`.
+ * - Explicit `scope: 'user'` targets user roots.
+ * - Omitted `scope` infers `'project'` if `projectDir` is provided and either
+ *   `skillPath` matches a project root or no `skillPath` was given alongside a
+ *   `projectDir`.
+ */
+const resolveScopeContext = async ({ scope, projectDir, skillPath, id } = {}) => {
+  if (scope !== undefined && scope !== 'user' && scope !== 'project') {
+    return { ok: false, error: 'Invalid skill scope.' };
+  }
+
+  if (scope === 'project') {
+    const check = await validateProjectDir(projectDir);
+    if (!check.ok) return { ok: false, error: check.error };
+    return {
+      ok: true,
+      scope: 'project',
+      projectDir: check.projectDir,
+      canonicalProjectDir: check.canonicalProjectDir,
+      baseDir: check.projectDir,
+      roots: projectSkillRoots(check.projectDir),
+    };
+  }
+
+  if (scope === undefined && typeof projectDir === 'string' && projectDir.trim()) {
+    const check = await validateProjectDir(projectDir);
+    if (!check.ok) return { ok: false, error: check.error };
+    const projRoots = projectSkillRoots(check.projectDir);
+    if (!skillPath || (isSafeSkillId(id) && matchManagedSlot(id, skillPath, projRoots))) {
+      return {
+        ok: true,
+        scope: 'project',
+        projectDir: check.projectDir,
+        canonicalProjectDir: check.canonicalProjectDir,
+        baseDir: check.projectDir,
+        roots: projRoots,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    scope: 'user',
+    projectDir: null,
+    canonicalProjectDir: null,
+    baseDir: os.homedir(),
+    roots: managedSkillRoots(),
+  };
+};
+
+export const locateSkillDirectory = async ({ id, skillPath, enabled, scope, projectDir }) => {
   if (!isSafeSkillId(id)) return null;
+  const ctx = await resolveScopeContext({ scope, projectDir, skillPath, id });
+  if (!ctx.ok) return null;
+  const roots = ctx.roots;
+
   if (typeof skillPath === 'string') {
-    const matched = matchManagedSlot(id, skillPath);
+    const matched = matchManagedSlot(id, skillPath, roots);
     if (!matched) return null;
     if (typeof enabled === 'boolean' && matched.enabled !== enabled) return null;
     if (!(await lstatExists(matched.directory))) return null;
     return { directory: matched.directory, enabled: matched.enabled };
   }
   if (typeof enabled === 'boolean') {
-    const claudeExpected = path.join(enabled === false ? disabledSkillsDirectory() : skillsDirectory(), id);
-    if (await lstatExists(claudeExpected)) return { directory: claudeExpected, enabled: enabled !== false };
+    const claudeRoot = roots.find((root) => root.key === 'claude');
+    if (claudeRoot) {
+      const claudeExpected = path.join(enabled === false ? claudeRoot.disabledDir : claudeRoot.activeDir, id);
+      if (await lstatExists(claudeExpected)) return { directory: claudeExpected, enabled: enabled !== false };
+    }
 
     const otherMatches = [];
-    for (const root of managedSkillRoots()) {
+    for (const root of roots) {
       if (root.key === 'claude') continue;
       const candidate = path.join(enabled === false ? root.disabledDir : root.activeDir, id);
       if (await lstatExists(candidate)) otherMatches.push(candidate);
@@ -731,15 +1163,29 @@ export const locateSkillDirectory = async ({ id, skillPath, enabled }) => {
  * folder referenced by an active symlink, whose aggregate `enabled` is true)
  * are never rejected by an `enabled` mismatch.
  */
-const locateManagedEntry = async ({ id, skillPath, enabled }) => {
+const locateManagedEntry = async ({ id, skillPath, enabled, roots }) => {
   if (!isSafeSkillId(id)) return null;
   if (typeof skillPath === 'string' && skillPath) {
-    const matched = matchManagedSlot(id, skillPath);
+    const matched = matchManagedSlot(id, skillPath, roots);
     if (!matched) return null;
     if (!(await lstatExists(matched.directory))) return null;
     return { directory: matched.directory, enabled: matched.enabled };
   }
-  return locateSkillDirectory({ id, enabled });
+  if (typeof enabled === 'boolean') {
+    const claudeRoot = roots.find((root) => root.key === 'claude');
+    if (claudeRoot) {
+      const claudeExpected = path.join(enabled === false ? claudeRoot.disabledDir : claudeRoot.activeDir, id);
+      if (await lstatExists(claudeExpected)) return { directory: claudeExpected, enabled: enabled !== false };
+    }
+    const otherMatches = [];
+    for (const root of roots) {
+      if (root.key === 'claude') continue;
+      const candidate = path.join(enabled === false ? root.disabledDir : root.activeDir, id);
+      if (await lstatExists(candidate)) otherMatches.push(candidate);
+    }
+    if (otherMatches.length === 1) return { directory: otherMatches[0], enabled: enabled !== false };
+  }
+  return null;
 };
 
 const movePath = async (from, to) => {
@@ -775,28 +1221,97 @@ const movePath = async (from, to) => {
   }
 };
 
-const groupNeedsChange = (group, want) =>
-  group.entries.some((entry) => entry.enabled !== want || (want && entry.dangling));
+const parseDesiredProviderOverrides = ({ provider, providers, want }) => {
+  const overrides = {};
+  let hasPerProvider = false;
 
-const findGroupForToggle = (groups, { id, skillPath, want }) => {
+  if (provider !== undefined && provider !== null) {
+    if (!VALID_PROVIDERS.has(provider)) {
+      return { error: `Unknown skill provider "${provider}".` };
+    }
+    overrides[provider] = want;
+    hasPerProvider = true;
+  }
+
+  if (providers !== undefined && providers !== null) {
+    if (typeof providers !== 'object' || Array.isArray(providers)) {
+      return { error: 'Invalid providers map.' };
+    }
+    for (const [key, value] of Object.entries(providers)) {
+      if (!VALID_PROVIDERS.has(key)) {
+        return { error: `Unknown skill provider "${key}".` };
+      }
+      if (typeof value !== 'boolean') {
+        return { error: `Invalid enabled value for provider "${key}".` };
+      }
+      overrides[key] = value;
+      hasPerProvider = true;
+    }
+  }
+
+  return { hasPerProvider, overrides };
+};
+
+const computeDesiredProviders = (group, { hasPerProvider, overrides, want }) => {
+  const desired = {};
+  if (hasPerProvider) {
+    for (const p of PROVIDER_ORDER) {
+      desired[p] = typeof overrides[p] === 'boolean' ? overrides[p] : Boolean(group.providerStates[p]?.enabled);
+    }
+  } else {
+    // Global toggle: toggle every provider already present in this skill group,
+    // without creating brand-new symlinks for providers that didn't have it.
+    for (const p of PROVIDER_ORDER) {
+      desired[p] = group.providerStates[p]?.installed ? want : false;
+    }
+  }
+  return desired;
+};
+
+const groupNeedsProviderChange = (group, desired, hasPerProvider) => {
+  for (const p of PROVIDER_ORDER) {
+    if (Boolean(group.providerStates[p]?.enabled) !== Boolean(desired[p])) return true;
+  }
+  // Also repair dangling active symlinks or canonical folders living in the
+  // wrong active/disabled root for the desired provider state.
+  for (const entry of group.entries) {
+    const wantEntry = Boolean(desired[entry.root.provider]);
+    if (entry.enabled !== wantEntry || (wantEntry && entry.dangling)) return true;
+  }
+  if (!hasPerProvider && group.canonicalEntry) {
+    const wantAny = PROVIDER_ORDER.some((p) => desired[p]);
+    if (group.canonicalEntry.enabled !== wantAny) return true;
+  }
+  return false;
+};
+
+const findGroupForToggle = (groups, { id, skillPath, want, hasPerProvider, overrides, roots }) => {
   if (typeof skillPath === 'string' && skillPath) {
-    const slot = matchManagedSlot(id, skillPath);
+    const slot = matchManagedSlot(id, skillPath, roots);
     if (!slot) return { error: 'Invalid skill path.' };
     const resolved = path.resolve(slot.directory);
     const exact = groups.find((group) =>
       group.entries.some((entry) => entry.id === id && path.resolve(entry.path) === resolved)
     );
-    if (exact) return { group: exact };
+    if (exact) {
+      const desired = computeDesiredProviders(exact, { hasPerProvider, overrides, want });
+      return groupNeedsProviderChange(exact, desired, hasPerProvider)
+        ? { group: exact, desired }
+        : { alreadyInState: true };
+    }
 
-    // Idempotent check: already moved to the target sibling slot in the same root.
+    // Idempotent check: already moved to the target sibling slot in the same root
+    // (or promoted to another root in the same scope during a per-provider toggle).
     const siblingDir = want ? slot.root.activeDir : slot.root.disabledDir;
     const siblingResolved = path.resolve(path.join(siblingDir, id));
-    const already = groups.find(
-      (group) =>
-        group.enabled === want &&
-        group.entries.some((entry) => entry.id === id && path.resolve(entry.path) === siblingResolved)
+    const already = groups.find((group) =>
+      group.entries.some((entry) => entry.id === id && path.resolve(entry.path) === siblingResolved)
     );
-    if (already) return { alreadyInState: true };
+    if (already) {
+      const desired = computeDesiredProviders(already, { hasPerProvider, overrides, want });
+      if (!groupNeedsProviderChange(already, desired, hasPerProvider)) return { alreadyInState: true };
+      return { group: already, desired };
+    }
     return { error: `"${id}" is no longer installed.` };
   }
 
@@ -810,86 +1325,414 @@ const findGroupForToggle = (groups, { id, skillPath, want }) => {
     group.entries.some((entry) => entry.root.key === 'claude' && entry.id === id)
   );
   if (claudeGroups.length === 1) {
-    return groupNeedsChange(claudeGroups[0], want) ? { group: claudeGroups[0] } : { alreadyInState: true };
+    const desired = computeDesiredProviders(claudeGroups[0], { hasPerProvider, overrides, want });
+    return groupNeedsProviderChange(claudeGroups[0], desired, hasPerProvider)
+      ? { group: claudeGroups[0], desired }
+      : { alreadyInState: true };
   }
   if (claudeGroups.length > 1) {
-    const claudeNeedingMove = claudeGroups.find((group) => groupNeedsChange(group, want));
-    return claudeNeedingMove ? { group: claudeNeedingMove } : { alreadyInState: true };
+    const claudeNeedingMove = claudeGroups.find((group) => {
+      const desired = computeDesiredProviders(group, { hasPerProvider, overrides, want });
+      return groupNeedsProviderChange(group, desired, hasPerProvider);
+    });
+    if (!claudeNeedingMove) return { alreadyInState: true };
+    return {
+      group: claudeNeedingMove,
+      desired: computeDesiredProviders(claudeNeedingMove, { hasPerProvider, overrides, want }),
+    };
   }
 
   // No Claude skill matches; allow ID-only toggle only when uniquely unambiguous.
   if (matchingGroups.length === 1) {
-    return groupNeedsChange(matchingGroups[0], want) ? { group: matchingGroups[0] } : { alreadyInState: true };
+    const desired = computeDesiredProviders(matchingGroups[0], { hasPerProvider, overrides, want });
+    return groupNeedsProviderChange(matchingGroups[0], desired, hasPerProvider)
+      ? { group: matchingGroups[0], desired }
+      : { alreadyInState: true };
   }
   return { error: `Multiple skills named "${id}" exist; specify which one to update.` };
 };
 
-export const setSkillEnabled = async ({ id, skillPath, enabled }) => {
+const defaultRootForProvider = (roots, provider) => {
+  if (provider === 'claude') return roots.find((root) => root.key === 'claude') ?? null;
+  return roots.find((root) => root.key === 'agents') ?? roots.find((root) => root.provider === 'antigravity') ?? null;
+};
+
+/**
+ * Pick the active root + directory name where a managed skill's canonical
+ * folder should be promoted when its current hosting provider is disabled
+ * while another provider remains enabled.
+ */
+const choosePromotionTarget = (group, desired, roots) => {
+  const enabledProviders = PROVIDER_ORDER.filter((provider) => desired[provider]);
+  for (const provider of enabledProviders) {
+    const existingEntries = group.entries.filter((entry) => entry.root.provider === provider);
+    // Prefer an existing `.agents/skills` entry for Antigravity, otherwise the
+    // highest-priority existing entry for that provider, else the default root.
+    const preferredEntry =
+      (provider === 'antigravity' ? existingEntries.find((entry) => entry.root.key === 'agents') : null) ??
+      existingEntries[0] ??
+      null;
+    if (preferredEntry) {
+      return {
+        root: preferredEntry.root,
+        id: preferredEntry.id,
+        destPath: path.join(preferredEntry.root.activeDir, preferredEntry.id),
+      };
+    }
+    const fallbackRoot = defaultRootForProvider(roots, provider);
+    if (fallbackRoot) {
+      const fallbackId = group.canonicalEntry?.id || group.primaryEntry.id;
+      return {
+        root: fallbackRoot,
+        id: fallbackId,
+        destPath: path.join(fallbackRoot.activeDir, fallbackId),
+      };
+    }
+  }
+  return null;
+};
+
+const buildSymlinkTarget = (originalTarget, linkPath, canonicalFinalPath) => {
+  if (typeof originalTarget === 'string' && originalTarget && !path.isAbsolute(originalTarget)) {
+    return path.relative(path.dirname(linkPath), canonicalFinalPath);
+  }
+  return canonicalFinalPath;
+};
+
+/**
+ * Execute a list of transactional filesystem operations with automatic
+ * reverse-order rollback if any step or post-condition fails.
+ */
+const executeTransactionalOps = async (ops, verify) => {
+  const completed = [];
+  try {
+    for (const op of ops) {
+      if (op.kind === 'unlink-symlink') {
+        await fs.unlink(op.path);
+      } else if (op.kind === 'create-symlink') {
+        await createDirectorySymlink(op.target, op.path);
+      } else if (op.kind === 'replace-symlink') {
+        await replaceSymlinkInPlace(op.path, op.newTarget);
+      } else if (op.kind === 'move-symlink') {
+        if (op.retarget) {
+          await createDirectorySymlink(op.newTarget, op.to);
+          try {
+            await fs.unlink(op.from);
+          } catch (unlinkError) {
+            await fs.unlink(op.to).catch(() => {});
+            throw unlinkError;
+          }
+        } else {
+          await movePath(op.from, op.to);
+        }
+      } else if (op.kind === 'move-dir') {
+        await movePath(op.from, op.to);
+      }
+      completed.push(op);
+    }
+
+    if (typeof verify === 'function') {
+      await verify();
+    }
+
+    return { ok: true };
+  } catch (error) {
+    for (let i = completed.length - 1; i >= 0; i -= 1) {
+      const done = completed[i];
+      if (done.kind === 'unlink-symlink') {
+        await createDirectorySymlink(done.originalTarget, done.path).catch(() => {});
+      } else if (done.kind === 'create-symlink') {
+        await fs.unlink(done.path).catch(() => {});
+      } else if (done.kind === 'replace-symlink') {
+        await replaceSymlinkInPlace(done.path, done.originalTarget).catch(() => {});
+      } else if (done.kind === 'move-symlink') {
+        if (done.retarget) {
+          await createDirectorySymlink(done.originalTarget, done.from).catch(() => {});
+          await fs.unlink(done.to).catch(() => {});
+        } else {
+          await movePath(done.to, done.from).catch(() => {});
+        }
+      } else if (done.kind === 'move-dir') {
+        await movePath(done.to, done.from).catch(() => {});
+      }
+    }
+    return { ok: false, error: error?.message || String(error) };
+  }
+};
+
+export const setSkillEnabled = async ({ id, skillPath, enabled, provider, providers, scope, projectDir }) => {
   if (!isSafeSkillId(id)) return { ok: false, error: 'Invalid skill name.' };
   const want = enabled !== false;
+  const parsedProviders = parseDesiredProviderOverrides({ provider, providers, want });
+  if (parsedProviders.error) return { ok: false, error: parsedProviders.error };
+
   return enqueueSkillMutation(async () => {
     try {
-      const groups = await scanSkillGroups();
-      const resolved = findGroupForToggle(groups, { id, skillPath, want });
+      const ctx = await resolveScopeContext({ scope, projectDir, skillPath, id });
+      if (!ctx.ok) return { ok: false, error: ctx.error };
+
+      const groups = await scanSkillGroups(ctx.roots);
+      const resolved = findGroupForToggle(groups, {
+        id,
+        skillPath,
+        want,
+        hasPerProvider: parsedProviders.hasPerProvider,
+        overrides: parsedProviders.overrides,
+        roots: ctx.roots,
+      });
       if (resolved.alreadyInState) return { ok: true };
       if (resolved.error || !resolved.group) {
         return { ok: false, error: resolved.error || `"${id}" is no longer installed.` };
       }
 
       const group = resolved.group;
-      const canonicalFinalPath = group.canonicalEntry
-        ? path.join(
-            want ? group.canonicalEntry.root.activeDir : group.canonicalEntry.root.disabledDir,
-            group.canonicalEntry.id
-          )
-        : group.canonicalPath;
-      const canonExpectedTarget = await canonicalizePath(canonicalFinalPath);
+      const desired = resolved.desired;
+      const anyEnabled = PROVIDER_ORDER.some((p) => desired[p]);
 
-      const ops = [];
+      // Strict containment for project-scoped skills: never follow, promote, or
+      // link a symlink whose canonical target escapes the project directory.
+      if (ctx.scope === 'project' && !isPathInside(group.canonicalPath, ctx.canonicalProjectDir)) {
+        return {
+          ok: false,
+          error: `"${id}" points outside the project directory and cannot be modified from Durango Code.`,
+        };
+      }
+
       for (const entry of group.entries) {
         if (!isSafeSkillId(entry.id)) {
           return { ok: false, error: `Invalid skill name "${entry.id}".` };
         }
-        const targetDir = want ? entry.root.activeDir : entry.root.disabledDir;
-        const to = path.join(targetDir, entry.id);
-        const samePath = path.resolve(entry.path) === path.resolve(to);
+      }
 
-        if (entry.isSymlink) {
-          const originalTarget = await fs.readlink(entry.path);
-          if (want) {
-            const wouldResolve = await canonicalizePath(path.resolve(path.dirname(to), originalTarget));
-            if (wouldResolve !== canonExpectedTarget) {
-              const newTarget = path.isAbsolute(originalTarget)
-                ? canonicalFinalPath
-                : path.relative(path.dirname(to), canonicalFinalPath);
-              ops.push({
-                kind: 'symlink',
-                from: entry.path,
-                to,
-                samePath,
-                originalTarget,
-                newTarget,
-                isSymlink: true,
-              });
-              continue;
-            }
+      const canonicalEntry = group.canonicalEntry;
+      let canonicalFinalPath = group.canonicalPath;
+      let canonicalMove = null;
+      let promotionTarget = null;
+      let parkOldCanonicalAsSymlink = false;
+
+      if (canonicalEntry) {
+        const hostProvider = canonicalEntry.root.provider;
+        if (!anyEnabled) {
+          // Disabling all providers: park canonical directory in its own root's disabledDir.
+          canonicalFinalPath = path.join(canonicalEntry.root.disabledDir, canonicalEntry.id);
+          if (path.resolve(canonicalEntry.path) !== path.resolve(canonicalFinalPath)) {
+            canonicalMove = {
+              from: canonicalEntry.path,
+              to: canonicalFinalPath,
+              fromProvider: hostProvider,
+              toProvider: hostProvider,
+            };
           }
-          if (!samePath) {
-            ops.push({ kind: 'move', from: entry.path, to, samePath: false, isSymlink: true });
+        } else if (desired[hostProvider]) {
+          // Hosting provider wants ON: ensure canonical directory sits in its own activeDir.
+          canonicalFinalPath = path.join(canonicalEntry.root.activeDir, canonicalEntry.id);
+          if (path.resolve(canonicalEntry.path) !== path.resolve(canonicalFinalPath)) {
+            canonicalMove = {
+              from: canonicalEntry.path,
+              to: canonicalFinalPath,
+              fromProvider: hostProvider,
+              toProvider: hostProvider,
+            };
+          }
+        } else {
+          // Hosting provider wants OFF while another provider wants ON:
+          // promote canonical directory into an enabled provider's active root
+          // so the active provider NEVER gets a dangling symlink.
+          promotionTarget = choosePromotionTarget(group, desired, ctx.roots);
+          if (!promotionTarget || !isSafeSkillId(promotionTarget.id)) {
+            return { ok: false, error: `Could not choose a destination root for "${id}".` };
+          }
+          canonicalFinalPath = promotionTarget.destPath;
+          canonicalMove = {
+            from: canonicalEntry.path,
+            to: canonicalFinalPath,
+            fromProvider: hostProvider,
+            toProvider: promotionTarget.root.provider,
+          };
+          parkOldCanonicalAsSymlink = true;
+        }
+      }
+
+      const canonExpectedTarget = canonicalEntry
+        ? await canonicalizeSlotPath(canonicalFinalPath)
+        : await canonicalizePath(canonicalFinalPath);
+      const ops = [];
+      const vacatedPaths = new Set();
+      const plannedWritePaths = new Set();
+      const activeSymlinksToVerify = [];
+
+      // Phase 1: Move active symlinks of providers turning OFF out of active
+      // roots FIRST, so no active root holds a dangling link even transiently.
+      const preCanonicalOps = [];
+      const promotionUnlinkOps = [];
+      const postCanonicalOps = [];
+
+      for (const entry of group.entries) {
+        if (!entry.isSymlink) continue;
+
+        const entryProvider = entry.root.provider;
+        const entryWant = Boolean(desired[entryProvider]);
+        const originalTarget = await fs.readlink(entry.path);
+
+        // If canonical is being promoted into this entry's root (whether this
+        // entry is currently active at the exact destination OR parked in that
+        // root's disabledDir), unlink this symlink so the real directory takes
+        // over the root cleanly without duplicate entries.
+        if (promotionTarget && entry.root.key === promotionTarget.root.key && entry.id === promotionTarget.id) {
+          const unlinkOp = {
+            kind: 'unlink-symlink',
+            path: entry.path,
+            originalTarget,
+            root: entry.root,
+          };
+          if (path.resolve(entry.path) === path.resolve(promotionTarget.destPath)) {
+            promotionUnlinkOps.push(unlinkOp);
+            vacatedPaths.add(path.resolve(entry.path));
+          } else {
+            // Parked disabled symlink in the same root we're promoting into.
+            postCanonicalOps.push(unlinkOp);
+            vacatedPaths.add(path.resolve(entry.path));
           }
           continue;
         }
 
-        if (!samePath) {
-          ops.push({ kind: 'move', from: entry.path, to, samePath: false, isSymlink: false });
+        const targetDir = entryWant ? entry.root.activeDir : entry.root.disabledDir;
+        const to = path.join(targetDir, entry.id);
+        const samePath = path.resolve(entry.path) === path.resolve(to);
+        const logicalTarget = path.resolve(path.dirname(to), originalTarget);
+        const wouldResolve = canonicalEntry
+          ? await canonicalizeSlotPath(logicalTarget)
+          : await canonicalizePath(logicalTarget);
+        const needsRetarget = wouldResolve !== canonExpectedTarget;
+        const newTarget = needsRetarget
+          ? buildSymlinkTarget(originalTarget, to, canonicalFinalPath)
+          : originalTarget;
+
+        if (entryWant) {
+          activeSymlinksToVerify.push(to);
+        }
+
+        if (samePath && !needsRetarget) continue;
+
+        if (samePath && needsRetarget) {
+          const op = {
+            kind: 'replace-symlink',
+            path: to,
+            originalTarget,
+            newTarget,
+            root: entry.root,
+          };
+          postCanonicalOps.push(op);
+          continue;
+        }
+
+        const op = {
+          kind: 'move-symlink',
+          from: entry.path,
+          to,
+          originalTarget,
+          newTarget,
+          retarget: needsRetarget,
+          root: entry.root,
+        };
+        vacatedPaths.add(path.resolve(entry.path));
+        plannedWritePaths.add(path.resolve(to));
+
+        if (!entryWant) {
+          // Moving OUT of activeDir -> run BEFORE moving canonical directory!
+          preCanonicalOps.push(op);
+        } else {
+          // Moving INTO activeDir -> run AFTER canonical directory is in place!
+          postCanonicalOps.push(op);
         }
       }
 
+      // Phase 2: Canonical directory move (if needed).
+      if (canonicalMove) {
+        vacatedPaths.add(path.resolve(canonicalMove.from));
+        plannedWritePaths.add(path.resolve(canonicalMove.to));
+      }
+
+      // Phase 3: Create brand-new symlinks for providers that want ON but had
+      // no entry yet in this skill group (and aren't receiving the promoted
+      // canonical folder itself).
+      for (const p of PROVIDER_ORDER) {
+        if (!desired[p]) continue;
+        const alreadyHasProvider =
+          group.entries.some((entry) => entry.root.provider === p) ||
+          (promotionTarget && promotionTarget.root.provider === p);
+        if (alreadyHasProvider) continue;
+
+        const targetRoot = defaultRootForProvider(ctx.roots, p);
+        if (!targetRoot) {
+          return { ok: false, error: `No managed root available for provider "${p}".` };
+        }
+        const linkId = canonicalEntry?.id || group.primaryEntry.id;
+        if (!isSafeSkillId(linkId)) return { ok: false, error: `Invalid skill name "${linkId}".` };
+        const linkPath = path.join(targetRoot.activeDir, linkId);
+        postCanonicalOps.push({
+          kind: 'create-symlink',
+          path: linkPath,
+          target: canonicalFinalPath,
+          root: targetRoot,
+        });
+        plannedWritePaths.add(path.resolve(linkPath));
+        activeSymlinksToVerify.push(linkPath);
+      }
+
+      // Phase 4: When canonical was promoted away from a disabled provider,
+      // park a live symlink in that provider's `disabledDir` pointing to the
+      // promoted canonical folder (if the slot is free) so the provider stays
+      // cleanly associated with the skill and can be re-enabled in one click.
+      if (parkOldCanonicalAsSymlink && canonicalEntry) {
+        const parkedLinkPath = path.join(canonicalEntry.root.disabledDir, canonicalEntry.id);
+        const parkedResolved = path.resolve(parkedLinkPath);
+        const slotAlreadyOccupied =
+          !vacatedPaths.has(parkedResolved) &&
+          !plannedWritePaths.has(parkedResolved) &&
+          (await lstatExists(parkedLinkPath));
+        const disabledRootRedirected = await isRootRedirected(
+          canonicalEntry.root.disabledDir,
+          canonicalEntry.root.baseDir
+        );
+        if (!slotAlreadyOccupied && !disabledRootRedirected) {
+          postCanonicalOps.push({
+            kind: 'create-symlink',
+            path: parkedLinkPath,
+            target: canonicalFinalPath,
+            root: canonicalEntry.root,
+          });
+          plannedWritePaths.add(parkedResolved);
+        }
+      }
+
+      // Assemble final execution order:
+      // 1. Move symlinks out of active roots for providers turning OFF.
+      // 2. Unlink symlink at promotion destination (if promoting into an existing symlink).
+      // 3. Move canonical folder (if moving/promoting).
+      // 4. Move/create/retarget remaining symlinks (now pointing at live canonical).
+      ops.push(...preCanonicalOps);
+      ops.push(...promotionUnlinkOps);
+      if (canonicalMove) {
+        ops.push({
+          kind: 'move-dir',
+          from: canonicalMove.from,
+          to: canonicalMove.to,
+        });
+      }
+      ops.push(...postCanonicalOps);
+
       if (ops.length === 0) return { ok: true };
 
-      // Refuse to move files out of or into an externally-symlinked managed root.
+      // Preflight 1: Refuse to mutate inside any externally-symlinked managed root.
+      const dirsToCheck = new Set();
       for (const op of ops) {
-        if ((await isRootRedirected(path.dirname(op.from))) || (await isRootRedirected(path.dirname(op.to)))) {
+        if (op.from) dirsToCheck.add(path.dirname(op.from));
+        if (op.to) dirsToCheck.add(path.dirname(op.to));
+        if (op.path) dirsToCheck.add(path.dirname(op.path));
+      }
+      for (const dir of dirsToCheck) {
+        if (await isRootRedirected(dir, ctx.baseDir)) {
           return {
             ok: false,
             error: `"${id}" lives in a symlinked skills directory and cannot be toggled from Durango Code.`,
@@ -897,99 +1740,79 @@ export const setSkillEnabled = async ({ id, skillPath, enabled }) => {
         }
       }
 
-      // Disable: move symlinks out of active roots BEFORE moving the canonical
-      // folder so no active root ever holds a dangling symlink even transiently.
-      // Enable: restore the canonical folder FIRST so companion symlinks resolve
-      // immediately upon returning to their active roots.
-      ops.sort((a, b) => {
-        if (a.isSymlink === b.isSymlink) return 0;
-        return want ? (a.isSymlink ? 1 : -1) : a.isSymlink ? -1 : 1;
+      // Preflight 2: Abort before touching disk if any write destination already
+      // exists and is NOT being vacated by an earlier op in this transaction.
+      const seenVacatedBeforeOp = new Set();
+      for (const op of ops) {
+        if (op.kind === 'unlink-symlink') {
+          seenVacatedBeforeOp.add(path.resolve(op.path));
+          continue;
+        }
+        if (op.kind === 'move-symlink' || op.kind === 'move-dir') {
+          const destResolved = path.resolve(op.to);
+          if (!seenVacatedBeforeOp.has(destResolved) && (await lstatExists(op.to))) {
+            return {
+              ok: false,
+              error: `Another skill folder named "${path.basename(op.to)}" already exists in ${path.dirname(op.to)}.`,
+            };
+          }
+          seenVacatedBeforeOp.add(path.resolve(op.from));
+          continue;
+        }
+        if (op.kind === 'create-symlink') {
+          const destResolved = path.resolve(op.path);
+          if (!seenVacatedBeforeOp.has(destResolved) && (await lstatExists(op.path))) {
+            return {
+              ok: false,
+              error: `Another skill folder named "${path.basename(op.path)}" already exists in ${path.dirname(op.path)}.`,
+            };
+          }
+        }
+      }
+
+      // Execute atomically with post-condition verification & rollback.
+      const outcome = await executeTransactionalOps(ops, async () => {
+        const expectedReal = await fs.realpath(canonicalFinalPath);
+        if (!(await isDirectory(expectedReal)) || !(await hasSkillFile(expectedReal))) {
+          throw new Error(`Canonical skill folder "${canonicalFinalPath}" is missing ${skillFileName}.`);
+        }
+        if (ctx.scope === 'project' && !isPathInside(expectedReal, ctx.canonicalProjectDir)) {
+          throw new Error(`Skill "${id}" resolved outside the project directory.`);
+        }
+        for (const activeLink of activeSymlinksToVerify) {
+          const actualReal = await fs.realpath(activeLink).catch(() => null);
+          if (!actualReal || actualReal !== expectedReal || !(await hasSkillFile(actualReal))) {
+            throw new Error(`Activated symlink "${activeLink}" failed to resolve to "${canonicalFinalPath}".`);
+          }
+        }
       });
 
-      for (const op of ops) {
-        if (!op.samePath && (await lstatExists(op.to))) {
-          return {
-            ok: false,
-            error: `Another skill folder named "${path.basename(op.to)}" already exists in ${path.dirname(op.to)}.`,
-          };
-        }
-      }
-
-      const completed = [];
-      try {
-        for (const op of ops) {
-          if (op.kind === 'symlink') {
-            if (op.samePath) {
-              await replaceSymlinkInPlace(op.to, op.newTarget);
-            } else {
-              await createDirectorySymlink(op.newTarget, op.to);
-              try {
-                await fs.unlink(op.from);
-              } catch (unlinkError) {
-                await fs.unlink(op.to).catch(() => {});
-                throw unlinkError;
-              }
-            }
-          } else {
-            await movePath(op.from, op.to);
-          }
-          completed.push(op);
-        }
-
-        // Verify every active symlink resolves cleanly to the canonical skill
-        // before returning success.
-        if (want) {
-          const expectedReal = await fs.realpath(canonicalFinalPath);
-          for (const entry of group.entries) {
-            if (!entry.isSymlink) continue;
-            const activePath = path.join(entry.root.activeDir, entry.id);
-            const actualReal = await fs.realpath(activePath).catch(() => null);
-            if (!actualReal || actualReal !== expectedReal || !(await hasSkillFile(actualReal))) {
-              throw new Error(`Activated symlink "${activePath}" failed to resolve to "${canonicalFinalPath}".`);
-            }
-          }
-        }
-
-        return { ok: true };
-      } catch (error) {
-        for (let i = completed.length - 1; i >= 0; i -= 1) {
-          const done = completed[i];
-          if (done.kind === 'symlink') {
-            if (done.samePath) {
-              await replaceSymlinkInPlace(done.to, done.originalTarget).catch(() => {});
-            } else {
-              await createDirectorySymlink(done.originalTarget, done.from).catch(() => {});
-              await fs.unlink(done.to).catch(() => {});
-            }
-          } else {
-            await movePath(done.to, done.from).catch(() => {});
-          }
-        }
-        return { ok: false, error: error?.message || String(error) };
-      }
+      if (!outcome.ok) return outcome;
+      return { ok: true };
     } catch (error) {
       return { ok: false, error: error?.message || String(error) };
     }
   });
 };
 
-const isDirectManagedChild = (targetPath) => {
+const isDirectManagedChild = (targetPath, roots = managedSkillRoots()) => {
   const resolved = path.resolve(targetPath);
   const parent = path.dirname(resolved);
   const base = path.basename(resolved);
   if (!isSafeSkillId(base)) return false;
-  return managedSkillRoots().some(
+  return roots.some(
     (root) => path.resolve(root.activeDir) === parent || path.resolve(root.disabledDir) === parent
   );
 };
 
-const resolveDeletePlan = async ({ id, skillPath, enabled }) => {
-  const located = await locateManagedEntry({ id, skillPath, enabled });
+const resolveDeletePlan = async ({ id, skillPath, enabled, ctx }) => {
+  const roots = ctx.roots;
+  const located = await locateManagedEntry({ id, skillPath, enabled, roots });
   if (!located) return { error: `"${id}" is no longer installed.` };
 
   // Never swallow scanning errors: abort safely instead of deleting an
   // unverified directory.
-  const groups = await scanSkillGroups();
+  const groups = await scanSkillGroups(roots);
   const locatedResolved = path.resolve(located.directory);
   const group = groups.find((candidate) =>
     candidate.entries.some((entry) => path.resolve(entry.path) === locatedResolved)
@@ -1002,13 +1825,22 @@ const resolveDeletePlan = async ({ id, skillPath, enabled }) => {
 
   const targetDirectory = canonicalEntry ? canonicalEntry.path : located.directory;
   const isSymlinkOnly = !canonicalEntry && locatedStat.isSymbolicLink();
+  const touchesAntigravity = Boolean(group?.entries.some((entry) => entry.root.provider === 'antigravity'));
 
   if (isSymlinkOnly) {
+    // In project scope, refuse to follow or manage symlinks whose realpath
+    // escapes the project directory; never touch any external target.
+    if (ctx.scope === 'project' && group && !isPathInside(group.canonicalPath, ctx.canonicalProjectDir)) {
+      return {
+        error: `"${id}" points outside the project directory and cannot be deleted from Durango Code.`,
+      };
+    }
+
     const rawLinks = symlinkEntries.length > 0 ? symlinkEntries.map((entry) => entry.path) : [located.directory];
     const safeLinks = [];
     for (const linkPath of rawLinks) {
-      if (!isDirectManagedChild(linkPath)) continue;
-      if (await isRootRedirected(path.dirname(linkPath))) continue;
+      if (!isDirectManagedChild(linkPath, roots)) continue;
+      if (await isRootRedirected(path.dirname(linkPath), ctx.baseDir)) continue;
       const stat = await safeLstat(linkPath);
       if (stat?.isSymbolicLink()) safeLinks.push(linkPath);
     }
@@ -1017,32 +1849,44 @@ const resolveDeletePlan = async ({ id, skillPath, enabled }) => {
         error: `"${id}" lives in a symlinked skills directory and cannot be deleted from Durango Code.`,
       };
     }
-    return { located, targetDirectory, isSymlinkOnly: true, symlinkPaths: safeLinks };
+    return { located, targetDirectory, isSymlinkOnly: true, symlinkPaths: safeLinks, touchesAntigravity };
   }
 
-  if (await isRootRedirected(path.dirname(targetDirectory))) {
+  if (await isRootRedirected(path.dirname(targetDirectory), ctx.baseDir)) {
     return {
       error: `"${id}" lives in a symlinked skills directory and cannot be deleted from Durango Code.`,
     };
   }
 
+  if (ctx.scope === 'project') {
+    const canonTarget = await canonicalizePath(targetDirectory);
+    if (!isPathInside(canonTarget, ctx.canonicalProjectDir)) {
+      return {
+        error: `"${id}" resolves outside the project directory and cannot be deleted from Durango Code.`,
+      };
+    }
+  }
+
   const companionLinks = [];
   for (const entry of symlinkEntries) {
-    if (!isDirectManagedChild(entry.path)) continue;
-    if (await isRootRedirected(path.dirname(entry.path))) continue;
+    if (!isDirectManagedChild(entry.path, roots)) continue;
+    if (await isRootRedirected(path.dirname(entry.path), ctx.baseDir)) continue;
     const stat = await safeLstat(entry.path);
     if (stat?.isSymbolicLink()) companionLinks.push(entry.path);
   }
 
-  return { located, targetDirectory, isSymlinkOnly: false, symlinkPaths: companionLinks };
+  return { located, targetDirectory, isSymlinkOnly: false, symlinkPaths: companionLinks, touchesAntigravity };
 };
 
-export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = true }) => {
+export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = true, scope, projectDir }) => {
   if (!isSafeSkillId(id)) return { ok: false, error: 'Invalid skill name.' };
+
+  const previewCtx = await resolveScopeContext({ scope, projectDir, skillPath, id });
+  if (!previewCtx.ok) return { ok: false, error: previewCtx.error };
 
   let previewPlan;
   try {
-    previewPlan = await resolveDeletePlan({ id, skillPath, enabled });
+    previewPlan = await resolveDeletePlan({ id, skillPath, enabled, ctx: previewCtx });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -1083,11 +1927,14 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
   }
 
   return enqueueSkillMutation(async () => {
-    // Revalidate the target entry and root safety after confirmation so a
+    // Revalidate scope, target entry, and root safety after confirmation so a
     // concurrent filesystem change cannot redirect deletion outside managed roots.
+    const ctx = await resolveScopeContext({ scope, projectDir, skillPath, id });
+    if (!ctx.ok) return { ok: false, error: ctx.error };
+
     let plan;
     try {
-      plan = await resolveDeletePlan({ id, skillPath, enabled });
+      plan = await resolveDeletePlan({ id, skillPath, enabled, ctx });
     } catch (error) {
       return { ok: false, error: error?.message || String(error) };
     }
@@ -1097,8 +1944,8 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
       let removedLinks = 0;
       try {
         for (const linkPath of plan.symlinkPaths) {
-          if (!isDirectManagedChild(linkPath)) continue;
-          if (await isRootRedirected(path.dirname(linkPath))) continue;
+          if (!isDirectManagedChild(linkPath, ctx.roots)) continue;
+          if (await isRootRedirected(path.dirname(linkPath), ctx.baseDir)) continue;
           const stat = await safeLstat(linkPath);
           if (stat?.isSymbolicLink()) {
             await fs.unlink(linkPath);
@@ -1133,8 +1980,8 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
     // symlinks are left behind.
     let removedLinks = 0;
     for (const linkPath of plan.symlinkPaths) {
-      if (!isDirectManagedChild(linkPath)) continue;
-      if (await isRootRedirected(path.dirname(linkPath))) continue;
+      if (!isDirectManagedChild(linkPath, ctx.roots)) continue;
+      if (await isRootRedirected(path.dirname(linkPath), ctx.baseDir)) continue;
       const stat = await safeLstat(linkPath);
       if (!stat?.isSymbolicLink()) continue;
       try {
@@ -1147,16 +1994,31 @@ export const deleteSkill = async ({ window, id, skillPath, enabled, confirm = tr
   });
 };
 
-export const revealSkill = async ({ id, skillPath, enabled }) => {
-  const located = await locateManagedEntry({ id, skillPath, enabled });
+export const revealSkill = async ({ id, skillPath, enabled, scope, projectDir }) => {
+  const ctx = await resolveScopeContext({ scope, projectDir, skillPath, id });
+  if (!ctx.ok) return { ok: false, error: ctx.error };
+  const located = await locateManagedEntry({ id, skillPath, enabled, roots: ctx.roots });
   if (!located) return { ok: false, error: `"${id}" is no longer installed.` };
+  if (ctx.scope === 'project') {
+    const canonLocated = await canonicalizePath(located.directory);
+    if (!isPathInside(canonLocated, ctx.canonicalProjectDir)) {
+      return { ok: false, error: `"${id}" resolves outside the project directory.` };
+    }
+  }
   const skillFile = path.join(located.directory, skillFileName);
   shell.showItemInFolder((await pathExists(skillFile)) ? skillFile : located.directory);
   return { ok: true };
 };
 
-export const openSkillsFolder = async () => {
-  const target = skillsDirectory();
+export const openSkillsFolder = async ({ scope = 'user', projectDir } = {}) => {
+  const ctx = await resolveScopeContext({ scope, projectDir });
+  if (!ctx.ok) return { ok: false, error: ctx.error };
+  const claudeRoot = ctx.roots.find((root) => root.key === 'claude');
+  if (!claudeRoot) return { ok: false, error: 'Could not determine skills directory.' };
+  if (await isRootRedirected(claudeRoot.activeDir, claudeRoot.baseDir)) {
+    return { ok: false, error: 'Skills directory is symlinked outside its allowed root.' };
+  }
+  const target = claudeRoot.activeDir;
   await fs.mkdir(target, { recursive: true });
   const error = await shell.openPath(target);
   return error ? { ok: false, error } : { ok: true };
@@ -1214,16 +2076,17 @@ const extractArchive = async (archivePath) => {
   return workingDir;
 };
 
-const isInsideManagedRoots = (target) => {
+const isInsideManagedRoots = (target, roots = managedSkillRoots()) => {
   const resolved = path.resolve(target);
-  const dirs = managedSkillRoots().flatMap((root) => [root.activeDir, root.disabledDir]);
+  const dirs = roots.flatMap((root) => [root.activeDir, root.disabledDir]);
   return dirs.some((root) => {
     const resolvedRoot = path.resolve(root);
     return resolved === resolvedRoot || resolved.startsWith(`${resolvedRoot}${path.sep}`);
   });
 };
 
-export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }) => {
+export const installSkillFrom = async (sourceDirectory, { window, overwriteAll, scope = 'user', projectDir } = {}) => {
+  const ctx = await resolveScopeContext({ scope, projectDir });
   const raw = await fs.readFile(path.join(sourceDirectory, skillFileName), 'utf-8').catch(() => '');
   const fields = parseSkillFrontmatter(raw);
   const fallbackName = path.basename(sourceDirectory);
@@ -1236,12 +2099,36 @@ export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }
   }
   const name = String(fields.name || id).trim() || id;
 
-  if (isInsideManagedRoots(sourceDirectory)) {
+  if (!ctx.ok) {
+    return { result: { id, name, status: 'error', error: ctx.error }, overwriteAll };
+  }
+
+  const claudeRoot = ctx.roots.find((root) => root.key === 'claude');
+  if (!claudeRoot) {
+    return { result: { id, name, status: 'error', error: 'Could not resolve target skills directory.' }, overwriteAll };
+  }
+
+  if (
+    (await isRootRedirected(claudeRoot.activeDir, claudeRoot.baseDir)) ||
+    (await isRootRedirected(claudeRoot.disabledDir, claudeRoot.baseDir))
+  ) {
+    return {
+      result: {
+        id,
+        name,
+        status: 'error',
+        error: 'Target skills directory is symlinked outside its allowed root.',
+      },
+      overwriteAll,
+    };
+  }
+
+  if (isInsideManagedRoots(sourceDirectory, ctx.roots)) {
     return { result: { id, name, status: 'skipped', error: 'Already installed.' }, overwriteAll };
   }
 
-  const enabledTarget = path.join(skillsDirectory(), id);
-  const disabledTarget = path.join(disabledSkillsDirectory(), id);
+  const enabledTarget = path.join(claudeRoot.activeDir, id);
+  const disabledTarget = path.join(claudeRoot.disabledDir, id);
   const existingPreview = (await pathExists(enabledTarget))
     ? enabledTarget
     : (await pathExists(disabledTarget))
@@ -1270,6 +2157,18 @@ export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }
   }
 
   const result = await enqueueSkillMutation(async () => {
+    if (
+      (await isRootRedirected(claudeRoot.activeDir, claudeRoot.baseDir)) ||
+      (await isRootRedirected(claudeRoot.disabledDir, claudeRoot.baseDir))
+    ) {
+      return {
+        id,
+        name,
+        status: 'error',
+        error: 'Target skills directory is symlinked outside its allowed root.',
+      };
+    }
+
     const existing = (await pathExists(enabledTarget))
       ? enabledTarget
       : (await pathExists(disabledTarget))
@@ -1280,8 +2179,8 @@ export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }
     let backup = null;
     let preserveStaging = false;
     try {
-      await fs.mkdir(skillsDirectory(), { recursive: true });
-      stagingRoot = await fs.mkdtemp(path.join(skillsDirectory(), '.orion-skill-import-'));
+      await fs.mkdir(claudeRoot.activeDir, { recursive: true });
+      stagingRoot = await fs.mkdtemp(path.join(claudeRoot.activeDir, '.orion-skill-import-'));
       const stagedTarget = path.join(stagingRoot, id);
       // Finish the fallible recursive copy before touching the installed skill.
       await fs.cp(sourceDirectory, stagedTarget, { recursive: true, dereference: true });
@@ -1306,9 +2205,9 @@ export const installSkillFrom = async (sourceDirectory, { window, overwriteAll }
         throw installError;
       }
       if (existing === disabledTarget) {
-        await restoreCompanionDisabledSymlinks(enabledTarget, [disabledTarget]);
+        await restoreCompanionDisabledSymlinks(enabledTarget, [disabledTarget], ctx.roots);
       }
-      await ensureAgentsSymlink(id, enabledTarget);
+      await ensureAgentsSymlink(id, enabledTarget, ctx.roots);
       return { id, name, status: existing ? 'replaced' : 'imported' };
     } catch (error) {
       return { id, name, status: 'error', error: error?.message || String(error) };
@@ -1367,11 +2266,14 @@ const pickSkillPaths = async (window) => {
 };
 
 /**
- * Import skills from folders, SKILL.md files, or .zip archives. With no
- * `paths`, the user picks them; a picked SKILL.md imports its whole folder so
- * bundled references come along.
+ * Import skills from folders, SKILL.md files, or .zip archives into user or
+ * project scope. With no `paths`, the user picks them; a picked SKILL.md
+ * imports its whole folder so bundled references come along.
  */
-export const importSkills = async ({ window, paths } = {}) => {
+export const importSkills = async ({ window, paths, scope = 'user', projectDir } = {}) => {
+  const ctx = await resolveScopeContext({ scope, projectDir });
+  if (!ctx.ok) return { ok: false, results: [], error: ctx.error };
+
   let selected = Array.isArray(paths) ? paths.filter((entry) => typeof entry === 'string' && entry) : [];
   if (selected.length === 0) {
     const pickedPaths = await pickSkillPaths(window);
@@ -1446,7 +2348,7 @@ export const importSkills = async ({ window, paths } = {}) => {
       const key = path.resolve(source);
       if (seen.has(key)) continue;
       seen.add(key);
-      const outcome = await installSkillFrom(source, { window, overwriteAll });
+      const outcome = await installSkillFrom(source, { window, overwriteAll, scope, projectDir });
       overwriteAll = outcome.overwriteAll;
       results.push(outcome.result);
     }

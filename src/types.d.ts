@@ -243,9 +243,21 @@ export type SlashCommandInfo = {
 };
 
 export type SkillProviderId = 'claude' | 'antigravity';
+export type SkillRootKey = 'claude' | 'agents' | 'agent' | 'gemini' | 'gemini-user';
+export type SkillScope = 'user' | 'project';
+
+export type SkillProviderState = {
+  /** Whether this provider currently loads the skill from an active root. */
+  enabled: boolean;
+  /** Whether this provider has an entry (active or disabled) for this skill. */
+  installed: boolean;
+  /** Managed root keys holding entries for this provider. */
+  roots: SkillRootKey[];
+};
 
 export type SkillLocation = {
-  root: 'claude' | 'agents' | 'gemini' | 'gemini-user';
+  root: SkillRootKey;
+  scope?: SkillScope;
   provider: SkillProviderId;
   id: string;
   path: string;
@@ -253,8 +265,31 @@ export type SkillLocation = {
   isSymlink: boolean;
 };
 
+export type SkillShadowRef = {
+  provider: SkillProviderId;
+  scope: SkillScope;
+  root: SkillRootKey;
+  id: string;
+  name: string;
+  path: string;
+  canonicalPath: string;
+  reason: string;
+};
+
+export type SkillConflictEntry = {
+  kind: 'shadowed' | 'shadows' | 'divergent';
+  provider: SkillProviderId;
+  scope: SkillScope;
+  root: SkillRootKey;
+  id: string;
+  name: string;
+  path: string;
+  canonicalPath: string;
+  reason: string;
+};
+
 export type SkillEntry = {
-  /** Directory name; mutations also carry `path` and `enabled` to identify duplicate IDs exactly. */
+  /** Directory name; mutations also carry `path`, `scope`, and `projectDir` to identify entries exactly. */
   id: string;
   /** Frontmatter `name`, falling back to the directory name. */
   name: string;
@@ -267,27 +302,46 @@ export type SkillEntry = {
   /** Absolute path of the skill's SKILL.md — always present. */
   skillFile: string;
   enabled: boolean;
-  scope: 'user';
-  /** Providers whose user skill roots include this skill. */
+  scope: SkillScope;
+  /** Present for project-scoped skills. */
+  projectDir?: string;
+  /** Providers whose skill roots include this skill (active or disabled). */
   providers?: SkillProviderId[];
+  /** Independent per-provider enabled/installed breakdown. */
+  providerStates?: Record<SkillProviderId, SkillProviderState>;
   /** Every managed root location pointing at this skill. */
   locations?: SkillLocation[];
+  /** Higher-priority active skills overriding this skill for a provider. */
+  shadowedBy?: SkillShadowRef[];
+  /** Lower-priority active skills overridden by this skill for a provider. */
+  shadows?: SkillShadowRef[];
+  /** Structured conflict & shadowing metadata across roots and scopes. */
+  conflicts?: SkillConflictEntry[];
   bytes: number;
   files: number;
   updatedAt: string | null;
 };
 
+export type SkillRootDescriptor = {
+  key: SkillRootKey;
+  scope?: SkillScope;
+  provider: SkillProviderId;
+  activePath: string;
+  disabledPath: string;
+};
+
 export type SkillsListResult = {
   ok: boolean;
   skills: SkillEntry[];
+  userSkills?: SkillEntry[];
+  projectSkills?: SkillEntry[];
+  projectDir?: string | null;
+  projectDirError?: string;
   skillsPath: string;
   disabledPath: string;
-  roots?: Array<{
-    key: 'claude' | 'agents' | 'gemini' | 'gemini-user';
-    provider: SkillProviderId;
-    activePath: string;
-    disabledPath: string;
-  }>;
+  projectSkillsPath?: string | null;
+  roots?: SkillRootDescriptor[];
+  projectRoots?: SkillRootDescriptor[];
   error?: string;
 };
 
@@ -1632,23 +1686,48 @@ type OrionCodexBrowserIntegrationStatus = {
       onDurangoWorkspaceServerExited?: (
         cb: (payload: { path: string; code: number; error: string | null }) => void
       ) => () => void;
-      listSkills?: () => Promise<SkillsListResult>;
+      listSkills?: (input?: { projectDir?: string | null }) => Promise<SkillsListResult>;
       /** Omit `paths` to let the user pick folders, SKILL.md files, or .zip archives. */
-      importSkills?: (input?: { paths?: string[] }) => Promise<{
+      importSkills?: (input?: { paths?: string[]; scope?: SkillScope; projectDir?: string | null }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
         results: SkillImportResult[];
+        error?: string;
       }>;
-      setSkillEnabled?: (input: { id: string; path?: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
-      deleteSkill?: (input: { id: string; path: string; enabled: boolean; confirm?: boolean }) => Promise<{
+      setSkillEnabled?: (input: {
+        id: string;
+        path?: string;
+        enabled: boolean;
+        provider?: SkillProviderId;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{ ok: boolean; error?: string }>;
+      deleteSkill?: (input: {
+        id: string;
+        path: string;
+        enabled: boolean;
+        confirm?: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
         disposition?: 'trashed' | 'removed' | 'unlinked';
         removedLinks?: number;
         error?: string;
       }>;
-      revealSkill?: (input: { id: string; path: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
-      openSkillsFolder?: () => Promise<{ ok: boolean; error?: string }>;
+      revealSkill?: (input: {
+        id: string;
+        path: string;
+        enabled: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{ ok: boolean; error?: string }>;
+      openSkillsFolder?: (input?: { scope?: SkillScope; projectDir?: string | null }) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
       listMcps?: () => Promise<McpsListResult>;
       setMcpEnabled?: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
       listOrionMcps?: () => Promise<OrionMcpsListResult>;
