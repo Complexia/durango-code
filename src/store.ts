@@ -14,10 +14,42 @@ import {
 import { defaultWorkspaceSyncConsentSettings, migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent';
 import { adoptRemoteSettings, REMOTE_SETTING_FIELDS, remoteSettingsOf, type RemoteSettingField } from './app/remoteThreads';
 
+/**
+ * Scoped Antigravity overrides persisted per project or per thread, layered on
+ * top of global `providerSettings.antigravity.options`:
+ * - `agent`: `undefined` inherits parent; `""` explicitly clears to the default agent;
+ *   non-empty string overrides `--agent <name>`.
+ * - `additionalDirectories`: extra directories merged with inherited directories
+ *   (or replacing them when `replaceAdditionalDirectories` is true).
+ */
+export type AntigravityScopeOverrides = {
+  agent?: string;
+  additionalDirectories?: string[];
+  replaceAdditionalDirectories?: boolean;
+};
+
+export const normalizeAntigravityScopeOverrides = (
+  overrides: AntigravityScopeOverrides | undefined | null
+): AntigravityScopeOverrides | undefined => {
+  if (!overrides || typeof overrides !== 'object') return undefined;
+  const hasAgent = typeof overrides.agent === 'string';
+  const dirs = Array.isArray(overrides.additionalDirectories)
+    ? [...new Set(overrides.additionalDirectories.map((dir) => String(dir).trim()).filter(Boolean))]
+    : [];
+  const replace = overrides.replaceAdditionalDirectories === true;
+  if (!hasAgent && dirs.length === 0 && !replace) return undefined;
+  return {
+    ...(hasAgent ? { agent: overrides.agent!.trim() } : {}),
+    ...(dirs.length > 0 ? { additionalDirectories: dirs } : {}),
+    ...(replace ? { replaceAdditionalDirectories: true } : {}),
+  };
+};
+
 export type Project = {
   id: string;
   name: string;
   path: string;
+  antigravityOverrides?: AntigravityScopeOverrides;
 };
 
 /**
@@ -771,6 +803,7 @@ export type Thread = {
   grokReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
   museReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   antigravityReasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  antigravityOverrides?: AntigravityScopeOverrides;
   openCodeReasoningEffort?: string;
   createdAt: string;
   /** Removed from the sidebar Recent agents list (still listed under its project). */
@@ -1544,6 +1577,7 @@ interface OrionState {
   ) => void;
   removeProject: (id: string) => void;
   renameProject: (id: string, name: string) => void;
+  setProjectAntigravityOverrides: (id: string, overrides: AntigravityScopeOverrides | undefined) => void;
 
   setDurangoWorkspaceSettings: (updates: Partial<DurangoWorkspaceSettings>) => void;
   setWorkspaceSyncSettings: (updates: Partial<WorkspaceSyncSettings>) => void;
@@ -3089,6 +3123,21 @@ export const useOrionStore = create<OrionState>()(
         set((state) => ({
           projects: state.projects.map((p) => (p.id === id ? { ...p, name } : p)),
         })),
+
+      setProjectAntigravityOverrides: (id, overrides) =>
+        set((state) => {
+          const normalized = normalizeAntigravityScopeOverrides(overrides);
+          return {
+            projects: state.projects.map((p) => {
+              if (p.id !== id) return p;
+              if (!normalized) {
+                const { antigravityOverrides: _removed, ...rest } = p;
+                return rest;
+              }
+              return { ...p, antigravityOverrides: normalized };
+            }),
+          };
+        }),
 
       setBrowserSettings: (updates) =>
         set((state) => ({

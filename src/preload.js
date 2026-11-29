@@ -239,9 +239,16 @@ contextBridge.exposeInMainWorld('orion', {
   authenticateProvider: (providerId, options) =>
     ipcRenderer.invoke('providers:authenticate', options ? { providerId, ...options } : providerId),
   submitProviderAuthCode: (input) => ipcRenderer.invoke('providers:submitAuthCode', input),
-  cancelProviderAuth: (providerId) => ipcRenderer.invoke('providers:cancelAuth', providerId),
+  cancelProviderAuth: (input) => ipcRenderer.invoke('providers:cancelAuth', input),
   logoutProvider: (providerId) => ipcRenderer.invoke('providers:logout', providerId),
   getAntigravityInfo: (input) => ipcRenderer.invoke('providers:getAntigravityInfo', input),
+  getAntigravityOrchestratorConfig: () => ipcRenderer.invoke('antigravity:getOrchestratorConfig'),
+  setAntigravityOrchestratorConfig: (input) => ipcRenderer.invoke('antigravity:setOrchestratorConfig', input),
+  onProviderAuthProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('providers:authProgress', listener);
+    return () => ipcRenderer.removeListener('providers:authProgress', listener);
+  },
   getFxConnections: () => ipcRenderer.invoke('fx:getConnections'),
   installFx: () => ipcRenderer.invoke('fx:install'),
   connectFx: (target) => ipcRenderer.invoke('fx:connect', target),

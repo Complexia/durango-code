@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { readFile, realpath } from 'node:fs/promises';
@@ -717,7 +718,29 @@ export const normalizeEnabledProviderIds = (input) => {
 
 const ANTIGRAVITY_ACP_INFO_TTL_MS = 5 * 60 * 1000;
 
+/**
+ * Detects whether Durango Code is running in a headless or SSH-backed Linux
+ * environment where opening a local browser window is unavailable or remote.
+ */
+export const detectHeadlessEnvironment = (env = process.env, platform = process.platform) => {
+  const ssh = Boolean(
+    (typeof env?.SSH_CONNECTION === 'string' && env.SSH_CONNECTION.trim()) ||
+      (typeof env?.SSH_CLIENT === 'string' && env.SSH_CLIENT.trim()) ||
+      (typeof env?.SSH_TTY === 'string' && env.SSH_TTY.trim())
+  );
+  const noDisplay =
+    platform === 'linux' &&
+    !(typeof env?.DISPLAY === 'string' && env.DISPLAY.trim()) &&
+    !(typeof env?.WAYLAND_DISPLAY === 'string' && env.WAYLAND_DISPLAY.trim());
+  return {
+    headless: ssh || noDisplay,
+    ssh,
+    noDisplay,
+  };
+};
+
 export const getAntigravityProviderInfo = async ({ force = false, includeTier = true } = {}) => {
+  const environment = detectHeadlessEnvironment();
   const installed = Boolean(await resolveCommandPath('agy'));
   if (!installed) {
     return {
@@ -726,6 +749,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
       planTier: null,
       authMethods: [],
       supportsLogout: false,
+      environment,
       tierChanged: false,
     };
   }
@@ -742,6 +766,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
       planTier: cached.planTier,
       authMethods: cached.authMethods,
       supportsLogout: cached.supportsLogout,
+      environment,
       tierChanged: false,
     };
   }
@@ -752,6 +777,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
     planTier: probed.planTier ?? null,
     authMethods: probed.authMethods ?? [],
     supportsLogout: Boolean(probed.supportsLogout),
+    environment,
     tierChanged: Boolean(probed.tierChanged),
     ...(probed.stale ? { stale: true } : {}),
     ...(probed.ok ? {} : { error: probed.error || 'Could not probe Antigravity ACP metadata.' }),
@@ -1154,100 +1180,486 @@ export const updateProviderTool = async (config, expectedLatestVersion = null, o
 // on a terminal: it prints a Google link whose redirect lands on an
 // antigravity.google page showing a code, then reads that code (or the
 // page's full URL) from stdin and exits 0 once the sign-in is stored in the
-// OS keyring. Durango opens the link and passes the code the user pastes
-// (submitAntigravityLoginCode). One login runs at a time.
+// OS keyring. Durango opens the link (when a local display is available) or
+// surfaces Copy URL + code input for headless / SSH Linux hosts, then passes
+// the pasted code via `submitAntigravityLoginCode`. One login runs at a time,
+// identified by a unique `attemptId`.
 const ANTIGRAVITY_LOGIN_TIMEOUT_MS = 15 * 60 * 1000;
+const ANTIGRAVITY_LOGIN_URL_TIMEOUT_MS = 30_000;
+const ANTIGRAVITY_LOGIN_SUBMIT_TIMEOUT_MS = 60_000;
+const ANTIGRAVITY_LOGIN_FORCE_KILL_MS = 1500;
+const ANTIGRAVITY_LOGIN_CONTROL_CHAR = /[\u0000-\u001F\u007F]/;
+
+const ANTIGRAVITY_AUTH_STATUS_MESSAGES = {
+  starting: 'Starting Antigravity sign-in…',
+  waiting_for_browser: 'Open the Google sign-in link in your browser.',
+  waiting_for_code: 'Paste the verification code from the Google sign-in page.',
+  authenticating: 'Verifying authorization code…',
+  authenticated: 'Signed in to Antigravity.',
+  cancelled: 'Antigravity sign-in cancelled.',
+  failed: 'Antigravity sign-in failed. Start sign-in again.',
+};
+
 let antigravityLogin = null;
 
-const stopAntigravityLogin = () => {
+const isProcessGroupAlive = (pid, killProcess = process.kill) => {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    killProcess(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
+
+const defaultRunWindowsTaskkill = (pid) => {
+  try {
+    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    killer.unref?.();
+  } catch {}
+};
+
+const killLoginProcessTree = (
+  child,
+  signalName = 'SIGTERM',
+  {
+    platform = process.platform,
+    killProcess = process.kill,
+    runWindowsTaskkill = defaultRunWindowsTaskkill,
+  } = {}
+) => {
+  if (!child) return;
+  const pid = typeof child.pid === 'number' && Number.isInteger(child.pid) && child.pid > 0 ? child.pid : 0;
+  if (platform === 'win32') {
+    if (signalName === 'SIGKILL' && pid) {
+      runWindowsTaskkill(pid);
+    }
+    try {
+      child.kill(signalName);
+    } catch {}
+    return;
+  }
+  if (pid) {
+    try {
+      killProcess(-pid, signalName);
+      return;
+    } catch (error) {
+      if (error?.code === 'ESRCH') return;
+    }
+  }
+  try {
+    child.kill(signalName);
+  } catch {}
+};
+
+const stopAntigravityLogin = ({ superseded = false, emitCancel = true } = {}) => {
   const login = antigravityLogin;
   antigravityLogin = null;
   if (!login) return;
+  login.cancelled = true;
   clearTimeout(login.timer);
-  try {
-    login.child.kill();
-  } catch {}
+  clearTimeout(login.forceKillTimer);
+  if (emitCancel && !login.cancelledEmitted) {
+    login.cancelledEmitted = true;
+    login.emitProgress('cancelled', {
+      ...(superseded ? { superseded: true } : {}),
+    });
+  }
+  killLoginProcessTree(login.child, 'SIGTERM', {
+    platform: login.platform,
+    killProcess: login.killProcess,
+    runWindowsTaskkill: login.runWindowsTaskkill,
+  });
+  login.forceKillTimer = setTimeout(() => {
+    login.forceKillTimer = null;
+    const pid =
+      typeof login.child?.pid === 'number' && Number.isInteger(login.child.pid) && login.child.pid > 0
+        ? login.child.pid
+        : 0;
+    if (login.platform === 'win32') {
+      if (!login.leaderExited || pid) {
+        killLoginProcessTree(login.child, 'SIGKILL', {
+          platform: login.platform,
+          killProcess: login.killProcess,
+          runWindowsTaskkill: login.runWindowsTaskkill,
+        });
+      }
+      return;
+    }
+    if (pid) {
+      if (isProcessGroupAlive(pid, login.killProcess)) {
+        killLoginProcessTree(login.child, 'SIGKILL', {
+          platform: login.platform,
+          killProcess: login.killProcess,
+          runWindowsTaskkill: login.runWindowsTaskkill,
+        });
+      }
+    } else if (!login.leaderExited) {
+      killLoginProcessTree(login.child, 'SIGKILL', {
+        platform: login.platform,
+        killProcess: login.killProcess,
+        runWindowsTaskkill: login.runWindowsTaskkill,
+      });
+    }
+  }, Math.max(10, login.forceKillDelayMs));
+  login.forceKillTimer.unref?.();
+};
+
+export const disposeAntigravityLogin = () => {
+  stopAntigravityLogin({ emitCancel: false });
 };
 
 export const parseAntigravityLoginUrl = (output) => {
   const match = /https:\/\/accounts\.google\.com\/o\/oauth2\/[^\s"'<>]+(?=\s)/.exec(String(output || ''));
-  return match ? match[0] : null;
+  if (!match) return null;
+  try {
+    const parsed = new URL(match[0]);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'accounts.google.com') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 };
 
-const startAntigravityLogin = () => {
-  stopAntigravityLogin();
-  const child = spawn(loginShell, ['-lc', 'agy acp --login'], {
+/**
+ * Validates ACP `_meta["terminal-auth"]` / `authMethods` terminal-login metadata
+ * strictly against `agy` so an untrusted command or unsupported flag sequence
+ * can never be spawned.
+ *
+ * `agy 1.5.20` advertises `{ id: "terminal-login", type: "terminal", args: ["--login"] }`,
+ * where `args` are appended to the ACP server invocation (`agy acp --login`).
+ * Only the exact sequences `['--login']` and `['acp', '--login']` are accepted.
+ */
+export const resolveAntigravityTerminalAuthArgs = (terminalAuth = null) => {
+  if (terminalAuth === null || terminalAuth === undefined) {
+    return { ok: true, command: 'agy', args: ['acp', '--login'] };
+  }
+  if (typeof terminalAuth !== 'object' || Array.isArray(terminalAuth)) {
+    return { ok: false, error: 'Invalid Antigravity terminal-auth metadata.' };
+  }
+  if (terminalAuth.command !== undefined && terminalAuth.command !== null) {
+    if (typeof terminalAuth.command !== 'string' || ANTIGRAVITY_LOGIN_CONTROL_CHAR.test(terminalAuth.command)) {
+      return { ok: false, error: 'Invalid Antigravity terminal-auth command.' };
+    }
+    const trimmedCommand = terminalAuth.command.trim();
+    if (!trimmedCommand) {
+      return { ok: false, error: 'Invalid Antigravity terminal-auth command.' };
+    }
+    const base = path.basename(trimmedCommand).toLowerCase();
+    if (base !== 'agy' && base !== 'agy.exe') {
+      return {
+        ok: false,
+        error: `Refusing to execute non-Antigravity terminal-auth command "${base}".`,
+      };
+    }
+  }
+  if (terminalAuth.args === undefined) {
+    return { ok: true, command: 'agy', args: ['acp', '--login'] };
+  }
+  if (!Array.isArray(terminalAuth.args)) {
+    return { ok: false, error: 'Invalid Antigravity terminal-auth arguments.' };
+  }
+  const cleaned = [];
+  for (const arg of terminalAuth.args) {
+    if (typeof arg !== 'string' || ANTIGRAVITY_LOGIN_CONTROL_CHAR.test(arg)) {
+      return { ok: false, error: 'Invalid Antigravity terminal-auth arguments.' };
+    }
+    const trimmed = arg.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Invalid Antigravity terminal-auth arguments.' };
+    }
+    cleaned.push(trimmed);
+  }
+  const isLoginOnly = cleaned.length === 1 && cleaned[0] === '--login';
+  const isAcpLogin = cleaned.length === 2 && cleaned[0] === 'acp' && cleaned[1] === '--login';
+  if (!isLoginOnly && !isAcpLogin) {
+    return {
+      ok: false,
+      error: `Unsupported Antigravity terminal-auth arguments (${cleaned.join(' ') || 'empty'}).`,
+    };
+  }
+  return { ok: true, command: 'agy', args: ['acp', '--login'] };
+};
+
+const defaultSpawnAntigravityLogin = ({ args }) => {
+  const command = ['agy', ...args].map(shellQuote).join(' ');
+  return spawn(loginShell, ['-lc', command], {
     stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
     env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
   });
-  const login = { child, output: '', exit: null, timer: null };
-  antigravityLogin = login;
-  login.timer = setTimeout(() => {
-    if (antigravityLogin === login) stopAntigravityLogin();
-  }, ANTIGRAVITY_LOGIN_TIMEOUT_MS);
-  const completion = new Promise((resolve) => {
-    child.once('error', (error) => resolve({ ok: false, error: getProcessErrorMessage(error) }));
-    child.once('exit', (code, signal) => {
-      clearTimeout(login.timer);
-      if (antigravityLogin === login) antigravityLogin = null;
-      const tail = login.output.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-      resolve({
-        ok: code === 0,
-        code,
-        signal,
-        ...(code === 0 ? {} : { error: tail || `Sign-in exited with code ${code ?? signal}.` }),
+};
+
+export const startAntigravityLogin = ({
+  methodId = 'terminal-login',
+  headless: requestedHeadless,
+  terminalAuth = null,
+  ownerId = undefined,
+  onProgress,
+  spawnProcess = defaultSpawnAntigravityLogin,
+  killProcess = process.kill,
+  runWindowsTaskkill = defaultRunWindowsTaskkill,
+  forceKillDelayMs = ANTIGRAVITY_LOGIN_FORCE_KILL_MS,
+  env = process.env,
+  platform = process.platform,
+  urlTimeoutMs = ANTIGRAVITY_LOGIN_URL_TIMEOUT_MS,
+  loginTimeoutMs = ANTIGRAVITY_LOGIN_TIMEOUT_MS,
+} = {}) => {
+  const resolved = resolveAntigravityTerminalAuthArgs(terminalAuth);
+  if (!resolved.ok) {
+    return Promise.resolve({
+      result: { ok: false, error: resolved.error },
+      completion: null,
+    });
+  }
+
+  stopAntigravityLogin({ superseded: true });
+  const environment = detectHeadlessEnvironment(env, platform);
+  const headless = requestedHeadless === true || environment.headless;
+  const attemptId = crypto.randomUUID();
+
+  let child;
+  try {
+    child = spawnProcess({ command: resolved.command, args: resolved.args });
+  } catch {
+    return Promise.resolve({
+      result: { ok: false, error: 'Could not start Antigravity sign-in process.' },
+      completion: null,
+    });
+  }
+
+  const login = {
+    attemptId,
+    ownerId,
+    child,
+    output: '',
+    url: null,
+    exit: null,
+    timer: null,
+    forceKillTimer: null,
+    cancelled: false,
+    cancelledEmitted: false,
+    leaderExited: false,
+    methodId,
+    headless,
+    environment,
+    platform,
+    killProcess,
+    runWindowsTaskkill,
+    forceKillDelayMs,
+    onProgress: typeof onProgress === 'function' ? onProgress : null,
+    emitProgress: () => {},
+  };
+
+  // Emit ONLY structured sign-in state transitions with safe host-authored
+  // status messages and the separately validated Google OAuth URL. Raw
+  // stdout/stderr terminal text is never forwarded to the renderer.
+  const emitProgress = (status, extra = {}) => {
+    try {
+      const safeMessage =
+        typeof extra.message === 'string' && extra.message
+          ? extra.message
+          : ANTIGRAVITY_AUTH_STATUS_MESSAGES[status] ?? ANTIGRAVITY_AUTH_STATUS_MESSAGES.failed;
+      login.onProgress?.({
+        providerId: 'antigravity',
+        attemptId,
+        methodId,
+        status,
+        message: safeMessage,
+        headless,
+        noDisplay: environment.noDisplay,
+        ssh: environment.ssh,
+        ...(login.url ? { url: login.url } : {}),
+        ...(typeof extra.error === 'string' && extra.error ? { error: extra.error } : {}),
+        ...(extra.superseded ? { superseded: true } : {}),
       });
+    } catch {}
+  };
+  login.emitProgress = emitProgress;
+  antigravityLogin = login;
+
+  login.timer = setTimeout(() => {
+    if (antigravityLogin === login) {
+      const timeoutMsg = 'Antigravity sign-in timed out. Start sign-in again.';
+      emitProgress('failed', { message: timeoutMsg, error: timeoutMsg });
+      stopAntigravityLogin({ emitCancel: false });
+    }
+  }, Math.max(100, loginTimeoutMs));
+  login.timer.unref?.();
+
+  const completion = new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      login.leaderExited = true;
+      clearTimeout(login.timer);
+      // On POSIX cancel with a detached process group, keep the SIGKILL
+      // escalation timer alive if any child in the group is still running even
+      // after the group leader has exited.
+      const pid =
+        typeof child?.pid === 'number' && Number.isInteger(child.pid) && child.pid > 0 ? child.pid : 0;
+      const keepForceKillAlive =
+        login.cancelled &&
+        login.platform !== 'win32' &&
+        pid > 0 &&
+        isProcessGroupAlive(pid, login.killProcess);
+      if (!keepForceKillAlive) {
+        clearTimeout(login.forceKillTimer);
+        login.forceKillTimer = null;
+      }
+      if (antigravityLogin === login) antigravityLogin = null;
+      resolve(outcome);
+    };
+    child.once('error', () => {
+      const msg = 'Could not start Antigravity sign-in process.';
+      emitProgress('failed', { message: msg, error: msg });
+      finish({ ok: false, error: msg });
+    });
+    child.once('exit', (code, signal) => {
+      if (login.cancelled) {
+        if (!login.cancelledEmitted) {
+          login.cancelledEmitted = true;
+          emitProgress('cancelled');
+        }
+        finish({ ok: false, cancelled: true, error: 'Sign-in cancelled.' });
+        return;
+      }
+      if (code === 0) {
+        emitProgress('authenticated');
+        finish({ ok: true, code, signal });
+        return;
+      }
+      const errorText =
+        typeof code === 'number'
+          ? `Antigravity sign-in did not complete (exit code ${code}). Start sign-in again.`
+          : 'Antigravity sign-in did not complete. Start sign-in again.';
+      emitProgress('failed', { message: errorText, error: errorText });
+      finish({ ok: false, code, signal, error: errorText });
     });
   });
   login.exit = completion;
+
   const urlReady = new Promise((resolve) => {
+    let settled = false;
+    let urlTimer = null;
+    const finish = (url) => {
+      if (settled) return;
+      settled = true;
+      if (urlTimer) clearTimeout(urlTimer);
+      resolve(url);
+    };
     const onData = (chunk) => {
+      if (login.url) return;
       login.output = `${login.output}${chunk.toString()}`.slice(-20000);
       const url = parseAntigravityLoginUrl(login.output);
-      if (url) resolve(url);
+      if (url) {
+        login.url = url;
+        login.output = '';
+        if (!headless && !environment.noDisplay) {
+          emitProgress('waiting_for_browser', { url });
+        }
+        emitProgress('waiting_for_code', { url });
+        finish(url);
+      }
     };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    void completion.then(() => resolve(null));
-    setTimeout(() => resolve(null), 30000);
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    void completion.then(() => finish(null));
+    urlTimer = setTimeout(() => finish(null), Math.max(100, urlTimeoutMs));
   });
+
+  emitProgress('starting');
   return urlReady.then((url) => {
     if (!url) {
-      if (antigravityLogin === login) stopAntigravityLogin();
-      const tail = login.output.trim().split(/\r?\n/).filter(Boolean).pop();
+      if (antigravityLogin === login) stopAntigravityLogin({ emitCancel: false });
+      const msg = 'Antigravity did not provide a Google sign-in link. Start sign-in again.';
       return {
-        result: { ok: false, error: tail || 'Antigravity did not print a sign-in link.' },
+        result: { ok: false, attemptId, error: msg },
         completion: null,
       };
     }
-    return { result: { ok: true, codeRequired: true, url }, completion };
+    return {
+      result: {
+        ok: true,
+        attemptId,
+        codeRequired: true,
+        url,
+        methodId,
+        headless,
+        noDisplay: environment.noDisplay,
+        ssh: environment.ssh,
+      },
+      completion,
+    };
   });
 };
 
 // Pass the code (or the landing page's full URL) to the waiting login and
-// report whether agy accepted it.
-export const submitAntigravityLoginCode = async (code) => {
+// report whether agy accepted it. Never echoes the submitted code into logs.
+export const submitAntigravityLoginCode = async (
+  code,
+  { attemptId, ownerId, timeoutMs = ANTIGRAVITY_LOGIN_SUBMIT_TIMEOUT_MS } = {}
+) => {
   const login = antigravityLogin;
   const value = String(code || '').trim();
   if (!login) return { ok: false, error: 'The Antigravity sign-in expired. Start it again.' };
-  if (!value || /[\r\n]/.test(value)) return { ok: false, error: 'Paste the code from the Antigravity page.' };
+  if (attemptId !== undefined && login.attemptId !== attemptId) {
+    return {
+      ok: false,
+      stale: true,
+      error: 'This sign-in prompt is no longer active. Start sign-in again.',
+    };
+  }
+  if (ownerId !== undefined && login.ownerId !== undefined && login.ownerId !== ownerId) {
+    return {
+      ok: false,
+      stale: true,
+      error: 'This sign-in prompt does not match the active sign-in window.',
+    };
+  }
+  if (!value || /[\r\n\u0000]/.test(value)) {
+    return { ok: false, error: 'Paste the code from the Antigravity page.' };
+  }
+  login.emitProgress('authenticating');
   try {
     login.child.stdin.write(`${value}\n`);
-  } catch (error) {
-    return { ok: false, error: getProcessErrorMessage(error) };
+  } catch {
+    const msg = 'Could not submit verification code to Antigravity. Start sign-in again.';
+    login.emitProgress('failed', { message: msg, error: msg });
+    return { ok: false, error: msg };
   }
+  let timeoutId = null;
   const outcome = await Promise.race([
     login.exit,
-    new Promise((resolve) => setTimeout(() => resolve(null), 60000)),
+    new Promise((resolve) => {
+      timeoutId = setTimeout(() => resolve(null), Math.max(100, timeoutMs));
+    }),
   ]);
+  if (timeoutId) clearTimeout(timeoutId);
   if (!outcome) {
-    if (antigravityLogin === login) stopAntigravityLogin();
+    if (antigravityLogin === login) {
+      const msg = 'Antigravity did not confirm the sign-in. Start it again.';
+      login.emitProgress('failed', { message: msg, error: msg });
+      stopAntigravityLogin({ emitCancel: false });
+    }
     return { ok: false, error: 'Antigravity did not confirm the sign-in. Start it again.' };
   }
   return outcome.ok ? { ok: true } : { ok: false, error: outcome.error };
 };
 
-export const cancelAntigravityLogin = () => {
+export const cancelAntigravityLogin = ({ attemptId, ownerId } = {}) => {
+  const login = antigravityLogin;
+  if (!login) return { ok: true };
+  if (attemptId !== undefined && login.attemptId !== attemptId) {
+    return { ok: true, ignored: true };
+  }
+  if (ownerId !== undefined && login.ownerId !== undefined && login.ownerId !== ownerId) {
+    return { ok: true, ignored: true };
+  }
   stopAntigravityLogin();
   return { ok: true };
 };
@@ -1265,7 +1677,8 @@ export const logoutProviderTool = async (providerId) => {
 
 export const authenticateProviderTool = async (providerId, options = {}) => {
   if (providerId === 'antigravity') {
-    const commandPath = await resolveCommandPath('agy');
+    const resolveCmd = typeof options?._resolveCommandPath === 'function' ? options._resolveCommandPath : resolveCommandPath;
+    const commandPath = await resolveCmd('agy');
     if (!commandPath) {
       return {
         result: { ok: false, error: 'agy is not installed.' },
@@ -1273,10 +1686,32 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
       };
     }
     const methodId = typeof options?.methodId === 'string' ? options.methodId.trim() : '';
-    if (!methodId || methodId === 'oauth-personal' || methodId === 'terminal-login') {
-      return startAntigravityLogin();
+    const cachedInfo = getCachedAntigravityAcpInfo();
+    const matchedMethod = cachedInfo.authMethods.find((candidate) => candidate.id === methodId) ?? null;
+    // Dispatch strictly by the selected methodId: never let `headless: true`
+    // redirect non-terminal ACP methods (e.g. `oauth-business`, `gemini-api-key`,
+    // `agent-platform`) into personal Google `terminal-login`.
+    const isTerminalMethod =
+      !methodId ||
+      methodId === 'oauth-personal' ||
+      methodId === 'terminal-login' ||
+      matchedMethod?.type === 'terminal' ||
+      Boolean(matchedMethod?.terminalAuth);
+    if (isTerminalMethod) {
+      const startLogin = typeof options?._startLogin === 'function' ? options._startLogin : startAntigravityLogin;
+      return startLogin({
+        methodId: methodId || (options?.headless === true ? 'terminal-login' : 'oauth-personal'),
+        headless: options?.headless === true || methodId === 'terminal-login',
+        terminalAuth: matchedMethod?.terminalAuth ?? null,
+        ownerId: options?.ownerId,
+        onProgress: options?.onProgress,
+      });
     }
-    const outcome = await authenticateAntigravityOverAcp({ methodId });
+    const authOverAcp =
+      typeof options?._authenticateOverAcp === 'function'
+        ? options._authenticateOverAcp
+        : authenticateAntigravityOverAcp;
+    const outcome = await authOverAcp({ methodId });
     return {
       result: outcome,
       completion: outcome.ok ? Promise.resolve(outcome) : null,

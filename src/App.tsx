@@ -256,6 +256,8 @@ import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
 import { TextGenerationModelPrompt } from './app/TextGenerationModelPrompt';
 import { ProviderAuthCodePrompt } from './app/ProviderAuthCodePrompt';
+import { AntigravityThreadOverrides } from './app/AntigravityThreadOverrides';
+import { hasAntigravityScopeOverrides } from './app/antigravityOverrides';
 import { addPromptContext, parseCodexReviewCommand } from './app/slashCommands';
 import type { SlashCommandInfo } from './types';
 import { withThreadStartReservation } from './app/turnStart';
@@ -1722,6 +1724,16 @@ const App: React.FC = () => {
   const selectedAntigravityReasoningLabel =
     selectedAntigravityReasoningOptions.find((option) => option.value === selectedAntigravityReasoning)?.label ??
     'High';
+  const selectedAntigravitySettingsSummary = (() => {
+    const hasOverrides =
+      !selectedThread?.remote && hasAntigravityScopeOverrides(selectedThread?.antigravityOverrides);
+    if (selectedAntigravityReasoningOptions.length > 0) {
+      return hasOverrides
+        ? `${selectedAntigravityReasoningLabel} · Custom`
+        : selectedAntigravityReasoningLabel;
+    }
+    return hasOverrides ? 'Custom' : 'Options';
+  })();
   const selectedOpenCodeReasoningOptions = openCodeReasoningOptionsForModel(selectedAgentModel);
   const selectedOpenCodeReasoning = getEffectiveOpenCodeReasoningEffort(
     selectedAgentModel,
@@ -1743,7 +1755,7 @@ const App: React.FC = () => {
       selectedAgentModel?.providerId === 'claude' ||
       selectedAgentModel?.providerId === 'grok' ||
       selectedAgentModel?.providerId === 'muse' ||
-      (selectedAgentModel?.providerId === 'antigravity' && selectedAntigravityReasoningOptions.length > 0) ||
+      selectedAgentModel?.providerId === 'antigravity' ||
       (selectedAgentModel?.providerId === 'opencode' && selectedOpenCodeReasoningOptions.length > 1));
   const normalizedProviderSettings = useMemo(
     () => ({
@@ -4119,21 +4131,33 @@ const App: React.FC = () => {
   // A sign-in that ends on a page showing a code to paste back (Antigravity).
   const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<{
     providerId: string;
+    attemptId?: string;
     url: string;
+    headless?: boolean;
+    noDisplay?: boolean;
+    ssh?: boolean;
   } | null>(null);
 
   const handleAuthenticateProvider = useCallback(
-    async (providerId: string, methodId?: string) => {
+    async (providerId: string, methodId?: string, opts?: { headless?: boolean }) => {
       if (!window.orion?.authenticateProvider || authenticatingProviderId) return;
 
       setAuthenticatingProviderId(providerId);
       try {
-        const result = await window.orion.authenticateProvider(
-          providerId,
-          methodId ? { methodId } : undefined
-        );
+        const authOptions =
+          methodId || opts?.headless
+            ? { ...(methodId ? { methodId } : {}), ...(opts?.headless ? { headless: true } : {}) }
+            : undefined;
+        const result = await window.orion.authenticateProvider(providerId, authOptions);
         if (result.ok && result.codeRequired && result.url) {
-          setProviderAuthCodePrompt({ providerId, url: result.url });
+          setProviderAuthCodePrompt({
+            providerId,
+            attemptId: result.attemptId,
+            url: result.url,
+            headless: result.headless,
+            noDisplay: result.noDisplay,
+            ssh: result.ssh,
+          });
         } else if (result.ok) {
           if (methodId) toast.success('Signed in');
           else toast.info('Authentication started');
@@ -6733,6 +6757,12 @@ const App: React.FC = () => {
           thread.agentSessionIds?.[model.providerId] && thread.pendingForkProviders?.includes(model.providerId)
         ),
         providerOptions: normalizedProviderSettings[model.providerId]?.options,
+        ...(model.providerId === 'antigravity' && project.antigravityOverrides
+          ? { antigravityProjectOverrides: project.antigravityOverrides }
+          : {}),
+        ...(model.providerId === 'antigravity' && thread.antigravityOverrides
+          ? { antigravityThreadOverrides: thread.antigravityOverrides }
+          : {}),
         // These native providers consume attachments directly as well as
         // retaining the text/path context for later file and crop tools.
         ...(['kimi', 'antigravity', 'fx', 'claude', 'codex', 'grok'].includes(model.providerId) && turnAttachments.length > 0
@@ -11303,7 +11333,7 @@ const App: React.FC = () => {
             : selectedAgentModel?.providerId === 'muse'
               ? selectedMuseReasoningLabel
               : selectedAgentModel?.providerId === 'antigravity'
-                ? selectedAntigravityReasoningLabel
+                ? selectedAntigravitySettingsSummary
                 : selectedAgentModel?.providerId === 'claude'
                 ? `${selectedClaudeReasoningLabel} · ${selectedClaudeContextWindowLabel}`
                 : `${selectedCodexReasoningLabel} · ${selectedCodexServiceTierLabel}`,
@@ -11420,6 +11450,7 @@ const App: React.FC = () => {
         | 'openCodeReasoningEffort'
         | 'museReasoningEffort'
         | 'antigravityReasoningEffort'
+        | 'antigravityOverrides'
         | 'grokReasoningEffort'
         | 'claudeReasoningEffort'
         | 'claudeContextWindow'
@@ -11431,6 +11462,7 @@ const App: React.FC = () => {
     if (!selectedThread || isNativeSubagentThread) return;
     const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
     if (!fresh || fresh.subagent) return;
+    if ('antigravityOverrides' in patch && fresh.remote) return;
     updateThread(selectedThread.id, patch);
   };
 
@@ -11489,32 +11521,55 @@ const App: React.FC = () => {
         </div>
       </div>
     ) : selectedAgentModel?.providerId === 'antigravity' ? (
-      <div className="codex-settings-section">
-        <div className="codex-settings-heading">Reasoning</div>
-        <div className="codex-settings-options">
-          {selectedAntigravityReasoningOptions.map((option) => {
-            const selected = selectedAntigravityReasoning === option.value;
-            return (
-              <button
-                key={option.value}
-                className={`codex-settings-row ${selected ? 'selected' : ''}`}
-                disabled={isNativeSubagentThread}
-                onClick={() =>
-                  updateSelectedThreadAgentSetting({
-                    antigravityReasoningEffort: option.value as AntigravityReasoningEffort,
-                  })
-                }
-              >
-                <span className="settings-check">{selected && <Check size={17} />}</span>
-                <span>
-                  {option.label}
-                  {option.default ? ' (default)' : ''}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <>
+        {selectedAntigravityReasoningOptions.length > 0 && (
+          <>
+            <div className="codex-settings-section">
+              <div className="codex-settings-heading">Reasoning</div>
+              <div className="codex-settings-options">
+                {selectedAntigravityReasoningOptions.map((option) => {
+                  const selected = selectedAntigravityReasoning === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                      disabled={isNativeSubagentThread}
+                      onClick={() =>
+                        updateSelectedThreadAgentSetting({
+                          antigravityReasoningEffort: option.value as AntigravityReasoningEffort,
+                        })
+                      }
+                    >
+                      <span className="settings-check">{selected && <Check size={17} />}</span>
+                      <span>
+                        {option.label}
+                        {option.default ? ' (default)' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="codex-settings-divider" />
+          </>
+        )}
+        <AntigravityThreadOverrides
+          threadId={selectedThread.id}
+          globalOptions={normalizedProviderSettings.antigravity?.options}
+          projectOverrides={activeThreadProject?.antigravityOverrides}
+          threadOverrides={selectedThread.remote ? undefined : selectedThread.antigravityOverrides}
+          disabled={isNativeSubagentThread || Boolean(selectedThread.remote)}
+          disabledNotice={
+            selectedThread.remote
+              ? 'Per-thread Antigravity overrides apply to local threads only.'
+              : undefined
+          }
+          onChange={(nextOverrides) => {
+            if (selectedThread.remote) return;
+            updateSelectedThreadAgentSetting({ antigravityOverrides: nextOverrides });
+          }}
+        />
+      </>
     ) : selectedAgentModel?.providerId === 'grok' ? (
       <div className="codex-settings-section">
         <div className="codex-settings-heading">Reasoning</div>
@@ -11697,7 +11752,7 @@ const App: React.FC = () => {
         : selectedAgentModel?.providerId === 'muse'
           ? 'Muse reasoning effort'
           : selectedAgentModel?.providerId === 'antigravity'
-            ? 'Antigravity reasoning effort'
+            ? 'Antigravity reasoning and thread overrides'
             : selectedAgentModel?.providerId === 'opencode'
               ? 'OpenCode model variant'
               : 'Codex reasoning and service tier';
@@ -11744,7 +11799,7 @@ const App: React.FC = () => {
       : selectedAgentModel?.providerId === 'muse'
         ? selectedMuseReasoningLabel
         : selectedAgentModel?.providerId === 'antigravity'
-          ? selectedAntigravityReasoningLabel
+          ? selectedAntigravitySettingsSummary
           : selectedAgentModel?.providerId === 'claude'
           ? `${selectedClaudeReasoningLabel} · ${selectedClaudeContextWindowLabel}`
           : `${selectedCodexReasoningLabel} · ${selectedCodexServiceTierLabel}`;
@@ -12379,7 +12434,7 @@ const App: React.FC = () => {
                           : selectedAgentModel?.providerId === 'muse'
                             ? selectedMuseReasoningLabel
                             : selectedAgentModel?.providerId === 'antigravity'
-                              ? selectedAntigravityReasoningLabel
+                              ? selectedAntigravitySettingsSummary
                               : selectedAgentModel?.providerId === 'opencode'
                                 ? selectedOpenCodeReasoningLabel
                                 : selectedCodexReasoningLabel}
@@ -12991,13 +13046,17 @@ const App: React.FC = () => {
 
       {providerAuthCodePrompt && (
         <ProviderAuthCodePrompt
-          key={providerAuthCodePrompt.url}
+          key={providerAuthCodePrompt.attemptId || providerAuthCodePrompt.url}
           providerId={providerAuthCodePrompt.providerId}
           providerLabel={
             agentProviders.find((provider) => provider.id === providerAuthCodePrompt.providerId)?.label ??
             providerAuthCodePrompt.providerId
           }
+          attemptId={providerAuthCodePrompt.attemptId}
           url={providerAuthCodePrompt.url}
+          headless={providerAuthCodePrompt.headless}
+          noDisplay={providerAuthCodePrompt.noDisplay}
+          ssh={providerAuthCodePrompt.ssh}
           onDone={(signedIn) => {
             setProviderAuthCodePrompt(null);
             if (signedIn) toast.success('Signed in');

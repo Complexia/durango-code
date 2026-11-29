@@ -201,7 +201,7 @@ export type SettingsPageProps = {
   handleOpenChromeDebugSetup: () => Promise<void>;
   handleStartAccountAuth: () => Promise<void>;
   handleSignOutAccount: () => Promise<void>;
-  handleAuthenticateProvider: (providerId: string, methodId?: string) => Promise<void>;
+  handleAuthenticateProvider: (providerId: string, methodId?: string, opts?: { headless?: boolean }) => Promise<void>;
   formatCheckedTime: (iso: string) => string;
   formatBytes: (bytes: number | null | undefined) => string;
 };
@@ -303,6 +303,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     () => orchestrationModelGroups.flatMap((group) => group.models),
     [orchestrationModelGroups]
   );
+  const antigravityModels = React.useMemo(
+    () => orchestrationModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
+    [orchestrationModelGroups]
+  );
   const effectiveMainDriver = resolveOrionMainDriverModel(
     orchestrationRoleModels,
     normalizedOrchestrationSettings.models.mainDriver,
@@ -369,6 +373,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
         planTier: info.planTier ?? null,
         authMethods: Array.isArray(info.authMethods) ? info.authMethods : [],
         supportsLogout: Boolean(info.supportsLogout),
+        environment: info.environment,
         error: info.ok === false ? (info.error ?? 'Could not load Antigravity ACP details.') : null,
         loading: false,
       });
@@ -1347,6 +1352,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                             <AntigravityProviderPanel
                               options={optionValues}
                               setOptions={(patch) => setProviderOptions('antigravity', patch)}
+                              models={antigravityModels}
                               enabled={providerEnabled}
                               installed={status?.installed !== false}
                               authenticated={authenticated}
@@ -1362,7 +1368,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                   : null)
                               }
                               authenticating={authenticatingProviderId === 'antigravity'}
-                              onAuthenticate={(methodId) => handleAuthenticateProvider('antigravity', methodId)}
+                              remoteControlEnabled={Boolean(remoteControlSettings?.enabled)}
+                              onAuthenticate={(methodId, opts) =>
+                                handleAuthenticateProvider('antigravity', methodId, opts)
+                              }
                               onRefreshStatus={refreshProviderUpdates}
                               onRefreshInfo={refreshAntigravityInfo}
                             />
