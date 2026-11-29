@@ -11,6 +11,19 @@ import {
   readImportableSessions,
   scanImportableSessions,
 } from '../src/main/session-import.js';
+import {
+  ANTIGRAVITY_RESUME_PLACEHOLDER_TEXT,
+  detectImportedSessionUpdate,
+  distinctImportProjects,
+  filterImportableSessions,
+  findLinkedImportThread,
+  importFolderName,
+  indexLinkedImportThreads,
+  normalizeImportPath,
+  providerSessionKey,
+  reconcileImportedMessages,
+  shouldUpdateImportedTitle,
+} from '../src/session-import-helpers.js';
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-session-import-'));
 const originalProviderEnv = {
@@ -769,6 +782,511 @@ try {
   assert.equal(agyResumeOnly.cwd, agyProject2);
   assert.equal(agyResumeOnly.title, 'Resume-only Antigravity session');
   assert.equal(agyResumeOnly.messages.length, 1, 'genuinely missing transcript.jsonl yields a resume-ready thread');
+
+  // --- Follow-up 4: Searchable/filterable picker & monotonic re-sync ---------
+  // Scan populates preview, turnCount, and messageCount from local Antigravity transcript.
+  assert.equal(agySummaries[0].messageCount, 2, 'reports exact Antigravity messageCount on scan');
+  assert.equal(agySummaries[0].turnCount, 1, 'reports exact Antigravity turnCount on scan');
+  assert.equal(agySummaries[2].preview, 'Audit build pipeline', 'surfaces transcript preview even when ACP title is blank');
+  assert.ok(agyFull.updatedAt, 'converted transcript carries updatedAt');
+
+  // Search, project folder, date range, and provider filtering.
+  const nowMs = Date.parse('2026-11-28T15:00:00Z');
+  const filterFixtures = [
+    {
+      providerId: 'antigravity',
+      sessionId: 'agy-1111',
+      filePath: '/a',
+      cwd: '/work/alpha',
+      title: 'Refactor auth middleware',
+      preview: 'Add JWT refresh token rotation',
+      createdAt: '2026-11-28T10:00:00Z',
+      updatedAt: '2026-11-28T14:00:00Z',
+    },
+    {
+      providerId: 'claude',
+      sessionId: 'claude-2222',
+      filePath: '/b',
+      cwd: '/work/beta',
+      title: 'Fix sidebar spacing',
+      preview: 'Adjust padding in navigation',
+      createdAt: '2026-11-24T10:00:00Z',
+      updatedAt: '2026-11-24T10:00:00Z',
+    },
+    {
+      providerId: 'codex',
+      sessionId: 'codex-3333',
+      filePath: '/c',
+      cwd: '/work/alpha',
+      title: 'Database index migration',
+      preview: 'Create partial index on build_queue',
+      createdAt: '2026-10-01T10:00:00Z',
+      updatedAt: '2026-10-01T10:00:00Z',
+    },
+  ];
+
+  // Keyword matching across title, preview snippet, session ID, and project folder path.
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: 'jwt rotation', nowMs }).map((s) => s.sessionId),
+    ['agy-1111']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: 'claude-2222', nowMs }).map((s) => s.sessionId),
+    ['claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: '/work/beta', nowMs }).map((s) => s.sessionId),
+    ['claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { projectCwd: '/work/alpha', nowMs }).map((s) => s.sessionId),
+    ['agy-1111', 'codex-3333']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: 'today', nowMs }).map((s) => s.sessionId),
+    ['agy-1111']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: '7d', nowMs }).map((s) => s.sessionId),
+    ['agy-1111', 'claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: 'any', providerId: 'codex', nowMs }).map((s) => s.sessionId),
+    ['codex-3333']
+  );
+
+  // Distinct projects puts current project first, then orders by count.
+  const projectOpts = distinctImportProjects(filterFixtures, '/work/beta');
+  assert.deepEqual(
+    projectOpts.map((p) => [p.name, p.count, p.isCurrent]),
+    [
+      ['beta', 1, true],
+      ['alpha', 2, false],
+    ]
+  );
+
+  // Update detection: detects newer turns after external continuation in agy CLI.
+  const localThread = {
+    createdAt: '2026-11-28T11:55:00Z',
+    importedFrom: {
+      providerId: 'antigravity',
+      sessionId: 'agy-sess-1',
+      importedAt: '2026-11-28T11:56:00Z',
+      lastSyncedAt: '2026-11-28T12:00:00Z',
+      syncedMessageCount: 2,
+    },
+    summary: {
+      messageCount: 2,
+      agentRunCount: 1,
+      hasUserMessage: true,
+      lastMessage: { id: 'm2', role: 'agent', ts: '2026-11-28T11:55:10Z', completedAt: '2026-11-28T11:55:10Z' },
+      lastAgentRun: { id: 'm2', ts: '2026-11-28T11:55:10Z', completedAt: '2026-11-28T11:55:10Z' },
+    },
+  };
+  assert.equal(detectImportedSessionUpdate(agySummaries[0], localThread).hasUpdates, false, 'up-to-date session is not flagged');
+
+  // Append a brand-new external turn to agy-sess-1 on disk and re-scan.
+  const updatedAgyLines = [
+    ...(await fs.readFile(agyTranscriptPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)),
+    {
+      step_index: 7,
+      type: 'USER_INPUT',
+      created_at: '2026-11-28T12:15:00Z',
+      content: '<USER_REQUEST>\nAdd unit tests for token expiry\n</USER_REQUEST>',
+    },
+    {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-28T12:15:12Z',
+      model: 'gemini-4-neon-high',
+      content: 'Added token expiry unit tests.',
+    },
+  ];
+  await writeFile(agyTranscriptPath, jsonl(updatedAgyLines));
+
+  const rescanAfterNewTurn = await scanImportableSessions({
+    home,
+    excludeSessionIds: ['claude-known'],
+    spawnAgy: pagedAgy.spawnFn,
+    agyCommand: 'agy',
+  });
+  const updatedSummary = rescanAfterNewTurn.sessions.find((s) => s.sessionId === 'agy-sess-1');
+  assert.equal(updatedSummary.messageCount, 4);
+  assert.equal(updatedSummary.turnCount, 2);
+  const updateCheck = detectImportedSessionUpdate(updatedSummary, localThread);
+  assert.equal(updateCheck.hasUpdates, true, 'detects newly added external turns');
+  assert.equal(updateCheck.newMessagesEstimate, 2);
+
+  // Re-read transcript and verify monotonic reconciliation preserves IDs and avoids duplicates.
+  const [rereadAgy] = await readImportableSessions({ home, sessions: [updatedSummary] });
+  assert.equal(rereadAgy.messages.length, 4);
+
+  const firstSync = reconcileImportedMessages(agyFull.messages, rereadAgy.messages);
+  assert.equal(firstSync.changed, true);
+  assert.equal(firstSync.addedCount, 2);
+  assert.equal(firstSync.messages.length, 4);
+  assert.equal(firstSync.messages[0].id, agyFull.messages[0].id, 'preserves existing user message id');
+  assert.equal(firstSync.messages[1].id, agyFull.messages[1].id, 'preserves existing agent message id');
+  assert.deepEqual(
+    firstSync.messages.map((m) => [m.role, m.content]),
+    [
+      ['user', 'Refactor auth middleware'],
+      ['agent', 'Refactored the auth middleware cleanly.'],
+      ['user', 'Add unit tests for token expiry'],
+      ['agent', 'Added token expiry unit tests.'],
+    ]
+  );
+
+  // Running reconcile again with fresh UUIDs is strictly idempotent (zero duplicates).
+  const secondSync = reconcileImportedMessages(firstSync.messages, rereadAgy.messages);
+  assert.equal(secondSync.changed, false);
+  assert.equal(secondSync.addedCount, 0);
+  assert.equal(secondSync.messages.length, 4);
+
+  // Handles repeated identical short user prompts ("ok") monotonically.
+  const repeatedExisting = [
+    { id: 'u1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'a1', role: 'agent', content: 'Step 1 done', ts: '2026-11-28T10:00:05Z' },
+  ];
+  const repeatedIncoming = [
+    { id: 'nu1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'na1', role: 'agent', content: 'Step 1 done', ts: '2026-11-28T10:00:05Z' },
+    { id: 'nu2', role: 'user', content: 'ok', ts: '2026-11-28T10:01:00Z' },
+    { id: 'na2', role: 'agent', content: 'Step 2 done', ts: '2026-11-28T10:01:05Z' },
+  ];
+  const repeatedMerged = reconcileImportedMessages(repeatedExisting, repeatedIncoming);
+  assert.equal(repeatedMerged.addedCount, 2);
+  assert.equal(repeatedMerged.messages.length, 4);
+  assert.equal(reconcileImportedMessages(repeatedMerged.messages, repeatedIncoming).addedCount, 0);
+
+  // Replaces a resume-only placeholder cleanly once real turns arrive.
+  const placeholderThread = [
+    {
+      id: 'ph-1',
+      role: 'agent',
+      kind: 'agent-run',
+      status: 'done',
+      content: ANTIGRAVITY_RESUME_PLACEHOLDER_TEXT,
+      activities: [],
+      ts: '2026-11-27T09:00:00Z',
+    },
+  ];
+  const replaced = reconcileImportedMessages(placeholderThread, rereadAgy.messages);
+  assert.equal(replaced.changed, true);
+  assert.equal(replaced.addedCount, 4);
+  assert.equal(replaced.messages[0].role, 'user');
+  // Never overwrites real messages with a resume-only placeholder.
+  const keepReal = reconcileImportedMessages(rereadAgy.messages, placeholderThread);
+  assert.equal(keepReal.changed, false);
+  assert.equal(keepReal.messages.length, 4);
+
+  // Title update preserves custom user titles and only upgrades generic defaults.
+  assert.equal(shouldUpdateImportedTitle('Antigravity conversation', 'Refactor auth'), true);
+  assert.equal(shouldUpdateImportedTitle('My custom pinned title', 'Refactor auth'), false);
+  assert.equal(shouldUpdateImportedTitle('My custom pinned title', 'Antigravity conversation'), false);
+
+  // --- Blocking #6: Reconciliation regressions (repeated turns, rewritten reply, tool output/error/attachments, whitespace) ---
+  // Scenario 1: Repeated short exchanges (`ok / partial` -> `ok / partial completed / ok / partial`) align positionally with ZERO lost turns.
+  const repeatedPartialExisting = [
+    { id: 'ex-u1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'ex-a1', role: 'agent', content: 'partial', ts: '2026-11-28T10:00:05Z' },
+  ];
+  const repeatedPartialIncoming = [
+    { id: 'in-u1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'in-a1', role: 'agent', content: 'partial completed', ts: '2026-11-28T10:00:05Z' },
+    { id: 'in-u2', role: 'user', content: 'ok', ts: '2026-11-28T10:01:00Z' },
+    { id: 'in-a2', role: 'agent', content: 'partial', ts: '2026-11-28T10:01:05Z' },
+  ];
+  const repeatedPartialMerged = reconcileImportedMessages(repeatedPartialExisting, repeatedPartialIncoming);
+  assert.equal(repeatedPartialMerged.changed, true);
+  assert.equal(repeatedPartialMerged.addedCount, 2, 'appends both new turns without skipping intermediate turns');
+  assert.equal(repeatedPartialMerged.updatedCount, 1, 'updates first partial reply in place');
+  assert.equal(repeatedPartialMerged.messages[0].id, 'ex-u1');
+  assert.equal(repeatedPartialMerged.messages[1].id, 'ex-a1');
+  assert.deepEqual(
+    repeatedPartialMerged.messages.map((m) => [m.role, m.content]),
+    [
+      ['user', 'ok'],
+      ['agent', 'partial completed'],
+      ['user', 'ok'],
+      ['agent', 'partial'],
+    ]
+  );
+
+  // Scenario 2: Rewritten final agent response updates in place (NEVER appends a second consecutive agent bubble).
+  const rewrittenExisting = [
+    { id: 'rw-u1', role: 'user', content: 'Fix auth bug', ts: '2026-11-28T11:00:00Z' },
+    { id: 'rw-a1', role: 'agent', content: 'Draft answer about cookies', ts: '2026-11-28T11:00:10Z' },
+  ];
+  const rewrittenIncoming = [
+    { id: 'rw-in-u1', role: 'user', content: 'Fix auth bug', ts: '2026-11-28T11:00:00Z' },
+    { id: 'rw-in-a1', role: 'agent', content: 'Completely rewritten final solution', ts: '2026-11-28T11:00:20Z' },
+  ];
+  const rewrittenMerged = reconcileImportedMessages(rewrittenExisting, rewrittenIncoming);
+  assert.equal(rewrittenMerged.changed, true);
+  assert.equal(rewrittenMerged.addedCount, 0);
+  assert.equal(rewrittenMerged.updatedCount, 1);
+  assert.equal(rewrittenMerged.messages.length, 2, 'never creates duplicate consecutive agent bubbles');
+  assert.equal(rewrittenMerged.messages[1].id, 'rw-a1', 'preserves local agent message id');
+  assert.equal(rewrittenMerged.messages[1].content, 'Completely rewritten final solution');
+
+  // Scenario 3: Newly available tool outputs, attachments, and error status on an otherwise unchanged reply merge in place.
+  const toolExisting = [
+    {
+      id: 'tl-u1',
+      role: 'user',
+      content: 'Run unit tests',
+      ts: '2026-11-28T12:00:00Z',
+      linkedTasks: [{ id: 'task-1', title: 'Test suite', description: '' }],
+    },
+    {
+      id: 'tl-a1',
+      role: 'agent',
+      kind: 'agent-run',
+      status: 'done',
+      content: 'Ran test suite.',
+      activities: [
+        { id: 'act-local-1', type: 'command', kind: 'execute', title: 'Command - bun test', detail: 'bun test', status: 'done' },
+      ],
+      ts: '2026-11-28T12:00:05Z',
+    },
+  ];
+  const toolIncoming = [
+    { id: 'tl-in-u1', role: 'user', content: 'Run unit tests', ts: '2026-11-28T12:00:00Z' },
+    {
+      id: 'tl-in-a1',
+      role: 'agent',
+      kind: 'agent-run',
+      status: 'error',
+      error: 'Test command exited with code 1',
+      content: 'Ran test suite.',
+      attachments: [{ id: 'att-1', name: 'log.txt', path: '/tmp/log.txt', mimeType: 'text/plain', size: 120 }],
+      activities: [
+        {
+          id: 'act-fresh-1',
+          type: 'command',
+          kind: 'execute',
+          title: 'Command - bun test',
+          detail: 'bun test',
+          output: '1 failed',
+          exitCode: 1,
+          status: 'error',
+        },
+      ],
+      ts: '2026-11-28T12:00:05Z',
+    },
+  ];
+  const toolMerged = reconcileImportedMessages(toolExisting, toolIncoming);
+  assert.equal(toolMerged.changed, true);
+  assert.equal(toolMerged.updatedCount, 1);
+  assert.equal(toolMerged.messages[0].linkedTasks[0].id, 'task-1', 'retains local metadata on user message');
+  assert.equal(toolMerged.messages[1].id, 'tl-a1', 'retains local agent message id');
+  assert.equal(toolMerged.messages[1].activities[0].id, 'act-local-1', 'retains local activity id');
+  assert.equal(toolMerged.messages[1].activities[0].output, '1 failed', 'merges newly available tool output');
+  assert.equal(toolMerged.messages[1].activities[0].status, 'error');
+  assert.equal(toolMerged.messages[1].activities[0].exitCode, 1);
+  assert.equal(toolMerged.messages[1].status, 'error', 'merges error status');
+  assert.equal(toolMerged.messages[1].error, 'Test command exited with code 1');
+  assert.equal(toolMerged.messages[1].attachments?.length, 1, 'merges newly available attachments');
+
+  // Scenario 4: Whitespace inside code blocks is NOT collapsed during comparison.
+  const wsExisting = [
+    { id: 'ws-u1', role: 'user', content: 'Show indent', ts: '2026-11-28T13:00:00Z' },
+    { id: 'ws-a1', role: 'agent', content: '```py\ndef f():\n    return 1\n```', ts: '2026-11-28T13:00:05Z' },
+  ];
+  const wsIncoming = [
+    { id: 'ws-in-u1', role: 'user', content: 'Show indent', ts: '2026-11-28T13:00:00Z' },
+    { id: 'ws-in-a1', role: 'agent', content: '```py\ndef f():\n  return 1\n```', ts: '2026-11-28T13:00:05Z' },
+  ];
+  const wsMerged = reconcileImportedMessages(wsExisting, wsIncoming);
+  assert.equal(wsMerged.changed, true, 'detects indentation change inside code block');
+  assert.equal(wsMerged.updatedCount, 1);
+  assert.equal(wsMerged.messages[1].content, '```py\ndef f():\n  return 1\n```');
+
+  // --- Blocking #7: Provider-keyed thread lookup + import owner priority ------
+  const pickerThreads = [
+    // Prepended branch copy appears FIRST in array (just like `branchThread` does).
+    {
+      id: 'branch-copy',
+      createdAt: '2026-11-28T14:00:00Z',
+      branchedFromThreadId: 'orig-import',
+      pendingForkProviders: ['antigravity'],
+      agentSessionIds: { antigravity: 'shared-id-1' },
+    },
+    // Different provider with the exact same bare sessionId string.
+    {
+      id: 'claude-owner',
+      createdAt: '2026-11-28T09:00:00Z',
+      agentSessionIds: { claude: 'shared-id-1' },
+      importedFrom: { providerId: 'claude', sessionId: 'shared-id-1', importedAt: '2026-11-28T09:00:00Z' },
+    },
+    // Original imported Antigravity thread appears later in array.
+    {
+      id: 'orig-import',
+      createdAt: '2026-11-28T08:00:00Z',
+      agentSessionIds: { antigravity: 'shared-id-1' },
+      importedFrom: { providerId: 'antigravity', sessionId: 'shared-id-1', importedAt: '2026-11-28T08:00:00Z' },
+    },
+    // Second explicit owner (newer import) to verify unambiguous earliest-owner tie-break.
+    {
+      id: 'dup-import',
+      createdAt: '2026-11-28T11:00:00Z',
+      agentSessionIds: { antigravity: 'shared-id-1' },
+      importedFrom: { providerId: 'antigravity', sessionId: 'shared-id-1', importedAt: '2026-11-28T11:00:00Z' },
+    },
+  ];
+  const indexed = indexLinkedImportThreads(pickerThreads);
+  assert.equal(
+    findLinkedImportThread(pickerThreads, 'antigravity', 'shared-id-1')?.id,
+    'orig-import',
+    'prefers original explicit importedFrom owner over prepended branch copy'
+  );
+  assert.equal(
+    findLinkedImportThread(pickerThreads, 'claude', 'shared-id-1')?.id,
+    'claude-owner',
+    'keys thread lookup by (providerId, sessionId) without cross-provider collision'
+  );
+  assert.equal(
+    indexed.get(providerSessionKey('antigravity', 'shared-id-1'))?.ambiguous,
+    true,
+    'flags multiple explicit owners cleanly'
+  );
+
+  // --- Blocking #8: Symlink-safe verified file handles for Claude & Codex -----
+  const activeClaudeDir = path.join(customClaude, 'projects', '-work-my-app');
+  const claudeSymlinkLeaf = path.join(activeClaudeDir, 'claude-symlink-leaf.jsonl');
+  await fs.symlink(outsideSecret, claudeSymlinkLeaf);
+  const claudeSymlinkDir = path.join(customClaude, 'projects', 'symlinked-project');
+  await fs.symlink(outsideDir, claudeSymlinkDir);
+
+  const codexRootDir = path.join(customCodex, 'sessions', '2026', '11');
+  await fs.mkdir(codexRootDir, { recursive: true });
+  const codexSymlinkLeaf = path.join(codexRootDir, 'rollout-2026-11-28-00000000-0000-4000-8000-000000000099.jsonl');
+  await fs.symlink(outsideSecret, codexSymlinkLeaf);
+  const codexSymlinkDir = path.join(customCodex, 'sessions', 'symlinked-sub');
+  await fs.symlink(outsideDir, codexSymlinkDir);
+
+  const [
+    claudeValidRes,
+    claudeSymLeafRes,
+    claudeSymDirRes,
+    claudeMismatchIdRes,
+    codexSymLeafRes,
+    codexSymDirRes,
+  ] = await readImportableSessions({
+    home,
+    sessions: [
+      { providerId: 'claude', filePath: path.join(activeClaudeDir, 'claude-cli.jsonl'), sessionId: 'claude-cli' },
+      { providerId: 'claude', filePath: claudeSymlinkLeaf },
+      { providerId: 'claude', filePath: path.join(claudeSymlinkDir, 'transcript.jsonl') },
+      { providerId: 'claude', filePath: path.join(activeClaudeDir, 'claude-cli.jsonl'), sessionId: 'wrong-session-id' },
+      { providerId: 'codex', filePath: codexSymlinkLeaf },
+      { providerId: 'codex', filePath: path.join(codexSymlinkDir, 'rollout.jsonl') },
+    ],
+  });
+  assert.equal(claudeValidRes?.sessionId, 'claude-cli', 'reads regular Claude transcript under active root');
+  assert.equal(claudeSymLeafRes, null, 'refuses symlinked Claude transcript leaf');
+  assert.equal(claudeSymDirRes, null, 'refuses symlinked Claude intermediate directory');
+  assert.equal(claudeMismatchIdRes, null, 'refuses Claude transcript when sessionId mismatches request');
+  assert.equal(codexSymLeafRes, null, 'refuses symlinked Codex transcript leaf');
+  assert.equal(codexSymDirRes, null, 'refuses symlinked Codex intermediate directory');
+
+  // --- Medium #3: Like-for-like update detection (no sticky update badge) -----
+  const unansweredTrailingSummary = {
+    updatedAt: '2026-11-28T15:00:00Z',
+    turnCount: 2, // 2 user prompts, 1 agent reply -> Math.max(2, 1) === 2
+    messageCount: 3,
+  };
+  const syncedUnansweredThread = {
+    createdAt: '2026-11-28T14:50:00Z',
+    importedFrom: {
+      providerId: 'antigravity',
+      sessionId: 'agy-unanswered',
+      importedAt: '2026-11-28T14:55:00Z',
+      lastSyncedAt: '2026-11-28T15:00:00Z',
+      syncedMessageCount: 3,
+      sourceTurnCount: 2,
+      sourceMessageCount: 3,
+      sourceUpdatedAt: '2026-11-28T15:00:00Z',
+    },
+    summary: {
+      messageCount: 3,
+      agentRunCount: 1, // fewer than turnCount (2) because last prompt is unanswered!
+      hasUserMessage: true,
+    },
+  };
+  assert.equal(
+    detectImportedSessionUpdate(unansweredTrailingSummary, syncedUnansweredThread).hasUpdates,
+    false,
+    'unanswered trailing user prompt does not leave a sticky Updated badge after syncing'
+  );
+
+  // --- Medium #5: Root preservation & platform-aware case sensitivity ---------
+  assert.equal(normalizeImportPath('/'), '/');
+  assert.equal(normalizeImportPath('///'), '/');
+  assert.equal(normalizeImportPath('C:\\'), 'C:/');
+  assert.equal(importFolderName('/'), '/');
+  const rootAndCaseFixtures = [
+    { providerId: 'claude', sessionId: 'r1', filePath: '/a', cwd: '/', title: 'Root', createdAt: '2026-11-28T10:00:00Z', updatedAt: '2026-11-28T10:00:00Z' },
+    { providerId: 'claude', sessionId: 'c1', filePath: '/b', cwd: '/work/App', title: 'Upper', createdAt: '2026-11-28T10:00:00Z', updatedAt: '2026-11-28T10:00:00Z' },
+    { providerId: 'claude', sessionId: 'c2', filePath: '/c', cwd: '/work/app', title: 'Lower', createdAt: '2026-11-28T10:00:00Z', updatedAt: '2026-11-28T10:00:00Z' },
+  ];
+  const caseSensitiveProjects = distinctImportProjects(rootAndCaseFixtures, '/', { caseInsensitive: false });
+  assert.deepEqual(caseSensitiveProjects[0], { cwd: '/', name: '/', count: 1, isCurrent: true });
+  assert.deepEqual(
+    caseSensitiveProjects
+      .slice(1)
+      .map((p) => p.cwd)
+      .sort(),
+    ['/work/App', '/work/app'],
+    'preserves filesystem root / and keeps case-distinct paths separate on case-sensitive platforms'
+  );
+  assert.deepEqual(
+    filterImportableSessions(rootAndCaseFixtures, { projectCwd: '/', caseInsensitive: false }).map((s) => s.sessionId),
+    ['r1']
+  );
+  assert.deepEqual(
+    filterImportableSessions(rootAndCaseFixtures, { projectCwd: '/work/App', caseInsensitive: false }).map((s) => s.sessionId),
+    ['c1']
+  );
+  assert.deepEqual(
+    filterImportableSessions(rootAndCaseFixtures, { projectCwd: '/work/App', caseInsensitive: true }).map((s) => s.sessionId),
+    ['c1', 'c2'],
+    'matches case-insensitively when caseInsensitive is true'
+  );
+
+  // --- Low #1: Large Codex session picks newest tail prompt over head prompt ---
+  const largeCodexId = '00000000-0000-4000-8000-000000000777';
+  const largeCodexPath = path.join(customCodex, 'sessions', '2026', '11', `rollout-2026-11-28-${largeCodexId}.jsonl`);
+  const filler = 'x'.repeat(16 * 1024);
+  const largeCodexLines = [
+    {
+      timestamp: '2026-11-28T01:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: largeCodexId, cwd: project, originator: 'codex_cli_rs', timestamp: '2026-11-28T01:00:00.000Z' },
+    },
+    {
+      timestamp: '2026-11-28T01:00:01.000Z',
+      type: 'event_msg',
+      payload: { type: 'user_message', message: 'First head prompt' },
+    },
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      timestamp: `2026-11-28T01:01:${String(idx).padStart(2, '0')}.000Z`,
+      type: 'response_item',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: filler }] },
+    })),
+    {
+      timestamp: '2026-11-28T01:10:00.000Z',
+      type: 'event_msg',
+      payload: { type: 'user_message', message: 'Newest tail prompt wins' },
+    },
+  ];
+  await writeFile(largeCodexPath, jsonl(largeCodexLines));
+  const largeCodexScan = await scanImportableSessions({ home, includeAntigravity: false });
+  const largeCodexSummary = largeCodexScan.sessions.find((s) => s.sessionId === largeCodexId);
+  assert.ok(largeCodexSummary, 'scans large Codex session');
+  assert.equal(largeCodexSummary.title, 'First head prompt');
+  assert.equal(largeCodexSummary.preview, 'Newest tail prompt wins', 'tail prompt wins over head prompt on large Codex sessions');
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

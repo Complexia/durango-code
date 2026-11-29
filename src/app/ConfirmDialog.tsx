@@ -1,29 +1,43 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { create } from 'zustand';
 
 export type ConfirmDialogTone = 'default' | 'danger';
 
+export type ConfirmDialogCheckbox = {
+  label: string;
+  description?: string;
+  defaultChecked?: boolean;
+  disabled?: boolean;
+  testId?: string;
+};
+
 export type ConfirmDialogOptions = {
   title: string;
   description?: React.ReactNode;
   detail?: string;
+  checkbox?: ConfirmDialogCheckbox;
   confirmLabel?: string;
   cancelLabel?: string;
   tone?: ConfirmDialogTone;
   testId?: string;
 };
 
+export type ConfirmDialogChoiceResult = {
+  confirmed: boolean;
+  checked: boolean;
+};
+
 type ConfirmDialogRequest = {
   id: number;
   options: ConfirmDialogOptions;
-  resolve: (confirmed: boolean) => void;
+  resolve: (result: ConfirmDialogChoiceResult) => void;
 };
 
 type ConfirmDialogState = {
   queue: ConfirmDialogRequest[];
-  enqueue: (options: ConfirmDialogOptions) => Promise<boolean>;
-  settle: (confirmed: boolean) => void;
+  enqueue: (options: ConfirmDialogOptions) => Promise<ConfirmDialogChoiceResult>;
+  settle: (confirmed: boolean, checked?: boolean) => void;
   cancelAll: () => void;
 };
 
@@ -32,21 +46,21 @@ let nextDialogId = 1;
 export const useConfirmDialog = create<ConfirmDialogState>((set, get) => ({
   queue: [],
   enqueue: (options) =>
-    new Promise<boolean>((resolve) => {
+    new Promise<ConfirmDialogChoiceResult>((resolve) => {
       const request: ConfirmDialogRequest = { id: nextDialogId++, options, resolve };
       set((state) => ({ queue: [...state.queue, request] }));
     }),
-  settle: (confirmed) => {
+  settle: (confirmed, checked = false) => {
     const [current, ...rest] = get().queue;
     if (!current) return;
     set({ queue: rest });
-    current.resolve(confirmed);
+    current.resolve({ confirmed, checked: Boolean(confirmed && checked) });
   },
   cancelAll: () => {
     const pending = get().queue;
     if (pending.length === 0) return;
     set({ queue: [] });
-    for (const request of pending) request.resolve(false);
+    for (const request of pending) request.resolve({ confirmed: false, checked: false });
   },
 }));
 
@@ -56,17 +70,28 @@ export const useConfirmDialog = create<ConfirmDialogState>((set, get) => ({
  * cleanly in FIFO order.
  */
 export const confirmDialog = (options: ConfirmDialogOptions): Promise<boolean> =>
+  useConfirmDialog
+    .getState()
+    .enqueue(options)
+    .then((result) => result.confirmed);
+
+/**
+ * Same modal as `confirmDialog`, also returning whether the optional checkbox
+ * was ticked when the user confirmed.
+ */
+export const confirmDialogWithChoice = (options: ConfirmDialogOptions): Promise<ConfirmDialogChoiceResult> =>
   useConfirmDialog.getState().enqueue(options);
 
 export type ConfirmModalProps = ConfirmDialogOptions & {
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: (checked?: boolean) => void;
 };
 
 export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   title,
   description,
   detail,
+  checkbox,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   tone = 'default',
@@ -76,6 +101,9 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
 }) => {
   const titleId = useId();
   const descriptionId = useId();
+  const checkboxId = useId();
+  const [checked, setChecked] = useState(Boolean(checkbox?.defaultChecked && !checkbox?.disabled));
+  const checkboxRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -94,11 +122,14 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         return;
       }
       if (event.key === 'Tab') {
-        const focusables = [cancelRef.current, confirmRef.current].filter(
-          (element): element is HTMLButtonElement => element !== null
-        );
+        const candidates: Array<HTMLElement | null> = [
+          checkboxRef.current && !checkboxRef.current.disabled ? checkboxRef.current : null,
+          cancelRef.current,
+          confirmRef.current,
+        ];
+        const focusables = candidates.filter((element): element is HTMLElement => element !== null);
         if (focusables.length < 2) return;
-        const currentIndex = focusables.indexOf(document.activeElement as HTMLButtonElement);
+        const currentIndex = focusables.indexOf(document.activeElement as HTMLElement);
         event.preventDefault();
         const nextIndex =
           currentIndex === -1
@@ -162,6 +193,35 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
             )}
           </div>
         )}
+        {checkbox && (
+          <label
+            htmlFor={checkboxId}
+            className={`mt-3.5 flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[color-mix(in_srgb,var(--bg-base)_58%,transparent)] px-3 py-2.5 ${
+              checkbox.disabled ? 'cursor-default opacity-70' : 'cursor-pointer hover:border-[var(--border-default)]'
+            }`}
+          >
+            <input
+              ref={checkboxRef}
+              id={checkboxId}
+              type="checkbox"
+              data-testid={checkbox.testId ?? `${testId}-checkbox`}
+              checked={checked}
+              disabled={checkbox.disabled}
+              onChange={(event) => setChecked(event.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border border-[var(--border-strong)] accent-[var(--accent)] disabled:cursor-not-allowed"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block text-[12px] font-medium leading-[1.35] text-[var(--text-primary)]">
+                {checkbox.label}
+              </span>
+              {checkbox.description && (
+                <span className="mt-0.5 block text-[11px] leading-[1.4] text-[var(--text-muted)]">
+                  {checkbox.description}
+                </span>
+              )}
+            </span>
+          </label>
+        )}
         <div className="mt-5 flex items-center justify-end gap-2">
           <button
             ref={cancelRef}
@@ -177,7 +237,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
             type="button"
             data-testid={`${testId}-confirm`}
             className={confirmButtonClass}
-            onClick={onConfirm}
+            onClick={() => onConfirm(checked)}
           >
             {confirmLabel}
           </button>
@@ -202,8 +262,8 @@ export const ConfirmDialogHost: React.FC = () => {
     <ConfirmModal
       key={active.id}
       {...active.options}
-      onCancel={() => settle(false)}
-      onConfirm={() => settle(true)}
+      onCancel={() => settle(false, false)}
+      onConfirm={(checked) => settle(true, Boolean(checked))}
     />
   );
 };

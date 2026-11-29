@@ -243,6 +243,8 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
   let totalBytes = 0;
   let sawRecognizedHeader = false;
   let sawExplicitEmpty = false;
+  let sawTableHeader = false;
+  let unparsedRowCount = 0;
   const items = [];
   let currentMainId = null;
 
@@ -259,6 +261,7 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
         totalBytes: 0,
         totalSizeLabel: '0 B',
         items: [],
+        unparsedRowCount: 0,
       };
     }
 
@@ -297,7 +300,10 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
       continue;
     }
 
-    if (/^ID\s+SIZE\s+MODIFIED\s+ROLE\s+TITLE$/i.test(trimmed)) continue;
+    if (/^ID\s+SIZE\s+MODIFIED\s+ROLE\s+TITLE$/i.test(trimmed)) {
+      sawTableHeader = true;
+      continue;
+    }
     if (/^Dry run only/i.test(trimmed)) continue;
 
     // Strip tree drawing prefixes (e.g. `├─ `, `└─ `, `|- `, `\-- `) for subagent rows.
@@ -318,6 +324,8 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
         parentId: role === 'subagent' ? currentMainId : null,
         title: title.trim() || '(untitled)',
       });
+    } else if (sawTableHeader) {
+      unparsedRowCount += 1;
     }
   }
 
@@ -362,6 +370,7 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
     totalBytes,
     totalSizeLabel,
     items,
+    unparsedRowCount,
   };
 };
 
@@ -556,6 +565,250 @@ export const cleanAntigravityConversations = async ({
 
 const isFullSafeConversationId = (id) =>
   isSafeAntigravitySessionId(id) && !id.includes('…') && !id.includes('...');
+
+/**
+ * Strictly scoped argv builder for single-thread Antigravity deletion.
+ * Accepts ONLY a single validated, non-empty, non-flag session ID and NEVER
+ * emits filter flags (`--older-than`, `--min-size`, `--keep-recent`).
+ */
+export const buildSingleConversationCleanArgs = (sessionId) => {
+  if (typeof sessionId !== 'string' || !isFullSafeConversationId(sessionId)) {
+    throw new Error('Invalid Antigravity session id');
+  }
+  return ['conversations', 'clean', '--yes', '--', sessionId];
+};
+
+export const buildSingleConversationCleanDryRunArgs = (sessionId) => {
+  if (typeof sessionId !== 'string' || !isFullSafeConversationId(sessionId)) {
+    throw new Error('Invalid Antigravity session id');
+  }
+  return ['conversations', 'clean', '--dry-run', '--', sessionId];
+};
+
+const isNotFoundCleanError = (message) =>
+  /conversation\s+["']?[^"'\s]+["']?\s+not\s+found/i.test(String(message ?? '')) ||
+  /no\s+conversations?\s+matched/i.test(String(message ?? ''));
+
+const alreadyRemovedSingleCleanResult = (version) => ({
+  ok: true,
+  supported: true,
+  alreadyRemoved: true,
+  version,
+  dryRun: false,
+  matchedMain: 0,
+  matchedSubagents: 0,
+  totalMatched: 0,
+  totalBytes: 0,
+  totalSizeLabel: '0 B',
+  items: [],
+});
+
+/**
+ * Strictly scoped single-thread Antigravity conversation deletion for
+ * thread-delete sync. Enforces:
+ * - Strict single sessionId validation (rejects flags, empty, whitespace,
+ *   traversal, metacharacters, truncated IDs, or non-strings).
+ * - Never passes `--older-than`, `--min-size`, or `--keep-recent`.
+ * - Refuses to delete if `remainingSessionIds` still references `sessionId`.
+ * - Reserves and evicts any active warm ACP session for `sessionId` (failing
+ *   closed if teardown fails or another live owner holds the session).
+ * - Runs `agy conversations clean --dry-run -- <sessionId>` FIRST and requires
+ *   an exact, verifiable single-ID match (`totalMatched === 1` and parsed IDs
+ *   === `[sessionId]`) before invoking `--yes` (fail-closed on subagent
+ *   cascades or truncated/unverifiable output).
+ * - Handles missing `agy`, older versions, or already-removed sessions cleanly.
+ */
+export const deleteSingleAntigravityConversation = async ({
+  sessionId,
+  remainingSessionIds = [],
+  closeWarmSession = null,
+  withCleanupReservation = null,
+  timeoutMs = DEFAULT_CLEAN_TIMEOUT_MS,
+  execFile = execFileAsync,
+  command = null,
+} = {}) => {
+  let dryRunArgs;
+  let yesArgs;
+  try {
+    dryRunArgs = buildSingleConversationCleanDryRunArgs(sessionId);
+    yesArgs = buildSingleConversationCleanArgs(sessionId);
+  } catch (error) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'invalid-session-id',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  if (!Array.isArray(remainingSessionIds) || !remainingSessionIds.every((id) => typeof id === 'string')) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'invalid-args',
+      error: 'Invalid remainingSessionIds: expected an array of session IDs.',
+    };
+  }
+
+  if (remainingSessionIds.includes(sessionId)) {
+    return {
+      ok: false,
+      skipped: true,
+      supported: true,
+      reason: 'shared-session',
+      error: 'Another active thread still uses this Antigravity conversation.',
+    };
+  }
+
+  const cli = await getAntigravityCliVersion({ execFile, command });
+  if (!cli.installed || !cli.command) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'not-installed',
+      version: null,
+      error: 'Antigravity CLI (agy) is not installed.',
+    };
+  }
+  if (!isAntigravityVersionAtLeast(cli.version, ANTIGRAVITY_CONVERSATIONS_MIN_VERSION)) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'unsupported-version',
+      version: cli.version,
+      error: `Antigravity ${cli.version ?? 'unknown'} does not support \`agy conversations clean\`. Update to ${ANTIGRAVITY_CONVERSATIONS_MIN_VERSION} or newer.`,
+    };
+  }
+
+  const runDryRunAndDelete = async () => {
+    let preview;
+    try {
+      const { stdout: dryRunStdout } = await execFile(cli.command, dryRunArgs, {
+        timeout: timeoutMs,
+        env: cliEnv(),
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      preview = parseConversationsCleanOutput(dryRunStdout, { dryRun: true });
+    } catch (error) {
+      const detail =
+        (typeof error?.stderr === 'string' && error.stderr.trim()) ||
+        (typeof error?.stdout === 'string' && error.stdout.trim()) ||
+        (error instanceof Error ? error.message : String(error));
+      if (isNotFoundCleanError(detail)) {
+        return alreadyRemovedSingleCleanResult(cli.version);
+      }
+      return {
+        ok: false,
+        supported: true,
+        reason: error instanceof SyntaxError ? 'parse-error' : 'error',
+        version: cli.version,
+        error: detail,
+      };
+    }
+
+    if (preview.totalMatched === 0) {
+      return alreadyRemovedSingleCleanResult(cli.version);
+    }
+
+    const previewItems = Array.isArray(preview.items) ? preview.items : [];
+    const hasCascade =
+      preview.totalMatched > 1 ||
+      previewItems.length > 1 ||
+      (preview.matchedMain > 0 && preview.matchedSubagents > 0);
+    if (hasCascade) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'cascade-blocked',
+        version: cli.version,
+        error:
+          'Refused to delete this Antigravity conversation because cleanup would also delete additional or subagent conversations.',
+      };
+    }
+
+    const exactSingleMatch =
+      preview.totalMatched === 1 &&
+      preview.unparsedRowCount === 0 &&
+      previewItems.length === 1 &&
+      isFullSafeConversationId(previewItems[0]?.id) &&
+      previewItems[0].id === sessionId;
+    if (!exactSingleMatch) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'unverified-target',
+        version: cli.version,
+        error:
+          'Refused to delete Antigravity conversation because dry-run preview did not verify an exact single-ID match.',
+      };
+    }
+
+    try {
+      const { stdout } = await execFile(cli.command, yesArgs, {
+        timeout: timeoutMs,
+        env: cliEnv(),
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const parsed = parseConversationsCleanOutput(stdout, { dryRun: false });
+      return {
+        ok: true,
+        supported: true,
+        alreadyRemoved: parsed.totalMatched === 0,
+        version: cli.version,
+        ...parsed,
+      };
+    } catch (error) {
+      const detail =
+        (typeof error?.stderr === 'string' && error.stderr.trim()) ||
+        (typeof error?.stdout === 'string' && error.stdout.trim()) ||
+        (error instanceof Error ? error.message : String(error));
+      if (isNotFoundCleanError(detail)) {
+        return alreadyRemovedSingleCleanResult(cli.version);
+      }
+      return {
+        ok: false,
+        supported: true,
+        reason: error instanceof SyntaxError ? 'parse-error' : 'error',
+        version: cli.version,
+        error: detail,
+      };
+    }
+  };
+
+  if (typeof withCleanupReservation === 'function') {
+    try {
+      return await withCleanupReservation(sessionId, runDryRunAndDelete);
+    } catch (error) {
+      const code = error?.code;
+      return {
+        ok: false,
+        supported: true,
+        reason:
+          code === 'SESSION_ACTIVE' || code === 'CLEANUP_IN_PROGRESS'
+            ? 'session-active'
+            : 'teardown-failed',
+        version: cli.version,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (typeof closeWarmSession === 'function') {
+    try {
+      await Promise.resolve(closeWarmSession(sessionId));
+    } catch (error) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'teardown-failed',
+        version: cli.version,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  return await runDryRunAndDelete();
+};
 
 /**
  * Main-process cleanup preview token store for Settings UI IPC.

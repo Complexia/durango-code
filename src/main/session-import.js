@@ -140,6 +140,31 @@ const titleFromText = (text) => {
   return line.length > TITLE_MAX_CHARS ? `${line.slice(0, TITLE_MAX_CHARS - 1).trimEnd()}…` : line;
 };
 
+const PREVIEW_MAX_CHARS = 160;
+const previewFromText = (text) => {
+  const collapsed = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!collapsed) return '';
+  return collapsed.length > PREVIEW_MAX_CHARS
+    ? `${collapsed.slice(0, PREVIEW_MAX_CHARS - 1).trimEnd()}…`
+    : collapsed;
+};
+
+const latestIsoTimestamp = (...values) => {
+  let best = '';
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const raw of values) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      best = raw.trim();
+    }
+  }
+  return best;
+};
+
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 // ---------------------------------------------------------------------------
@@ -233,6 +258,11 @@ const scanClaudeSession = async (filePath, stats) => {
     if (stats.size <= SCAN_HEAD_BYTES + SCAN_TAIL_BYTES) return null;
   }
   if (!firstPrompt) return null;
+  const promptTexts = [...prompts, ...tailValues.filter(isClaudeUserPrompt)]
+    .map((value) => claudeUserText(value.message?.content))
+    .filter((text) => text && !/^\/\S+$/.test(text.trim()));
+  const title = claudeTitleFrom([...headValues, ...tailValues]) || titleFromPrompts(promptTexts);
+  const preview = previewFromText(promptTexts.at(-1) ?? promptTexts[0] ?? '');
   const lastTimestamp = [...tailValues, ...headValues]
     .map((value) => value?.timestamp)
     .filter((value) => typeof value === 'string')
@@ -243,9 +273,8 @@ const scanClaudeSession = async (filePath, stats) => {
     sessionId: first.sessionId,
     filePath,
     cwd: first.cwd ?? firstPrompt.cwd ?? null,
-    title:
-      claudeTitleFrom([...headValues, ...tailValues]) ||
-      titleFromPrompts(prompts.map((value) => claudeUserText(value.message?.content))),
+    title,
+    ...(preview && preview !== title ? { preview } : {}),
     createdAt: first.timestamp ?? new Date(stats.birthtimeMs || stats.mtimeMs).toISOString(),
     updatedAt: lastTimestamp ?? new Date(stats.mtimeMs).toISOString(),
   };
@@ -335,24 +364,41 @@ const createTranscriptBuilder = (providerId) => {
         startedAt: turn.startedAt,
         completedAt: turn.completedAt,
         ...(turn.modelId ? { modelId: turn.modelId } : {}),
+        ...(turn.externalId ? { externalId: turn.externalId } : {}),
       });
     }
     turn = null;
     activitiesByCall.clear();
   };
 
-  const ensureTurn = (ts) => {
+  const ensureTurn = (ts, externalId = null) => {
     if (!turn) {
-      turn = { id: newMessageId(), content: '', activities: [], startedAt: ts, completedAt: ts, modelId: null };
+      turn = {
+        id: newMessageId(),
+        content: '',
+        activities: [],
+        startedAt: ts,
+        completedAt: ts,
+        modelId: null,
+        externalId: typeof externalId === 'string' && externalId ? externalId : null,
+      };
+    } else if (!turn.externalId && typeof externalId === 'string' && externalId) {
+      turn.externalId = externalId;
     }
     if (ts) turn.completedAt = ts;
     return turn;
   };
 
   return {
-    userPrompt(text, ts) {
+    userPrompt(text, ts, externalId = null) {
       closeTurn();
-      messages.push({ id: newMessageId(), role: 'user', content: text, ts });
+      messages.push({
+        id: newMessageId(),
+        role: 'user',
+        content: text,
+        ts,
+        ...(typeof externalId === 'string' && externalId ? { externalId } : {}),
+      });
     },
     userPrompts() {
       return messages.filter((message) => message.role === 'user').map((message) => message.content);
@@ -370,16 +416,16 @@ const createTranscriptBuilder = (providerId) => {
       messages.splice(count > 0 ? 0 : start);
       return messages.findLast((message) => message.role === 'agent' && message.modelId)?.modelId ?? null;
     },
-    agentText(text, ts, model) {
+    agentText(text, ts, model, externalId = null) {
       const trimmed = String(text ?? '').trim();
       if (!trimmed) return;
-      const current = ensureTurn(ts);
+      const current = ensureTurn(ts, externalId);
       if (model) current.modelId = `${providerId}:${model}`;
       current.content = current.content ? `${current.content}\n\n${trimmed}` : trimmed;
     },
-    activity(activity, ts, callId, model) {
+    activity(activity, ts, callId, model, externalId = null) {
       if (!activity) return;
-      const current = ensureTurn(ts);
+      const current = ensureTurn(ts, externalId);
       if (model) current.modelId = `${providerId}:${model}`;
       const { updateForKey: _ignored, key: _key, ...rest } = activity;
       const entry = {
@@ -405,18 +451,136 @@ const createTranscriptBuilder = (providerId) => {
       closeTurn();
       // Local slash commands (/model, /clear, /cost) never reach the model;
       // alone they are UI noise with no reply under them.
-      return messages.filter(
-        (message, index) =>
-          message.role !== 'user' ||
-          !/^\/\S+$/.test(message.content.trim()) ||
-          messages[index + 1]?.role === 'agent'
-      );
+      return messages
+        .filter(
+          (message, index) =>
+            message.role !== 'user' ||
+            !/^\/\S+$/.test(message.content.trim()) ||
+            messages[index + 1]?.role === 'agent'
+        )
+        .map((message, index) => ({
+          ...message,
+          sourceTurnIndex: index,
+        }));
     },
   };
 };
 
-const convertClaudeSession = async (filePath) => {
-  const values = parseJsonLines(await fs.readFile(filePath, 'utf8'));
+const sourceCountsForMessages = (messages, { isPlaceholder = false } = {}) => {
+  if (isPlaceholder || !Array.isArray(messages) || messages.length === 0) {
+    return { sourceTurnCount: 0, sourceMessageCount: 0 };
+  }
+  let userCount = 0;
+  let agentCount = 0;
+  for (const message of messages) {
+    if (message?.role === 'user') userCount += 1;
+    else if (message?.role === 'agent') agentCount += 1;
+  }
+  return {
+    sourceTurnCount: Math.max(userCount, agentCount),
+    sourceMessageCount: messages.length,
+  };
+};
+
+/**
+ * Symlink-safe, no-follow file reader verifying every directory segment under
+ * `rootDir` with `lstat`, checking `realpath` containment, opening with
+ * `O_RDONLY | O_NOFOLLOW`, and verifying `fstat` regular-file identity matches
+ * `(dev, ino)` before reading.
+ */
+const readSafeFileUnderRoot = async (rootDir, targetFilePath, { requiredExtension = '.jsonl' } = {}) => {
+  if (typeof rootDir !== 'string' || !rootDir || typeof targetFilePath !== 'string' || !targetFilePath) {
+    return { status: 'unsafe' };
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetFilePath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { status: 'unsafe' };
+  }
+  const segments = relative.split(path.sep);
+  if (
+    segments.length === 0 ||
+    segments.some((seg) => !seg || seg === '.' || seg === '..') ||
+    (requiredExtension && !segments.at(-1).endsWith(requiredExtension))
+  ) {
+    return { status: 'unsafe' };
+  }
+
+  let rootStat;
+  try {
+    rootStat = await fs.lstat(resolvedRoot);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return { status: 'unsafe' };
+
+  let realRoot;
+  try {
+    realRoot = await fs.realpath(resolvedRoot);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
+  }
+
+  let current = realRoot;
+  for (const segment of segments.slice(0, -1)) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = await fs.lstat(current);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+      return { status: 'error' };
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return { status: 'unsafe' };
+  }
+
+  const leafPath = path.join(current, segments.at(-1));
+  let leafStat;
+  try {
+    leafStat = await fs.lstat(leafPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
+  }
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) return { status: 'unsafe' };
+
+  let realLeaf;
+  try {
+    realLeaf = await fs.realpath(leafPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
+  }
+  const expectedRealLeaf = path.join(realRoot, ...segments);
+  if (realLeaf !== expectedRealLeaf || !realLeaf.startsWith(`${realRoot}${path.sep}`)) {
+    return { status: 'unsafe' };
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+  let handle = null;
+  try {
+    handle = await fs.open(leafPath, openFlags);
+    const fhStat = await handle.stat();
+    if (!fhStat.isFile() || fhStat.dev !== leafStat.dev || fhStat.ino !== leafStat.ino) {
+      return { status: 'unsafe' };
+    }
+    const content = await handle.readFile({ encoding: 'utf8' });
+    return { status: 'ok', content };
+  } catch (error) {
+    if (error?.code === 'ELOOP') return { status: 'unsafe' };
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
+
+const convertClaudeSession = async (filePath, { content = null } = {}) => {
+  const raw = typeof content === 'string' ? content : await fs.readFile(filePath, 'utf8');
+  const values = parseJsonLines(raw);
   const first = values.find((value) => isClaudeTranscriptLine(value) && value.sessionId);
   if (!first || !isInteractiveClaudeEntrypoint(first.entrypoint)) return null;
 
@@ -424,39 +588,49 @@ const convertClaudeSession = async (filePath) => {
   let model = null;
   for (const value of claudeActiveBranch(values)) {
     const ts = typeof value.timestamp === 'string' ? value.timestamp : undefined;
-    const content = value.message?.content;
+    const externalId = typeof value.uuid === 'string' && value.uuid ? `claude:${value.uuid}` : null;
+    const contentBlocks = value.message?.content;
     if (value.type === 'user') {
-      if (Array.isArray(content)) {
-        for (const block of content) {
+      if (Array.isArray(contentBlocks)) {
+        for (const block of contentBlocks) {
           if (block?.type !== 'tool_result') continue;
           builder.toolResult(block.tool_use_id, block.content, { isError: block.is_error === true });
         }
       }
-      if (isClaudeUserPrompt(value)) builder.userPrompt(claudeUserText(content), ts);
+      if (isClaudeUserPrompt(value)) builder.userPrompt(claudeUserText(contentBlocks), ts, externalId);
       continue;
     }
-    if (value.type !== 'assistant' || !Array.isArray(content)) continue;
+    if (value.type !== 'assistant' || !Array.isArray(contentBlocks)) continue;
     if (typeof value.message?.model === 'string' && !value.message.model.startsWith('<')) {
       model = value.message.model;
     }
-    for (const block of content) {
+    for (const block of contentBlocks) {
       if (block?.type === 'text') {
-        builder.agentText(block.text, ts, model);
+        builder.agentText(block.text, ts, model, externalId);
       } else if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
-        builder.activity({ type: 'thought', title: 'Reasoning', detail: block.thinking.trim() }, ts, null, model);
+        builder.activity(
+          { type: 'thought', title: 'Reasoning', detail: block.thinking.trim() },
+          ts,
+          null,
+          model,
+          externalId
+        );
       } else if (block?.type === 'tool_use') {
-        builder.activity(activityFromCandidate(block), ts, block.id, model);
+        builder.activity(activityFromCandidate(block), ts, block.id, model, externalId);
       }
     }
   }
   const messages = builder.finish();
   if (!messages.some((message) => message.role === 'agent')) return null;
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'claude',
     sessionId: first.sessionId,
     cwd: first.cwd ?? null,
     title: claudeTitleFrom(values) || titleFromPrompts(builder.userPrompts()),
     createdAt: first.timestamp ?? messages[0]?.ts,
+    updatedAt: latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, first.timestamp) || undefined,
+    ...sourceCountsForMessages(messages),
     model,
     messages,
   };
@@ -556,7 +730,24 @@ const scanCodexSession = async (filePath, stats, names) => {
   // Large sessions can push the first prompt past the scanned head; they
   // still get imported and titled from the full transcript.
   if (firstPrompt == null && stats.size <= SCAN_HEAD_BYTES + SCAN_TAIL_BYTES) return null;
-  const lastTimestamp = [...parseJsonLines(tail), ...headValues]
+  const tailValues = parseJsonLines(tail);
+  const extractCodexPrompts = (records) =>
+    records
+      .map((value) =>
+        value?.type === 'event_msg'
+          ? codexEventUserText(value.payload)
+          : value?.type === 'response_item'
+            ? codexResponseUserText(value.payload)
+            : null
+      )
+      .filter((text) => typeof text === 'string' && text.trim());
+  const lastPrompt =
+    extractCodexPrompts(tailValues).at(-1) ??
+    extractCodexPrompts(headValues).at(-1) ??
+    firstPrompt;
+  const title = names.get(meta.id) || titleFromText(firstPrompt) || 'Codex conversation';
+  const preview = previewFromText(lastPrompt ?? firstPrompt ?? '');
+  const lastTimestamp = [...tailValues, ...headValues]
     .map((value) => value?.timestamp)
     .filter((value) => typeof value === 'string')
     .sort()
@@ -566,7 +757,8 @@ const scanCodexSession = async (filePath, stats, names) => {
     sessionId: meta.id,
     filePath,
     cwd: meta.cwd ?? null,
-    title: names.get(meta.id) || titleFromText(firstPrompt) || 'Codex conversation',
+    title,
+    ...(preview && preview !== title ? { preview } : {}),
     createdAt: meta.timestamp ?? headValues[0].timestamp,
     updatedAt: lastTimestamp ?? new Date(stats.mtimeMs).toISOString(),
   };
@@ -669,8 +861,9 @@ const codexToolOutput = (raw) => {
   return { output: raw };
 };
 
-const convertCodexSession = async (filePath, names) => {
-  const values = parseJsonLines(await fs.readFile(filePath, 'utf8'));
+const convertCodexSession = async (filePath, names, { content = null } = {}) => {
+  const raw = typeof content === 'string' ? content : await fs.readFile(filePath, 'utf8');
+  const values = parseJsonLines(raw);
   const meta = values[0]?.type === 'session_meta' ? values[0].payload : null;
   if (!meta || typeof meta.id !== 'string' || !isInteractiveCodexMeta(meta)) return null;
 
@@ -683,6 +876,12 @@ const convertCodexSession = async (filePath, names) => {
   for (const value of values) {
     const ts = typeof value?.timestamp === 'string' ? value.timestamp : undefined;
     const payload = value?.payload;
+    const externalId =
+      typeof payload?.id === 'string' && payload.id
+        ? `codex:${payload.id}`
+        : typeof payload?.item?.id === 'string' && payload.item.id
+          ? `codex:${payload.item.id}`
+          : null;
     if (value?.type === 'turn_context' && typeof payload?.model === 'string') {
       model = payload.model;
       continue;
@@ -698,7 +897,7 @@ const convertCodexSession = async (filePath, names) => {
         continue;
       }
       const text = hasUserEvents ? codexEventUserText(payload) : null;
-      if (text !== null) builder.userPrompt(text.trim(), ts);
+      if (text !== null) builder.userPrompt(text.trim(), ts, externalId);
       continue;
     }
     if (value?.type !== 'response_item' || !payload) continue;
@@ -706,9 +905,9 @@ const convertCodexSession = async (filePath, names) => {
       case 'message': {
         if (payload.role === 'user') {
           const text = hasUserEvents ? null : codexResponseUserText(payload);
-          if (text !== null) builder.userPrompt(text, ts);
+          if (text !== null) builder.userPrompt(text, ts, externalId);
         } else if (payload.role === 'assistant') {
-          builder.agentText(stripCodexCitations(codexContentText(payload.content)), ts, model);
+          builder.agentText(stripCodexCitations(codexContentText(payload.content)), ts, model, externalId);
         }
         break;
       }
@@ -718,21 +917,22 @@ const convertCodexSession = async (filePath, names) => {
           .filter(Boolean)
           .join('\n\n')
           .trim();
-        if (summary) builder.activity({ type: 'thought', title: 'Reasoning', detail: summary }, ts, null, model);
+        if (summary) builder.activity({ type: 'thought', title: 'Reasoning', detail: summary }, ts, null, model, externalId);
         break;
       }
       case 'function_call':
-        builder.activity(codexToolActivity(payload.name, payload.arguments), ts, payload.call_id, model);
+        builder.activity(codexToolActivity(payload.name, payload.arguments), ts, payload.call_id, model, externalId);
         break;
       case 'custom_tool_call':
-        builder.activity(codexToolActivity(payload.name, payload.input), ts, payload.call_id, model);
+        builder.activity(codexToolActivity(payload.name, payload.input), ts, payload.call_id, model, externalId);
         break;
       case 'local_shell_call':
         builder.activity(
           codexToolActivity('local_shell', payload.action),
           ts,
           payload.call_id ?? payload.id,
-          model
+          model,
+          externalId
         );
         break;
       case 'web_search_call': {
@@ -741,7 +941,8 @@ const convertCodexSession = async (filePath, names) => {
           { type: 'tool', kind: 'search', title: 'Web search', detail: stringifySummary(query), input: formatToolInput(query) },
           ts,
           null,
-          model
+          model,
+          externalId
         );
         break;
       }
@@ -758,12 +959,15 @@ const convertCodexSession = async (filePath, names) => {
   }
   const messages = builder.finish();
   if (!messages.some((message) => message.role === 'agent')) return null;
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'codex',
     sessionId: meta.id,
     cwd: meta.cwd ?? null,
     title: names.get(meta.id) || titleFromPrompts(builder.userPrompts()) || 'Codex conversation',
     createdAt: meta.timestamp ?? messages[0]?.ts,
+    updatedAt: latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, meta.timestamp) || undefined,
+    ...sourceCountsForMessages(messages),
     model,
     messages,
   };
@@ -1073,7 +1277,18 @@ const extractAntigravitySessionIdFromPath = (brainRoot, resolvedPath) => {
  * Returns `{ status: 'ok', content }`, `{ status: 'missing' }` (confirmed ENOENT),
  * `{ status: 'unsafe' }` (symlink/traversal/non-regular file), or `{ status: 'error' }`.
  */
-const readSafeAntigravityTranscript = async (brainRoot, sessionId) => {
+const ANTIGRAVITY_SUMMARY_CHUNK_BYTES = 64 * 1024;
+const ANTIGRAVITY_SUMMARY_MAX_LINE_BYTES = 256 * 1024;
+const ANTIGRAVITY_SUMMARY_CACHE_MAX_ENTRIES = 2000;
+const antigravitySummaryCache = new Map();
+
+/**
+ * Symlink-safe, no-follow opener for `<brainRoot>/<sessionId>/.system_generated/logs/transcript.jsonl`.
+ * Validates every segment with `lstat`, verifies `realpath` containment under
+ * `brainRoot`, opens with `O_NOFOLLOW` where supported, and verifies the opened
+ * handle's `fstat` matches `(dev, ino)` and is a regular file.
+ */
+const openSafeAntigravityTranscript = async (brainRoot, sessionId) => {
   if (!isSafeAntigravitySessionId(sessionId)) return { status: 'unsafe' };
   let brainStat;
   try {
@@ -1131,16 +1346,202 @@ const readSafeAntigravityTranscript = async (brainRoot, sessionId) => {
     handle = await fs.open(leafPath, openFlags);
     const fhStat = await handle.stat();
     if (!fhStat.isFile() || fhStat.dev !== leafStat.dev || fhStat.ino !== leafStat.ino) {
+      await handle.close().catch(() => {});
       return { status: 'unsafe' };
     }
-    const content = await handle.readFile({ encoding: 'utf8' });
-    return { status: 'ok', content };
+    return { status: 'ok', handle, stat: fhStat, realLeaf };
   } catch (error) {
+    await handle?.close().catch(() => {});
     if (error?.code === 'ELOOP') return { status: 'unsafe' };
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
     return { status: 'error' };
+  }
+};
+
+const readSafeAntigravityTranscript = async (brainRoot, sessionId) => {
+  const opened = await openSafeAntigravityTranscript(brainRoot, sessionId);
+  if (opened.status !== 'ok') return { status: opened.status };
+  try {
+    const content = await opened.handle.readFile({ encoding: 'utf8' });
+    return { status: 'ok', content };
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'error' };
   } finally {
-    await handle?.close().catch(() => {});
+    await opened.handle.close().catch(() => {});
+  }
+};
+
+const rememberAntigravitySummary = (key, stat, summary) => {
+  if (antigravitySummaryCache.has(key)) {
+    antigravitySummaryCache.delete(key);
+  } else if (antigravitySummaryCache.size >= ANTIGRAVITY_SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldest = antigravitySummaryCache.keys().next().value;
+    if (oldest !== undefined) antigravitySummaryCache.delete(oldest);
+  }
+  antigravitySummaryCache.set(key, {
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    summary,
+  });
+};
+
+/**
+ * Lightweight, symlink-safe, memory-bounded summary of an Antigravity
+ * `transcript.jsonl` cached by `(dev, ino, size, mtimeMs)` so repeated scans
+ * are O(changed files) and never buffer full transcripts in memory.
+ */
+const inspectAntigravityTranscriptSummary = async (brainRoot, sessionId) => {
+  const opened = await openSafeAntigravityTranscript(brainRoot, sessionId);
+  if (opened.status !== 'ok') return null;
+
+  const { handle, stat, realLeaf } = opened;
+  try {
+    const cached = antigravitySummaryCache.get(realLeaf);
+    if (
+      cached &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs
+    ) {
+      return cached.summary;
+    }
+
+    let userCount = 0;
+    let agentTurnCount = 0;
+    let inAgentTurn = false;
+    let lastUserText = '';
+    let firstUserText = '';
+    let lastAgentText = '';
+    let lastTimestamp = '';
+
+    const processRecord = (value) => {
+      if (!value || typeof value !== 'object') return;
+      if (typeof value.created_at === 'string' && value.created_at.trim()) {
+        lastTimestamp = latestIsoTimestamp(lastTimestamp, value.created_at) || lastTimestamp;
+      }
+      if (value.type === 'USER_INPUT') {
+        if (inAgentTurn) {
+          agentTurnCount += 1;
+          inAgentTurn = false;
+        }
+        const text = unwrapAntigravityUserText(value.content);
+        if (text) {
+          userCount += 1;
+          if (!firstUserText) firstUserText = text;
+          lastUserText = text;
+        }
+      } else if (value.type === 'PLANNER_RESPONSE') {
+        const replyText =
+          typeof value.content === 'string' && value.content.trim()
+            ? value.content.trim()
+            : typeof value.response === 'string' && value.response.trim()
+              ? value.response.trim()
+              : typeof value.text === 'string' && value.text.trim()
+                ? value.text.trim()
+                : '';
+        const hasTools = Array.isArray(value.tool_calls) && value.tool_calls.length > 0;
+        const hasThinking = typeof value.thinking === 'string' && value.thinking.trim().length > 0;
+        if (replyText || hasTools || hasThinking) {
+          inAgentTurn = true;
+          if (replyText) lastAgentText = replyText;
+        }
+      }
+    };
+
+    const processOversizedLinePrefix = (prefix) => {
+      const tsMatch = prefix.match(/"created_at"\s*:\s*"([^"]+)"/);
+      if (tsMatch?.[1]) {
+        lastTimestamp = latestIsoTimestamp(lastTimestamp, tsMatch[1]) || lastTimestamp;
+      }
+      if (/"type"\s*:\s*"USER_INPUT"/.test(prefix)) {
+        if (inAgentTurn) {
+          agentTurnCount += 1;
+          inAgentTurn = false;
+        }
+        userCount += 1;
+      } else if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(prefix)) {
+        inAgentTurn = true;
+      }
+    };
+
+    const processLine = (lineChunks, truncated) => {
+      if (lineChunks.length === 0) return;
+      const lineText = Buffer.concat(lineChunks).toString('utf8').trim();
+      if (!lineText) return;
+      if (truncated) {
+        processOversizedLinePrefix(lineText);
+        return;
+      }
+      try {
+        processRecord(JSON.parse(lineText));
+      } catch {
+        // Skip malformed or partial lines.
+      }
+    };
+
+    const chunkBuf = Buffer.allocUnsafe(ANTIGRAVITY_SUMMARY_CHUNK_BYTES);
+    let position = 0;
+    let lineChunks = [];
+    let lineBytes = 0;
+    let lineTruncated = false;
+
+    while (position < stat.size) {
+      const { bytesRead } = await handle.read(
+        chunkBuf,
+        0,
+        Math.min(ANTIGRAVITY_SUMMARY_CHUNK_BYTES, stat.size - position),
+        position
+      );
+      if (bytesRead === 0) break;
+      position += bytesRead;
+
+      let start = 0;
+      while (start < bytesRead) {
+        const nl = chunkBuf.indexOf(10, start);
+        const end = nl !== -1 && nl < bytesRead ? nl : bytesRead;
+        if (!lineTruncated && end > start) {
+          const remaining = ANTIGRAVITY_SUMMARY_MAX_LINE_BYTES - lineBytes;
+          if (end - start <= remaining) {
+            lineChunks.push(Buffer.from(chunkBuf.subarray(start, end)));
+            lineBytes += end - start;
+          } else {
+            if (remaining > 0) {
+              lineChunks.push(Buffer.from(chunkBuf.subarray(start, start + remaining)));
+              lineBytes += remaining;
+            }
+            lineTruncated = true;
+          }
+        }
+        if (nl !== -1 && nl < bytesRead) {
+          processLine(lineChunks, lineTruncated);
+          lineChunks = [];
+          lineBytes = 0;
+          lineTruncated = false;
+          start = nl + 1;
+        } else {
+          break;
+        }
+      }
+    }
+    processLine(lineChunks, lineTruncated);
+
+    if (inAgentTurn) agentTurnCount += 1;
+    const messageCount = userCount + agentTurnCount;
+    const preview = previewFromText(lastUserText || firstUserText || lastAgentText);
+    const summary = {
+      preview,
+      turnCount: Math.max(userCount, agentTurnCount),
+      messageCount,
+      lastTimestamp: lastTimestamp || null,
+    };
+    rememberAntigravitySummary(realLeaf, stat, summary);
+    return summary;
+  } finally {
+    await handle.close().catch(() => {});
   }
 };
 
@@ -1162,11 +1563,15 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
     const values = parseJsonLines(transcriptRead.content);
     for (const value of values) {
       const ts = typeof value?.created_at === 'string' ? value.created_at : undefined;
+      const externalId =
+        typeof value?.step_index === 'number' && Number.isFinite(value.step_index)
+          ? `antigravity:step:${value.step_index}`
+          : null;
       if (ts && !firstTs) firstTs = ts;
       if (value?.type === 'USER_INPUT') {
         pendingCallIds = [];
         const text = unwrapAntigravityUserText(value.content);
-        if (text) builder.userPrompt(text, ts);
+        if (text) builder.userPrompt(text, ts, externalId);
         continue;
       }
       if (value?.type === 'PLANNER_RESPONSE') {
@@ -1178,13 +1583,14 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
             { type: 'thought', title: 'Reasoning', detail: value.thinking.trim() },
             ts,
             null,
-            model
+            model,
+            externalId
           );
         }
         if (Array.isArray(value.tool_calls)) {
           for (const call of value.tool_calls) {
             const callId = newMessageId();
-            builder.activity(antigravityToolActivity(call), ts, callId, model);
+            builder.activity(antigravityToolActivity(call), ts, callId, model, externalId);
             pendingCallIds.push(callId);
           }
         }
@@ -1197,7 +1603,7 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
                 ? value.text
                 : '';
         if (replyText) {
-          builder.agentText(replyText, ts, model);
+          builder.agentText(replyText, ts, model, externalId);
         }
         continue;
       }
@@ -1227,11 +1633,13 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
   }
 
   let messages = builder.finish();
+  let isPlaceholder = false;
   if (messages.length === 0) {
     // Resume-only fallback is reserved strictly for genuinely missing transcripts
     // (`ENOENT`) or empty transcripts with a valid ACP workspace `cwd`.
     if (transcriptRead.status !== 'missing' && transcriptRead.status !== 'ok') return null;
     if (!summary?.cwd) return null;
+    isPlaceholder = true;
     const fallbackTs = summary.updatedAt || summary.createdAt || new Date().toISOString();
     messages = [
       {
@@ -1249,6 +1657,7 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
   }
 
   const nativeTitle = titleFromText(summary?.title);
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'antigravity',
     sessionId,
@@ -1260,6 +1669,10 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
       messages[0]?.ts ||
       summary?.updatedAt ||
       new Date().toISOString(),
+    updatedAt:
+      latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, summary?.updatedAt, summary?.createdAt) ||
+      undefined,
+    ...sourceCountsForMessages(messages, { isPlaceholder }),
     model,
     messages,
   };
@@ -1285,13 +1698,18 @@ export const scanImportableSessions = async ({
   clientVersion = '0.0.0',
 } = {}) => {
   const excluded = new Set(excludeSessionIds);
+  const seenProviderSessions = new Set();
+  const isExcluded = (providerId, sessionId) =>
+    excluded.has(`${providerId}:${sessionId}`) || excluded.has(sessionId);
   const sessions = [];
   const warnings = [];
   let missingDirectory = 0;
   const cwdFilter = cwd ? normalizePathForCompare(cwd) : '';
   const consider = async (session) => {
-    if (!session || excluded.has(session.sessionId)) return;
-    excluded.add(session.sessionId);
+    if (!session) return;
+    const key = `${session.providerId}:${session.sessionId}`;
+    if (isExcluded(session.providerId, session.sessionId) || seenProviderSessions.has(key)) return;
+    seenProviderSessions.add(key);
     if (cwdFilter && normalizePathForCompare(session.cwd) !== cwdFilter) return;
     if (!(await pathExists(session.cwd))) {
       missingDirectory += 1;
@@ -1302,7 +1720,8 @@ export const scanImportableSessions = async ({
 
   for (const filePath of await listClaudeSessionFiles(home)) {
     // The filename is the session id; skip known ones before any read.
-    if (excluded.has(path.basename(filePath, '.jsonl'))) continue;
+    const claudeId = path.basename(filePath, '.jsonl');
+    if (isExcluded('claude', claudeId)) continue;
     try {
       const stats = await fs.stat(filePath);
       await consider(await scanClaudeSession(filePath, stats));
@@ -1316,7 +1735,7 @@ export const scanImportableSessions = async ({
   for (const filePath of await listCodexSessionFiles(home)) {
     // rollout-<timestamp>-<uuid>.jsonl
     const idFromName = path.basename(filePath, '.jsonl').slice(-36);
-    if (excluded.has(idFromName)) continue;
+    if (isExcluded('codex', idFromName)) continue;
     try {
       const stats = await fs.stat(filePath);
       await consider(await scanCodexSession(filePath, stats, names));
@@ -1377,11 +1796,20 @@ export const scanImportableSessions = async ({
         : Array.isArray(agyResult?.sessions)
           ? agyResult.sessions
           : [];
+      const brainRoot = antigravityBrainRoot(home);
       for (const item of agyList) {
         const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
-        if (!isSafeAntigravitySessionId(sessionId) || excluded.has(sessionId)) continue;
+        if (!isSafeAntigravitySessionId(sessionId) || isExcluded('antigravity', sessionId)) continue;
         if (!item?.cwd || isDurangoTempCwd(item.cwd)) continue;
-        const updatedAt = item.updatedAt || item.createdAt || new Date().toISOString();
+        const transcriptInfo = await inspectAntigravityTranscriptSummary(brainRoot, sessionId).catch(() => null);
+        const updatedAt =
+          latestIsoTimestamp(item.updatedAt, transcriptInfo?.lastTimestamp, item.createdAt) ||
+          item.updatedAt ||
+          item.createdAt ||
+          new Date().toISOString();
+        const title = titleFromText(item.title);
+        const preview =
+          transcriptInfo?.preview && transcriptInfo.preview !== title ? transcriptInfo.preview : '';
         await consider({
           providerId: 'antigravity',
           sessionId,
@@ -1389,7 +1817,14 @@ export const scanImportableSessions = async ({
           cwd: item.cwd,
           // Preserve empty title & createdAt so convertAntigravitySession can
           // derive them from the transcript before falling back to display defaults.
-          title: titleFromText(item.title),
+          title,
+          ...(preview ? { preview } : {}),
+          ...(typeof transcriptInfo?.turnCount === 'number' && transcriptInfo.turnCount > 0
+            ? { turnCount: transcriptInfo.turnCount }
+            : {}),
+          ...(typeof transcriptInfo?.messageCount === 'number' && transcriptInfo.messageCount > 0
+            ? { messageCount: transcriptInfo.messageCount }
+            : {}),
           createdAt: item.createdAt || '',
           updatedAt,
         });
@@ -1453,18 +1888,34 @@ export const readImportableSessions = async ({ sessions = [], home = os.homedir(
           : session?.providerId === 'codex'
             ? codexSessionsRoot(home)
             : null;
-      // The renderer echoes back paths from the scan; never read outside the
-      // provider session stores.
+      // The renderer echoes back paths from the scan; enforce symlink-safe
+      // verified file handles strictly contained under the provider store root,
+      // and verify the converted provider/session identity matches the request.
       const resolved = typeof session?.filePath === 'string' ? path.resolve(session.filePath) : '';
-      if (!allowedRoot || !resolved.startsWith(`${allowedRoot}${path.sep}`) || !resolved.endsWith('.jsonl')) {
+      if (!allowedRoot || !resolved) {
         results.push(null);
         continue;
       }
-      results.push(
+      const safeRead = await readSafeFileUnderRoot(allowedRoot, resolved, { requiredExtension: '.jsonl' });
+      if (safeRead.status !== 'ok') {
+        results.push(null);
+        continue;
+      }
+      const converted =
         session.providerId === 'claude'
-          ? await convertClaudeSession(resolved)
-          : await convertCodexSession(resolved, names)
-      );
+          ? await convertClaudeSession(resolved, { content: safeRead.content })
+          : await convertCodexSession(resolved, names, { content: safeRead.content });
+      const requestedSessionId =
+        typeof session?.sessionId === 'string' && session.sessionId.trim() ? session.sessionId.trim() : null;
+      if (
+        !converted ||
+        converted.providerId !== session.providerId ||
+        (requestedSessionId && converted.sessionId !== requestedSessionId)
+      ) {
+        results.push(null);
+        continue;
+      }
+      results.push(converted);
     } catch (error) {
       console.warn('session-import: could not read session', session?.filePath, error);
       results.push(null);

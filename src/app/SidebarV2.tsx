@@ -33,7 +33,7 @@ import { THREAD_DRAG_MIME } from './SavedViewsSection';
 import { formatWorkedDuration, threadSidebarTone, threadWorkedMs, type SidebarV2Lists, type SidebarV2View, type SidebarV2ViewsSettings } from './threadLists';
 import ThemeSlot from './themes/ThemeSlot';
 import { AGENTS_SIDEBAR_STORAGE_KEY, SidebarModeHeader } from './SidebarModeHeader';
-import { confirmDialog } from './ConfirmDialog';
+import { confirmDeleteThreadDialog } from './deleteThreadDialog';
 
 // The Threads tab's sidebar ("sidebar v2"), after T3 Code's: one flat list of
 // threads. Under the shared Projects | Threads | Bots header
@@ -80,7 +80,10 @@ export type SidebarV2Actions = {
   unsnoozeThread: (threadId: string) => void;
   settleThread: (threadId: string) => void;
   unsettleThread: (threadId: string) => void;
-  deleteThreadWithRuntime: (threadId: string) => Promise<void>;
+  deleteThreadWithRuntime: (
+    threadId: string,
+    options?: { deleteAntigravitySession?: boolean; cleanSessionIds?: string[] }
+  ) => Promise<void>;
   /** A thread on another machine is likely to be opened: read its copy now. */
   readAheadRemoteThread: (threadId: string) => void;
   modelLabel: (thread: Thread) => string | null;
@@ -462,14 +465,16 @@ export const ThreadRow = React.memo(function ThreadRow({
       icon: <Trash2 size={13} />,
       danger: true,
       run: () => {
-        void confirmDialog({
-          title: 'Delete this thread?',
-          description: 'This permanently removes the thread and its conversation.',
-          confirmLabel: 'Delete',
-          tone: 'danger',
-        }).then((confirmed) => {
-          if (confirmed) void model.deleteThreadWithRuntime(thread.id);
-        });
+        void confirmDeleteThreadDialog(thread.id).then(
+          ({ confirmed, deleteAntigravitySession, cleanSessionIds }) => {
+            if (confirmed) {
+              void model.deleteThreadWithRuntime(thread.id, {
+                deleteAntigravitySession,
+                cleanSessionIds,
+              });
+            }
+          }
+        );
       },
     },
   ];

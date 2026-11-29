@@ -13,6 +13,7 @@ import {
 } from './thread-shell.js';
 import { defaultWorkspaceSyncConsentSettings, migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent';
 import { adoptRemoteSettings, REMOTE_SETTING_FIELDS, remoteSettingsOf, type RemoteSettingField } from './app/remoteThreads';
+import { reconcileImportedMessages, shouldUpdateImportedTitle } from './session-import-helpers.js';
 
 /**
  * Scoped Antigravity overrides persisted per project or per thread, layered on
@@ -633,6 +634,10 @@ export type Message = {
   linkedTasks?: Array<Pick<LinkedBoardTask, 'id' | 'title' | 'description'>>;
   /** A user message steered into a running turn (⌘⏎): it doesn't start new work. */
   steer?: boolean;
+  /** Provider record identity preserved on imported messages for stable re-sync alignment. */
+  externalId?: string;
+  /** Zero-based position in the source provider transcript at import/sync time. */
+  sourceTurnIndex?: number;
 };
 
 // The run captions live with the shell summary that reads them (thread-shell.js).
@@ -852,7 +857,16 @@ export type Thread = {
    * the user ran outside Orion. The session id doubles as the dedupe key for
    * re-imports; agentSessionIds carries the same id so the next turn resumes it.
    */
-  importedFrom?: { providerId: 'claude' | 'codex' | 'antigravity'; sessionId: string; importedAt: string };
+  importedFrom?: {
+    providerId: 'claude' | 'codex' | 'antigravity';
+    sessionId: string;
+    importedAt: string;
+    lastSyncedAt?: string;
+    syncedMessageCount?: number;
+    sourceTurnCount?: number;
+    sourceMessageCount?: number;
+    sourceUpdatedAt?: string;
+  };
   /** Imported but not opened yet: the sidebar shows the source provider's icon until then. */
   importedUnseen?: boolean;
   /**
@@ -1332,6 +1346,10 @@ export type ProviderRuntimeOptions = {
   antigravityAdditionalDirectories?: string[];
   /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` */
   antigravityAutoCompactOverride?: number | null;
+  /** antigravity: opt-in sync delete of local Antigravity conversation when deleting a Durango thread (default false) */
+  antigravitySyncDeleteOnThreadDelete?: boolean;
+  /** antigravity: optional disk-usage warning threshold in bytes (null/0 = disabled) */
+  antigravityStorageThresholdBytes?: number | null;
   /** any provider: extra CLI flags appended to every run */
   extraArgs?: string;
 };
@@ -1563,6 +1581,31 @@ interface OrionState {
   setNoProjectPath: (path: string) => void;
   /** Adds imported threads (and the projects created for them) without changing selection. */
   importThreads: (input: { projects: Project[]; threads: ThreadRecord[] }) => void;
+  /**
+   * Monotonically merges newly added external turns into an existing thread
+   * without duplicating messages, creating a duplicate thread, or clobbering
+   * composer drafts or user-edited metadata.
+   */
+  syncImportedThread: (
+    threadId: string,
+    incoming: {
+      providerId: 'claude' | 'codex' | 'antigravity';
+      sessionId: string;
+      messages: Message[];
+      title?: string;
+      updatedAt?: string;
+      sourceTurnCount?: number;
+      sourceMessageCount?: number;
+      sourceUpdatedAt?: string;
+      expectedAgentSessionId?: string | null;
+      expectedImportedSessionId?: string | null;
+    }
+  ) => {
+    addedCount: number;
+    updatedCount: number;
+    changed: boolean;
+    skippedReason?: 'not-found' | 'active-run' | 'binding-changed';
+  };
   /**
    * List a paired machine's threads here, like this machine's own: add a
    * mirror for each new one, keep the rest current, and drop the mirrors of
@@ -2855,6 +2898,123 @@ export const useOrionStore = create<OrionState>()(
             transcripts,
           };
         });
+      },
+      syncImportedThread: (threadId, incoming) => {
+        let outcome: {
+          addedCount: number;
+          updatedCount: number;
+          changed: boolean;
+          skippedReason?: 'not-found' | 'active-run' | 'binding-changed';
+        } = { addedCount: 0, updatedCount: 0, changed: false };
+        const syncedAt = incoming.updatedAt || new Date().toISOString();
+        set((state) => {
+          const targetThread = state.threads.find((candidate) => candidate.id === threadId);
+          if (!targetThread || targetThread.remote) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'not-found' };
+            return {};
+          }
+          const existingTranscript = state.transcripts[threadId];
+          const threadStatus = targetThread.status as string;
+          const hasRunningMessage =
+            existingTranscript?.messages.some((message) => message.status === 'running') ?? false;
+          const hasActiveRun =
+            threadStatus === 'running' ||
+            threadStatus === 'starting' ||
+            targetThread.summary?.workingSince != null ||
+            (targetThread.summary?.runningRunStarts?.length ?? 0) > 0 ||
+            hasRunningMessage;
+          if (hasActiveRun) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'active-run' };
+            return {};
+          }
+
+          const liveSessionId = targetThread.agentSessionIds?.[incoming.providerId] ?? null;
+          const importedSessionId =
+            targetThread.importedFrom?.providerId === incoming.providerId
+              ? targetThread.importedFrom.sessionId
+              : null;
+          const bindingChanged =
+            (liveSessionId !== null && liveSessionId !== incoming.sessionId) ||
+            (liveSessionId === null && importedSessionId !== incoming.sessionId) ||
+            (incoming.expectedAgentSessionId !== undefined && liveSessionId !== incoming.expectedAgentSessionId) ||
+            (incoming.expectedImportedSessionId !== undefined &&
+              importedSessionId !== incoming.expectedImportedSessionId) ||
+            Boolean(targetThread.pendingResumeContext && liveSessionId === null);
+          if (bindingChanged) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'binding-changed' };
+            return {};
+          }
+
+          const precomputed = existingTranscript
+            ? reconcileImportedMessages(existingTranscript.messages, incoming.messages)
+            : null;
+          if (precomputed) {
+            outcome = {
+              addedCount: precomputed.addedCount,
+              updatedCount: precomputed.updatedCount,
+              changed: precomputed.changed,
+            };
+          }
+          return transcriptChange(
+            state,
+            threadId,
+            (transcript) => {
+              const reconciled =
+                precomputed && transcript === existingTranscript
+                  ? precomputed
+                  : reconcileImportedMessages(transcript.messages, incoming.messages);
+              outcome = {
+                addedCount: reconciled.addedCount,
+                updatedCount: reconciled.updatedCount,
+                changed: reconciled.changed,
+              };
+              if (!reconciled.changed) return transcript;
+              return { ...transcript, messages: reconciled.messages };
+            },
+            {
+              shellPatch: (shell) => {
+                const nextTitle = shouldUpdateImportedTitle(shell.title, incoming.title)
+                  ? incoming.title!.trim()
+                  : shell.title;
+                const syncedMessageCount = precomputed
+                  ? precomputed.messages.length
+                  : Math.max(shell.summary?.messageCount ?? 0, incoming.messages.length);
+                const existingImported = shell.importedFrom;
+                const sourceCounts = {
+                  ...(typeof incoming.sourceTurnCount === 'number' && Number.isFinite(incoming.sourceTurnCount)
+                    ? { sourceTurnCount: incoming.sourceTurnCount }
+                    : {}),
+                  ...(typeof incoming.sourceMessageCount === 'number' && Number.isFinite(incoming.sourceMessageCount)
+                    ? { sourceMessageCount: incoming.sourceMessageCount }
+                    : {}),
+                  ...(incoming.sourceUpdatedAt || incoming.updatedAt
+                    ? { sourceUpdatedAt: incoming.sourceUpdatedAt ?? incoming.updatedAt }
+                    : {}),
+                };
+                const nextImportedFrom = existingImported
+                  ? {
+                      ...existingImported,
+                      lastSyncedAt: syncedAt,
+                      syncedMessageCount,
+                      ...sourceCounts,
+                    }
+                  : {
+                      providerId: incoming.providerId,
+                      sessionId: incoming.sessionId,
+                      importedAt: shell.createdAt,
+                      lastSyncedAt: syncedAt,
+                      syncedMessageCount,
+                      ...sourceCounts,
+                    };
+                return {
+                  ...(nextTitle !== shell.title ? { title: nextTitle } : {}),
+                  importedFrom: nextImportedFrom,
+                };
+              },
+            }
+          );
+        });
+        return outcome;
       },
       syncRemoteMachineThreads: (machine, listed, { skip, dismissed }) => {
         const removed: string[] = [];
