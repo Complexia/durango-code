@@ -242,11 +242,12 @@ export type SlashCommandInfo = {
   aliases?: string[];
 };
 
-export type SkillProviderId = 'claude' | 'antigravity';
+export type SkillProviderId = 'claude' | 'antigravity' | 'codex';
 
 export type SkillLocation = {
   root: 'claude' | 'agents' | 'gemini' | 'gemini-user';
   provider: SkillProviderId;
+  providers?: SkillProviderId[];
   id: string;
   path: string;
   enabled: boolean;
@@ -272,6 +273,8 @@ export type SkillEntry = {
   providers?: SkillProviderId[];
   /** Every managed root location pointing at this skill. */
   locations?: SkillLocation[];
+  /** True when all locations are symlinks pointing outside managed skill roots. */
+  isExternalSymlink?: boolean;
   bytes: number;
   files: number;
   updatedAt: string | null;
@@ -285,6 +288,7 @@ export type SkillsListResult = {
   roots?: Array<{
     key: 'claude' | 'agents' | 'gemini' | 'gemini-user';
     provider: SkillProviderId;
+    providers?: SkillProviderId[];
     activePath: string;
     disabledPath: string;
   }>;
@@ -295,6 +299,7 @@ export type SkillImportResult = {
   id: string;
   name: string;
   status: 'imported' | 'replaced' | 'skipped' | 'error';
+  warning?: string;
   error?: string;
 };
 

@@ -1495,7 +1495,12 @@ app.whenReady().then(async () => {
     send: (snapshot) => sendToAllWindows('themes:changed', snapshot),
   });
   bundledSkillsReady = ensureBundledSkills()
-    .then(() => {})
+    .then((result) => {
+      if (result?.installed?.length || result?.mirrored) {
+        return refreshAntigravityAfterSkillChange();
+      }
+      return undefined;
+    })
     .catch((error) => console.error('Could not install bundled agent skills', error));
   // Secret files (request_secret) expire after 24 hours: swept now (left
   // over from earlier runs) and hourly while the app runs.

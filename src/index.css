@@ -8574,7 +8574,8 @@ html.theme-light .setting-row .release-notes-list {
 .skills-row-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
 }
 
@@ -8585,7 +8586,7 @@ html.theme-light .setting-row .release-notes-list {
   padding: 0 6px;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgb(255 255 255 / 4%);
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
   color: var(--text-secondary);
   font-size: 10.5px;
   font-weight: 500;
@@ -8594,6 +8595,7 @@ html.theme-light .setting-row .release-notes-list {
 }
 
 .skills-row.inactive .skills-provider-badge {
+  background: transparent;
   color: var(--text-muted);
   opacity: 0.7;
 }
