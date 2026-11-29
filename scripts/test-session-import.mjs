@@ -373,13 +373,17 @@ try {
     const spawnFn = (_cmd, args) => {
       state.argv = args;
       const child = new EventEmitter();
+      child.exitCode = null;
+      child.signalCode = null;
       child.stdin = new PassThrough();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       child.kill = () => {
         state.killed = true;
+        child.exitCode = 0;
         child.stdout.end();
-        child.emit('close', 0);
+        child.emit('exit', 0, null);
+        child.emit('close', 0, null);
       };
       let buf = '';
       child.stdin.on('data', (chunk) => {
@@ -391,7 +395,7 @@ try {
           if (!line) continue;
           const req = JSON.parse(line);
           state.requests.push(req);
-          const reply = handler(req);
+          const reply = handler(req, child);
           if (reply) {
             child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, ...reply })}\n`);
           }
@@ -407,8 +411,8 @@ try {
   const agyTempWs = path.join(home, 'work', 'durango-agy-oneshot-abc123');
   await fs.mkdir(agyTempWs, { recursive: true });
 
-  // 1. Multi-page `session/list` with pagination, clientInfo verification, and clean shutdown.
-  const pagedAgy = makeFakeAgySpawn((req) => {
+  // 1. Multi-page `session/list` with pagination, clientVersion propagation, split UTF-8 chunk, and clean shutdown.
+  const pagedAgy = makeFakeAgySpawn((req, child) => {
     if (req.method === 'initialize') {
       return {
         result: {
@@ -418,13 +422,16 @@ try {
     }
     if (req.method === 'session/list') {
       if (!req.params?.cursor) {
-        return {
+        // Split a multi-byte UTF-8 emoji across two raw Buffer writes to verify stdout UTF-8 decoding.
+        const payload = `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
           result: {
             sessions: [
               {
                 sessionId: 'agy-sess-1',
                 cwd: project,
-                title: 'Refactor auth middleware',
+                title: 'Refactor auth middleware 🔒',
                 updatedAt: '2026-11-28T12:00:00Z',
               },
               {
@@ -442,7 +449,12 @@ try {
             ],
             nextCursor: 'page-2',
           },
-        };
+        })}\n`;
+        const raw = Buffer.from(payload, 'utf8');
+        const emojiStart = raw.indexOf(Buffer.from('🔒', 'utf8'));
+        child.stdout.write(raw.subarray(0, emojiStart + 2));
+        child.stdout.write(raw.subarray(emojiStart + 2));
+        return null;
       }
       return {
         result: {
@@ -452,6 +464,12 @@ try {
               cwd: agyProject2,
               title: 'Resume-only Antigravity session',
               updatedAt: '2026-11-27T09:00:00Z',
+            },
+            {
+              sessionId: 'agy-untitled-1',
+              cwd: project,
+              title: '',
+              updatedAt: '2026-11-27T08:30:00Z',
             },
             {
               sessionId: 'agy-known',
@@ -466,14 +484,37 @@ try {
     return { error: { code: -32601, message: 'Method not found' } };
   });
 
-  const agyListed = await listAntigravityAcpSessions({ spawnFn: pagedAgy.spawnFn, command: 'agy' });
+  const agyListed = await listAntigravityAcpSessions({
+    spawnFn: pagedAgy.spawnFn,
+    command: 'agy',
+    clientVersion: '1.0.244',
+  });
   assert.equal(agyListed.ok, true);
+  assert.equal(agyListed.truncated, false);
   assert.deepEqual(pagedAgy.state.argv, ['acp']);
   assert.equal(pagedAgy.state.requests[0].params.clientInfo.name, 'durango-code', 'uses honest clientInfo');
+  assert.equal(pagedAgy.state.requests[0].params.clientInfo.version, '1.0.244', 'propagates app version');
   assert.equal(pagedAgy.state.killed, true, 'terminates agy acp cleanly after listing');
-  assert.equal(agyListed.sessions.length, 5, 'collects both pages via nextCursor');
+  assert.equal(agyListed.sessions.length, 6, 'collects both pages via nextCursor');
+  assert.equal(agyListed.sessions[0].title, 'Refactor auth middleware 🔒', 'decodes split multi-byte UTF-8 chunks cleanly');
 
-  // 2. Graceful handling: auth error, unsupported capability, and missing binary.
+  // 1b. Truncation detection when maxPages is reached with nextCursor still present.
+  const truncatedAgy = makeFakeAgySpawn((req) =>
+    req.method === 'initialize'
+      ? { result: { agentCapabilities: { sessionCapabilities: { list: {} } } } }
+      : {
+          result: {
+            sessions: [{ sessionId: `agy-p-${req.params?.cursor ?? '1'}`, cwd: project, title: 'Paged', updatedAt: '2026-11-28T12:00:00Z' }],
+            nextCursor: `next-${req.id}`,
+          },
+        }
+  );
+  const truncRes = await listAntigravityAcpSessions({ spawnFn: truncatedAgy.spawnFn, command: 'agy', maxPages: 2 });
+  assert.equal(truncRes.ok, true);
+  assert.equal(truncRes.truncated, true, 'flags truncated pagination when maxPages is exhausted');
+  assert.equal(truncRes.sessions.length, 2);
+
+  // 2. Graceful handling & surfaced warnings: auth error, unsupported capability, and missing binary.
   const authFailAgy = makeFakeAgySpawn((req) =>
     req.method === 'initialize'
       ? { result: { agentCapabilities: { sessionCapabilities: { list: {} } } } }
@@ -482,6 +523,11 @@ try {
   const authRes = await listAntigravityAcpSessions({ spawnFn: authFailAgy.spawnFn, command: 'agy' });
   assert.equal(authRes.ok, false);
   assert.equal(authRes.reason, 'not-signed-in');
+  const authScan = await scanImportableSessions({ home, spawnAgy: authFailAgy.spawnFn, agyCommand: 'agy' });
+  assert.ok(
+    authScan.warnings.some((w) => w.providerId === 'antigravity' && w.code === 'not-signed-in'),
+    'surfaces Antigravity sign-in warning instead of silently returning empty'
+  );
 
   const noCapAgy = makeFakeAgySpawn(() => ({ result: { agentCapabilities: {} } }));
   const noCapRes = await listAntigravityAcpSessions({ spawnFn: noCapAgy.spawnFn, command: 'agy' });
@@ -525,20 +571,77 @@ try {
         created_at: '2026-11-28T11:55:05Z',
         model: 'gemini-4-neon-high',
         thinking: 'Inspect auth files first.',
-        tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls src/auth"', toolSummary: '"List auth files"' } }],
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"ls src/auth"', toolSummary: '"List auth files"' } },
+          { name: 'run_command', args: { CommandLine: '"true"', toolSummary: '"Silent check"' } },
+        ],
       },
+      // Planner response without tool calls must NOT clear pending calls from previous planner step.
       {
         step_index: 2,
-        type: 'GENERIC',
+        type: 'PLANNER_RESPONSE',
         created_at: '2026-11-28T11:55:06Z',
-        content: 'auth.ts\nmiddleware.ts',
+        model: 'gemini-4-neon-high',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"false"', toolSummary: '"Failing check"' } }],
       },
       {
         step_index: 3,
+        type: 'GENERIC',
+        created_at: '2026-11-28T11:55:07Z',
+        content: 'auth.ts\nmiddleware.ts',
+      },
+      // Empty GENERIC result must still consume its slot so the next result stays aligned.
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: '2026-11-28T11:55:08Z',
+        content: '',
+      },
+      // Failed GENERIC result marks activity as error with exitCode.
+      {
+        step_index: 5,
+        type: 'GENERIC',
+        created_at: '2026-11-28T11:55:09Z',
+        status: 'ERROR',
+        exit_code: 2,
+        content: 'check failed',
+      },
+      {
+        step_index: 6,
         type: 'PLANNER_RESPONSE',
         created_at: '2026-11-28T11:55:10Z',
         model: 'gemini-4-neon-high',
         content: 'Refactored the auth middleware cleanly.',
+      },
+    ])
+  );
+
+  // Untitled ACP session with transcript: must derive title & createdAt from transcript, not display defaults.
+  const agyUntitledTranscript = path.join(
+    home,
+    '.gemini',
+    'antigravity-cli',
+    'brain',
+    'agy-untitled-1',
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  await writeFile(
+    agyUntitledTranscript,
+    jsonl([
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-11-26T06:00:00Z',
+        content: '<USER_REQUEST>\nAudit build pipeline\n</USER_REQUEST>',
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-26T06:00:10Z',
+        model: 'gemini-3.8-flash-low',
+        content: 'Build pipeline looks solid.',
       },
     ])
   );
@@ -548,16 +651,19 @@ try {
     excludeSessionIds: ['claude-known', 'agy-known'],
     spawnAgy: pagedAgy.spawnFn,
     agyCommand: 'agy',
+    clientVersion: '1.0.244',
   });
   const agySummaries = agyScan.sessions.filter((session) => session.providerId === 'antigravity');
   assert.deepEqual(
     agySummaries.map((session) => session.sessionId),
-    ['agy-sess-1', 'agy-sess-2'],
+    ['agy-sess-1', 'agy-sess-2', 'agy-untitled-1'],
     'filters out known sessions, Durango temp probe cwds, and missing directories'
   );
-  assert.equal(agySummaries[0].title, 'Refactor auth middleware');
+  assert.equal(agySummaries[0].title, 'Refactor auth middleware 🔒');
   assert.equal(agySummaries[0].cwd, project);
   assert.equal(agySummaries[0].filePath, agyTranscriptPath);
+  assert.equal(agySummaries[2].title, '', 'preserves missing title until transcript conversion');
+  assert.equal(agySummaries[2].createdAt, '', 'preserves missing createdAt until transcript conversion');
 
   const agyCwdFiltered = await scanImportableSessions({
     home,
@@ -571,21 +677,70 @@ try {
     'cwd matching filters Antigravity sessions accurately'
   );
 
-  // 4. Read Antigravity sessions: full transcript.jsonl, resume-only fallback, and path containment.
-  const [agyFull, agyResumeOnly, agyTraversal] = await readImportableSessions({
+  // 4. Read Antigravity sessions: full transcript.jsonl, untitled prompt/timestamp fallback, resume-only fallback,
+  //    path containment, and symlink-safe no-follow rejection!
+  const outsideSecret = path.join(home, 'secret-outside.jsonl');
+  await writeFile(
+    outsideSecret,
+    jsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-28T00:00:00Z', content: 'SECRET' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-28T00:00:01Z', content: 'SECRET REPLY' },
+    ])
+  );
+  const symlinkedLeafPath = path.join(
     home,
-    sessions: [
-      agySummaries[0],
-      agySummaries[1],
-      {
-        providerId: 'antigravity',
-        sessionId: 'agy-sess-1',
-        filePath: path.join(home, 'elsewhere', 'transcript.jsonl'),
-        cwd: project,
-      },
-    ],
-  });
+    '.gemini',
+    'antigravity-cli',
+    'brain',
+    'agy-symlink-leaf',
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  await fs.mkdir(path.dirname(symlinkedLeafPath), { recursive: true });
+  await fs.symlink(outsideSecret, symlinkedLeafPath);
+
+  const outsideDir = path.join(home, 'outside-dir');
+  await writeFile(path.join(outsideDir, '.system_generated', 'logs', 'transcript.jsonl'), '[]\n');
+  const symlinkedSessionDir = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'agy-symlink-dir');
+  await fs.symlink(outsideDir, symlinkedSessionDir);
+
+  const [agyFull, agyResumeOnly, agyUntitled, agyTraversal, agySymlinkLeaf, agySymlinkDir, agySymlinkIdOnly] =
+    await readImportableSessions({
+      home,
+      sessions: [
+        agySummaries[0],
+        agySummaries[1],
+        agySummaries[2],
+        {
+          providerId: 'antigravity',
+          sessionId: 'agy-sess-1',
+          filePath: path.join(home, 'elsewhere', 'transcript.jsonl'),
+          cwd: project,
+        },
+        {
+          providerId: 'antigravity',
+          sessionId: 'agy-symlink-leaf',
+          filePath: symlinkedLeafPath,
+          cwd: project,
+        },
+        {
+          providerId: 'antigravity',
+          sessionId: 'agy-symlink-dir',
+          filePath: path.join(symlinkedSessionDir, '.system_generated', 'logs', 'transcript.jsonl'),
+          cwd: project,
+        },
+        {
+          providerId: 'antigravity',
+          sessionId: 'agy-symlink-leaf',
+          cwd: project,
+        },
+      ],
+    });
   assert.equal(agyTraversal, null, 'paths outside Antigravity brain store are refused');
+  assert.equal(agySymlinkLeaf, null, 'symlinked transcript.jsonl is refused without resume-only fallback');
+  assert.equal(agySymlinkDir, null, 'symlinked intermediate directory is refused without resume-only fallback');
+  assert.equal(agySymlinkIdOnly, null, 'sessionId-only branch also enforces symlink-safe containment');
 
   assert.equal(agyFull.providerId, 'antigravity');
   assert.equal(agyFull.sessionId, 'agy-sess-1');
@@ -601,12 +756,19 @@ try {
   assert.equal(agyFull.messages[1].activities[0].type, 'thought');
   assert.equal(agyFull.messages[1].activities[1].type, 'command');
   assert.equal(agyFull.messages[1].activities[1].output, 'auth.ts\nmiddleware.ts');
+  assert.equal(agyFull.messages[1].activities[2].status, 'done', 'empty GENERIC consumes its slot cleanly');
+  assert.equal(agyFull.messages[1].activities[3].output, 'check failed', 'subsequent tool result stays aligned across planner steps');
+  assert.equal(agyFull.messages[1].activities[3].status, 'error', 'errored GENERIC marks tool activity as error');
+  assert.equal(agyFull.messages[1].activities[3].exitCode, 2);
+
+  assert.equal(agyUntitled.title, 'Audit build pipeline', 'derives title from first user prompt when ACP title is blank');
+  assert.equal(agyUntitled.createdAt, '2026-11-26T06:00:00Z', 'derives createdAt from transcript when ACP createdAt is blank');
 
   assert.equal(agyResumeOnly.providerId, 'antigravity');
   assert.equal(agyResumeOnly.sessionId, 'agy-sess-2');
   assert.equal(agyResumeOnly.cwd, agyProject2);
   assert.equal(agyResumeOnly.title, 'Resume-only Antigravity session');
-  assert.equal(agyResumeOnly.messages.length, 1, 'missing transcript.jsonl still yields a resume-ready thread');
+  assert.equal(agyResumeOnly.messages.length, 1, 'genuinely missing transcript.jsonl yields a resume-ready thread');
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

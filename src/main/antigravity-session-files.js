@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -140,14 +141,17 @@ export const buildConversationsCleanArgs = ({
   }
 
   const validIds = [];
-  if (Array.isArray(ids) && ids.length > 0) {
+  if (ids !== undefined && ids !== null) {
+    if (!Array.isArray(ids)) {
+      throw new Error('Invalid ids: expected an array of conversation IDs');
+    }
     for (const rawId of ids) {
       if (!isSafeAntigravitySessionId(rawId)) {
         throw new Error(`Invalid conversation id: ${String(rawId)}`);
       }
       validIds.push(rawId);
     }
-    hasFilter = true;
+    if (validIds.length > 0) hasFilter = true;
   }
 
   if (!hasFilter) {
@@ -167,6 +171,8 @@ export const parseConversationsListOutput = (stdout) => {
   let totalCount = null;
   let totalSizeLabel = '0 B';
   let totalBytes = 0;
+  let sawExplicitEmpty = false;
+  let sawSummaryHeader = false;
   const conversations = [];
 
   for (const rawLine of lines) {
@@ -179,12 +185,15 @@ export const parseConversationsListOutput = (stdout) => {
       totalCount = Number(summaryMatch[1]);
       totalSizeLabel = summaryMatch[2].trim();
       totalBytes = parseHumanBytes(totalSizeLabel);
+      sawSummaryHeader = true;
+      if (totalCount === 0) sawExplicitEmpty = true;
       continue;
     }
-    if (/^No saved conversations/i.test(line)) {
+    if (/^No saved conversations\.?$/i.test(line)) {
       totalCount = 0;
       totalSizeLabel = '0 B';
       totalBytes = 0;
+      sawExplicitEmpty = true;
       continue;
     }
     if (/^ID\s+SIZE\s+MODIFIED\s+STATUS\s+TITLE$/i.test(line)) continue;
@@ -206,6 +215,10 @@ export const parseConversationsListOutput = (stdout) => {
     }
   }
 
+  if (!sawExplicitEmpty && !sawSummaryHeader && conversations.length === 0) {
+    throw new SyntaxError('Unrecognized output from `agy conversations list`');
+  }
+
   if (totalCount === null) {
     totalCount = conversations.length;
     totalBytes = conversations.reduce((sum, item) => sum + item.sizeBytes, 0);
@@ -223,10 +236,13 @@ export const parseConversationsListOutput = (stdout) => {
 export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) => {
   const text = String(stdout ?? '');
   const lines = text.split(/\r?\n/);
-  let matchedMain = null;
-  let matchedSubagents = 0;
+  let headerMain = null;
+  let headerSubagents = null;
+  let headerTotal = null;
   let totalSizeLabel = '0 B';
   let totalBytes = 0;
+  let sawRecognizedHeader = false;
+  let sawExplicitEmpty = false;
   const items = [];
   let currentMainId = null;
 
@@ -234,6 +250,7 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     if (/^No conversations matched\.?$/i.test(trimmed)) {
+      sawExplicitEmpty = true;
       return {
         dryRun: Boolean(dryRun),
         matchedMain: 0,
@@ -246,13 +263,26 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
     }
 
     const headerMatch = trimmed.match(
-      /^(?:Matched|Deleted|Removed)\s+(\d+)\s+main conversation\(s\)(?:\s+and\s+(\d+)\s+subagent\(s\))?.*?\(([^)]+?)(?:\s+(?:on disk|freed))?\)/i
+      /^(?:Matched|Deleted|Removed)\s+(\d+)\s+main conversation(?:\(s\)|s)?(?:\s+and\s+(\d+)\s+subagent(?:\(s\)|s)?)?.*?\(([^)]+?)(?:\s+(?:on disk|freed))?\)/i
     );
     if (headerMatch) {
-      matchedMain = Number(headerMatch[1]);
-      matchedSubagents = headerMatch[2] ? Number(headerMatch[2]) : 0;
+      headerMain = Number(headerMatch[1]);
+      headerSubagents = headerMatch[2] ? Number(headerMatch[2]) : 0;
       totalSizeLabel = headerMatch[3].trim();
       totalBytes = parseHumanBytes(totalSizeLabel);
+      sawRecognizedHeader = true;
+      continue;
+    }
+
+    const subagentOnlyHeaderMatch = trimmed.match(
+      /^(?:Matched|Deleted|Removed)\s+(\d+)\s+subagent(?:\(s\)|s)?.*?\(([^)]+?)(?:\s+(?:on disk|freed))?\)/i
+    );
+    if (subagentOnlyHeaderMatch) {
+      headerMain = 0;
+      headerSubagents = Number(subagentOnlyHeaderMatch[1]);
+      totalSizeLabel = subagentOnlyHeaderMatch[2].trim();
+      totalBytes = parseHumanBytes(totalSizeLabel);
+      sawRecognizedHeader = true;
       continue;
     }
 
@@ -260,9 +290,10 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
       /^(?:Matched|Deleted|Removed)\s+(\d+)\s+conversation(?:\(s\)|s)?.*?\(([^)]+?)(?:\s+(?:on disk|freed))?\)/i
     );
     if (simpleHeaderMatch) {
-      matchedMain = Number(simpleHeaderMatch[1]);
+      headerTotal = Number(simpleHeaderMatch[1]);
       totalSizeLabel = simpleHeaderMatch[2].trim();
       totalBytes = parseHumanBytes(totalSizeLabel);
+      sawRecognizedHeader = true;
       continue;
     }
 
@@ -290,9 +321,36 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
     }
   }
 
-  if (matchedMain === null) {
-    matchedMain = items.filter((item) => item.role === 'main').length;
-    matchedSubagents = items.filter((item) => item.role === 'subagent').length;
+  if (!sawExplicitEmpty && !sawRecognizedHeader && items.length === 0) {
+    throw new SyntaxError('Unrecognized output from `agy conversations clean`');
+  }
+
+  const parsedMain = items.filter((item) => item.role === 'main').length;
+  const parsedSubagents = items.filter((item) => item.role === 'subagent').length;
+  let matchedMain;
+  let matchedSubagents;
+  if (items.length > 0) {
+    // Reconcile against parsed table rows so single-child or subagent-only
+    // dry runs always carry exact main vs subagent counts.
+    matchedMain = headerMain !== null ? Math.max(headerMain, parsedMain) : parsedMain;
+    matchedSubagents = headerSubagents !== null ? Math.max(headerSubagents, parsedSubagents) : parsedSubagents;
+  } else if (headerMain !== null) {
+    matchedMain = headerMain;
+    matchedSubagents = headerSubagents ?? 0;
+  } else if (headerTotal !== null) {
+    matchedMain = headerTotal;
+    matchedSubagents = 0;
+  } else {
+    matchedMain = 0;
+    matchedSubagents = 0;
+  }
+
+  const totalMatched = Math.max(
+    matchedMain + matchedSubagents,
+    headerTotal ?? 0,
+    items.length
+  );
+  if (totalBytes === 0 && items.length > 0) {
     totalBytes = items.reduce((sum, item) => sum + item.sizeBytes, 0);
   }
 
@@ -300,7 +358,7 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
     dryRun: Boolean(dryRun),
     matchedMain,
     matchedSubagents,
-    totalMatched: matchedMain + matchedSubagents,
+    totalMatched,
     totalBytes,
     totalSizeLabel,
     items,
@@ -419,7 +477,7 @@ export const listAntigravityConversations = async ({
     return {
       ok: false,
       supported: true,
-      reason: 'error',
+      reason: error instanceof SyntaxError ? 'parse-error' : 'error',
       version: cli.version,
       error:
         (typeof error?.stderr === 'string' && error.stderr.trim()) ||
@@ -487,13 +545,141 @@ export const cleanAntigravityConversations = async ({
     return {
       ok: false,
       supported: true,
-      reason: 'error',
+      reason: error instanceof SyntaxError ? 'parse-error' : 'error',
       version: cli.version,
       error:
         (typeof error?.stderr === 'string' && error.stderr.trim()) ||
         (error instanceof Error ? error.message : String(error)),
     };
   }
+};
+
+const isFullSafeConversationId = (id) =>
+  isSafeAntigravitySessionId(id) && !id.includes('…') && !id.includes('...');
+
+/**
+ * Main-process cleanup preview token store for Settings UI IPC.
+ * Dry-run previews mint a short-lived token bound to the exact full conversation
+ * IDs matched; destructive cleanup requires that token, re-verifies the exact
+ * cascade set has not grown since preview, and deletes ONLY those exact IDs
+ * (never re-evaluating age/size filters at delete time).
+ */
+export const createAntigravityCleanupController = ({
+  cleanFn = cleanAntigravityConversations,
+  previewTtlMs = 5 * 60_000,
+  maxPreviews = 20,
+  nowFn = () => Date.now(),
+} = {}) => {
+  const previews = new Map();
+
+  const pruneExpired = (now) => {
+    for (const [token, entry] of previews) {
+      if (entry.expiresAt <= now) previews.delete(token);
+    }
+    while (previews.size > maxPreviews) {
+      const oldest = previews.keys().next().value;
+      if (oldest === undefined) break;
+      previews.delete(oldest);
+    }
+  };
+
+  const handleClean = async (input = {}) => {
+    const dryRun = input?.dryRun !== false;
+    const now = nowFn();
+    pruneExpired(now);
+
+    if (dryRun) {
+      if (input?.ids !== undefined && !Array.isArray(input.ids)) {
+        return {
+          ok: false,
+          supported: false,
+          reason: 'invalid-args',
+          error: 'Invalid ids: expected an array of conversation IDs',
+        };
+      }
+      const result = await cleanFn({
+        dryRun: true,
+        olderThan: input?.olderThan,
+        keepRecent: input?.keepRecent,
+        minSize: input?.minSize,
+        ids: input?.ids,
+      });
+      if (!result?.ok) return result;
+      if (result.totalMatched === 0) {
+        return { ...result, previewToken: null };
+      }
+
+      const items = Array.isArray(result.items) ? result.items : [];
+      if (items.length === 0 || !items.every((item) => isFullSafeConversationId(item?.id))) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'parse-error',
+          version: result.version ?? null,
+          error: 'Cleanup preview could not verify exact conversation IDs. Delete aborted.',
+        };
+      }
+      const mainIds = items.filter((item) => item.role === 'main').map((item) => item.id);
+      const targetIds = mainIds.length > 0 ? mainIds : items.map((item) => item.id);
+      const allIds = items.map((item) => item.id);
+      const previewToken = crypto.randomUUID();
+      previews.set(previewToken, {
+        targetIds: [...new Set(targetIds)],
+        allIds: new Set(allIds),
+        createdAt: now,
+        expiresAt: now + previewTtlMs,
+      });
+      pruneExpired(now);
+      return { ...result, previewToken };
+    }
+
+    // Destructive delete: MUST present a valid, unexpired previewToken.
+    const token = typeof input?.previewToken === 'string' ? input.previewToken.trim() : '';
+    if (!token) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'preview-expired',
+        error: 'A confirmed cleanup preview is required before deleting conversations.',
+      };
+    }
+    const stored = previews.get(token);
+    if (!stored || stored.expiresAt <= now) {
+      previews.delete(token);
+      return {
+        ok: false,
+        supported: true,
+        reason: 'preview-expired',
+        error: 'Cleanup preview expired. Preview cleanup again before deleting.',
+      };
+    }
+
+    // Consume token immediately so it cannot be replayed concurrently.
+    previews.delete(token);
+
+    // Re-verify via dry-run on the exact previewed IDs that the cascade set has
+    // not expanded beyond what the user confirmed.
+    const verify = await cleanFn({ dryRun: true, ids: stored.targetIds });
+    if (!verify?.ok) return verify;
+    const verifyItems = Array.isArray(verify.items) ? verify.items : [];
+    const unexpected = verifyItems.some((item) => !stored.allIds.has(item.id));
+    if (unexpected || (verify.totalMatched > 0 && verifyItems.length === 0)) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'preview-stale',
+        version: verify.version ?? null,
+        error: 'Matched conversations changed since preview. Please preview cleanup again.',
+      };
+    }
+    if (verify.totalMatched === 0) {
+      return { ...verify, dryRun: false };
+    }
+
+    return cleanFn({ dryRun: false, ids: stored.targetIds });
+  };
+
+  return { handleClean };
 };
 
 export const antigravityCliHome = () => path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -889,12 +1075,35 @@ const shouldUseConversationsCli = ({ realCliHome, useCli = true, execFile }) => 
   return samePath(realCliHome, antigravityCliHome());
 };
 
+const isCliUnavailableOrUnsupported = (result) =>
+  result?.reason === 'not-installed' || result?.reason === 'unsupported-version';
+
+const verifyDryRunMatchesAllowed = async ({ preview, allowedIds, verifyExtraId }) => {
+  if (!preview?.ok) return false;
+  if (preview.totalMatched === 0) return true;
+  const items = Array.isArray(preview.items) ? preview.items : [];
+  if (items.length === 0) return false;
+  for (const item of items) {
+    if (!item?.id || !isSafeAntigravitySessionId(item.id)) return false;
+    if (allowedIds.has(item.id)) continue;
+    if (typeof verifyExtraId === 'function' && (await verifyExtraId(item.id))) {
+      allowedIds.add(item.id);
+      continue;
+    }
+    return false;
+  }
+  return true;
+};
+
 /**
  * Verifies that `sessionId` belongs to `cwd` via `<sessionId>.meta` or
  * `trajectory_metadata_blob` in `<sessionId>.db` (symlink-safe), then deletes
  * all session files (`.db*`, `.meta`, `brain/<id>`, `annotations/<id>.pbtxt`).
- * Prefers `agy conversations clean --yes -- <id>` on `agy >= 1.5.19` with
- * graceful fallback to direct file deletion when unavailable or older.
+ * Prefers `agy conversations clean --yes -- <id>` on `agy >= 1.5.19` after
+ * verifying via dry-run that no unverified subagents would be cascade-deleted.
+ * Falls back to direct file deletion ONLY when `agy` is unavailable, older
+ * than `1.5.19`, or would cascade beyond the verified ownership set (never on
+ * operational errors like a locked DB or timeout).
  */
 export const removeAntigravitySessionFiles = async ({
   sessionId,
@@ -922,13 +1131,63 @@ export const removeAntigravitySessionFiles = async ({
 
   const measuredBefore = measureSafeManagedTargets(realCliHome, sessionId);
   if (shouldUseConversationsCli({ realCliHome, useCli, execFile })) {
+    const preview = await cleanAntigravityConversations({
+      dryRun: true,
+      ids: [sessionId],
+      timeoutMs,
+      execFile,
+      command,
+    }).catch((error) => ({
+      ok: false,
+      reason: 'error',
+      error: error instanceof Error ? error.message : String(error),
+    }));
+
+    if (!preview?.ok) {
+      if (!isCliUnavailableOrUnsupported(preview)) {
+        return {
+          removed: false,
+          bytesFreed: 0,
+          method: 'cli',
+          error: preview?.error || 'Antigravity CLI cleanup preview failed',
+        };
+      }
+      const fallback = unlinkSafeManagedTargets(realCliHome, sessionId);
+      return { ...fallback, method: 'fallback' };
+    }
+
+    const allowedIds = new Set([sessionId]);
+    const cascadeSafe = await verifyDryRunMatchesAllowed({
+      preview,
+      allowedIds,
+      verifyExtraId: async (extraId) => {
+        const extraWorkspaces = await readSessionWorkspacePaths(realCliHome, extraId);
+        return (
+          extraWorkspaces.length > 0 &&
+          extraWorkspaces.every((wsPath) => samePath(wsPath, cwd))
+        );
+      },
+    });
+
+    if (!cascadeSafe) {
+      // Unverified subagent(s) would be cascade-deleted by `agy conversations clean`;
+      // delete ONLY the verified session files directly instead.
+      const fallback = unlinkSafeManagedTargets(realCliHome, sessionId);
+      return { ...fallback, method: 'fallback' };
+    }
+
     const cliResult = await cleanAntigravityConversations({
       dryRun: false,
       ids: [sessionId],
       timeoutMs,
       execFile,
       command,
-    }).catch(() => ({ ok: false }));
+    }).catch((error) => ({
+      ok: false,
+      reason: 'error',
+      error: error instanceof Error ? error.message : String(error),
+    }));
+
     if (cliResult?.ok) {
       let leftoversFreed = 0;
       if (execFile === execFileAsync) {
@@ -939,6 +1198,15 @@ export const removeAntigravitySessionFiles = async ({
         removed: true,
         bytesFreed: Math.max(measuredBefore, cliResult.totalBytes ?? 0, leftoversFreed),
         method: 'cli',
+      };
+    }
+
+    if (!isCliUnavailableOrUnsupported(cliResult)) {
+      return {
+        removed: false,
+        bytesFreed: 0,
+        method: 'cli',
+        error: cliResult?.error || 'Antigravity CLI cleanup failed',
       };
     }
   }
@@ -1059,26 +1327,82 @@ export const sweepOrphanAntigravityTempSessions = async ({
 
   if (shouldUseConversationsCli({ realCliHome, useCli, execFile })) {
     const ids = orphanCandidates.map((item) => item.sessionId);
-    const cliResult = await cleanAntigravityConversations({
-      dryRun: false,
+    const preview = await cleanAntigravityConversations({
+      dryRun: true,
       ids,
       timeoutMs,
       execFile,
       command,
-    }).catch(() => ({ ok: false }));
-    if (cliResult?.ok) {
-      for (const candidate of orphanCandidates) {
-        if (execFile === execFileAsync) {
-          unlinkSafeManagedTargets(realCliHome, candidate.sessionId);
-        }
-        removed.push(candidate.sessionId);
-        bytesFreed += candidate.measuredBytes;
+    }).catch((error) => ({
+      ok: false,
+      reason: 'error',
+      error: error instanceof Error ? error.message : String(error),
+    }));
+
+    if (!preview?.ok) {
+      if (!isCliUnavailableOrUnsupported(preview)) {
+        return {
+          removed: [],
+          bytesFreed: 0,
+          method: 'cli',
+          error: preview?.error || 'Antigravity CLI cleanup preview failed',
+        };
       }
-      return {
-        removed,
-        bytesFreed: Math.max(bytesFreed, cliResult.totalBytes ?? 0),
-        method: 'cli',
-      };
+    } else {
+      const allowedIds = new Set(ids);
+      const cascadeSafe = await verifyDryRunMatchesAllowed({
+        preview,
+        allowedIds,
+        verifyExtraId: async (extraId) => {
+          if (excluded.has(extraId)) return false;
+          const extraWorkspaces = await readSessionWorkspacePaths(realCliHome, extraId);
+          return (
+            extraWorkspaces.length > 0 &&
+            extraWorkspaces.every(
+              (wsPath) =>
+                isInsideTempDir(wsPath, prefixes) &&
+                hasOwnedTempBasename(wsPath, ownedPrefixes) &&
+                !pathExistsOnDisk(wsPath)
+            )
+          );
+        },
+      });
+
+      if (cascadeSafe) {
+        const cliResult = await cleanAntigravityConversations({
+          dryRun: false,
+          ids,
+          timeoutMs,
+          execFile,
+          command,
+        }).catch((error) => ({
+          ok: false,
+          reason: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        }));
+        if (cliResult?.ok) {
+          for (const candidate of orphanCandidates) {
+            if (execFile === execFileAsync) {
+              unlinkSafeManagedTargets(realCliHome, candidate.sessionId);
+            }
+            removed.push(candidate.sessionId);
+            bytesFreed += candidate.measuredBytes;
+          }
+          return {
+            removed,
+            bytesFreed: Math.max(bytesFreed, cliResult.totalBytes ?? 0),
+            method: 'cli',
+          };
+        }
+        if (!isCliUnavailableOrUnsupported(cliResult)) {
+          return {
+            removed: [],
+            bytesFreed: 0,
+            method: 'cli',
+            error: cliResult?.error || 'Antigravity CLI cleanup failed',
+          };
+        }
+      }
     }
   }
 

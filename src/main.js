@@ -85,7 +85,7 @@ import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveA
 import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import {
-  cleanAntigravityConversations,
+  createAntigravityCleanupController,
   listAntigravityConversations,
   sweepOrphanAntigravityTempSessions,
 } from './main/antigravity-session-files.js';
@@ -2328,7 +2328,13 @@ ipcMain.handle('storage:loadThreadsBatch', async (_event, input) => {
 // so no single response carries the whole history.
 ipcMain.handle('sessionImport:scan', async (_event, input) => {
   try {
-    return { ok: true, ...(await scanImportableSessions({ excludeSessionIds: input?.excludeSessionIds })) };
+    return {
+      ok: true,
+      ...(await scanImportableSessions({
+        excludeSessionIds: input?.excludeSessionIds,
+        clientVersion: app.getVersion?.() ?? '0.0.0',
+      })),
+    };
   } catch (error) {
     console.error('sessionImport:scan error', error);
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -10321,6 +10327,9 @@ ipcMain.handle('usage:liveLimits', async (_event, input) => {
 });
 
 // Antigravity conversation storage & cleanup (`agy conversations list` / `clean`).
+// Destructive deletes are bound to a short-lived preview token generated on dry-run.
+const antigravityCleanupController = createAntigravityCleanupController();
+
 ipcMain.handle('antigravity:listConversations', async (_event, input) => {
   try {
     return await listAntigravityConversations({
@@ -10334,13 +10343,7 @@ ipcMain.handle('antigravity:listConversations', async (_event, input) => {
 
 ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
   try {
-    return await cleanAntigravityConversations({
-      dryRun: input?.dryRun !== false,
-      olderThan: input?.olderThan,
-      keepRecent: input?.keepRecent,
-      minSize: input?.minSize,
-      ids: Array.isArray(input?.ids) ? input.ids : undefined,
-    });
+    return await antigravityCleanupController.handleClean(input);
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }

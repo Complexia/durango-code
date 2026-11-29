@@ -8,6 +8,7 @@ import {
   buildConversationsCleanArgs,
   buildConversationsListArgs,
   cleanAntigravityConversations,
+  createAntigravityCleanupController,
   isAntigravityVersionAtLeast,
   listAntigravityConversations,
   parseConversationsCleanOutput,
@@ -16,6 +17,12 @@ import {
   removeAntigravitySessionFiles,
   sweepOrphanAntigravityTempSessions,
 } from '../src/main/antigravity-session-files.js';
+
+// 100% synthetic fixture IDs (never real local conversation IDs or titles).
+const ID_ALPHA = '11111111-1111-4111-8111-111111111111';
+const ID_SUB_1 = '22222222-2222-4222-8222-222222222222';
+const ID_SUB_2 = '33333333-3333-4333-8333-333333333333';
+const ID_BETA = '44444444-4444-4444-8444-444444444444';
 
 // --- Version & byte parsing --------------------------------------------------
 assert.equal(isAntigravityVersionAtLeast('1.5.19'), true);
@@ -29,7 +36,7 @@ assert.equal(isAntigravityVersionAtLeast(null), false);
 assert.equal(parseHumanBytes('0 B'), 0);
 assert.equal(parseHumanBytes('512 B'), 512);
 assert.equal(parseHumanBytes('992.0 KB'), Math.round(992 * 1024));
-assert.equal(parseHumanBytes('47.5 MB'), Math.round(47.5 * 1024 * 1024));
+assert.equal(parseHumanBytes('42.5 MB'), Math.round(42.5 * 1024 * 1024));
 assert.equal(parseHumanBytes('1.5 GB'), Math.round(1.5 * 1024 ** 3));
 assert.equal(parseHumanBytes('nonsense'), 0);
 
@@ -55,14 +62,15 @@ assert.deepEqual(
   ['conversations', 'clean', '--yes', '--keep-recent', '10', '--min-size', '50MB']
 );
 assert.deepEqual(
-  buildConversationsCleanArgs({ dryRun: false, ids: ['27a45999-4dd3-4ace-a5bc-a2e4fa69b04b'] }),
-  ['conversations', 'clean', '--yes', '--', '27a45999-4dd3-4ace-a5bc-a2e4fa69b04b']
+  buildConversationsCleanArgs({ dryRun: false, ids: [ID_ALPHA] }),
+  ['conversations', 'clean', '--yes', '--', ID_ALPHA]
 );
 // Default is dry-run even when dryRun omitted.
 assert.equal(buildConversationsCleanArgs({ olderThan: '7d' })[2], '--dry-run');
-// Refuses empty filters (prevents accidental wipe-all).
+// Refuses empty filters & malformed ids types (prevents accidental wipe-all).
 assert.throws(() => buildConversationsCleanArgs({ dryRun: false }), /at least one filter/);
 assert.throws(() => buildConversationsCleanArgs({ dryRun: false, keepRecent: 5 }), /at least one filter/);
+assert.throws(() => buildConversationsCleanArgs({ dryRun: true, olderThan: '30d', ids: ID_ALPHA }), /Invalid ids/);
 // Rejects flag injection & invalid durations/sizes/ids.
 assert.throws(() => buildConversationsCleanArgs({ ids: ['--yes'] }), /Invalid conversation id/);
 assert.throws(() => buildConversationsCleanArgs({ ids: ['-f'] }), /Invalid conversation id/);
@@ -71,27 +79,27 @@ assert.throws(() => buildConversationsCleanArgs({ ids: ['id with space'] }), /In
 assert.throws(() => buildConversationsCleanArgs({ olderThan: '30d && whoami' }), /Invalid olderThan/);
 assert.throws(() => buildConversationsCleanArgs({ minSize: '50MB;id' }), /Invalid minSize/);
 
-// --- Output parsers (exact agy 1.5.19 formats) -------------------------------
-const sampleListStdout = `Saved conversations: 93 (total 538.0 MB)
+// --- Output parsers (exact agy 1.5.19 formats with synthetic fixtures) -------
+const sampleListStdout = `Saved conversations: 12 (total 128.0 MB)
 
-ID                                    SIZE     MODIFIED          STATUS  TITLE
-27a45999-4dd3-4ace-a5bc-a2e4fa69b04b  47.5 MB  2026-11-28 00:22  idle    FutureMail Agent Channel Implementation
-6ec66cb2-f4fa-4076-8edf-cb991d5d90a0  992.0 KB  2026-11-28 18:10  idle    Bot Request Resolution Feedback UX
+ID                                    SIZE      MODIFIED          STATUS  TITLE
+${ID_ALPHA}  42.5 MB   2026-10-12 09:15  idle    Sample conversation alpha
+${ID_BETA}  992.0 KB  2026-10-12 14:30  idle    Sample conversation beta
 
-Showing 2 of 93 conversations (use --limit 0 to show all).
+Showing 2 of 12 conversations (use --limit 0 to show all).
 `;
 const parsedList = parseConversationsListOutput(sampleListStdout);
-assert.equal(parsedList.totalCount, 93);
-assert.equal(parsedList.totalSizeLabel, '538.0 MB');
-assert.equal(parsedList.totalBytes, Math.round(538.0 * 1024 * 1024));
+assert.equal(parsedList.totalCount, 12);
+assert.equal(parsedList.totalSizeLabel, '128.0 MB');
+assert.equal(parsedList.totalBytes, Math.round(128.0 * 1024 * 1024));
 assert.equal(parsedList.conversations.length, 2);
 assert.deepEqual(parsedList.conversations[0], {
-  id: '27a45999-4dd3-4ace-a5bc-a2e4fa69b04b',
-  sizeLabel: '47.5 MB',
-  sizeBytes: Math.round(47.5 * 1024 * 1024),
-  modifiedAt: '2026-11-28 00:22',
+  id: ID_ALPHA,
+  sizeLabel: '42.5 MB',
+  sizeBytes: Math.round(42.5 * 1024 * 1024),
+  modifiedAt: '2026-10-12 09:15',
   status: 'idle',
-  title: 'FutureMail Agent Channel Implementation',
+  title: 'Sample conversation alpha',
 });
 assert.equal(parsedList.conversations[1].sizeBytes, Math.round(992 * 1024));
 
@@ -99,13 +107,18 @@ const emptyList = parseConversationsListOutput('No saved conversations.\n');
 assert.equal(emptyList.totalCount, 0);
 assert.equal(emptyList.totalBytes, 0);
 assert.deepEqual(emptyList.conversations, []);
+assert.throws(
+  () => parseConversationsListOutput('unexpected banner output\n'),
+  /Unrecognized output/,
+  'unrecognized list output fails instead of returning 0'
+);
 
-const sampleCleanDryRunStdout = `Matched 2 main conversation(s) and 2 subagent(s) to delete (80.5 MB on disk):
+const sampleCleanDryRunStdout = `Matched 2 main conversation(s) and 2 subagent(s) to delete (75.0 MB on disk):
   ID                                       SIZE     MODIFIED    ROLE      TITLE
-  27a45999-4dd3-4ace-a5bc-a2e4fa69b04b     47.5 MB  2026-11-28  main      FutureMail Agent Channel Implementation (56.1 MB with subagents)
-  ├─ c09770b0-3a2e-4612-8d2c-05f0deb774a3  6.3 MB   2026-11-27  subagent  (untitled)
-  └─ 8ede8988-c607-4bbd-a9a2-41ab447b5740  2.3 MB   2026-11-28  subagent  (untitled)
-  6ec66cb2-f4fa-4076-8edf-cb991d5d90a0     24.4 MB  2026-11-28  main      Bot Request Resolution Feedback UX
+  ${ID_ALPHA}     42.5 MB  2026-10-12  main      Sample conversation alpha (51.0 MB with subagents)
+  ├─ ${ID_SUB_1}  6.0 MB   2026-10-11  subagent  (untitled)
+  └─ ${ID_SUB_2}  2.5 MB   2026-10-12  subagent  (untitled)
+  ${ID_BETA}     24.0 MB  2026-10-12  main      Sample conversation beta
 
 Dry run only; no changes made.
 `;
@@ -114,22 +127,41 @@ assert.equal(parsedClean.dryRun, true);
 assert.equal(parsedClean.matchedMain, 2);
 assert.equal(parsedClean.matchedSubagents, 2);
 assert.equal(parsedClean.totalMatched, 4);
-assert.equal(parsedClean.totalSizeLabel, '80.5 MB');
+assert.equal(parsedClean.totalSizeLabel, '75.0 MB');
 assert.equal(parsedClean.items.length, 4);
 assert.equal(parsedClean.items[0].role, 'main');
 assert.equal(parsedClean.items[0].parentId, null);
 assert.equal(parsedClean.items[1].role, 'subagent');
-assert.equal(parsedClean.items[1].id, 'c09770b0-3a2e-4612-8d2c-05f0deb774a3');
-assert.equal(parsedClean.items[1].parentId, '27a45999-4dd3-4ace-a5bc-a2e4fa69b04b');
-assert.equal(parsedClean.items[2].parentId, '27a45999-4dd3-4ace-a5bc-a2e4fa69b04b');
+assert.equal(parsedClean.items[1].id, ID_SUB_1);
+assert.equal(parsedClean.items[1].parentId, ID_ALPHA);
+assert.equal(parsedClean.items[2].parentId, ID_ALPHA);
 assert.equal(parsedClean.items[3].role, 'main');
 assert.equal(parsedClean.items[3].parentId, null);
+
+// Single-child / subagent-only reconciliation.
+const singleSubagentClean = parseConversationsCleanOutput(
+  `Matched 1 conversation(s) to delete (6.0 MB on disk):
+  ID                                       SIZE    MODIFIED    ROLE      TITLE
+  ${ID_SUB_1}  6.0 MB  2026-10-11  subagent  (untitled)
+
+Dry run only; no changes made.
+`,
+  { dryRun: true }
+);
+assert.equal(singleSubagentClean.matchedMain, 0, 'reconciles single subagent row as 0 main');
+assert.equal(singleSubagentClean.matchedSubagents, 1, 'reconciles single subagent row as 1 subagent');
+assert.equal(singleSubagentClean.totalMatched, 1);
 
 const noMatchClean = parseConversationsCleanOutput('No conversations matched.\n', { dryRun: true });
 assert.equal(noMatchClean.totalMatched, 0);
 assert.equal(noMatchClean.items.length, 0);
+assert.throws(
+  () => parseConversationsCleanOutput('some unexpected warning text\n', { dryRun: true }),
+  /Unrecognized output/,
+  'unrecognized clean output fails instead of returning 0'
+);
 
-// --- CLI wrappers (mocked execFile: supported, older version, error) ---------
+// --- CLI wrappers (mocked execFile: supported, older version, parse error) ---
 const calls = [];
 const mockExecOk = async (cmd, args) => {
   calls.push({ cmd, args });
@@ -141,7 +173,7 @@ const mockExecOk = async (cmd, args) => {
 
 const listRes = await listAntigravityConversations({ limit: 5, sort: 'age', execFile: mockExecOk, command: '/usr/bin/agy' });
 assert.equal(listRes.ok, true);
-assert.equal(listRes.totalCount, 93);
+assert.equal(listRes.totalCount, 12);
 assert.deepEqual(calls.at(-1).args, ['conversations', 'list', '--limit', '5', '--sort', 'age']);
 
 const cleanRes = await cleanAntigravityConversations({
@@ -163,6 +195,14 @@ assert.deepEqual(calls.at(-1).args, [
   '20',
 ]);
 
+const parseErrRes = await listAntigravityConversations({
+  execFile: async (_cmd, args) =>
+    args[0] === '--version' ? { stdout: '1.5.19\n', stderr: '' } : { stdout: 'garbled output\n', stderr: '' },
+  command: '/usr/bin/agy',
+});
+assert.equal(parseErrRes.ok, false);
+assert.equal(parseErrRes.reason, 'parse-error');
+
 const mockExecOld = async (_cmd, args) => {
   if (args[0] === '--version') return { stdout: '1.5.18\n', stderr: '' };
   throw new Error('should not invoke conversations on < 1.5.19');
@@ -171,6 +211,121 @@ const oldRes = await listAntigravityConversations({ execFile: mockExecOld, comma
 assert.equal(oldRes.ok, false);
 assert.equal(oldRes.reason, 'unsupported-version');
 assert.equal(oldRes.version, '1.5.18');
+
+// --- Preview-token bound cleanup controller (Settings IPC safety) ------------
+{
+  let nowMs = 1_000_000;
+  const controllerCalls = [];
+  let extraVerifyItem = null;
+  const controller = createAntigravityCleanupController({
+    nowFn: () => nowMs,
+    previewTtlMs: 60_000,
+    cleanFn: async (opts) => {
+      controllerCalls.push(opts);
+      const baseItems = [
+        { id: ID_ALPHA, sizeLabel: '42.5 MB', sizeBytes: 42, modifiedAt: '2026-10-12', role: 'main', parentId: null, title: 'Sample conversation alpha' },
+        { id: ID_SUB_1, sizeLabel: '6.0 MB', sizeBytes: 6, modifiedAt: '2026-10-11', role: 'subagent', parentId: ID_ALPHA, title: '(untitled)' },
+      ];
+      if (opts.dryRun && extraVerifyItem) {
+        return {
+          ok: true,
+          supported: true,
+          version: '1.5.19',
+          dryRun: true,
+          matchedMain: 1,
+          matchedSubagents: 2,
+          totalMatched: 3,
+          totalBytes: 50,
+          totalSizeLabel: '50.0 MB',
+          items: [...baseItems, extraVerifyItem],
+        };
+      }
+      return {
+        ok: true,
+        supported: true,
+        version: '1.5.19',
+        dryRun: Boolean(opts.dryRun),
+        matchedMain: 1,
+        matchedSubagents: 1,
+        totalMatched: 2,
+        totalBytes: 48,
+        totalSizeLabel: '48.5 MB',
+        items: baseItems,
+      };
+    },
+  });
+
+  // Malformed ids rejected strictly instead of silently dropped.
+  const badIds = await controller.handleClean({ dryRun: true, olderThan: '30d', ids: 'not-an-array' });
+  assert.equal(badIds.ok, false);
+  assert.equal(badIds.reason, 'invalid-args');
+
+  // Destructive delete without preview token is refused.
+  const noToken = await controller.handleClean({ dryRun: false, olderThan: '30d', keepRecent: 20 });
+  assert.equal(noToken.ok, false);
+  assert.equal(noToken.reason, 'preview-expired');
+
+  // Dry-run mints token; confirmed delete uses ONLY exact main IDs, never age/size filters.
+  const preview = await controller.handleClean({ dryRun: true, olderThan: '30d', keepRecent: 20 });
+  assert.equal(preview.ok, true);
+  assert.ok(typeof preview.previewToken === 'string' && preview.previewToken.length > 0);
+  controllerCalls.length = 0;
+
+  const deleted = await controller.handleClean({
+    dryRun: false,
+    previewToken: preview.previewToken,
+    olderThan: '1d', // must be ignored!
+  });
+  assert.equal(deleted.ok, true);
+  assert.deepEqual(controllerCalls[0], { dryRun: true, ids: [ID_ALPHA] }, 're-verifies exact previewed IDs');
+  assert.deepEqual(controllerCalls[1], { dryRun: false, ids: [ID_ALPHA] }, 'deletes exact previewed IDs only');
+
+  // Token cannot be replayed.
+  const replay = await controller.handleClean({ dryRun: false, previewToken: preview.previewToken });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, 'preview-expired');
+
+  // Expired token is rejected.
+  const preview2 = await controller.handleClean({ dryRun: true, olderThan: '30d' });
+  nowMs += 60_001;
+  const expired = await controller.handleClean({ dryRun: false, previewToken: preview2.previewToken });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.reason, 'preview-expired');
+
+  // If cascade set grows after preview, delete aborts with preview-stale.
+  const preview3 = await controller.handleClean({ dryRun: true, olderThan: '30d' });
+  extraVerifyItem = {
+    id: ID_SUB_2,
+    sizeLabel: '2.5 MB',
+    sizeBytes: 2,
+    modifiedAt: '2026-10-12',
+    role: 'subagent',
+    parentId: ID_ALPHA,
+    title: '(untitled)',
+  };
+  const stale = await controller.handleClean({ dryRun: false, previewToken: preview3.previewToken });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.reason, 'preview-stale');
+
+  // Abbreviated IDs in preview output refuse to mint a destructive token.
+  const abbrevController = createAntigravityCleanupController({
+    cleanFn: async () => ({
+      ok: true,
+      supported: true,
+      version: '1.5.19',
+      dryRun: true,
+      matchedMain: 1,
+      matchedSubagents: 0,
+      totalMatched: 1,
+      totalBytes: 10,
+      totalSizeLabel: '10 B',
+      items: [{ id: '11111111…', sizeLabel: '10 B', sizeBytes: 10, modifiedAt: '2026-10-12', role: 'main', parentId: null, title: 'x' }],
+    }),
+  });
+  const abbrevRes = await abbrevController.handleClean({ dryRun: true, olderThan: '30d' });
+  assert.equal(abbrevRes.ok, false);
+  assert.equal(abbrevRes.reason, 'parse-error');
+}
 
 // --- removeAntigravitySessionFiles & sweepOrphanAntigravityTempSessions ------
 const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sess-files-test-')));
@@ -192,6 +347,13 @@ try {
   const spyExec = async (_cmd, args) => {
     cliInvocations.push(args);
     if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    if (args.includes('--dry-run')) {
+      const targetId = args.at(-1);
+      return {
+        stdout: `Matched 1 main conversation(s) to delete (1.0 KB on disk):\n  ID  SIZE  MODIFIED  ROLE  TITLE\n  ${targetId}  1.0 KB  2026-10-12  main  Temp\nDry run only; no changes made.\n`,
+        stderr: '',
+      };
+    }
     return { stdout: 'Deleted 1 main conversation(s) (1.0 KB freed)\n', stderr: '' };
   };
   const wrongWs = await removeAntigravitySessionFiles({
@@ -204,7 +366,7 @@ try {
   assert.equal(wrongWs.removed, false);
   assert.equal(cliInvocations.length, 0, 'never invokes CLI if workspace verification fails');
 
-  // 2. Verified workspace prefers `agy conversations clean --yes -- <id>` on >= 1.5.19.
+  // 2. Verified workspace runs dry-run first, then `agy conversations clean --yes -- <id>` on >= 1.5.19.
   const cliRemove = await removeAntigravitySessionFiles({
     sessionId: 'sess-cli-1',
     cwd: wsA,
@@ -214,11 +376,73 @@ try {
   });
   assert.equal(cliRemove.removed, true);
   assert.equal(cliRemove.method, 'cli');
-  assert.deepEqual(cliInvocations.at(-1), ['conversations', 'clean', '--yes', '--', 'sess-cli-1']);
+  const removeCleanCalls = cliInvocations.filter((args) => args[0] === 'conversations');
+  assert.deepEqual(removeCleanCalls, [
+    ['conversations', 'clean', '--dry-run', '--', 'sess-cli-1'],
+    ['conversations', 'clean', '--yes', '--', 'sess-cli-1'],
+  ]);
 
-  // 3. Falls back to direct symlink-safe file deletion when `agy` is older or fails.
-  const fallbackOld = await removeAntigravitySessionFiles({
+  // 3. Operational error (e.g. locked DB) does NOT fall back to unlinking files behind live DB.
+  const mockExecLocked = async (_cmd, args) => {
+    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    const err = new Error('SQLITE_BUSY');
+    err.stderr = 'database is locked';
+    throw err;
+  };
+  const lockedRemove = await removeAntigravitySessionFiles({
     sessionId: 'sess-cli-1',
+    cwd: wsA,
+    cliHome,
+    execFile: mockExecLocked,
+    command: '/usr/bin/agy',
+  });
+  assert.equal(lockedRemove.removed, false, 'does not unlink files after operational CLI error');
+  assert.equal(lockedRemove.method, 'cli');
+  assert.equal(fs.existsSync(path.join(convDir, 'sess-cli-1.db')), true, 'preserves .db on locked-DB error');
+
+  // 4. Dry-run showing an unverified subagent cascade refuses `--yes` and falls back to deleting ONLY verified session.
+  const unverifiedSubId = 'unverified-sub-1';
+  fs.writeFileSync(path.join(convDir, `${unverifiedSubId}.db`), 'other-db');
+  fs.writeFileSync(
+    path.join(convDir, `${unverifiedSubId}.meta`),
+    JSON.stringify({ workspaces: [path.join(tmpRoot, 'other-ws')] })
+  );
+  const cascadeCalls = [];
+  const mockCascadeExec = async (_cmd, args) => {
+    cascadeCalls.push(args);
+    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    return {
+      stdout: `Matched 1 main conversation(s) and 1 subagent(s) to delete (2.0 KB on disk):
+  ID  SIZE  MODIFIED  ROLE  TITLE
+  sess-cli-1  1.0 KB  2026-10-12  main  Temp
+  └─ ${unverifiedSubId}  1.0 KB  2026-10-12  subagent  (untitled)
+Dry run only; no changes made.
+`,
+      stderr: '',
+    };
+  };
+  const cascadeRes = await removeAntigravitySessionFiles({
+    sessionId: 'sess-cli-1',
+    cwd: wsA,
+    cliHome,
+    execFile: mockCascadeExec,
+    command: '/usr/bin/agy',
+  });
+  assert.equal(cascadeRes.removed, true);
+  assert.equal(cascadeRes.method, 'fallback', 'falls back to verified-only removal when CLI would cascade to unverified child');
+  assert.equal(
+    cascadeCalls.some((args) => args.includes('--yes')),
+    false,
+    'never invokes --yes when unverified child would be cascaded'
+  );
+  assert.equal(fs.existsSync(path.join(convDir, 'sess-cli-1.db')), false, 'removes verified session');
+  assert.equal(fs.existsSync(path.join(convDir, `${unverifiedSubId}.db`)), true, 'preserves unverified child session');
+
+  // 5. Falls back to direct symlink-safe file deletion when `agy` is older (< 1.5.19).
+  fs.writeFileSync(path.join(convDir, 'sess-old-1.db'), 'db-bytes');
+  fs.writeFileSync(path.join(convDir, 'sess-old-1.meta'), JSON.stringify({ workspaces: [wsA] }));
+  const fallbackOld = await removeAntigravitySessionFiles({
+    sessionId: 'sess-old-1',
     cwd: wsA,
     cliHome,
     execFile: mockExecOld,
@@ -226,41 +450,68 @@ try {
   });
   assert.equal(fallbackOld.removed, true);
   assert.equal(fallbackOld.method, 'fallback');
-  assert.equal(fs.existsSync(path.join(convDir, 'sess-cli-1.db')), false, 'fallback removed .db');
-  assert.equal(fs.existsSync(brainDir), false, 'fallback removed brain/<id>');
+  assert.equal(fs.existsSync(path.join(convDir, 'sess-old-1.db')), false, 'fallback removed .db');
 
-  // 4. Orphan temp sweep prefers CLI batch on >= 1.5.19 and falls back on CLI failure.
+  // 6. Orphan temp sweep: CLI on >= 1.5.19, no destructive unlink on operational error, respects excluded subagents.
   const ownedGone = path.join(os.tmpdir(), `durango-agy-models-gone-${Date.now()}`);
   const userGone = path.join(os.tmpdir(), `random-user-tmp-${Date.now()}`);
   fs.writeFileSync(path.join(convDir, 'orphan-1.db'), 'x');
   fs.writeFileSync(path.join(convDir, 'orphan-1.meta'), JSON.stringify({ workspaces: [ownedGone] }));
+  fs.writeFileSync(path.join(convDir, 'orphan-excl-sub.db'), 'x');
+  fs.writeFileSync(path.join(convDir, 'orphan-excl-sub.meta'), JSON.stringify({ workspaces: [ownedGone] }));
   fs.writeFileSync(path.join(convDir, 'user-1.db'), 'x');
   fs.writeFileSync(path.join(convDir, 'user-1.meta'), JSON.stringify({ workspaces: [userGone] }));
 
   cliInvocations.length = 0;
   const sweepCli = await sweepOrphanAntigravityTempSessions({
     cliHome,
+    excludeSessionIds: ['orphan-excl-sub'],
     execFile: spyExec,
     command: '/usr/bin/agy',
   });
   assert.deepEqual(sweepCli.removed, ['orphan-1']);
   assert.equal(sweepCli.method, 'cli');
-  assert.deepEqual(cliInvocations.at(-1), ['conversations', 'clean', '--yes', '--', 'orphan-1']);
+  const sweepCleanCalls = cliInvocations.filter((args) => args[0] === 'conversations');
+  assert.deepEqual(sweepCleanCalls, [
+    ['conversations', 'clean', '--dry-run', '--', 'orphan-1'],
+    ['conversations', 'clean', '--yes', '--', 'orphan-1'],
+  ]);
 
-  const mockExecFail = async (_cmd, args) => {
-    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
-    const err = new Error('boom');
-    err.stderr = 'database locked';
-    throw err;
-  };
-  const sweepFallback = await sweepOrphanAntigravityTempSessions({
+  // Operational failure during sweep does NOT unlink files behind live DB.
+  const sweepLocked = await sweepOrphanAntigravityTempSessions({
     cliHome,
-    execFile: mockExecFail,
+    excludeSessionIds: ['orphan-excl-sub'],
+    execFile: mockExecLocked,
     command: '/usr/bin/agy',
   });
-  assert.deepEqual(sweepFallback.removed, ['orphan-1']);
-  assert.equal(sweepFallback.method, 'fallback');
+  assert.deepEqual(sweepLocked.removed, [], 'does not fall back to unlink on locked DB error');
+  assert.equal(fs.existsSync(path.join(convDir, 'orphan-1.db')), true);
+
+  // If CLI dry-run would cascade into an explicitly excluded subagent, sweep falls back to verified-only removal.
+  const exclCascadeCalls = [];
+  const sweepExcludedCascade = await sweepOrphanAntigravityTempSessions({
+    cliHome,
+    excludeSessionIds: ['orphan-excl-sub'],
+    execFile: async (_cmd, args) => {
+      exclCascadeCalls.push(args);
+      if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+      return {
+        stdout: `Matched 1 main conversation(s) and 1 subagent(s) to delete (2.0 KB on disk):
+  ID  SIZE  MODIFIED  ROLE  TITLE
+  orphan-1  1.0 KB  2026-10-12  main  Temp
+  └─ orphan-excl-sub  1.0 KB  2026-10-12  subagent  (untitled)
+Dry run only; no changes made.
+`,
+        stderr: '',
+      };
+    },
+    command: '/usr/bin/agy',
+  });
+  assert.deepEqual(sweepExcludedCascade.removed, ['orphan-1']);
+  assert.equal(sweepExcludedCascade.method, 'fallback');
+  assert.equal(exclCascadeCalls.some((a) => a.includes('--yes')), false);
   assert.equal(fs.existsSync(path.join(convDir, 'orphan-1.db')), false);
+  assert.equal(fs.existsSync(path.join(convDir, 'orphan-excl-sub.db')), true, 'preserves excluded subagent');
   assert.equal(fs.existsSync(path.join(convDir, 'user-1.db')), true, 'preserves non-Durango temp sessions');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

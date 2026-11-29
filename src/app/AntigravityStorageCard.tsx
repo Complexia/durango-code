@@ -97,10 +97,16 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   const handleDeleteConfirmed = async () => {
     const cleanFn = window.orion?.cleanAntigravityConversations;
     if (!cleanFn || !preview || preview.totalMatched === 0) return;
+    if (!preview.previewToken) {
+      setPreview(null);
+      setConfirming(false);
+      setPreviewError('Cleanup preview expired. Preview cleanup again before deleting.');
+      return;
+    }
     setDeleting(true);
     setPreviewError(null);
     try {
-      const result = await cleanFn({ dryRun: false, ...selectedPreset.params });
+      const result = await cleanFn({ dryRun: false, previewToken: preview.previewToken });
       if (result.ok) {
         toast.success('Antigravity storage cleaned', {
           description: `Deleted ${plural(result.matchedMain, 'conversation')}${
@@ -112,6 +118,9 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
         await refresh();
         onCleaned?.();
       } else {
+        if (result.reason === 'preview-expired' || result.reason === 'preview-stale') {
+          setPreview(null);
+        }
         setPreviewError(result.error || 'Cleanup failed.');
         setConfirming(false);
       }

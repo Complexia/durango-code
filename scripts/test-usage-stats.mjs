@@ -282,11 +282,90 @@ try {
   assert.equal(afterDelete.tokens.output, 100 + 60 + 55);
   const prunedCacheDisk = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
   assert.equal(prunedCacheDisk.antigravity.sessions[agyChild2], undefined, 'deleted session pruned from persisted index');
+
+  // 5b. Same-size rewrite with a trailing partial line (offset < size): re-parsed cleanly.
+  const agyPartialId = 'agy-partial-1';
+  const agyPartialTranscript = path.join(roots.antigravity, agyPartialId, '.system_generated', 'logs', 'transcript.jsonl');
+  await fs.mkdir(path.dirname(agyPartialTranscript), { recursive: true });
+  const partialBase =
+    jsonl([{ step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(1.5), model: 'gemini-3.8-flash-low', input_tokens: 111, cache_read_tokens: 100, output_tokens: 11 }]) +
+    '{"partial":';
+  await fs.writeFile(agyPartialTranscript, partialBase);
+  await cachedStore.scan({ force: true });
+  const partialEntry = cachedStore.entries().get(agyPartialTranscript);
+  assert.ok(partialEntry.offset < partialEntry.size, 'trailing partial line leaves offset < size');
+  assert.equal(partialEntry.records[0][2], 111);
+
+  openedPaths.length = 0;
+  const sameSizeRewrite =
+    jsonl([{ step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(1.5), model: 'gemini-3.8-flash-low', input_tokens: 222, cache_read_tokens: 100, output_tokens: 22 }]) +
+    '{"partial":';
+  assert.equal(Buffer.byteLength(sameSizeRewrite), Buffer.byteLength(partialBase));
+  await fs.writeFile(agyPartialTranscript, sameSizeRewrite);
+  const rewriteTime = new Date(Date.now() + 20_000);
+  await fs.utimes(agyPartialTranscript, rewriteTime, rewriteTime);
+  await cachedStore.scan({ force: true });
+  assert.deepEqual(openedPaths, [agyPartialTranscript], 'same-size rewrite with trailing partial line re-parses from 0');
+  assert.equal(cachedStore.entries().get(agyPartialTranscript).records[0][2], 222);
+
+  // Clean up temporary partial-line session so subsequent totals stay clean.
+  await fs.rm(path.join(roots.antigravity, agyPartialId), { recursive: true, force: true });
+  await cachedStore.scan({ force: true });
+
+  // 5c. Reconcile Antigravity parentSessionId removal on cache hit without re-reading transcript.
+  openedPaths.length = 0;
+  await fs.rm(path.join(subagentsDir, `${agyChild}.json`), { force: true });
+  const subRemoveTime = new Date(Date.now() + 30_000);
+  await fs.utimes(subagentsDir, subRemoveTime, subRemoveTime);
+  await cachedStore.scan({ force: true });
+  assert.equal(openedPaths.length, 0, 'reconciling removed subagent link does not re-read transcript');
+  assert.equal(cachedStore.entries().get(agyChildTranscript).parentSessionId, null, 'clears removed parentSessionId on cache hit');
+  // Re-add subagent link so later assertions see original attribution.
+  await fs.writeFile(path.join(subagentsDir, `${agyChild}.json`), JSON.stringify({ state: 'SUBAGENT_STATE_DONE' }));
+  const subRestoreTime = new Date(Date.now() + 35_000);
+  await fs.utimes(subagentsDir, subRestoreTime, subRestoreTime);
+  await cachedStore.scan({ force: true });
+  assert.equal(cachedStore.entries().get(agyChildTranscript).parentSessionId, agyParent);
 } finally {
   fs.open = originalFsOpen;
 }
 
-// 6. Corrupt cache file & unwritable cache path fall back gracefully without throwing.
+// 6. Concurrent first scans deduplicate cache load cleanly.
+const concurrentStore = createUsageStore({ roots, cacheFile });
+await Promise.all([concurrentStore.scan({ force: true }), concurrentStore.scan({ force: true })]);
+assert.equal(
+  buildUsageReport(concurrentStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity').tokens.output,
+  100 + 60 + 55,
+  'concurrent initial scans share a single cache load'
+);
+
+// 7. Malformed record tuples & out-of-bounds offsets in cache are discarded safely.
+const malformedCacheFile = path.join(root, 'malformed-records-cache.json');
+await fs.writeFile(
+  malformedCacheFile,
+  JSON.stringify({
+    version: 2,
+    files: {
+      [agyParentTranscript]: {
+        provider: 'antigravity',
+        sessionId: agyParent,
+        size: 10,
+        mtimeMs: 1,
+        offset: 9999, // invalid: offset > size
+        records: ['not-a-tuple'],
+      },
+    },
+  })
+);
+const malformedStore = createUsageStore({ roots, cacheFile: malformedCacheFile });
+await malformedStore.scan({ force: true });
+assert.equal(
+  buildUsageReport(malformedStore.entries(), { range: '24h', links, now }).providers.find((r) => r.id === 'antigravity').tokens.output,
+  100 + 60 + 55,
+  'malformed cached entries are discarded and rescanned without throwing'
+);
+
+// 8. Corrupt cache file & unwritable cache path fall back gracefully without throwing.
 const corruptCacheFile = path.join(root, 'corrupt-cache.json');
 await fs.writeFile(corruptCacheFile, '{not valid json');
 const corruptStore = createUsageStore({ roots, cacheFile: corruptCacheFile });

@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import type { AgentModel } from '../agentCatalog';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, OrionBrandIcon } from '../providerIcons';
 import { type Project, type Thread, type ThreadRecord, useOrionStore } from '../store';
-import type { ImportableSessionSummary, ImportedSessionTranscript } from '../types';
+import type { ImportableSessionSummary, ImportedSessionTranscript, SessionImportWarning } from '../types';
 
 type ImportProviderId = ImportableSessionSummary['providerId'];
 
@@ -31,7 +31,7 @@ type RangeId = (typeof RANGES)[number]['id'];
 type Phase =
   | { kind: 'idle' }
   | { kind: 'scanning' }
-  | { kind: 'ready'; sessions: ImportableSessionSummary[]; range: RangeId }
+  | { kind: 'ready'; sessions: ImportableSessionSummary[]; range: RangeId; warnings: SessionImportWarning[] }
   | { kind: 'importing'; done: number; total: number }
   | { kind: 'done'; imported: number; projectsAdded: number };
 
@@ -119,15 +119,22 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       setPhase({ kind: 'idle' });
       return;
     }
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
     if (result.sessions.length === 0) {
-      toast('Everything is already imported', {
-        description: 'No new Claude Code, Codex, or Antigravity conversations were found.',
-      });
+      if (warnings.length > 0) {
+        toast.warning('Could not check all providers', {
+          description: warnings.map((warning) => warning.message).join(' '),
+        });
+      } else {
+        toast('Everything is already imported', {
+          description: 'No new Claude Code, Codex, or Antigravity conversations were found.',
+        });
+      }
       setPhase({ kind: 'idle' });
       return;
     }
     const hasRecent = result.sessions.some((session) => inRange(session, '30d'));
-    setPhase({ kind: 'ready', sessions: result.sessions, range: hasRecent ? '30d' : 'all' });
+    setPhase({ kind: 'ready', sessions: result.sessions, range: hasRecent ? '30d' : 'all', warnings });
   };
 
   const runImport = async (sessions: ImportableSessionSummary[]) => {
@@ -293,6 +300,11 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                     : ''
                 }`}
           </p>
+          {phase.warnings.length > 0 && (
+            <p className="session-import-summary text-[var(--warning)]" role="status">
+              {phase.warnings.map((warning) => warning.message).join(' ')}
+            </p>
+          )}
           {selection.folders.length > 0 && (
             <ul className="session-import-folders">
               {selection.folders.slice(0, 6).map(([folder, count]) => (

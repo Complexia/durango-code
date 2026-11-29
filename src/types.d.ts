@@ -87,6 +87,12 @@ export type ImportedSessionTranscript = {
   messages: import('./store').Message[];
 };
 
+export type SessionImportWarning = {
+  providerId: 'claude' | 'codex' | 'antigravity';
+  code: 'not-signed-in' | 'timeout' | 'truncated' | 'error';
+  message: string;
+};
+
 export type AntigravityConversationItem = {
   id: string;
   sizeLabel: string;
@@ -110,7 +116,7 @@ export type AntigravityConversationsListResult =
   | {
       ok: false;
       supported: boolean;
-      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'error';
+      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'parse-error' | 'error';
       version?: string | null;
       error: string;
     };
@@ -127,6 +133,7 @@ export type AntigravityCleanMatchedItem = {
 
 export type AntigravityConversationsCleanInput = {
   dryRun?: boolean;
+  previewToken?: string;
   olderThan?: string;
   keepRecent?: number;
   minSize?: string;
@@ -139,6 +146,7 @@ export type AntigravityConversationsCleanResult =
       supported: true;
       version: string | null;
       dryRun: boolean;
+      previewToken?: string | null;
       matchedMain: number;
       matchedSubagents: number;
       totalMatched: number;
@@ -149,7 +157,14 @@ export type AntigravityConversationsCleanResult =
   | {
       ok: false;
       supported: boolean;
-      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'error';
+      reason?:
+        | 'not-installed'
+        | 'unsupported-version'
+        | 'invalid-args'
+        | 'parse-error'
+        | 'preview-expired'
+        | 'preview-stale'
+        | 'error';
       version?: string | null;
       error: string;
     };
@@ -1248,7 +1263,12 @@ type OrionCodexBrowserIntegrationStatus = {
       scanImportableSessions?: (input: {
         excludeSessionIds: string[];
       }) => Promise<
-        | { ok: true; sessions: ImportableSessionSummary[]; missingDirectory: number }
+        | {
+            ok: true;
+            sessions: ImportableSessionSummary[];
+            missingDirectory: number;
+            warnings?: SessionImportWarning[];
+          }
         | { ok: false; error: string }
       >;
       /** Converts scanned sessions to transcripts; null entries could not be read. */
