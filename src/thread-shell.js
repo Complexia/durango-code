@@ -73,6 +73,29 @@ export const workStartedAt = (messages, message) => {
 
 const finiteOrNull = (value) => (Number.isFinite(value) ? value : null);
 
+const OUTCOME_PREVIEW_MAX = 180;
+const OUTCOME_PREVIEW_SCAN_CHARS = 2_000;
+
+/** Crisp single-line plain-text preview from a completed message's markdown/text. */
+export const formatOutcomePreview = (raw, max = OUTCOME_PREVIEW_MAX) => {
+  if (typeof raw !== 'string') return undefined;
+  const bounded = raw.length > OUTCOME_PREVIEW_SCAN_CHARS ? raw.slice(0, OUTCOME_PREVIEW_SCAN_CHARS) : raw;
+  if (!bounded.trim()) return undefined;
+  let cleaned = bounded
+    // Drop fenced code blocks (closed or truncated by the scan cap).
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    // Replace markdown images/links with their visible text.
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // Strip heading markers, list bullets, blockquotes, inline formatting.
+    .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s*)/gm, '')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length > max) cleaned = `${cleaned.slice(0, max - 1).trimEnd()}…`;
+  return cleaned;
+};
+
 /** What the shell knows about a transcript; see ThreadSummary in thread-shell.d.ts. */
 export const summarizeThreadMessages = (messages) => {
   const list = Array.isArray(messages) ? messages : [];
@@ -94,6 +117,35 @@ export const summarizeThreadMessages = (messages) => {
       if (Number.isFinite(started) && Number.isFinite(ended) && ended > started) workedMs += ended - started;
     } else if (message.status === 'running' && Number.isFinite(started)) {
       runningRunStarts.push(started);
+    }
+  }
+  // Scan backward so we only format the single newest eligible finished reply
+  // (or user prompt fallback) instead of formatting every historical message.
+  let resolvedOutcomePreview;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i];
+    if (!message || typeof message !== 'object') continue;
+    if (message.role === 'agent' && message.status !== 'running') {
+      const preview =
+        formatOutcomePreview(message.content) ??
+        (message.status === 'error' ? formatOutcomePreview(message.statusText) : undefined);
+      if (preview) {
+        resolvedOutcomePreview = preview;
+        break;
+      }
+    }
+  }
+  if (!resolvedOutcomePreview) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const message = list[i];
+      if (!message || typeof message !== 'object') continue;
+      if (message.role === 'user') {
+        const preview = formatOutcomePreview(message.content);
+        if (preview) {
+          resolvedOutcomePreview = preview;
+          break;
+        }
+      }
     }
   }
   const last = list.at(-1);
@@ -133,6 +185,7 @@ export const summarizeThreadMessages = (messages) => {
           ...(lastAgentRun.stats?.totalTokens ? { totalTokens: lastAgentRun.stats.totalTokens } : {}),
         }
       : null,
+    ...(resolvedOutcomePreview ? { outcomePreview: resolvedOutcomePreview } : {}),
     agentRunCount,
     hasUserMessage,
     workingSince,
@@ -168,6 +221,7 @@ export const sameThreadSummary = (a, b) => {
     a.hasUserMessage === b.hasUserMessage &&
     a.workingSince === b.workingSince &&
     a.workedMs === b.workedMs &&
+    (a.outcomePreview ?? '') === (b.outcomePreview ?? '') &&
     sameFlat(a.runningRunStarts, b.runningRunStarts) &&
     sameFlat(a.lastMessage, b.lastMessage) &&
     sameFlat(a.lastAgentRun, b.lastAgentRun)

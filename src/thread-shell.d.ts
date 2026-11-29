@@ -38,6 +38,8 @@ export type ThreadSummary = {
     completedAt?: string;
     totalTokens?: number;
   } | null;
+  /** Clean 1-line preview of the latest completed reply (or user prompt); never updated during streaming. */
+  outcomePreview?: string;
   /** Agent-run messages from the agent (durangoDispatch run offsets). */
   agentRunCount: number;
   hasUserMessage: boolean;
@@ -55,6 +57,7 @@ export const TRANSCRIPT_KEYS: readonly ['messages', 'btwExchanges'];
 
 export function isSteer<M extends ShellMessage>(messages: M[], index: number): boolean;
 export function workStartedAt<M extends ShellMessage>(messages: M[], message: M): number;
+export function formatOutcomePreview(raw: unknown, max?: number): string | undefined;
 export function summarizeThreadMessages(messages: readonly ShellMessage[] | undefined): ThreadSummary;
 export function sameThreadSummary(a: ThreadSummary | undefined, b: ThreadSummary | undefined): boolean;
 export function threadShellOf<T extends object>(record: T): Omit<T, 'messages' | 'btwExchanges' | 'summary'>;

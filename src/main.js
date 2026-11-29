@@ -313,6 +313,7 @@ import {
   createDurangoWorkspace,
   diffDurangoWorkspace,
   durangoWorkspaceStatus,
+  durangoWorkspaceStatuses,
   findDurangoWorkspace,
   inspectDurangoWorkspaceDebris,
   inspectDurangoWorkspaceProject,
@@ -3541,6 +3542,16 @@ ipcMain.handle('durangoWorkspace:status', async (_event, input) => {
     });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:statuses', async (_event, input) => {
+  const list = Array.isArray(input?.workspaces) ? input.workspaces.slice(0, 1000) : [];
+  const valid = list.filter((item) => item && typeof item.id === 'string' && isPathInput(item.path));
+  try {
+    return await durangoWorkspaceStatuses(valid);
+  } catch (error) {
+    return { ok: false, statuses: {}, error: error?.message || String(error) };
   }
 });
 

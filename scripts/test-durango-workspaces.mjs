@@ -226,6 +226,52 @@ try {
   const located = await workspaces.locateDurangoChange('chg_test12345678');
   assert.equal(located?.workspace, workspace.path, 'locateDurangoChange finds holder directly from workspaces.json');
   assert.equal(located?.repo, repo);
+  // Strict checksPassed: missing editsDigest or mismatched baseOid must NOT pass checks.
+  await fs.writeFile(
+    path.join(workspace.path, '.durango', 'change.json'),
+    JSON.stringify({
+      changeId: 'chg_test12345678',
+      status: 'open',
+      checked: { digest: 'dig123', baseOid: '000', commands: { 'durango-code-desktop': 'bun test' }, at: new Date().toISOString() },
+    })
+  );
+  const missingDigestBatch = await workspaces.durangoWorkspaceStatuses([
+    { id: 't-1', path: workspace.path, name: workspace.name, repo },
+  ]);
+  assert.equal(missingDigestBatch.statuses['t-1']?.change?.checksPassed, undefined, 'missing editsDigest never certifies checks');
+
+  await fs.writeFile(
+    path.join(workspace.path, '.durango', 'change.json'),
+    JSON.stringify({
+      changeId: 'chg_test12345678',
+      status: 'open',
+      baseOid: '111',
+      editsDigest: 'dig123',
+      checked: { digest: 'dig123', baseOid: '000', commands: { 'durango-code-desktop': 'bun test' }, at: new Date().toISOString() },
+    })
+  );
+  const mismatchedBaseBatch = await workspaces.durangoWorkspaceStatuses([
+    { id: 't-1', path: workspace.path, name: workspace.name, repo },
+  ]);
+  assert.equal(mismatchedBaseBatch.statuses['t-1']?.change?.checksPassed, undefined, 'mismatched baseOid never certifies checks');
+
+  await fs.writeFile(
+    path.join(workspace.path, '.durango', 'change.json'),
+    JSON.stringify({
+      changeId: 'chg_test12345678',
+      status: 'open',
+      baseOid: '000',
+      editsDigest: 'dig123',
+      checked: { digest: 'dig123', baseOid: '000', commands: { 'durango-code-desktop': 'bun test' }, at: new Date().toISOString() },
+    })
+  );
+  const batch = await workspaces.durangoWorkspaceStatuses([
+    { id: 't-1', path: workspace.path, name: workspace.name, repo },
+  ]);
+  assert.equal(batch.ok, true);
+  assert.equal(batch.statuses['t-1']?.change?.changeId, 'chg_test12345678');
+  assert.equal(batch.statuses['t-1']?.change?.checksPassed, true);
+  assert.deepEqual(batch.statuses['t-1']?.change?.checkedTargets, ['durango-code-desktop']);
   await fs.rm(path.join(workspace.path, '.durango', 'change.json'), { force: true });
 
   // --- ws diff & rm --------------------------------------------------------------

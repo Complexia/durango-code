@@ -1678,14 +1678,16 @@ const App: React.FC = () => {
 
   const botsTabOpen = useOrionStore((state) => state.sidebarTab === 'bots');
   const sidebarV3View = useOrionStore((state) => state.sidebarV3Settings?.view ?? 'bot');
-  // The Bots tab showing a bot or the projects window: no thread is on screen.
+  // The Bots tab showing a bot, sweep inbox, or the projects window: no thread is on screen.
   const v3AwayFromThread = activeTab === 'agents' && botsTabOpen && sidebarV3View !== 'thread';
-  // ...and on a bot (not the projects window): the bot's header takes the title spot.
-  const v3BotOnScreen = v3AwayFromThread && sidebarV3View !== 'projects' && sidebarV3View !== 'project';
+  // ...and on a bot (not projects or sweep): the bot's header takes the title spot.
+  const v3BotOnScreen = v3AwayFromThread && sidebarV3View !== 'projects' && sidebarV3View !== 'project' && sidebarV3View !== 'sweep';
   const shellTitle = v3AwayFromThread
     ? sidebarV3View === 'projects' || sidebarV3View === 'project'
       ? 'Projects'
-      : 'Bots'
+      : sidebarV3View === 'sweep'
+        ? 'Inbox'
+        : 'Bots'
     : activeTab === 'agents'
       ? (selectedThread?.title ?? 'New thread')
       : activeFilePath
@@ -12425,6 +12427,39 @@ const App: React.FC = () => {
             disabled={repositoryOperationBusy || activeWorkspaceUnavailable}
             onRemove={() => void handleRemoveThreadWorkspace(selectedThread.id)}
             onMissing={() => void releaseMissingDurangoWorkspaces([activeDurangoWorkspace.path])}
+            onChangeObserved={(observed) => {
+              const live = useOrionStore.getState();
+              const current = live.threads.find((t) => t.id === selectedThread.id);
+              if (!current || current.branchedFrom) return;
+              const prev = current.lastKnownChange;
+              const isTerminal =
+                observed.status === 'landed' || observed.status === 'archived' || observed.status === 'abandoned';
+              const prevTerminal =
+                prev &&
+                prev.changeId === observed.changeId &&
+                (prev.status === 'landed' || prev.status === 'archived' || prev.status === 'abandoned');
+              const nextStatus = prevTerminal ? prev.status : (observed.status ?? prev?.status ?? null);
+              if (
+                prev &&
+                prev.changeId === observed.changeId &&
+                prev.status === nextStatus &&
+                prev.url === (observed.url ?? prev.url ?? null) &&
+                prev.title === (observed.title ?? prev.title ?? null) &&
+                (!observed.sourceConfirmed || prev.sourceConfirmed)
+              ) {
+                return;
+              }
+              live.updateThread(selectedThread.id, {
+                lastKnownChange: {
+                  changeId: observed.changeId,
+                  status: nextStatus,
+                  url: observed.url ?? (prev?.changeId === observed.changeId ? prev.url : null),
+                  title: observed.title ?? (prev?.changeId === observed.changeId ? prev.title : null),
+                  sourceConfirmed: Boolean(observed.sourceConfirmed || isTerminal || (prev?.changeId === observed.changeId && prev.sourceConfirmed)),
+                  updatedAt: new Date().toISOString(),
+                },
+              });
+            }}
           />
         )}
         {showLocalGitControls && !activeDurangoWorkspace && (
