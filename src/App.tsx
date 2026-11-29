@@ -1614,14 +1614,16 @@ const App: React.FC = () => {
 
   const botsTabOpen = useOrionStore((state) => state.sidebarTab === 'bots');
   const sidebarV3View = useOrionStore((state) => state.sidebarV3Settings?.view ?? 'bot');
-  // The Bots tab showing a bot or the projects window: no thread is on screen.
+  // The Bots tab showing a bot, sweep inbox, or the projects window: no thread is on screen.
   const v3AwayFromThread = activeTab === 'agents' && botsTabOpen && sidebarV3View !== 'thread';
-  // ...and on a bot (not the projects window): the bot's header takes the title spot.
-  const v3BotOnScreen = v3AwayFromThread && sidebarV3View !== 'projects' && sidebarV3View !== 'project';
+  // ...and on a bot (not projects or sweep): the bot's header takes the title spot.
+  const v3BotOnScreen = v3AwayFromThread && sidebarV3View !== 'projects' && sidebarV3View !== 'project' && sidebarV3View !== 'sweep';
   const shellTitle = v3AwayFromThread
     ? sidebarV3View === 'projects' || sidebarV3View === 'project'
       ? 'Projects'
-      : 'Bots'
+      : sidebarV3View === 'sweep'
+        ? 'Inbox'
+        : 'Bots'
     : activeTab === 'agents'
       ? (selectedThread?.title ?? 'New thread')
       : activeFilePath

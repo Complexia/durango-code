@@ -34,6 +34,7 @@ import {
   FolderOpen,
   GripVertical,
   Hand,
+  Inbox,
   Library,
   ListChecks,
   Loader2,
@@ -45,6 +46,7 @@ import {
   Pause,
   Pin,
   Plus,
+  Radar,
   Reply,
   RotateCw,
   Search,
@@ -61,8 +63,7 @@ import { formatShortTime, getThreadActivityTime } from './time';
 import { botFaceDataUrl, botFaceSeed } from './botFace';
 import { ProjectIcon } from './ProjectIcon';
 import { ProjectBadge, ProjectMonogram } from './ProjectBadge';
-import { ThreadRow, type SidebarV2Actions } from './SidebarV2';
-import { compareSidebarV2Recent, sidebarV2ThreadLists, threadSidebarTone } from './threadLists';
+import { type SidebarV2Actions } from './SidebarV2';
 import { MarkdownContent } from './markdown';
 import { CopyMessageButton } from './chat';
 import { handleLightboxImageClick } from './imageLightbox';
@@ -135,6 +136,25 @@ import {
   withNeedsYouNow,
   type BotThreadRequest,
 } from './botThreadRequests';
+import {
+  buildCommandCenterProjects,
+  buildSweepQueue,
+  computeBotWorkSummary,
+  computeFleetOverview,
+  computeProjectHealth,
+  enrichProjectThreads,
+  type BotWorkSummary,
+  type CommandCenterProject,
+  type EnrichedThread,
+  type FleetOverview,
+  type ProjectWithHealth,
+} from './commandCenter';
+import { useWorkspaceStatuses } from './useWorkspaceStatuses';
+import { ProjectsCommandCenter } from './ProjectsCommandCenter';
+import { ProjectDeliveryTabs } from './ProjectDeliveryView';
+import { BotWorkRadarRail } from './BotWorkRadarRail';
+import { SweepView } from './SweepView';
+import { PIPELINE_STAGES } from './CommandCenterPrimitives';
 
 // The sidebar's Bots tab (once "Sidebar v3" in Settings → Experimental): the
 // sidebar lists the person's Durango bots under the shared header
@@ -290,21 +310,8 @@ type WorkspaceProps = {
   paneThreadIds: string[];
 };
 
-/** A row of the projects window: a Durango Code project here, or a remote project with bots elsewhere. */
-type ProjectEntry = {
-  /** Store project id, or `project:<projectKey>`. */
-  id: string;
-  name: string;
-  path: string | null;
-  /** All bots belonging to this project, most recently active first. */
-  bots: DesktopBot[];
-  /** Convenience: the project's most recently active bot, if any. */
-  bot: DesktopBot | null;
-  /** The project's key (Durango repo or machine project key). */
-  key: string | null;
-  repoId: string | null;
-  threads: Thread[];
-};
+/** A row of the projects window: alias to CommandCenterProject. */
+type ProjectEntry = CommandCenterProject;
 
 /** A project group in the Bots sidebar (expandable menu of bots under a project). */
 type SidebarProjectGroup = {
@@ -623,17 +630,27 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     return { primaryBots: primary, standaloneBots: standalone, sidebarProjectGroups: groups };
   }, [bots, projectKeys, projectOrder, projects]);
 
-  const threadsByProject = useMemo(() => {
-    const map = new Map<string, Thread[]>();
-    for (const thread of threads) {
-      if (thread.parentThreadId) continue;
-      const list = map.get(thread.projectId) ?? [];
-      list.push(thread);
-      map.set(thread.projectId, list);
-    }
-    for (const list of map.values()) list.sort((a, b) => getThreadActivityTime(b).getTime() - getThreadActivityTime(a).getTime());
-    return map;
-  }, [threads]);
+  // Local workspace status polling (zero subprocess spawns, reads .durango/change.json directly).
+  const {
+    statuses: workspaceStatuses,
+    refresh: refreshWorkspaces,
+    refreshRemote: refreshRemoteChange,
+  } = useWorkspaceStatuses(threads, true);
+
+  // Gentle 4s tick only while at least one thread is running, so elapsed working
+  // durations and live running activity stay crisp without subscribing to every streamed token.
+  const hasRunningThread = useMemo(
+    () => threads.some((thread) => !thread.parentThreadId && thread.status === 'running'),
+    [threads]
+  );
+  const [liveTick, setLiveTick] = useState(0);
+  useEffect(() => {
+    if (!hasRunningThread) return undefined;
+    const timer = window.setInterval(() => {
+      if (visible()) setLiveTick((tick) => tick + 1);
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningThread]);
 
   // Local project path by Durango project key, so project bots use their project's icon.
   const projectPathByKey = useMemo(() => {
@@ -666,54 +683,71 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [projectBotCountsByKey, projectPathByKey]
   );
 
-  // The projects window: projects open here (each with all its bots), the one
-  // where a thread was most recently started first, then remote projects
-  // grouped by project key.
-  const projectEntries = useMemo<ProjectEntry[]>(() => {
+  // Projects (local + remote-only with mirrored threads & remote bot requests attached).
+  const projectEntries = useMemo<CommandCenterProject[]>(
+    () =>
+      buildCommandCenterProjects({
+        projects,
+        threads,
+        bots: bots ?? [],
+        projectKeys,
+        sentAnswers,
+      }),
+    [bots, projectKeys, projects, sentAnswers, threads]
+  );
+
+  const projectsWithHealth = useMemo<ProjectWithHealth[]>(() => {
+    void liveTick;
+    const transcripts = useOrionStore.getState().transcripts;
+    const now = Date.now();
     const list = bots ?? [];
-    const here: ProjectEntry[] = sortProjectsByLatestThreadStart(projects, threads).map((project) => {
-      const key = projectKeys[project.id] ?? null;
-      const projectBots = projectBotsFor(list, key ?? undefined);
-      const repoId = projectBots.find((candidate) => candidate.project?.repoId)?.project?.repoId ?? null;
+    return projectEntries.map((project) => {
+      const enrichedThreads = enrichProjectThreads({
+        project,
+        allBots: list,
+        attentionThreadIds,
+        workspaceStatuses,
+        transcripts,
+        sentAnswers,
+        now,
+      });
       return {
-        id: project.id,
-        name: project.name,
-        path: project.path,
-        bots: projectBots,
-        bot: projectBots[0] ?? null,
-        key,
-        repoId,
-        threads: threadsByProject.get(project.id) ?? [],
+        project,
+        enrichedThreads,
+        health: computeProjectHealth(project, enrichedThreads),
       };
     });
-    const shownKeys = new Set(here.map((entry) => entry.key).filter((key): key is string => Boolean(key)));
-    const remoteByKey = new Map<string, ProjectEntry>();
-    for (const bot of list) {
-      if (!bot.project || shownKeys.has(bot.project.key)) continue;
-      const key = bot.project.key;
-      let entry = remoteByKey.get(key);
-      if (!entry) {
-        entry = {
-          id: `project:${key}`,
-          name: bot.project.name,
-          path: null,
-          bots: [],
-          bot: null,
-          key,
-          repoId: bot.project.repoId ?? null,
-          threads: [],
-        };
-        remoteByKey.set(key, entry);
-      }
-      entry.bots.push(bot);
+  }, [attentionThreadIds, bots, liveTick, projectEntries, sentAnswers, workspaceStatuses]);
+
+  const allEnrichedItems = useMemo<EnrichedThread[]>(
+    () => projectsWithHealth.flatMap((entry) => entry.enrichedThreads),
+    [projectsWithHealth]
+  );
+
+  const fleetOverview = useMemo<FleetOverview>(
+    () => computeFleetOverview(projectsWithHealth, bots ?? []),
+    [bots, projectsWithHealth]
+  );
+
+  const sweepQueue = useMemo(
+    () =>
+      buildSweepQueue({
+        bots: bots ?? [],
+        threads,
+        fleet: fleetOverview,
+        projectPathByKey,
+        sentAnswers,
+      }),
+    [bots, fleetOverview, projectPathByKey, sentAnswers, threads]
+  );
+
+  const botWorkById = useMemo(() => {
+    const map = new Map<string, BotWorkSummary>();
+    for (const bot of bots ?? []) {
+      map.set(bot.id, computeBotWorkSummary({ bot, allItems: allEnrichedItems, scope: 'bot' }));
     }
-    const elsewhere = [...remoteByKey.values()].map((entry) => {
-      entry.bots = sortProjectBots(entry.bots);
-      entry.bot = entry.bots[0] ?? null;
-      return entry;
-    });
-    return [...here, ...elsewhere];
-  }, [bots, projectKeys, projects, threads, threadsByProject]);
+    return map;
+  }, [allEnrichedItems, bots]);
 
   // Every project selectable in the New Bot modal (local projects + remote projects with bots).
   const newBotProjectOptions = useMemo<NewBotProjectOption[]>(
@@ -732,35 +766,71 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   );
 
   const openBot = (botId: string) => setSidebarV3Settings({ selectedBotId: botId, view: 'bot' });
-  // A thread opened from a project page shows in the usual thread view (the
-  // same as Sidebar v2's: its header, theme, subagents and prompt box). Esc
-  // goes back to the project, when no menu of the thread view is open.
+  const openSweep = () => setSidebarV3Settings({ view: 'sweep' });
+  const projectViewMode = v3?.projectViewMode ?? 'list';
+  const setProjectViewMode = useCallback(
+    (mode: 'list' | 'board') => setSidebarV3Settings({ projectViewMode: mode }),
+    [setSidebarV3Settings]
+  );
+  const botRadarOpen = v3?.botRadarOpen ?? false;
+  const toggleBotRadar = useCallback(
+    () => setSidebarV3Settings({ botRadarOpen: !(useOrionStore.getState().sidebarV3Settings?.botRadarOpen ?? false) }),
+    [setSidebarV3Settings]
+  );
+  const expandedBotThreadIds = v3?.expandedBotThreadIds ?? [];
+  const expandedBotThreadsSet = useMemo(() => new Set(expandedBotThreadIds), [expandedBotThreadIds]);
+  const toggleBotThreads = useCallback(
+    (botId: string) => {
+      const current = useOrionStore.getState().sidebarV3Settings?.expandedBotThreadIds ?? [];
+      const next = current.includes(botId) ? current.filter((id) => id !== botId) : [...current, botId];
+      setSidebarV3Settings({ expandedBotThreadIds: next });
+    },
+    [setSidebarV3Settings]
+  );
+
+  // A thread opened from Projects, a Project page, or Sweep shows in the usual
+  // thread view. Esc returns to where it came from when no menu is open.
   const threadFromProjectId = v3?.threadFromProjectId ?? null;
+  const threadFromView = v3?.threadFromView ?? (threadFromProjectId ? 'project' : null);
   const openProjectThread = (threadId: string) => {
     threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: selectedProjectId });
+    setSidebarV3Settings({ view: 'thread', threadFromProjectId: selectedProjectId, threadFromView: 'project' });
+  };
+  const openCommandCenterThread = (threadId: string) => {
+    threadActions.selectThread(threadId);
+    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'projects' });
+  };
+  const openSweepThread = (threadId: string) => {
+    threadActions.selectThread(threadId);
+    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'sweep' });
   };
   // A bot reply's Open thread button: the thread in the usual thread view.
   const openBotThread = (threadId: string) => {
     if (!threadIsHere(threadId)) return false;
     threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null });
+    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: null });
     return true;
   };
   const newProjectThread = (projectId: string) => {
     onNewThread(projectId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: projectId });
+    setSidebarV3Settings({ view: 'thread', threadFromProjectId: projectId, threadFromView: 'project' });
   };
   useEffect(() => {
-    if (view !== 'thread' || !threadFromProjectId) return undefined;
+    if (view !== 'thread' || !threadFromView) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector(THREAD_VIEW_OPEN_MENUS)) return;
-      setSidebarV3Settings({ view: 'project', selectedProjectId: threadFromProjectId, threadFromProjectId: null });
+      if (threadFromView === 'project' && threadFromProjectId) {
+        setSidebarV3Settings({ view: 'project', selectedProjectId: threadFromProjectId, threadFromProjectId: null, threadFromView: null });
+      } else if (threadFromView === 'projects') {
+        setSidebarV3Settings({ view: 'projects', threadFromProjectId: null, threadFromView: null });
+      } else if (threadFromView === 'sweep') {
+        setSidebarV3Settings({ view: 'sweep', threadFromProjectId: null, threadFromView: null });
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [view, threadFromProjectId, setSidebarV3Settings]);
+  }, [view, threadFromProjectId, threadFromView, setSidebarV3Settings]);
   const openProjects = () => setSidebarV3Settings({ view: 'projects' });
   const openProject = (projectId: string) => setSidebarV3Settings({ view: 'project', selectedProjectId: projectId });
   // From a project bot's header: its project's page.
@@ -1027,8 +1097,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   const projectGroupKeys = useMemo(() => sidebarProjectGroups.map((group) => group.groupKey), [sidebarProjectGroups]);
 
   const selectedBot = useMemo(() => (selectedBotId ? bots?.find((bot) => bot.id === selectedBotId) ?? null : null), [bots, selectedBotId]);
+  const primaryBotId = primaryBots[0]?.id ?? null;
   const ready = !listError && allowed && bots !== null;
-  const selectedEntry = view === 'project' ? projectEntries.find((entry) => entry.id === selectedProjectId) ?? null : null;
+  const selectedEntryWithHealth =
+    view === 'project' ? projectsWithHealth.find((entry) => entry.project.id === selectedProjectId) ?? null : null;
   return (
     <>
       <div className="sidebar agents-sidebar bots-font" ref={sidebarRef}>
@@ -1070,6 +1142,36 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               </button>
             </div>
           )}
+          {/* One-pass CEO Sweep / Inbox entry */}
+          <div className="px-1.5 pb-1.5">
+            <button
+              type="button"
+              onClick={openSweep}
+              aria-current={view === 'sweep' ? 'page' : undefined}
+              title="Review every pending decision, bot question, and ready-to-ship change in one pass"
+              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] transition-colors duration-75 ${
+                view === 'sweep'
+                  ? 'bg-white/[0.09] font-medium text-neutral-50 ring-1 ring-inset ring-white/[0.1]'
+                  : sweepQueue.totalActionable > 0
+                    ? 'bg-amber-400/[0.06] text-neutral-100 ring-1 ring-inset ring-amber-400/15 hover:bg-amber-400/[0.11]'
+                    : 'text-neutral-400 hover:bg-white/[0.045] hover:text-neutral-200'
+              }`}
+            >
+              <Inbox
+                size={14}
+                className={`shrink-0 ${sweepQueue.totalActionable > 0 ? 'text-amber-300' : 'text-neutral-500'}`}
+                aria-hidden
+              />
+              <span className="min-w-0 flex-1 truncate">Inbox</span>
+              {sweepQueue.totalActionable > 0 ? (
+                <span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-400/20 px-1.5 text-[10.5px] font-semibold tabular-nums text-amber-200">
+                  {sweepQueue.totalActionable > 99 ? '99+' : sweepQueue.totalActionable}
+                </span>
+              ) : (
+                <span className="text-[10.5px] text-neutral-600">Clear</span>
+              )}
+            </button>
+          </div>
           {listError ? (
             <div className="px-3.5 py-2 text-[12.5px] leading-relaxed text-neutral-500">{listError}</div>
           ) : !allowed ? (
@@ -1099,6 +1201,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                       <BotRow
                         bot={bot}
                         projectPath={projectPathOfBot(bot)}
+                        workSummary={botWorkById.get(bot.id)}
+                        threadsExpanded={expandedBotThreadsSet.has(bot.id)}
+                        onToggleThreads={() => toggleBotThreads(bot.id)}
+                        onOpenThread={openBotThread}
                         title={`${bot.name}: your main bot, across all projects`}
                         active={view === 'bot' && selectedBotId === bot.id}
                         onClick={() => openBot(bot.id)}
@@ -1112,6 +1218,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                       <BotRow
                         bot={bot}
                         projectPath={null}
+                        workSummary={botWorkById.get(bot.id)}
+                        threadsExpanded={expandedBotThreadsSet.has(bot.id)}
+                        onToggleThreads={() => toggleBotThreads(bot.id)}
+                        onOpenThread={openBotThread}
                         title={bot.job ? `${bot.name} — ${bot.job.slice(0, 100)}` : bot.name}
                         active={view === 'bot' && selectedBotId === bot.id}
                         onClick={() => openBot(bot.id)}
@@ -1139,7 +1249,8 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                   {sidebarProjectGroups.map((group, index) => {
                     const expanded = !collapsedSet.has(group.groupKey);
                     const groupUnread = group.bots.reduce((sum, bot) => sum + bot.unread, 0);
-                    const groupWorking = group.bots.some((bot) => botIsWorking(bot));
+                    const groupWorking = group.bots.some((bot) => botIsWorking(bot) || (botWorkById.get(bot.id)?.workingCount ?? 0) > 0);
+                    const groupReady = group.bots.reduce((sum, bot) => sum + (botWorkById.get(bot.id)?.readyCount ?? 0), 0);
                     const groupNeedsYou = group.bots.some((bot) => bot.needsYou);
                     const groupCanReorder = sidebarProjectGroups.length > 1;
                     const groupDisplacement =
@@ -1219,9 +1330,13 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                               {group.name}
                             </span>
                             {!expanded && (
-                              <span className="flex shrink-0 items-center">
+                              <span className="flex shrink-0 items-center gap-1">
                                 {groupNeedsYou ? (
                                   <BotNeedsYouLabel compact />
+                                ) : groupReady > 0 ? (
+                                  <span className="rounded-full bg-emerald-400/15 px-1.5 text-[10px] font-medium leading-[16px] text-emerald-300">
+                                    {groupReady} ready
+                                  </span>
                                 ) : groupUnread > 0 ? (
                                   <span className="rounded-full bg-sky-500 px-1.5 text-[10px] font-semibold leading-[16px] text-white">{groupUnread}</span>
                                 ) : groupWorking ? (
@@ -1289,6 +1404,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                                   <BotRow
                                     bot={bot}
                                     projectPath={botProjectPath}
+                                    workSummary={botWorkById.get(bot.id)}
+                                    threadsExpanded={expandedBotThreadsSet.has(bot.id)}
+                                    onToggleThreads={() => toggleBotThreads(bot.id)}
+                                    onOpenThread={openBotThread}
                                     title={
                                       bot.project
                                         ? bot.projectPrimary
@@ -1374,14 +1493,41 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
         threadPanel
       ) : (
         <div className="panel agents-panel bots-font">
-          {view === 'projects' || (view === 'project' && !selectedEntry) ? (
-            <ProjectsView entries={projectEntries} onOpen={openProject} />
-          ) : view === 'project' && selectedEntry ? (
-            <ProjectPage
-              key={`${account ?? ''}:${selectedEntry.id}`}
-              entry={selectedEntry}
-              allBots={bots ?? []}
+          {view === 'sweep' ? (
+            <SweepView
+              sweep={sweepQueue}
+              primaryBotId={primaryBotId}
               soleProjectPathOfBot={soleProjectPathOfBot}
+              threadActions={threadActions}
+              userActionHandlers={userActionHandlers}
+              onOpenThread={openSweepThread}
+              onOpenBot={openBot}
+              onOpenProject={openProject}
+              onOpenProjects={openProjects}
+              onAnswered={() => void loadBots()}
+              onRefreshWorkspaces={() => void refreshWorkspaces()}
+            />
+          ) : view === 'projects' || (view === 'project' && !selectedEntryWithHealth) ? (
+            <ProjectsCommandCenter
+              entries={projectsWithHealth}
+              fleet={fleetOverview}
+              sweepCount={sweepQueue.totalActionable}
+              soleProjectPathOfBot={soleProjectPathOfBot}
+              threadActions={threadActions}
+              onOpenProject={openProject}
+              onOpenThread={openCommandCenterThread}
+              onOpenBot={openBot}
+              onOpenSweep={openSweep}
+              onRefreshWorkspaces={() => void refreshWorkspaces()}
+            />
+          ) : view === 'project' && selectedEntryWithHealth ? (
+            <ProjectPage
+              key={`${account ?? ''}:${selectedEntryWithHealth.project.id}`}
+              entryWithHealth={selectedEntryWithHealth}
+              allEnrichedItems={allEnrichedItems}
+              soleProjectPathOfBot={soleProjectPathOfBot}
+              viewMode={projectViewMode}
+              onChangeViewMode={setProjectViewMode}
               onBack={openProjects}
               onOpenBot={openBot}
               onNewThread={newProjectThread}
@@ -1389,7 +1535,9 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               onBotAdded={botAdded}
               onRequestNewBot={(project) => setBotModal({ mode: 'create', project })}
               threadActions={threadActions}
-              attentionThreadIds={attentionThreadIds}
+              userActionHandlers={userActionHandlers}
+              onRefreshWorkspaces={() => void refreshWorkspaces()}
+              onRefreshRemoteChange={refreshRemoteChange}
               account={account}
             />
           ) : !ready ? (
@@ -1405,7 +1553,15 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               key={`${account ?? ''}:${selectedBotId}:${clearedEpochs[selectedBotId] ?? 0}`}
               botId={selectedBotId}
               botHint={selectedBot}
+              allBots={bots ?? []}
+              allEnrichedItems={allEnrichedItems}
+              fleet={fleetOverview}
+              sweepCount={sweepQueue.totalActionable}
+              radarOpen={botRadarOpen}
+              onToggleRadar={toggleBotRadar}
               projectPath={projectPathOfBot(selectedBot)}
+              projectPathOfBot={projectPathOfBot}
+              soleProjectPathOfBot={soleProjectPathOfBot}
               modelChoices={modelChoices}
               modelCatalog={modelCatalog}
               local={mode === 'local'}
@@ -1414,7 +1570,11 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               onChanged={loadBots}
               onAskedChange={updateBotAsked}
               onOpenProject={openProjectOfBot}
+              onOpenProjectById={openProject}
+              onOpenBot={openBot}
+              onOpenSweep={openSweep}
               onOpenThread={openBotThread}
+              onRefreshWorkspaces={() => void refreshWorkspaces()}
               requests={selectedBot?.requests}
               userActionHandlers={userActionHandlers}
             />
@@ -1930,109 +2090,18 @@ export const BotFormModal: React.FC<{
   );
 };
 
-const threadCount = (count: number) => `${count} thread${count === 1 ? '' : 's'}`;
-
-/** The projects window: every project, its bot and threads at a glance. */
-const ProjectsView: React.FC<{ entries: ProjectEntry[]; onOpen: (projectId: string) => void }> = ({ entries, onOpen }) => (
-  <div className="flex h-full min-h-0 flex-1 flex-col">
-    <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-5">
-      <Folder size={15} className="text-neutral-400" />
-      <span className="text-[14px] font-semibold text-neutral-100">Projects</span>
-    </div>
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[860px] px-5 py-5">
-        <p className="mb-4 text-[12.5px] leading-relaxed text-neutral-500">
-          Each project can have its own bots, threads, and a library of notes and files they check on demand.
-        </p>
-        {entries.length === 0 ? (
-          <div className="text-[13px] text-neutral-500">No projects yet. Add one from the Threads tab (Add project) or the Code tab.</div>
-        ) : (
-          <ul className="grid grid-cols-1 gap-2 md:grid-cols-2">
-            {entries.map((entry) => {
-              const latest = entry.threads[0];
-              const anyWorking = entry.bots.some((candidate) => botIsWorking(candidate));
-              return (
-                <li key={entry.id}>
-                  <button
-                    type="button"
-                    onClick={() => onOpen(entry.id)}
-                    className="flex w-full items-start gap-3 rounded-xl bg-white/[0.025] px-3.5 py-3 text-left ring-1 ring-white/[0.06] transition-colors duration-75 hover:bg-white/[0.05]"
-                  >
-                    <span className="mt-0.5">
-                      {entry.bot ? (
-                        <BotAvatar bot={entry.bot} size="md" projectPath={entry.path} />
-                      ) : entry.key ? (
-                        // The project's icon when available, else the face its bot will have.
-                        <BotAvatar
-                          bot={{ emoji: null, name: entry.name, role: 'bot', faceSeed: entry.key }}
-                          size="md"
-                          projectPath={entry.path}
-                        />
-                      ) : (
-                        <ProjectGlyph size="md" projectPath={entry.path} />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-baseline gap-2">
-                        <span className="truncate text-[13.5px] font-medium text-neutral-100">{entry.name}</span>
-                        {anyWorking && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />}
-                      </span>
-                      <span className="block truncate text-[11.5px] text-neutral-500">{entry.path ?? 'On another machine'}</span>
-                      <span className="mt-1.5 block truncate text-[11.5px] text-neutral-400">
-                        {entry.path ? threadCount(entry.threads.length) : entry.bots.length === 1 ? '1 bot' : `${entry.bots.length} bots`}
-                        {latest ? ` · ${formatShortTime(getThreadActivityTime(latest))} ago` : ''}
-                        {entry.bots.length > 1
-                          ? ` · ${entry.bots.length} bots · ${relativeBotTime(entry.bots[0].lastActivityAt)}`
-                          : entry.bot
-                            ? ` · bot ${relativeBotTime(entry.bot.lastActivityAt)}`
-                            : ' · no bots yet'}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
-    </div>
-  </div>
-);
-
-type ProjectTab = 'threads' | 'library';
-
-/** A thread's state on the project page (the Threads tab's status cards filter by it). */
-type ThreadState = 'needs' | 'working' | 'done' | 'snoozed' | 'settled';
-
-const THREAD_STATES: Record<ThreadState, { label: string; card: string; dot: string; text: string; tint: string; ring: string }> = {
-  needs: { label: 'needs you', card: 'Needs you', dot: 'bg-amber-400', text: 'text-amber-300', tint: 'bg-amber-400/[0.08]', ring: 'ring-amber-400/30' },
-  working: { label: 'working now', card: 'Working', dot: 'bg-sky-400 animate-pulse', text: 'text-sky-300', tint: 'bg-sky-400/[0.08]', ring: 'ring-sky-400/30' },
-  done: { label: 'done, to review', card: 'Done', dot: 'bg-emerald-400', text: 'text-emerald-300', tint: 'bg-emerald-400/[0.07]', ring: 'ring-emerald-400/25' },
-  snoozed: { label: 'snoozed', card: 'Snoozed', dot: 'bg-violet-400', text: 'text-violet-300', tint: 'bg-violet-400/[0.07]', ring: 'ring-violet-400/25' },
-  settled: { label: 'settled', card: 'Settled', dot: 'bg-neutral-600', text: 'text-neutral-400', tint: 'bg-white/[0.03]', ring: 'ring-white/[0.08]' },
-};
-const STATUS_CARDS: ThreadState[] = ['needs', 'working', 'done', 'settled'];
-
-const threadStateOf = (thread: Thread, needsYou: boolean): ThreadState => {
-  if (thread.settledAt) return 'settled';
-  if (thread.snoozedAt) return 'snoozed';
-  if (needsYou || threadSidebarTone(thread, false) === 'attention') return 'needs';
-  if (thread.status === 'running') return 'working';
-  return 'done';
-};
-
 const ASK_SUGGESTIONS = ['Start a thread to…', 'What changed today?', 'Settle what’s done', 'Fix the failing tests'];
 
 /**
- * One project: its bot and a prompt box to ask it (above both tabs), then
- * Threads (status cards that filter, and the threads, each opening in a
- * modal) and Library (its context notes, files and details). Projects get a
- * bot only when the person creates it (here, or by asking their main bot).
+ * One project: its bot and a prompt box to ask it (above all tabs), then
+ * Work (delivery pipeline with List/Board toggle), Changes, Bots, and Library.
  */
 const ProjectPage: React.FC<{
-  entry: ProjectEntry;
-  allBots: DesktopBot[];
+  entryWithHealth: ProjectWithHealth;
+  allEnrichedItems: EnrichedThread[];
   soleProjectPathOfBot: (bot: Pick<DesktopBot, 'project'> | null | undefined) => string | null;
+  viewMode: 'list' | 'board';
+  onChangeViewMode: (mode: 'list' | 'board') => void;
   onBack: () => void;
   onOpenBot: (botId: string) => void;
   onNewThread: (projectId: string) => void;
@@ -2040,45 +2109,42 @@ const ProjectPage: React.FC<{
   onBotAdded: (bot: DesktopBot) => void;
   onRequestNewBot: (project: NewBotProjectOption) => void;
   threadActions: SidebarV2Actions;
-  attentionThreadIds: ReadonlyMap<string, number>;
+  userActionHandlers?: UserActionHandlers;
+  onRefreshWorkspaces: () => void;
+  onRefreshRemoteChange: (thread: Thread) => Promise<unknown>;
   /** The account the Bots view shows ('local' signed out): unsent prompts are kept per account. */
   account: string | null;
-}> = ({ entry, allBots, soleProjectPathOfBot, onBack, onOpenBot, onNewThread, onOpenThread, onBotAdded, onRequestNewBot, threadActions, attentionThreadIds, account }) => {
+}> = ({
+  entryWithHealth,
+  allEnrichedItems,
+  soleProjectPathOfBot,
+  viewMode,
+  onChangeViewMode,
+  onBack,
+  onOpenBot,
+  onNewThread,
+  onOpenThread,
+  onBotAdded,
+  onRequestNewBot,
+  threadActions,
+  userActionHandlers,
+  onRefreshWorkspaces,
+  onRefreshRemoteChange,
+  account,
+}) => {
+  const { project: entry, enrichedThreads, health } = entryWithHealth;
   const [selectedProjectBotId, setSelectedProjectBotId] = useState<string | null>(entry.bot?.id ?? null);
   const [createdBot, setCreatedBot] = useState<DesktopBot | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<ProjectTab>('threads');
-  const [filter, setFilter] = useState<ThreadState | null>(null);
-  const local = !entry.id.startsWith('bot:') && !entry.id.startsWith('project:');
+  const local = entry.local;
   const projectBots = useMemo(() => {
     if (!createdBot || entry.bots.some((item) => item.id === createdBot.id)) return entry.bots;
     return [createdBot, ...entry.bots];
   }, [createdBot, entry.bots]);
-  const knownBots = useMemo(() => {
-    if (!createdBot || allBots.some((item) => item.id === createdBot.id)) return allBots;
-    return [createdBot, ...allBots];
-  }, [allBots, createdBot]);
   const bot = useMemo(
     () => (selectedProjectBotId ? projectBots.find((item) => item.id === selectedProjectBotId) ?? projectBots[0] ?? null : projectBots[0] ?? null),
     [projectBots, selectedProjectBotId]
   );
-  const threadLists = useMemo(
-    () => sidebarV2ThreadLists(entry.threads, (thread) => Boolean(thread.parentThreadId), compareSidebarV2Recent(attentionThreadIds)),
-    [entry.threads, attentionThreadIds]
-  );
-  const stateOf = useCallback((thread: Thread) => threadStateOf(thread, attentionThreadIds.has(thread.id)), [attentionThreadIds]);
-  const counts = useMemo(() => {
-    const result: Record<ThreadState, number> = { needs: 0, working: 0, done: 0, snoozed: threadLists.snoozed.length, settled: threadLists.settled.length };
-    for (const thread of threadLists.recent) result[stateOf(thread)] += 1;
-    return result;
-  }, [threadLists, stateOf]);
-  // No filter: every open thread (not snoozed or settled), newest event first.
-  const shown = useMemo(() => {
-    if (!filter) return threadLists.recent;
-    if (filter === 'snoozed') return threadLists.snoozed;
-    if (filter === 'settled') return threadLists.settled;
-    return threadLists.recent.filter((thread) => stateOf(thread) === filter);
-  }, [filter, threadLists, stateOf]);
 
   useEffect(() => {
     if (createdBot && entry.bots.some((item) => item.id === createdBot.id)) {
@@ -2104,11 +2170,6 @@ const ProjectPage: React.FC<{
       existingNames: projectBots.map((item) => item.name),
     });
 
-  const tabs: { id: ProjectTab; label: string; icon: React.ReactNode; count?: number }[] = [
-    { id: 'threads', label: 'Threads', icon: <MessagesSquare size={16} />, count: local ? threadLists.recent.length + threadLists.snoozed.length + threadLists.settled.length : undefined },
-    { id: 'library', label: 'Library', icon: <Library size={16} /> },
-  ];
-
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-white/[0.06] px-5">
@@ -2117,7 +2178,11 @@ const ProjectPage: React.FC<{
         </button>
         <ChevronRight size={13} className="text-neutral-600" />
         <span className="truncate text-[14.5px] font-semibold text-neutral-100">{entry.name}</span>
-        {entry.path && <span className="ml-1 hidden truncate rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-neutral-400 md:inline">{entry.path.replace(/^\/Users\/[^/]+/, '~')}</span>}
+        {entry.path && (
+          <span className="ml-1 hidden truncate rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-neutral-400 md:inline">
+            {entry.path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')}
+          </span>
+        )}
         <span className="ml-auto flex items-center gap-1.5">
           {(local || entry.key) && (
             <button
@@ -2141,7 +2206,7 @@ const ProjectPage: React.FC<{
       </div>
       {error && <div className="border-b border-white/[0.06] bg-red-500/10 px-5 py-2 text-[12.5px] text-red-300">{error}</div>}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        <div className="mx-auto w-full max-w-[1080px] px-8 pb-10 pt-7">
+        <div className="mx-auto w-full max-w-[1160px] px-8 pb-10 pt-7">
           <ProjectBotBox
             entry={entry}
             account={account}
@@ -2158,109 +2223,37 @@ const ProjectPage: React.FC<{
             }}
             onError={setError}
           />
-          <nav className="mt-8 flex items-end gap-1 border-b border-white/[0.07]" role="tablist" aria-label="Project">
-            {tabs.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                onClick={() => setTab(item.id)}
-                aria-selected={tab === item.id}
-                className={`-mb-px flex h-12 items-center gap-2 border-b-2 px-3 text-[15px] transition-colors duration-75 ${
-                  tab === item.id ? 'border-neutral-100 text-neutral-50' : 'border-transparent text-neutral-500 hover:text-neutral-200'
-                }`}
-              >
-                {item.icon}
-                {item.label}
-                {item.count !== undefined && <span className="text-[12.5px] tabular-nums text-neutral-500">{item.count}</span>}
-              </button>
-            ))}
-          </nav>
-          {tab === 'threads' ? (
-            !local ? (
-              <p className="px-1 py-5 text-[13.5px] text-neutral-500">This project is open on another machine: its threads are there. Ask its bot.</p>
-            ) : entry.threads.length === 0 ? (
-              <p className="px-1 py-5 text-[13.5px] text-neutral-500">No threads yet. Start one, or ask {bot ? bot.name : 'a bot'} to.</p>
-            ) : (
-              <>
-                <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4" role="radiogroup" aria-label="Show threads">
-                  {STATUS_CARDS.map((state) => {
-                    const look = THREAD_STATES[state];
-                    const active = filter === state;
-                    return (
-                      <button
-                        key={state}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setFilter(active ? null : state)}
-                        className={`min-w-0 rounded-2xl p-4 text-left ring-1 transition duration-100 ${look.tint} ${
-                          active ? 'ring-2 ring-white/40' : `${look.ring} hover:brightness-125`
-                        } ${filter && !active ? 'opacity-55' : ''}`}
-                      >
-                        <div className={`text-[26px] font-semibold leading-none tabular-nums ${state === 'settled' ? 'text-neutral-400' : look.text}`}>{counts[state]}</div>
-                        <div className="mt-2 text-[13px] text-neutral-400">{look.label}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-                {filter && (
-                  <div className="mt-4 flex items-center px-1 text-[13px] text-neutral-500">
-                    {THREAD_STATES[filter].card} · {shown.length}
-                    <button type="button" onClick={() => setFilter(null)} className="ml-auto text-neutral-400 hover:text-neutral-200">
-                      Show all open ›
-                    </button>
-                  </div>
-                )}
-                <div className="mt-3">
-                  {shown.length === 0 ? (
-                    <p className="px-1 py-4 text-[13.5px] text-neutral-500">
-                      {filter ? `No threads ${THREAD_STATES[filter].label}.` : 'Nothing open: every thread is snoozed or settled.'}
-                    </p>
-                  ) : (
-                    shown.map((thread) => {
-                      const starter = resolveThreadStarter(thread, knownBots, projectBots);
-                      const starterProjectPath =
-                        starter.kind === 'bot' && starter.bot
-                          ? starter.bot.project?.key && starter.bot.project.key === entry.key
-                            ? projectBots.length === 1
-                              ? entry.path
-                              : null
-                            : soleProjectPathOfBot(starter.bot)
-                          : null;
-                      return (
-                        <ProjectThreadRow
-                          key={thread.id}
-                          thread={thread}
-                          state={stateOf(thread)}
-                          starter={starter}
-                          starterProjectPath={starterProjectPath}
-                          actions={threadActions}
-                          onOpen={() => onOpenThread(thread.id)}
-                        />
-                      );
-                    })
-                  )}
-                  {!filter && counts.snoozed > 0 && (
-                    <button type="button" onClick={() => setFilter('snoozed')} className="mt-1 px-1 py-2 text-[13px] text-neutral-500 hover:text-neutral-300">
-                      {counts.snoozed} snoozed ›
-                    </button>
-                  )}
-                </div>
-              </>
-            )
-          ) : (
-            <div className="-mx-3.5">
-              <ProjectLibrary
-                key={entry.id}
-                target={local ? { projectId: entry.id } : { botId: bot!.id }}
-                name={entry.name}
-                path={entry.path}
-                bots={projectBots}
-                onOpenBot={onOpenBot}
-              />
-            </div>
-          )}
+          <ProjectDeliveryTabs
+            project={entry}
+            enrichedThreads={enrichedThreads}
+            health={health}
+            projectBots={projectBots}
+            allEnrichedItems={allEnrichedItems}
+            soleProjectPathOfBot={soleProjectPathOfBot}
+            viewMode={viewMode}
+            onChangeViewMode={onChangeViewMode}
+            threadActions={threadActions}
+            userActionHandlers={userActionHandlers}
+            onOpenThread={onOpenThread}
+            onOpenBot={onOpenBot}
+            onRequestNewBot={requestNewBot}
+            onRefreshWorkspaces={onRefreshWorkspaces}
+            onRefreshRemoteChange={onRefreshRemoteChange}
+            renderLibrary={() =>
+              local || bot ? (
+                <ProjectLibrary
+                  key={entry.id}
+                  target={(local ? { projectId: entry.id } : { botId: bot!.id }) as BotProjectTarget}
+                  name={entry.name}
+                  path={entry.path}
+                  bots={projectBots}
+                  onOpenBot={onOpenBot}
+                />
+              ) : (
+                <div className="px-4 py-6 text-[13px] text-neutral-500">Create a bot for this project to keep notes and files.</div>
+              )
+            }
+          />
         </div>
       </div>
     </div>
@@ -2516,97 +2509,6 @@ const ProjectBotBox: React.FC<{
   );
 };
 
-/** A thread on the project page: state, title, what it's doing, who started it, when; quick actions on hover. */
-const ProjectThreadRow: React.FC<{
-  thread: Thread;
-  state: ThreadState;
-  starter: ThreadStarter;
-  starterProjectPath?: string | null;
-  actions: SidebarV2Actions;
-  onOpen: () => void;
-}> = ({ thread, state, starter, starterProjectPath, actions, onOpen }) => {
-  const look = THREAD_STATES[state];
-  const model = actions.modelLabel(thread);
-  const unseen = Boolean(thread.finishedUnseenAt);
-  const detail =
-    state === 'working'
-      ? `Working${thread.summary.workingSince ? ` for ${formatShortTime(new Date(thread.summary.workingSince))}` : ''}`
-      : state === 'needs'
-        ? thread.status === 'error'
-          ? 'Its run failed: take a look'
-          : 'Waiting on you: a question or approval'
-        : state === 'snoozed'
-          ? 'Snoozed'
-          : state === 'settled'
-            ? 'Settled'
-            : unseen
-              ? 'Finished · not opened yet'
-              : `${thread.summary.messageCount} message${thread.summary.messageCount === 1 ? '' : 's'}`;
-  const quick = (label: string, run: () => void) => (
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation();
-        run();
-      }}
-      className="rounded-md px-2 py-1 text-[12px] text-neutral-400 hover:bg-white/[0.07] hover:text-neutral-100"
-    >
-      {label}
-    </button>
-  );
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onOpen}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onOpen();
-        }
-      }}
-      className="group flex cursor-pointer items-center gap-3.5 border-b border-white/[0.05] px-2 py-3 outline-none transition-colors duration-75 hover:bg-white/[0.025] focus-visible:bg-white/[0.04]"
-    >
-      <span className={`h-2 w-2 shrink-0 rounded-full ${look.dot}`} aria-label={look.card} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          {thread.pinnedAt && <Pin size={12} className="shrink-0 text-neutral-500" />}
-          <span className={`truncate text-[15px] ${unseen || state === 'needs' ? 'font-medium text-neutral-50' : 'text-neutral-100'}`}>{thread.title || 'New thread'}</span>
-        </div>
-        <div className={`mt-0.5 truncate text-[13px] ${state === 'needs' ? 'text-amber-200/80' : state === 'working' ? 'text-sky-300/80' : 'text-neutral-500'}`}>
-          {detail}
-          {model ? <span className="text-neutral-600"> · {model}</span> : null}
-        </div>
-      </div>
-      <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-        {thread.pinnedAt ? quick('Unpin', () => actions.unpinThread(thread.id)) : quick('Pin', () => actions.pinThread(thread.id))}
-        {!thread.settledAt && (thread.snoozedAt ? quick('Wake', () => actions.unsnoozeThread(thread.id)) : quick('Snooze', () => actions.snoozeThread(thread.id)))}
-        {thread.settledAt ? quick('Reopen', () => actions.unsettleThread(thread.id)) : quick('Settle', () => actions.settleThread(thread.id))}
-      </div>
-      <span
-        className="flex w-28 shrink-0 items-center gap-1.5 text-[12.5px] text-neutral-400"
-        title={starter.kind === 'bot' ? `Started by ${starter.name}` : undefined}
-      >
-        {starter.kind === 'bot' ? (
-          <>
-            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[11px]" aria-hidden>
-              {starter.bot ? <BotIcon bot={starter.bot} px={14} projectPath={starterProjectPath} /> : <Bot size={13} />}
-            </span>
-            <span className="min-w-0 truncate">{starter.name}</span>
-          </>
-        ) : starter.kind === 'durango' ? (
-          <>✨ Durango</>
-        ) : (
-          <>
-            <UserRound size={13} /> You
-          </>
-        )}
-      </span>
-      <span className="w-12 shrink-0 text-right text-[12.5px] tabular-nums text-neutral-500">{formatShortTime(getThreadActivityTime(thread))}</span>
-    </div>
-  );
-};
-
 /**
  * Open menus and pickers of the thread view (App.tsx): Esc closes them before
  * going back from a thread to the project it was opened from.
@@ -2852,10 +2754,14 @@ const BotNeedsYouLabel: React.FC<{ compact?: boolean }> = ({ compact = false }) 
   </span>
 );
 
-/** A compact one-line sidebar row: icon, name, hover menu, and a "Needs you", unread count or working dot. */
+/** A compact one-line sidebar row: icon, name, hover menu, compact live work pills, and optional expandable nested threads preview. */
 const BotRow: React.FC<{
   bot: DesktopBot;
   projectPath?: string | null;
+  workSummary?: BotWorkSummary;
+  threadsExpanded?: boolean;
+  onToggleThreads?: () => void;
+  onOpenThread?: (threadId: string) => boolean;
   title: string;
   active: boolean;
   sortable?: boolean;
@@ -2870,6 +2776,10 @@ const BotRow: React.FC<{
 }> = ({
   bot,
   projectPath,
+  workSummary,
+  threadsExpanded = false,
+  onToggleThreads,
+  onOpenThread,
   title,
   active,
   sortable = false,
@@ -2884,6 +2794,10 @@ const BotRow: React.FC<{
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const working = botIsWorking(bot);
+  const activeThreads = workSummary?.activeThreads ?? [];
+  const hasThreads = activeThreads.length > 0;
+  const readyCount = workSummary?.readyCount ?? 0;
+  const runningThreadCount = workSummary?.workingCount ?? 0;
   const actions: BotMenuAction[] = [
     { key: 'edit', label: 'Edit', icon: <SquarePen size={13} />, run: onEdit },
     ...(onMakePrimary ? [{ key: 'make-primary', label: 'Make primary', icon: <Crown size={13} />, run: onMakePrimary }] : []),
@@ -2891,76 +2805,135 @@ const BotRow: React.FC<{
     ...(onDelete ? [{ key: 'delete', label: 'Delete', icon: <Trash2 size={13} />, danger: true, run: onDelete }] : []),
   ];
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      data-bot-row-id={bot.id}
-      onClick={onClick}
-      onPointerDown={sortable && !menuOpen ? onPointerDown : undefined}
-      onKeyDown={(event) => {
-        if (event.target !== event.currentTarget) return;
-        if (sortable && onKeyDownReorder) {
-          onKeyDownReorder(event);
-          if (event.defaultPrevented) return;
-        }
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onClick();
-        }
-      }}
-      title={title}
-      aria-current={active ? 'true' : undefined}
-      aria-roledescription={sortable ? 'sortable bot' : undefined}
-      aria-description={sortable && reorderHint ? `Drag or press ${reorderHint} to reorder within this project` : undefined}
-      className={`group relative flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-left transition-colors duration-75 ${
-        sortable ? 'cursor-pointer' : 'cursor-pointer'
-      } ${
-        bot.needsYou
-          ? `bg-amber-400/[0.09] hover:bg-amber-400/[0.13] ${active ? 'ring-1 ring-inset ring-white/[0.12]' : ''}`
-          : active
-            ? 'bg-white/[0.08]'
-            : menuOpen
-              ? 'bg-white/[0.06]'
-              : 'hover:bg-white/[0.045]'
-      }`}
-    >
-      {sortable && (
-        <GripVertical
-          size={9}
-          className="pointer-events-none absolute -left-1 top-1/2 -translate-y-1/2 text-neutral-500 opacity-0 transition-opacity duration-100 group-hover:opacity-55"
-          aria-hidden
-        />
-      )}
-      <span className="relative flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[15px] leading-none" aria-hidden>
-        <BotIcon bot={bot} px={22} projectPath={projectPath} />
-        {bot.role === 'primary' && <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" />}
-      </span>
-      <span className={`min-w-0 flex-1 truncate text-[14.5px] ${bot.unread > 0 ? 'font-semibold text-neutral-100' : 'text-neutral-300'}`}>
-        {bot.name}
-      </span>
-      {bot.projectPrimary && (
-        <span className="shrink-0 rounded-full bg-amber-400/12 px-1.5 text-[10px] font-medium leading-[16px] text-amber-300/90 ring-1 ring-amber-400/20">
-          Primary
-        </span>
-      )}
-      <span className={`shrink-0 items-center ${menuOpen ? 'hidden' : 'flex group-hover:hidden group-focus-within:hidden'}`}>
-        {bot.needsYou ? (
-          <BotNeedsYouLabel />
-        ) : bot.unread > 0 ? (
-          <span className="rounded-full bg-sky-500 px-1.5 text-[11px] font-semibold leading-[18px] text-white">{bot.unread}</span>
-        ) : working ? (
-          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
-        ) : bot.paused ? (
-          <Pause size={11} className="text-neutral-600" />
-        ) : null}
-      </span>
-      <span
-        data-no-drag="true"
-        className={`-mr-0.5 shrink-0 items-center ${menuOpen ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'}`}
-        onClick={(event) => event.stopPropagation()}
+    <div>
+      <div
+        role="button"
+        tabIndex={0}
+        data-bot-row-id={bot.id}
+        onClick={onClick}
+        onPointerDown={sortable && !menuOpen ? onPointerDown : undefined}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (sortable && onKeyDownReorder) {
+            onKeyDownReorder(event);
+            if (event.defaultPrevented) return;
+          }
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onClick();
+          }
+        }}
+        title={title}
+        aria-current={active ? 'true' : undefined}
+        aria-roledescription={sortable ? 'sortable bot' : undefined}
+        aria-description={sortable && reorderHint ? `Drag or press ${reorderHint} to reorder within this project` : undefined}
+        className={`group relative flex h-9 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left transition-colors duration-75 ${
+          bot.needsYou
+            ? `bg-amber-400/[0.09] hover:bg-amber-400/[0.13] ${active ? 'ring-1 ring-inset ring-white/[0.12]' : ''}`
+            : active
+              ? 'bg-white/[0.08]'
+              : menuOpen
+                ? 'bg-white/[0.06]'
+                : 'hover:bg-white/[0.045]'
+        }`}
       >
-        <BotRowMenu botName={bot.name} actions={actions} onOpenChange={setMenuOpen} />
-      </span>
+        {sortable && (
+          <GripVertical
+            size={9}
+            className="pointer-events-none absolute -left-1 top-1/2 -translate-y-1/2 text-neutral-500 opacity-0 transition-opacity duration-100 group-hover:opacity-55"
+            aria-hidden
+          />
+        )}
+        <span className="relative flex h-[22px] w-[22px] shrink-0 items-center justify-center text-[15px] leading-none" aria-hidden>
+          <BotIcon bot={bot} px={22} projectPath={projectPath} />
+          {bot.role === 'primary' && <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" />}
+        </span>
+        <span className={`min-w-0 flex-1 truncate text-[14px] ${bot.unread > 0 ? 'font-semibold text-neutral-100' : 'text-neutral-300'}`}>
+          {bot.name}
+        </span>
+        {bot.projectPrimary && !bot.needsYou && readyCount === 0 && (
+          <span className="shrink-0 rounded-full bg-amber-400/12 px-1.5 text-[10px] font-medium leading-[16px] text-amber-300/90 ring-1 ring-amber-400/20">
+            Primary
+          </span>
+        )}
+        <span className={`shrink-0 items-center gap-1 ${menuOpen ? 'hidden' : 'flex group-hover:hidden group-focus-within:hidden'}`}>
+          {bot.needsYou ? (
+            <BotNeedsYouLabel compact />
+          ) : readyCount > 0 ? (
+            <span
+              className="rounded-full bg-emerald-400/15 px-1.5 text-[10px] font-medium leading-[16px] tabular-nums text-emerald-300 ring-1 ring-emerald-400/25"
+              title={`${readyCount} ready to ship`}
+            >
+              {readyCount} ready
+            </span>
+          ) : bot.unread > 0 ? (
+            <span className="rounded-full bg-sky-500 px-1.5 text-[11px] font-semibold leading-[18px] text-white">{bot.unread}</span>
+          ) : runningThreadCount > 0 ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-sky-400/12 px-1.5 text-[10px] font-medium leading-[16px] tabular-nums text-sky-300"
+              title={`${runningThreadCount} running`}
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+              {runningThreadCount}
+            </span>
+          ) : working ? (
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+          ) : bot.paused ? (
+            <Pause size={11} className="text-neutral-600" />
+          ) : null}
+        </span>
+        {hasThreads && onToggleThreads && (
+          <button
+            type="button"
+            data-no-drag="true"
+            aria-label={threadsExpanded ? `Hide ${bot.name} active threads` : `Show ${bot.name} active threads`}
+            aria-expanded={threadsExpanded}
+            title={`${activeThreads.length} active thread${activeThreads.length === 1 ? '' : 's'}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleThreads();
+            }}
+            className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-500 transition-colors hover:bg-white/[0.08] hover:text-neutral-200 ${
+              threadsExpanded ? 'text-neutral-300' : 'opacity-65 group-hover:opacity-100'
+            }`}
+          >
+            <ChevronRight size={11} className={`transition-transform duration-150 ${threadsExpanded ? 'rotate-90' : ''}`} />
+          </button>
+        )}
+        <span
+          data-no-drag="true"
+          className={`-mr-0.5 shrink-0 items-center ${menuOpen ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'}`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <BotRowMenu botName={bot.name} actions={actions} onOpenChange={setMenuOpen} />
+        </span>
+      </div>
+      {hasThreads && threadsExpanded && onOpenThread && (
+        <ul className="mb-1 ml-[19px] mt-0.5 space-y-px border-l border-white/[0.07] pl-2">
+          {activeThreads.slice(0, 5).map((item) => {
+            const look = PIPELINE_STAGES[item.stage];
+            return (
+              <li key={item.thread.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpenThread(item.thread.id)}
+                  title={`${item.thread.title || 'Thread'} — ${item.preview}`}
+                  className="flex h-6 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[11.5px] text-neutral-400 transition-colors duration-75 hover:bg-white/[0.05] hover:text-neutral-100"
+                >
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${look.dot}`} />
+                  <span className="min-w-0 flex-1 truncate">{item.thread.title || 'Thread'}</span>
+                  {item.change?.isReadyToShip && (
+                    <span className="shrink-0 text-[9.5px] font-medium text-emerald-300/90">ship</span>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+          {activeThreads.length > 5 && (
+            <li className="px-1.5 py-0.5 text-[10.5px] text-neutral-500">+{activeThreads.length - 5} more in flight</li>
+          )}
+        </ul>
+      )}
     </div>
   );
 };
@@ -2973,8 +2946,16 @@ const BotPane: React.FC<{
   botId: string;
   /** Latest profile fields from the sidebar list so edits show in the header at once. */
   botHint?: Pick<DesktopBot, 'name' | 'emoji' | 'job' | 'projectPrimary'> | null;
+  allBots: DesktopBot[];
+  allEnrichedItems: EnrichedThread[];
+  fleet: FleetOverview;
+  sweepCount: number;
+  radarOpen: boolean;
+  onToggleRadar: () => void;
   /** Local project path for a project bot so its icon uses the project's icon when available. */
   projectPath?: string | null;
+  projectPathOfBot: (bot: Pick<DesktopBot, 'project'> | null | undefined) => string | null;
+  soleProjectPathOfBot: (bot: Pick<DesktopBot, 'project'> | null | undefined) => string | null;
   /** The recommended models the bot can be set to (null: no picker). */
   modelChoices: BotModelChoice[] | null;
   /** Full searchable catalog (recommended + cloud catalog + local Claude models). */
@@ -2988,15 +2969,27 @@ const BotPane: React.FC<{
   onChanged: () => void;
   onAskedChange: (botId: string, asked: boolean) => void;
   onOpenProject: (bot: DesktopBot) => void;
+  onOpenProjectById: (projectId: string) => void;
+  onOpenBot: (botId: string) => void;
+  onOpenSweep: () => void;
   /** Opens a Durango Code thread here in the usual thread view; false when it isn't on this computer. */
   onOpenThread: (threadId: string) => boolean;
+  onRefreshWorkspaces: () => void;
   /** What the threads it started wait on the person for (Durango's list). */
   requests?: BotThreadRequest[];
   userActionHandlers?: UserActionHandlers;
 }> = ({
   botId,
   botHint,
+  allBots,
+  allEnrichedItems,
+  fleet,
+  sweepCount,
+  radarOpen,
+  onToggleRadar,
   projectPath,
+  projectPathOfBot,
+  soleProjectPathOfBot,
   modelChoices,
   modelCatalog,
   local,
@@ -3005,7 +2998,11 @@ const BotPane: React.FC<{
   onChanged,
   onAskedChange,
   onOpenProject,
+  onOpenProjectById,
+  onOpenBot,
+  onOpenSweep,
   onOpenThread,
+  onRefreshWorkspaces,
   requests,
   userActionHandlers,
 }) => {
@@ -3537,6 +3534,18 @@ const BotPane: React.FC<{
     if (element && stick.current && range.following) element.scrollTop = element.scrollHeight;
   }, [thread?.messages.length, pending.length, liveKey, range.following]);
 
+  const radarSummary = useMemo(
+    () =>
+      thread
+        ? computeBotWorkSummary({
+            bot: thread.bot,
+            allItems: allEnrichedItems,
+            scope: thread.bot.role === 'primary' ? 'fleet' : 'bot',
+          })
+        : null,
+    [allEnrichedItems, thread]
+  );
+
   if (!thread) {
     return (
       <div className="flex flex-1 items-center justify-center text-[13px] text-neutral-500">
@@ -3591,6 +3600,16 @@ const BotPane: React.FC<{
       </div>
     </AssistantRow>
   );
+  const radarCount = radarSummary
+    ? radarSummary.needsCount +
+      radarSummary.readyCount +
+      radarSummary.workingCount +
+      (bot.role === 'primary' ? fleet.unmirroredRequests.length : 0)
+    : 0;
+  const radarHasNeeds = Boolean(
+    radarSummary && (radarSummary.needsCount > 0 || (bot.role === 'primary' && fleet.unmirroredRequests.length > 0))
+  );
+  const radarHasReady = Boolean(radarSummary && radarSummary.readyCount > 0);
   // The bot's name and status: in the shell bar's title spot (where "Bots" was),
   // or as a row atop the pane when that spot isn't on screen.
   const header = (
@@ -3621,6 +3640,33 @@ const BotPane: React.FC<{
           <FolderOpen size={13} /> {bot.project.name}
         </button>
       )}
+      <button
+        type="button"
+        onClick={onToggleRadar}
+        aria-pressed={radarOpen}
+        title={bot.role === 'primary' ? 'Toggle Fleet Radar across all bots & projects' : `Toggle Active Work panel for ${bot.name}`}
+        className={`flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors duration-75 [-webkit-app-region:no-drag] ${
+          radarOpen
+            ? 'bg-white/[0.1] font-medium text-[var(--text-primary)] ring-1 ring-white/[0.14]'
+            : 'text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]'
+        }`}
+      >
+        <Radar size={13} className={radarHasNeeds ? 'text-amber-300' : radarHasReady ? 'text-emerald-300' : undefined} />
+        <span>{bot.role === 'primary' ? 'Fleet Radar' : 'Active Work'}</span>
+        {radarCount > 0 && (
+          <span
+            className={`rounded-full px-1.5 text-[10.5px] font-semibold leading-[16px] tabular-nums ${
+              radarHasNeeds
+                ? 'bg-amber-400/20 text-amber-200'
+                : radarHasReady
+                  ? 'bg-emerald-400/20 text-emerald-200'
+                  : 'bg-sky-400/20 text-sky-200'
+            }`}
+          >
+            {radarCount}
+          </span>
+        )}
+      </button>
       {modelChoices?.length ? (
         <BotModelMenu
           model={bot.model}
@@ -3642,134 +3688,155 @@ const BotPane: React.FC<{
       ) : (
         <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-4">{header}</div>
       )}
-      <div className="relative min-h-0 flex-1">
-      <div
-        ref={scrollRef}
-        className="h-full overflow-y-auto"
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
-          onWindowScroll();
-          if (stick.current) settle();
-        }}
-      >
-        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-5 pb-6 pt-5">
-          {thread.messages.length === 0 && pending.length === 0 && !working && (
-            <div className="mt-16 text-center text-[13px] leading-relaxed text-neutral-500">
-              Text {bot.name} like a person: send as many messages as you like.
-            </div>
-          )}
-          {olderAbove && (
-            // Earlier messages load as you scroll up; it spins only while a page loads.
-            <div className="flex h-5 justify-center text-neutral-600" aria-label="Earlier messages load as you scroll up">
-              {loadingOlder && <Loader2 size={12} className="animate-spin" />}
-            </div>
-          )}
-          {timeline.map((row) => {
-            if (row.kind !== 'message') return liveRow(row.reply);
-            const noticeRef = row.message.role === 'user' ? noticeRequestIdFromMessageId(row.message.id) : null;
-            const resolvedOverride = !row.message.requestResolved ? localResolutionForNotice(localResolved, noticeRef) : null;
-            const waitingRequest = Boolean(
-              !row.message.requestResolved &&
-                !resolvedOverride &&
-                noticeRef &&
-                openPendingRequestIds.has(`${noticeRef.kind}:${noticeRef.id}`)
-            );
-            return (
-              <div key={row.message.id} data-bot-row={row.message.id} className="flex flex-col">
-                <BotMessage
-                  bot={rowBot}
-                  projectPath={projectPath}
-                  message={row.message}
-                  handlers={handlers}
-                  answeredQuestions={answeredQuestions}
-                  waitingRequest={waitingRequest}
-                  resolvedOverride={resolvedOverride}
-                  uploadStatuses={row.message.role === 'user' && row.message.files?.some((file) => file.pendingId) ? uploadStatuses : undefined}
-                  onRetryAttachment={retryAttachment}
-                  onReplyTo={replyToMessage}
-                  onJumpTo={jumpToMessage}
-                />
-              </div>
-            );
-          })}
-          {range.following && pending.map((message) => (
-            <PersonBubble
-              key={message.id}
-              content={message.content}
-              onJumpTo={jumpToMessage}
-              files={message.files?.map((file, index) => {
-                const pendingId = message.pendingIds?.[index];
-                const liveStatus = pendingId ? uploadStatuses.get(pendingId) : undefined;
-                const status = liveStatus?.status ?? (pendingId ? 'uploading' : undefined);
-                return {
-                  name: file.name,
-                  size: file.size,
-                  preview: file.preview,
-                  ...(status === 'uploading' || status === 'failed' ? { status } : {}),
-                  ...(liveStatus?.error ? { error: liveStatus.error } : {}),
-                  ...(status === 'failed' && pendingId && liveStatus?.canRetry !== false
-                    ? { onRetry: () => void retryAttachment(message.id, pendingId) }
-                    : {}),
-                };
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="relative min-h-0 flex-1">
+          <div
+            ref={scrollRef}
+            className="h-full overflow-y-auto"
+            onScroll={(event) => {
+              const element = event.currentTarget;
+              stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+              onWindowScroll();
+              if (stick.current) settle();
+            }}
+          >
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-5 pb-6 pt-5">
+              {thread.messages.length === 0 && pending.length === 0 && !working && (
+                <div className="mt-16 text-center text-[13px] leading-relaxed text-neutral-500">
+                  Text {bot.name} like a person: send as many messages as you like.
+                </div>
+              )}
+              {olderAbove && (
+                // Earlier messages load as you scroll up; it spins only while a page loads.
+                <div className="flex h-5 justify-center text-neutral-600" aria-label="Earlier messages load as you scroll up">
+                  {loadingOlder && <Loader2 size={12} className="animate-spin" />}
+                </div>
+              )}
+              {timeline.map((row) => {
+                if (row.kind !== 'message') return liveRow(row.reply);
+                const noticeRef = row.message.role === 'user' ? noticeRequestIdFromMessageId(row.message.id) : null;
+                const resolvedOverride = !row.message.requestResolved ? localResolutionForNotice(localResolved, noticeRef) : null;
+                const waitingRequest = Boolean(
+                  !row.message.requestResolved &&
+                    !resolvedOverride &&
+                    noticeRef &&
+                    openPendingRequestIds.has(`${noticeRef.kind}:${noticeRef.id}`)
+                );
+                return (
+                  <div key={row.message.id} data-bot-row={row.message.id} className="flex flex-col">
+                    <BotMessage
+                      bot={rowBot}
+                      projectPath={projectPath}
+                      message={row.message}
+                      handlers={handlers}
+                      answeredQuestions={answeredQuestions}
+                      waitingRequest={waitingRequest}
+                      resolvedOverride={resolvedOverride}
+                      uploadStatuses={row.message.role === 'user' && row.message.files?.some((file) => file.pendingId) ? uploadStatuses : undefined}
+                      onRetryAttachment={retryAttachment}
+                      onReplyTo={replyToMessage}
+                      onJumpTo={jumpToMessage}
+                    />
+                  </div>
+                );
               })}
-              meta={
-                message.failed ? (
-                  <button type="button" className="text-red-400 hover:underline" onClick={() => void send(message.content, message.files ?? [], message.id)}>
-                    {message.failed} Retry
-                  </button>
-                ) : message.sent ? null : (
-                  // Shown only if sending takes a moment (fades in after ~1 s).
-                  <span className="bot-sending">Sending…</span>
-                )
-              }
-            />
-          ))}
-          {range.following && unplaced.map(liveRow)}
-          {range.following && starting && (
-            <AssistantRow bot={bot} projectPath={projectPath}>
-              <div className="flex items-center gap-1.5 text-[11.5px] text-neutral-500">
-                <Loader2 size={11} className="animate-spin" /> Starting…
-              </div>
-            </AssistantRow>
+              {range.following && pending.map((message) => (
+                <PersonBubble
+                  key={message.id}
+                  content={message.content}
+                  onJumpTo={jumpToMessage}
+                  files={message.files?.map((file, index) => {
+                    const pendingId = message.pendingIds?.[index];
+                    const liveStatus = pendingId ? uploadStatuses.get(pendingId) : undefined;
+                    const status = liveStatus?.status ?? (pendingId ? 'uploading' : undefined);
+                    return {
+                      name: file.name,
+                      size: file.size,
+                      preview: file.preview,
+                      ...(status === 'uploading' || status === 'failed' ? { status } : {}),
+                      ...(liveStatus?.error ? { error: liveStatus.error } : {}),
+                      ...(status === 'failed' && pendingId && liveStatus?.canRetry !== false
+                        ? { onRetry: () => void retryAttachment(message.id, pendingId) }
+                        : {}),
+                    };
+                  })}
+                  meta={
+                    message.failed ? (
+                      <button type="button" className="text-red-400 hover:underline" onClick={() => void send(message.content, message.files ?? [], message.id)}>
+                        {message.failed} Retry
+                      </button>
+                    ) : message.sent ? null : (
+                      // Shown only if sending takes a moment (fades in after ~1 s).
+                      <span className="bot-sending">Sending…</span>
+                    )
+                  }
+                />
+              ))}
+              {range.following && unplaced.map(liveRow)}
+              {range.following && starting && (
+                <AssistantRow bot={bot} projectPath={projectPath}>
+                  <div className="flex items-center gap-1.5 text-[11.5px] text-neutral-500">
+                    <Loader2 size={11} className="animate-spin" /> Starting…
+                  </div>
+                </AssistantRow>
+              )}
+            </div>
+          </div>
+          {!range.following && (
+            <button
+              type="button"
+              onClick={() => {
+                stick.current = true;
+                toLatest();
+              }}
+              className="absolute bottom-3 left-1/2 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full bg-neutral-800/95 px-3 text-[12px] text-neutral-200 shadow-lg ring-1 ring-white/10 transition-colors duration-75 hover:bg-neutral-700"
+            >
+              <ArrowDown size={12} /> Latest messages
+            </button>
           )}
+          </div>
+          <BotNeedsYouPanel
+            botId={bot.id}
+            requests={activeRequests}
+            resolvedRequests={thread.resolvedRequests}
+            latestAssistantAt={latestAssistantAt || undefined}
+            handlers={userActionHandlers}
+            onAnswered={() => void poll()}
+            onOpenThread={onOpenThread}
+          />
+          <BotComposer
+            draftKey={botDraftKey(bot.id)}
+            botName={bot.name}
+            paused={bot.paused}
+            replyTo={replyTarget}
+            onClearReply={() => setReplyTarget(null)}
+            onJumpTo={jumpToMessage}
+            onSend={(text, files) => {
+              const target = replyTarget;
+              setReplyTarget(null);
+              void send(text, files, undefined, target);
+            }}
+          />
         </div>
+        {radarOpen && (
+          <BotWorkRadarRail
+            bot={bot}
+            allBots={allBots}
+            allEnrichedItems={allEnrichedItems}
+            fleet={fleet}
+            sweepCount={sweepCount}
+            projectPathOfBot={projectPathOfBot}
+            soleProjectPathOfBot={soleProjectPathOfBot}
+            onOpenThread={(tid) => void onOpenThread(tid)}
+            onOpenBot={onOpenBot}
+            onOpenProject={onOpenProjectById}
+            onOpenSweep={onOpenSweep}
+            onRefreshWorkspaces={onRefreshWorkspaces}
+            onClose={onToggleRadar}
+          />
+        )}
       </div>
-      {!range.following && (
-        <button
-          type="button"
-          onClick={() => {
-            stick.current = true;
-            toLatest();
-          }}
-          className="absolute bottom-3 left-1/2 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full bg-neutral-800/95 px-3 text-[12px] text-neutral-200 shadow-lg ring-1 ring-white/10 transition-colors duration-75 hover:bg-neutral-700"
-        >
-          <ArrowDown size={12} /> Latest messages
-        </button>
-      )}
-      </div>
-      <BotNeedsYouPanel
-        botId={bot.id}
-        requests={activeRequests}
-        resolvedRequests={thread.resolvedRequests}
-        latestAssistantAt={latestAssistantAt || undefined}
-        handlers={userActionHandlers}
-        onAnswered={() => void poll()}
-        onOpenThread={onOpenThread}
-      />
-      <BotComposer
-        draftKey={botDraftKey(bot.id)}
-        botName={bot.name}
-        paused={bot.paused}
-        replyTo={replyTarget}
-        onClearReply={() => setReplyTarget(null)}
-        onJumpTo={jumpToMessage}
-        onSend={(text, files) => {
-          const target = replyTarget;
-          setReplyTarget(null);
-          void send(text, files, undefined, target);
-        }}
-      />
     </div>
   );
 };

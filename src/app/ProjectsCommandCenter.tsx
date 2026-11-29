@@ -1,0 +1,560 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Archive,
+  ArrowUpRight,
+  ChevronRight,
+  Folder,
+  Globe,
+  Inbox,
+  ListFilter,
+  MessageCircleQuestion,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { botIsWorking, relativeBotTime, type DesktopBot } from './bots';
+import {
+  sortProjectsForCommandCenter,
+  type EnrichedThread,
+  type FleetOverview,
+  type ProjectSortMode,
+  type ProjectWithHealth,
+} from './commandCenter';
+import {
+  BotFaceMini,
+  ChangeStatusPill,
+  CommandDropdown,
+  PIPELINE_STAGES,
+  ProjectAvatarGlyph,
+  ProjectChip,
+  ShipChangeButton,
+  StarterBadge,
+  ViewChangeButton,
+  type DropdownOption,
+} from './CommandCenterPrimitives';
+import type { SidebarV2Actions } from './SidebarV2';
+import { formatShortTime } from './time';
+
+type FleetCardStage = 'needs' | 'ready' | 'working' | 'done';
+
+const FLEET_CARDS: readonly {
+  stage: FleetCardStage;
+  title: string;
+  subtitle: string;
+}[] = [
+  { stage: 'needs', title: 'Needs you', subtitle: 'Requests, questions & failures' },
+  { stage: 'ready', title: 'Ready to ship', subtitle: 'Open changes awaiting ship' },
+  { stage: 'working', title: 'Working', subtitle: 'Running right now' },
+  { stage: 'done', title: 'Done', subtitle: 'Finished, unsettled' },
+];
+
+const SORT_OPTIONS: readonly DropdownOption<ProjectSortMode>[] = [
+  { value: 'attention', label: 'Priority', hint: 'Blockers & active work first' },
+  { value: 'recent', label: 'Recent activity', hint: 'Most recently active first' },
+  { value: 'name', label: 'Name (A–Z)', hint: 'Alphabetical' },
+];
+
+const compactPath = (path: string | null) =>
+  path ? path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~') : null;
+
+export const ProjectsCommandCenter: React.FC<{
+  entries: ProjectWithHealth[];
+  fleet: FleetOverview;
+  sweepCount: number;
+  soleProjectPathOfBot: (bot: Pick<DesktopBot, 'project'> | null | undefined) => string | null;
+  threadActions: SidebarV2Actions;
+  onOpenProject: (projectId: string) => void;
+  onOpenThread: (threadId: string) => void;
+  onOpenBot: (botId: string) => void;
+  onOpenSweep: () => void;
+  onRefreshWorkspaces: () => void;
+}> = ({
+  entries,
+  fleet,
+  sweepCount,
+  soleProjectPathOfBot,
+  threadActions,
+  onOpenProject,
+  onOpenThread,
+  onOpenBot,
+  onOpenSweep,
+  onRefreshWorkspaces,
+}) => {
+  const [expandedStage, setExpandedStage] = useState<FleetCardStage | null>(null);
+  const [sortMode, setSortMode] = useState<ProjectSortMode>('attention');
+  const [query, setQuery] = useState('');
+
+  const trimmedQuery = query.trim().toLowerCase();
+
+  const sortedProjects = useMemo(() => {
+    const ordered = sortProjectsForCommandCenter(entries, sortMode);
+    if (!trimmedQuery) return ordered;
+    return ordered.filter(({ project, enrichedThreads }) => {
+      if (project.name.toLowerCase().includes(trimmedQuery)) return true;
+      if (project.path?.toLowerCase().includes(trimmedQuery)) return true;
+      if (project.bots.some((bot) => bot.name.toLowerCase().includes(trimmedQuery))) return true;
+      return enrichedThreads.some((item) => item.thread.title.toLowerCase().includes(trimmedQuery));
+    });
+  }, [entries, sortMode, trimmedQuery]);
+
+  const expandedItems = useMemo<EnrichedThread[]>(() => {
+    if (!expandedStage) return [];
+    const list = fleet.itemsByStage[expandedStage];
+    if (!trimmedQuery) return list;
+    return list.filter(
+      (item) =>
+        item.thread.title.toLowerCase().includes(trimmedQuery) ||
+        item.projectName.toLowerCase().includes(trimmedQuery) ||
+        item.starterLabel.toLowerCase().includes(trimmedQuery) ||
+        item.preview.toLowerCase().includes(trimmedQuery) ||
+        (item.change?.changeId.toLowerCase().includes(trimmedQuery) ?? false)
+    );
+  }, [expandedStage, fleet.itemsByStage, trimmedQuery]);
+
+  const expandedRemoteRequests = useMemo(() => {
+    if (expandedStage !== 'needs') return [];
+    if (!trimmedQuery) return fleet.unmirroredRequests;
+    return fleet.unmirroredRequests.filter(
+      (entry) =>
+        entry.projectName.toLowerCase().includes(trimmedQuery) ||
+        entry.bot.name.toLowerCase().includes(trimmedQuery) ||
+        entry.request.text.toLowerCase().includes(trimmedQuery) ||
+        (entry.request.threadTitle?.toLowerCase().includes(trimmedQuery) ?? false)
+    );
+  }, [expandedStage, fleet.unmirroredRequests, trimmedQuery]);
+
+  const settleLanded = () => {
+    const targets = fleet.landedUnsettledThreads;
+    if (!targets.length) return;
+    for (const item of targets) threadActions.settleThread(item.thread.id);
+    toast.success(`Settled ${targets.length} landed thread${targets.length === 1 ? '' : 's'}`);
+  };
+
+  const activeProjectsCount = entries.filter((item) => item.health.totalOpen > 0 || item.health.workingBots > 0).length;
+
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col">
+      {/* Top command bar */}
+      <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-5">
+        <Folder size={15} className="shrink-0 text-neutral-400" />
+        <span className="text-[14px] font-semibold text-neutral-100">Projects</span>
+        <span className="hidden text-[12px] text-neutral-500 sm:inline">
+          · {entries.length} {entries.length === 1 ? 'project' : 'projects'}
+          {activeProjectsCount > 0 ? ` · ${activeProjectsCount} active` : ''}
+        </span>
+        <div className="ml-auto flex items-center gap-2">
+          {sweepCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenSweep}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-400/12 px-2.5 text-[12.5px] font-medium text-amber-200 ring-1 ring-amber-400/25 transition-colors duration-75 hover:bg-amber-400/20 hover:text-amber-100"
+            >
+              <Inbox size={13} />
+              <span>CEO Sweep</span>
+              <span className="rounded-full bg-amber-400/25 px-1.5 text-[11px] font-semibold tabular-nums text-amber-100">
+                {sweepCount}
+              </span>
+            </button>
+          )}
+          {fleet.counts.landedUnsettled > 0 && (
+            <button
+              type="button"
+              onClick={settleLanded}
+              title="Settle open threads whose changes have already merged to main"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/[0.045] px-2.5 text-[12px] font-medium text-neutral-300 ring-1 ring-white/[0.08] transition-colors duration-75 hover:bg-white/[0.09] hover:text-white"
+            >
+              <Archive size={12} />
+              <span>Settle landed</span>
+              <span className="tabular-nums text-neutral-400">{fleet.counts.landedUnsettled}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1120px] px-6 pb-10 pt-5">
+          {/* Fleet-wide status bar */}
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4" role="group" aria-label="Fleet status">
+            {FLEET_CARDS.map(({ stage, title, subtitle }) => {
+              const look = PIPELINE_STAGES[stage];
+              const count = fleet.counts[stage];
+              const active = expandedStage === stage;
+              return (
+                <button
+                  key={stage}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setExpandedStage(active ? null : stage)}
+                  className={`group relative flex min-w-0 flex-col rounded-2xl px-4 py-3.5 text-left ring-1 transition duration-100 ${look.tint} ${
+                    active ? 'ring-2 ring-white/40 brightness-110' : `${look.ring} hover:brightness-125`
+                  } ${expandedStage && !active ? 'opacity-65 hover:opacity-100' : ''}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <span className={`h-2 w-2 rounded-full ${count > 0 ? look.dot : 'bg-neutral-600'}`} />
+                      <span className="text-[12.5px] font-medium text-neutral-200">{title}</span>
+                    </span>
+                    <ChevronRight
+                      size={13}
+                      className={`text-neutral-500 transition-transform duration-150 ${active ? 'rotate-90 text-neutral-200' : 'group-hover:translate-x-0.5'}`}
+                    />
+                  </div>
+                  <div className={`mt-2 text-[28px] font-semibold leading-none tabular-nums ${count > 0 ? look.text : 'text-neutral-500'}`}>
+                    {count}
+                  </div>
+                  <div className="mt-1.5 truncate text-[11.5px] text-neutral-400">{subtitle}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Expanded cross-project live work list */}
+          {expandedStage && (
+            <section
+              aria-label={`${PIPELINE_STAGES[expandedStage].card} across all projects`}
+              className="mt-4 overflow-hidden rounded-2xl bg-white/[0.025] ring-1 ring-white/[0.08]"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-2.5">
+                <div className="flex items-center gap-2">
+                  <span className={`h-2 w-2 rounded-full ${PIPELINE_STAGES[expandedStage].dot}`} />
+                  <span className="text-[13px] font-semibold text-neutral-100">
+                    {PIPELINE_STAGES[expandedStage].card}
+                  </span>
+                  <span className="text-[12px] tabular-nums text-neutral-500">
+                    {expandedItems.length + expandedRemoteRequests.length} across fleet
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {expandedStage === 'done' && fleet.counts.landedUnsettled > 0 && (
+                    <button
+                      type="button"
+                      onClick={settleLanded}
+                      className="inline-flex h-6 items-center gap-1 rounded-md bg-white/[0.06] px-2 text-[11.5px] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <Archive size={11} /> Settle landed ({fleet.counts.landedUnsettled})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setExpandedStage(null)}
+                    aria-label="Collapse list"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-neutral-500 hover:bg-white/[0.06] hover:text-neutral-200"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+
+              {expandedItems.length === 0 && expandedRemoteRequests.length === 0 ? (
+                <div className="px-4 py-6 text-center text-[12.5px] text-neutral-500">
+                  Nothing in {PIPELINE_STAGES[expandedStage].card.toLowerCase()} right now.
+                </div>
+              ) : (
+                <div className="divide-y divide-white/[0.05]">
+                  {expandedRemoteRequests.map(({ request, bot, projectId, projectName }) => (
+                    <div
+                      key={`remote:${request.id}`}
+                      className="flex flex-wrap items-center gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.025]"
+                    >
+                      <MessageCircleQuestion size={14} className="shrink-0 text-amber-300" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[13.5px] font-medium text-neutral-100">
+                            {request.threadTitle || 'Remote thread request'}
+                          </span>
+                          <ProjectChip name={projectName} path={null} onClick={() => onOpenProject(projectId)} />
+                          {request.machineName && (
+                            <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] text-neutral-400">
+                              {request.machineName}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate text-[12.5px] text-amber-200/85">{request.text}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenBot(bot.id)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-amber-400/12 px-2.5 text-[12px] font-medium text-amber-200 ring-1 ring-amber-400/25 hover:bg-amber-400/20"
+                      >
+                        Answer in {bot.name}
+                        <ArrowUpRight size={12} />
+                      </button>
+                    </div>
+                  ))}
+                  {expandedItems.map((item) => (
+                    <div
+                      key={item.thread.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onOpenThread(item.thread.id)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          onOpenThread(item.thread.id);
+                        }
+                      }}
+                      className="group flex cursor-pointer flex-wrap items-center gap-3 px-4 py-2.5 outline-none transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.04]"
+                    >
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${PIPELINE_STAGES[item.stage].dot}`} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[13.5px] font-medium text-neutral-100">
+                            {item.thread.title || 'New thread'}
+                          </span>
+                          <ProjectChip
+                            name={item.projectName}
+                            path={item.projectPath}
+                            onClick={() => onOpenProject(item.projectId)}
+                          />
+                          {item.machineName && (
+                            <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] text-neutral-400">
+                              {item.machineName}
+                            </span>
+                          )}
+                          {item.change && <ChangeStatusPill change={item.change} compact />}
+                        </div>
+                        <div
+                          className={`mt-0.5 truncate text-[12.5px] ${
+                            item.stage === 'needs'
+                              ? 'text-amber-200/85'
+                              : item.stage === 'working'
+                                ? 'text-sky-300/85'
+                                : 'text-neutral-400'
+                          }`}
+                        >
+                          {item.preview}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {item.change && <ViewChangeButton change={item.change} compact />}
+                        {item.change?.isReadyToShip && (
+                          <ShipChangeButton
+                            change={item.change}
+                            threadId={item.thread.id}
+                            onOpenThread={onOpenThread}
+                            onShipped={onRefreshWorkspaces}
+                            compact
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            threadActions.settleThread(item.thread.id);
+                          }}
+                          className="hidden h-6 items-center rounded-md px-2 text-[11px] text-neutral-400 ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-neutral-100 group-hover:inline-flex"
+                        >
+                          Settle
+                        </button>
+                      </div>
+                      <div className="hidden w-24 shrink-0 sm:block">
+                        <StarterBadge
+                          starter={item.starter}
+                          projectPath={item.starter.kind === 'bot' ? soleProjectPathOfBot(item.starter.bot) : null}
+                          compact
+                        />
+                      </div>
+                      <span className="w-10 shrink-0 text-right text-[11.5px] tabular-nums text-neutral-500">
+                        {formatShortTime(new Date(item.activityAt))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Filter & sort bar */}
+          <div className="mt-6 flex flex-wrap items-center gap-2.5">
+            <div className="relative min-w-[200px] flex-1 max-w-[340px]">
+              <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-500" />
+              <input
+                type="text"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Filter projects, bots, or threads…"
+                className="h-8 w-full rounded-lg bg-white/[0.035] pl-8 pr-7 text-[12.5px] text-neutral-100 outline-none ring-1 ring-white/[0.07] placeholder:text-neutral-500 focus:bg-white/[0.05] focus:ring-white/[0.16]"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-neutral-200"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              <CommandDropdown<ProjectSortMode>
+                label="Sort projects"
+                value={sortMode}
+                options={SORT_OPTIONS}
+                onChange={setSortMode}
+                icon={<ListFilter size={12} className="text-neutral-400" />}
+              />
+            </div>
+          </div>
+
+          {/* Project cards grid */}
+          {entries.length === 0 ? (
+            <div className="mt-8 rounded-2xl bg-white/[0.025] px-6 py-10 text-center ring-1 ring-white/[0.06]">
+              <div className="text-[14px] font-medium text-neutral-200">No projects yet</div>
+              <p className="mt-1 text-[12.5px] text-neutral-500">
+                Add a project from the Threads tab (Add project) or the Code tab to start organizing bots and threads.
+              </p>
+            </div>
+          ) : sortedProjects.length === 0 ? (
+            <div className="mt-8 text-center text-[13px] text-neutral-500">No projects match “{query}”.</div>
+          ) : (
+            <ul className="mt-3.5 grid grid-cols-1 gap-3 md:grid-cols-2">
+              {sortedProjects.map(({ project, health }) => {
+                const hasAttention = health.needs > 0 || health.needsYouBots > 0;
+                const anyWorking = health.working > 0 || health.workingBots > 0;
+                const displayPath = compactPath(project.path);
+
+                return (
+                  <li key={project.id}>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onOpenProject(project.id)}
+                      onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          onOpenProject(project.id);
+                        }
+                      }}
+                      className={`group flex h-full cursor-pointer flex-col rounded-2xl p-4 text-left ring-1 transition-all duration-100 outline-none ${
+                        hasAttention
+                          ? 'bg-amber-400/[0.035] ring-amber-400/20 hover:bg-amber-400/[0.055] hover:ring-amber-400/30'
+                          : health.ready > 0
+                            ? 'bg-emerald-400/[0.025] ring-emerald-400/18 hover:bg-emerald-400/[0.045] hover:ring-emerald-400/28'
+                            : 'bg-white/[0.025] ring-white/[0.065] hover:bg-white/[0.045] hover:ring-white/[0.12]'
+                      }`}
+                    >
+                      {/* Header row */}
+                      <div className="flex items-start gap-3">
+                        <ProjectAvatarGlyph
+                          name={project.name}
+                          path={project.path}
+                          bot={project.bot}
+                          projectKey={project.key}
+                          size="md"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[14.5px] font-semibold text-neutral-100 group-hover:text-white">
+                              {project.name}
+                            </span>
+                            {anyWorking && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />}
+                            {!project.local && (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-neutral-400 ring-1 ring-white/[0.07]">
+                                <Globe size={9} /> Remote
+                              </span>
+                            )}
+                            {health.latestActivityAt > 0 && (
+                              <span className="ml-auto shrink-0 text-[11px] tabular-nums text-neutral-500">
+                                {relativeBotTime(health.latestActivityAt)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 truncate text-[11.5px] text-neutral-500">
+                            {displayPath
+                              ? displayPath
+                              : health.mirroredThreads > 0
+                                ? `${health.mirroredThreads} mirrored thread${health.mirroredThreads === 1 ? '' : 's'} · another machine`
+                                : 'On another machine'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Live health status pills */}
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                        {health.needs > 0 && (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${PIPELINE_STAGES.needs.pillBg}`}>
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                            {health.needs} needs you
+                          </span>
+                        )}
+                        {health.ready > 0 && (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${PIPELINE_STAGES.ready.pillBg}`}>
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                            {health.ready} ready to ship
+                          </span>
+                        )}
+                        {health.working > 0 && (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${PIPELINE_STAGES.working.pillBg}`}>
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                            {health.working} working
+                          </span>
+                        )}
+                        {health.done > 0 && (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${PIPELINE_STAGES.done.pillBg}`}>
+                            {health.done} done
+                          </span>
+                        )}
+                        {health.totalOpen === 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-white/[0.035] px-2 py-0.5 text-[11px] text-neutral-500 ring-1 ring-white/[0.06]">
+                            {health.settled > 0 ? `All clear · ${health.settled} settled` : project.local ? 'Idle · no open threads' : 'Synced · no active work'}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Latest activity snippet */}
+                      {health.latestSummary && (
+                        <div className="mt-2.5 truncate text-[12px] text-neutral-400">
+                          {health.latestSummary}
+                        </div>
+                      )}
+
+                      {/* Footer: project bots */}
+                      <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-3">
+                        {project.bots.length > 0 ? (
+                          <>
+                            {project.bots.slice(0, 3).map((bot) => (
+                              <button
+                                key={bot.id}
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onOpenBot(bot.id);
+                                }}
+                                title={`Open chat with ${bot.name}`}
+                                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] ring-1 transition-colors duration-75 ${
+                                  bot.needsYou
+                                    ? 'bg-amber-400/12 text-amber-200 ring-amber-400/25 hover:bg-amber-400/20'
+                                    : 'bg-white/[0.04] text-neutral-300 ring-white/[0.07] hover:bg-white/[0.09] hover:text-white'
+                                }`}
+                              >
+                                <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[11px]">
+                                  <BotFaceMini bot={bot} px={13} projectPath={project.bots.length === 1 ? project.path : null} />
+                                </span>
+                                <span className="max-w-[110px] truncate">{bot.name}</span>
+                                {botIsWorking(bot) && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />}
+                              </button>
+                            ))}
+                            {project.bots.length > 3 && (
+                              <span className="text-[11px] text-neutral-500">+{project.bots.length - 3} more</span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-neutral-500">
+                            <Sparkles size={11} className="opacity-60" /> No project bot yet
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

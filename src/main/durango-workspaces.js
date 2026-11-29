@@ -418,18 +418,31 @@ const readLocalChange = (workspacePath) => {
 const landRuns = new Map(); // workspace path -> { promise, startedAt }
 const serveRuns = new Map(); // workspace path -> { child, queued }
 
-/**
- * Everything the workspace bar shows. Local by default (reads
- * `~/.durango/workspaces.json`, `~/.durango/server-slots.json`, and the
- * workspace's `.durango/change.json` directly with zero subprocess spawns);
- * `remote` adds the change's Source status and URL, which needs the network
- * and a signed-in CLI.
- */
-export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, remote = false, env }) => {
+const localChangeSummary = (local) => {
+  const changeId = local.changeId ?? local.lastChangeId ?? null;
+  if (!changeId) return null;
+  const checked = local.checked && typeof local.checked === 'object' ? local.checked : null;
+  const checksPassed = Boolean(checked && (!local.editsDigest || checked.digest === local.editsDigest));
+  const checkedTargets =
+    checksPassed && checked.commands && typeof checked.commands === 'object' ? Object.keys(checked.commands) : [];
+  const conflictCount = Array.isArray(local.conflictFiles) ? local.conflictFiles.length : 0;
+  const status = local.changeId ? (local.status ?? 'open') : (local.status ?? (local.lastChangeId ? 'landed' : null));
+  return {
+    changeId,
+    status,
+    url: null,
+    title: null,
+    rejection: null,
+    ...(checksPassed ? { checksPassed: true } : {}),
+    ...(checkedTargets.length ? { checkedTargets } : {}),
+    ...(conflictCount > 0 ? { conflictCount } : {}),
+    ...(typeof local.updatedAt === 'string' ? { updatedAt: local.updatedAt } : {}),
+  };
+};
+
+const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, registry, slots) => {
   const exists = typeof workspacePath === 'string' && existsSync(workspacePath);
   const local = exists ? readLocalChange(workspacePath) : {};
-  const changeId = local.changeId ?? local.lastChangeId ?? null;
-  const registry = readWorkspaceRegistry();
   let entry = registry.find(
     (candidate) =>
       candidate.path === workspacePath ||
@@ -453,28 +466,11 @@ export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, 
   }
   let server = null;
   if (entry?.name) {
-    const slots = readWorkspaceServerSlots();
     server = slots.running.has(entry.name) ? 'running' : slots.queued.has(entry.name) ? 'queued' : null;
   }
   const served = serveRuns.get(workspacePath);
   if (!server && served) server = served.queued ? 'queued' : 'starting';
-  let change = changeId ? { changeId, status: local.status ?? null, url: null, title: null, rejection: null } : null;
-  if (remote && change && exists) {
-    const shown = await runBundledCli(['change', 'show', changeId, '--json'], { cwd: workspacePath, env, timeout: 30_000 }).catch(
-      () => null
-    );
-    if (shown?.json?.ok && shown.json.change) {
-      change = {
-        changeId,
-        status: shown.json.change.status ?? change.status,
-        url: shown.json.url ?? null,
-        title: shown.json.change.title ?? null,
-        rejection: shown.json.change.rejection?.message ?? null,
-      };
-    } else if (shown?.json && !shown.json.ok) {
-      change.error = shown.json.error ?? null;
-    }
-  }
+  const change = localChangeSummary(local);
   const lastUsed = exists ? workspaceLastUsedMs(workspacePath, entry?.createdAt) : 0;
   const staleDays = lastUsed > 0 ? Math.floor((Date.now() - lastUsed) / (24 * 60 * 60 * 1000)) : 0;
   return {
@@ -487,6 +483,61 @@ export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, 
     lastUsedAt: lastUsed > 0 ? new Date(lastUsed).toISOString() : null,
     staleDays,
   };
+};
+
+/**
+ * Everything the workspace bar shows. Local by default (reads
+ * `~/.durango/workspaces.json`, `~/.durango/server-slots.json`, and the
+ * workspace's `.durango/change.json` directly with zero subprocess spawns);
+ * `remote` adds the change's Source status and URL, which needs the network
+ * and a signed-in CLI.
+ */
+export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, remote = false, env }) => {
+  const registry = readWorkspaceRegistry();
+  const slots = readWorkspaceServerSlots();
+  const base = resolveWorkspaceStatusLocal({ path: workspacePath, name, repo }, registry, slots);
+  let change = base.change;
+  if (remote && change && base.exists) {
+    const shown = await runBundledCli(['change', 'show', change.changeId, '--json'], { cwd: workspacePath, env, timeout: 30_000 }).catch(
+      () => null
+    );
+    if (shown?.json?.ok && shown.json.change) {
+      change = {
+        ...change,
+        status: shown.json.change.status ?? change.status,
+        url: shown.json.url ?? null,
+        title: shown.json.change.title ?? null,
+        rejection: shown.json.change.rejection?.message ?? null,
+      };
+    } else if (shown?.json && !shown.json.ok) {
+      change = { ...change, error: shown.json.error ?? null };
+    }
+  }
+  return { ...base, change };
+};
+
+/**
+ * Fast local-only batch lookup for many thread workspaces (Command Center,
+ * Project Pipeline, Fleet Radar, Sweep). Reads workspaces.json and
+ * server-slots.json once with zero subprocess spawns.
+ */
+export const durangoWorkspaceStatuses = (items) => {
+  const registry = readWorkspaceRegistry();
+  const slots = readWorkspaceServerSlots();
+  const statuses = {};
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item.id !== 'string' || typeof item.path !== 'string' || !item.path) continue;
+    statuses[item.id] = resolveWorkspaceStatusLocal(
+      {
+        path: item.path,
+        name: typeof item.name === 'string' ? item.name : undefined,
+        repo: typeof item.repo === 'string' ? item.repo : undefined,
+      },
+      registry,
+      slots
+    );
+  }
+  return { ok: true, statuses };
 };
 
 /**

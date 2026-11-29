@@ -140,12 +140,20 @@ export type SidebarV2Settings = {
 export type SidebarV3Settings = {
   /** The bot open in the main panel. */
   selectedBotId?: string | null;
-  /** What the main panel shows: the picked bot, the selected thread (the usual thread view), the projects window or one project. */
-  view?: 'bot' | 'thread' | 'projects' | 'project';
-  /** The project open in the projects window: a Durango Code project id, or `bot:<botId>` for a project bot's project not open here. */
+  /** What the main panel shows: the picked bot, the selected thread (the usual thread view), the projects command center, one project, or the CEO sweep inbox. */
+  view?: 'bot' | 'thread' | 'projects' | 'project' | 'sweep';
+  /** The project open in the projects window: a Durango Code project id, or `project:<key>` / `bot:<botId>` for a remote project. */
   selectedProjectId?: string | null;
   /** The thread open in the thread view came from this project's page (Esc goes back to it). */
   threadFromProjectId?: string | null;
+  /** Which Command Center view opened the thread (Esc returns there when set). */
+  threadFromView?: 'projects' | 'project' | 'sweep' | null;
+  /** Preferred layout on Project pages: List or Kanban Board. */
+  projectViewMode?: 'list' | 'board';
+  /** Whether the right-hand Active Work / Fleet Radar rail is open inside bot chats. */
+  botRadarOpen?: boolean;
+  /** Bots whose nested active threads preview is expanded in the Bots sidebar. */
+  expandedBotThreadIds?: string[];
   /** Project keys (or "other") currently collapsed in the Bots sidebar. */
   collapsedBotProjects?: string[];
 };

@@ -195,6 +195,10 @@ export type DurangoWorkspaceStatus = {
     url: string | null;
     title: string | null;
     rejection: string | null;
+    checksPassed?: boolean;
+    checkedTargets?: string[];
+    conflictCount?: number;
+    updatedAt?: string | null;
     error?: string | null;
   } | null;
   /** A `land` started from the app is waiting for the train. */
@@ -1570,6 +1574,9 @@ type OrionCodexBrowserIntegrationStatus = {
         /** Also ask Durango Source for the change's status and URL. */
         remote?: boolean;
       }) => Promise<DurangoWorkspaceStatus>;
+      durangoWorkspaceStatuses?: (input: {
+        workspaces: Array<{ id: string; path: string; name?: string; repo?: string }>;
+      }) => Promise<{ ok: boolean; statuses: Record<string, DurangoWorkspaceStatus>; error?: string }>;
       /** The workspace directories in `paths` that no longer exist. */
       missingDurangoWorkspaces?: (input: { paths: string[] }) => Promise<string[]>;
       /** `durango-code ws prune`: removes workspaces whose change merged or was abandoned, or that sat idle with no change. */

@@ -119,6 +119,7 @@ contextBridge.exposeInMainWorld('orion', {
   findDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:find', input),
   removeDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:remove', input),
   durangoWorkspaceStatus: (input) => ipcRenderer.invoke('durangoWorkspace:status', input),
+  durangoWorkspaceStatuses: (input) => ipcRenderer.invoke('durangoWorkspace:statuses', input),
   missingDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:missing', input),
   pruneDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:prune', input),
   inspectDurangoWorkspaceDebris: () => ipcRenderer.invoke('durangoWorkspace:debris'),
