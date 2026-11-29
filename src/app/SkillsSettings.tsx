@@ -14,11 +14,21 @@ export type SkillsSettingsProps = {
 const SKILL_PROVIDER_LABELS: Record<SkillProviderId, string> = {
   claude: 'Claude',
   antigravity: 'Antigravity',
+  codex: 'Codex',
 };
 
 const formatSkillPathTooltip = (skill: SkillEntry) => {
-  const paths = skill.locations?.length ? skill.locations.map((loc) => loc.path) : [skill.path];
-  return paths.join('\n');
+  const locations = skill.locations;
+  if (!Array.isArray(locations) || locations.length === 0) return skill.path;
+  const lines = locations.map((loc) => {
+    const suffix = loc.isSymlink ? ' (symlink)' : '';
+    const state = loc.enabled ? '' : ' [inactive]';
+    return `${loc.path}${suffix}${state}`;
+  });
+  if (skill.isExternalSymlink && skill.canonicalPath) {
+    lines.push(`Target: ${skill.canonicalPath}`);
+  }
+  return lines.join('\n');
 };
 
 const summarizeImport = (results: SkillImportResult[]) => {
@@ -31,8 +41,11 @@ const summarizeImport = (results: SkillImportResult[]) => {
   if (replaced.length > 0) parts.push(`replaced ${replaced.length}`);
   if (skipped.length > 0) parts.push(`skipped ${skipped.length}`);
   const summary = parts.length > 0 ? `${parts.join(', ')}.` : '';
+  const warnings = results
+    .filter((entry) => entry.warning)
+    .map((entry) => `${entry.id}: ${entry.warning}`);
   const errors = failed.map((entry) => `${entry.id}: ${entry.error || 'Import failed.'}`);
-  return [summary, ...errors].filter(Boolean).join(' ');
+  return [summary, ...warnings, ...errors].filter(Boolean).join(' ');
 };
 
 const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenInEditor }: SkillsSettingsProps) {
@@ -185,10 +198,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             </div>
             <div className="skills-toolbar-caption">
               Skills are discovered from <span className="skills-path">{skillsPath}</span>,{' '}
-              <span className="skills-path">~/.agents/skills</span>, and{' '}
-              <span className="skills-path">~/.gemini/config/skills</span>. Imported skills are stored in{' '}
-              <span className="skills-path">{skillsPath}</span> and linked for Antigravity. Deactivating a skill parks
-              its folder and links next door so nothing loads it.
+              <span className="skills-path">~/.agents/skills</span>,{' '}
+              <span className="skills-path">~/.gemini/config/skills</span>, and{' '}
+              <span className="skills-path">~/.gemini/skills</span>. Imported skills are stored in{' '}
+              <span className="skills-path">{skillsPath}</span> and linked for Antigravity and Codex. Deactivating a
+              skill parks its folder and links next door so nothing loads it.
             </div>
           </div>
           <div className="skills-toolbar-actions">
@@ -207,7 +221,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               className="btn secondary small"
               disabled={loading}
               onClick={() => void refresh()}
-              title="Re-read the skills folder"
+              title="Re-read all skills folders"
             >
               <RefreshCw size={13} className={loading ? 'spinning' : ''} />
               Refresh
@@ -233,7 +247,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             <input
               type="text"
               className="skills-filter-input"
-              placeholder="Filter skills"
+              placeholder="Filter skills or agents"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
@@ -263,6 +277,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             {visibleSkills.map((skill) => {
               const busy = busyPath === skill.path;
               const providers = skill.providers?.length ? skill.providers : [];
+              const locationsTooltip = formatSkillPathTooltip(skill);
               return (
                 // Keyed by path, not id: the same id can exist in multiple roots
                 // when distinct folders are installed separately.
@@ -279,7 +294,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                       </button>
                       {skill.version && <span className="provider-version">v{skill.version}</span>}
                       {providers.map((provider) => (
-                        <span key={provider} className="skills-provider-badge">
+                        <span key={provider} className="skills-provider-badge" title={locationsTooltip}>
                           {SKILL_PROVIDER_LABELS[provider]}
                         </span>
                       ))}
@@ -288,8 +303,9 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                     <div className="skills-row-desc" title={skill.description || undefined}>
                       {skill.description || 'No description in SKILL.md — agents will rarely pick this skill.'}
                     </div>
-                    <div className="skills-row-meta truncate" title={formatSkillPathTooltip(skill)}>
+                    <div className="skills-row-meta truncate" title={locationsTooltip}>
                       {skill.id} · {skill.files} file{skill.files === 1 ? '' : 's'} · {formatBytes(skill.bytes)}
+                      {skill.isExternalSymlink ? ' · linked' : ''}
                     </div>
                   </div>
                   <label
@@ -327,7 +343,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
                   <button
                     type="button"
                     className="settings-item-action danger"
-                    title="Delete this skill"
+                    title={skill.isExternalSymlink ? 'Remove symlink' : 'Delete this skill'}
                     disabled={busy}
                     onClick={() => void handleDelete(skill)}
                   >

@@ -90,6 +90,7 @@ try {
   const bundled = await installBundledSkillsFrom(bundledRoot);
   assert.deepEqual(bundled.installed, ['use-orion-cli']);
   assert.deepEqual(bundled.skipped.sort(), ['deleted-bundle', 'upgrade-reconcile']);
+  assert.equal(bundled.mirrored, true, 'bundled install and upgrade reconciliation should report mirrored: true');
 
   // Upgrade reconciled missing ~/.agents/skills/upgrade-reconcile link.
   const reconciledLink = path.join(agentsSkillsDirectory(), 'upgrade-reconcile');
@@ -98,6 +99,13 @@ try {
     await fs.realpath(reconciledLink),
     await fs.realpath(path.join(skillsDirectory(), 'upgrade-reconcile'))
   );
+  // One-time mirrored receipt: if the user intentionally unlinks the mirror later,
+  // re-running installBundledSkillsFrom must not re-create it.
+  await fs.unlink(reconciledLink);
+  const afterUnlink = await installBundledSkillsFrom(bundledRoot);
+  assert.equal(afterUnlink.mirrored, undefined);
+  assert.equal(await lstatOrNull(reconciledLink), null, 'intentionally removed mirror must not be re-created on next launch');
+
   // Deliberately deleted bundle must NOT be resurrected or linked.
   assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'deleted-bundle')), null);
   assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), 'deleted-bundle')), null);
@@ -117,7 +125,8 @@ try {
   assert.equal(listed.ok, true);
   const bundledRow = listed.skills.find((s) => s.id === 'use-orion-cli');
   assert.ok(bundledRow, 'bundled skill should appear once in listSkills');
-  assert.deepEqual(bundledRow.providers, ['claude', 'antigravity']);
+  assert.deepEqual(bundledRow.providers, ['claude', 'antigravity', 'codex']);
+  assert.equal(bundledRow.isExternalSymlink, false);
   assert.equal(bundledRow.enabled, true);
 
   assert.deepEqual(await setSkillEnabled({ id: 'use-orion-cli', enabled: false }), { ok: true });
@@ -126,18 +135,25 @@ try {
     /bundled/
   );
   assert.equal(await lstatOrNull(bundledAgentsLink), null, 'toggling OFF must remove symlink from active ~/.agents/skills');
+  const bundledDisabledAgentsLink = path.join(agentsDisabledSkillsDirectory(), 'use-orion-cli');
   assert.equal(
-    (await lstatOrNull(path.join(agentsDisabledSkillsDirectory(), 'use-orion-cli')))?.isSymbolicLink(),
+    (await lstatOrNull(bundledDisabledAgentsLink))?.isSymbolicLink(),
     true,
     'toggling OFF should park symlink in ~/.agents/skills-disabled'
   );
+  assert.equal(
+    await fs.realpath(bundledDisabledAgentsLink),
+    await fs.realpath(path.join(disabledSkillsDirectory(), 'use-orion-cli')),
+    'parked symlink in ~/.agents/skills-disabled must resolve to disabled canonical folder (zero dangling links)'
+  );
   await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsDisabledSkillsDirectory());
 
   listed = await listSkills();
   const disabledBundledRows = listed.skills.filter((s) => s.id === 'use-orion-cli');
   assert.equal(disabledBundledRows.length, 1, 'disabled symlinked skill must stay deduplicated as one row');
   assert.equal(disabledBundledRows[0].enabled, false);
-  assert.deepEqual(disabledBundledRows[0].providers, ['claude', 'antigravity']);
+  assert.deepEqual(disabledBundledRows[0].providers, ['claude', 'antigravity', 'codex']);
 
   const bundledAgain = await installBundledSkillsFrom(bundledRoot);
   assert.deepEqual(bundledAgain.installed, []);
@@ -206,6 +222,7 @@ try {
   await writeSkill(claudeImportSource, 'no-clobber', 'imported-claude-skill');
   const noClobberImport = await installSkillFrom(claudeImportSource, { overwriteAll: true });
   assert.equal(noClobberImport.result.status, 'imported');
+  assert.ok(noClobberImport.result.warning, 'mirror collision should surface a warning on import');
   assert.equal((await lstatOrNull(existingAgentsDir))?.isSymbolicLink(), false, 'must not replace user real dir with symlink');
   assert.match(await fs.readFile(path.join(existingAgentsDir, 'SKILL.md'), 'utf-8'), /user-owned-agents-skill/);
   assert.match(await fs.readFile(path.join(skillsDirectory(), 'no-clobber', 'SKILL.md'), 'utf-8'), /imported-claude-skill/);
@@ -215,7 +232,7 @@ try {
   assert.equal(noClobberRows.length, 2, 'two distinct real directories with the same id must stay separate rows');
   const noClobberAgentsRow = noClobberRows.find((s) => path.resolve(s.path) === path.resolve(existingAgentsDir));
   const noClobberClaudeRow = noClobberRows.find((s) => path.resolve(s.path) === path.resolve(path.join(skillsDirectory(), 'no-clobber')));
-  assert.deepEqual(noClobberAgentsRow?.providers, ['antigravity']);
+  assert.deepEqual(noClobberAgentsRow?.providers, ['antigravity', 'codex']);
   assert.deepEqual(noClobberClaudeRow?.providers, ['claude']);
 
   // Toggling only the ~/.agents/skills copy by path leaves the ~/.claude/skills copy active.
@@ -265,7 +282,9 @@ try {
     true
   );
   await assertNoDanglingSymlinksIn(geminiSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiDisabledSkillsDirectory());
   await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsDisabledSkillsDirectory());
   await assertNoDanglingSymlinksIn(skillsDirectory());
 
   listed = await listSkills();
@@ -411,13 +430,13 @@ try {
   assert.ok(await lstatOrNull(ambigGemini));
 
   listed = await listSkills();
-  for (const [id, expectedPath] of [
-    ['standalone-agents', standaloneAgents],
-    ['standalone-gemini', standaloneGemini],
+  for (const [id, expectedPath, expectedProviders] of [
+    ['standalone-agents', standaloneAgents, ['antigravity', 'codex']],
+    ['standalone-gemini', standaloneGemini, ['antigravity']],
   ]) {
     const row = listed.skills.find((s) => s.id === id);
     assert.ok(row, `${id} should be discovered`);
-    assert.deepEqual(row.providers, ['antigravity']);
+    assert.deepEqual(row.providers, expectedProviders);
     assert.equal(path.resolve(row.path), path.resolve(expectedPath));
     assert.deepEqual(
       await locateSkillDirectory({ id, skillPath: expectedPath, enabled: true }),
@@ -516,7 +535,8 @@ try {
   listed = await listSkills();
   const extRows = listed.skills.filter((s) => s.id === 'ext-skill');
   assert.equal(extRows.length, 1);
-  assert.deepEqual(extRows[0].providers, ['claude', 'antigravity']);
+  assert.deepEqual(extRows[0].providers, ['claude', 'antigravity', 'codex']);
+  assert.equal(extRows[0].isExternalSymlink, true);
   assert.deepEqual(await setSkillEnabled({ id: 'ext-skill', skillPath: extClaudeLink, enabled: false }), { ok: true });
   assert.equal(await lstatOrNull(extClaudeLink), null);
   assert.equal(await lstatOrNull(extAgentsLink), null);
@@ -535,6 +555,62 @@ try {
     await fs.readFile(path.join(externalSkillDir, 'SKILL.md'), 'utf-8'),
     /external dev skill/,
     'deleting a symlink-only skill must never delete the external target directory'
+  );
+
+  // 9b. Chained external symlink where a stationary disabled alias pointed through
+  //     an active alias must retarget directly and never dangle when disabled.
+  const chainedExternal = path.join(testHome, 'dev', 'chained-ext');
+  await writeSkill(chainedExternal, 'chained-ext', 'chained external');
+  const activeClaudeExt = path.join(skillsDirectory(), 'chained-ext');
+  const disabledAgentsChained = path.join(agentsDisabledSkillsDirectory(), 'chained-ext');
+  await fs.symlink(chainedExternal, activeClaudeExt);
+  await fs.symlink(activeClaudeExt, disabledAgentsChained);
+  assert.deepEqual(
+    await setSkillEnabled({ id: 'chained-ext', skillPath: activeClaudeExt, enabled: false }),
+    { ok: true }
+  );
+  assert.equal(await fs.realpath(disabledAgentsChained), await fs.realpath(chainedExternal));
+  await assertNoDanglingSymlinksIn(agentsDisabledSkillsDirectory());
+  await assertNoDanglingSymlinksIn(disabledSkillsDirectory());
+
+  // 9c. Replacing a disabled external symlink must NOT hijack an independent disabled
+  //     alias pointing at the same external folder.
+  const sharedExternal = path.join(testHome, 'dev', 'shared-ext');
+  await writeSkill(sharedExternal, 'shared-ext', 'shared external original');
+  await fs.symlink(sharedExternal, path.join(disabledSkillsDirectory(), 'ext-replace'));
+  const independentDisabledAlias = path.join(agentsDisabledSkillsDirectory(), 'independent-alias');
+  await fs.symlink(sharedExternal, independentDisabledAlias);
+  const extReplaceSrc = path.join(testHome, 'sources', 'ext-replace-src');
+  await writeSkill(extReplaceSrc, 'ext-replace', 'imported-new');
+  const extReplaceResult = await installSkillFrom(extReplaceSrc, { overwriteAll: true });
+  assert.equal(extReplaceResult.result.status, 'replaced');
+  assert.equal(
+    await fs.realpath(independentDisabledAlias),
+    await fs.realpath(sharedExternal),
+    'independent disabled alias pointing at external dir must stay untouched'
+  );
+  assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), 'independent-alias')), null);
+
+  // 9d. Deleting a disabled duplicate folder must NOT unlink a separate active duplicate's Agents symlink.
+  const twinActive = path.join(skillsDirectory(), 'twin-skill');
+  const twinDisabled = path.join(disabledSkillsDirectory(), 'twin-skill');
+  const twinAgentsLink = path.join(agentsSkillsDirectory(), 'twin-skill');
+  await writeSkill(twinActive, 'twin-skill', 'active-twin');
+  await writeSkill(twinDisabled, 'twin-skill', 'disabled-twin');
+  await fs.symlink(twinActive, twinAgentsLink);
+  const twinDeleted = await deleteSkill({
+    id: 'twin-skill',
+    skillPath: twinDisabled,
+    enabled: false,
+    confirm: false,
+  });
+  assert.equal(twinDeleted.ok, true);
+  assert.equal(twinDeleted.removedLinks, 0);
+  assert.equal(await lstatOrNull(twinDisabled), null);
+  assert.equal(
+    await fs.realpath(twinAgentsLink),
+    await fs.realpath(twinActive),
+    'active duplicate Agents symlink must survive deleting the disabled duplicate'
   );
 
   // 10. Collision safety: toggling OFF must abort before moving anything if a
