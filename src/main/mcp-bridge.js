@@ -191,6 +191,22 @@ export const requestSubagentStop = ({ getSender, threadId }, args) =>
 // path carries an exact token, so concurrent runs never route by cwd.
 export const mcpBridgeSessions = new Map(); // token -> { getSender, threadId, runId, projectPath, accessMode }
 
+const combineAbortSignals = (first, second) => {
+  if (first && second) return AbortSignal.any([first, second]);
+  return first ?? second ?? undefined;
+};
+
+const verifyBridgeServerIdentity = (session, serverName, options = {}) => {
+  const meta = session.onDemandMcps?.getServerMeta?.(serverName);
+  if (!meta) return;
+  if (options.expectedServerId && meta.id && meta.id !== options.expectedServerId) {
+    throw Object.assign(new Error('Bound MCP server identity does not match the active bridge session.'), { code: -32001 });
+  }
+  if (options.expectedServerFingerprint && meta.fingerprint && meta.fingerprint !== options.expectedServerFingerprint) {
+    throw Object.assign(new Error('Bound MCP server configuration changed; re-run the tool to continue.'), { code: -32001 });
+  }
+};
+
 /**
  * Read a SEP-1865 `ui://` resource strictly from the exact bound bridge
  * session token (never scanning other sessions by nickname). Returns `null`
@@ -202,7 +218,12 @@ export const readMcpResourceFromBridgeSession = async (bridgeToken, serverName, 
   }
   const session = mcpBridgeSessions.get(bridgeToken);
   if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
-  return await session.onDemandMcps.readResource(serverName, resourceUri, options);
+  if (session.abortController?.signal?.aborted) {
+    throw Object.assign(new Error('The originating MCP bridge session was aborted.'), { code: -32001 });
+  }
+  verifyBridgeServerIdentity(session, serverName, options);
+  const signal = combineAbortSignals(options.signal, session.abortController?.signal);
+  return await session.onDemandMcps.readResource(serverName, resourceUri, { ...options, signal });
 };
 
 export const listMcpToolsFromBridgeSession = async (bridgeToken, serverName, options = {}) => {
@@ -211,8 +232,19 @@ export const listMcpToolsFromBridgeSession = async (bridgeToken, serverName, opt
   }
   const session = mcpBridgeSessions.get(bridgeToken);
   if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
+  if (session.abortController?.signal?.aborted) {
+    throw Object.assign(new Error('The originating MCP bridge session was aborted.'), { code: -32001 });
+  }
+  if (session.accessMode === 'read-only' || options.accessMode === 'read-only') {
+    throw Object.assign(
+      new Error(`Read only: tools of connected apps (${serverName}) can't be called. Switch the access mode to allow MCP App tool calls.`),
+      { code: -32003 }
+    );
+  }
+  verifyBridgeServerIdentity(session, serverName, options);
   if (typeof session.onDemandMcps.listToolsForApp !== 'function') return null;
-  return await session.onDemandMcps.listToolsForApp(serverName, options);
+  const signal = combineAbortSignals(options.signal, session.abortController?.signal);
+  return await session.onDemandMcps.listToolsForApp(serverName, { ...options, signal });
 };
 
 export const callMcpToolFromBridgeSession = async (bridgeToken, serverName, toolName, toolArgs, options = {}) => {
@@ -221,8 +253,27 @@ export const callMcpToolFromBridgeSession = async (bridgeToken, serverName, tool
   }
   const session = mcpBridgeSessions.get(bridgeToken);
   if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
+  if (session.abortController?.signal?.aborted) {
+    throw Object.assign(new Error('The originating MCP bridge session was aborted.'), { code: -32001 });
+  }
+  const effectiveAccessMode =
+    session.accessMode === 'read-only' || options.accessMode === 'read-only'
+      ? 'read-only'
+      : session.accessMode ?? options.accessMode ?? null;
+  if (effectiveAccessMode === 'read-only') {
+    throw Object.assign(
+      new Error(`Read only: tools of connected apps (${serverName}) can't be called. Switch the access mode to allow MCP App tool calls.`),
+      { code: -32003 }
+    );
+  }
+  verifyBridgeServerIdentity(session, serverName, options);
   if (typeof session.onDemandMcps.callToolForApp !== 'function') return null;
-  return await session.onDemandMcps.callToolForApp(serverName, toolName, toolArgs, options);
+  const signal = combineAbortSignals(options.signal, session.abortController?.signal);
+  return await session.onDemandMcps.callToolForApp(serverName, toolName, toolArgs, {
+    ...options,
+    signal,
+    accessMode: effectiveAccessMode,
+  });
 };
 
 let mcpBridgeInstanceIdCache = null;
@@ -348,20 +399,27 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
         const sender = session.getSender?.();
         if (sender && !sender.isDestroyed?.()) {
           const safeMcpApp = redactCall(mcpApp);
-          const resourceHandle = issueMcpAppResourceHandle({
-            runId: capturedRunId,
-            threadId: capturedThreadId,
-            providerId: session.providerId,
-            serverName: safeMcpApp.serverName,
-            serverId: safeMcpApp.serverId,
-            resourceUri: safeMcpApp.resourceUri,
-            projectPath: session.projectPath,
-            bridgeToken: session.token,
-            attachedServerIds: session.attachedServerIds,
-            inlineHtml: safeMcpApp.inlineHtml ?? null,
-            inlineCsp: safeMcpApp.csp ?? null,
-            inlineMimeType: safeMcpApp.mimeType ?? null,
-          });
+          const bridgeMeta = session.onDemandMcps?.getServerMeta?.(safeMcpApp.serverName) ?? null;
+          const resourceHandle = issueMcpAppResourceHandle(
+            {
+              runId: capturedRunId,
+              threadId: capturedThreadId,
+              providerId: session.providerId,
+              serverKind: 'bridge',
+              serverName: safeMcpApp.serverName,
+              serverId: bridgeMeta?.id ?? safeMcpApp.serverId,
+              serverFingerprint: bridgeMeta?.fingerprint ?? null,
+              resourceUri: safeMcpApp.resourceUri,
+              projectPath: session.projectPath,
+              bridgeToken: session.token,
+              accessMode: session.accessMode ?? null,
+              attachedServerIds: session.attachedServerIds,
+              inlineHtml: safeMcpApp.inlineHtml ?? null,
+              inlineCsp: safeMcpApp.csp ?? null,
+              inlineMimeType: safeMcpApp.mimeType ?? null,
+            },
+            { redact: redactCall }
+          );
           const boundMcpApp = resourceHandle ? { ...safeMcpApp, resourceHandle } : safeMcpApp;
           const safeText = redactCall(text);
           const safeInput = formatToolInput(boundMcpApp.toolInput);
@@ -1151,6 +1209,8 @@ export const registerMcpBridgeForRun = async ({
       // config, Muse root) get only the bridge: the run's own servers load
       // on demand through it.
       userServers: [],
+      hasOnDemandServer: (name) => onDemandMcps.has(name),
+      getOnDemandServerMeta: (name) => onDemandMcps.getServerMeta?.(name) ?? null,
       // Settled browser mode after provider-specific fallbacks (Codex's
       // extension check runs after registration).
       setBrowserMode: (mode) => {
@@ -1166,6 +1226,9 @@ export const registerMcpBridgeForRun = async ({
         browserMode: nextBrowserMode,
         getSender: nextGetSender,
       } = {}) => {
+        if (!session.abortController.signal.aborted) {
+          session.abortController.abort(new Error('The MCP bridge turn was rebound.'));
+        }
         if (nextRunId) session.runId = nextRunId;
         if (nextModelId) session.modelId = nextModelId;
         if (nextAccessMode) session.accessMode = nextAccessMode;

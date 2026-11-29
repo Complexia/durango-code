@@ -1139,16 +1139,21 @@ export const resolveOrionMcpsForRun = async (attachedIds = [], { signal } = {}) 
  * Resolve one saved Orion MCP server's live connection (by id or nickname) so
  * the main process can fetch a SEP-1865 `ui://` resource from it. Secrets stay
  * strictly in the main process.
+ *
+ * Security: when `serverId` is supplied, ONLY an exact `entry.id === serverId`
+ * match is accepted — NEVER fall back to a nickname match across a different
+ * server identity.
  */
 export const resolveOrionMcpServerConnection = async ({ serverId, serverName, attachedServerIds = [], signal } = {}) => {
   const attached = new Set(Array.isArray(attachedServerIds) ? attachedServerIds : []);
   const servers = await readOrionMcpRegistry();
-  const match = servers.find(
-    (entry) =>
-      (entry.enabled || attached.has(entry.id)) &&
-      ((typeof serverId === 'string' && serverId && entry.id === serverId) ||
-        (typeof serverName === 'string' && serverName && entry.nickname === serverName))
-  );
+  const targetId = typeof serverId === 'string' && serverId.trim() ? serverId.trim() : null;
+  const targetName = typeof serverName === 'string' && serverName.trim() ? serverName.trim() : null;
+  const match = servers.find((entry) => {
+    if (!(entry.enabled || attached.has(entry.id))) return false;
+    if (targetId) return entry.id === targetId;
+    return Boolean(targetName && entry.nickname === targetName);
+  });
   if (!match) return { ok: false, notFound: true };
   const credentials = await readCredentials();
   const entry = credentials[match.id] ?? {};

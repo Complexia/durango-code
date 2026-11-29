@@ -18,10 +18,12 @@
  *   of an `about:srcdoc` or `durango-mcp-app://` subframe before the request starts.
  * - Host postMessage handler verifies `event.source === iframe.contentWindow`,
  *   opaque `event.origin === 'null'`, and per-instance `channelToken` on all
- *   internal bootstrap messages. `ui/open-link` URLs are restricted to
- *   `http:` / `https:` with explicit confirmation, `ui/message` requires user
- *   review, and `tools/call` is strictly handle-bound and confirmation-gated
- *   in the main process.
+ *   internal bootstrap messages (`channelToken` disambiguates sibling frames
+ *   and reload lifecycles alongside `event.source`; bootstrap messages remain
+ *   untrusted UI hints). `ui/open-link` URLs are restricted to `http:` /
+ *   `https:` with explicit confirmation, `ui/message` requires user review,
+ *   and `tools/call` is strictly handle-bound and confirmation-gated in the
+ *   main process.
  */
 
 import type { McpAppCsp, McpAppToolResult } from '../store';

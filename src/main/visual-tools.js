@@ -112,9 +112,38 @@ export const shouldBlockVisualFrameNavigation = ({ isMainFrame, url, frameUrl, i
 export const guardVisualFrames = (webContents, webFrameMain) => {
   const visualFrames = new Set();
   const mcpAppFrames = new Map(); // frameTreeNodeId -> committed url without hash
+  const MAX_TRACKED_FRAMES = 512;
+
+  const pruneDetachedFrames = () => {
+    if (visualFrames.size === 0 && mcpAppFrames.size === 0) return;
+    const subtree = !webContents?.isDestroyed?.() ? webContents?.mainFrame?.framesInSubtree : null;
+    if (Array.isArray(subtree) && subtree.length > 0) {
+      const liveIds = new Set();
+      for (const frame of subtree) {
+        if (typeof frame?.frameTreeNodeId === 'number') liveIds.add(frame.frameTreeNodeId);
+      }
+      for (const id of visualFrames) {
+        if (!liveIds.has(id)) visualFrames.delete(id);
+      }
+      for (const id of mcpAppFrames.keys()) {
+        if (!liveIds.has(id)) mcpAppFrames.delete(id);
+      }
+    }
+    while (mcpAppFrames.size > MAX_TRACKED_FRAMES) {
+      const oldest = mcpAppFrames.keys().next().value;
+      if (oldest === undefined) break;
+      mcpAppFrames.delete(oldest);
+    }
+  };
+
   // The first load of a visual's srcdoc or MCP App view commits here.
   webContents.on('did-frame-navigate', (_event, url, _code, _status, isMainFrame, processId, routingId) => {
-    if (isMainFrame) return;
+    if (isMainFrame) {
+      visualFrames.clear();
+      mcpAppFrames.clear();
+      return;
+    }
+    pruneDetachedFrames();
     const id = webFrameMain.fromId(processId, routingId)?.frameTreeNodeId;
     if (typeof id !== 'number') return;
     if (isVisualDocumentUrl(url)) {
@@ -122,6 +151,29 @@ export const guardVisualFrames = (webContents, webFrameMain) => {
     } else if (isMcpAppFrameUrl(url)) {
       mcpAppFrames.set(id, stripUrlHash(url));
     }
+  });
+  webContents.on('did-navigate', () => {
+    visualFrames.clear();
+    mcpAppFrames.clear();
+  });
+  webContents.on('render-frame-deleted', (_event, ...args) => {
+    const frameArg = args[0];
+    const id =
+      typeof frameArg?.frameTreeNodeId === 'number'
+        ? frameArg.frameTreeNodeId
+        : typeof args[0] === 'number' && typeof args[1] === 'number'
+          ? webFrameMain.fromId(args[0], args[1])?.frameTreeNodeId
+          : null;
+    if (typeof id === 'number') {
+      visualFrames.delete(id);
+      mcpAppFrames.delete(id);
+    } else {
+      pruneDetachedFrames();
+    }
+  });
+  webContents.on('destroyed', () => {
+    visualFrames.clear();
+    mcpAppFrames.clear();
   });
   webContents.on('will-frame-navigate', (details) => {
     const id = details.frame?.frameTreeNodeId;
@@ -143,6 +195,7 @@ export const guardVisualFrames = (webContents, webFrameMain) => {
       details.preventDefault();
     }
   });
+  visualFrames.mcpAppFrames = mcpAppFrames;
   return visualFrames;
 };
 

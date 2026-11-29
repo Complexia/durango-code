@@ -32,7 +32,8 @@ export const sanitizeMcpAppThemeVars = (vars) => {
 
 const isBlockedIpv4 = (hostname) => {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!match) return false;
+  // Reject non-4-octet numeric hostnames (e.g. shorthand/integer IPv4 forms) fail-closed.
+  if (!match) return true;
   const octets = match.slice(1).map((part) => Number(part));
   if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
   const [a, b, c] = octets;
@@ -49,6 +50,17 @@ const isBlockedIpv4 = (hostname) => {
   return false;
 };
 
+/**
+ * Hostname-level SSRF blocklist for `_meta.ui.csp` entries.
+ * Blocks IPv6 literals, loopback/private/link-local/reserved IPv4 literals,
+ * single-label intranet hosts, and local/internal DNS suffixes (`.localhost`,
+ * `.local`, `.internal`, `.home.arpa`, `.localdomain`).
+ *
+ * Scope note: hostname-level validation blocks literal IP and local/intranet
+ * SSRF targets without installing a custom Electron network proxy or DNS
+ * interceptor; network-layer DNS rebinding is bounded by HTTPS/TLS certificate
+ * validation together with Chromium Private Network Access (PNA).
+ */
 const isBlockedHostname = (hostname) => {
   if (!hostname || hostname.length > 253) return true;
   const lower = hostname.toLowerCase().replace(/\.$/, '');
@@ -58,6 +70,7 @@ const isBlockedHostname = (hostname) => {
   // Block localhost and non-public local/internal DNS suffixes.
   if (
     lower === 'localhost' ||
+    lower === 'home.arpa' ||
     lower.endsWith('.localhost') ||
     lower.endsWith('.local') ||
     lower.endsWith('.internal') ||
@@ -220,6 +233,10 @@ export const normalizeMcpAppHtml = (html, { allowExternalLinks = false, allowBas
   return out.trim();
 };
 
+// Note: `channelToken` disambiguates sibling frames and reload lifecycles
+// alongside `event.source === iframe.contentWindow`; because app scripts share
+// the iframe context with the bootstrap script, bootstrap messages are treated
+// as untrusted UI hints (auto-resize, display error text, Escape key).
 const buildBootstrapScript = (channelToken = '') => {
   const safeToken = typeof channelToken === 'string' ? channelToken.slice(0, 128) : '';
   return `(function(){

@@ -20,6 +20,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { shellPathSyncPromise } from './shell-env.js';
 import {
+  computeMcpServerFingerprint,
   extractMcpAppFromToolResult,
   isAppCallableMcpTool,
   isModelVisibleMcpTool,
@@ -144,14 +145,29 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     if (!pending) {
       pending = (async () => {
         let client;
+        const server = byName.get(name);
+        const connectPromise = Promise.resolve().then(() => connect(server));
         try {
-          client = await withTimeout(connect(byName.get(name)), timeoutMs, 'Timed out connecting.');
+          client = await withTimeout(connectPromise, timeoutMs, 'Timed out connecting.');
+          if (closed) {
+            await client?.close?.().catch(() => {});
+            throw new Error('The run ended.');
+          }
           const tools = await withTimeout(listAllTools(client), timeoutMs, 'Timed out listing tools.');
           if (closed) throw new Error('The run ended.');
-          registerMcpAppTools(name, tools);
+          registerMcpAppTools(name, tools, { serverId: server?.id });
           return { client, tools };
         } catch (error) {
-          await client?.close?.().catch(() => {});
+          if (client) {
+            await client.close?.().catch(() => {});
+          } else {
+            // If `connect()` resolves after timeout/cancellation, close the
+            // late-arriving client immediately so its transport never leaks.
+            connectPromise.then(
+              (lateClient) => lateClient?.close?.().catch(() => {}),
+              () => {}
+            );
+          }
           throw error;
         }
       })();
@@ -248,8 +264,10 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
         .filter((block) => block?.type === 'text')
         .map((block) => block.text)
         .join('\n');
+      const serverEntry = byName.get(name);
       const mcpApp = extractMcpAppFromToolResult(result, {
         serverName: name,
+        serverId: serverEntry?.id,
         toolName,
         toolInput: toolArgs,
         toolDefinition: toolDef,
@@ -267,6 +285,17 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
   };
 
   const has = (name) => byName.has(appName(name));
+
+  /** Non-secret identity metadata for strict MCP App handle binding. */
+  const getServerMeta = (name) => {
+    const server = byName.get(appName(name));
+    if (!server) return null;
+    return {
+      id: typeof server.id === 'string' && server.id.trim() ? server.id.trim() : null,
+      name: server.name,
+      fingerprint: computeMcpServerFingerprint(server),
+    };
+  };
 
   const runWithDeadline = async (opTimeoutMs, timeoutMessage, externalSignal, fn) => {
     const startedAt = Date.now();
@@ -347,10 +376,16 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     name,
     toolName,
     toolArgs = {},
-    { timeoutMs: callTimeoutMs = timeoutMs, signal: externalSignal } = {}
+    { timeoutMs: callTimeoutMs = timeoutMs, signal: externalSignal, accessMode = null } = {}
   ) => {
     const key = appName(name);
     if (!byName.has(key)) return null;
+    if (accessMode === 'read-only') {
+      throw Object.assign(
+        new Error(`Read only: tools of connected apps (${key}) can't be called. Switch the access mode to allow MCP App tool calls.`),
+        { code: -32003 }
+      );
+    }
     const targetTool = String(toolName ?? '').trim();
     if (!targetTool) throw new Error('Tool name is required.');
     return runWithDeadline(callTimeoutMs, 'Timed out calling MCP App tool.', externalSignal, async ({ signal, raceSignal, remainingMs }) => {
@@ -383,5 +418,5 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     );
   };
 
-  return { names, has, load, call, readResource, listToolsForApp, callToolForApp, close };
+  return { names, has, getServerMeta, load, call, readResource, listToolsForApp, callToolForApp, close };
 };

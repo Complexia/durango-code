@@ -8468,29 +8468,40 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     const emitActivity = (rawActivity) => {
       let activity = rawActivity;
       if (activity?.mcpApp && !activity.mcpApp.resourceHandle) {
+        const safeMcpApp = redactSecrets(activity.mcpApp);
         const cacheKey = activity.key
-          ? `${activity.key}:${activity.mcpApp.serverName}:${activity.mcpApp.resourceUri}`
+          ? `${activity.key}:${safeMcpApp.serverName}:${safeMcpApp.resourceUri}`
           : null;
         let handle = cacheKey ? boundMcpAppHandles.get(cacheKey) : null;
         if (!handle) {
-          handle = issueMcpAppResourceHandle({
-            runId,
-            threadId: input.threadId,
-            providerId: model.providerId,
-            serverName: activity.mcpApp.serverName,
-            serverId: activity.mcpApp.serverId,
-            resourceUri: activity.mcpApp.resourceUri,
-            projectPath: input.projectPath,
-            bridgeToken: orionMcp?.token ?? null,
-            attachedServerIds: input.mcpServerIds,
-            inlineHtml: activity.mcpApp.inlineHtml ?? null,
-            inlineCsp: activity.mcpApp.csp ?? null,
-            inlineMimeType: activity.mcpApp.mimeType ?? null,
-          });
+          const inBridge = Boolean(orionMcp?.hasOnDemandServer?.(safeMcpApp.serverName));
+          const bridgeMeta = inBridge ? orionMcp?.getOnDemandServerMeta?.(safeMcpApp.serverName) : null;
+          handle = issueMcpAppResourceHandle(
+            {
+              runId,
+              threadId: input.threadId,
+              providerId: model.providerId,
+              serverKind: inBridge ? 'bridge' : safeMcpApp.serverId ? 'orion' : null,
+              serverName: safeMcpApp.serverName,
+              serverId: bridgeMeta?.id ?? safeMcpApp.serverId,
+              serverFingerprint: bridgeMeta?.fingerprint ?? null,
+              resourceUri: safeMcpApp.resourceUri,
+              projectPath: input.projectPath,
+              bridgeToken: inBridge ? orionMcp.token : null,
+              accessMode: input.accessMode ?? null,
+              attachedServerIds: input.mcpServerIds,
+              inlineHtml: safeMcpApp.inlineHtml ?? null,
+              inlineCsp: safeMcpApp.csp ?? null,
+              inlineMimeType: safeMcpApp.mimeType ?? null,
+            },
+            { redact: redactSecrets }
+          );
           if (handle && cacheKey) boundMcpAppHandles.set(cacheKey, handle);
         }
         if (handle) {
-          activity = { ...activity, mcpApp: { ...activity.mcpApp, resourceHandle: handle } };
+          activity = { ...activity, mcpApp: { ...safeMcpApp, resourceHandle: handle } };
+        } else {
+          activity = { ...activity, mcpApp: safeMcpApp };
         }
       }
       const isNewStep =
@@ -10495,10 +10506,13 @@ ipcMain.handle('mcpApps:readResource', async (_event, input) =>
     resolveOrionServer: resolveOrionMcpServerConnection,
     resolveAccountConnector: resolveAccountConnectorForMcpApp,
     resolveProviderServer: resolveProviderMcpConnection,
+    redact: redactSecrets,
   })
 );
 
-ipcMain.handle('mcpApps:createFrame', async (_event, input) => createMcpAppFrame(input));
+ipcMain.handle('mcpApps:createFrame', async (_event, input) =>
+  createMcpAppFrame(input, { redact: redactSecrets })
+);
 ipcMain.handle('mcpApps:revokeFrame', async (_event, input) => ({
   ok: revokeMcpAppFrame(input?.viewToken),
 }));
