@@ -140,6 +140,31 @@ const titleFromText = (text) => {
   return line.length > TITLE_MAX_CHARS ? `${line.slice(0, TITLE_MAX_CHARS - 1).trimEnd()}…` : line;
 };
 
+const PREVIEW_MAX_CHARS = 160;
+const previewFromText = (text) => {
+  const collapsed = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!collapsed) return '';
+  return collapsed.length > PREVIEW_MAX_CHARS
+    ? `${collapsed.slice(0, PREVIEW_MAX_CHARS - 1).trimEnd()}…`
+    : collapsed;
+};
+
+const latestIsoTimestamp = (...values) => {
+  let best = '';
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const raw of values) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      best = raw.trim();
+    }
+  }
+  return best;
+};
+
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 // ---------------------------------------------------------------------------
@@ -233,6 +258,11 @@ const scanClaudeSession = async (filePath, stats) => {
     if (stats.size <= SCAN_HEAD_BYTES + SCAN_TAIL_BYTES) return null;
   }
   if (!firstPrompt) return null;
+  const promptTexts = [...prompts, ...tailValues.filter(isClaudeUserPrompt)]
+    .map((value) => claudeUserText(value.message?.content))
+    .filter((text) => text && !/^\/\S+$/.test(text.trim()));
+  const title = claudeTitleFrom([...headValues, ...tailValues]) || titleFromPrompts(promptTexts);
+  const preview = previewFromText(promptTexts.at(-1) ?? promptTexts[0] ?? '');
   const lastTimestamp = [...tailValues, ...headValues]
     .map((value) => value?.timestamp)
     .filter((value) => typeof value === 'string')
@@ -243,9 +273,8 @@ const scanClaudeSession = async (filePath, stats) => {
     sessionId: first.sessionId,
     filePath,
     cwd: first.cwd ?? firstPrompt.cwd ?? null,
-    title:
-      claudeTitleFrom([...headValues, ...tailValues]) ||
-      titleFromPrompts(prompts.map((value) => claudeUserText(value.message?.content))),
+    title,
+    ...(preview && preview !== title ? { preview } : {}),
     createdAt: first.timestamp ?? new Date(stats.birthtimeMs || stats.mtimeMs).toISOString(),
     updatedAt: lastTimestamp ?? new Date(stats.mtimeMs).toISOString(),
   };
@@ -451,12 +480,14 @@ const convertClaudeSession = async (filePath) => {
   }
   const messages = builder.finish();
   if (!messages.some((message) => message.role === 'agent')) return null;
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'claude',
     sessionId: first.sessionId,
     cwd: first.cwd ?? null,
     title: claudeTitleFrom(values) || titleFromPrompts(builder.userPrompts()),
     createdAt: first.timestamp ?? messages[0]?.ts,
+    updatedAt: latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, first.timestamp) || undefined,
     model,
     messages,
   };
@@ -556,7 +587,21 @@ const scanCodexSession = async (filePath, stats, names) => {
   // Large sessions can push the first prompt past the scanned head; they
   // still get imported and titled from the full transcript.
   if (firstPrompt == null && stats.size <= SCAN_HEAD_BYTES + SCAN_TAIL_BYTES) return null;
-  const lastTimestamp = [...parseJsonLines(tail), ...headValues]
+  const tailValues = parseJsonLines(tail);
+  const lastPrompt =
+    [...tailValues, ...headValues]
+      .map((value) =>
+        value?.type === 'event_msg'
+          ? codexEventUserText(value.payload)
+          : value?.type === 'response_item'
+            ? codexResponseUserText(value.payload)
+            : null
+      )
+      .filter((text) => typeof text === 'string' && text.trim())
+      .at(-1) ?? firstPrompt;
+  const title = names.get(meta.id) || titleFromText(firstPrompt) || 'Codex conversation';
+  const preview = previewFromText(lastPrompt ?? firstPrompt ?? '');
+  const lastTimestamp = [...tailValues, ...headValues]
     .map((value) => value?.timestamp)
     .filter((value) => typeof value === 'string')
     .sort()
@@ -566,7 +611,8 @@ const scanCodexSession = async (filePath, stats, names) => {
     sessionId: meta.id,
     filePath,
     cwd: meta.cwd ?? null,
-    title: names.get(meta.id) || titleFromText(firstPrompt) || 'Codex conversation',
+    title,
+    ...(preview && preview !== title ? { preview } : {}),
     createdAt: meta.timestamp ?? headValues[0].timestamp,
     updatedAt: lastTimestamp ?? new Date(stats.mtimeMs).toISOString(),
   };
@@ -758,12 +804,14 @@ const convertCodexSession = async (filePath, names) => {
   }
   const messages = builder.finish();
   if (!messages.some((message) => message.role === 'agent')) return null;
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'codex',
     sessionId: meta.id,
     cwd: meta.cwd ?? null,
     title: names.get(meta.id) || titleFromPrompts(builder.userPrompts()) || 'Codex conversation',
     createdAt: meta.timestamp ?? messages[0]?.ts,
+    updatedAt: latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, meta.timestamp) || undefined,
     model,
     messages,
   };
@@ -1144,6 +1192,66 @@ const readSafeAntigravityTranscript = async (brainRoot, sessionId) => {
   }
 };
 
+/**
+ * Lightweight, symlink-safe summary of an Antigravity `transcript.jsonl`
+ * (preview snippet, turn/message counts, and latest timestamp) used during
+ * session scanning for keyword search and update/re-sync detection.
+ */
+const inspectAntigravityTranscriptSummary = async (brainRoot, sessionId) => {
+  const read = await readSafeAntigravityTranscript(brainRoot, sessionId);
+  if (read.status !== 'ok' || !read.content) return null;
+  const values = parseJsonLines(read.content);
+  let userCount = 0;
+  let agentTurnCount = 0;
+  let inAgentTurn = false;
+  let lastUserText = '';
+  let firstUserText = '';
+  let lastAgentText = '';
+  let lastTimestamp = '';
+
+  for (const value of values) {
+    if (typeof value?.created_at === 'string' && value.created_at.trim()) {
+      lastTimestamp = latestIsoTimestamp(lastTimestamp, value.created_at) || lastTimestamp;
+    }
+    if (value?.type === 'USER_INPUT') {
+      if (inAgentTurn) {
+        agentTurnCount += 1;
+        inAgentTurn = false;
+      }
+      const text = unwrapAntigravityUserText(value.content);
+      if (text) {
+        userCount += 1;
+        if (!firstUserText) firstUserText = text;
+        lastUserText = text;
+      }
+    } else if (value?.type === 'PLANNER_RESPONSE') {
+      const replyText =
+        typeof value.content === 'string' && value.content.trim()
+          ? value.content.trim()
+          : typeof value.response === 'string' && value.response.trim()
+            ? value.response.trim()
+            : typeof value.text === 'string' && value.text.trim()
+              ? value.text.trim()
+              : '';
+      const hasTools = Array.isArray(value.tool_calls) && value.tool_calls.length > 0;
+      const hasThinking = typeof value.thinking === 'string' && value.thinking.trim().length > 0;
+      if (replyText || hasTools || hasThinking) {
+        inAgentTurn = true;
+        if (replyText) lastAgentText = replyText;
+      }
+    }
+  }
+  if (inAgentTurn) agentTurnCount += 1;
+  const messageCount = userCount + agentTurnCount;
+  const preview = previewFromText(lastUserText || firstUserText || lastAgentText);
+  return {
+    preview,
+    turnCount: Math.max(userCount, agentTurnCount),
+    messageCount,
+    lastTimestamp: lastTimestamp || null,
+  };
+};
+
 const convertAntigravitySession = async (brainRoot, summary = null) => {
   const sessionId = isSafeAntigravitySessionId(summary?.sessionId) ? summary.sessionId : null;
   if (!sessionId) return null;
@@ -1249,6 +1357,7 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
   }
 
   const nativeTitle = titleFromText(summary?.title);
+  const lastMessage = messages.at(-1);
   return {
     providerId: 'antigravity',
     sessionId,
@@ -1260,6 +1369,9 @@ const convertAntigravitySession = async (brainRoot, summary = null) => {
       messages[0]?.ts ||
       summary?.updatedAt ||
       new Date().toISOString(),
+    updatedAt:
+      latestIsoTimestamp(lastMessage?.completedAt, lastMessage?.ts, summary?.updatedAt, summary?.createdAt) ||
+      undefined,
     model,
     messages,
   };
@@ -1377,11 +1489,20 @@ export const scanImportableSessions = async ({
         : Array.isArray(agyResult?.sessions)
           ? agyResult.sessions
           : [];
+      const brainRoot = antigravityBrainRoot(home);
       for (const item of agyList) {
         const sessionId = typeof item?.sessionId === 'string' ? item.sessionId.trim() : '';
         if (!isSafeAntigravitySessionId(sessionId) || excluded.has(sessionId)) continue;
         if (!item?.cwd || isDurangoTempCwd(item.cwd)) continue;
-        const updatedAt = item.updatedAt || item.createdAt || new Date().toISOString();
+        const transcriptInfo = await inspectAntigravityTranscriptSummary(brainRoot, sessionId).catch(() => null);
+        const updatedAt =
+          latestIsoTimestamp(item.updatedAt, transcriptInfo?.lastTimestamp, item.createdAt) ||
+          item.updatedAt ||
+          item.createdAt ||
+          new Date().toISOString();
+        const title = titleFromText(item.title);
+        const preview =
+          transcriptInfo?.preview && transcriptInfo.preview !== title ? transcriptInfo.preview : '';
         await consider({
           providerId: 'antigravity',
           sessionId,
@@ -1389,7 +1510,14 @@ export const scanImportableSessions = async ({
           cwd: item.cwd,
           // Preserve empty title & createdAt so convertAntigravitySession can
           // derive them from the transcript before falling back to display defaults.
-          title: titleFromText(item.title),
+          title,
+          ...(preview ? { preview } : {}),
+          ...(typeof transcriptInfo?.turnCount === 'number' && transcriptInfo.turnCount > 0
+            ? { turnCount: transcriptInfo.turnCount }
+            : {}),
+          ...(typeof transcriptInfo?.messageCount === 'number' && transcriptInfo.messageCount > 0
+            ? { messageCount: transcriptInfo.messageCount }
+            : {}),
           createdAt: item.createdAt || '',
           updatedAt,
         });

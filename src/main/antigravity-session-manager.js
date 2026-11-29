@@ -361,6 +361,25 @@ export const createAntigravitySessionManager = ({
   };
 
   /**
+   * Closes and evicts any active warm `agy acp` process currently bound to
+   * `sessionId` so on-disk cleanup (`agy conversations clean`) never races an
+   * open session handle.
+   */
+  const disposeBySessionId = async (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return 0;
+    const target = sessionId.trim();
+    const matches = [];
+    for (const entry of sessions.values()) {
+      if (!entry.destroyed && entry.sessionId === target) {
+        matches.push(entry);
+      }
+    }
+    if (matches.length === 0) return 0;
+    await Promise.all(matches.map((entry) => destroyEntry(entry, { notifyClose: entry.busy })));
+    return matches.length;
+  };
+
+  /**
    * Recycle all idle warm `agy acp` processes immediately (and mark any
    * currently busy ones to recycle once their active turn finishes) so
    * changes to user skills take effect on the very next turn.
@@ -426,6 +445,7 @@ export const createAntigravitySessionManager = ({
   return {
     acquire,
     disposeThread,
+    disposeBySessionId,
     disposeAll,
     recycleIdleSessions,
     shutdown,

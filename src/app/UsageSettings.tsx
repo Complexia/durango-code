@@ -4,7 +4,15 @@ import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from '../providerIcons';
 import { AntigravityStorageCard } from './AntigravityStorageCard';
-import type { LiveProviderLimits, LiveUsageLimits, UsageRange, UsageReport, UsageScanProgress, UsageSourceFilter } from '../types';
+import type {
+  AntigravityConversationsListResult,
+  LiveProviderLimits,
+  LiveUsageLimits,
+  UsageRange,
+  UsageReport,
+  UsageScanProgress,
+  UsageSourceFilter,
+} from '../types';
 import type { AntigravityPlanTier } from './appTypes';
 
 // Settings → Usage: plan limits across every provider plus token usage and
@@ -770,7 +778,11 @@ const PlanLimitsSection = ({
 
 // --- page -------------------------------------------------------------------------
 
-const UsageSettings = React.memo(function UsageSettings() {
+const UsageSettings = React.memo(function UsageSettings({
+  onAntigravityStorageStatusChange,
+}: {
+  onAntigravityStorageStatusChange?: (status: AntigravityConversationsListResult | null) => void;
+}) {
   const threads = useOrionStore(useShallow((state) => state.threads));
   const antigravityEnabled = useOrionStore((state) => state.providerSettings?.antigravity?.enabled !== false);
   const [range, setRange] = React.useState<UsageRange>('7d');
@@ -1139,7 +1151,10 @@ const UsageSettings = React.memo(function UsageSettings() {
       )}
 
       {(provider === 'all' || provider === 'antigravity') && (
-        <AntigravityStorageCard onCleaned={() => void load(true)} />
+        <AntigravityStorageCard
+          onCleaned={() => void load(true)}
+          onStatusChange={onAntigravityStorageStatusChange}
+        />
       )}
     </div>
   );

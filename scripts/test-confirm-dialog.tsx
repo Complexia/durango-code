@@ -5,7 +5,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { RestartToUpdateDialog } from '../src/app/AppUpdateUi';
-import { ConfirmModal, confirmDialog, useConfirmDialog } from '../src/app/ConfirmDialog';
+import { ConfirmModal, confirmDialog, confirmDialogWithChoice, useConfirmDialog } from '../src/app/ConfirmDialog';
 
 // 1. Imperative confirmDialog queues concurrent requests in FIFO order and resolves cleanly.
 const firstPromise = confirmDialog({
@@ -115,5 +115,55 @@ for (const file of await collectTsFiles(srcDir)) {
   }
 }
 assert.deepEqual(offenders, [], `Native JS dialog calls found in renderer: ${offenders.join(', ')}`);
+
+// 5. confirmDialogWithChoice returns { confirmed, checked } and ConfirmModal renders optional checkbox.
+const choiceA = confirmDialogWithChoice({
+  title: 'Delete this thread?',
+  description: 'This permanently removes the thread.',
+  checkbox: {
+    label: 'Also delete local Antigravity conversation',
+    description: 'Runs agy conversations clean.',
+    defaultChecked: false,
+  },
+  confirmLabel: 'Delete',
+  tone: 'danger',
+});
+useConfirmDialog.getState().settle(true, true);
+assert.deepEqual(await choiceA, { confirmed: true, checked: true });
+
+const choiceB = confirmDialogWithChoice({
+  title: 'Delete this thread?',
+  checkbox: { label: 'Also delete local Antigravity conversation', defaultChecked: true },
+});
+useConfirmDialog.getState().settle(false, true);
+assert.deepEqual(await choiceB, { confirmed: false, checked: false });
+
+const checkboxHtml = renderToStaticMarkup(
+  <ConfirmModal
+    title="Delete this thread?"
+    description="This permanently removes the thread."
+    checkbox={{
+      label: 'Also delete local Antigravity conversation',
+      description: 'Runs agy conversations clean.',
+      defaultChecked: true,
+      testId: 'delete-thread-antigravity-checkbox',
+    }}
+    confirmLabel="Delete"
+    tone="danger"
+    onCancel={() => {}}
+    onConfirm={() => {}}
+  />
+);
+assert.match(checkboxHtml, /data-testid="delete-thread-antigravity-checkbox"/);
+assert.match(checkboxHtml, /Also delete local Antigravity conversation/);
+assert.match(checkboxHtml, /checked=""/);
+
+// 6. Verify AntigravityStorageCard and SessionImport never use native <select> elements.
+const [storageCardSource, sessionImportSource] = await Promise.all([
+  readFile(path.join(srcDir, 'app/AntigravityStorageCard.tsx'), 'utf8'),
+  readFile(path.join(srcDir, 'app/SessionImport.tsx'), 'utf8'),
+]);
+assert.doesNotMatch(storageCardSource, /<select\b/, 'AntigravityStorageCard must use custom SelectMenu, never native <select>');
+assert.doesNotMatch(sessionImportSource, /<select\b/, 'SessionImport must use custom SelectMenu, never native <select>');
 
 console.log('confirm dialog tests passed');

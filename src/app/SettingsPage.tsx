@@ -90,6 +90,8 @@ import { ReleaseNotesList } from './AppUpdateUi';
 import { SnapShotSettingsPanel } from './SnapShotSettings';
 import { CustomizationsSettings } from './themes/CustomizationsSettings';
 import { WORKSPACE_SYNC_CONSENT_VERSION } from './workspaceSyncConsent';
+import { evaluateStorageThreshold } from '../antigravity-storage-helpers.js';
+import type { AntigravityConversationsListResult } from '../types';
 
 const CODEX_BROWSER_EXTENSION_URL =
   'https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg';
@@ -330,6 +332,42 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
   // fetched once here (never duplicated inside AntigravityProviderPanel) and
   // strictly gated on Antigravity being enabled in Settings.
   const antigravityEnabled = normalizedProviderSettings.antigravity?.enabled !== false;
+  const antigravityStorageThresholdBytes =
+    typeof normalizedProviderSettings.antigravity?.options?.antigravityStorageThresholdBytes === 'number' &&
+    Number.isFinite(normalizedProviderSettings.antigravity.options.antigravityStorageThresholdBytes) &&
+    normalizedProviderSettings.antigravity.options.antigravityStorageThresholdBytes > 0
+      ? normalizedProviderSettings.antigravity.options.antigravityStorageThresholdBytes
+      : null;
+  const [antigravityStorageStatus, setAntigravityStorageStatus] =
+    React.useState<AntigravityConversationsListResult | null>(null);
+  const antigravityStorageThresholdEval = React.useMemo(
+    () =>
+      antigravityEnabled
+        ? evaluateStorageThreshold(antigravityStorageStatus, antigravityStorageThresholdBytes)
+        : null,
+    [antigravityEnabled, antigravityStorageStatus, antigravityStorageThresholdBytes]
+  );
+
+  React.useEffect(() => {
+    if (!antigravityEnabled || antigravityStorageThresholdBytes === null) {
+      setAntigravityStorageStatus(null);
+      return undefined;
+    }
+    const listFn = window.orion?.listAntigravityConversations;
+    if (!listFn) return undefined;
+    let cancelled = false;
+    void listFn({ limit: 1, sort: 'size' })
+      .then((result) => {
+        if (!cancelled) setAntigravityStorageStatus(result);
+      })
+      .catch(() => {
+        if (!cancelled) setAntigravityStorageStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [antigravityEnabled, antigravityStorageThresholdBytes]);
+
   const [antigravityInfo, setAntigravityInfo] = React.useState<AntigravityPanelInfo | null>(null);
   const antigravityFocusCooldownRef = React.useRef(createFocusCooldown(3_000));
   const antigravityInfoSeqRef = React.useRef(0);
@@ -499,24 +537,51 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
             { id: 'dev-servers', label: 'Dev Servers', Icon: Server },
             { id: 'workspaces', label: 'Workspaces', Icon: FolderGit2 },
             { id: 'cosmetics', label: 'Themes', Icon: Palette, isNew: themesNew },
-            { id: 'usage', label: 'Usage', Icon: ChartColumn },
+            {
+              id: 'usage',
+              label: 'Usage',
+              Icon: ChartColumn,
+              alertTitle: antigravityStorageThresholdEval?.exceeded
+                ? `Antigravity storage (${antigravityStorageThresholdEval.totalLabel}) exceeds your ${antigravityStorageThresholdEval.thresholdLabel} threshold`
+                : undefined,
+            },
             { id: 'experimental', label: 'Experimental', Icon: FlaskConical },
-          ].map(({ id, label, Icon, isNew }: { id: string; label: string; Icon: typeof Palette; isNew?: boolean }) => (
-            <button
-              key={id}
-              type="button"
-              className={`settings-nav-item ${settingsTab === id ? 'active' : ''}`}
-              onClick={() => setSettingsTab(id as SettingsTab)}
-            >
-              <Icon size={15} />
-              <span>{label}</span>
-              {isNew ? (
-                <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-1.5 py-px text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--accent)]">
-                  New
-                </span>
-              ) : null}
-            </button>
-          ))}
+          ].map(
+            ({
+              id,
+              label,
+              Icon,
+              isNew,
+              alertTitle,
+            }: {
+              id: string;
+              label: string;
+              Icon: typeof Palette;
+              isNew?: boolean;
+              alertTitle?: string;
+            }) => (
+              <button
+                key={id}
+                type="button"
+                className={`settings-nav-item ${settingsTab === id ? 'active' : ''}`}
+                onClick={() => setSettingsTab(id as SettingsTab)}
+                title={alertTitle}
+              >
+                <Icon size={15} />
+                <span>{label}</span>
+                {isNew ? (
+                  <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-1.5 py-px text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--accent)]">
+                    New
+                  </span>
+                ) : alertTitle ? (
+                  <span
+                    className="ml-auto h-2 w-2 rounded-full bg-amber-400"
+                    aria-label={alertTitle}
+                  />
+                ) : null}
+              </button>
+            )
+          )}
         </div>
         <div className="settings-sidebar-footer">
           <button type="button" className="settings-back-button" onClick={() => setSettingsOpen(false)}>
@@ -1936,7 +2001,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
 
           {settingsTab === 'usage' && (
             <React.Suspense fallback={null}>
-              <UsageSettings />
+              <UsageSettings onAntigravityStorageStatusChange={setAntigravityStorageStatus} />
             </React.Suspense>
           )}
 

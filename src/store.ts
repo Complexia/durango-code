@@ -13,6 +13,7 @@ import {
 } from './thread-shell.js';
 import { defaultWorkspaceSyncConsentSettings, migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent';
 import { adoptRemoteSettings, REMOTE_SETTING_FIELDS, remoteSettingsOf, type RemoteSettingField } from './app/remoteThreads';
+import { reconcileImportedMessages, shouldUpdateImportedTitle } from './session-import-helpers.js';
 
 export type Project = {
   id: string;
@@ -819,7 +820,13 @@ export type Thread = {
    * the user ran outside Orion. The session id doubles as the dedupe key for
    * re-imports; agentSessionIds carries the same id so the next turn resumes it.
    */
-  importedFrom?: { providerId: 'claude' | 'codex' | 'antigravity'; sessionId: string; importedAt: string };
+  importedFrom?: {
+    providerId: 'claude' | 'codex' | 'antigravity';
+    sessionId: string;
+    importedAt: string;
+    lastSyncedAt?: string;
+    syncedMessageCount?: number;
+  };
   /** Imported but not opened yet: the sidebar shows the source provider's icon until then. */
   importedUnseen?: boolean;
   /**
@@ -1299,6 +1306,10 @@ export type ProviderRuntimeOptions = {
   antigravityAdditionalDirectories?: string[];
   /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` */
   antigravityAutoCompactOverride?: number | null;
+  /** antigravity: opt-in sync delete of local Antigravity conversation when deleting a Durango thread (default false) */
+  antigravitySyncDeleteOnThreadDelete?: boolean;
+  /** antigravity: optional disk-usage warning threshold in bytes (null/0 = disabled) */
+  antigravityStorageThresholdBytes?: number | null;
   /** any provider: extra CLI flags appended to every run */
   extraArgs?: string;
 };
@@ -1530,6 +1541,21 @@ interface OrionState {
   setNoProjectPath: (path: string) => void;
   /** Adds imported threads (and the projects created for them) without changing selection. */
   importThreads: (input: { projects: Project[]; threads: ThreadRecord[] }) => void;
+  /**
+   * Monotonically merges newly added external turns into an existing thread
+   * without duplicating messages, creating a duplicate thread, or clobbering
+   * composer drafts or user-edited metadata.
+   */
+  syncImportedThread: (
+    threadId: string,
+    incoming: {
+      providerId: 'claude' | 'codex' | 'antigravity';
+      sessionId: string;
+      messages: Message[];
+      title?: string;
+      updatedAt?: string;
+    }
+  ) => { addedCount: number; updatedCount: number; changed: boolean };
   /**
    * List a paired machine's threads here, like this machine's own: add a
    * mirror for each new one, keep the rest current, and drop the mirrors of
@@ -2820,6 +2846,69 @@ export const useOrionStore = create<OrionState>()(
             transcripts,
           };
         });
+      },
+      syncImportedThread: (threadId, incoming) => {
+        let outcome = { addedCount: 0, updatedCount: 0, changed: false };
+        const syncedAt = incoming.updatedAt || new Date().toISOString();
+        set((state) => {
+          const existingTranscript = state.transcripts[threadId];
+          const precomputed = existingTranscript
+            ? reconcileImportedMessages(existingTranscript.messages, incoming.messages)
+            : null;
+          if (precomputed) {
+            outcome = {
+              addedCount: precomputed.addedCount,
+              updatedCount: precomputed.updatedCount,
+              changed: precomputed.changed,
+            };
+          }
+          return transcriptChange(
+            state,
+            threadId,
+            (transcript) => {
+              const reconciled =
+                precomputed && transcript === existingTranscript
+                  ? precomputed
+                  : reconcileImportedMessages(transcript.messages, incoming.messages);
+              outcome = {
+                addedCount: reconciled.addedCount,
+                updatedCount: reconciled.updatedCount,
+                changed: reconciled.changed,
+              };
+              if (!reconciled.changed) return transcript;
+              return { ...transcript, messages: reconciled.messages };
+            },
+            {
+              shellPatch: (shell) => {
+                const nextTitle = shouldUpdateImportedTitle(shell.title, incoming.title)
+                  ? incoming.title!.trim()
+                  : shell.title;
+                const syncedMessageCount = precomputed
+                  ? precomputed.messages.length
+                  : Math.max(shell.summary?.messageCount ?? 0, incoming.messages.length);
+                const existingImported = shell.importedFrom;
+                const nextImportedFrom = existingImported
+                  ? {
+                      ...existingImported,
+                      lastSyncedAt: syncedAt,
+                      syncedMessageCount,
+                    }
+                  : {
+                      providerId: incoming.providerId,
+                      sessionId: incoming.sessionId,
+                      importedAt: shell.createdAt,
+                      lastSyncedAt: syncedAt,
+                      syncedMessageCount,
+                    };
+                return {
+                  ...(nextTitle !== shell.title ? { title: nextTitle } : {}),
+                  importedFrom: nextImportedFrom,
+                };
+              },
+            }
+          );
+        });
+        return outcome;
       },
       syncRemoteMachineThreads: (machine, listed, { skip, dismissed }) => {
         const removed: string[] = [];

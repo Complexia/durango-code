@@ -87,6 +87,7 @@ import { antigravitySessionManager } from './main/antigravity-session-manager.js
 import { clearCachedAntigravityAcpInfo, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
 import {
   createAntigravityCleanupController,
+  deleteSingleAntigravityConversation,
   listAntigravityConversations,
   sweepOrphanAntigravityTempSessions,
 } from './main/antigravity-session-files.js';
@@ -10603,6 +10604,31 @@ ipcMain.handle('antigravity:listConversations', async (_event, input) => {
 ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
   try {
     return await antigravityCleanupController.handleClean(input);
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+// Strictly scoped single-session Antigravity deletion for thread-delete sync.
+// Evicts any active warm ACP session for `sessionId` first and NEVER passes
+// bulk filter flags (`--older-than`, `--min-size`, `--keep-recent`).
+ipcMain.handle('antigravity:deleteThreadSession', async (_event, input) => {
+  try {
+    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : '';
+    const threadId = typeof input?.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : null;
+    const remainingSessionIds = Array.isArray(input?.remainingSessionIds)
+      ? input.remainingSessionIds.filter((value) => typeof value === 'string')
+      : [];
+    return await deleteSingleAntigravityConversation({
+      sessionId,
+      remainingSessionIds,
+      closeWarmSession: async (targetSessionId) => {
+        if (threadId) {
+          await antigravitySessionManager.disposeThread(threadId).catch(() => {});
+        }
+        await antigravitySessionManager.disposeBySessionId(targetSessionId).catch(() => {});
+      },
+    });
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }

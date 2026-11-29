@@ -11,6 +11,14 @@ import {
   readImportableSessions,
   scanImportableSessions,
 } from '../src/main/session-import.js';
+import {
+  ANTIGRAVITY_RESUME_PLACEHOLDER_TEXT,
+  detectImportedSessionUpdate,
+  distinctImportProjects,
+  filterImportableSessions,
+  reconcileImportedMessages,
+  shouldUpdateImportedTitle,
+} from '../src/session-import-helpers.js';
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-session-import-'));
 const originalProviderEnv = {
@@ -769,6 +777,208 @@ try {
   assert.equal(agyResumeOnly.cwd, agyProject2);
   assert.equal(agyResumeOnly.title, 'Resume-only Antigravity session');
   assert.equal(agyResumeOnly.messages.length, 1, 'genuinely missing transcript.jsonl yields a resume-ready thread');
+
+  // --- Follow-up 4: Searchable/filterable picker & monotonic re-sync ---------
+  // Scan populates preview, turnCount, and messageCount from local Antigravity transcript.
+  assert.equal(agySummaries[0].messageCount, 2, 'reports exact Antigravity messageCount on scan');
+  assert.equal(agySummaries[0].turnCount, 1, 'reports exact Antigravity turnCount on scan');
+  assert.equal(agySummaries[2].preview, 'Audit build pipeline', 'surfaces transcript preview even when ACP title is blank');
+  assert.ok(agyFull.updatedAt, 'converted transcript carries updatedAt');
+
+  // Search, project folder, date range, and provider filtering.
+  const nowMs = Date.parse('2026-11-28T15:00:00Z');
+  const filterFixtures = [
+    {
+      providerId: 'antigravity',
+      sessionId: 'agy-1111',
+      filePath: '/a',
+      cwd: '/work/alpha',
+      title: 'Refactor auth middleware',
+      preview: 'Add JWT refresh token rotation',
+      createdAt: '2026-11-28T10:00:00Z',
+      updatedAt: '2026-11-28T14:00:00Z',
+    },
+    {
+      providerId: 'claude',
+      sessionId: 'claude-2222',
+      filePath: '/b',
+      cwd: '/work/beta',
+      title: 'Fix sidebar spacing',
+      preview: 'Adjust padding in navigation',
+      createdAt: '2026-11-24T10:00:00Z',
+      updatedAt: '2026-11-24T10:00:00Z',
+    },
+    {
+      providerId: 'codex',
+      sessionId: 'codex-3333',
+      filePath: '/c',
+      cwd: '/work/alpha',
+      title: 'Database index migration',
+      preview: 'Create partial index on worker_jobs',
+      createdAt: '2026-10-01T10:00:00Z',
+      updatedAt: '2026-10-01T10:00:00Z',
+    },
+  ];
+
+  // Keyword matching across title, preview snippet, session ID, and project folder path.
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: 'jwt rotation', nowMs }).map((s) => s.sessionId),
+    ['agy-1111']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: 'claude-2222', nowMs }).map((s) => s.sessionId),
+    ['claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { query: '/work/beta', nowMs }).map((s) => s.sessionId),
+    ['claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { projectCwd: '/work/alpha', nowMs }).map((s) => s.sessionId),
+    ['agy-1111', 'codex-3333']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: 'today', nowMs }).map((s) => s.sessionId),
+    ['agy-1111']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: '7d', nowMs }).map((s) => s.sessionId),
+    ['agy-1111', 'claude-2222']
+  );
+  assert.deepEqual(
+    filterImportableSessions(filterFixtures, { dateRange: 'any', providerId: 'codex', nowMs }).map((s) => s.sessionId),
+    ['codex-3333']
+  );
+
+  // Distinct projects puts current project first, then orders by count.
+  const projectOpts = distinctImportProjects(filterFixtures, '/work/beta');
+  assert.deepEqual(
+    projectOpts.map((p) => [p.name, p.count, p.isCurrent]),
+    [
+      ['beta', 1, true],
+      ['alpha', 2, false],
+    ]
+  );
+
+  // Update detection: detects newer turns after external continuation in agy CLI.
+  const localThread = {
+    createdAt: '2026-11-28T11:55:00Z',
+    importedFrom: {
+      providerId: 'antigravity',
+      sessionId: 'agy-sess-1',
+      importedAt: '2026-11-28T11:56:00Z',
+      lastSyncedAt: '2026-11-28T12:00:00Z',
+      syncedMessageCount: 2,
+    },
+    summary: {
+      messageCount: 2,
+      agentRunCount: 1,
+      hasUserMessage: true,
+      lastMessage: { id: 'm2', role: 'agent', ts: '2026-11-28T11:55:10Z', completedAt: '2026-11-28T11:55:10Z' },
+      lastAgentRun: { id: 'm2', ts: '2026-11-28T11:55:10Z', completedAt: '2026-11-28T11:55:10Z' },
+    },
+  };
+  assert.equal(detectImportedSessionUpdate(agySummaries[0], localThread).hasUpdates, false, 'up-to-date session is not flagged');
+
+  // Append a brand-new external turn to agy-sess-1 on disk and re-scan.
+  const updatedAgyLines = [
+    ...(await fs.readFile(agyTranscriptPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line)),
+    {
+      step_index: 7,
+      type: 'USER_INPUT',
+      created_at: '2026-11-28T12:15:00Z',
+      content: '<USER_REQUEST>\nAdd unit tests for token expiry\n</USER_REQUEST>',
+    },
+    {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-11-28T12:15:12Z',
+      model: 'gemini-4-neon-high',
+      content: 'Added token expiry unit tests.',
+    },
+  ];
+  await writeFile(agyTranscriptPath, jsonl(updatedAgyLines));
+
+  const rescanAfterNewTurn = await scanImportableSessions({
+    home,
+    excludeSessionIds: ['claude-known'],
+    spawnAgy: pagedAgy.spawnFn,
+    agyCommand: 'agy',
+  });
+  const updatedSummary = rescanAfterNewTurn.sessions.find((s) => s.sessionId === 'agy-sess-1');
+  assert.equal(updatedSummary.messageCount, 4);
+  assert.equal(updatedSummary.turnCount, 2);
+  const updateCheck = detectImportedSessionUpdate(updatedSummary, localThread);
+  assert.equal(updateCheck.hasUpdates, true, 'detects newly added external turns');
+  assert.equal(updateCheck.newMessagesEstimate, 2);
+
+  // Re-read transcript and verify monotonic reconciliation preserves IDs and avoids duplicates.
+  const [rereadAgy] = await readImportableSessions({ home, sessions: [updatedSummary] });
+  assert.equal(rereadAgy.messages.length, 4);
+
+  const firstSync = reconcileImportedMessages(agyFull.messages, rereadAgy.messages);
+  assert.equal(firstSync.changed, true);
+  assert.equal(firstSync.addedCount, 2);
+  assert.equal(firstSync.messages.length, 4);
+  assert.equal(firstSync.messages[0].id, agyFull.messages[0].id, 'preserves existing user message id');
+  assert.equal(firstSync.messages[1].id, agyFull.messages[1].id, 'preserves existing agent message id');
+  assert.deepEqual(
+    firstSync.messages.map((m) => [m.role, m.content]),
+    [
+      ['user', 'Refactor auth middleware'],
+      ['agent', 'Refactored the auth middleware cleanly.'],
+      ['user', 'Add unit tests for token expiry'],
+      ['agent', 'Added token expiry unit tests.'],
+    ]
+  );
+
+  // Running reconcile again with fresh UUIDs is strictly idempotent (zero duplicates).
+  const secondSync = reconcileImportedMessages(firstSync.messages, rereadAgy.messages);
+  assert.equal(secondSync.changed, false);
+  assert.equal(secondSync.addedCount, 0);
+  assert.equal(secondSync.messages.length, 4);
+
+  // Handles repeated identical short user prompts ("ok") monotonically.
+  const repeatedExisting = [
+    { id: 'u1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'a1', role: 'agent', content: 'Step 1 done', ts: '2026-11-28T10:00:05Z' },
+  ];
+  const repeatedIncoming = [
+    { id: 'nu1', role: 'user', content: 'ok', ts: '2026-11-28T10:00:00Z' },
+    { id: 'na1', role: 'agent', content: 'Step 1 done', ts: '2026-11-28T10:00:05Z' },
+    { id: 'nu2', role: 'user', content: 'ok', ts: '2026-11-28T10:01:00Z' },
+    { id: 'na2', role: 'agent', content: 'Step 2 done', ts: '2026-11-28T10:01:05Z' },
+  ];
+  const repeatedMerged = reconcileImportedMessages(repeatedExisting, repeatedIncoming);
+  assert.equal(repeatedMerged.addedCount, 2);
+  assert.equal(repeatedMerged.messages.length, 4);
+  assert.equal(reconcileImportedMessages(repeatedMerged.messages, repeatedIncoming).addedCount, 0);
+
+  // Replaces a resume-only placeholder cleanly once real turns arrive.
+  const placeholderThread = [
+    {
+      id: 'ph-1',
+      role: 'agent',
+      kind: 'agent-run',
+      status: 'done',
+      content: ANTIGRAVITY_RESUME_PLACEHOLDER_TEXT,
+      activities: [],
+      ts: '2026-11-27T09:00:00Z',
+    },
+  ];
+  const replaced = reconcileImportedMessages(placeholderThread, rereadAgy.messages);
+  assert.equal(replaced.changed, true);
+  assert.equal(replaced.addedCount, 4);
+  assert.equal(replaced.messages[0].role, 'user');
+  // Never overwrites real messages with a resume-only placeholder.
+  const keepReal = reconcileImportedMessages(rereadAgy.messages, placeholderThread);
+  assert.equal(keepReal.changed, false);
+  assert.equal(keepReal.messages.length, 4);
+
+  // Title update preserves custom user titles and only upgrades generic defaults.
+  assert.equal(shouldUpdateImportedTitle('Antigravity conversation', 'Refactor auth'), true);
+  assert.equal(shouldUpdateImportedTitle('My custom pinned title', 'Refactor auth'), false);
+  assert.equal(shouldUpdateImportedTitle('My custom pinned title', 'Antigravity conversation'), false);
 } finally {
   for (const [key, value] of Object.entries(originalProviderEnv)) {
     if (value === undefined) delete process.env[key];

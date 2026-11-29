@@ -254,6 +254,12 @@ import {
 import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
+import { confirmDeleteThreadDialog } from './app/deleteThreadDialog';
+import { syncAntigravityThreadLatestTurns } from './app/SessionImport';
+import {
+  collectAntigravityCleanupTargets,
+  getLocalAntigravitySessionId,
+} from './antigravity-storage-helpers.js';
 import { TextGenerationModelPrompt } from './app/TextGenerationModelPrompt';
 import { ProviderAuthCodePrompt } from './app/ProviderAuthCodePrompt';
 import { addPromptContext, parseCodexReviewCommand } from './app/slashCommands';
@@ -2800,8 +2806,39 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const [syncingAntigravityThreadId, setSyncingAntigravityThreadId] = useState<string | null>(null);
+
+  const handleSyncAntigravityThreadTurns = useCallback(async (thread: Thread) => {
+    if (!thread || thread.remote || thread.status === 'running') return;
+    if (syncingAntigravityThreadId === thread.id) return;
+    const state = useOrionStore.getState();
+    const project = findProjectById({ projects: state.projects, noProject: state.noProject }, thread.projectId);
+    setSyncingAntigravityThreadId(thread.id);
+    try {
+      const result = await syncAntigravityThreadLatestTurns(thread, project?.path ?? null);
+      if (!result.ok) {
+        toast.warning('Could not sync Antigravity turns', { description: result.error });
+        return;
+      }
+      if (result.addedCount > 0 || result.updatedCount > 0) {
+        toast.success('Synced latest Antigravity turns', {
+          description:
+            result.addedCount > 0
+              ? `Added ${result.addedCount} new ${result.addedCount === 1 ? 'message' : 'messages'}.`
+              : 'Updated the latest turn from local Antigravity storage.',
+        });
+      } else {
+        toast('Thread is already up to date', {
+          description: 'No newer turns were found in local Antigravity storage.',
+        });
+      }
+    } finally {
+      setSyncingAntigravityThreadId((current) => (current === thread.id ? null : current));
+    }
+  }, [syncingAntigravityThreadId]);
+
   const deleteThreadWithRuntime = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, options?: { deleteAntigravitySession?: boolean }) => {
       const state = useOrionStore.getState();
       // Deleting another machine's thread here removes it from this
       // machine's list only (that machine keeps it): don't list it again.
@@ -2856,11 +2893,60 @@ const App: React.FC = () => {
       }
       // Delete children first so no orphan can briefly surface as a top-level
       // thread while the persisted store updates.
-      for (const thread of removedThreads.reverse()) deleteThread(thread.id);
+      for (const thread of [...removedThreads].reverse()) deleteThread(thread.id);
+
+      // Optional thread-delete sync with local Antigravity storage (`agy conversations clean`).
+      const shouldSyncDeleteAntigravity =
+        options?.deleteAntigravitySession ??
+        (state.providerSettings?.antigravity?.options?.antigravitySyncDeleteOnThreadDelete === true);
+      const remaining = useOrionStore.getState().threads;
+      if (shouldSyncDeleteAntigravity && window.orion?.deleteAntigravityThreadSession) {
+        const { cleanableSessionIds, skippedSharedSessionIds, remainingAntigravitySessionIds } =
+          collectAntigravityCleanupTargets(removedThreads, remaining);
+        if (skippedSharedSessionIds.length > 0) {
+          toast('Kept local Antigravity conversation', {
+            description: 'Another active Durango thread still uses the same Antigravity session.',
+          });
+        }
+        for (const sessionId of cleanableSessionIds) {
+          const owner = removedThreads.find((candidate) => getLocalAntigravitySessionId(candidate) === sessionId);
+          void window.orion
+            .deleteAntigravityThreadSession({
+              sessionId,
+              threadId: owner?.id ?? threadId,
+              remainingSessionIds: remainingAntigravitySessionIds,
+            })
+            .then((result) => {
+              if (result.ok) {
+                if (result.alreadyRemoved) {
+                  toast('Thread deleted', {
+                    description: 'The local Antigravity conversation had already been removed on disk.',
+                  });
+                } else {
+                  toast.success('Deleted local Antigravity conversation', {
+                    description: result.totalSizeLabel ? `Freed ${result.totalSizeLabel}.` : undefined,
+                  });
+                }
+              } else if (result.skipped && result.reason === 'shared-session') {
+                toast('Kept local Antigravity conversation', {
+                  description: result.error,
+                });
+              } else {
+                toast.warning('Thread deleted, but Antigravity storage was not cleaned', {
+                  description: result.error,
+                });
+              }
+            })
+            .catch((error: unknown) => {
+              toast.warning('Thread deleted, but Antigravity storage was not cleaned', {
+                description: error instanceof Error ? error.message : String(error),
+              });
+            });
+        }
+      }
 
       // A Durango workspace no remaining thread uses goes with them, unless it
       // still holds work that has not landed: that is never discarded silently.
-      const remaining = useOrionStore.getState().threads;
       const orphaned = new Map(
         removedThreads.flatMap((thread) =>
           thread.durangoWorkspace &&
@@ -12728,6 +12814,25 @@ const App: React.FC = () => {
                 ) : (
                   <span className="shell-title truncate" title={shellTitle}>{shellTitle}</span>
                 )}
+                {selectedThread.importedFrom?.providerId === 'antigravity' &&
+                  getLocalAntigravitySessionId(selectedThread) &&
+                  selectedThread.status !== 'running' && (
+                    <button
+                      type="button"
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      onClick={() => void handleSyncAntigravityThreadTurns(selectedThread)}
+                      disabled={syncingAntigravityThreadId === selectedThread.id}
+                      title="Pull newly added turns from local Antigravity storage"
+                    >
+                      <RefreshCw
+                        size={11}
+                        className={syncingAntigravityThreadId === selectedThread.id ? 'animate-spin' : ''}
+                      />
+                      <span>
+                        {syncingAntigravityThreadId === selectedThread.id ? 'Syncing…' : 'Sync latest turns'}
+                      </span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   className="thread-title-menu-trigger"
@@ -12753,6 +12858,24 @@ const App: React.FC = () => {
                     >
                       <SquarePen size={13} /> Rename
                     </button>
+                    {getLocalAntigravitySessionId(selectedThread) && selectedThread.status !== 'running' && (
+                      <button
+                        type="button"
+                        className="project-menu-item"
+                        role="menuitem"
+                        disabled={syncingAntigravityThreadId === selectedThread.id}
+                        onClick={() => {
+                          setThreadMenuOpen(false);
+                          void handleSyncAntigravityThreadTurns(selectedThread);
+                        }}
+                      >
+                        <RefreshCw
+                          size={13}
+                          className={syncingAntigravityThreadId === selectedThread.id ? 'animate-spin' : ''}
+                        />{' '}
+                        Sync latest turns
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="project-menu-item"
@@ -12771,14 +12894,13 @@ const App: React.FC = () => {
                       onClick={() => {
                         setThreadMenuOpen(false);
                         const threadId = selectedThread.id;
-                        void confirmDialog({
-                          title: 'Delete this thread?',
-                          description: 'This permanently removes the thread and its conversation.',
-                          confirmLabel: 'Delete',
-                          tone: 'danger',
-                        }).then((confirmed) => {
-                          if (confirmed) void deleteThreadWithRuntime(threadId);
-                        });
+                        void confirmDeleteThreadDialog(threadId).then(
+                          ({ confirmed, deleteAntigravitySession }) => {
+                            if (confirmed) {
+                              void deleteThreadWithRuntime(threadId, { deleteAntigravitySession });
+                            }
+                          }
+                        );
                       }}
                     >
                       <Trash2 size={13} /> Delete

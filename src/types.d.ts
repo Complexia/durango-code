@@ -72,6 +72,12 @@ export type ImportableSessionSummary = {
   filePath: string;
   cwd: string;
   title: string;
+  /** Short snippet from the conversation for search and preview. */
+  preview?: string;
+  /** Approximate turn count when available from local transcript inspection. */
+  turnCount?: number;
+  /** Approximate message count when available from local transcript inspection. */
+  messageCount?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -82,6 +88,7 @@ export type ImportedSessionTranscript = {
   cwd: string;
   title: string;
   createdAt: string;
+  updatedAt?: string;
   /** Provider model slug of the last turn, when recorded. */
   model: string | null;
   messages: import('./store').Message[];
@@ -164,6 +171,41 @@ export type AntigravityConversationsCleanResult =
         | 'parse-error'
         | 'preview-expired'
         | 'preview-stale'
+        | 'error';
+      version?: string | null;
+      error: string;
+    };
+
+export type AntigravityDeleteThreadSessionInput = {
+  sessionId: string;
+  threadId?: string | null;
+  remainingSessionIds?: string[];
+};
+
+export type AntigravityDeleteThreadSessionResult =
+  | {
+      ok: true;
+      supported: true;
+      alreadyRemoved: boolean;
+      version: string | null;
+      dryRun: boolean;
+      matchedMain: number;
+      matchedSubagents: number;
+      totalMatched: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      items: AntigravityCleanMatchedItem[];
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      skipped?: boolean;
+      reason?:
+        | 'invalid-session-id'
+        | 'shared-session'
+        | 'not-installed'
+        | 'unsupported-version'
+        | 'parse-error'
         | 'error';
       version?: string | null;
       error: string;
@@ -1690,6 +1732,10 @@ type OrionCodexBrowserIntegrationStatus = {
       listAntigravityConversations?: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
       /** Antigravity conversation cleanup (dry-run preview or explicit delete) via `agy conversations clean`. */
       cleanAntigravityConversations?: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
+      /** Strictly scoped single-session Antigravity cleanup for thread-delete sync. */
+      deleteAntigravityThreadSession?: (
+        input: AntigravityDeleteThreadSessionInput
+      ) => Promise<AntigravityDeleteThreadSessionResult>;
       onUsageProgress?: (callback: (progress: UsageScanProgress) => void) => () => void;
       /** Opens a validated localhost HTTP URL for a listed dev-server port. */
       openDevServer?: (input: { port: number }) => Promise<{ ok: boolean; error?: string }>;

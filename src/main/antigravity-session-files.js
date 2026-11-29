@@ -558,6 +558,130 @@ const isFullSafeConversationId = (id) =>
   isSafeAntigravitySessionId(id) && !id.includes('…') && !id.includes('...');
 
 /**
+ * Strictly scoped argv builder for single-thread Antigravity deletion.
+ * Accepts ONLY a single validated, non-empty, non-flag session ID and NEVER
+ * emits filter flags (`--older-than`, `--min-size`, `--keep-recent`).
+ */
+export const buildSingleConversationCleanArgs = (sessionId) => {
+  if (typeof sessionId !== 'string' || !isFullSafeConversationId(sessionId)) {
+    throw new Error('Invalid Antigravity session id');
+  }
+  return ['conversations', 'clean', '--yes', '--', sessionId];
+};
+
+const isNotFoundCleanError = (message) =>
+  /conversation\s+["']?[^"'\s]+["']?\s+not\s+found/i.test(String(message ?? '')) ||
+  /no\s+conversations?\s+matched/i.test(String(message ?? ''));
+
+/**
+ * Strictly scoped single-thread Antigravity conversation deletion for
+ * thread-delete sync. Enforces:
+ * - Strict single sessionId validation (rejects flags, empty, whitespace,
+ *   traversal, metacharacters, truncated IDs, or non-strings).
+ * - Never passes `--older-than`, `--min-size`, or `--keep-recent`.
+ * - Refuses to delete if `remainingSessionIds` still references `sessionId`.
+ * - Evicts any active warm ACP session for `sessionId` BEFORE invoking `agy`.
+ * - Handles missing `agy`, older versions, or already-removed sessions cleanly.
+ */
+export const deleteSingleAntigravityConversation = async ({
+  sessionId,
+  remainingSessionIds = [],
+  closeWarmSession = null,
+  timeoutMs = DEFAULT_CLEAN_TIMEOUT_MS,
+  execFile = execFileAsync,
+  command = null,
+} = {}) => {
+  let args;
+  try {
+    args = buildSingleConversationCleanArgs(sessionId);
+  } catch (error) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'invalid-session-id',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  if (Array.isArray(remainingSessionIds) && remainingSessionIds.includes(sessionId)) {
+    return {
+      ok: false,
+      skipped: true,
+      supported: true,
+      reason: 'shared-session',
+      error: 'Another active thread still uses this Antigravity conversation.',
+    };
+  }
+
+  const cli = await getAntigravityCliVersion({ execFile, command });
+  if (!cli.installed || !cli.command) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'not-installed',
+      version: null,
+      error: 'Antigravity CLI (agy) is not installed.',
+    };
+  }
+  if (!isAntigravityVersionAtLeast(cli.version, ANTIGRAVITY_CONVERSATIONS_MIN_VERSION)) {
+    return {
+      ok: false,
+      supported: false,
+      reason: 'unsupported-version',
+      version: cli.version,
+      error: `Antigravity ${cli.version ?? 'unknown'} does not support \`agy conversations clean\`. Update to ${ANTIGRAVITY_CONVERSATIONS_MIN_VERSION} or newer.`,
+    };
+  }
+
+  if (typeof closeWarmSession === 'function') {
+    await Promise.resolve(closeWarmSession(sessionId)).catch(() => {});
+  }
+
+  try {
+    const { stdout } = await execFile(cli.command, args, {
+      timeout: timeoutMs,
+      env: cliEnv(),
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const parsed = parseConversationsCleanOutput(stdout, { dryRun: false });
+    return {
+      ok: true,
+      supported: true,
+      alreadyRemoved: parsed.totalMatched === 0,
+      version: cli.version,
+      ...parsed,
+    };
+  } catch (error) {
+    const detail =
+      (typeof error?.stderr === 'string' && error.stderr.trim()) ||
+      (typeof error?.stdout === 'string' && error.stdout.trim()) ||
+      (error instanceof Error ? error.message : String(error));
+    if (isNotFoundCleanError(detail)) {
+      return {
+        ok: true,
+        supported: true,
+        alreadyRemoved: true,
+        version: cli.version,
+        dryRun: false,
+        matchedMain: 0,
+        matchedSubagents: 0,
+        totalMatched: 0,
+        totalBytes: 0,
+        totalSizeLabel: '0 B',
+        items: [],
+      };
+    }
+    return {
+      ok: false,
+      supported: true,
+      reason: error instanceof SyntaxError ? 'parse-error' : 'error',
+      version: cli.version,
+      error: detail,
+    };
+  }
+};
+
+/**
  * Main-process cleanup preview token store for Settings UI IPC.
  * Dry-run previews mint a short-lived token bound to the exact full conversation
  * IDs matched; destructive cleanup requires that token, re-verifies the exact

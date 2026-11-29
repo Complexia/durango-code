@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 
-type SelectMenuOption = { value: string; label: string };
+type SelectMenuOption = { value: string; label: string; hint?: string };
 
 type SelectMenuProps = {
   /** Accessible name; also the trigger's tooltip. */
@@ -10,6 +10,10 @@ type SelectMenuProps = {
   options: SelectMenuOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  compact?: boolean;
+  align?: 'left' | 'right';
+  placeholder?: string;
+  className?: string;
 };
 
 /**
@@ -17,7 +21,17 @@ type SelectMenuProps = {
  * native <select> would take, minus the OS-drawn popup that ignores the app's
  * theme. Sits next to the model picker in Settings.
  */
-export const SelectMenu = ({ label, value, options, onChange, disabled }: SelectMenuProps) => {
+export const SelectMenu = ({
+  label,
+  value,
+  options,
+  onChange,
+  disabled,
+  compact = false,
+  align = 'right',
+  placeholder = 'Default',
+  className = '',
+}: SelectMenuProps) => {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -55,7 +69,7 @@ export const SelectMenu = ({ label, value, options, onChange, disabled }: Select
   }, [open]);
 
   return (
-    <div className="relative shrink-0" ref={anchorRef}>
+    <div className={`relative shrink-0 ${className}`} ref={anchorRef}>
       <button
         type="button"
         title={label}
@@ -64,11 +78,15 @@ export const SelectMenu = ({ label, value, options, onChange, disabled }: Select
         aria-expanded={open}
         disabled={disabled}
         onClick={() => setOpen((current) => !current)}
-        className="flex h-[34px] items-center gap-1.5 rounded-md border border-[#343438] bg-[#232324] px-2.5 text-xs font-medium text-[#c8c8c8] transition-colors hover:border-[#4a4a50] hover:bg-[#2a2a2b] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+        className={
+          compact
+            ? 'flex h-7 max-w-[220px] items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45'
+            : 'flex h-[34px] items-center gap-1.5 rounded-md border border-[#343438] bg-[#232324] px-2.5 text-xs font-medium text-[#c8c8c8] transition-colors hover:border-[#4a4a50] hover:bg-[#2a2a2b] hover:text-white disabled:cursor-not-allowed disabled:opacity-45'
+        }
       >
-        <span className="truncate">{selected?.label ?? 'Default'}</span>
+        <span className="truncate">{selected?.label ?? placeholder}</span>
         <ChevronDown
-          size={13}
+          size={compact ? 12 : 13}
           className={`shrink-0 opacity-60 transition-transform ${open ? 'rotate-180' : ''}`}
         />
       </button>
@@ -77,7 +95,7 @@ export const SelectMenu = ({ label, value, options, onChange, disabled }: Select
         <div
           ref={menuRef}
           role="listbox"
-          className={`absolute right-0 z-[100] max-h-[320px] min-w-[9rem] overflow-y-auto rounded-lg border border-[#3a3a40] bg-[#1f1f21] py-1 shadow-2xl ${
+          className={`absolute ${align === 'left' ? 'left-0' : 'right-0'} z-[100] max-h-[320px] min-w-[11rem] overflow-y-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 shadow-2xl ${
             flipped ? 'bottom-[calc(100%+6px)]' : 'top-[calc(100%+6px)]'
           }`}
         >
@@ -93,11 +111,14 @@ export const SelectMenu = ({ label, value, options, onChange, disabled }: Select
                   onChange(option.value);
                   setOpen(false);
                 }}
-                className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[#2f2f31] ${
-                  isSelected ? 'text-white' : 'text-[#c0c0c0]'
+                className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)] ${
+                  isSelected ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'
                 }`}
               >
-                <span className="truncate">{option.label}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{option.label}</span>
+                  {option.hint && <span className="block truncate text-[10.5px] text-[var(--text-muted)]">{option.hint}</span>}
+                </span>
                 {isSelected && <Check size={13} className="shrink-0" />}
               </button>
             );
