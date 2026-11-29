@@ -2855,6 +2855,125 @@ await check('Antigravity layered options resolve global + project + thread overr
   );
   assert.ok(cmd.includes('--agent') && cmd[cmd.indexOf('--agent') + 1] === 'thread-agent');
   assert.deepEqual(antigravityExtraDirsFromArgs(cmd), ['/shared/a', '/proj/x', '/thread/y']);
+
+  // Relative additionalDirectories resolve against cwd before deduplicating, and
+  // non-boolean replaceAdditionalDirectories is rejected.
+  const relResolved = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAdditionalDirectories: ['./sub', '../shared'] },
+    projectOverrides: { additionalDirectories: ['sub/', '/repo/sub'] },
+    threadOverrides: { additionalDirectories: ['../shared/'] },
+    cwd: '/repo',
+  });
+  assert.equal(relResolved.ok, true);
+  assert.deepEqual(relResolved.normalized.antigravityAdditionalDirectories, ['/repo/sub', '/shared']);
+
+  const badReplace = resolveAntigravityLayeredOptions({
+    projectOverrides: { replaceAdditionalDirectories: 'yes' },
+  });
+  assert.equal(badReplace.ok, false);
+});
+
+await check('ACP driver resolves relative additionalDirectories against cwd before dedupe and outside-cwd downgrade', async () => {
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-reldir-')));
+  const wsDir = path.join(tmpRoot, 'workspace');
+  const subDir = path.join(wsDir, 'sub');
+  const sharedDir = path.join(tmpRoot, 'shared');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(sharedDir, { recursive: true });
+  try {
+    const model = {
+      id: 'antigravity:gemini-4-neon',
+      providerId: 'antigravity',
+      slug: 'gemini-4-neon',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'high',
+    };
+    const runRelativeScenario = async ({ additionalDirectories = [], extraWorkspaceDirs = [] }) => {
+      const sent = [];
+      const child = {
+        stdin: {
+          write(line) {
+            const msg = JSON.parse(line);
+            sent.push(msg);
+            queueMicrotask(() => {
+              if (msg.method === 'initialize') {
+                driver.handleMessage({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { version: '1.5.20' },
+                    agentCapabilities: {
+                      sessionCapabilities: { additionalDirectories: {} },
+                    },
+                  },
+                });
+              } else if (msg.method === 'session/new') {
+                driver.handleMessage({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    sessionId: 'sess-rel',
+                    modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }] },
+                  },
+                });
+              } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+                driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+              } else if (msg.method === 'session/prompt') {
+                driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+              }
+            });
+          },
+        },
+      };
+      let ended = false;
+      const driver = createAntigravityAcpDriver({
+        child,
+        cwd: wsDir,
+        model,
+        promptText: 'hi',
+        accessMode: 'workspace-write',
+        additionalDirectories,
+        extraWorkspaceDirs,
+        callbacks: {
+          onSessionId: () => {},
+          onReasoning: () => {},
+          onActivity: () => {},
+          onText: () => {},
+          onTurnEnd: () => {
+            ended = true;
+          },
+          onFatal: (err) => {
+            throw new Error(`unexpected fatal: ${err}`);
+          },
+        },
+      });
+      await driver.start();
+      assert.equal(ended, true);
+      return sent;
+    };
+
+    // 1. Inside-cwd relative dir `./sub` resolves to absolute path, deduplicates with `sub/`, and keeps `accept-edits`.
+    const insideSent = await runRelativeScenario({
+      additionalDirectories: ['./sub'],
+      extraWorkspaceDirs: ['sub/'],
+    });
+    assert.deepEqual(insideSent.find((m) => m.method === 'session/new').params.additionalDirectories, [subDir]);
+    assert.equal(insideSent.find((m) => m.method === 'session/set_mode').params.modeId, 'accept-edits');
+
+    // 2. Outside-cwd relative dir `../shared` (including from argv extraWorkspaceDirs) resolves to absolute path and downgrades to `default`.
+    const outsideSent = await runRelativeScenario({
+      additionalDirectories: ['./sub'],
+      extraWorkspaceDirs: ['../shared', '../shared/'],
+    });
+    assert.deepEqual(outsideSent.find((m) => m.method === 'session/new').params.additionalDirectories, [
+      subDir,
+      sharedDir,
+    ]);
+    assert.equal(outsideSent.find((m) => m.method === 'session/set_mode').params.modeId, 'default');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 await check('ACP driver advertises terminal-auth and passes additionalDirectories on session/new, session/resume, session/load when advertised', async () => {

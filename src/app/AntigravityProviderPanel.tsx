@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderOpen, Info, Plus, RefreshCw, RotateCcw, Terminal, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AgentModel } from '../agentCatalog';
@@ -16,13 +16,15 @@ import type {
 } from './appTypes';
 import {
   ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES,
+  countEffectiveAdditionalDirectories,
   defaultOrchestratorEffortForModel,
   formatOrchestratorWireValue,
   hasAntigravityScopeOverrides,
-  isOrchestratorSingleAgentSelection,
+  normalizeDirectoryForDedupe,
   orchestratorEffortLabel,
   parseOrchestratorSelection,
   resolveAntigravityPreview,
+  resolveOrchestratorExecutionMode,
   selectableOrchestratorModels,
   validateAntigravityAgentInput,
   validateAntigravityDirectoryInput,
@@ -48,6 +50,7 @@ type AntigravityProviderPanelProps = {
   authenticated: boolean;
   info: AntigravityPanelInfo | null;
   authenticating: boolean;
+  remoteControlEnabled?: boolean;
   onAuthenticate: (methodId?: string, opts?: { headless?: boolean }) => Promise<void>;
   onRefreshStatus: () => Promise<void>;
   onRefreshInfo: (force?: boolean) => Promise<void>;
@@ -103,6 +106,7 @@ export const AntigravityProviderPanel = ({
   authenticated,
   info,
   authenticating,
+  remoteControlEnabled = false,
   onAuthenticate,
   onRefreshStatus,
   onRefreshInfo,
@@ -154,12 +158,17 @@ export const AntigravityProviderPanel = ({
   const [orchestratorSaving, setOrchestratorSaving] = useState(false);
   const [orchestratorError, setOrchestratorError] = useState<string | null>(null);
 
-  // Project-level overrides state
+  // Project-level overrides state (mode + draft scoped per selected project ID)
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id ?? '');
+  const [projectAgentMode, setProjectAgentMode] = useState<ProjectAgentMode>(() =>
+    projectAgentModeFromOverride(projects[0]?.antigravityOverrides)
+  );
   const [projectAgentDraft, setProjectAgentDraft] = useState('');
   const [projectAgentError, setProjectAgentError] = useState<string | null>(null);
   const [projectDirDraft, setProjectDirDraft] = useState('');
   const [projectDirError, setProjectDirError] = useState<string | null>(null);
+  const projectAgentInputRef = useRef<HTMLInputElement | null>(null);
+  const lastProjectIdRef = useRef<string>(projects[0]?.id ?? '');
 
   useEffect(() => {
     if (authMethods.length === 0) {
@@ -201,15 +210,31 @@ export const AntigravityProviderPanel = ({
   );
 
   useEffect(() => {
+    const nextId = selectedProject?.id ?? '';
     const persisted =
       typeof selectedProject?.antigravityOverrides?.agent === 'string'
         ? selectedProject.antigravityOverrides.agent
         : '';
-    setProjectAgentDraft(persisted);
-    setProjectAgentError(null);
-    setProjectDirDraft('');
-    setProjectDirError(null);
-  }, [selectedProject?.id, selectedProject?.antigravityOverrides?.agent]);
+    const derivedMode = projectAgentModeFromOverride(selectedProject?.antigravityOverrides);
+    if (lastProjectIdRef.current !== nextId) {
+      lastProjectIdRef.current = nextId;
+      setProjectAgentMode(derivedMode);
+      setProjectAgentDraft(persisted);
+      setProjectAgentError(null);
+      setProjectDirDraft('');
+      setProjectDirError(null);
+      return;
+    }
+    setProjectAgentMode((currentMode) => {
+      if (currentMode === 'custom' && derivedMode !== 'default') return 'custom';
+      return derivedMode;
+    });
+    setProjectAgentDraft((currentDraft) => {
+      if (!validateAntigravityAgentInput(currentDraft).ok) return currentDraft;
+      if (currentDraft.trim() === persisted.trim()) return currentDraft;
+      return persisted;
+    });
+  }, [selectedProject?.id, selectedProject?.antigravityOverrides]);
 
   const loadOrchestratorConfig = useCallback(async () => {
     const read = window.orion?.getAntigravityOrchestratorConfig;
@@ -231,25 +256,32 @@ export const AntigravityProviderPanel = ({
     void loadOrchestratorConfig();
   }, [enabled, installed, loadOrchestratorConfig]);
 
-  const saveOrchestratorConfig = async (nextPlanner: string | null, nextExecutor: string | null) => {
+  const saveOrchestratorConfig = async (patch: {
+    planner?: string | null;
+    executor?: string | null;
+  }) => {
     const write = window.orion?.setAntigravityOrchestratorConfig;
     if (!write || orchestratorSaving) return;
     setOrchestratorSaving(true);
     setOrchestratorError(null);
     try {
-      const result = await write({ planner: nextPlanner, executor: nextExecutor });
+      const result = await write(patch);
       if (result.ok) {
         setOrchestratorConfig({
           ok: true,
           path: result.path,
           planner: result.planner ?? null,
           executor: result.executor ?? null,
+          executionMode: result.executionMode,
           singleAgentFastPath: Boolean(result.singleAgentFastPath),
         });
       } else {
         const msg = result.error ?? 'Could not save Orchestrator settings.';
         setOrchestratorError(msg);
         toast.error(msg);
+        if (result.conflict) {
+          void loadOrchestratorConfig();
+        }
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Could not save Orchestrator settings.';
@@ -276,9 +308,9 @@ export const AntigravityProviderPanel = ({
     () => orchestratorModels.find((model) => model.slug === executorSelection.modelSlug),
     [orchestratorModels, executorSelection.modelSlug]
   );
-  const isSingleAgentFastPath = useMemo(
+  const orchestratorExecutionMode = useMemo(
     () =>
-      isOrchestratorSingleAgentSelection(
+      resolveOrchestratorExecutionMode(
         orchestratorConfig?.planner,
         orchestratorConfig?.executor,
         orchestratorModels
@@ -301,33 +333,33 @@ export const AntigravityProviderPanel = ({
   const handlePlannerModelChange = (nextSlug: string) => {
     if (nextSlug === '__custom__') return;
     if (!nextSlug) {
-      void saveOrchestratorConfig(null, orchestratorConfig?.executor ?? null);
+      void saveOrchestratorConfig({ planner: null });
       return;
     }
     const model = orchestratorModels.find((candidate) => candidate.slug === nextSlug);
     const wireValue = formatOrchestratorWireValue(model, defaultOrchestratorEffortForModel(model));
-    void saveOrchestratorConfig(wireValue, orchestratorConfig?.executor ?? null);
+    void saveOrchestratorConfig({ planner: wireValue });
   };
 
   const handlePlannerEffortChange = (nextEffort: string) => {
     const wireValue = formatOrchestratorWireValue(plannerModel, nextEffort);
-    void saveOrchestratorConfig(wireValue, orchestratorConfig?.executor ?? null);
+    void saveOrchestratorConfig({ planner: wireValue });
   };
 
   const handleExecutorModelChange = (nextSlug: string) => {
     if (nextSlug === '__custom__') return;
     if (!nextSlug) {
-      void saveOrchestratorConfig(orchestratorConfig?.planner ?? null, null);
+      void saveOrchestratorConfig({ executor: null });
       return;
     }
     const model = orchestratorModels.find((candidate) => candidate.slug === nextSlug);
     const wireValue = formatOrchestratorWireValue(model, defaultOrchestratorEffortForModel(model));
-    void saveOrchestratorConfig(orchestratorConfig?.planner ?? null, wireValue);
+    void saveOrchestratorConfig({ executor: wireValue });
   };
 
   const handleExecutorEffortChange = (nextEffort: string) => {
     const wireValue = formatOrchestratorWireValue(executorModel, nextEffort);
-    void saveOrchestratorConfig(orchestratorConfig?.planner ?? null, wireValue);
+    void saveOrchestratorConfig({ executor: wireValue });
   };
 
   const activeMethod = authMethods.find((method) => method.id === selectedMethodId) ?? authMethods[0] ?? null;
@@ -370,12 +402,17 @@ export const AntigravityProviderPanel = ({
       setDirError(checked.error);
       return;
     }
-    if (additionalDirs.includes(checked.value)) {
+    const candidateKey = normalizeDirectoryForDedupe(checked.value);
+    if (additionalDirs.some((dir) => normalizeDirectoryForDedupe(dir) === candidateKey)) {
       setDirError(null);
       setDirDraft('');
       return;
     }
-    if (additionalDirs.length + 1 > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
+    const nextCount = countEffectiveAdditionalDirectories({
+      localDirs: additionalDirs,
+      candidate: checked.value,
+    });
+    if (nextCount > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
       setDirError(`At most ${ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES} additional directories are allowed.`);
       return;
     }
@@ -410,7 +447,6 @@ export const AntigravityProviderPanel = ({
 
   // Project-level override helpers
   const selectedProjectOverrides = selectedProject?.antigravityOverrides;
-  const projectAgentMode = projectAgentModeFromOverride(selectedProjectOverrides);
   const projectLocalDirs = Array.isArray(selectedProjectOverrides?.additionalDirectories)
     ? selectedProjectOverrides.additionalDirectories
     : [];
@@ -445,15 +481,23 @@ export const AntigravityProviderPanel = ({
   const handleProjectAgentModeChange = (nextMode: string) => {
     setProjectAgentError(null);
     if (nextMode === 'inherit') {
+      setProjectAgentMode('inherit');
       setProjectAgentDraft('');
       commitProjectOverrides({ clearAgent: true });
     } else if (nextMode === 'default') {
+      setProjectAgentMode('default');
       setProjectAgentDraft('');
       commitProjectOverrides({ agent: '' });
     } else if (nextMode === 'custom') {
+      setProjectAgentMode('custom');
       const seed = projectAgentDraft.trim() || projectPreview.inheritedAgent || '';
       setProjectAgentDraft(seed);
-      commitProjectOverrides({ agent: seed });
+      // Only commit immediately when a non-empty agent name already exists;
+      // never prematurely commit `agent: ''` (which means "Default (no agent)").
+      if (seed) {
+        commitProjectOverrides({ agent: seed });
+      }
+      requestAnimationFrame(() => projectAgentInputRef.current?.focus());
     }
   };
 
@@ -465,7 +509,12 @@ export const AntigravityProviderPanel = ({
       return;
     }
     setProjectAgentError(null);
-    commitProjectOverrides({ agent: checked.value });
+    if (checked.value) {
+      commitProjectOverrides({ agent: checked.value });
+    } else if (typeof selectedProjectOverrides?.agent === 'string' && selectedProjectOverrides.agent.trim()) {
+      // Keep the editor in 'custom' mode while clearing the previously saved custom name.
+      commitProjectOverrides({ clearAgent: true });
+    }
   };
 
   const addProjectDirectory = (rawPath: string) => {
@@ -474,13 +523,18 @@ export const AntigravityProviderPanel = ({
       setProjectDirError(checked.error);
       return;
     }
-    if (projectLocalDirs.includes(checked.value)) {
+    const candidateKey = normalizeDirectoryForDedupe(checked.value);
+    if (projectLocalDirs.some((dir) => normalizeDirectoryForDedupe(dir) === candidateKey)) {
       setProjectDirError(null);
       setProjectDirDraft('');
       return;
     }
-    const nextEffectiveCount =
-      (projectReplaceInherited ? 0 : projectPreview.inheritedDirs.length) + projectLocalDirs.length + 1;
+    const nextEffectiveCount = countEffectiveAdditionalDirectories({
+      inheritedDirs: projectPreview.inheritedDirs.map((entry) => entry.path),
+      localDirs: projectLocalDirs,
+      replaceInherited: projectReplaceInherited,
+      candidate: checked.value,
+    });
     if (nextEffectiveCount > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
       setProjectDirError(`At most ${ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES} additional directories are allowed.`);
       return;
@@ -627,10 +681,27 @@ export const AntigravityProviderPanel = ({
                   )}
                 </div>
               </div>
-              {isHeadlessEnv && (
+              {(isHeadlessEnv || remoteControlEnabled) && (
                 <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)]/60 px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
-                  Headless / remote Linux host detected. Use <strong>Terminal Sign-In</strong> to copy the Google
-                  login link into your local browser and paste the verification code back here.
+                  {isHeadlessEnv ? (
+                    <>
+                      Headless / SSH host detected. <strong>Terminal Sign-In</strong> authenticates{' '}
+                      <strong>this machine</strong>: copy the Google login link into your local browser and paste
+                      the verification code back here.
+                      {remoteControlEnabled && (
+                        <>
+                          {' '}
+                          To sign in on a separate paired remote host, run <code>agy acp --login</code> on that
+                          remote host.
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      Sign-in here authenticates <strong>this machine</strong>. To authenticate a separate paired
+                      remote host, run <code>agy acp --login</code> directly on that remote host.
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -650,7 +721,7 @@ export const AntigravityProviderPanel = ({
                   type="button"
                   className="provider-auth-button compact"
                   disabled={orchestratorSaving || orchestratorLoading}
-                  onClick={() => void saveOrchestratorConfig(null, null)}
+                  onClick={() => void saveOrchestratorConfig({ planner: null, executor: null })}
                 >
                   <RotateCcw size={12} />
                   Reset
@@ -720,7 +791,7 @@ export const AntigravityProviderPanel = ({
               </div>
             </div>
 
-            {isSingleAgentFastPath ? (
+            {orchestratorExecutionMode === 'single-agent' ? (
               <div
                 className="flex items-start gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)]/70 px-2.5 py-2 text-[11.5px] text-[var(--text-secondary)]"
                 data-testid="antigravity-orchestrator-fast-path"
@@ -736,7 +807,7 @@ export const AntigravityProviderPanel = ({
                   plan-and-execute.
                 </div>
               </div>
-            ) : hasCustomOrchestrator ? (
+            ) : orchestratorExecutionMode === 'two-phase' ? (
               <div
                 className="flex items-start gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)]/50 px-2.5 py-2 text-[11.5px] text-[var(--text-muted)]"
                 data-testid="antigravity-orchestrator-two-phase"
@@ -749,6 +820,21 @@ export const AntigravityProviderPanel = ({
                   </span>
                   Planner and Executor differ (or use distinct effort levels of the same model family) — Antigravity
                   runs two-phase plan-and-execute.
+                </div>
+              </div>
+            ) : orchestratorExecutionMode === 'unknown' ? (
+              <div
+                className="flex items-start gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)]/50 px-2.5 py-2 text-[11.5px] text-[var(--text-muted)]"
+                data-testid="antigravity-orchestrator-partial"
+                role="status"
+              >
+                <Info size={13} className="mt-0.5 shrink-0" />
+                <div>
+                  <span className="mr-1.5 inline-flex rounded-full bg-[var(--bg-hover)] px-1.5 py-px text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    Partially customized (other role managed by Antigravity)
+                  </span>
+                  Only one role is explicitly set while the other uses Antigravity&apos;s managed default. Set both
+                  roles explicitly to guarantee single-agent fast path or two-phase plan-and-execute.
                 </div>
               </div>
             ) : null}
@@ -904,6 +990,7 @@ export const AntigravityProviderPanel = ({
                   className="provider-auth-button compact"
                   onClick={() => {
                     setProjectAntigravityOverrides(selectedProject.id, undefined);
+                    setProjectAgentMode('inherit');
                     setProjectAgentDraft('');
                     setProjectAgentError(null);
                     setProjectDirDraft('');
@@ -943,6 +1030,7 @@ export const AntigravityProviderPanel = ({
                 {projectAgentMode === 'custom' && (
                   <>
                     <input
+                      ref={projectAgentInputRef}
                       type="text"
                       className="provider-option-input"
                       placeholder="Project agent name"

@@ -1,5 +1,18 @@
 import type { AgentModel } from '../agentCatalog';
 import type { AntigravityScopeOverrides, ProviderRuntimeOptions } from '../store';
+import {
+  defaultOrchestratorEffortForModel,
+  isOrchestratorCompositeSlug,
+  resolveOrchestratorExecutionMode,
+  resolveOrchestratorModelRef,
+  type OrchestratorExecutionMode,
+} from '../antigravity-orchestrator.js';
+
+export {
+  defaultOrchestratorEffortForModel,
+  resolveOrchestratorExecutionMode,
+  type OrchestratorExecutionMode,
+};
 
 export const ANTIGRAVITY_MAX_AGENT_LENGTH = 256;
 export const ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES = 64;
@@ -41,6 +54,50 @@ export const validateAntigravityDirectoryInput = (
   return { ok: true, value: trimmed };
 };
 
+/**
+ * Browser-safe path normalizer for deduplicating and counting additional
+ * directories in the UI consistently with main's path normalization.
+ */
+export const normalizeDirectoryForDedupe = (raw: string): string => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  // Preserve leading UNC `\\` or Windows drive roots while collapsing repeated separators.
+  const isUnc = trimmed.startsWith('\\\\');
+  const slashCollapsed = isUnc
+    ? `\\\\${trimmed.slice(2).replace(/[\\/]+/g, '\\')}`
+    : trimmed.replace(/\/{2,}/g, '/');
+  // Strip trailing slashes except root `/` or drive root `C:\` / `C:/`.
+  if (slashCollapsed === '/' || /^[A-Za-z]:[\\/]$/.test(slashCollapsed)) {
+    return slashCollapsed;
+  }
+  const stripped = slashCollapsed.replace(/[\\/]+$/, '');
+  return stripped || slashCollapsed;
+};
+
+export const countEffectiveAdditionalDirectories = ({
+  inheritedDirs = [],
+  localDirs = [],
+  replaceInherited = false,
+  candidate,
+}: {
+  inheritedDirs?: readonly string[];
+  localDirs?: readonly string[];
+  replaceInherited?: boolean;
+  candidate?: string;
+}): number => {
+  const seen = new Set<string>();
+  const add = (dir: string) => {
+    const normalized = normalizeDirectoryForDedupe(dir);
+    if (normalized) seen.add(normalized);
+  };
+  if (!replaceInherited) {
+    for (const dir of inheritedDirs) add(dir);
+  }
+  for (const dir of localDirs) add(dir);
+  if (candidate) add(candidate);
+  return seen.size;
+};
+
 export const hasAntigravityScopeOverrides = (overrides: AntigravityScopeOverrides | undefined | null): boolean => {
   if (!overrides) return false;
   return (
@@ -69,8 +126,9 @@ const dedupeTagged = (entries: TaggedDirectory[]): TaggedDirectory[] => {
   const out: TaggedDirectory[] = [];
   for (const entry of entries) {
     const clean = entry.path.trim();
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
+    const key = normalizeDirectoryForDedupe(clean);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     out.push({ path: clean, source: entry.source });
   }
   return out;
@@ -159,19 +217,11 @@ export const resolveAntigravityPreview = ({
 };
 
 // ---------------------------------------------------------------------------
-// Orchestrator Planner & Executor UI helpers (mirrors src/main/antigravity-settings.js)
+// Orchestrator Planner & Executor UI helpers (shared with src/antigravity-orchestrator.js)
 // ---------------------------------------------------------------------------
 
-export const isOrchestratorCompositeModel = (model: Pick<AgentModel, 'slug' | 'label'>): boolean => {
-  const slug = String(model.slug || '').trim().toLowerCase();
-  const label = String(model.label || '').trim().toLowerCase();
-  return (
-    slug.startsWith('gemini-pro-orchestrator') ||
-    /(?:^|-)orchestrator(?:$|-)/.test(slug) ||
-    label === 'orchestrator' ||
-    label.startsWith('orchestrator (')
-  );
-};
+export const isOrchestratorCompositeModel = (model: Pick<AgentModel, 'slug' | 'label'>): boolean =>
+  isOrchestratorCompositeSlug(model.slug) || isOrchestratorCompositeSlug(model.label);
 
 export const selectableOrchestratorModels = (models: AgentModel[]): AgentModel[] =>
   models.filter((model) => model.providerId === 'antigravity' && !isOrchestratorCompositeModel(model));
@@ -189,18 +239,10 @@ const EFFORT_LABELS: Record<string, string> = {
 
 export const orchestratorEffortLabel = (effort: string): string => EFFORT_LABELS[effort] ?? effort;
 
-export const defaultOrchestratorEffortForModel = (model: AgentModel | undefined): string | null => {
-  const efforts = model?.reasoningEfforts;
-  if (!Array.isArray(efforts) || efforts.length === 0) return null;
-  // Matches agy 1.5.15+: Orchestrator Planner/Executor defaults to `high` when available,
-  // falling back to the model's highest offered tier otherwise.
-  if (efforts.includes('high')) return 'high';
-  return efforts[efforts.length - 1] ?? null;
-};
-
 export const formatOrchestratorWireValue = (model: AgentModel | undefined, effort: string | null): string | null => {
   if (!model) return null;
-  const efforts = Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0 ? model.reasoningEfforts : null;
+  const efforts =
+    Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0 ? model.reasoningEfforts : null;
   if (!efforts) return model.slug;
   const effectiveEffort =
     effort && efforts.includes(effort) ? effort : defaultOrchestratorEffortForModel(model);
@@ -215,79 +257,27 @@ export type ParsedOrchestratorSelection = {
   canonicalId: string | null;
 };
 
-const normalizeLabelEffort = (raw: string): string => {
-  const lower = raw.trim().toLowerCase();
-  if (lower === 'extra' || lower === 'extra high' || lower === 'extra_high' || lower === 'extra-high') {
-    return 'xhigh';
-  }
-  return lower;
-};
-
 export const parseOrchestratorSelection = (
   rawValue: string | null | undefined,
   models: AgentModel[]
 ): ParsedOrchestratorSelection => {
-  const raw = typeof rawValue === 'string' ? rawValue.trim() : '';
-  if (!raw) {
+  const resolved = resolveOrchestratorModelRef(rawValue, models);
+  if (!resolved) {
     return { modelSlug: '', effort: null, customRaw: null, canonicalId: null };
   }
-  const lower = raw.toLowerCase();
-
-  // Exact slug or label match (single-tier or base slug)
-  for (const model of models) {
-    if (model.slug.toLowerCase() === lower || model.label.toLowerCase() === lower) {
-      const hasEfforts = Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0;
-      const effort = hasEfforts ? defaultOrchestratorEffortForModel(model) : null;
-      return {
-        modelSlug: model.slug,
-        effort,
-        customRaw: null,
-        canonicalId: effort ? `${model.slug.toLowerCase()}-${effort}` : model.slug.toLowerCase(),
-      };
-    }
+  if (resolved.matched) {
+    return {
+      modelSlug: resolved.modelSlug,
+      effort: resolved.effort,
+      customRaw: null,
+      canonicalId: resolved.canonicalId,
+    };
   }
-
-  // Slug with effort suffix: e.g. "gemini-4-neon-high"
-  const slugMatch = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(raw);
-  if (slugMatch) {
-    const base = slugMatch[1];
-    const effort = slugMatch[2].toLowerCase();
-    const matched = models.find((model) => model.slug.toLowerCase() === base.toLowerCase());
-    if (matched) {
-      const hasEfforts = Array.isArray(matched.reasoningEfforts) && matched.reasoningEfforts.length > 0;
-      return {
-        modelSlug: matched.slug,
-        effort: hasEfforts ? effort : null,
-        customRaw: null,
-        canonicalId: `${matched.slug.toLowerCase()}-${effort}`,
-      };
-    }
-  }
-
-  // Label with "(Effort)": e.g. "Gemini 4 Neon (High)"
-  const labelMatch = /^(.+?)\s*\((none|minimal|low|medium|high|xhigh|extra\s*high|extra|max|ultra)\)$/i.exec(raw);
-  if (labelMatch) {
-    const baseLabel = labelMatch[1].trim().toLowerCase();
-    const effort = normalizeLabelEffort(labelMatch[2]);
-    const matched = models.find(
-      (model) => model.label.toLowerCase() === baseLabel || model.slug.toLowerCase() === baseLabel
-    );
-    if (matched) {
-      const hasEfforts = Array.isArray(matched.reasoningEfforts) && matched.reasoningEfforts.length > 0;
-      return {
-        modelSlug: matched.slug,
-        effort: hasEfforts ? effort : null,
-        customRaw: null,
-        canonicalId: hasEfforts ? `${matched.slug.toLowerCase()}-${effort}` : matched.slug.toLowerCase(),
-      };
-    }
-  }
-
   return {
     modelSlug: '__custom__',
     effort: null,
-    customRaw: raw,
-    canonicalId: lower,
+    customRaw: resolved.raw,
+    canonicalId: resolved.canonicalId,
   };
 };
 
@@ -295,8 +285,4 @@ export const isOrchestratorSingleAgentSelection = (
   plannerRaw: string | null | undefined,
   executorRaw: string | null | undefined,
   models: AgentModel[]
-): boolean => {
-  const left = parseOrchestratorSelection(plannerRaw, models);
-  const right = parseOrchestratorSelection(executorRaw, models);
-  return Boolean(left.canonicalId && right.canonicalId && left.canonicalId === right.canonicalId);
-};
+): boolean => resolveOrchestratorExecutionMode(plannerRaw, executorRaw, models) === 'single-agent';

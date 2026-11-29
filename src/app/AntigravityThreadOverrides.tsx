@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FolderOpen, Plus, RotateCcw, X } from 'lucide-react';
 import {
   normalizeAntigravityScopeOverrides,
@@ -7,7 +7,9 @@ import {
 } from '../store';
 import {
   ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES,
+  countEffectiveAdditionalDirectories,
   hasAntigravityScopeOverrides,
+  normalizeDirectoryForDedupe,
   resolveAntigravityPreview,
   validateAntigravityAgentInput,
   validateAntigravityDirectoryInput,
@@ -15,10 +17,12 @@ import {
 import { SelectMenu } from './SelectMenu';
 
 type AntigravityThreadOverridesProps = {
+  threadId?: string;
   globalOptions?: ProviderRuntimeOptions | null;
   projectOverrides?: AntigravityScopeOverrides | null;
   threadOverrides?: AntigravityScopeOverrides | null;
   disabled?: boolean;
+  disabledNotice?: string;
   onChange: (next: AntigravityScopeOverrides | undefined) => void;
 };
 
@@ -30,24 +34,49 @@ const agentModeFromOverride = (override: AntigravityScopeOverrides | undefined |
 };
 
 export const AntigravityThreadOverrides = ({
+  threadId,
   globalOptions,
   projectOverrides,
   threadOverrides,
   disabled = false,
+  disabledNotice,
   onChange,
 }: AntigravityThreadOverridesProps) => {
-  const mode = agentModeFromOverride(threadOverrides);
+  const [agentMode, setAgentMode] = useState<AgentOverrideMode>(() => agentModeFromOverride(threadOverrides));
   const [agentDraft, setAgentDraft] = useState(
     typeof threadOverrides?.agent === 'string' ? threadOverrides.agent : ''
   );
   const [agentError, setAgentError] = useState<string | null>(null);
   const [dirDraft, setDirDraft] = useState('');
   const [dirError, setDirError] = useState<string | null>(null);
+  const agentInputRef = useRef<HTMLInputElement | null>(null);
+  const lastScopeIdRef = useRef<string | undefined>(threadId);
 
+  // Reset local editor mode & drafts whenever switching to a different thread.
   useEffect(() => {
+    if (lastScopeIdRef.current !== threadId) {
+      lastScopeIdRef.current = threadId;
+      setAgentMode(agentModeFromOverride(threadOverrides));
+      setAgentDraft(typeof threadOverrides?.agent === 'string' ? threadOverrides.agent : '');
+      setAgentError(null);
+      setDirDraft('');
+      setDirError(null);
+      return;
+    }
     const persisted = typeof threadOverrides?.agent === 'string' ? threadOverrides.agent : '';
-    setAgentDraft((current) => (validateAntigravityAgentInput(current).ok ? persisted : current));
-  }, [threadOverrides?.agent]);
+    const derivedMode = agentModeFromOverride(threadOverrides);
+    // Sync external updates, but never yank the user out of 'custom' mode
+    // while they are typing or after clearing the custom input before typing a new name.
+    setAgentMode((currentMode) => {
+      if (currentMode === 'custom' && derivedMode !== 'default') return 'custom';
+      return derivedMode;
+    });
+    setAgentDraft((currentDraft) => {
+      if (!validateAntigravityAgentInput(currentDraft).ok) return currentDraft;
+      if (currentDraft.trim() === persisted.trim()) return currentDraft;
+      return persisted;
+    });
+  }, [threadId, threadOverrides]);
 
   const preview = useMemo(
     () =>
@@ -85,15 +114,23 @@ export const AntigravityThreadOverrides = ({
   const handleAgentModeChange = (nextMode: string) => {
     setAgentError(null);
     if (nextMode === 'inherit') {
+      setAgentMode('inherit');
       setAgentDraft('');
       commit({ clearAgent: true });
     } else if (nextMode === 'default') {
+      setAgentMode('default');
       setAgentDraft('');
       commit({ agent: '' });
     } else if (nextMode === 'custom') {
+      setAgentMode('custom');
       const seed = agentDraft.trim() || preview.inheritedAgent || '';
       setAgentDraft(seed);
-      commit({ agent: seed });
+      // Only commit immediately if a non-empty agent name already exists;
+      // never prematurely commit `agent: ''` (which means "Default (no agent)").
+      if (seed) {
+        commit({ agent: seed });
+      }
+      requestAnimationFrame(() => agentInputRef.current?.focus());
     }
   };
 
@@ -105,7 +142,14 @@ export const AntigravityThreadOverrides = ({
       return;
     }
     setAgentError(null);
-    commit({ agent: checked.value });
+    if (checked.value) {
+      commit({ agent: checked.value });
+    } else if (typeof threadOverrides?.agent === 'string' && threadOverrides.agent.trim()) {
+      // User cleared an existing custom name: clear the persisted custom agent
+      // without committing `agent: ''` (Default) and stay in 'custom' mode so
+      // the input stays visible and focused.
+      commit({ clearAgent: true });
+    }
   };
 
   const addDirectory = (rawPath: string) => {
@@ -114,12 +158,18 @@ export const AntigravityThreadOverrides = ({
       setDirError(checked.error);
       return;
     }
-    if (localDirs.includes(checked.value)) {
+    const candidateKey = normalizeDirectoryForDedupe(checked.value);
+    if (localDirs.some((dir) => normalizeDirectoryForDedupe(dir) === candidateKey)) {
       setDirError(null);
       setDirDraft('');
       return;
     }
-    const nextEffectiveCount = (replaceInherited ? 0 : preview.inheritedDirs.length) + localDirs.length + 1;
+    const nextEffectiveCount = countEffectiveAdditionalDirectories({
+      inheritedDirs: preview.inheritedDirs.map((entry) => entry.path),
+      localDirs,
+      replaceInherited,
+      candidate: checked.value,
+    });
     if (nextEffectiveCount > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
       setDirError(`At most ${ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES} additional directories are allowed.`);
       return;
@@ -148,11 +198,12 @@ export const AntigravityThreadOverrides = ({
     <div className="codex-settings-section" data-testid="antigravity-thread-overrides">
       <div className="flex items-center justify-between gap-2">
         <div className="codex-settings-heading">Thread overrides</div>
-        {hasAnyOverride && (
+        {hasAnyOverride && !disabled && (
           <button
             type="button"
             disabled={disabled}
             onClick={() => {
+              setAgentMode('inherit');
               setAgentDraft('');
               setAgentError(null);
               setDirDraft('');
@@ -168,6 +219,16 @@ export const AntigravityThreadOverrides = ({
         )}
       </div>
 
+      {disabledNotice && (
+        <div
+          className="mt-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)]/60 px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]"
+          role="note"
+          data-testid="antigravity-thread-overrides-notice"
+        >
+          {disabledNotice}
+        </div>
+      )}
+
       <div className="mt-1.5 flex flex-col gap-2.5 px-1">
         {/* --agent override */}
         <div className="flex flex-col gap-1.5">
@@ -175,7 +236,7 @@ export const AntigravityThreadOverrides = ({
             <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">Agent (`--agent`)</span>
             <SelectMenu
               label="Thread Antigravity agent override"
-              value={mode}
+              value={agentMode}
               disabled={disabled}
               options={[
                 { value: 'inherit', label: inheritedAgentLabel },
@@ -185,12 +246,13 @@ export const AntigravityThreadOverrides = ({
               onChange={handleAgentModeChange}
             />
           </div>
-          {mode === 'custom' && (
+          {agentMode === 'custom' && (
             <>
               <input
+                ref={agentInputRef}
                 type="text"
                 disabled={disabled}
-                className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-base)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-base)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
                 placeholder="Agent name"
                 aria-label="Thread custom Antigravity agent name"
                 aria-invalid={agentError ? true : undefined}
@@ -273,7 +335,7 @@ export const AntigravityThreadOverrides = ({
             <input
               type="text"
               disabled={disabled}
-              className="min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-base)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              className="min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-base)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] disabled:opacity-50"
               placeholder="/path/to/extra/dir"
               aria-label="Add thread Antigravity directory"
               aria-invalid={dirError ? true : undefined}

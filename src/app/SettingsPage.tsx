@@ -1362,6 +1362,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                   : null)
                               }
                               authenticating={authenticatingProviderId === 'antigravity'}
+                              remoteControlEnabled={Boolean(remoteControlSettings?.enabled)}
                               onAuthenticate={(methodId, opts) =>
                                 handleAuthenticateProvider('antigravity', methodId, opts)
                               }

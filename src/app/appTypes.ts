@@ -52,20 +52,30 @@ export type AntigravityOrchestratorConfig = {
   path?: string;
   planner: string | null;
   executor: string | null;
+  executionMode?: 'default' | 'single-agent' | 'two-phase' | 'unknown';
   singleAgentFastPath: boolean;
   error?: string;
 };
 
 export type ProviderAuthProgressEvent = {
   providerId: string;
+  attemptId?: string;
   methodId?: string;
-  status: 'starting' | 'awaiting-code' | 'submitting' | 'completed' | 'cancelled' | 'expired' | 'error';
+  status:
+    | 'starting'
+    | 'waiting_for_browser'
+    | 'waiting_for_code'
+    | 'authenticating'
+    | 'authenticated'
+    | 'cancelled'
+    | 'failed';
+  message?: string;
   headless?: boolean;
   noDisplay?: boolean;
   ssh?: boolean;
   url?: string;
-  output?: string;
   error?: string;
+  superseded?: boolean;
 };
 
 export type ProviderUpdateItem = {

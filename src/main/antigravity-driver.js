@@ -230,16 +230,30 @@ const supportsAdditionalDirectories = (agentCapabilities) =>
   agentCapabilities?.sessionCapabilities?.additionalDirectories != null ||
   agentCapabilities?.session_capabilities?.additionalDirectories != null;
 
-const mergeUniqueDirectories = (...lists) => {
+const normalizeAdditionalDirectory = (entry, cwd) => {
+  const trimmed = typeof entry === 'string' ? entry.trim() : '';
+  if (!trimmed) return '';
+  const resolved =
+    typeof cwd === 'string' && cwd.trim() && !path.isAbsolute(trimmed)
+      ? path.resolve(cwd.trim(), trimmed)
+      : path.normalize(trimmed);
+  const root = path.parse(resolved).root;
+  if (resolved.length > root.length && /[\\/]+$/.test(resolved)) {
+    return resolved.replace(/[\\/]+$/, '');
+  }
+  return resolved;
+};
+
+const mergeUniqueDirectories = (cwd, ...lists) => {
   const seen = new Set();
   const out = [];
   for (const list of lists) {
     if (!Array.isArray(list)) continue;
     for (const entry of list) {
-      const trimmed = typeof entry === 'string' ? entry.trim() : '';
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      out.push(trimmed);
+      const resolved = normalizeAdditionalDirectory(entry, cwd);
+      if (!resolved || seen.has(resolved)) continue;
+      seen.add(resolved);
+      out.push(resolved);
     }
   }
   return out;
@@ -1465,7 +1479,7 @@ export const createAntigravityAcpDriver = ({
     }
 
     const activeMcpServers = chooseMcpServers();
-    const effectiveAdditionalDirs = mergeUniqueDirectories(additionalDirectories, extraWorkspaceDirs);
+    const effectiveAdditionalDirs = mergeUniqueDirectories(cwd, additionalDirectories, extraWorkspaceDirs);
     const acpAdditionalDirsParam =
       supportsAdditionalDirectories(agentCapabilities) && effectiveAdditionalDirs.length > 0
         ? { additionalDirectories: effectiveAdditionalDirs }

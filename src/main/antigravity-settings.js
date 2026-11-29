@@ -3,7 +3,12 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseAntigravityEffortVariant } from './models.js';
+import {
+  isOrchestratorCompositeSlug,
+  isOrchestratorSingleAgentFastPath,
+  resolveOrchestratorExecutionMode,
+  resolveOrchestratorModelRef,
+} from '../antigravity-orchestrator.js';
 
 // Safe, atomic reader/writer for Antigravity CLI's `~/.gemini/antigravity-cli/settings.json`
 // `"orchestrator"` block (`{ planner?: string, executor?: string }`).
@@ -16,26 +21,46 @@ import { parseAntigravityEffortVariant } from './models.js';
 // - When both Planner and Executor resolve to the same model and thinking effort,
 //   Antigravity 1.5.17+ runs single-agent directly on that model; distinct models
 //   or distinct effort levels of the same model family run two-phase plan-and-execute.
-// - Writes preserve every unknown/existing key, refuse symlinks, refuse to overwrite
-//   unparseable JSON, and atomically rename a mode-0600 temp file in the same directory.
+// - Writes preserve every unknown/existing key, verify ancestor directories are real
+//   directories (never symlinks), open existing files via `O_NOFOLLOW`, refuse to
+//   overwrite blank or unparseable JSON, serialize concurrent saves per path, detect
+//   concurrent external modifications before renaming, and atomically rename a
+//   mode-0600 temp file (chmod on the handle before rename, never pathname chmod after).
+
+export {
+  isOrchestratorCompositeSlug,
+  isOrchestratorSingleAgentFastPath,
+  resolveOrchestratorExecutionMode,
+  resolveOrchestratorModelRef,
+};
 
 export const ANTIGRAVITY_ORCHESTRATOR_MODEL_MAX_LENGTH = 256;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const HAS_O_NOFOLLOW = typeof fsSync.constants?.O_NOFOLLOW === 'number' && fsSync.constants.O_NOFOLLOW !== 0;
+const O_NOFOLLOW_FLAG = HAS_O_NOFOLLOW ? fsSync.constants.O_NOFOLLOW : 0;
+
+// Per-canonical-path write serialization queue so concurrent saves from
+// multiple Settings windows never clobber each other's read-modify-write.
+const settingsWriteQueues = new Map();
+
+const enqueueSettingsWrite = (canonicalPath, task) => {
+  const prev = settingsWriteQueues.get(canonicalPath) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  const tail = next.then(
+    () => {},
+    () => {}
+  );
+  settingsWriteQueues.set(canonicalPath, tail);
+  tail.finally(() => {
+    if (settingsWriteQueues.get(canonicalPath) === tail) {
+      settingsWriteQueues.delete(canonicalPath);
+    }
+  });
+  return next;
+};
 
 export const antigravitySettingsPath = (homeDir = os.homedir()) =>
   path.join(homeDir, '.gemini', 'antigravity-cli', 'settings.json');
-
-export const isOrchestratorCompositeSlug = (value) => {
-  const clean = String(value || '').trim().toLowerCase();
-  if (!clean) return false;
-  return (
-    clean === 'orchestrator' ||
-    clean.startsWith('orchestrator ') ||
-    clean.startsWith('orchestrator(') ||
-    clean.startsWith('gemini-pro-orchestrator') ||
-    /(?:^|-)orchestrator(?:$|-)/.test(clean)
-  );
-};
 
 export const validateOrchestratorModelInput = (value, roleLabel = 'Orchestrator model') => {
   if (value === undefined || value === null || value === '') {
@@ -66,136 +91,248 @@ export const validateOrchestratorModelInput = (value, roleLabel = 'Orchestrator 
   return { ok: true, value: trimmed };
 };
 
-const normalizeLabelEffort = (rawEffort) => {
-  const clean = String(rawEffort || '').trim().toLowerCase();
-  if (!clean) return null;
-  if (clean === 'extra' || clean === 'extra high' || clean === 'extra_high' || clean === 'extra-high') {
-    return 'xhigh';
+const getAncestorDirsToVerify = (resolvedPath, homeDir) => {
+  const target = path.resolve(resolvedPath);
+  const parentDir = path.dirname(target);
+  const baseDir = path.resolve(homeDir || os.homedir());
+  const rel = path.relative(baseDir, parentDir);
+
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    const segments = rel.split(path.sep).filter(Boolean);
+    const dirs = [];
+    let cursor = baseDir;
+    for (const seg of segments) {
+      cursor = path.join(cursor, seg);
+      dirs.push(cursor);
+    }
+    return dirs;
   }
-  return clean;
+
+  // Fallback for explicit settingsPath outside homeDir: verify the immediate
+  // parent and grandparent directories (matching `.gemini/antigravity-cli`).
+  const dirs = [];
+  const grandParent = path.dirname(parentDir);
+  if (grandParent && grandParent !== parentDir && grandParent !== path.parse(grandParent).root) {
+    dirs.push(grandParent);
+  }
+  if (parentDir && parentDir !== path.parse(parentDir).root) {
+    dirs.push(parentDir);
+  }
+  return dirs;
 };
 
-/**
- * Resolves a saved `"orchestrator"` role string (either a wire model slug like
- * `"gemini-4-neon-high"` or a display label like `"Gemini 4 Neon (High)"`) into
- * a canonical `{ raw, modelSlug, effort, canonicalId }` descriptor for UI matching
- * and single-agent fast-path detection.
- */
-export const resolveOrchestratorModelRef = (rawValue, models = []) => {
-  const raw = typeof rawValue === 'string' ? rawValue.trim() : '';
-  if (!raw) return null;
-
-  const list = Array.isArray(models) ? models : [];
-  const lower = raw.toLowerCase();
-
-  // 1. Direct exact match against a model's slug or label (single-tier or base slug).
-  for (const model of list) {
-    if (!model || typeof model !== 'object') continue;
-    const slug = typeof model.slug === 'string' ? model.slug.trim() : '';
-    const label = typeof model.label === 'string' ? model.label.trim() : '';
-    if (!slug) continue;
-    if (slug.toLowerCase() === lower || (label && label.toLowerCase() === lower)) {
-      const hasEfforts = Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0;
-      const effort = hasEfforts ? null : null;
-      return { raw, modelSlug: slug, effort, canonicalId: slug.toLowerCase() };
-    }
-  }
-
-  // 2. Slug with trailing effort suffix: e.g. "gemini-4-neon-high".
-  const slugEffortMatch = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(raw);
-  if (slugEffortMatch) {
-    const base = slugEffortMatch[1];
-    const effort = slugEffortMatch[2].toLowerCase();
-    const matched = list.find(
-      (model) => typeof model?.slug === 'string' && model.slug.trim().toLowerCase() === base.toLowerCase()
-    );
-    const modelSlug = matched ? matched.slug.trim() : base;
-    return {
-      raw,
-      modelSlug,
-      effort,
-      canonicalId: `${modelSlug.toLowerCase()}-${effort}`,
-    };
-  }
-
-  // 3. Display label with trailing "(Effort)": e.g. "Gemini 4 Neon (High)" or "Gemini 4 Neon (Extra High)".
-  const labelEffortMatch = /^(.+?)\s*\((none|minimal|low|medium|high|xhigh|extra\s*high|extra|max|ultra)\)$/i.exec(raw);
-  if (labelEffortMatch) {
-    const baseLabel = labelEffortMatch[1].trim();
-    const effort = normalizeLabelEffort(labelEffortMatch[2]);
-    const matched = list.find(
-      (model) =>
-        (typeof model?.label === 'string' && model.label.trim().toLowerCase() === baseLabel.toLowerCase()) ||
-        (typeof model?.slug === 'string' && model.slug.trim().toLowerCase() === baseLabel.toLowerCase())
-    );
-    if (matched && typeof matched.slug === 'string' && matched.slug.trim()) {
-      const modelSlug = matched.slug.trim();
-      // Single-tier models whose slug already carries the effort (e.g. gpt-oss-120b-medium).
-      const parsed = parseAntigravityEffortVariant(modelSlug, raw);
-      if (parsed && parsed.baseSlug) {
+const assertSafeAncestorDirs = async (resolvedPath, homeDir) => {
+  const ancestors = getAncestorDirsToVerify(resolvedPath, homeDir);
+  for (const dir of ancestors) {
+    try {
+      const stat = await fs.lstat(dir);
+      if (stat.isSymbolicLink()) {
         return {
-          raw,
-          modelSlug,
-          effort: parsed.effort,
-          canonicalId: modelSlug.toLowerCase(),
+          ok: false,
+          error: `Refusing to access Antigravity settings directory through a symbolic link (${dir}).`,
+        };
+      }
+      if (!stat.isDirectory()) {
+        return {
+          ok: false,
+          error: `Antigravity settings directory path is not a directory (${dir}).`,
+        };
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        // Missing ancestor means settings.json does not exist yet; remaining
+        // descendants cannot exist either.
+        return { ok: true, missingFrom: dir };
+      }
+      if (error?.code === 'ENOTDIR') {
+        return {
+          ok: false,
+          error: `Antigravity settings directory path is not a directory (${dir}).`,
         };
       }
       return {
-        raw,
-        modelSlug,
-        effort,
-        canonicalId: effort ? `${modelSlug.toLowerCase()}-${effort}` : modelSlug.toLowerCase(),
+        ok: false,
+        error: error?.message || `Could not inspect Antigravity settings directory (${dir}).`,
       };
     }
-    return {
-      raw,
-      modelSlug: baseLabel,
-      effort,
-      canonicalId: `${baseLabel.toLowerCase()}|${effort ?? ''}`,
-    };
   }
+  return { ok: true, missingFrom: null };
+};
 
-  return { raw, modelSlug: raw, effort: null, canonicalId: lower };
+const ensureSafeAncestorDirs = async (resolvedPath, homeDir) => {
+  const ancestors = getAncestorDirsToVerify(resolvedPath, homeDir);
+  for (const dir of ancestors) {
+    let stat = null;
+    try {
+      stat = await fs.lstat(dir);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          error: error?.message || `Could not inspect Antigravity settings directory (${dir}).`,
+        };
+      }
+    }
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: `Refusing to access Antigravity settings directory through a symbolic link (${dir}).`,
+        };
+      }
+      if (!stat.isDirectory()) {
+        return {
+          ok: false,
+          error: `Antigravity settings directory path is not a directory (${dir}).`,
+        };
+      }
+      continue;
+    }
+    try {
+      await fs.mkdir(dir, { mode: 0o700 });
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        return {
+          ok: false,
+          error: error?.message || `Could not create Antigravity settings directory (${dir}).`,
+        };
+      }
+    }
+    // Re-verify the created/existing directory is a real directory, not a symlink.
+    try {
+      const after = await fs.lstat(dir);
+      if (after.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: `Refusing to access Antigravity settings directory through a symbolic link (${dir}).`,
+        };
+      }
+      if (!after.isDirectory()) {
+        return {
+          ok: false,
+          error: `Antigravity settings directory path is not a directory (${dir}).`,
+        };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error?.message || `Could not verify Antigravity settings directory (${dir}).`,
+      };
+    }
+  }
+  return { ok: true };
 };
 
 /**
- * True when both Planner and Executor are explicitly configured and resolve to
- * the exact same model and thinking effort (Antigravity 1.5.17+ runs single-agent
- * directly on that model). Distinct models or distinct effort levels of the same
- * model family return `false` (two-phase plan-and-execute).
+ * Opens an existing `settings.json` directly via `O_RDONLY | O_NOFOLLOW`,
+ * verifies `handle.stat().isFile()`, and reads from that open handle so there
+ * is never a `lstat` + pathname reopen TOCTOU window.
  */
-export const isOrchestratorSingleAgentFastPath = (planner, executor, models = []) => {
-  const left = resolveOrchestratorModelRef(planner, models);
-  const right = resolveOrchestratorModelRef(executor, models);
-  if (!left || !right) return false;
-  return left.canonicalId === right.canonicalId;
-};
+const openAndReadSettingsRaw = async (resolvedPath, homeDir) => {
+  const ancestorCheck = await assertSafeAncestorDirs(resolvedPath, homeDir);
+  if (!ancestorCheck.ok) return ancestorCheck;
+  if (ancestorCheck.missingFrom) {
+    return { ok: true, exists: false, rawText: null, identity: null };
+  }
 
-const assertNotSymlink = async (targetPath, label) => {
-  try {
-    const stat = await fs.lstat(targetPath);
-    if (stat.isSymbolicLink()) {
-      return { ok: false, error: `Refusing to access ${label} through a symbolic link.` };
+  // Fallback check on platforms without O_NOFOLLOW (e.g. Windows).
+  if (!HAS_O_NOFOLLOW) {
+    try {
+      const linkStat = await fs.lstat(resolvedPath);
+      if (linkStat.isSymbolicLink()) {
+        return { ok: false, error: 'Refusing to access Antigravity settings.json through a symbolic link.' };
+      }
+      if (!linkStat.isFile()) {
+        return { ok: false, error: 'Antigravity settings.json path is not a regular file.' };
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return { ok: true, exists: false, rawText: null, identity: null };
+      }
+      return { ok: false, error: error?.message || 'Could not inspect Antigravity settings.json.' };
     }
-    return { ok: true, stat };
+  }
+
+  let handle = null;
+  try {
+    handle = await fs.open(resolvedPath, fsSync.constants.O_RDONLY | O_NOFOLLOW_FLAG);
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      return { ok: false, error: 'Antigravity settings.json path is not a regular file.' };
+    }
+    const rawText = await handle.readFile('utf8');
+    return {
+      ok: true,
+      exists: true,
+      rawText,
+      identity: {
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+      },
+    };
   } catch (error) {
-    if (error?.code === 'ENOENT') return { ok: true, stat: null };
-    return { ok: false, error: error?.message || `Could not inspect ${label}.` };
+    if (error?.code === 'ENOENT') {
+      return { ok: true, exists: false, rawText: null, identity: null };
+    }
+    if (error?.code === 'ELOOP') {
+      return { ok: false, error: 'Refusing to access Antigravity settings.json through a symbolic link.' };
+    }
+    if (error?.code === 'ENOTDIR') {
+      return { ok: false, error: 'Antigravity settings directory path is not a directory.' };
+    }
+    return {
+      ok: false,
+      error: error?.message || 'Could not read Antigravity settings.json.',
+    };
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
   }
 };
 
-const assertSafeSettingsPath = async (targetPath) => {
-  const fileCheck = await assertNotSymlink(targetPath, 'Antigravity settings.json');
-  if (!fileCheck.ok) return fileCheck;
-  if (fileCheck.stat && !fileCheck.stat.isFile()) {
-    return { ok: false, error: 'Antigravity settings.json path is not a regular file.' };
+const parseSettingsJsonStrict = (rawText, resolvedPath) => {
+  const trimmed = String(rawText ?? '').replace(/^\uFEFF/, '').trim();
+  // Only ENOENT is treated as unconfigured; an existing 0-byte or whitespace-only
+  // file is invalid JSON and must not be silently treated as `{}` or overwritten.
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: `Antigravity settings.json is empty or contains invalid JSON (${resolvedPath}). Repair it before editing Orchestrator settings.`,
+    };
   }
-  const dirCheck = await assertNotSymlink(path.dirname(targetPath), 'Antigravity settings directory');
-  if (!dirCheck.ok) return dirCheck;
-  if (dirCheck.stat && !dirCheck.stat.isDirectory()) {
-    return { ok: false, error: 'Antigravity settings directory path is not a directory.' };
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: `Antigravity settings.json contains invalid JSON (${resolvedPath}). Repair it before editing Orchestrator settings.`,
+    };
   }
-  return { ok: true, exists: Boolean(fileCheck.stat) };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: `Antigravity settings.json must contain a JSON object (${resolvedPath}).`,
+    };
+  }
+  return { ok: true, parsed };
+};
+
+const sameFileSnapshot = (before, after) => {
+  if (before.exists !== after.exists) return false;
+  if (!before.exists) return true;
+  if (!before.identity || !after.identity) return false;
+  return (
+    before.identity.dev === after.identity.dev &&
+    before.identity.ino === after.identity.ino &&
+    before.identity.size === after.identity.size &&
+    before.identity.mtimeMs === after.identity.mtimeMs &&
+    before.rawText === after.rawText
+  );
 };
 
 export const readAntigravityOrchestratorConfig = async ({
@@ -204,71 +341,44 @@ export const readAntigravityOrchestratorConfig = async ({
   models = [],
 } = {}) => {
   const resolvedPath = settingsPath || antigravitySettingsPath(homeDir);
-  const safe = await assertSafeSettingsPath(resolvedPath);
-  if (!safe.ok) {
-    return { ok: false, path: resolvedPath, planner: null, executor: null, singleAgentFastPath: false, error: safe.error };
+  const raw = await openAndReadSettingsRaw(resolvedPath, homeDir);
+  if (!raw.ok) {
+    return {
+      ok: false,
+      path: resolvedPath,
+      planner: null,
+      executor: null,
+      executionMode: 'default',
+      singleAgentFastPath: false,
+      error: raw.error,
+    };
   }
-  if (!safe.exists) {
+  if (!raw.exists) {
     return {
       ok: true,
       exists: false,
       path: resolvedPath,
       planner: null,
       executor: null,
+      executionMode: 'default',
       singleAgentFastPath: false,
     };
   }
 
-  let rawText;
-  try {
-    rawText = await fs.readFile(resolvedPath, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return {
-        ok: true,
-        exists: false,
-        path: resolvedPath,
-        planner: null,
-        executor: null,
-        singleAgentFastPath: false,
-      };
-    }
+  const parsedResult = parseSettingsJsonStrict(raw.rawText, resolvedPath);
+  if (!parsedResult.ok) {
     return {
       ok: false,
       path: resolvedPath,
       planner: null,
       executor: null,
+      executionMode: 'default',
       singleAgentFastPath: false,
-      error: error?.message || 'Could not read Antigravity settings.json.',
+      error: parsedResult.error,
     };
   }
 
-  let parsed;
-  try {
-    const trimmed = rawText.replace(/^\uFEFF/, '').trim();
-    parsed = trimmed ? JSON.parse(trimmed) : {};
-  } catch {
-    return {
-      ok: false,
-      path: resolvedPath,
-      planner: null,
-      executor: null,
-      singleAgentFastPath: false,
-      error: `Antigravity settings.json contains invalid JSON (${resolvedPath}). Repair it before editing Orchestrator settings.`,
-    };
-  }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {
-      ok: false,
-      path: resolvedPath,
-      planner: null,
-      executor: null,
-      singleAgentFastPath: false,
-      error: `Antigravity settings.json must contain a JSON object (${resolvedPath}).`,
-    };
-  }
-
+  const parsed = parsedResult.parsed;
   const orchestrator =
     parsed.orchestrator && typeof parsed.orchestrator === 'object' && !Array.isArray(parsed.orchestrator)
       ? parsed.orchestrator
@@ -281,6 +391,7 @@ export const readAntigravityOrchestratorConfig = async ({
     typeof orchestrator?.executor === 'string' && orchestrator.executor.trim()
       ? orchestrator.executor.trim()
       : null;
+  const executionMode = resolveOrchestratorExecutionMode(planner, executor, models);
 
   return {
     ok: true,
@@ -288,121 +399,153 @@ export const readAntigravityOrchestratorConfig = async ({
     path: resolvedPath,
     planner,
     executor,
-    singleAgentFastPath: isOrchestratorSingleAgentFastPath(planner, executor, models),
+    executionMode,
+    singleAgentFastPath: executionMode === 'single-agent',
   };
 };
 
-export const writeAntigravityOrchestratorConfig = async ({
-  planner,
-  executor,
-  settingsPath,
-  homeDir = os.homedir(),
-  models = [],
-} = {}) => {
-  const checkedPlanner = validateOrchestratorModelInput(planner, 'Orchestrator planner');
+export const writeAntigravityOrchestratorConfig = async (input = {}) => {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  const hasPlannerPatch = 'planner' in safeInput && safeInput.planner !== undefined;
+  const hasExecutorPatch = 'executor' in safeInput && safeInput.executor !== undefined;
+  const {
+    planner,
+    executor,
+    settingsPath,
+    homeDir = os.homedir(),
+    models = [],
+    _beforeRename = null,
+  } = safeInput;
+
+  const checkedPlanner = hasPlannerPatch
+    ? validateOrchestratorModelInput(planner, 'Orchestrator planner')
+    : { ok: true, value: undefined };
   if (!checkedPlanner.ok) return checkedPlanner;
-  const checkedExecutor = validateOrchestratorModelInput(executor, 'Orchestrator executor');
+  const checkedExecutor = hasExecutorPatch
+    ? validateOrchestratorModelInput(executor, 'Orchestrator executor')
+    : { ok: true, value: undefined };
   if (!checkedExecutor.ok) return checkedExecutor;
 
   const resolvedPath = settingsPath || antigravitySettingsPath(homeDir);
-  const safe = await assertSafeSettingsPath(resolvedPath);
-  if (!safe.ok) return { ok: false, error: safe.error };
+  const canonicalKey = path.resolve(resolvedPath);
 
-  let existing = {};
-  if (safe.exists) {
-    let rawText;
-    try {
-      rawText = await fs.readFile(resolvedPath, 'utf8');
-    } catch (error) {
-      if (error?.code !== 'ENOENT') {
-        return { ok: false, error: error?.message || 'Could not read Antigravity settings.json.' };
-      }
-      rawText = '';
-    }
-    const trimmed = rawText.replace(/^\uFEFF/, '').trim();
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return {
-            ok: false,
-            error: `Refusing to overwrite non-object Antigravity settings.json (${resolvedPath}).`,
-          };
-        }
-        existing = parsed;
-      } catch {
+  return enqueueSettingsWrite(canonicalKey, async () => {
+    const initial = await openAndReadSettingsRaw(resolvedPath, homeDir);
+    if (!initial.ok) return { ok: false, error: initial.error };
+
+    let existing = {};
+    if (initial.exists) {
+      const parsedResult = parseSettingsJsonStrict(initial.rawText, resolvedPath);
+      if (!parsedResult.ok) {
         return {
           ok: false,
-          error: `Refusing to overwrite malformed Antigravity settings.json (${resolvedPath}). Repair the file first.`,
+          error: parsedResult.error.replace(/^Antigravity settings\.json/, 'Refusing to overwrite Antigravity settings.json'),
         };
       }
+      existing = parsedResult.parsed;
     }
-  }
 
-  const next = { ...existing };
-  const existingOrchestrator =
-    existing.orchestrator && typeof existing.orchestrator === 'object' && !Array.isArray(existing.orchestrator)
-      ? { ...existing.orchestrator }
-      : {};
+    const next = { ...existing };
+    const existingOrchestrator =
+      existing.orchestrator && typeof existing.orchestrator === 'object' && !Array.isArray(existing.orchestrator)
+        ? { ...existing.orchestrator }
+        : {};
 
-  if (checkedPlanner.value) existingOrchestrator.planner = checkedPlanner.value;
-  else delete existingOrchestrator.planner;
-
-  if (checkedExecutor.value) existingOrchestrator.executor = checkedExecutor.value;
-  else delete existingOrchestrator.executor;
-
-  if (Object.keys(existingOrchestrator).length > 0) {
-    next.orchestrator = existingOrchestrator;
-  } else {
-    delete next.orchestrator;
-  }
-
-  const dir = path.dirname(resolvedPath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-
-  // Re-check symlink safety right before writing the temp file.
-  const safeAfterMkdir = await assertSafeSettingsPath(resolvedPath);
-  if (!safeAfterMkdir.ok) return { ok: false, error: safeAfterMkdir.error };
-
-  const serialized = `${JSON.stringify(next, null, 2)}\n`;
-  const tmpName = `.settings.json.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  const tmpPath = path.join(dir, tmpName);
-  const openFlags =
-    fsSync.constants.O_WRONLY |
-    fsSync.constants.O_CREAT |
-    fsSync.constants.O_EXCL |
-    (fsSync.constants.O_NOFOLLOW || 0);
-
-  let handle = null;
-  try {
-    handle = await fs.open(tmpPath, openFlags, 0o600);
-    await handle.writeFile(serialized, 'utf8');
-    await handle.sync().catch(() => {});
-    await handle.close();
-    handle = null;
-    if (process.platform !== 'win32') {
-      await fs.chmod(tmpPath, 0o600).catch(() => {});
+    if (hasPlannerPatch) {
+      if (checkedPlanner.value) existingOrchestrator.planner = checkedPlanner.value;
+      else delete existingOrchestrator.planner;
     }
-    await fs.rename(tmpPath, resolvedPath);
-    if (process.platform !== 'win32') {
-      await fs.chmod(resolvedPath, 0o600).catch(() => {});
+
+    if (hasExecutorPatch) {
+      if (checkedExecutor.value) existingOrchestrator.executor = checkedExecutor.value;
+      else delete existingOrchestrator.executor;
     }
-  } catch (error) {
-    if (handle) {
-      await handle.close().catch(() => {});
+
+    if (Object.keys(existingOrchestrator).length > 0) {
+      next.orchestrator = existingOrchestrator;
+    } else {
+      delete next.orchestrator;
     }
-    await fs.unlink(tmpPath).catch(() => {});
+
+    const effectivePlanner =
+      typeof existingOrchestrator.planner === 'string' && existingOrchestrator.planner.trim()
+        ? existingOrchestrator.planner.trim()
+        : null;
+    const effectiveExecutor =
+      typeof existingOrchestrator.executor === 'string' && existingOrchestrator.executor.trim()
+        ? existingOrchestrator.executor.trim()
+        : null;
+
+    const ensured = await ensureSafeAncestorDirs(resolvedPath, homeDir);
+    if (!ensured.ok) return { ok: false, error: ensured.error };
+
+    const dir = path.dirname(resolvedPath);
+    const serialized = `${JSON.stringify(next, null, 2)}\n`;
+    const tmpName = `.settings.json.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const tmpPath = path.join(dir, tmpName);
+    const openFlags =
+      fsSync.constants.O_WRONLY |
+      fsSync.constants.O_CREAT |
+      fsSync.constants.O_EXCL |
+      O_NOFOLLOW_FLAG;
+
+    let handle = null;
+    try {
+      handle = await fs.open(tmpPath, openFlags, 0o600);
+      await handle.writeFile(serialized, 'utf8');
+      if (process.platform !== 'win32') {
+        await handle.chmod(0o600);
+      }
+      await handle.sync().catch(() => {});
+      await handle.close();
+      handle = null;
+
+      if (typeof _beforeRename === 'function') {
+        await _beforeRename({ settingsPath: resolvedPath, tmpPath });
+      }
+
+      // Re-verify ancestor safety, symlink safety (O_NOFOLLOW), and file
+      // identity/content right before renaming so concurrent external CLI edits
+      // (or a symlink swap) are never clobbered.
+      const beforeRenameSnapshot = await openAndReadSettingsRaw(resolvedPath, homeDir);
+      if (!beforeRenameSnapshot.ok) {
+        await fs.unlink(tmpPath).catch(() => {});
+        return { ok: false, error: beforeRenameSnapshot.error };
+      }
+      if (!sameFileSnapshot(initial, beforeRenameSnapshot)) {
+        await fs.unlink(tmpPath).catch(() => {});
+        return {
+          ok: false,
+          conflict: true,
+          error:
+            'Antigravity settings.json was modified externally while saving. Reload and try again.',
+        };
+      }
+
+      await fs.rename(tmpPath, resolvedPath);
+    } catch (error) {
+      if (handle) {
+        await handle.close().catch(() => {});
+      }
+      await fs.unlink(tmpPath).catch(() => {});
+      return {
+        ok: false,
+        error: error?.message || 'Could not write Antigravity settings.json.',
+      };
+    }
+
+    const executionMode = resolveOrchestratorExecutionMode(
+      effectivePlanner,
+      effectiveExecutor,
+      models
+    );
     return {
-      ok: false,
-      error: error?.message || 'Could not write Antigravity settings.json.',
+      ok: true,
+      path: resolvedPath,
+      planner: effectivePlanner,
+      executor: effectiveExecutor,
+      executionMode,
+      singleAgentFastPath: executionMode === 'single-agent',
     };
-  }
-
-  return {
-    ok: true,
-    path: resolvedPath,
-    planner: checkedPlanner.value,
-    executor: checkedExecutor.value,
-    singleAgentFastPath: isOrchestratorSingleAgentFastPath(checkedPlanner.value, checkedExecutor.value, models),
-  };
+  });
 };

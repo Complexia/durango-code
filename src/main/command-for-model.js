@@ -13,12 +13,16 @@ export const ANTIGRAVITY_MAX_DIR_LENGTH = 4096;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 
-const normalizeDirPath = (raw) => {
-  const normalized = path.normalize(raw);
-  if (normalized.length > 1 && /[\\/]+$/.test(normalized)) {
-    return normalized.replace(/[\\/]+$/, '');
+const normalizeDirPath = (raw, cwd = null) => {
+  const base =
+    typeof cwd === 'string' && cwd.trim() && !path.isAbsolute(raw)
+      ? path.resolve(cwd.trim(), raw)
+      : path.normalize(raw);
+  const root = path.parse(base).root;
+  if (base.length > root.length && /[\\/]+$/.test(base)) {
+    return base.replace(/[\\/]+$/, '');
   }
-  return normalized;
+  return base;
 };
 
 export const validateAntigravityAgent = (value) => {
@@ -43,7 +47,7 @@ export const validateAntigravityAgent = (value) => {
   return { ok: true, value: trimmed };
 };
 
-export const validateAntigravityAdditionalDirectories = (value) => {
+export const validateAntigravityAdditionalDirectories = (value, { cwd = null } = {}) => {
   if (value === undefined || value === null || value === '') return { ok: true, value: [] };
   let rawList;
   if (Array.isArray(value)) {
@@ -77,7 +81,7 @@ export const validateAntigravityAdditionalDirectories = (value) => {
     if (trimmed.startsWith('-')) {
       return { ok: false, error: 'Additional directory path cannot start with "-".' };
     }
-    const normalized = normalizeDirPath(trimmed);
+    const normalized = normalizeDirPath(trimmed, cwd);
     if (!seen.has(normalized)) {
       seen.add(normalized);
       out.push(normalized);
@@ -92,7 +96,7 @@ export const validateAntigravityAdditionalDirectories = (value) => {
   return { ok: true, value: out };
 };
 
-export const validateAntigravityScopeOverrides = (scope) => {
+export const validateAntigravityScopeOverrides = (scope, { cwd = null } = {}) => {
   if (scope === undefined || scope === null) {
     return {
       ok: true,
@@ -107,10 +111,16 @@ export const validateAntigravityScopeOverrides = (scope) => {
   if (typeof scope !== 'object' || Array.isArray(scope)) {
     return { ok: false, error: 'Antigravity scope overrides must be an object.' };
   }
+  if (
+    scope.replaceAdditionalDirectories !== undefined &&
+    typeof scope.replaceAdditionalDirectories !== 'boolean'
+  ) {
+    return { ok: false, error: 'Antigravity replaceAdditionalDirectories must be a boolean.' };
+  }
   const hasAgentOverride = scope.agent !== undefined && scope.agent !== null;
   const agent = hasAgentOverride ? validateAntigravityAgent(scope.agent) : { ok: true, value: '' };
   if (!agent.ok) return agent;
-  const dirs = validateAntigravityAdditionalDirectories(scope.additionalDirectories);
+  const dirs = validateAntigravityAdditionalDirectories(scope.additionalDirectories, { cwd });
   if (!dirs.ok) return dirs;
   return {
     ok: true,
@@ -153,14 +163,15 @@ export const resolveAntigravityLayeredOptions = ({
   globalOptions,
   projectOverrides,
   threadOverrides,
+  cwd = null,
 } = {}) => {
-  const checkedGlobal = validateAntigravityProviderOptions(globalOptions);
+  const checkedGlobal = validateAntigravityProviderOptions(globalOptions, { cwd });
   if (!checkedGlobal.ok) return checkedGlobal;
 
-  const checkedProject = validateAntigravityScopeOverrides(projectOverrides);
+  const checkedProject = validateAntigravityScopeOverrides(projectOverrides, { cwd });
   if (!checkedProject.ok) return checkedProject;
 
-  const checkedThread = validateAntigravityScopeOverrides(threadOverrides);
+  const checkedThread = validateAntigravityScopeOverrides(threadOverrides, { cwd });
   if (!checkedThread.ok) return checkedThread;
 
   const effectiveAgent = checkedThread.normalized.hasAgentOverride
@@ -224,7 +235,7 @@ export const validateAntigravityAutoCompactOverride = (value) => {
   return { ok: true, value: parsed };
 };
 
-export const validateAntigravityProviderOptions = (options) => {
+export const validateAntigravityProviderOptions = (options, { cwd = null } = {}) => {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     return {
       ok: true,
@@ -238,7 +249,7 @@ export const validateAntigravityProviderOptions = (options) => {
   }
   const agent = validateAntigravityAgent(options.antigravityAgent);
   if (!agent.ok) return agent;
-  const dirs = validateAntigravityAdditionalDirectories(options.antigravityAdditionalDirectories);
+  const dirs = validateAntigravityAdditionalDirectories(options.antigravityAdditionalDirectories, { cwd });
   if (!dirs.ok) return dirs;
   const compact = validateAntigravityAutoCompactOverride(options.antigravityAutoCompactOverride);
   if (!compact.ok) return compact;
@@ -254,8 +265,8 @@ export const validateAntigravityProviderOptions = (options) => {
   };
 };
 
-export const normalizeAntigravityAdditionalDirectories = (value) => {
-  const checked = validateAntigravityAdditionalDirectories(value);
+export const normalizeAntigravityAdditionalDirectories = (value, { cwd = null } = {}) => {
+  const checked = validateAntigravityAdditionalDirectories(value, { cwd });
   return checked.ok ? checked.value : [];
 };
 
@@ -586,7 +597,8 @@ export const commandForModel = (model, input) => {
     const checkedAgent = validateAntigravityAgent(options.antigravityAgent);
     const agentArgs = checkedAgent.ok && checkedAgent.value ? ['--agent', checkedAgent.value] : [];
     const addDirArgs = normalizeAntigravityAdditionalDirectories(
-      options.antigravityAdditionalDirectories
+      options.antigravityAdditionalDirectories,
+      { cwd }
     ).flatMap((dir) => ['--add-dir', dir]);
     return [
       'agy',

@@ -154,7 +154,7 @@ import {
   resolveLegacyAntigravityModelId,
 } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getNoProjectDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
-import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { checkCommandAvailable, execFileAsync, loginShell, runShellCommand, shellPathSyncPromise, shellQuote, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
@@ -1992,6 +1992,7 @@ const disposeForQuit = (reason = 'quit') => {
   disposeAllCodexGoalOps();
   disposeAllTitleGenerations();
   cancelActiveProviderUpdate();
+  disposeAntigravityLogin();
   stopAllDurangoWorkspaceServers();
   // Ends agent-device sessions and stops its daemon; simulators keep running.
   // Idempotent and bounded; waitForPendingQuitWork awaits the same promise.
@@ -2029,6 +2030,10 @@ const appShutdownError = () =>
   appShutdownReason === 'update'
     ? 'Durango Code is restarting to install an update.'
     : 'Durango Code is shutting down.';
+
+app.on('before-quit', () => {
+  disposeAntigravityLogin();
+});
 
 app.on('will-quit', (event) => {
   disposeSnapShot();
@@ -6470,14 +6475,24 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
   const { result, completion } = await authenticateProviderTool(providerId, {
     methodId,
     headless,
+    ownerId: sender.id,
     onProgress:
       providerId === 'antigravity'
         ? (payload) => {
             if (sender.isDestroyed()) return;
             const safeProgressUrl = payload?.url ? externalWebUrl(payload.url) : undefined;
             sender.send('providers:authProgress', {
-              ...payload,
-              ...(payload?.url ? { url: safeProgressUrl ?? undefined } : {}),
+              providerId: 'antigravity',
+              attemptId: payload?.attemptId,
+              methodId: payload?.methodId,
+              status: payload?.status,
+              message: payload?.message,
+              headless: Boolean(payload?.headless),
+              noDisplay: Boolean(payload?.noDisplay),
+              ssh: Boolean(payload?.ssh),
+              ...(safeProgressUrl ? { url: safeProgressUrl } : {}),
+              ...(typeof payload?.error === 'string' && payload.error ? { error: payload.error } : {}),
+              ...(payload?.superseded ? { superseded: true } : {}),
             });
           }
         : undefined,
@@ -6517,9 +6532,13 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
   return safeResult;
 });
 
-ipcMain.handle('providers:submitAuthCode', async (_event, input) => {
+ipcMain.handle('providers:submitAuthCode', async (event, input) => {
   if (input?.providerId !== 'antigravity') return { ok: false, error: 'This provider takes no sign-in code.' };
-  const result = await submitAntigravityLoginCode(input?.code);
+  const attemptId = typeof input?.attemptId === 'string' ? input.attemptId : undefined;
+  const result = await submitAntigravityLoginCode(input?.code, {
+    attemptId,
+    ownerId: event.sender.id,
+  });
   if (result.ok) {
     // Supersede the background auth-completion poll so providers:authenticated
     // fires immediately and once across all windows.
@@ -6537,9 +6556,14 @@ ipcMain.handle('providers:submitAuthCode', async (_event, input) => {
   return result;
 });
 
-ipcMain.handle('providers:cancelAuth', (_event, providerId) =>
-  providerId === 'antigravity' ? cancelAntigravityLogin() : { ok: true }
-);
+ipcMain.handle('providers:cancelAuth', (event, input) => {
+  const providerId = typeof input === 'string' ? input : input?.providerId;
+  const attemptId =
+    typeof input === 'object' && input && typeof input.attemptId === 'string' ? input.attemptId : undefined;
+  return providerId === 'antigravity'
+    ? cancelAntigravityLogin({ attemptId, ownerId: event.sender.id })
+    : { ok: true };
+});
 
 ipcMain.handle('providers:logout', async (_event, providerId) => {
   const result = await logoutProviderTool(providerId);
@@ -6573,9 +6597,13 @@ ipcMain.handle('antigravity:getOrchestratorConfig', async () => {
 ipcMain.handle('antigravity:setOrchestratorConfig', async (_event, input) => {
   const models = await getAgentModels().catch(() => []);
   const antigravityModels = models.filter((candidate) => candidate.providerId === 'antigravity');
+  const patch = {};
+  if (input && typeof input === 'object') {
+    if ('planner' in input && input.planner !== undefined) patch.planner = input.planner;
+    if ('executor' in input && input.executor !== undefined) patch.executor = input.executor;
+  }
   const result = await writeAntigravityOrchestratorConfig({
-    planner: input?.planner ?? null,
-    executor: input?.executor ?? null,
+    ...patch,
     models: antigravityModels,
   });
   if (result.ok) {
@@ -7753,6 +7781,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
         globalOptions: input.providerOptions,
         projectOverrides: input.antigravityProjectOverrides,
         threadOverrides: input.antigravityThreadOverrides,
+        cwd: input.projectPath,
       });
       if (!checkedOptions.ok) {
         return { ok: false, error: checkedOptions.error };

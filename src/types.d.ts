@@ -1869,6 +1869,7 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => Promise<{
         ok: boolean;
         error?: string;
+        attemptId?: string;
         methodId?: string;
         /** The sign-in finishes on a page showing a code to paste back (Antigravity). */
         codeRequired?: boolean;
@@ -1876,13 +1877,19 @@ type OrionCodexBrowserIntegrationStatus = {
         headless?: boolean;
         noDisplay?: boolean;
         ssh?: boolean;
-        terminalOutput?: string;
       }>;
-      submitProviderAuthCode?: (input: { providerId: string; code: string }) => Promise<{
+      submitProviderAuthCode?: (input: {
+        providerId: string;
+        attemptId?: string;
+        code: string;
+      }) => Promise<{
         ok: boolean;
+        stale?: boolean;
         error?: string;
       }>;
-      cancelProviderAuth?: (providerId: string) => Promise<{ ok: boolean }>;
+      cancelProviderAuth?: (
+        input: string | { providerId: string; attemptId?: string }
+      ) => Promise<{ ok: boolean; ignored?: boolean }>;
       logoutProvider?: (providerId: string) => Promise<{
         ok: boolean;
         error?: string;
@@ -1922,6 +1929,7 @@ type OrionCodexBrowserIntegrationStatus = {
         path?: string;
         planner: string | null;
         executor: string | null;
+        executionMode?: 'default' | 'single-agent' | 'two-phase' | 'unknown';
         singleAgentFastPath: boolean;
         error?: string;
       }>;
@@ -1930,23 +1938,34 @@ type OrionCodexBrowserIntegrationStatus = {
         executor?: string | null;
       }) => Promise<{
         ok: boolean;
+        conflict?: boolean;
         path?: string;
         planner?: string | null;
         executor?: string | null;
+        executionMode?: 'default' | 'single-agent' | 'two-phase' | 'unknown';
         singleAgentFastPath?: boolean;
         error?: string;
       }>;
       onProviderAuthProgress?: (
         callback: (event: {
           providerId: string;
+          attemptId?: string;
           methodId?: string;
-          status: 'starting' | 'awaiting-code' | 'submitting' | 'completed' | 'cancelled' | 'expired' | 'error';
+          status:
+            | 'starting'
+            | 'waiting_for_browser'
+            | 'waiting_for_code'
+            | 'authenticating'
+            | 'authenticated'
+            | 'cancelled'
+            | 'failed';
+          message?: string;
           headless?: boolean;
           noDisplay?: boolean;
           ssh?: boolean;
           url?: string;
-          output?: string;
           error?: string;
+          superseded?: boolean;
         }) => void
       ) => () => void;
       onProviderAuthenticated: (
