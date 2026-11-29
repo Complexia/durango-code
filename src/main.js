@@ -82,7 +82,7 @@ import { captureGitChangeSnapshot, commandSucceeds, commitMessageForEntries, get
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from './main/fx-driver.js';
 import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } from './main/fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
-import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
+import { antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from './main/antigravity-skills.js';
@@ -1911,9 +1911,15 @@ const reapActiveAgentRuns = () => {
     } else {
       const driver = codexSteerableRunDrivers.get(runId);
       codexSteerableRunDrivers.delete(runId);
+      const agyDriver = antigravityRunDrivers.get(runId);
+      antigravityRunDrivers.delete(runId);
       shutdowns.push(
         (async () => {
           await driver?.dispose?.();
+          if (agyDriver) {
+            await agyDriver.closeSession?.().catch(() => {});
+            agyDriver.dispose?.();
+          }
           await killAgentChild(run.child);
         })()
       );
@@ -1969,7 +1975,7 @@ const disposeForQuit = (reason = 'quit') => {
   // Idempotent and bounded; waitForPendingQuitWork awaits the same promise.
   void shutdownDevices();
   reapActiveAgentRuns();
-  void antigravitySessionManager.shutdown();
+  trackAgentShutdown(antigravitySessionManager.shutdown());
   void closeMcpBridge();
   if (!codexAppServerShutdownPromise) {
     // Goal runs must record their pause through the shared server before it
@@ -8388,7 +8394,10 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               : '';
         fatalError = text || null;
         fatalMeta = meta && typeof meta === 'object' ? meta : null;
-        if (!persistentAntigravity) killAgentChild(child);
+        // Non-persistent Antigravity runs send bounded `session/close` inside
+        // finalizeRun before killing the child so `--process-per-session` workers
+        // exit cleanly.
+        if (!persistentAntigravity && model.providerId !== 'antigravity') killAgentChild(child);
         finalizeRun(1);
       },
     };
@@ -8450,6 +8459,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             attachments: input.attachments,
             resumeSessionId,
             accessMode: input.accessMode || 'full-access',
+            extraWorkspaceDirs: antigravityExtraDirsFromArgs(args),
             mcpServers: orionAcpMcpServers(orionMcp),
             httpMcpServers: orionAcpHttpMcpServers(orionMcp),
             threadId: input.threadId,

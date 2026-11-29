@@ -257,11 +257,11 @@ import { ORION_MCPS_CHANGED_EVENT } from './app/McpsSettings';
 import { getThreadActivityTime } from './app/time';
 import { sortProjectsByLatestThreadStart } from './app/projectOrder';
 import {
+  decideNativeSessionTitle,
   deriveTitle,
   getGoalTitleSeed,
   isDefaultTitle,
   isPlausibleTitle,
-  shouldApplyNativeSessionTitle,
   tryGenerateBetterTitle,
 } from './app/titles';
 import type { SidebarFooterProps } from './app/SidebarFooter';
@@ -5100,14 +5100,16 @@ const App: React.FC = () => {
         const currentTitle = useOrionStore
           .getState()
           .threads.find((candidate) => candidate.id === tracked.threadId)?.title;
-        const nextTitle = shouldApplyNativeSessionTitle(
+        const decision = decideNativeSessionTitle(
           currentTitle,
           pendingTitle?.expectedTitle,
           event.title
         );
-        pendingNativeTitles.current.delete(tracked.threadId);
-        if (nextTitle) {
-          updateThread(tracked.threadId, { title: nextTitle });
+        if (decision.consumePending) {
+          pendingNativeTitles.current.delete(tracked.threadId);
+        }
+        if (decision.action === 'apply') {
+          updateThread(tracked.threadId, { title: decision.title });
         }
       }
       // The provider's native session can't continue (Antigravity's saved

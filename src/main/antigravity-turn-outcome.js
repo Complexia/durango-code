@@ -18,7 +18,7 @@ const PAYLOAD_BYTES = 16384;
 const API_ERROR = /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
 const PREPAID_WALLET_EMPTY =
-  /\breason:[A-Z_]*PREPAID[A-Z_]*\b|prepaid\s+(?:balance\s+(?:is\s+)?insufficient|wallet\s+(?:is\s+)?empty|credits?\s+(?:are\s+)?(?:depleted|exhausted|insufficient))|insufficient\s+prepaid\s+(?:balance|credits?)|empty\s+prepaid\s+wallet/i;
+  /\breason:(?:(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED)_PREPAID(?:_[A-Z_]+)?|PREPAID_(?:[A-Z_]+_)?(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED))\b|prepaid\s+(?:balance\s+(?:is\s+)?insufficient|wallet\s+(?:is\s+)?empty|credits?\s+(?:are\s+)?(?:depleted|exhausted|insufficient))|insufficient\s+prepaid\s+(?:balance|credits?)|empty\s+prepaid\s+wallet/i;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;

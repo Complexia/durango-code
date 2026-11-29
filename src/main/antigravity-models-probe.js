@@ -226,6 +226,7 @@ export const probeAntigravityModelsOverAcp = async ({
     const pending = new Map();
     let nextId = 1;
     let closed = false;
+    let processExited = false;
     let buffer = '';
 
     const rejectAll = (reason) => {
@@ -261,8 +262,14 @@ export const probeAntigravityModelsOverAcp = async ({
       }
     });
     child.stderr?.resume?.();
-    child.on?.('error', () => rejectAll('Antigravity probe process failed.'));
-    child.on?.('close', () => rejectAll('Antigravity probe process closed.'));
+    child.on?.('error', () => {
+      processExited = true;
+      rejectAll('Antigravity probe process failed.');
+    });
+    child.on?.('close', () => {
+      processExited = true;
+      rejectAll('Antigravity probe process closed.');
+    });
 
     const rpc = (method, params) => {
       if (closed) return Promise.resolve({ error: { message: 'Probe closed.' } });
@@ -288,10 +295,17 @@ export const probeAntigravityModelsOverAcp = async ({
     const session = await rpc('session/new', { cwd: tempCwd, mcpServers: [] });
     if (session.error || typeof session.result?.sessionId !== 'string') return [];
     capturedSessionId = session.result.sessionId;
-    closeProbeSession = () =>
-      closed
-        ? Promise.resolve(false)
-        : closeAntigravitySession({ sessionId: capturedSessionId, request: rpc });
+    closeProbeSession = () => {
+      if (processExited) return Promise.resolve(false);
+      // If the probe timed out (`closed === true`) while the child is still alive,
+      // send bounded `session/close` directly over child stdio so worker processes
+      // don't leak before termination.
+      return closeAntigravitySession(
+        !closed
+          ? { sessionId: capturedSessionId, request: rpc }
+          : { sessionId: capturedSessionId, child, requestId: nextId++ }
+      );
+    };
 
     const sessionSetup = session.result;
     const modelSelect = extractAntigravityModelSelectConfig(sessionSetup.configOptions);

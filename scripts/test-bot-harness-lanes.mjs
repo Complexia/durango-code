@@ -575,6 +575,26 @@ await test('antigravity over ACP: uses direct HTTP MCP when mcpCapabilities.http
   assert.deepEqual(agy.seen.find((m) => m.method === 'session/close')?.params, { sessionId: 'ses_1' });
 });
 
+await test('antigravity over ACP: setup failure after session/new sends session/close before closing peer', async () => {
+  const registry = fakeRegistry();
+  const seenMethods = [];
+  const spawnProcess = () =>
+    fakeChild(async (message, peer) => {
+      seenMethods.push(message.method);
+      if (message.method === 'initialize') return peer.reply(message, { protocolVersion: 1, agentCapabilities: {} });
+      if (message.method === 'session/new') return peer.reply(message, { sessionId: 'ses_fail_setup' });
+      if (message.method === 'session/set_model') return peer.fail(message, { message: 'bad model' });
+      if (message.method === 'session/set_config_option') return peer.fail(message, { message: 'bad config' });
+      if (message.method === 'session/close') return peer.reply(message, {});
+    });
+  const outcome = await runnerFor({
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess }) },
+    registry,
+  })(lane({ modelId: 'google/gemini-4-neon' }), ctxFor());
+  assert.ok(outcome.failure, 'setup failure surfaces failure');
+  assert.ok(seenMethods.includes('session/close'), `expected session/close on early setup failure, saw: ${seenMethods.join(', ')}`);
+});
+
 await test('antigravity: a message mid-turn goes in as a steer prompt; the newest prompt ends the turn', async () => {
   const registry = fakeRegistry();
   const agy = fakeAcp({

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { killAgentChild } from './run-registry.js';
+import { killAgentChild, trackAgentShutdown } from './run-registry.js';
 import { loginShell, shellQuote } from './shell-env.js';
 import { ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS, closeAntigravitySession } from './antigravity-protocol.js';
 
@@ -33,12 +33,15 @@ const signatureFor = ({ cwd, accessMode, commandArgs, mcpKey, envKey }) =>
 export const createAntigravitySessionManager = ({
   spawnProcess = defaultSpawnProcess,
   terminateProcess = killAgentChild,
+  trackShutdown = trackAgentShutdown,
   idleTimeoutMs = ANTIGRAVITY_SESSION_IDLE_MS,
   maxIdleSessions = MAX_IDLE_ANTIGRAVITY_SESSIONS,
   sessionCloseTimeoutMs = ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS,
 } = {}) => {
   /** @type {Map<string, any>} */
   const sessions = new Map();
+  /** @type {Set<Promise<void>>} */
+  const pendingDestroys = new Set();
   let shuttingDown = false;
 
   const clearIdleTimer = (entry) => {
@@ -53,8 +56,10 @@ export const createAntigravitySessionManager = ({
     entry.exitFallbackTimer = null;
   };
 
-  const destroyEntry = async (entry) => {
-    if (!entry || entry.destroyed) return;
+  const destroyEntry = (entry) => {
+    if (!entry) return Promise.resolve();
+    if (entry.destroyPromise) return entry.destroyPromise;
+    if (entry.destroyed) return Promise.resolve();
     const aliveBeforeDestroy = isAlive(entry);
     entry.destroyed = true;
     clearIdleTimer(entry);
@@ -62,22 +67,32 @@ export const createAntigravitySessionManager = ({
     if (sessions.get(entry.threadId) === entry) {
       sessions.delete(entry.threadId);
     }
-    if (aliveBeforeDestroy && entry.sessionId) {
-      await closeAntigravitySession({
-        child: entry.child,
-        sessionId: entry.sessionId,
-        requestId: entry.nextRequestId++,
-        timeoutMs: sessionCloseTimeoutMs,
-      });
+    const op = (async () => {
+      if (aliveBeforeDestroy && entry.sessionId) {
+        await closeAntigravitySession({
+          child: entry.child,
+          sessionId: entry.sessionId,
+          requestId: entry.nextRequestId++,
+          timeoutMs: sessionCloseTimeoutMs,
+        });
+      }
+      const mcp = entry.orionMcp;
+      entry.orionMcp = null;
+      try {
+        mcp?.release?.();
+      } catch {}
+      if (entry.child) {
+        await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
+      }
+    })().finally(() => {
+      pendingDestroys.delete(op);
+    });
+    entry.destroyPromise = op;
+    pendingDestroys.add(op);
+    if (typeof trackShutdown === 'function') {
+      trackShutdown(op);
     }
-    const mcp = entry.orionMcp;
-    entry.orionMcp = null;
-    try {
-      mcp?.release?.();
-    } catch {}
-    if (entry.child) {
-      await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
-    }
+    return op;
   };
 
   const evictOverflowIdleSessions = () => {
@@ -331,11 +346,23 @@ export const createAntigravitySessionManager = ({
     return true;
   };
 
-  const shutdown = async () => {
+  const shutdown = () => {
     shuttingDown = true;
     const all = [...sessions.values()];
     sessions.clear();
-    await Promise.all(all.map((entry) => destroyEntry(entry)));
+    for (const entry of all) {
+      void destroyEntry(entry);
+    }
+    if (!pendingDestroys.size) return Promise.resolve();
+    const drain = (async () => {
+      while (pendingDestroys.size > 0) {
+        await Promise.all([...pendingDestroys]);
+      }
+    })();
+    if (typeof trackShutdown === 'function') {
+      trackShutdown(drain);
+    }
+    return drain;
   };
 
   const snapshot = () => ({

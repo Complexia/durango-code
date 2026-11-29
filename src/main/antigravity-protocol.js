@@ -730,7 +730,10 @@ export const closeAntigravitySession = async ({
     child.killed ||
     (child.exitCode !== null && child.exitCode !== undefined) ||
     (child.signalCode !== null && child.signalCode !== undefined) ||
-    typeof child.stdin?.write !== 'function'
+    !child.stdin ||
+    child.stdin.destroyed ||
+    child.stdin.writableEnded ||
+    typeof child.stdin.write !== 'function'
   ) {
     return false;
   }
@@ -749,6 +752,7 @@ export const closeAntigravitySession = async ({
       if (timer) clearTimeout(timer);
       timer = null;
       child.stdout?.off?.('data', onData);
+      child.stdin?.off?.('error', onStdinError);
       child.off?.('close', onExit);
       child.off?.('exit', onExit);
       child.off?.('error', onExit);
@@ -756,6 +760,7 @@ export const closeAntigravitySession = async ({
     };
 
     const onExit = () => finish(false);
+    const onStdinError = () => finish(false);
     const onData = (chunk) => {
       buffer += chunk.toString();
       const lines = buffer.split(/\r?\n/);
@@ -777,6 +782,7 @@ export const closeAntigravitySession = async ({
     };
 
     child.stdout?.on?.('data', onData);
+    child.stdin?.on?.('error', onStdinError);
     child.on?.('close', onExit);
     child.on?.('exit', onExit);
     child.on?.('error', onExit);

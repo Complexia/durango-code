@@ -10,11 +10,13 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { app } from 'electron';
 import {
+  antigravityExtraDirsFromArgs,
   antigravityStatsFromPromptResult,
   antigravityToolLabel,
   createAntigravityAcpDriver,
   isAntigravityVersionAtLeast,
 } from '../src/main/antigravity-driver.js';
+import { closeAntigravitySession } from '../src/main/antigravity-protocol.js';
 import { createAntigravitySessionManager } from '../src/main/antigravity-session-manager.js';
 import { EventEmitter } from 'node:events';
 import {
@@ -202,6 +204,12 @@ await check('classifies error steps', () => {
   assert.match(prepaidReason.message, /prepaid balance is insufficient/i);
   assert.equal(prepaidReason.retryable, false);
   assert.equal(prepaidReason.brokenSession, false);
+  // 503 with an unrelated PREPAID_* service reason stays classified as transient 503.
+  const prepaidService503 = antigravityFailureFromErrorText(
+    'Error 503, Message: backend unavailable reason:PREPAID_SERVICE_UNAVAILABLE, Status: UNAVAILABLE'
+  );
+  assert.equal(prepaidService503.retryable, true);
+  assert.doesNotMatch(prepaidService503.message, /prepaid balance is insufficient/i);
   const broken = antigravityFailureFromErrorText('messages.3.content.0.thinking.signature: Field required');
   assert.equal(broken.brokenSession, true);
   assert.match(antigravityFailureFromErrorText('NOT_FOUND (code 404): model not found\u0012').message, /can't use this model: model not found/);
@@ -264,6 +272,7 @@ const fakeAgent = ({
   systemPromptAppend = '',
   attachments = [],
   resumeSessionId = null,
+  extraWorkspaceDirs = [],
   mcpServers = [],
   httpMcpServers = [],
   sessionState = null,
@@ -271,6 +280,8 @@ const fakeAgent = ({
   handshakeTimeoutMs,
   promptInactivityTimeoutMs,
   postSettleCommandHoldMs,
+  childReconcileWindowMs,
+  childReconcilePollMs,
   maxTransientRetries,
   transientRetryDelayMs,
   onUserInput,
@@ -318,6 +329,7 @@ const fakeAgent = ({
     attachments,
     resumeSessionId,
     accessMode,
+    extraWorkspaceDirs,
     mcpServers,
     httpMcpServers,
     sessionState,
@@ -325,6 +337,8 @@ const fakeAgent = ({
     ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}),
     ...(promptInactivityTimeoutMs !== undefined ? { promptInactivityTimeoutMs } : {}),
     ...(postSettleCommandHoldMs !== undefined ? { postSettleCommandHoldMs } : {}),
+    ...(childReconcileWindowMs !== undefined ? { childReconcileWindowMs } : {}),
+    ...(childReconcilePollMs !== undefined ? { childReconcilePollMs } : {}),
     ...(maxTransientRetries !== undefined ? { maxTransientRetries } : {}),
     ...(transientRetryDelayMs !== undefined ? { transientRetryDelayMs } : {}),
     threadId: 'thread-1',
@@ -1645,6 +1659,8 @@ await check('fake: QW1 skips subagent stall kill when user input is pending or o
     const promptB = deferred();
     const agentB = fakeAgent({
       accessMode: 'workspace-write',
+      childReconcileWindowMs: 120,
+      childReconcilePollMs: 30,
       respond: (method) => {
         if (method === 'initialize') return { agentInfo: { name: 'agy', version: '1.5.16' }, agentCapabilities: {} };
         if (method === 'session/new') return { sessionId: sidB };
@@ -1657,8 +1673,9 @@ await check('fake: QW1 skips subagent stall kill when user input is pending or o
     await tick(20);
     agentB.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-1', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Helper', Prompt: 'run' } });
     promptB.resolve({ stopReason: 'end_turn' });
-    await tick(60);
+    await tick(220);
     assert.equal(agentB.events.turnEnds.length, 1);
+    assert.deepEqual(agentB.events.done, [['sub-1', { status: 'done' }]], '1.5.16+ reconciliation does not falsely mark unresolved clean-turn subagent as error');
     assert.doesNotMatch(agentB.events.text, /subagent stopped: it needed an approval/, '1.5.16+ must never inject false stall notice');
   });
 });
@@ -1947,11 +1964,343 @@ await check('fake: BB3 version-gates post-prompt SQLite settle loop on agy 1.5.1
   });
 });
 
+await check('fake: Astra review regressions (strict codes, shutdown tracking, early close, delayed/approval subagents, accept-edits cwd boundary, EPIPE/timeout probe, content>rawOutput)', async () => {
+  // 1. Strict numeric -32002 / -32601 on >= 1.5.15 (do not match substrings on other numeric codes).
+  const fakeResumeSubstr = fakeAgent({
+    resumeSessionId: 'real-sess-1',
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.19' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/resume') return { error: { code: -32603, message: 'session not found in temp cache' } };
+      return {};
+    },
+  });
+  void fakeResumeSubstr.driver.start();
+  await tick(20);
+  assert.match(fakeResumeSubstr.events.fatal ?? '', /session not found in temp cache/);
+  assert.equal(fakeResumeSubstr.events.resumeFallbacks, 0);
+  assert.ok(!fakeResumeSubstr.sent.some((m) => m.method === 'session/new'), 'must not wipe history when numeric code is -32603');
+  assert.ok(!fakeResumeSubstr.sent.some((m) => m.method === 'session/load'), 'must not fall through to load when numeric code is -32603');
+
+  const fakeMethodSubstr = fakeAgent({
+    resumeSessionId: 'real-sess-2',
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.19' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/resume') return { error: { code: -32603, message: 'method not supported right now' } };
+      return {};
+    },
+  });
+  void fakeMethodSubstr.driver.start();
+  await tick(20);
+  assert.match(fakeMethodSubstr.events.fatal ?? '', /method not supported right now/);
+  assert.ok(!fakeMethodSubstr.sent.some((m) => m.method === 'session/load'), 'only numeric -32601 falls through to session/load on >= 1.5.15');
+
+  // 2. Session manager tracks full close-and-reap promise across concurrent shutdown() and quit barrier.
+  const trackedShutdowns = [];
+  let reapFinished = false;
+  let releaseCloseReply = null;
+  const delayedChild = new EventEmitter();
+  delayedChild.stdout = new EventEmitter();
+  delayedChild.stderr = new EventEmitter();
+  delayedChild.stdin = new EventEmitter();
+  delayedChild.stdin.write = (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'session/close') {
+      releaseCloseReply = () => {
+        delayedChild.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+      };
+    }
+    return true;
+  };
+  delayedChild.exitCode = null;
+  delayedChild.signalCode = null;
+  delayedChild.killed = false;
+  const trackedMgr = createAntigravitySessionManager({
+    spawnProcess: () => delayedChild,
+    terminateProcess: async (child) => {
+      await tick(25);
+      child.killed = true;
+      reapFinished = true;
+      child.emit('close', 0, null);
+    },
+    trackShutdown: (p) => {
+      trackedShutdowns.push(p);
+      return p;
+    },
+    sessionCloseTimeoutMs: 500,
+  });
+  const trackedLease = await trackedMgr.acquire({
+    threadId: 't-barrier',
+    cwd: fakeWorkspace,
+    accessMode: 'full-access',
+    commandArgs: ['agy', 'acp', '--process-per-session'],
+  });
+  trackedLease.entry.initialized = { agentVersion: '1.5.19', agentCapabilities: {} };
+  trackedLease.entry.sessionId = 'sess-barrier';
+  await trackedLease.release({ keepAlive: true });
+  // Start disposeThread (blocks on session/close reply), then concurrently call shutdown().
+  const disposeP = trackedMgr.disposeThread('t-barrier');
+  await tick(10);
+  let shutdownResolvedEarly = false;
+  const shutdownP = trackedMgr.shutdown().then(() => {
+    shutdownResolvedEarly = !reapFinished;
+  });
+  await tick(10);
+  assert.equal(reapFinished, false, 'still waiting on session/close + terminateProcess');
+  assert.ok(trackedShutdowns.length >= 1, 'destroy promise registered with quit barrier tracker');
+  releaseCloseReply();
+  await Promise.all([disposeP, shutdownP, ...trackedShutdowns]);
+  assert.equal(reapFinished, true, 'child was reaped');
+  assert.equal(shutdownResolvedEarly, false, 'concurrent shutdown() waited for in-flight destroyEntry to finish reaping');
+
+  // 3. Early set_model failure captures activeSessionId so closeSession() succeeds; cancel() sends session/cancel + session/close.
+  let earlyCloseSent = false;
+  let earlyFatalPromise = null;
+  const earlyFail = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-early-fail' };
+      if (method === 'session/set_model' || method === 'session/set_config_option') {
+        return { error: { code: -32602, message: 'rejected model' } };
+      }
+      if (method === 'session/close') {
+        earlyCloseSent = true;
+        return {};
+      }
+      return {};
+    },
+  });
+  // Simulate main.js finalizeRun calling closeSession() on fatal.
+  await earlyFail.driver.start();
+  await tick(20);
+  assert.match(earlyFail.events.fatal ?? '', /rejected model/);
+  earlyFatalPromise = earlyFail.driver.closeSession();
+  assert.equal(await earlyFatalPromise, true, 'closeSession succeeds after early set_model failure');
+  assert.equal(earlyCloseSent, true);
+
+  const pCancel = deferred();
+  const stopAgent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-stop' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/close') return {};
+      if (method === 'session/prompt') return pCancel.promise;
+      return {};
+    },
+  });
+  void stopAgent.driver.start();
+  await tick(20);
+  const stopP = stopAgent.driver.cancel();
+  await tick(20);
+  pCancel.resolve({ stopReason: 'cancelled' });
+  assert.equal(await stopP, true);
+  const stopMethods = stopAgent.sent.map((m) => m.method);
+  assert.ok(stopMethods.includes('session/cancel'), 'cancel sends session/cancel');
+  assert.ok(stopMethods.includes('session/close'), 'cancel sends bounded session/close before disposing');
+  assert.ok(stopMethods.indexOf('session/cancel') < stopMethods.indexOf('session/close'));
+
+  // 4. Delayed subagent report & pending approval on >= 1.5.15 reconcile to done (never falsely failed).
+  await withAgyHome(async ({ home, conversation }) => {
+    const sid = 'c1111111-2222-4333-8444-555555555555';
+    const cid = 'd1111111-2222-4333-8444-555555555555';
+    const brain = (id, ...parts) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts);
+    fs.mkdirSync(brain(sid, 'subagents'), { recursive: true });
+    fs.mkdirSync(brain(sid, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(cid, 'messages'), { recursive: true });
+    fs.writeFileSync(brain(sid, 'subagents', `${cid}.json`), JSON.stringify({ conversationId: cid, state: 'SUBAGENT_STATE_ALIVE' }));
+    fs.writeFileSync(
+      brain(cid, 'messages', 'launch.json'),
+      JSON.stringify({ id: 'launch', sender: sid, sourceMetadata: { tool: { toolCall: { id: 'sub-delay' } } } })
+    );
+    const childDb = conversation(cid);
+    childDb.step(0, 3, 15);
+    childDb.step(1, 9); // WAITING for approval
+    const pDelay = deferred();
+    const agentDelay = fakeAgent({
+      accessMode: 'workspace-write',
+      childReconcileWindowMs: 1200,
+      childReconcilePollMs: 40,
+      onUserInput: () => {},
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.16' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sid };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return pDelay.promise;
+        return {};
+      },
+    });
+    void agentDelay.driver.start();
+    await tick(20);
+    agentDelay.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-delay', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Checker', Prompt: 'check' } });
+    agentDelay.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-delay', name: 'invoke_subagent', status: 'completed' });
+    // Subagent asks for approval while turn ends
+    agentDelay.ask('sub-perm-16', 'session/request_permission', {
+      toolCall: { toolCallId: 'sub-cmd-16', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'npm test' } },
+      options: [
+        { optionId: 'allow_1', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    pDelay.resolve({ stopReason: 'end_turn' });
+    await tick(120);
+    assert.equal(agentDelay.events.turnEnds.length, 0, 'reconciliation waits while subagent approval is pending');
+    // Answer approval, then deliver delayed report 100ms later
+    assert.equal(agentDelay.driver.answerUserInput('sub-perm-16', { permission: ['Allow once'] }), true);
+    assert.equal(agentDelay.answers.find((a) => a.id === 'sub-perm-16')?.result?.outcome?.optionId, 'allow_1');
+    await tick(100);
+    childDb.step(1, 3);
+    fs.writeFileSync(
+      brain(sid, 'messages', 'report.json'),
+      JSON.stringify({ id: 'report', sender: cid, content: 'Verified after approval.' })
+    );
+    await tick(200);
+    assert.equal(agentDelay.events.turnEnds.length, 1);
+    assert.deepEqual(agentDelay.events.done, [['sub-delay', { status: 'done', summary: 'Verified after approval.' }]]);
+  });
+
+  // 5. Native accept-edits is NOT enabled for workspace-write when --add-dir points outside canonical cwd.
+  const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-outside-')));
+  try {
+    assert.deepEqual(
+      antigravityExtraDirsFromArgs(['agy', 'acp', '--process-per-session', '--add-dir', outsideDir, '--add-dir=/tmp/other']),
+      [outsideDir, '/tmp/other']
+    );
+    const pOut = deferred();
+    const wsOutside = fakeAgent({
+      accessMode: 'workspace-write',
+      extraWorkspaceDirs: [outsideDir],
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: 'sess-out', modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }] } };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return pOut.promise;
+        return {};
+      },
+    });
+    void wsOutside.driver.start();
+    await tick(20);
+    assert.equal(
+      wsOutside.sent.find((m) => m.method === 'session/set_mode')?.params?.modeId,
+      'default',
+      'falls back to default when --add-dir widens outside Durango canonical cwd'
+    );
+    pOut.resolve({ stopReason: 'end_turn' });
+    await tick(20);
+  } finally {
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+
+  // 6a. closeAntigravitySession handles async stdin EPIPE without throwing uncaught exception.
+  const epipeChild = new EventEmitter();
+  epipeChild.stdout = new EventEmitter();
+  epipeChild.stdin = new EventEmitter();
+  epipeChild.stdin.write = () => {
+    queueMicrotask(() => epipeChild.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+    return false;
+  };
+  epipeChild.exitCode = null;
+  epipeChild.signalCode = null;
+  epipeChild.killed = false;
+  const epipeRes = await closeAntigravitySession({ child: epipeChild, sessionId: 'sess-epipe', requestId: 1, timeoutMs: 500 });
+  assert.equal(epipeRes, false, 'EPIPE settles closeAntigravitySession cleanly as false');
+
+  // 6b. Timed-out model probe still sends bounded session/close if sessionId was obtained and child is alive.
+  let timedOutProbeSawClose = false;
+  const timedOutModels = await probeAntigravityModelsOverAcp({
+    timeoutMs: 120,
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.exitCode = null;
+      child.signalCode = null;
+      child.killed = false;
+      child.stdin = new EventEmitter();
+      child.stdin.write = (line) => {
+        const msg = JSON.parse(line);
+        queueMicrotask(() => {
+          if (msg.method === 'initialize') {
+            child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { agentInfo: { version: '1.5.19' } } })}\n`);
+          } else if (msg.method === 'session/new') {
+            child.stdout.emit('data', `${JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 'probe-timeout-sess',
+                configOptions: [{
+                  id: 'model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: 'm1',
+                  options: [{ value: 'm1', name: 'M1' }, { value: 'm2', name: 'M2' }],
+                }],
+              },
+            })}\n`);
+          } else if (msg.method === 'session/set_config_option') {
+            // Hang until probe timeout fires!
+          } else if (msg.method === 'session/close') {
+            timedOutProbeSawClose = msg.params?.sessionId === 'probe-timeout-sess';
+            child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+          }
+        });
+        return true;
+      };
+      return child;
+    },
+    terminateProcess: async (c) => {
+      c.killed = true;
+      c.emit('close', 0, null);
+    },
+    removeSessionFiles: async () => {},
+  });
+  assert.deepEqual(timedOutModels, []);
+  assert.equal(timedOutProbeSawClose, true, 'timed-out probe still sends session/close before terminating live child');
+
+  // 8. Prefer joined multi-block content over rawOutput text while still extracting exitCode.
+  const pContent = deferred();
+  const contentAgent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.19' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-content' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return pContent.promise;
+      return {};
+    },
+  });
+  void contentAgent.driver.start();
+  await tick(20);
+  contentAgent.notify({ sessionUpdate: 'tool_call', toolCallId: 'c-both', name: 'run_command', kind: 'execute', status: 'in_progress' });
+  contentAgent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'c-both',
+    status: 'completed',
+    content: [
+      { type: 'content', content: { type: 'text', text: 'Part A' } },
+      { type: 'content', content: { type: 'text', text: 'Part B' } },
+    ],
+    rawOutput: { output: 'raw fallback text', exit_code: 2 },
+  });
+  const bothAct = contentAgent.events.activities.get('c-both');
+  assert.equal(bothAct?.output, 'Part A\nPart B', 'joined display content takes precedence over rawOutput text');
+  assert.equal(bothAct?.exitCode, 2, 'structured exit_code metadata is still extracted from rawOutput');
+  assert.equal(bothAct?.status, 'error', 'non-zero exit_code still marks activity error');
+  pContent.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+});
+
 // Drives one real turn and records what the driver reported.
 const runTurn = ({ cwd, accessMode, promptText, resumeSessionId = null, answer = null, steerAfterMs = null, steerText = '' }) =>
   new Promise((resolve) => {
-    const args = ['acp', ...(accessMode === 'full-access' ? ['--dangerously-skip-permissions'] : [])];
-    const child = spawn('agy', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const [command, ...args] = commandForModel(
+      { providerId: 'antigravity', slug: 'gemini-3.8-flash-low' },
+      { prompt: promptText, projectPath: cwd, accessMode }
+    );
+    const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     const seen = { text: '', activities: new Map(), sessionId: null, fatal: null, result: null, resumeFallback: false, questions: [], spawned: [], done: [], steered: null, turnEnds: 0 };
     const done = () => {
       try {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 import {
+  decideNativeSessionTitle,
   deriveTitle,
   getGoalTitleSeed,
   shouldApplyNativeSessionTitle,
@@ -108,6 +109,26 @@ assert.equal(
   shouldApplyNativeSessionTitle('Ship The Release Safely', 'Ship The Release Safely', 'Thread 10:15 AM'),
   null,
   'native session_info_update rejects implausible default-like titles'
+);
+assert.deepEqual(
+  decideNativeSessionTitle('Thread 09:22 incident report', 'Ship The Release Safely', 'New Native Title'),
+  { action: 'ignore', consumePending: true },
+  'a manual rename starting with Thread HH:MM must never be overwritten and consumes pending state'
+);
+assert.deepEqual(
+  decideNativeSessionTitle('Thread 09:22 incident report', undefined, 'New Native Title'),
+  { action: 'ignore', consumePending: true },
+  'a manual rename starting with Thread HH:MM is not treated as an exact default title'
+);
+assert.deepEqual(
+  decideNativeSessionTitle('Ship The Release Safely', 'Ship The Release Safely', 'OK'),
+  { action: 'ignore', consumePending: false },
+  'a rejected implausible native title must retain the pending record for a later valid title or fallback'
+);
+assert.deepEqual(
+  decideNativeSessionTitle('Ship The Release Safely', 'Ship The Release Safely', 'Better Native Title'),
+  { action: 'apply', title: 'Better Native Title', consumePending: true },
+  'a later valid native title applies cleanly after an earlier implausible one was retained'
 );
 
 console.log('Thread title regression checks passed.');

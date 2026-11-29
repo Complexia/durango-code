@@ -539,17 +539,27 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         if (kind === 'usage_update' && Number.isFinite(update.used)) contextTokens = update.used;
       },
     });
-    const fail = (error, options = {}) => {
-      const text = `${errorText(error) || `${provider} did not start.`}\n${peer.stderrTail()}`.trim();
-      peer.close();
-      throw new HarnessError(text, { retryElsewhere: isHarnessUnavailableError(text), ...options });
-    };
-    const handshake = { timeoutMs: handshakeTimeoutMs };
-    const opening = abortWhileOpening(signal, () => peer.close());
+    let sessionClosed = false;
     let caps;
     let sessionId = null;
     let resumed = false;
     let nativeInstructions = false;
+    const closeSessionAndPeer = async () => {
+      if (provider === 'antigravity' && sessionId && !sessionClosed && !peer.closed) {
+        sessionClosed = true;
+        await closeAntigravitySession({ sessionId, request: peer.request });
+      }
+      peer.close();
+    };
+    const fail = async (error, options = {}) => {
+      const text = `${errorText(error) || `${provider} did not start.`}\n${peer.stderrTail()}`.trim();
+      await closeSessionAndPeer();
+      throw new HarnessError(text, { retryElsewhere: isHarnessUnavailableError(text), ...options });
+    };
+    const handshake = { timeoutMs: handshakeTimeoutMs };
+    const opening = abortWhileOpening(signal, () => {
+      void closeSessionAndPeer();
+    });
     try {
     const init = await peer.request(
       'initialize',
@@ -557,7 +567,7 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       handshake
     );
     opening.check();
-    if (init.error) fail(init.error, { retryElsewhere: true });
+    if (init.error) await fail(init.error, { retryElsewhere: true });
     caps = init.result?.agentCapabilities ?? {};
     const useHttp = caps.mcpCapabilities?.http === true && mcp?.httpUrl;
     const mcpServers = mcp
@@ -573,19 +583,19 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       // session/resume (no replay) where advertised, else session/load (replays; ignored).
       if (caps.sessionCapabilities?.resume) {
         const response = await peer.request('session/resume', { sessionId: resumeSessionId, cwd, mcpServers, ...extraDirs }, handshake);
-        opening.check();
         if (!response.error) sessionId = resumeSessionId;
-        else if (signInText.test(errorText(response.error))) fail(response.error, { retryElsewhere: true });
+        opening.check();
+        if (response.error && signInText.test(errorText(response.error))) await fail(response.error, { retryElsewhere: true });
       }
       if (!sessionId && caps.loadSession) {
         replaying = true;
         const response = await peer.request('session/load', { sessionId: resumeSessionId, cwd, mcpServers, ...extraDirs }, handshake);
         replaying = false;
-        opening.check();
         if (!response.error) sessionId = resumeSessionId;
-        else if (signInText.test(errorText(response.error))) fail(response.error, { retryElsewhere: true });
+        opening.check();
+        if (response.error && signInText.test(errorText(response.error))) await fail(response.error, { retryElsewhere: true });
       }
-      if (!sessionId) fail(`${provider} could not resume the bot's session.`, { resumeFailed: true });
+      if (!sessionId) await fail(`${provider} could not resume the bot's session.`, { resumeFailed: true });
       resumed = true;
     } else {
       const response = await peer.request(
@@ -598,9 +608,9 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         },
         handshake
       );
-      opening.check();
       sessionId = response.result?.sessionId ?? null;
-      if (response.error || typeof sessionId !== 'string') fail(response.error ?? `${provider} did not return a session id.`);
+      opening.check();
+      if (response.error || typeof sessionId !== 'string') await fail(response.error ?? `${provider} did not return a session id.`);
     }
     if (provider === 'antigravity' && model.acpModelId) {
       // ACP session/set_model with agy's `<model>-<effort>` id; an agy that
@@ -611,15 +621,18 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       if (response.error) {
         const setModel = await peer.request('session/set_config_option', { sessionId, configId: 'model', value: model.slug }, handshake);
         opening.check();
-        if (setModel.error) fail(response.error);
+        if (setModel.error) await fail(response.error);
         if (effort) {
           const value = model.antigravityThoughtLevelValues?.[effort] ?? effort;
           const setEffort = await peer.request('session/set_config_option', { sessionId, configId: 'thought_level', value }, handshake);
           opening.check();
-          if (setEffort.error) fail(setEffort.error);
+          if (setEffort.error) await fail(setEffort.error);
         }
       }
     }
+    } catch (error) {
+      await closeSessionAndPeer();
+      throw error;
     } finally {
       opening.done();
     }
@@ -699,10 +712,7 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         peer.notify('session/cancel', { sessionId });
       },
       async close() {
-        if (provider === 'antigravity' && sessionId && !peer.closed) {
-          await closeAntigravitySession({ sessionId, request: peer.request });
-        }
-        peer.close();
+        await closeSessionAndPeer();
       },
     };
   },

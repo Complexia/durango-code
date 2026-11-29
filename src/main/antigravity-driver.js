@@ -159,11 +159,28 @@ const SIGN_IN_HINT =
 const isAuthError = (error) =>
   error?.code === -32000 || /auth|sign.?in|log.?in|credential|unauthenticated/i.test(error?.message ?? '');
 
-const isSessionNotFoundError = (error) =>
-  error?.code === -32002 || /session\s+not\s+found|no\s+such\s+session|unknown\s+session/i.test(error?.message ?? '');
+// agy 1.5.15+ defines exact JSON-RPC error codes for missing sessions (-32002)
+// and unsupported methods (-32601). Keep numeric codes authoritative on 1.5.15+
+// so unexpected internal errors whose message mentions "session" never wipe history.
+const isStrictSessionNotFoundError = (error) => error?.code === -32002;
+const isStrictMethodNotFoundError = (error) => error?.code === -32601;
 
-const isMethodNotFoundError = (error) =>
-  error?.code === -32601 || /method\s+not\s+(?:found|supported)/i.test(error?.message ?? '');
+export const antigravityExtraDirsFromArgs = (args) => {
+  if (!Array.isArray(args)) return [];
+  const dirs = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = String(args[index] ?? '');
+    if (arg === '--add-dir' && index + 1 < args.length) {
+      const value = String(args[index + 1] ?? '').trim();
+      if (value) dirs.push(value);
+      index += 1;
+    } else if (arg.startsWith('--add-dir=')) {
+      const value = arg.slice('--add-dir='.length).trim();
+      if (value) dirs.push(value);
+    }
+  }
+  return dirs;
+};
 
 const errorMessage = (error, fallback) => {
   // Messages this driver composed are already complete sentences.
@@ -250,6 +267,7 @@ export const createAntigravityAcpDriver = ({
   attachments = [],
   resumeSessionId,
   accessMode,
+  extraWorkspaceDirs = [],
   mcpServers = [],
   httpMcpServers = [],
   threadId = null,
@@ -258,6 +276,8 @@ export const createAntigravityAcpDriver = ({
   handshakeTimeoutMs = ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS,
   promptInactivityTimeoutMs = ANTIGRAVITY_PROMPT_INACTIVITY_TIMEOUT_MS,
   postSettleCommandHoldMs = ANTIGRAVITY_POST_SETTLE_COMMAND_HOLD_MS,
+  childReconcileWindowMs = 2_000,
+  childReconcilePollMs = 150,
   maxTransientRetries = ANTIGRAVITY_TRANSIENT_MAX_RETRIES,
   transientRetryDelayMs = ANTIGRAVITY_TRANSIENT_RETRY_DELAY_MS,
   callbacks,
@@ -507,6 +527,7 @@ export const createAntigravityAcpDriver = ({
       }
     }
 
+    let contentTextApplied = false;
     if (Array.isArray(update.content)) {
       const textChunks = [];
       for (const entry of update.content) {
@@ -534,12 +555,13 @@ export const createAntigravityAcpDriver = ({
       }
       if (textChunks.length > 0) {
         state.output = boundCommandText(textChunks.join('\n'));
+        contentTextApplied = true;
       }
     }
 
     const rawOutput = update.rawOutput;
     if (typeof rawOutput === 'string' && rawOutput.trim()) {
-      state.output = boundCommandText(rawOutput);
+      if (!contentTextApplied) state.output = boundCommandText(rawOutput);
     } else if (rawOutput && typeof rawOutput === 'object') {
       const sanitizedOutput = sanitizeAntigravityToolPayload(rawOutput);
       const outputRecord = sanitizedOutput && typeof sanitizedOutput === 'object' ? sanitizedOutput : rawOutput;
@@ -547,7 +569,9 @@ export const createAntigravityAcpDriver = ({
       if (typeof exitCode === 'number') state.exitCode = exitCode;
       const textOut =
         outputRecord.output ?? outputRecord.combinedOutput ?? outputRecord.combined_output;
-      if (typeof textOut === 'string' && textOut.trim()) state.output = boundCommandText(textOut);
+      if (!contentTextApplied && typeof textOut === 'string' && textOut.trim()) {
+        state.output = boundCommandText(textOut);
+      }
     }
 
     if (update.status === 'completed') state.status = 'done';
@@ -1300,8 +1324,10 @@ export const createAntigravityAcpDriver = ({
     cancelUserInputs();
     flushToolEmits();
     flushHeldText();
-    callbacks.onFatal(errorMessage(error, fallback), meta ?? undefined);
+    // Settle prior in-flight requests BEFORE onFatal so onFatal's teardown can
+    // still send a bounded `session/close` request and await its reply.
     resolvePendingRequests();
+    callbacks.onFatal(errorMessage(error, fallback), meta ?? undefined);
     cancelResolve?.(false);
     cancelResolve = null;
   };
@@ -1321,7 +1347,7 @@ export const createAntigravityAcpDriver = ({
     cancelResolve = null;
   };
 
-  // Best-effort ACP `session/close` before terminating a non-persistent process.
+  // Best-effort ACP `session/close` before terminating a process.
   const closeSession = async ({ timeoutMs } = {}) => {
     if (sessionClosed || !activeSessionId) return false;
     sessionClosed = true;
@@ -1332,23 +1358,24 @@ export const createAntigravityAcpDriver = ({
     });
   };
 
-  // Graceful ACP cancellation on Stop: send `session/cancel` and wait briefly
-  // for the running prompt to wind down before the caller tears down.
+  // Graceful ACP cancellation on Stop: send `session/cancel`, wait briefly
+  // for the running prompt to wind down, send bounded `session/close` so
+  // `--process-per-session` workers exit cleanly, then dispose.
   const cancel = async () => {
     if (ended) return true;
-    if (!activeSessionId || !turnActive || settling) {
-      dispose();
-      return true;
+    let settled = true;
+    if (activeSessionId && turnActive && !settling) {
+      write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } });
+      settled = await new Promise((resolve) => {
+        cancelResolve = resolve;
+        const timer = setTimeout(() => {
+          if (cancelResolve === resolve) cancelResolve = null;
+          resolve(false);
+        }, ANTIGRAVITY_CANCEL_WAIT_MS);
+        timer.unref?.();
+      });
     }
-    write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } });
-    const settled = await new Promise((resolve) => {
-      cancelResolve = resolve;
-      const timer = setTimeout(() => {
-        if (cancelResolve === resolve) cancelResolve = null;
-        resolve(false);
-      }, ANTIGRAVITY_CANCEL_WAIT_MS);
-      timer.unref?.();
-    });
+    await closeSession();
     dispose();
     return settled;
   };
@@ -1444,10 +1471,10 @@ export const createAntigravityAcpDriver = ({
         } else if (isAuthError(resumed.error)) {
           return fail(resumed.error);
         } else if (strictResumeCodes) {
-          if (isSessionNotFoundError(resumed.error)) {
+          if (isStrictSessionNotFoundError(resumed.error)) {
             resumeMissing = true;
             callbacks.onResumeFallback?.();
-          } else if (!isMethodNotFoundError(resumed.error)) {
+          } else if (!isStrictMethodNotFoundError(resumed.error)) {
             return fail(resumed.error, 'Antigravity could not resume this session.');
           }
         }
@@ -1462,7 +1489,7 @@ export const createAntigravityAcpDriver = ({
         replayingSession = false;
         if (loaded.error) {
           if (isAuthError(loaded.error)) return fail(loaded.error);
-          if (strictResumeCodes && !isSessionNotFoundError(loaded.error)) {
+          if (strictResumeCodes && !isStrictSessionNotFoundError(loaded.error)) {
             return fail(loaded.error, 'Antigravity could not load this session.');
           }
           callbacks.onResumeFallback?.();
@@ -1500,6 +1527,9 @@ export const createAntigravityAcpDriver = ({
         callbacks.onConfigOptions?.(sessionSetupResult.configOptions);
       }
     }
+    // Capture activeSessionId as soon as the session is established so Stop
+    // or a model/mode setup failure can still send bounded `session/close`.
+    activeSessionId = sessionId;
     if (sessionState) sessionState.sessionId = sessionId;
     callbacks.onSessionId(sessionId);
 
@@ -1545,12 +1575,20 @@ export const createAntigravityAcpDriver = ({
     // Use agy's native permission modes when advertised:
     // - `auto` for Auto review mode
     // - `accept-edits` for Workspace write (auto-approves edits, prompts for commands)
+    //   ONLY when no `--add-dir` / extra workspace roots outside Durango's canonical
+    //   `cwd` are configured (otherwise stay on `default` so Durango's canonical
+    //   `isInsideWorkspace` boundary enforces every edit).
     // - `plan` for Read only / Plan mode
     // Fall back to `default` so every action goes through answerPermission.
+    const hasOutsideExtraDirs =
+      Array.isArray(extraWorkspaceDirs) &&
+      extraWorkspaceDirs.some((dir) => typeof dir === 'string' && dir.trim() && !isInsideWorkspace(dir));
     const desiredModeId =
       accessMode === 'auto' && availableModes.includes('auto')
         ? 'auto'
-        : accessMode === 'workspace-write' && availableModes.includes('accept-edits')
+        : accessMode === 'workspace-write' &&
+            availableModes.includes('accept-edits') &&
+            !hasOutsideExtraDirs
           ? 'accept-edits'
           : (accessMode === 'read-only' || accessMode === 'plan') && availableModes.includes('plan')
             ? 'plan'
@@ -1638,9 +1676,10 @@ export const createAntigravityAcpDriver = ({
     if (response.error) return fail(response.error);
     const stopReason = response.result?.stopReason;
     if (stopReason === 'cancelled' && cancelResolve) {
-      cancelResolve(true);
+      turnActive = false;
+      const resolve = cancelResolve;
       cancelResolve = null;
-      dispose();
+      resolve(true);
       return;
     }
     // agy maps only an exhausted quota to `refusal`; other upstream failures
@@ -1711,13 +1750,29 @@ export const createAntigravityAcpDriver = ({
     // agy 1.5.15+ keeps `session/prompt` open natively until subagents,
     // background commands, and `/goal` finish (and 1.5.19 auto-resumes quiet
     // background sessions). Skip the legacy post-prompt SQLite settle loop on
-    // 1.5.15+, while reconciling any subagents launched during the turn.
+    // 1.5.15+, while giving any launched subagents a bounded reconciliation
+    // window (and never cutting off an active approval/question).
     if (isAntigravityVersionAtLeast(agentVersion, '1.5.15')) {
       if (children.size > 0) {
+        let reconcileStartedAt = Date.now();
+        const pollMs = Math.max(10, childReconcilePollMs);
         await checkChildren();
+        while (
+          sequence === promptSequence &&
+          !ended &&
+          [...children.values()].some((child) => !child.done) &&
+          (pendingUserInputs.size > 0 || Date.now() - reconcileStartedAt < childReconcileWindowMs)
+        ) {
+          if (pendingUserInputs.size > 0) reconcileStartedAt = Date.now();
+          await new Promise((resolve) => {
+            setTimeout(resolve, pollMs);
+          });
+          if (sequence !== promptSequence || ended) return;
+          await checkChildren();
+        }
         if (sequence !== promptSequence || ended) return;
       }
-      completeTurn(response.result ?? {});
+      completeTurn(response.result ?? {}, { unresolvedChildStatus: 'done' });
       return;
     }
     // Pre-1.5.15: a command agy moved to the background can be missing from the
@@ -1814,7 +1869,7 @@ export const createAntigravityAcpDriver = ({
         ? "_An Antigravity subagent stopped: it needed an approval, and subagents can't ask for one. Below Full access they stall on any command or edit; switch to Full access to let them work._"
         : "_An Antigravity subagent stopped: it was waiting for an approval subagents can't ask for._";
 
-  const completeTurn = (result) => {
+  const completeTurn = (result, { unresolvedChildStatus = 'error' } = {}) => {
     if (ended) return;
     ended = true;
     turnActive = false;
@@ -1822,7 +1877,11 @@ export const createAntigravityAcpDriver = ({
     stopSettling();
     flushToolEmits();
     for (const child of children.values()) {
-      if (!child.done) callbacks.onSubagentDone?.(child.id, { status: 'error' });
+      if (!child.done) {
+        const launchState = toolCalls.get(child.id);
+        const status = launchState?.status === 'error' ? 'error' : unresolvedChildStatus;
+        callbacks.onSubagentDone?.(child.id, { status });
+      }
     }
     cancelUserInputs();
     flushHeldText();
