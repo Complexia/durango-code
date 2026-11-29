@@ -2,6 +2,10 @@
 
 Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). Use `bun` to run scripts (`bun start` launches dev).
 
+## Scope & boundaries
+
+- **Self-contained open-source package:** this directory is published standalone as `durango-code` (MIT). Never import, link, or reference files outside this repository root, and do not add private URLs, internal infrastructure details, or secrets to tracked files.
+
 ## Architecture
 
 - **Main process:** `src/main.js` (app lifecycle, IPC handlers, agent run orchestration) delegates to domain modules in `src/main/*`.
@@ -25,12 +29,27 @@ Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). U
 | **Browser & devices** | `browser/*` (`manager.js`, `actions.js`, `cdp.js`, `snapshot.js`, `security.js`, `policy.js`), `browser-tools.js`, `devices/*` (`device-ipc.js`, `device-toolchain.js`, `agent-device-launcher.js`), `device-tools.js` | `BrowserPanel.tsx`, `BrowserSettings.tsx`, `useBrowserTabs.ts`, `DeviceCard.tsx`, `DevicesSettings.tsx` |
 | **Updater, releases & usage** | `app-updater.js`, `whats-new.js`, `app-identity.js`, `linux-relaunch.js`, `usage-stats.js`, `usage-pricing.js`, `usage-limits.js`, `provider-usage-limits.js`, `scripts/deploy.mjs` | `AppUpdateUi.tsx`, `UsageSettings.tsx`, `SettingsPage.tsx` |
 
-## Testing & Conventions
+## Typechecking & Testing
 
 All test scripts live in `scripts/test-*.{mjs,ts,tsx}` and are orchestrated by `scripts/run-tests.mjs`:
 
 - **`bun run test:changed`** — start here; runs only test scripts mapped to your git-changed files.
-- **`bun run test:unit`** — fast parallel non-Electron suite (88 scripts). Supports `-- --filter <substr>` and `-- --list`.
-- **`bun run test:electron`** — Electron-backed suite (26 scripts). Prefer `-- --filter <name>` (e.g., `bun run test:electron -- --filter mcp-http-bridge`) instead of running all 26 when only one subsystem changed.
+- **`bun run test:unit`** — fast parallel non-Electron suite. Supports `-- --filter <substr>` and `-- --list`.
+- **`bun run test:electron`** — Electron-backed suite. Prefer `-- --filter <name>` (e.g., `bun run test:electron -- --filter mcp-http-bridge`) instead of running all when only one subsystem changed.
+- **No `tsconfig.json`:** Vite transpiles TypeScript without typechecking.
+  - Renderer fast compile check: `bunx vite build --config vite.renderer.config.mjs`
+  - Renderer typecheck (compare against `main` to spot new errors; write flags inline — zsh does not word-split `$VAR`):
+    ```bash
+    ./node_modules/.bin/tsc --noEmit --jsx react-jsx --skipLibCheck --strict --esModuleInterop --moduleResolution bundler --module esnext --target es2022 --lib es2023,dom,dom.iterable src/App.tsx src/types.d.ts
+    ```
+  - Main-process syntax check (ESM): `node --input-type=module --check < src/main.js`
 - **Match test effort to risk:** add or update tests for logic, IPC/driver behavior, or bug fixes; skip inventing new harnesses for small UI, layout, or copy tweaks.
-- **Self-contained package:** this directory is published standalone as `durango-code` (MIT). Never import from or reference paths outside this repository root.
+- **UI verification:** follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md) to launch an isolated scratch profile and drive it over CDP without touching the user's running app or data.
+
+## Product & engineering rules
+
+- **Full agent autonomy:** Durango Code adds no artificial prompt restrictions or extra confirmation layers of its own (no "don't type passwords/secrets" or extra gating rules). Agents operate under the model provider's limits and the user's chosen access mode (read-only / workspace-write / full-access).
+- **End-user runtime compatibility:** shipped code runs on end users' machines — never require `bun` to be installed for users. Prefer `bun` with fallback or stick to Node/`npm` as the baseline in product code.
+- **Forward-only on-disk migrations:** desktop users upgrade forward and do not downgrade, so store and cache format changes only need clean forward migration.
+- **Antigravity provider boundary:** talk to Antigravity strictly through the `agy` CLI/ACP interface (`agy acp`, `agy models`, `agy acp --login`). Never call undocumented internal Google endpoints (`cloudcode-pa.googleapis.com/v1internal:*`) or read Antigravity's OAuth token directly.
+- **Process cleanup on macOS:** never run `pkill` with options after the pattern (BSD `pkill` treats trailing flags as extra patterns and can kill the user's running desktop app and other processes). Stop dev Electron processes by explicit PID.

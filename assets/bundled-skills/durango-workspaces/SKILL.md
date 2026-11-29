@@ -115,9 +115,12 @@ for what they asked.
   `durango-code logs <deployment-id> --stream build` shows the build log).
   There is nothing to `deploys --watch`; `durango-code build status` shows
   the app. A direct `git push` to its `main` is refused.
-- `durango-code land --all` lands every open change, oldest first;
-  `durango-code land <id> <id>…` lands specific ones; `land --cancel <id>` takes
-  one off the train. Never deploy any other way.
+- **Only land the change(s) for this task**: run `durango-code land` (from the
+  workspace) or `durango-code land <id> <id>…`. **Never run `durango-code land
+  --all` without explicitly confirming every other open change** — even if the
+  user says "land it all", that means everything in *this* task, not other
+  sessions' unapproved changes. Use `land --cancel <id>` to take one off the
+  train. Never deploy any other way.
 - Land is refused when an added line contains a secret.
 - A stacked workspace lands with `durango-code land <id> <id>…` (bare `land`
   refuses and lists the ids).

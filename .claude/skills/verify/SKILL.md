@@ -1,59 +1,61 @@
 ---
 name: verify
-description: Build, launch, and drive Orion (Electron + Forge + Vite) to verify changes at the GUI surface via Chrome DevTools Protocol.
+description: Build, launch, and drive Durango Code (Electron + Forge + Vite) in an isolated scratch profile via Chrome DevTools Protocol.
 ---
 
-# Verifying Orion changes
+# Verifying Durango Code changes
 
-Orion is an Electron app (electron-forge + vite plugin). No tsconfig — Vite
-transpiles TS without typechecking, so `npx vite build --config
-vite.renderer.config.mjs` is the fastest renderer compile check, and
-`node --input-type=module --check < src/main.js` catches main-process syntax
-errors (main.js is ESM).
+Durango Code is an Electron app (`electron-forge` + Vite plugin). There is no `tsconfig.json` — Vite transpiles TypeScript without typechecking:
 
-## Launch with a driving handle
+- Fastest renderer compile check: `bunx vite build --config vite.renderer.config.mjs`
+- Renderer typecheck (write flags inline; zsh does not word-split `$VAR`):
+  ```bash
+  ./node_modules/.bin/tsc --noEmit --jsx react-jsx --skipLibCheck --strict --esModuleInterop --moduleResolution bundler --module esnext --target es2022 --lib es2023,dom,dom.iterable src/App.tsx src/types.d.ts
+  ```
+- Main-process syntax check (ESM): `node --input-type=module --check < src/main.js`
+
+## Launch with an isolated scratch profile and CDP
+
+Always use a temporary `ORION_DEV_USER_DATA` directory and a dedicated debugging port (pick an unused port such as your workspace port block, not a hardcoded port another agent may hold):
 
 ```bash
-npx electron-forge start -- --remote-debugging-port=9222 > /tmp/orion-verify.log 2>&1 &
-# CDP is up within ~2s; poll http://localhost:9222/json
+# If workspace node_modules lag package.json (e.g., Vite resolve errors), run `bun install` first.
+mkdir -p /tmp/durango-verify-profile
+# Optional: seed /tmp/durango-verify-profile/orion-store.json as {"version":1,"state":{...}}
+
+ORION_DEV_USER_DATA=/tmp/durango-verify-profile \
+  ./node_modules/.bin/electron-forge start -- --remote-debugging-port=9334 > /tmp/durango-verify.log 2>&1 &
+# CDP is up within a few seconds; poll http://127.0.0.1:9334/json
 ```
 
-Args after `--` are forwarded to the Electron app, so Chromium switches like
-`--remote-debugging-port` work. The window loads http://localhost:5173/.
+Args after `--` are forwarded to Electron, so Chromium switches like `--remote-debugging-port` and Node's `--inspect=<port>` work.
 
-## Drive via CDP (no playwright needed)
+## Drive via CDP (no Playwright needed)
 
-Node >= 22 has a global `WebSocket`. Connect to `webSocketDebuggerUrl` from
-`GET /json`, then:
+Node >= 22 and Bun have a global `WebSocket`. Connect to the page target's `webSocketDebuggerUrl` from `GET http://127.0.0.1:<cdp-port>/json`, then:
 
-- `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` to run JS
-  in the renderer — including the preload bridge (`window.orion.*`), which
-  exercises real IPC into the main process.
-- `Page.captureScreenshot` for PNG evidence.
-- Simulate clicks with `document.querySelector(...).click()`; the app's global
-  Escape/outside-click handlers respond to synthetic `KeyboardEvent`s.
+- `Runtime.evaluate` with `{ awaitPromise: true, returnByValue: true }` runs JS in the renderer — including the preload bridge (`window.orion.*`), which exercises real IPC into the main process. Wrap each eval in an IIFE `(() => { ... })()` so `const` declarations don't collide across calls.
+- `Page.captureScreenshot` captures PNG evidence.
+- Simulate clicks with `document.querySelector(...).click()`; global Escape/outside-click handlers respond to synthetic `KeyboardEvent`s.
+- To stub main-process IPC handlers (since `window.orion` is frozen by `contextBridge`), launch with `--inspect=<inspect-port>` and attach to the main process to swap `ipcMain` handlers during the test.
+
+## Clean up safely
+
+- **Never touch the user's running production app.** Do not run `pgrep Orion` / broad `pkill`.
+- **macOS `pkill` option order:** never place options after the pattern (BSD `pkill` treats trailing flags as extra patterns and can kill unrelated apps).
+- Stopping the `electron-forge` process alone leaves the Electron main process running and holding the profile's single-instance lock and CDP port. Call `Browser.close` over CDP (or find the exact PID via `pgrep -lf "remote-debugging-port=9334"`) and stop those specific PIDs with `kill <pid>`.
+- On macOS, launching a dev build calls `setAsDefaultProtocolClient('orion')`, which can steal `orion://` links from the installed app; restore the default handler afterward if you launched a dev build on a desktop machine with the production app installed.
 
 ## Gotchas
 
-- The user usually has the production `/Applications/Orion.app` running —
-  `pgrep Orion` matches it. Kill only by the debugging-port pattern:
-  `pkill -f "remote-debugging-port=9222"`.
-- Main-process changes are NOT hot-reloaded reliably; restart forge.
-- `osascript` Apple-events checks (e.g. asking Finder for window names) hang
-  on TCC permission prompts in non-interactive sessions — don't use them.
-- Error surfaces in the renderer use sonner toasts:
-  `document.querySelectorAll('[data-sonner-toast]')`.
-- React renders asynchronously: DOM queried right after a synthetic `.click()`
-  inside the SAME `Runtime.evaluate` is stale. Split into separate evaluate
-  calls with a ~200ms sleep between the click and the DOM assertion.
-- React controlled inputs ignore direct `.value =` writes — use the native
-  setter, then dispatch an input event:
-  `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, v);
-  input.dispatchEvent(new Event('input', { bubbles: true }))`.
-- To stage app state that's hard to reach through the UI (e.g. a thread with a
-  linked board task), edit the persisted zustand store via the preload bridge:
-  `const d = JSON.parse(await window.orion.loadStore())`, mutate
-  `d.state.threads` etc., `await window.orion.saveStore(JSON.stringify(d))`,
-  then `location.reload()` so the store rehydrates. Dev builds use a separate
-  `Orion (dev)` userData profile, so this never touches the real app's store.
-  Remove staged rows the same way when done.
+- Main-process changes are not hot-reloaded reliably; restart `electron-forge`.
+- Signed out, local project bots may invoke the machine's local CLI if you send a message — inspect UI state without sending live bot prompts unless intended.
+- `osascript` Apple-events queries can hang on macOS TCC prompts in non-interactive sessions — avoid them.
+- Error toasts use sonner: `document.querySelectorAll('[data-sonner-toast]')`.
+- React renders asynchronously: DOM queried immediately after `.click()` inside the same `Runtime.evaluate` is stale — split into separate calls with a short (~200ms) pause.
+- React controlled inputs ignore direct `.value =` writes — use the native prototype setter and dispatch an `input` event:
+  ```js
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  ```
+- To stage hard-to-reach app state, either seed `/tmp/<profile>/orion-store.json` before launch, or update via `window.orion.loadStore()` / `window.orion.saveStore(...)` + `location.reload()`.
