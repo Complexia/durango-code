@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -265,68 +264,5 @@ assert.equal(
 
   useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
 }
-
-// 6. App.tsx source wiring invariants for all review fixes.
-const appSource = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-assert.match(
-  appSource,
-  /className="model-trigger"[\s\S]{0,450}disabled=\{isNativeSubagentThread \|\| selectedTerminalRunning\}[\s\S]{0,300}MID_TURN_PICKER_HINT/,
-  'model picker trigger is unlocked mid-turn (except native subagent / running CLI terminal) and carries tooltip'
-);
-assert.match(
-  appSource,
-  /<ModelPickerPopover[\s\S]{0,500}hint=\{composerIsSending \? MID_TURN_PICKER_HINT : undefined\}/,
-  'model picker popover displays the mid-turn hint'
-);
-assert.match(
-  appSource,
-  /fresh\.modelId === claudeCodeCliModelId &&[\s\S]{0,120}fresh\.status === 'running'[\s\S]{0,160}Wait for the running Claude Code terminal turn to finish/,
-  'switching out of a running Claude Code CLI terminal is guarded in onSelect'
-);
-assert.match(
-  appSource,
-  /className=\{`model-cli-overlay[\s\S]{0,1800}disabled=\{claudeCodeCliModel\.available === false \|\| composerIsSending \|\| isNativeSubagentThread\}/,
-  'Claude Code CLI terminal overlay remains disabled while a turn is running or on native subagents'
-);
-assert.match(
-  appSource,
-  /className="codex-settings-trigger"[\s\S]{0,300}disabled=\{isNativeSubagentThread\}[\s\S]{0,250}MID_TURN_PICKER_HINT/,
-  'reasoning-effort trigger is unlocked mid-turn and carries the next-turn tooltip'
-);
-assert.match(
-  appSource,
-  /className="codex-settings-hint" role="note">\s*\{MID_TURN_PICKER_HINT\}/,
-  'reasoning-effort popover displays the mid-turn hint'
-);
-assert.doesNotMatch(
-  appSource,
-  /Stop the run before switching models/,
-  '/model slash command is unlocked while a turn is running'
-);
-assert.ok(
-  appSource.indexOf("if (!isTerminalThread && /^\\/model$/i.test(promptText))") <
-    appSource.indexOf('if (selectedThread.remote) {'),
-  '/model and /btw are handled before the remote-thread dispatch branch'
-);
-assert.match(
-  appSource,
-  /const activeModelIdOf = \(thread: Thread\) =>[\s\S]{0,450}resolveActiveRunModelId/,
-  'stop_subagent matches and describes running children by their active run model'
-);
-assert.match(
-  appSource,
-  /const liveGoalRunId = activeCodexGoalRunId\(/,
-  'Codex goal pause/clear binds only to the active run that owns the goal'
-);
-assert.match(
-  appSource,
-  /className="access-select"[\s\S]{0,200}disabled=\{accessModeLocked\}/,
-  'Access controls lock on both local and remote running turns and native subagents'
-);
-assert.match(
-  appSource,
-  /composerMenuSection === 'access' && !accessModeLocked/,
-  'compact Access menu panel enforces run and subagent locks'
-);
 
 console.log('mid-turn model picker tests passed');

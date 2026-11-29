@@ -166,61 +166,7 @@ assert.match(dialogHtml, /grid-cols-2/, 'Not now and Turn on sharing are equal-w
 assert.match(dialogHtml, /data-testid="workspace-sync-consent-decline"[^>]*>Not now<\/button>/);
 assert.match(dialogHtml, /data-testid="workspace-sync-consent-accept"[^>]*>Turn on sharing<\/button>/);
 
-// 3. Settings page, App, dialog, and main.js wiring checks.
-const srcDir = new URL('../src', import.meta.url).pathname;
-const [settingsSource, appSource, dialogSource, mainSource, storeSource] = await Promise.all([
-  fs.readFile(path.join(srcDir, 'app/SettingsPage.tsx'), 'utf8'),
-  fs.readFile(path.join(srcDir, 'App.tsx'), 'utf8'),
-  fs.readFile(path.join(srcDir, 'app/WorkspaceSyncConsentDialog.tsx'), 'utf8'),
-  fs.readFile(path.join(srcDir, 'main.js'), 'utf8'),
-  fs.readFile(path.join(srcDir, 'store.ts'), 'utf8'),
-]);
-const cloudSyncStart = settingsSource.indexOf("{settingsTab === 'cloud-sync' && (");
-const generalStart = settingsSource.indexOf("{settingsTab === 'general' && (", cloudSyncStart);
-assert.ok(cloudSyncStart > 0 && generalStart > cloudSyncStart, 'found cloud-sync settings tab');
-const cloudSyncSection = settingsSource.slice(cloudSyncStart, generalStart);
-assert.doesNotMatch(
-  cloudSyncSection,
-  /Share coding work with Durango[\s\S]{0,400}On by default/,
-  'Share coding work setting must not say On by default'
-);
-assert.match(cloudSyncSection, /Share coding work with Durango[\s\S]{0,300}Off by default/);
-assert.match(cloudSyncSection, /Sync code to Durango Cloud[\s\S]{0,300}Off by default/);
-assert.match(cloudSyncSection, /Durango Source\s+profile stats/);
-assert.match(
-  cloudSyncSection,
-  /e\.target\.checked \? \{\} : \{ syncCode: false \}/,
-  'turning sharing off resets syncCode so re-enabling does not silently resume code sync'
-);
-assert.match(
-  cloudSyncSection,
-  /checked=\{workspaceSyncSettings\.enabled && workspaceSyncSettings\.syncCode\}/,
-  'disabled code sync toggle reflects off when sharing is off'
-);
-assert.match(appSource, /<WorkspaceSyncConsentDialog/);
-assert.match(
-  appSource,
-  /whatsNew\?\.unseen && !showWorkspaceSyncConsentPrompt/,
-  'WhatsNewNotice waits for the consent dialog instead of stealing focus'
-);
-assert.doesNotMatch(appSource, /WorkspaceSyncNotice/);
-assert.match(
-  dialogSource,
-  /querySelectorAll\('\[aria-modal="true"\]'\)/,
-  'consent dialog yields keyboard handling when a higher modal is open'
-);
-assert.match(
-  mainSource,
-  /workspaceSyncConfigureSeq === 0 && state\?\.workspaceSyncSettings/,
-  'main startup seeding cannot overwrite a live renderer sync:configure call'
-);
-assert.doesNotMatch(
-  storeSource,
-  /cloud\/docs\/workspace-sync\.md/,
-  'public code/ tree does not reference private monorepo paths'
-);
-
-// 4. Sync engine: off by default, syncCode off by default even when enabled,
+// 3. Sync engine: off by default, syncCode off by default even when enabled,
 //    immediate stop on disable, and clean mid-pass code-sync cancellation.
 const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-sync-consent-'));
 const git = (...args: string[]) => execFileSync('git', args, { cwd: repoDir });

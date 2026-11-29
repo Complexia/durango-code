@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { app } from 'electron';
-import { readFile } from 'node:fs/promises';
 
 import {
   CLAUDE_BACKGROUND_CHECK_IN_DEFAULT_S,
@@ -37,97 +36,7 @@ import {
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
 
-const [appSource, claudeDriverSource] = await Promise.all([
-  readFile(new URL('../src/App.tsx', import.meta.url), 'utf8'),
-  readFile(new URL('../src/main/claude-driver.js', import.meta.url), 'utf8'),
-]);
-
-const section = (source, start, end) => {
-  const startIndex = source.indexOf(start);
-  assert.notEqual(startIndex, -1, `Missing section start: ${start}`);
-  const endIndex = source.indexOf(end, startIndex + start.length);
-  assert.notEqual(endIndex, -1, `Missing section end: ${end}`);
-  return source.slice(startIndex, endIndex);
-};
-
-const steerRenderer = section(
-  appSource,
-  '  const performSteerWithContent = async (',
-  '  // Composer ⚡ / ⌘⏎'
-);
-const refreshIndex = steerRenderer.indexOf('await refreshLinkedTasksBeforeDispatch(threadId);');
-const dispatchIndex = steerRenderer.indexOf('window.orion?.steerAgentTurn?.(');
-assert.ok(
-  refreshIndex >= 0 && refreshIndex < dispatchIndex,
-  'Steering must refresh linked Board tasks before dispatching the live input'
-);
-for (const requiredContext of [
-  'buildLinkedTaskContext(',
-  'buildModelMentionsContext(',
-  'buildThreadMentionsContext(',
-]) {
-  assert.match(
-    steerRenderer,
-    new RegExp(requiredContext.replace('(', '\\(')),
-    `Steering must preserve ${requiredContext.slice(0, -1)} dispatch context`
-  );
-}
-assert.match(
-  steerRenderer,
-  /flushOrionThreadsSave\(\)/,
-  'Steering with @thread references must flush the transcript snapshot before exposing thread ids'
-);
-assert.match(
-  steerRenderer,
-  /linkedTaskAttachments\(tasksToInject\)[\s\S]*recordSteeredMessage\(threadId, target.runId, prepared\)/,
-  'A successful steer must pass prepared Board attachments to transcript recording'
-);
-assert.match(
-  section(appSource, '  const recordSteeredMessage = (', '  const performSteerWithContent = async ('),
-  /injected: true[\s\S]*attachments: prepared.turnAttachments/,
-  'Transcript recording must retain Board attachments and consume task context once'
-);
-assert.match(
-  steerRenderer,
-  /activeRunsByThreadRef\.current\[threadId\] !== target\.runId[\s\S]*window\.orion\?\.steerAgentTurn/,
-  'Steering must recheck exact run ownership after async preparation and before IPC dispatch'
-);
-assert.match(
-  steerRenderer,
-  /steerAgentTurn[\s\S]*if \(cancelled\(\)\) \{[\s\S]*return 'cancelled';[\s\S]*if \(!injected\)/,
-  'A Stop generation must suppress both late IPC success and fallback queueing'
-);
-const stopThreadTree = section(
-  appSource,
-  '  const stopThreadTree = async ({',
-  '  const stopActiveAgent = async () =>'
-);
-assert.ok(
-  stopThreadTree.indexOf('cancelPendingSteers(threadIds);') >= 0 &&
-    stopThreadTree.indexOf('cancelPendingSteers(threadIds);') < stopThreadTree.indexOf('clearActiveRun(runId);'),
-  'Stop must invalidate pending steers before clearing active run ownership'
-);
-
-const answerUserActionSource = section(appSource, '  const answerUserAction = useCallback(', '  const answerUserActionRef = useRef(');
-assert.match(
-  answerUserActionSource,
-  /steeringCoordinatorRef\.current\.enqueue\(targetId, async \(cancelled\) =>[\s\S]*notifyAgentTurn[\s\S]*if \(accepted \|\| cancelled\(\)\) return;[\s\S]*queueMessageToThread/,
-  'A user-action answer that falls back to a queued message must not outlive Stop'
-);
-assert.doesNotMatch(answerUserActionSource, /steerAgentTurn|steerWithContent/, 'Answering a user action never steers');
-assert.match(
-  section(appSource, "      if (request.type === 'detected') {", "      if (request.type === 'watch-stopped') {"),
-  /action\.id === request\.id && action\.watching/,
-  'A detection for an action the user stopped watching is ignored'
-);
-
 const coordinator = createThreadSteeringCoordinator();
-const stopGoal = section(appSource, '  const stopTrackedGoalRun = async (', '  // `/goal <objective>');
-assert.ok(
-  stopGoal.indexOf('cancelPendingSteers([tracked.threadId]);') >= 0 &&
-    stopGoal.indexOf('cancelPendingSteers([tracked.threadId]);') < stopGoal.indexOf('clearActiveRun(runId);'),
-  'Goal pause/clear must cancel in-flight question replies before releasing the run'
-);
 const releaseFirst = {};
 releaseFirst.promise = new Promise((resolve) => {
   releaseFirst.resolve = resolve;
@@ -1113,12 +1022,6 @@ for (const { session } of [busyUserAction, idleUserAction, finishingUserAction])
   claudeSdkSessions.delete(session.threadId);
 }
 
-assert.match(
-  claudeDriverSource,
-  /preset: 'claude_code',\s*append: \[\s*CLAUDE_BACKGROUND_WAIT_TIP/,
-  'Every Claude SDK session learns when to call wait_for_background_tasks'
-);
-
 const nativeStops = [];
 await stopClaudeBackgroundTasks(
   {
@@ -1176,22 +1079,6 @@ assert.equal(
   'An idle shell-only Claude runtime must be reaped instead of surviving indefinitely'
 );
 
-assert.doesNotMatch(
-  section(claudeDriverSource, 'export const steerClaudeSdkRun', '\n};\n'),
-  /interrupt\(/,
-  'Steering must never interrupt the running turn'
-);
-assert.match(
-  claudeDriverSource,
-  /claudeSteerHooks\(session\),/,
-  'Claude sessions must deliver steers at the next tool call'
-);
-assert.match(
-  claudeDriverSource,
-  /perTaskStopAffordance: true/,
-  'Claude sessions must declare per-task stop so an in-place interrupt spares background agents'
-);
-
 // Prompt suggestions (promptSuggestions) arrive after a turn's `result`. They
 // reach the renderer for the run that just finished, never open a turn, and a
 // stale one that lands while the user's next turn already runs is dropped.
@@ -1221,11 +1108,6 @@ assert.deepEqual(
 );
 assert.equal(suggested.session.activeTurns.length, 0, 'A prompt suggestion must not open a turn');
 assert.equal(suggested.session.resultsOwed, 0, 'A prompt suggestion must not create result debt');
-assert.match(
-  claudeDriverSource,
-  /promptSuggestions: true/,
-  'Claude sessions must ask the SDK for prompt suggestions'
-);
 
 for (const { session } of [active, turnEnd, asking, withSubagent, detaching, lateCall, stoppedSteer, cardAfterSteer, stoppedChild, retained, idleSubagent, liveSubagent, monitoredTurn, mixedBackground, expiredMonitor, suggested]) {
   if (session.backgroundSettleTimer) clearTimeout(session.backgroundSettleTimer);

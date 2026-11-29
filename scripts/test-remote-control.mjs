@@ -32,7 +32,8 @@ if (
     role === 'outbound-disable-race' ||
     role === 'established-disable-race' ||
     role === 'pairing-disable-race' ||
-    role === 'pairing-retry-race'
+    role === 'pairing-retry-race' ||
+    role === 'firewall-and-identity'
 ) {
   const { register } = await import('node:module');
   register('./remote-control-loader.mjs', import.meta.url);
@@ -238,6 +239,105 @@ if (
       });
     } finally {
       fsPromises.rename = originalRename;
+    }
+    process.exit(0);
+  }
+
+  if (role === 'firewall-and-identity') {
+    // 1. Linux ufw rule check (ufwBlocksPort).
+    const enabled = 'ENABLED=yes\nLOGLEVEL=low\n';
+    const dropDefaults = 'DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n';
+    const omarchyRules = [
+      '### tuple ### allow udp 53317 0.0.0.0/0 any 0.0.0.0/0 in',
+      '-A ufw-user-input -p udp --dport 53317 -j ACCEPT',
+      '### tuple ### allow tcp 53317 0.0.0.0/0 any 0.0.0.0/0 in',
+      '-A ufw-user-input -p tcp --dport 53317 -j ACCEPT',
+      '### tuple ### allow udp 53 172.17.0.1 any 172.16.0.0/12 in comment=616c6c6f772d646f636b65722d646e73',
+    ].join('\n');
+    assert.equal(engine.ufwBlocksPort({ conf: enabled, rules: omarchyRules, defaults: dropDefaults }, 47615), true, 'Omarchy defaults drop the port');
+    assert.equal(engine.ufwBlocksPort({ conf: 'ENABLED=no\n', rules: omarchyRules, defaults: dropDefaults }, 47615), false, 'ufw off');
+    assert.equal(
+      engine.ufwBlocksPort({ conf: enabled, rules: omarchyRules, defaults: 'DEFAULT_INPUT_POLICY="ACCEPT"\n' }, 47615),
+      false,
+      'incoming accepted by default'
+    );
+    const allowRule = (tuple) => `${omarchyRules}\n### tuple ### ${tuple}\n`;
+    for (const tuple of [
+      'allow tcp 47615 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow any 47615 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow tcp 47000:48000 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow tcp 22,47615 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow any any 0.0.0.0/0 any 192.168.1.0/24 in',
+    ]) {
+      assert.equal(engine.ufwBlocksPort({ conf: enabled, rules: allowRule(tuple), defaults: dropDefaults }, 47615), false, tuple);
+    }
+    for (const tuple of [
+      'deny tcp 47615 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow udp 47615 0.0.0.0/0 any 0.0.0.0/0 in',
+      'allow tcp 47615 0.0.0.0/0 any 0.0.0.0/0 out',
+    ]) {
+      assert.equal(engine.ufwBlocksPort({ conf: enabled, rules: allowRule(tuple), defaults: dropDefaults }, 47615), true, tuple);
+    }
+
+    // 2. Identity cutover: migrateRemoteControlUserId keeps stored pairings across Clerk id change.
+    const userData = process.env.ORION_TEST_USERDATA;
+    fs.mkdirSync(userData, { recursive: true });
+    const stateFile = path.join(userData, 'orion-remote-control.json');
+    const makeSecret = () => ({ encrypted: false, value: crypto.randomBytes(32).toString('base64') });
+    fs.writeFileSync(
+      stateFile,
+      `${JSON.stringify({
+        version: 1,
+        machineId: 'identity-host',
+        machineName: 'Identity host',
+        hostDevices: [
+          { id: 'controller-old', name: 'Laptop', userId: 'user_old', secret: makeSecret(), pairedAt: null, lastSeenAt: null },
+          { id: 'controller-other', name: 'Other', userId: 'user_other', secret: makeSecret(), pairedAt: null, lastSeenAt: null },
+        ],
+        remoteMachines: [
+          { id: 'machine-old', name: 'Desktop', host: null, port: null, relay: true, userId: 'user_old', secret: makeSecret(), pairedAt: null },
+          { id: 'machine-lan', name: 'Studio', host: '10.0.0.2', port: 47615, relay: false, userId: 'user_old', secret: makeSecret(), pairedAt: null },
+        ],
+      }, null, 2)}\n`
+    );
+    const before = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const readState = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    let session = { token: 'desktop-session', user: { id: 'user_new' }, expiresAt: null };
+    try {
+      const deferred = await engine.migrateRemoteControlUserId({ fromUserId: 'user_old', toUserId: 'user_new' });
+      assert.equal(deferred.deferred, true);
+      await engine.initRemoteControl({ readSession: async () => session, readStoreState: async () => null, broadcast: () => {} });
+      await engine.waitForRemoteControlPersistence();
+      let state = readState();
+      assert.deepEqual(state.hostDevices.map((d) => [d.id, d.userId]), [
+        ['controller-old', 'user_new'],
+        ['controller-other', 'user_other'],
+      ]);
+      assert.deepEqual(state.remoteMachines.map((m) => [m.id, m.userId]), [
+        ['machine-old', 'user_new'],
+        ['machine-lan', 'user_new'],
+      ]);
+      assert.equal(state.machineId, 'identity-host');
+      assert.deepEqual(state.hostDevices.map((d) => d.secret), before.hostDevices.map((d) => d.secret));
+      assert.deepEqual(state.remoteMachines.map((m) => m.secret), before.remoteMachines.map((m) => m.secret));
+      assert.equal(state.remoteMachines[1].host, '10.0.0.2');
+      assert.equal(engine.getRemoteControlState().machines.length, 2);
+
+      session = { ...session, user: { id: 'user_newer' } };
+      const live = await engine.migrateRemoteControlUserId({ fromUserId: 'user_new', toUserId: 'user_newer' });
+      assert.equal(live.migrated, 3);
+      state = readState();
+      assert.equal(state.hostDevices.filter((d) => d.userId === 'user_newer').length, 1);
+      assert.equal(state.remoteMachines.filter((m) => m.userId === 'user_newer').length, 2);
+      assert.equal(state.hostDevices.find((d) => d.id === 'controller-other').userId, 'user_other');
+
+      assert.equal((await engine.migrateRemoteControlUserId({ fromUserId: 'x', toUserId: 'x' })).migrated, 0);
+      assert.equal((await engine.migrateRemoteControlUserId({ fromUserId: null, toUserId: 'x' })).migrated, 0);
+      assert.equal((await engine.migrateRemoteControlUserId({ fromUserId: 'nobody', toUserId: 'x' })).migrated, 0);
+      assert.deepEqual(readState(), state);
+      send({ kind: 'firewallAndIdentityOk' });
+    } finally {
+      engine.shutdownRemoteControl();
     }
     process.exit(0);
   }
@@ -1261,6 +1361,13 @@ if (
     assert.equal(result.state.host.listening, false);
     assert.equal(result.state.host.enabled, true, 'settings remain enabled while lifecycle is terminal');
     console.log('ok  shutdown prevents awaited reconciliation from reopening the listener');
+  }
+
+  // Linux ufw rule parsing and identity-cutover pairing migration.
+  {
+    const child = spawnRole('firewall-and-identity');
+    await child.waitFor('firewallAndIdentityOk');
+    console.log('ok  ufw check and remote-control identity migration passed');
   }
 
   // Remote authorization must end at the persisted account-session expiry,

@@ -27,6 +27,11 @@ const {
   workStartedAt,
 } = await import('../src/app/threadLists');
 const { projectMonogram } = await import('../src/app/ProjectBadge');
+const {
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampSidebarWidth,
+} = await import('../src/app/sidebarResize');
 const { summarizeThreadMessages } = await import('../src/thread-shell.js');
 
 const store = useOrionStore.getState;
@@ -354,5 +359,27 @@ assert.equal(projectMonogram('durango'), 'DO');
 assert.equal(projectMonogram('futuremail'), 'FL');
 assert.equal(projectMonogram('rnr-unicorns-next'), 'RN');
 assert.equal(projectMonogram('app2'), 'A2');
+
+// Sidebar drag-resize clamping.
+assert.equal(
+  clampSidebarWidth(400, 1200),
+  400,
+  'the Code explorer should accept an editor-safe drag width'
+);
+assert.equal(
+  clampSidebarWidth(100, 1200),
+  SIDEBAR_MIN_WIDTH,
+  'the Code explorer must retain its usable minimum width'
+);
+assert.equal(
+  clampSidebarWidth(900, 1200),
+  SIDEBAR_MAX_WIDTH,
+  'the Code explorer must stop at its normal editor-style maximum width'
+);
+assert.equal(
+  clampSidebarWidth(600, 700),
+  380,
+  'the Code explorer must leave a usable editor area in a narrow window'
+);
 
 console.log('sidebar v2 tests passed');

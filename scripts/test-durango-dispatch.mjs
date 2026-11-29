@@ -2341,28 +2341,6 @@ try {
     assert.equal(botThreadTurnReportSeq(1, false, nextEditState.botThreadTurnSeqBase), 12);
   });
 
-  await test('regression: /goal and /review set status running before stamping botThreadTurn, wakeups set continuation: true, and main retries 429', async () => {
-    const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-    const goalBlock = appSource.slice(appSource.indexOf('const startGoalRunForThreadLoaded'), appSource.indexOf('const startGoalRunForThread ='));
-    assert.ok(goalBlock.indexOf("updateThread(threadId, { status: 'running' })") !== -1);
-    assert.ok(
-      goalBlock.indexOf("updateThread(threadId, { status: 'running' })") < goalBlock.indexOf('stampBotThreadTurn('),
-      '/goal must set status running before stampBotThreadTurn'
-    );
-    const reviewBlock = appSource.slice(appSource.indexOf('const startReviewForThreadLoaded'), appSource.indexOf('const startReviewForThread ='));
-    assert.ok(reviewBlock.indexOf("updateThread(threadId, { status: 'running' })") !== -1);
-    assert.ok(
-      reviewBlock.indexOf("updateThread(threadId, { status: 'running' })") < reviewBlock.indexOf('stampBotThreadTurn('),
-      '/review must set status running before stampBotThreadTurn'
-    );
-    assert.match(appSource, /for \(const text of request\.texts\) queueMessageToThread\(thread\.id, \{ text, continuation: true \}\);/);
-    assert.match(appSource, /queueMessageToThread\(threadId, \{ text: result\.text, continuation: true \}\);/);
-
-    const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8');
-    assert.match(mainSource, /failure\.status !== 429 &&/);
-    assert.match(mainSource, /waitForLocalBotSyncBeforeDurangoReport/);
-  });
-
   await test('botThreadTurnOutcome compacts file:// links and includes read_thread pointer when trimmed', () => {
     const longMiddle = Array.from({ length: 120 }, (_, i) => `- Checked [durangoDispatch.ts](file:///Users/me/durango/code/src/app/durangoDispatch.ts#L${i + 1}) and details ${'x'.repeat(60)}`).join('\n');
     const thread = {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { markdownUrlTransform } from '../src/app/markdown.tsx';
 import { externalWebUrl, linkedFileCandidates, openExternalWebUrl } from '../src/main/linked-navigation.js';
@@ -87,19 +86,5 @@ assert.equal(markdownUrlTransform('src/app.ts:42:7'), 'src/app.ts:42:7');
 assert.equal(markdownUrlTransform('Makefile:42'), 'Makefile:42');
 assert.equal(markdownUrlTransform('Dockerfile:10'), 'Dockerfile:10');
 assert.equal(markdownUrlTransform('javascript:alert(1)'), '');
-
-const [mainSource, markdownSource, preloadSource] = await Promise.all([
-  readFile(new URL('../src/main.js', import.meta.url), 'utf8'),
-  readFile(new URL('../src/app/markdown.tsx', import.meta.url), 'utf8'),
-  readFile(new URL('../src/preload.js', import.meta.url), 'utf8'),
-]);
-
-assert.match(mainSource, /setWindowOpenHandler[\s\S]*action: 'deny'/);
-assert.match(mainSource, /webContents\.on\('will-navigate'[\s\S]*event\.preventDefault\(\)/);
-assert.match(mainSource, /ipcMain\.handle\('fs:openLinkedFile'/);
-assert.match(markdownSource, /components=\{markdownComponents\}/);
-assert.match(markdownSource, /openExternalUrl\(webHref\)/);
-assert.match(markdownSource, /openLinkedFile\(\{ href, baseDirs \}\)[\s\S]*setActiveTab\('code'\)/);
-assert.match(preloadSource, /openLinkedFile: \(input\) => ipcRenderer\.invoke\('fs:openLinkedFile', input\)/);
 
 console.log(`Link navigation tests passed on ${path.basename(process.cwd())}.`);

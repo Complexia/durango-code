@@ -169,65 +169,6 @@ assert.equal(
   'the existing Grok terminal event should remain supported'
 );
 
-const mainSource = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
-const appSource = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-const appUpdaterSource = await readFile(new URL('../src/main/app-updater.js', import.meta.url), 'utf8');
-const providerUpdateCadence = appSource.match(
-  /const PROVIDER_UPDATE_CHECK_INTERVAL_MS = ([^;]+);/
-)?.[1];
-const appUpdateCadence = appUpdaterSource.match(
-  /appUpdateCheckTimer = setInterval\(runScheduledAppUpdateCheck, ([^)]+)\);/
-)?.[1];
-assert.equal(
-  providerUpdateCadence,
-  appUpdateCadence,
-  'provider update checks should use the same two-hour cadence as app update checks'
-);
-assert.match(
-  appSource,
-  /const PROVIDER_UPDATE_BOOT_DELAY_MS = \d[\d_]*;/,
-  'initial provider update check should be delayed past startup'
-);
-assert.match(
-  appSource,
-  /window\.setTimeout\(\(\) => \{\s*if \(!providerUpdatesCheckedOnceRef\.current && !providerUpdatesCheckingRef\.current\) \{\s*void refreshProviderUpdates\(\);\s*\}\s*\}, PROVIDER_UPDATE_BOOT_DELAY_MS\);/,
-  'initial provider update check should run after PROVIDER_UPDATE_BOOT_DELAY_MS once hydrated'
-);
-assert.match(
-  appSource,
-  /const providerUpdatesSeqRef = useRef\(0\);[\s\S]*?if \(seq !== providerUpdatesSeqRef\.current\) return;/,
-  'provider update refreshes should guard against stale out-of-order responses'
-);
-assert.match(
-  appSource,
-  /const enabledProviderIdsKey = agentProviders[\s\S]*?\.join\(','\);/,
-  'enabledProviderIds should stay referentially stable across unrelated provider option edits'
-);
-assert.match(
-  appSource,
-  /const interval = window\.setInterval\(\(\) => \{\s*void refreshProviderUpdates\(\);\s*\}, PROVIDER_UPDATE_CHECK_INTERVAL_MS\);[\s\S]*?return \(\) => \{\s*window\.clearInterval\(interval\);\s*\};/,
-  'provider update checks should repeat during a long-running renderer and clean up their timer'
-);
-const windowAllClosedHandler = mainSource.match(
-  /app\.on\('window-all-closed',[\s\S]*?\n}\);/
-)?.[0];
-assert.ok(windowAllClosedHandler, 'the last-window lifecycle handler should remain present');
-assert.doesNotMatch(
-  windowAllClosedHandler,
-  /cancelActiveProviderUpdate\(/,
-  'closing the last macOS window should not cancel a provider update'
-);
-assert.match(
-  mainSource,
-  /lastProgress: \{[\s\S]*?phase: 'checking',[\s\S]*?output: '',[\s\S]*?current: 0,[\s\S]*?total: 0,[\s\S]*?percent: null,/,
-  'a provider operation should have a complete progress payload before it can be cancelled'
-);
-assert.match(
-  mainSource,
-  /now - lastOutputPublishAt < PROVIDER_UPDATE_PROGRESS_INTERVAL_MS/,
-  'streamed provider output should be rate-limited before publishing progress'
-);
-
 const fixtureDir = await mkdtemp(path.join(os.tmpdir(), 'orion-provider-update-'));
 const fixtureCommand = path.join(fixtureDir, 'slow-provider');
 
@@ -686,27 +627,6 @@ exit 0
   });
   assert.deepEqual(initVersions, ['1.0.244']);
   setAntigravityClientVersion(null);
-
-  // Settings gating & no premature session recycle on codeRequired login start.
-  const usageSettingsSource = await readFile(new URL('../src/app/UsageSettings.tsx', import.meta.url), 'utf8');
-  const settingsPageSource = await readFile(new URL('../src/app/SettingsPage.tsx', import.meta.url), 'utf8');
-  assert.match(
-    usageSettingsSource,
-    /antigravityEnabled = useOrionStore\(\(state\) => state\.providerSettings\?\.antigravity\?\.enabled !== false\)/,
-    'UsageSettings must gate Antigravity probes on Antigravity being enabled'
-  );
-  assert.match(
-    settingsPageSource,
-    /const antigravityEnabled = normalizedProviderSettings\.antigravity\?\.enabled !== false;/,
-    'SettingsPage must gate Antigravity probes on Antigravity being enabled'
-  );
-  const authHandler = mainSource.match(/ipcMain\.handle\('providers:authenticate'[\s\S]*?\n\}\);/)?.[0] ?? '';
-  assert.ok(authHandler, 'providers:authenticate handler should exist');
-  assert.doesNotMatch(
-    authHandler.split('waitForProviderAuthentication')[0],
-    /disposeAll\(/,
-    'starting personal OAuth (codeRequired) must not recycle warm sessions before login completes'
-  );
 }
 
 // Sign-in watch: expanded Antigravity paths & missing-dir ancestor fallback

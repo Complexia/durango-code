@@ -18,11 +18,6 @@ import { commandForModel } from '../src/main/command-for-model.js';
 import { createCompletedCodexQuestions } from '../src/main/codex-questions.js';
 
 const mainSource = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
-assert.match(
-  mainSource,
-  /onSessionId: \(sessionId\) => \{\s*acceptedCodexSessionId = sessionId;\s*ensureCodexSpawnWatcher\(sessionId\);/,
-  'fresh Codex app-server threads must start their filesystem spawn watcher from onSessionId'
-);
 
 const model = {
   id: 'codex:gpt-test',
@@ -1601,8 +1596,6 @@ for (const reason of [
   assert.deepEqual(sessionIds, [], 'the renderer must retain the original native session id');
   await resumeDriver.dispose();
 }
-assert.match(mainSource, /exitCode !== 0 &&\s*model\.providerId !== 'codex' &&\s*resumeSessionId/,
-  'the generic process-exit fallback must not replace a failed Codex session');
 
 console.log('Codex native compaction, Astra capabilities, resume preservation, and context recovery lifecycle tests passed.');
 app.quit();

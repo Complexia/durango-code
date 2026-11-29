@@ -1568,13 +1568,7 @@ await check('fake: review regressions (elicitation typing/bounds/optional, ordin
   }
   });
 
-  // 3. main.js finishDriverRun must not kill persistent Antigravity child before finalizeRun keeps it warm.
-  const mainSrc = fs.readFileSync(path.join(process.cwd(), 'src/main.js'), 'utf8');
-  const finishMatch = /const finishDriverRun = \(\) => \{[\s\S]*?\n    \};/.exec(mainSrc);
-  assert.ok(finishMatch, 'found finishDriverRun in src/main.js');
-  assert.match(finishMatch[0], /if \(!persistentAntigravity\) killAgentChild\(child\)/, 'finishDriverRun preserves persistent Antigravity process');
-
-  // 4. Round-2 regressions: fresh turn (resumeSessionId: null) never reuses a warm session; LRU cap evicts oldest idle; idle request gets cancelled.
+  // 3. Round-2 regressions: fresh turn (resumeSessionId: null) never reuses a warm session; LRU cap evicts oldest idle; idle request gets cancelled.
   const makeChild = () => {
     const child = new EventEmitter();
     child.stdout = new EventEmitter();

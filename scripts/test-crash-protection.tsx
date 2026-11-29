@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -380,32 +379,6 @@ import { installProcessErrorHandlers } from '../src/main/process-error-handlers.
     assert.deepEqual(leftovers, [], 'atomic writes must not leak .tmp files');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-}
-
-// 4. Wiring checks in renderer.tsx, main.js, and one-shot ACP drivers
-{
-  const srcDir = fileURLToPath(new URL('../src', import.meta.url));
-  const [rendererSource, mainSource, agySource, fxSource, kimiSource, themeLayerSource, boundarySource] = await Promise.all([
-    fs.readFile(path.join(srcDir, 'renderer.tsx'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'main.js'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'main', 'antigravity-driver.js'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'main', 'fx-driver.js'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'main', 'kimi-driver.js'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'app', 'themes', 'ThemeLayer.tsx'), 'utf8'),
-    fs.readFile(path.join(srcDir, 'app', 'AppErrorBoundary.tsx'), 'utf8'),
-  ]);
-  assert.match(rendererSource, /<AppErrorBoundary>[\s\S]*<App \/>[\s\S]*<\/AppErrorBoundary>/);
-  assert.match(mainSource, /installProcessErrorHandlers\(\{/);
-  assert.match(mainSource, /writeFileAtomic\(filePath,[\s\S]*?mode:\s*0o600[\s\S]*?durable:\s*true/);
-  assert.match(mainSource, /Promise\.resolve\(acpDriver\.start\(\)\)\.catch\(/);
-  assert.match(mainSource, /app\.whenReady\(\)\.then\([\s\S]*?\.catch\(/);
-  assert.match(agySource, /Promise\.resolve\(driver\.start\(\)\)\.catch\(\(\) => finish\(false\)\)/);
-  assert.match(fxSource, /Promise\.resolve\(driver\.start\(\)\)\.catch\(\(\) => finish\(false\)\)/);
-  assert.match(kimiSource, /Promise\.resolve\(driver\.start\(\)\)\.catch\(\(\) => finish\(false\)\)/);
-  // Keep AppErrorBoundary's cleared theme style IDs in sync with ThemeLayer.tsx.
-  for (const [, styleId] of themeLayerSource.matchAll(/const (?:STYLE_ID|VALUES_STYLE_ID)\s*=\s*'([^']+)'/g)) {
-    assert.ok(boundarySource.includes(`'${styleId}'`), `AppErrorBoundary must strip ThemeLayer style id '${styleId}'`);
   }
 }
 

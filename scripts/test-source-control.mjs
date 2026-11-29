@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -403,49 +404,52 @@ try {
   assert.equal(git(orionBare, 'rev-parse', 'refs/heads/main'), git(pushRepo, 'rev-parse', 'HEAD'));
   console.log('ok  a mirror failure returns a warning after the Orion push succeeds');
 
-  const [mainSource, preloadSource, appSource, cloudSyncSource] = await Promise.all([
-    fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8'),
-    fs.readFile(new URL('../src/preload.js', import.meta.url), 'utf8'),
-    fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8'),
-    fs.readFile(new URL('../src/cloud-sync.js', import.meta.url), 'utf8'),
-  ]);
-  assert.match(mainSource, /git:changeSourceControlToOrion/);
-  assert.match(mainSource, /pushBranchToSourceControl/);
-  assert.match(mainSource, /githubOwner: state\.origin\.owner/);
-  assert.match(mainSource, /githubName: state\.origin\.repo/);
-  assert.match(mainSource, /resolveGithubMirrorDelivery/);
-  assert.match(mainSource, /verifyOrionGitRemote/);
-  assert.match(mainSource, /!isEquivalentOrionGitRemote\(actual, expected\)/);
-  assert.match(mainSource, /!isEquivalentOrionGitRemote\(pushDestinations\[0\], expected\)/);
-  assert.match(mainSource, /const legacyFallback = error\?\.status === 404 && persistedDelivery !== 'cloud'/);
-  assert.match(mainSource, /args: \['push', '--atomic', cloneUrl, \.\.\.refspecs\]/);
-  assert.match(mainSource, /git:authorizeGithubMirror/);
-  const conversionSource = mainSource.slice(mainSource.indexOf('const convertGithubSourceControl'));
-  assert.match(conversionSource, /\+refs\/heads\/\*:refs\/remotes\/origin\/\*/);
-  assert.match(conversionSource, /\+refs\/tags\/\*:refs\/orion-import\/github-tags\/\*/);
-  assert.match(conversionSource, /planGithubRefImport/);
-  assert.match(conversionSource, /shouldReconcileDefaultBranch/);
-  assert.ok(
-    conversionSource.indexOf("args: ['push', '--atomic', cloneUrl, ...refspecs]") <
-      conversionSource.indexOf("body: { defaultBranch: githubDefaultBranch }"),
-    'default-branch reconciliation must happen after the authoritative branch is imported'
-  );
-  assert.match(conversionSource, /clearGithubImportTagRefs/);
-  assert.ok(
-    conversionSource.indexOf("args: ['push', '--atomic', cloneUrl, ...refspecs]") <
-      conversionSource.indexOf('/github-mirror'),
-    'conversion must seed Orion before configuring the continuous mirror'
-  );
-  assert.match(preloadSource, /changeSourceControlToOrion/);
-  assert.match(preloadSource, /authorizeGithubMirror/);
-  // Navbar entry points are intentionally hidden; retain the underlying IPC
-  // and handlers so moving these actions elsewhere doesn't remove support.
-  assert.match(appSource, /const handleChangeSourceControlToOrion = async/);
-  assert.match(appSource, /window\.orion\.changeSourceControlToOrion\(\{ projectPath: activeWorkingDir \}\)/);
-  assert.match(appSource, /Authorize GitHub/);
-  assert.match(appSource, /handleAuthorizeGithubMirror/);
-  assert.match(cloudSyncSource, /mirror: state\.mirror/);
-  console.log('ok  desktop IPC and retained cloud handlers stay wired');
+  // Exercise real Git's HTTP credential negotiation: Git consults configured
+  // helpers before askpass, so authenticated operations must override stale helpers
+  // while leaving the user's saved helper configuration intact.
+  {
+    const credRepo = path.join(root, 'cred-precedence');
+    await fs.mkdir(credRepo);
+    const freshCred = 'fresh-example';
+    const staleCred = 'stale-example';
+    const requests = [];
+    const server = http.createServer((request, response) => {
+      const password = Buffer.from((request.headers.authorization ?? '').replace(/^Basic /, ''), 'base64')
+        .toString().split(':').slice(1).join(':');
+      if (password) requests.push(password);
+      if (password !== freshCred) {
+        response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Orion test"' });
+        response.end();
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-advertisement' });
+      response.end('001e# service=git-upload-pack\n00000000');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      await execFileAsync('git', ['init', credRepo]);
+      const helper = `!f() { if [ "$1" = get ]; then echo username=orion; echo password=${staleCred}; fi; }; f`;
+      await execFileAsync('git', ['-C', credRepo, 'config', 'credential.helper', helper]);
+      const url = `http://127.0.0.1:${server.address().port}/repo.git`;
+      const result = await runAuthenticatedGit({
+        gitRoot: credRepo,
+        args: ['ls-remote', url],
+        token: freshCred,
+        timeout: 10_000,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      });
+      assert.equal(result.stdout, '');
+      assert.deepEqual(requests, [freshCred]);
+      assert.equal(
+        (await execFileAsync('git', ['-C', credRepo, 'config', 'credential.helper'])).stdout.trim(),
+        helper,
+        'An authenticated operation must leave the user’s saved helper configuration intact.'
+      );
+      console.log('ok  real HTTP Git uses the supplied credential despite a stale configured helper');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
 
   console.log('\nAll source-control tests passed.');
 } finally {

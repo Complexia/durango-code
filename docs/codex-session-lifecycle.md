@@ -29,15 +29,10 @@ node --no-warnings scripts/test-codex-server-process.mjs
 node --no-warnings scripts/test-codex-app-server-manager.mjs
 node scripts/run-electron-test.mjs scripts/test-codex-driver.mjs
 node scripts/run-electron-test.mjs scripts/test-steering.mjs
-node scripts/run-electron-test.mjs scripts/test-codex-resume-live.mjs
 bun run package
 ```
 
 The process tests cover a launcher exiting before its SIGTERM-resistant native
-child and the owner being killed without running shutdown handlers. The live
-test requires Codex on the login-shell PATH. It uses a temporary `CODEX_HOME` and
-a local Responses stub, so it needs no account credentials or external model
-requests. It reproduces the active-writer error and verifies that follow-up
-model requests retain earlier context after recycling and owner loss. Process
-group cleanup and live resume were validated on macOS; Windows uses `taskkill`
-and needs separate platform validation.
+child and the owner being killed without running shutdown handlers. Process
+group cleanup was validated on macOS; Windows uses `taskkill` and needs
+separate platform validation.

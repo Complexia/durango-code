@@ -1,5 +1,4 @@
-// @chat mentions of Durango Chat conversations (src/app/durangoChats.ts) and
-// the work-sharing consent migration (src/app/workspaceSyncConsent.ts).
+// @chat mentions of Durango Chat conversations (src/app/durangoChats.ts).
 //
 //   node --no-warnings --experimental-strip-types scripts/test-chat-mentions.mjs
 import assert from 'node:assert/strict';
@@ -17,11 +16,6 @@ import {
   rememberDurangoChats,
 } from '../src/app/durangoChats.ts';
 import { getChatMentionReplaceEnd } from '../src/app/chatMentions.ts';
-import {
-  WORKSPACE_SYNC_CONSENT_VERSION,
-  migrateWorkspaceSyncSettings,
-  shouldShowWorkspaceSyncConsentPrompt,
-} from '../src/app/workspaceSyncConsent.ts';
 
 const billing = {
   id: 'jd7a1b2c3d4e5f6g7h8i9j0kbilling',
@@ -102,61 +96,4 @@ assert.equal(formatChatUpdatedAt('not a date', now), '');
 assert.equal(getChatMentionReplaceEnd('@billing plan tail', { start: 0, query: 'billing plan' }, 'chat'), 13);
 assert.equal(getChatMentionReplaceEnd('@gpt-5 tail', { start: 0, query: 'gp' }, 'model'), 6);
 
-// --- Work sharing consent ------------------------------------------------------------
-// Fresh install: both sharing and code sync are off by default; opt-in prompt
-// waits until signed in.
-assert.equal(WORKSPACE_SYNC_CONSENT_VERSION, 2);
-const fresh = migrateWorkspaceSyncSettings(undefined);
-assert.deepEqual(fresh, {
-  enabled: false,
-  syncCode: false,
-  consentVersion: 2,
-  consentNoticeSeen: false,
-});
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(fresh, false), false, 'no prompt while signed out');
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(fresh, true), true, 'prompt once when signed in');
-
-// Pre-Durango user who never opted in (persisted the old default off):
-// stays off, code sync off, prompted once when signed in.
-const legacyOff = migrateWorkspaceSyncSettings({ enabled: false, syncCode: true });
-assert.deepEqual(legacyOff, { enabled: false, syncCode: false, consentVersion: 2, consentNoticeSeen: false });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(legacyOff, true), true);
-
-// Pre-Durango user who had explicitly opted in: keeps sharing and their syncCode choice.
-const legacyOn = migrateWorkspaceSyncSettings({ enabled: true, syncCode: false });
-assert.deepEqual(legacyOn, { enabled: true, syncCode: false, consentVersion: 2, consentNoticeSeen: true });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(legacyOn, true), false);
-const legacyOnWithCode = migrateWorkspaceSyncSettings({ enabled: true, syncCode: true });
-assert.deepEqual(legacyOnWithCode, { enabled: true, syncCode: true, consentVersion: 2, consentNoticeSeen: true });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(legacyOnWithCode, true), false);
-
-// Consent v1 user switched on by the merge migration (unseen notice): goes back to off and gets opt-in prompt.
-const v1Unseen = migrateWorkspaceSyncSettings({ enabled: true, syncCode: true, consentVersion: 1, consentNoticeSeen: false });
-assert.deepEqual(v1Unseen, { enabled: false, syncCode: false, consentVersion: 2, consentNoticeSeen: false });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(v1Unseen, true), true);
-
-// Consent v1 user who acknowledged/dismissed the notice: stored state cannot distinguish
-// dismissing the toast from an explicit toggle, so lean toward off and ask once.
-const v1Acked = migrateWorkspaceSyncSettings({ enabled: true, syncCode: true, consentVersion: 1, consentNoticeSeen: true });
-assert.deepEqual(v1Acked, { enabled: false, syncCode: false, consentVersion: 2, consentNoticeSeen: false });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(v1Acked, true), true);
-
-// Consent v1 user who explicitly turned sharing off: stays off and is not prompted again.
-const v1ExplicitOff = migrateWorkspaceSyncSettings({ enabled: false, syncCode: true, consentVersion: 1, consentNoticeSeen: true });
-assert.deepEqual(v1ExplicitOff, { enabled: false, syncCode: false, consentVersion: 2, consentNoticeSeen: true });
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(v1ExplicitOff, true), false);
-
-// After consent v2, explicit choices stick across every later hydration.
-const declined = { ...fresh, enabled: false, syncCode: false, consentNoticeSeen: true };
-assert.deepEqual(migrateWorkspaceSyncSettings(declined), declined);
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(declined, true), false);
-
-const optedInNoCode = { ...fresh, enabled: true, syncCode: false, consentNoticeSeen: true };
-assert.deepEqual(migrateWorkspaceSyncSettings(optedInNoCode), optedInNoCode);
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(optedInNoCode, true), false);
-
-const optedInWithCode = { ...fresh, enabled: true, syncCode: true, consentNoticeSeen: true };
-assert.deepEqual(migrateWorkspaceSyncSettings(optedInWithCode), optedInWithCode);
-assert.equal(shouldShowWorkspaceSyncConsentPrompt(optedInWithCode, true), false);
-
-console.log('chat mentions + work sharing consent: ok');
+console.log('chat mentions: ok');

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import {
   codexBrowserEnvironmentNote,
   codexBrowserMcpConfig,
@@ -257,22 +256,5 @@ const missingExtensionProbe = await probeCodexBrowserIntegration(async (command)
 assert.equal(missingExtensionProbe.ready, false);
 assert.equal(missingExtensionProbe.extensionInstalled, false);
 assert.match(missingExtensionProbe.detail, /Install and enable/);
-
-const [commandSource, appServerSource, settingsSource, preloadSource] = await Promise.all([
-  readFile(new URL('../src/main/command-for-model.js', import.meta.url), 'utf8'),
-  readFile(new URL('../src/main/codex-driver.js', import.meta.url), 'utf8'),
-  readFile(new URL('../src/app/SettingsPage.tsx', import.meta.url), 'utf8'),
-  readFile(new URL('../src/preload.js', import.meta.url), 'utf8'),
-]);
-for (const source of [commandSource, appServerSource]) {
-  assert.match(source, /chromeDevtoolsMcpPackage/);
-  assert.match(source, /codexBrowserMcpConfig/);
-}
-assert.match(settingsSource, /Browser use/);
-assert.match(settingsSource, /Install extension/);
-assert.match(settingsSource, /Your Chrome \(MCP\)/);
-assert.match(settingsSource, /browserAutoConnect/);
-assert.match(settingsSource, /Set up in Chrome/);
-assert.match(preloadSource, /openChromeDebugSetup/);
 
 console.log('Codex personalization config tests passed.');

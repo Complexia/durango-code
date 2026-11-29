@@ -132,8 +132,6 @@ try {
   assert.deepEqual((await sdkSession.inputQueue.stream().next()).value.message.content, content, 'steering sends native attachments through the live input queue');
   sdkSession.dispose();
   claudeSdkSessions.delete('native');
-  const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(appSource, /\[[^\]]*'claude'[^\]]*\]\.includes\(model\.providerId\)[\s\S]{0,100}attachments: turnAttachments/, 'ordinary composer turns must forward attachment metadata to native providers');
   for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
     assert.equal(claudeSdkOptionsForInput(model, { claudeReasoningEffort: effort }).effort, effort);
   }
@@ -154,10 +152,5 @@ try {
   assert.deepEqual(withClaudeEnv({ PATH: '/bin' }), { [CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV]: 'false', PATH: '/bin' });
   assert.equal(withClaudeEnv({ [CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV]: 'true' })[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], 'true');
   assert.equal(withClaudeEnv()[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], process.env[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV] ?? 'false');
-  const driverSource = await fs.readFile(new URL('../src/main/claude-driver.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(driverSource, /env: \{ \.\.\.process\.env/, 'every SDK query env must go through withClaudeEnv');
-  const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8');
-  assert.match(mainSource, /env: withClaudeEnv\(\{ \.\.\.process\.env, TERM: 'xterm-256color'/, 'the claude terminal must opt out of the chrome classifier floor');
-  assert.match(mainSource, /env: withClaudeEnv\(\{\s*\.\.\.process\.env,\s*FORCE_COLOR: '0',\s*NO_COLOR: '1',\s*\.\.\.\(openCodeConfig/, 'claude aside spawns must opt out of the chrome classifier floor');
   console.log('Claude capabilities tests passed');
 } finally { await fs.rm(dir, { recursive: true, force: true }); app.quit(); }

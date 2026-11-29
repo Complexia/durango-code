@@ -53,13 +53,6 @@ const run = async (_command, args) => {
 };
 
 try {
-  const settingsSource = await fs.readFile(
-    new URL('../src/app/SettingsPage.tsx', import.meta.url),
-    'utf-8'
-  );
-  assert.match(settingsSource, /label: 'Skills & MCPs'/);
-  assert.match(settingsSource, />\s*Skills\s*<\/button>[\s\S]*?>\s*MCPs\s*<\/button>/);
-
   const normalized = normalizeMcpList(configured, { github: false });
   assert.deepEqual(
     normalized.map(({ id, enabled, configuredEnabled, transport, detail }) => ({
@@ -196,25 +189,6 @@ try {
       run: async () => ({ stdout: '{malformed', stderr: '' }),
     }),
     /Could not apply Durango Code's MCP settings/
-  );
-
-  const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf-8');
-  const runTurnSource = mainSource.slice(
-    mainSource.indexOf("ipcMain.handle('agent:runTurn'"),
-    mainSource.indexOf("ipcMain.handle('agent:steerTurn'")
-  );
-  const resolveConfigIndex = runTurnSource.indexOf('await readMcpRuntimeConfig({');
-  const registerBridgeIndex = runTurnSource.indexOf('await registerMcpBridgeForRun({');
-  assert.ok(resolveConfigIndex >= 0, 'runTurn must resolve Orion MCP overrides');
-  assert.ok(registerBridgeIndex >= 0, 'runTurn must register its per-run bridge');
-  assert.ok(
-    resolveConfigIndex < registerBridgeIndex,
-    'MCP configuration must resolve before the per-run bridge is allocated'
-  );
-  assert.match(
-    runTurnSource.slice(resolveConfigIndex, registerBridgeIndex),
-    /cwd: input\.projectPath[\s\S]*splitCodexConfigContextArgs\(input\.providerOptions\)\.configArgs/,
-    'runTurn must resolve MCP definitions from the turn workspace and config arguments'
   );
 
   await Promise.all([

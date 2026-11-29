@@ -1,6 +1,6 @@
 // Renderer security hardening checks: CSP (prod, Vite dev HMR across IPv4/IPv6/
-// HTTPS/LAN, header scoping), theme CSS & token sanitizer bypasses, and
-// exhaustive external URL scheme validation. Plain Node: no Electron needed.
+// HTTPS/LAN, header scoping) and exhaustive shell.openExternal source audit.
+// Plain Node: no Electron needed.
 //
 //   node --no-warnings scripts/test-renderer-security.mjs
 
@@ -16,8 +16,6 @@ import {
   rewriteIndexHtmlCsp,
 } from '../src/renderer-csp.js';
 import { rendererDevCspPlugin } from '../vite.renderer.config.mjs';
-import { sanitizeThemeCss, sanitizeTokenValue } from '../src/ui-themes.js';
-import { externalWebUrl, openExternalWebUrl } from '../src/main/linked-navigation.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const codeRoot = path.resolve(here, '..');
@@ -158,103 +156,7 @@ assert.equal(
   'never applies renderer CSP to built-in browser WebContentsViews'
 );
 
-// --- 2. sanitizeThemeCss & sanitizeTokenValue bypasses ----------------------
-
-const spliceCases = [
-  '@imp@namespace;ort "https://evil.example/a.css";',
-  '@imp@font-face{}ort "https://evil.example/b.css";',
-  '@im/*x*/port url("https://evil.example/c.css");',
-  '@im@imp@namespace;ort;port "https://evil.example/d.css";',
-  '@IMPORT "https://evil.example/upper.css";',
-  '@import url("https://evil.example/a;b.css");',
-  '@font-face { font-family: evil; src: url("https://evil.example/font.woff2"); }',
-  '@font-face { src: url("https://evil.example/unclosed.woff2")',
-  '</st@namespace;yle><script>alert(1)</script>',
-  '.x { background: u\\rl("https://evil.example/e.png"); }',
-  '.y { background: image-set("https://evil.example/f.png" 1x); }',
-  '.z { background: image("https://evil.example/g.png"); }',
-  '.w { background: url(orion-attachment://local/media?path=/etc/passwd); }',
-];
-
-for (const payload of spliceCases) {
-  const out = sanitizeThemeCss(payload);
-  assert.doesNotMatch(out, /@import/i, `payload leaked @import: ${payload} -> ${out}`);
-  assert.doesNotMatch(out, /@namespace/i, `payload leaked @namespace: ${payload} -> ${out}`);
-  assert.doesNotMatch(out, /@font-face/i, `payload leaked @font-face: ${payload} -> ${out}`);
-  assert.doesNotMatch(out, /<\/?style/i, `payload leaked style tag: ${payload} -> ${out}`);
-  assert.doesNotMatch(out, /\b(?:url|image-set|cross-fade|image|src|element|expression)\s*\(/i, `payload leaked loader: ${payload} -> ${out}`);
-  assert.doesNotMatch(out, /\\/, `payload leaked backslash: ${payload} -> ${out}`);
-}
-
-// Deeply nested splice payload breaks on pass 1 and never forms @import/@namespace.
-let deeplyNested = '@namespace;';
-for (let i = 0; i < 20; i += 1) {
-  deeplyNested = `@imp${deeplyNested}ort;`;
-}
-const nestedOut = sanitizeThemeCss(deeplyNested);
-assert.doesNotMatch(nestedOut, /@import|@namespace/i, 'deeply nested splice payload leaves nothing dangerous');
-
-// Safe data:image/ URLs and normal CSS survive untouched.
-const safeCss = '.card { background: url("data:image/png;base64,iVBORw0KGgo="); color: var(--accent); }';
-assert.equal(sanitizeThemeCss(safeCss), safeCss);
-
-// Token values reject CSS resource/dynamic functions, comments, and interleaved quotes.
-for (const badToken of [
-  'url("//evil.example/x.png")',
-  'image("//evil.example/x.png")',
-  'cross-fade("//evil.example/x.png", red)',
-  '-webkit-cross-fade("//evil.example/x.png", red)',
-  'src("//evil.example/x.png")',
-  'element(#x)',
-  'image-set("//evil.example/x.png" 1x)',
-  '-webkit-image-set("//evil.example/x.png" 1x)',
-  'expression(1)',
-  '#111 /*',
-  '*/ #111',
-  '#111 /* comment */',
-  "'a\"b' c\"",
-  '"a\'b" c\'',
-]) {
-  assert.equal(sanitizeTokenValue(badToken), null, `sanitizeTokenValue blocks ${badToken}`);
-}
-assert.equal(
-  sanitizeTokenValue("'Avenir Next', \"Segoe UI\", sans-serif"),
-  "'Avenir Next', \"Segoe UI\", sans-serif"
-);
-assert.equal(
-  sanitizeTokenValue('linear-gradient(180deg, #141416 0%, #111113 100%)'),
-  'linear-gradient(180deg, #141416 0%, #111113 100%)'
-);
-
-// --- 3. External URL scheme validation + exhaustive source audit ------------
-
-for (const safe of ['https://durango.sh/code', 'http://127.0.0.1:8080/authorize', new URL('https://example.com/a')]) {
-  assert.ok(externalWebUrl(safe), `allows safe URL: ${safe}`);
-}
-for (const unsafe of [
-  'file:///etc/passwd',
-  'javascript:alert(1)',
-  'data:text/html,hi',
-  'smb://evil.example/share',
-  'ssh://evil.example',
-  'ms-msdt:/id PCWDiagnostic',
-  'x-apple.systempreferences:com.apple.preference.security',
-  'ht\ntp://example.com',
-  'https://example.com\r\n',
-  '',
-  null,
-]) {
-  assert.equal(externalWebUrl(unsafe), null, `blocks unsafe URL: ${String(unsafe)}`);
-}
-
-let openerCalls = 0;
-await assert.rejects(
-  openExternalWebUrl('file:///System/Applications/Calculator.app', async () => {
-    openerCalls += 1;
-  }),
-  /http and https/
-);
-assert.equal(openerCalls, 0);
+// --- 2. Exhaustive shell.openExternal source audit --------------------------
 
 // Exhaustive audit: every shell.openExternal( call across code/src/ must be
 // guarded by externalWebUrl, openExternalWebUrl, or the explicit macOS

@@ -110,3 +110,44 @@ test('identity cutover rebinds the stored credential instead of minting a second
   assert.equal(await manager.rebindUser('user-someone-else', { id: 'user-x' }), false);
   assert.equal(state.stored.user.id, 'user-new');
 });
+
+test('sign-out blocks new token creation until a completed sign-in', async () => {
+  let currentSession = { token: 'session', user: { id: 'account-one' } };
+  let saved = null;
+  const removing = deferred();
+  const removalGate = deferred();
+  let creations = 0;
+  const manager = createRepositoryCredentials({
+    readSession: async () => currentSession,
+    readStored: async () => saved,
+    writeStored: async (value) => { saved = value; },
+    removeStored: async () => { removing.resolve(); await removalGate.promise; saved = null; },
+    origin: () => 'https://orion.test',
+    deviceName: 'test',
+    fetchImpl: async (_url, options) => {
+      if (options.method === 'POST') creations++;
+      return Response.json({ token: `orion_pat_${'a'.repeat(64)}` });
+    },
+  });
+
+  // Sign-out has invalidated access, but the old session remains readable on
+  // disk until the asynchronous credential cleanup has finished.
+  const clearing = manager.clear();
+  await removing.promise;
+  const requestDuringSignout = assert.rejects(manager.get(), /Sign in/);
+  removalGate.resolve();
+  await clearing;
+  currentSession = null;
+  await requestDuringSignout;
+  await assert.rejects(manager.get(), /Sign in/);
+  assert.equal(creations, 0);
+  assert.equal(saved, null);
+
+  // A successfully persisted sign-in is the only operation that re-enables it.
+  currentSession = { token: 'new-session', user: { id: 'account-two' } };
+  manager.resume();
+  const next = await manager.get();
+  assert.equal(creations, 1);
+  assert.equal(next.user.id, 'account-two');
+  assert.equal(saved.user.id, 'account-two');
+});

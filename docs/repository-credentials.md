@@ -41,7 +41,7 @@ valid account session; a rejected saved device token never uses that fallback.
 ## Validation
 
 ```sh
-node --no-warnings --test scripts/test-repository-credentials.mjs scripts/test-repository-signout-race.mjs scripts/test-git-credential-precedence.mjs
+node --no-warnings --test scripts/test-repository-credentials.mjs
 node --no-warnings scripts/test-source-control.mjs
 ```
 
