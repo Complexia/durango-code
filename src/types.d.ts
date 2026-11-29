@@ -299,12 +299,10 @@ export type AddOrionMcpInput = {
   enabled?: boolean;
 };
 
-/** Input to `mcpApps:readResource` — fetches a `ui://` HTML resource from its owning MCP server. */
+/** Input to `mcpApps:readResource` — fetches a `ui://` HTML resource via its bound main-process handle. */
 export type McpAppReadResourceInput = {
+  resourceHandle: string;
   resourceUri: string;
-  serverName?: string;
-  serverId?: string;
-  projectPaths?: string[];
 };
 
 /** Result of `mcpApps:readResource` (SEP-1865 / io.modelcontextprotocol/ui). */

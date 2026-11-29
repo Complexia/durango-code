@@ -401,28 +401,41 @@ export const cancelSecretRequests = ({ owner, threadId } = {}) => {
 // --- Handing refs to tools ------------------------------------------------------------------
 
 // `input` with every string passed through `map`; the same object when
-// nothing changed. Only plain objects and arrays are walked.
-const mapStringsDeep = (input, map, depth = 0) => {
+// nothing changed. When `scrubKeys` is set, plain-object keys are mapped too.
+// When `failClosed` is set, over-depth or non-plain uninspectable subtrees
+// are replaced with SECRET_REDACTED instead of returned uninspected.
+const mapStringsDeep = (input, map, depth = 0, options = {}) => {
+  const { scrubKeys = false, failClosed = false } = options;
   if (typeof input === 'string') return map(input);
-  if (!input || typeof input !== 'object' || depth > 12) return input;
+  if (!input || typeof input !== 'object') return input;
+  if (depth > 12) return failClosed ? SECRET_REDACTED : input;
   if (Array.isArray(input)) {
     let changed = false;
     const out = input.map((item) => {
-      const next = mapStringsDeep(item, map, depth + 1);
+      const next = mapStringsDeep(item, map, depth + 1, options);
       if (next !== item) changed = true;
       return next;
     });
     return changed ? out : input;
   }
-  // Leave buffers, dates and class instances alone.
+  // Leave buffers, dates and class instances alone unless failClosed.
   const proto = Object.getPrototypeOf(input);
-  if (proto !== Object.prototype && proto !== null) return input;
-  let out = input;
-  for (const [key, item] of Object.entries(input)) {
-    const next = mapStringsDeep(item, map, depth + 1);
-    if (next === item) continue;
-    if (out === input) out = { ...input };
-    out[key] = next;
+  if (proto !== Object.prototype && proto !== null) {
+    if (!failClosed) return input;
+    return input instanceof Date ? input : SECRET_REDACTED;
+  }
+  let changed = false;
+  const entries = Object.entries(input);
+  const mapped = entries.map(([key, item]) => {
+    const nextKey = scrubKeys ? map(key) : key;
+    const nextItem = mapStringsDeep(item, map, depth + 1, options);
+    if (nextKey !== key || nextItem !== item) changed = true;
+    return [nextKey, nextItem];
+  });
+  if (!changed) return input;
+  const out = {};
+  for (const [nextKey, nextItem] of mapped) {
+    out[nextKey] = nextItem;
   }
   return out;
 };
@@ -509,5 +522,8 @@ export const redactSecrets = (payload, { alsoValues = [] } = {}) => {
   if (forms.size === 0) return payload;
   // Longest first, so a value containing another is replaced whole.
   const values = [...forms].sort((a, b) => b.length - a.length);
-  return mapStringsDeep(payload, (text) => redactString(text, values));
+  return mapStringsDeep(payload, (text) => redactString(text, values), 0, {
+    scrubKeys: true,
+    failClosed: true,
+  });
 };

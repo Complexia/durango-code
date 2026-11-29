@@ -6,7 +6,7 @@ import type { AgentModel } from '../agentCatalog';
 import { SessionImportCard } from './SessionImport';
 import { agentProviders } from '../agentCatalog';
 import { HtmlVisual } from './HtmlVisual';
-import { McpAppVisual } from './McpAppVisual';
+import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 import { ThemeCard } from './themes/ThemeCard';
 import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, ThinkingRow, useRunTicker } from './activity';
 import { AttachmentThumb } from './attachments';
@@ -425,7 +425,7 @@ type AgentRunPartProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
-  onSendMcpAppMessage?: (text: string) => void;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   /**
    * The run's header, on its first part. Plain values rather than an element,
    * so a part re-renders only when what it shows changed (the run streams
@@ -643,7 +643,7 @@ export type ChatMessageProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
-  onSendMcpAppMessage?: (text: string) => void;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   onDiscardClaudeBackgroundTasks?: (messageId: string, runId: string) => void;
   /** Set on the user's own messages while the thread is idle: edit it and continue from there. */
   onEdit?: (messageId: string) => void;
@@ -838,7 +838,7 @@ export type AgentRunGroupProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
-  onSendMcpAppMessage?: (text: string) => void;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
 };
 
 const sameItems = <T,>(a: readonly T[], b: readonly T[]) =>
@@ -1079,7 +1079,7 @@ export type ChatTranscriptProps = {
   /** Edit an earlier user message: the transcript is cut there and the text goes back to the composer. */
   onEditMessage?: (threadId: string, messageId: string) => void;
   /** Send a user-confirmed follow-up message proposed by an inline MCP App (`ui/message`). */
-  onSendMcpAppMessage?: (threadId: string, text: string) => void;
+  onSendMcpAppMessage?: (threadId: string, text: string) => Promise<McpAppSendMessageResult>;
 };
 
 /**
@@ -1508,7 +1508,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     [onEditMessage, threadId]
   );
   const handleSendMcpAppMessage = useCallback(
-    (text: string) => onSendMcpAppMessage?.(threadId, text),
+    async (text: string): Promise<McpAppSendMessageResult> => {
+      if (!onSendMcpAppMessage) return { ok: false, error: 'Sending messages is unavailable here.' };
+      return await onSendMcpAppMessage(threadId, text);
+    },
     [onSendMcpAppMessage, threadId]
   );
   // Only while nothing runs: editing drops every later message and the

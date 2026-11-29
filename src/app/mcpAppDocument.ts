@@ -13,6 +13,10 @@
  *   frame-src 'none'`). Only strictly validated origins from `_meta.ui.csp` are
  *   added to their respective directives. `object-src 'none'`, `base-uri 'none'`,
  *   and `form-action 'none'` are ALWAYS enforced and cannot be loosened.
+ *   Note: because the frame renders as an `about:srcdoc` child of the main
+ *   window, external network origins declared in `_meta.ui.csp` remain
+ *   additionally bounded by Electron's renderer CSP (`src/renderer-csp.js`),
+ *   which is intentionally never weakened.
  * - Main-process `guardVisualFrames` (visual-tools.js) refuses any navigation
  *   of an `about:srcdoc` subframe before the request starts.
  * - Host postMessage handler verifies `event.source === iframe.contentWindow`,
@@ -467,6 +471,7 @@ export function buildMcpAppToolResultNotification(toolResult: McpAppToolResult) 
     params: {
       content,
       ...(toolResult.structuredContent ? { structuredContent: toolResult.structuredContent } : {}),
+      ...(toolResult._meta ? { _meta: toolResult._meta } : {}),
       ...(toolResult.isError !== undefined ? { isError: toolResult.isError } : {}),
     },
   };

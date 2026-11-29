@@ -423,8 +423,11 @@ export type McpAppPermissions = {
 export type McpAppToolResult = {
   content?: Array<{ type: string; text?: string; mimeType?: string; data?: string; resource?: unknown }>;
   structuredContent?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
   isError?: boolean;
   text?: string;
+  truncated?: boolean;
+  truncationError?: string;
 };
 
 /**
@@ -432,6 +435,8 @@ export type McpAppToolResult = {
  * tool call activity, rendered inline in a sandboxed iframe (`McpAppVisual`).
  */
 export type McpAppDescriptor = {
+  /** Main-process opaque handle bound to this exact tool call's server + URI. */
+  resourceHandle?: string;
   resourceUri: string;
   serverName: string;
   serverId?: string;

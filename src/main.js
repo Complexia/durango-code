@@ -91,7 +91,7 @@ import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiS
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
 import { subagentReportsMessage } from './main/background-subagents.js';
-import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromActiveSessions, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
+import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromBridgeSession, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from './main/thread-reader-routing.js';
 import { DurangoError, accountKeyOf, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createBoardTasks, durangoTasksEnabled } from './main/board-tasks.js';
@@ -158,7 +158,7 @@ import { listMcps, readMcpRuntimeConfig, setMcpEnabled } from './main/mcps.js';
 import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
 import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
-import { readMcpAppResource } from './main/mcp-apps.js';
+import { issueMcpAppResourceHandle, readMcpAppResource } from './main/mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from './main/session-fork.js';
 import { addAgentEventListener, emitAgentEvent, sendToAllWindows } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
@@ -7780,6 +7780,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               model.providerId === 'codex'
                 ? await codexMcpServers()
                 : [...orionMcps.servers, ...accountMcps],
+            attachedServerIds: Array.isArray(input.mcpServerIds) ? input.mcpServerIds : [],
           });
     let antigravityLease = usePersistentAntigravity
       ? await antigravitySessionManager.acquire({
@@ -8265,7 +8266,32 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     });
     const finishReasoningActivity = () => reasoningStream.finishStep();
 
-    const emitActivity = (activity) => {
+    const boundMcpAppHandles = new Map(); // `${key}:${serverName}:${resourceUri}` -> handle
+    const emitActivity = (rawActivity) => {
+      let activity = rawActivity;
+      if (activity?.mcpApp && !activity.mcpApp.resourceHandle) {
+        const cacheKey = activity.key
+          ? `${activity.key}:${activity.mcpApp.serverName}:${activity.mcpApp.resourceUri}`
+          : null;
+        let handle = cacheKey ? boundMcpAppHandles.get(cacheKey) : null;
+        if (!handle) {
+          handle = issueMcpAppResourceHandle({
+            runId,
+            threadId: input.threadId,
+            providerId: model.providerId,
+            serverName: activity.mcpApp.serverName,
+            serverId: activity.mcpApp.serverId,
+            resourceUri: activity.mcpApp.resourceUri,
+            projectPath: input.projectPath,
+            bridgeToken: orionMcp?.token ?? null,
+            attachedServerIds: input.mcpServerIds,
+          });
+          if (handle && cacheKey) boundMcpAppHandles.set(cacheKey, handle);
+        }
+        if (handle) {
+          activity = { ...activity, mcpApp: { ...activity.mcpApp, resourceHandle: handle } };
+        }
+      }
       const isNewStep =
         activity.type !== 'thought' &&
         activity.type !== 'plan' &&
@@ -10206,11 +10232,11 @@ ipcMain.handle('providerMcps:list', async (_event, input) => listProviderMcps(in
 ipcMain.handle('providerMcps:share', async (_event, input) => shareProviderMcp(input));
 
 // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): fetch `ui://` HTML
-// resources safely in main from the owning configured/connected MCP server.
+// resources safely in main strictly via the bound main-owned `resourceHandle`.
 ipcMain.handle('mcpApps:readResource', async (_event, input) =>
   readMcpAppResource(input, {
     clientVersion: app.getVersion(),
-    readFromActiveSession: readMcpResourceFromActiveSessions,
+    readFromBridgeSession: readMcpResourceFromBridgeSession,
     resolveOrionServer: resolveOrionMcpServerConnection,
     resolveAccountConnector: async (serverName) => {
       const connectors = await accountConnectors.forRun({ taken: [] }).catch(() => []);

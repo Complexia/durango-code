@@ -6841,20 +6841,24 @@ const App: React.FC = () => {
   );
 
   const handleSendMcpAppMessage = useCallback(
-    async (threadId: string, text: string) => {
+    async (threadId: string, text: string): Promise<{ ok: boolean; error?: string }> => {
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed) return { ok: false, error: 'Message text is empty.' };
       const state = useOrionStore.getState();
       const thread = state.threads.find((candidate) => candidate.id === threadId);
-      if (!thread) return;
+      if (!thread) return { ok: false, error: 'Thread is no longer available.' };
       if (thread.status === 'running' || activeRunsByThreadRef.current[threadId]) {
-        toast.info('Wait for the current turn to finish before sending that MCP App message.');
-        return;
+        const msg = 'Wait for the current turn to finish before sending that MCP App message.';
+        toast.info(msg);
+        return { ok: false, error: msg };
       }
       const result = await startTurnForThread(threadId, trimmed, []);
-      if (!result.ok && 'error' in result && result.error) {
-        toast.error(result.error);
+      if (!result.ok) {
+        const err = 'error' in result && result.error ? result.error : 'Could not send message.';
+        toast.error(err);
+        return { ok: false, error: err };
       }
+      return { ok: true };
     },
     [startTurnForThread]
   );

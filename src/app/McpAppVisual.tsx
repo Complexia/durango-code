@@ -50,16 +50,6 @@ const humanToolLabel = (name: string) => {
   return `${clean.charAt(0).toUpperCase()}${clean.slice(1)}`;
 };
 
-const linkLabel = (href: string) => {
-  try {
-    const url = new URL(href);
-    const rest = `${url.pathname === '/' ? '' : url.pathname}${url.search}`;
-    return `${url.host}${rest.length > 48 ? `${rest.slice(0, 48)}…` : rest}`;
-  } catch {
-    return href.slice(0, 64);
-  }
-};
-
 const formatFallbackOutput = (rawOutput?: string, toolResult?: McpAppToolResult): string => {
   if (rawOutput?.trim()) return rawOutput.trim();
   if (!toolResult) return '';
@@ -91,19 +81,21 @@ const formatFallbackInput = (rawInput?: string, toolInput?: Record<string, unkno
 };
 
 const ICON_BTN =
-  'inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-white/10 hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60';
+  'inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-white/10 hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:opacity-40';
 
 const IconBtn: React.FC<{
   label: string;
   onClick: () => void;
   active?: boolean;
+  disabled?: boolean;
   buttonRef?: React.Ref<HTMLButtonElement>;
   children: React.ReactNode;
-}> = ({ label, onClick, active = false, buttonRef, children }) => (
+}> = ({ label, onClick, active = false, disabled = false, buttonRef, children }) => (
   <button
     ref={buttonRef}
     type="button"
     onClick={onClick}
+    disabled={disabled}
     title={label}
     aria-label={label}
     aria-pressed={active ? true : undefined}
@@ -125,22 +117,25 @@ type LoadedResource = {
 type PendingLink = { url: string; id?: JsonRpcId };
 type PendingMessage = { text: string; id?: JsonRpcId };
 
+export type McpAppSendMessageResult = { ok: boolean; error?: string };
+
 export type McpAppVisualProps = {
   mcpApp: McpAppDescriptor;
   rawInput?: string;
   rawOutput?: string;
   status?: AgentActivity['status'];
-  /** Optional callback to send a user-confirmed `ui/message` prompt in the thread. */
-  onSendMessage?: (text: string) => void;
+  /** Optional async callback to send a user-confirmed `ui/message` prompt in the thread. */
+  onSendMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   /** Optional pre-loaded resource (used by inline embedded resources or tests). */
   initialResource?: LoadedResource | null;
 };
 
 /**
  * Sandboxed inline renderer for MCP Apps (`SEP-1865` / `io.modelcontextprotocol/ui`).
- * Fetches `ui://` HTML resources via `window.orion.readMcpAppResource` (or uses
- * embedded inline HTML), renders inside `<iframe sandbox="allow-scripts">`
- * (opaque origin, strict CSP meta), and speaks JSON-RPC 2.0 `postMessage`.
+ * Fetches `ui://` HTML resources via `window.orion.readMcpAppResource` using
+ * the main-owned `resourceHandle` (or uses embedded inline HTML), renders
+ * inside `<iframe sandbox="allow-scripts">` (opaque origin, strict CSP meta),
+ * and speaks JSON-RPC 2.0 `postMessage`.
  */
 export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   mcpApp,
@@ -175,7 +170,9 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const [navigatedAway, setNavigatedAway] = useState(false);
   const [errors, setErrors] = useState<{ shown: string[]; more: number }>({ shown: [], more: 0 });
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
+  const [confirmingLink, setConfirmingLink] = useState(false);
   const [pendingMessage, setPendingMessage] = useState<PendingMessage | null>(null);
+  const [confirmingMessage, setConfirmingMessage] = useState(false);
   const [copiedMessage, setCopiedMessage] = useState(false);
 
   const frameRef = useRef<HTMLIFrameElement | null>(null);
@@ -185,9 +182,23 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const loadsRef = useRef(0);
   const initializedRef = useRef(false);
   const explicitSizeRef = useRef(false);
+  const pendingLinkRef = useRef<PendingLink | null>(null);
+  const pendingMessageRef = useRef<PendingMessage | null>(null);
+  pendingLinkRef.current = pendingLink;
+  pendingMessageRef.current = pendingMessage;
   const headingId = useId();
 
-  // Keep latest toolInput/toolResult in refs so ui/initialize always sees fresh values.
+  // Reset per-mount load/protocol state whenever a fresh <iframe> DOM node mounts.
+  const attachFrameRef = useCallback((node: HTMLIFrameElement | null) => {
+    if (node && node !== frameRef.current) {
+      loadsRef.current = 0;
+      initializedRef.current = false;
+      explicitSizeRef.current = false;
+    }
+    frameRef.current = node;
+  }, []);
+
+  // Keep latest toolInput/toolResult in refs so handshake flushes always see fresh values.
   const toolInputRef = useRef(mcpApp.toolInput);
   const toolResultRef = useRef(mcpApp.toolResult);
   toolInputRef.current = mcpApp.toolInput;
@@ -199,6 +210,15 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     } catch {}
   }, []);
 
+  const flushToolDataToApp = useCallback(() => {
+    if (toolInputRef.current) {
+      postToApp(buildMcpAppToolInputNotification(toolInputRef.current));
+    }
+    if (toolResultRef.current) {
+      postToApp(buildMcpAppToolResultNotification(toolResultRef.current));
+    }
+  }, [postToApp]);
+
   const recordError = useCallback((message: string) => {
     setErrors((current) => {
       if (current.shown.includes(message)) return current;
@@ -208,7 +228,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     });
   }, []);
 
-  // Fetch `ui://` HTML resource from main process via IPC when not inline.
+  // Fetch `ui://` HTML resource from main process strictly via the bound handle.
   useEffect(() => {
     if (inlineInitial) {
       setResource(inlineInitial);
@@ -226,19 +246,25 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       setLoadError('MCP App resource loader is unavailable.');
       return undefined;
     }
+    if (!mcpApp.resourceHandle) {
+      setLoading(false);
+      setLoadError('This MCP App session handle is no longer active. Re-run the tool to load the interactive view.');
+      return undefined;
+    }
 
     void fetcher({
+      resourceHandle: mcpApp.resourceHandle,
       resourceUri: mcpApp.resourceUri,
-      serverName: mcpApp.serverName,
-      serverId: mcpApp.serverId,
     })
       .then((result) => {
         if (cancelled) return;
         if (result && result.ok) {
+          // Strictly use ONLY the matched resource's own CSP (never fall back
+          // to tool/result metadata when the resource omits `_meta.ui.csp`).
           setResource({
             html: result.html,
             mimeType: result.mimeType,
-            csp: result.csp ?? mcpApp.csp,
+            csp: result.csp,
             permissions: result.permissions ?? mcpApp.permissions,
             prefersBorder: result.prefersBorder,
             title: result.title ?? mcpApp.title,
@@ -261,9 +287,10 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [inlineInitial, mcpApp.resourceUri, mcpApp.serverName, mcpApp.serverId, mcpApp.csp, mcpApp.permissions, mcpApp.title, reloadNonce]);
+  }, [inlineInitial, mcpApp.resourceHandle, mcpApp.resourceUri, mcpApp.permissions, mcpApp.title, reloadNonce]);
 
-  const effectiveCsp = resource?.csp ?? mcpApp.csp ?? null;
+  // Restrictive zero-network default whenever the loaded resource omits CSP.
+  const effectiveCsp = resource?.csp ?? null;
   const hostTheme = useMemo(() => readHostTheme(), [reloadNonce]);
 
   const srcDoc = useMemo(() => {
@@ -275,14 +302,16 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     });
   }, [resource?.html, hostTheme.vars, hostTheme.appearance, effectiveCsp]);
 
-  // Reset per-frame state whenever the frame remounts.
+  // Reset per-frame state whenever srcDoc or reloadNonce changes.
   useEffect(() => {
     loadsRef.current = 0;
     initializedRef.current = false;
     explicitSizeRef.current = false;
     setNavigatedAway(false);
     setPendingLink(null);
+    setConfirmingLink(false);
     setPendingMessage(null);
+    setConfirmingMessage(false);
   }, [srcDoc, reloadNonce]);
 
   // Push live tool-input updates after initialization.
@@ -348,7 +377,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
 
   // SEP-1865 JSON-RPC 2.0 window.postMessage host bridge.
   useEffect(() => {
-    if (collapsed || !srcDoc || navigatedAway) return undefined;
+    if (!srcDoc || navigatedAway) return undefined;
 
     const onMessage = (event: MessageEvent) => {
       // Strictly accept messages ONLY from this iframe's contentWindow.
@@ -373,24 +402,15 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
             })
           );
           initializedRef.current = true;
-          if (toolInputRef.current) {
-            postToApp(buildMcpAppToolInputNotification(toolInputRef.current));
-          }
-          if (toolResultRef.current) {
-            postToApp(buildMcpAppToolResultNotification(toolResultRef.current));
-          }
+          flushToolDataToApp();
           break;
         }
         case 'initialized': {
-          if (!initializedRef.current) {
-            initializedRef.current = true;
-            if (toolInputRef.current) {
-              postToApp(buildMcpAppToolInputNotification(toolInputRef.current));
-            }
-            if (toolResultRef.current) {
-              postToApp(buildMcpAppToolResultNotification(toolResultRef.current));
-            }
-          }
+          // SEP-1865: views may finish wiring listeners after `ui/initialize`
+          // and before sending `ui/notifications/initialized` — always flush
+          // the latest tool-input and tool-result here.
+          initializedRef.current = true;
+          flushToolDataToApp();
           break;
         }
         case 'size-changed': {
@@ -405,7 +425,17 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
           break;
         }
         case 'open-link': {
-          setPendingLink({ url: parsed.url, id: parsed.id });
+          // Freeze active link confirmation: never silently overwrite a pending
+          // prompt (prevents click-race spoofing).
+          if (pendingLinkRef.current) {
+            if (parsed.id !== undefined) {
+              postToApp(buildMcpAppRpcError(parsed.id, -32002, 'Another link confirmation is already pending.'));
+            }
+            break;
+          }
+          const next = { url: parsed.url, id: parsed.id };
+          pendingLinkRef.current = next;
+          setPendingLink(next);
           break;
         }
         case 'invalid-open-link': {
@@ -415,7 +445,17 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
           break;
         }
         case 'message': {
-          setPendingMessage({ text: parsed.text, id: parsed.id });
+          // Freeze active message confirmation: never silently overwrite a
+          // pending prompt while the user is reviewing it.
+          if (pendingMessageRef.current) {
+            if (parsed.id !== undefined) {
+              postToApp(buildMcpAppRpcError(parsed.id, -32002, 'Another message confirmation is already pending.'));
+            }
+            break;
+          }
+          const next = { text: parsed.text, id: parsed.id };
+          pendingMessageRef.current = next;
+          setPendingMessage(next);
           break;
         }
         case 'invalid-message': {
@@ -449,7 +489,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [collapsed, srcDoc, navigatedAway, expanded, postToApp, recordError]);
+  }, [srcDoc, navigatedAway, expanded, postToApp, flushToolDataToApp, recordError]);
 
   const handleFrameLoad = useCallback(() => {
     loadsRef.current += 1;
@@ -465,47 +505,80 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     setReloadNonce((n) => n + 1);
   }, []);
 
-  const handleConfirmLink = useCallback(() => {
-    if (!pendingLink) return;
-    void window.orion?.openExternalUrl?.(pendingLink.url);
-    if (pendingLink.id !== undefined) {
-      postToApp(buildMcpAppRpcResult(pendingLink.id, {}));
+  const handleConfirmLink = useCallback(async () => {
+    const active = pendingLinkRef.current;
+    if (!active || confirmingLink) return;
+    setConfirmingLink(true);
+    try {
+      const outcome = await window.orion?.openExternalUrl?.(active.url);
+      const ok = outcome?.ok === true;
+      if (active.id !== undefined) {
+        postToApp(buildMcpAppRpcResult(active.id, ok ? {} : { isError: true }));
+      }
+      if (!ok && outcome?.error) recordError(outcome.error);
+    } catch {
+      if (active.id !== undefined) {
+        postToApp(buildMcpAppRpcResult(active.id, { isError: true }));
+      }
+    } finally {
+      pendingLinkRef.current = null;
+      setPendingLink(null);
+      setConfirmingLink(false);
     }
-    setPendingLink(null);
-  }, [pendingLink, postToApp]);
+  }, [confirmingLink, postToApp, recordError]);
 
   const handleDismissLink = useCallback(() => {
-    if (pendingLink?.id !== undefined) {
-      postToApp(buildMcpAppRpcResult(pendingLink.id, { isError: true }));
+    const active = pendingLinkRef.current;
+    if (confirmingLink) return;
+    if (active?.id !== undefined) {
+      postToApp(buildMcpAppRpcResult(active.id, { isError: true }));
     }
+    pendingLinkRef.current = null;
     setPendingLink(null);
-  }, [pendingLink, postToApp]);
+  }, [confirmingLink, postToApp]);
 
-  const handleConfirmMessage = useCallback(() => {
-    if (!pendingMessage) return;
-    if (onSendMessage) {
-      onSendMessage(pendingMessage.text);
-      if (pendingMessage.id !== undefined) {
-        postToApp(buildMcpAppRpcResult(pendingMessage.id, {}));
-      }
-      setPendingMessage(null);
-    } else {
-      void navigator.clipboard?.writeText(pendingMessage.text).then(() => {
+  const handleConfirmMessage = useCallback(async () => {
+    const active = pendingMessageRef.current;
+    if (!active || confirmingMessage) return;
+    setConfirmingMessage(true);
+    try {
+      if (onSendMessage) {
+        const outcome = await onSendMessage(active.text);
+        const ok = outcome?.ok === true;
+        if (active.id !== undefined) {
+          postToApp(buildMcpAppRpcResult(active.id, ok ? {} : { isError: true }));
+        }
+        if (!ok && outcome?.error) recordError(outcome.error);
+      } else {
+        // Copying to clipboard is NOT sending a chat message: never reply
+        // JSON-RPC success (`{}`) for a chat send when only copying.
+        await navigator.clipboard?.writeText(active.text).catch(() => {});
         setCopiedMessage(true);
         window.setTimeout(() => setCopiedMessage(false), 1500);
-      });
-      if (pendingMessage.id !== undefined) {
-        postToApp(buildMcpAppRpcResult(pendingMessage.id, {}));
+        if (active.id !== undefined) {
+          postToApp(buildMcpAppRpcResult(active.id, { isError: true }));
+        }
       }
+    } catch {
+      if (active.id !== undefined) {
+        postToApp(buildMcpAppRpcResult(active.id, { isError: true }));
+      }
+    } finally {
+      pendingMessageRef.current = null;
+      setPendingMessage(null);
+      setConfirmingMessage(false);
     }
-  }, [pendingMessage, onSendMessage, postToApp]);
+  }, [confirmingMessage, onSendMessage, postToApp, recordError]);
 
   const handleDismissMessage = useCallback(() => {
-    if (pendingMessage?.id !== undefined) {
-      postToApp(buildMcpAppRpcResult(pendingMessage.id, { isError: true }));
+    const active = pendingMessageRef.current;
+    if (confirmingMessage) return;
+    if (active?.id !== undefined) {
+      postToApp(buildMcpAppRpcResult(active.id, { isError: true }));
     }
+    pendingMessageRef.current = null;
     setPendingMessage(null);
-  }, [pendingMessage, postToApp]);
+  }, [confirmingMessage, postToApp]);
 
   const title = resource?.title || mcpApp.title || humanToolLabel(mcpApp.toolName);
   const fallbackInput = useMemo(
@@ -516,6 +589,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     () => formatFallbackOutput(rawOutput, mcpApp.toolResult),
     [rawOutput, mcpApp.toolResult]
   );
+  const isBodyHidden = collapsed && !expanded;
 
   const header = (
     <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5">
@@ -523,8 +597,9 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         type="button"
         onClick={() => (expanded ? setExpanded(false) : setCollapsed((v) => !v))}
         className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-        aria-expanded={!collapsed}
-        title={collapsed ? 'Expand MCP App' : 'Collapse MCP App'}
+        aria-expanded={!isBodyHidden}
+        title={isBodyHidden ? 'Expand MCP App' : 'Collapse MCP App'}
+        data-testid="mcp-app-collapse-toggle"
       >
         {!expanded && (
           <span className="shrink-0 text-[var(--text-muted)]">
@@ -587,28 +662,38 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       >
         {header}
 
-        {!collapsed && (
-          <div
-            ref={holderRef}
-            className={expanded ? 'relative min-h-0 w-full flex-1 overflow-hidden' : 'relative w-full overflow-hidden'}
-            style={!expanded && !loadError && !loading ? { height } : undefined}
-          >
-            {loading ? (
-              <div
-                className="flex h-[140px] flex-col items-center justify-center gap-2 px-4 text-[12px] text-[var(--text-muted)]"
-                data-testid="mcp-app-loading"
-              >
-                <div className="h-2 w-32 animate-pulse rounded bg-white/10" />
-                <span>Loading {mcpApp.serverName} app…</span>
-              </div>
-            ) : loadError ? (
-              <div className="space-y-2 p-3 text-[12px]" data-testid="mcp-app-error">
-                <div className="flex items-start gap-2 text-[var(--text-secondary)]">
-                  <AlertCircle size={14} className="mt-0.5 shrink-0 text-[var(--warning)]" />
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium text-[var(--text-primary)]">Could not load interactive MCP App</div>
-                    <div className="mt-0.5 text-[var(--text-muted)]">{loadError}</div>
-                  </div>
+        {/* Keep the iframe mounted and hidden via CSS while collapsed so
+            re-expanding preserves app state and never triggers a bogus second load. */}
+        <div
+          ref={holderRef}
+          aria-hidden={isBodyHidden || undefined}
+          className={
+            isBodyHidden
+              ? 'hidden'
+              : expanded
+                ? 'relative min-h-0 w-full flex-1 overflow-hidden'
+                : 'relative w-full overflow-hidden'
+          }
+          style={!expanded && !isBodyHidden && !loadError && !loading ? { height } : undefined}
+          data-testid="mcp-app-body"
+        >
+          {loading ? (
+            <div
+              className="flex h-[140px] flex-col items-center justify-center gap-2 px-4 text-[12px] text-[var(--text-muted)]"
+              data-testid="mcp-app-loading"
+            >
+              <div className="h-2 w-32 animate-pulse rounded bg-white/10" />
+              <span>Loading {mcpApp.serverName} app…</span>
+            </div>
+          ) : loadError ? (
+            <div className="space-y-2 p-3 text-[12px]" data-testid="mcp-app-error">
+              <div className="flex items-start gap-2 text-[var(--text-secondary)]">
+                <AlertCircle size={14} className="mt-0.5 shrink-0 text-[var(--warning)]" />
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-[var(--text-primary)]">Could not load interactive MCP App</div>
+                  <div className="mt-0.5 text-[var(--text-muted)]">{loadError}</div>
+                </div>
+                {mcpApp.resourceHandle && (
                   <button
                     type="button"
                     onClick={handleReload}
@@ -616,89 +701,127 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
                   >
                     Retry
                   </button>
-                </div>
-                {fallbackOutput && (
-                  <pre className="max-h-[260px] overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)] p-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                    {fallbackOutput}
-                  </pre>
                 )}
               </div>
-            ) : navigatedAway ? (
-              <div role="note" className="grid h-full min-h-[100px] w-full place-items-center p-4 text-center text-[12px] text-[var(--text-muted)]">
-                This MCP App tried to navigate away and was stopped. Use Reload to run it again.
-              </div>
-            ) : srcDoc ? (
-              <iframe
-                key={`${reloadNonce}:${mcpApp.resourceUri}`}
-                ref={frameRef}
-                title={`${title} (${mcpApp.serverName})`}
-                srcDoc={srcDoc}
-                sandbox={MCP_APP_SANDBOX}
-                allow=""
-                referrerPolicy="no-referrer"
-                onLoad={handleFrameLoad}
-                className="block h-full w-full border-0 bg-transparent"
-                style={{ colorScheme: hostTheme.appearance }}
-                data-testid="mcp-app-frame"
-              />
-            ) : null}
+              {fallbackOutput && (
+                <pre className="max-h-[260px] overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-base)] p-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                  {fallbackOutput}
+                </pre>
+              )}
+            </div>
+          ) : navigatedAway ? (
+            <div role="note" className="grid h-full min-h-[100px] w-full place-items-center p-4 text-center text-[12px] text-[var(--text-muted)]">
+              This MCP App tried to navigate away and was stopped. Use Reload to run it again.
+            </div>
+          ) : srcDoc ? (
+            <iframe
+              key={`${reloadNonce}:${mcpApp.resourceUri}`}
+              ref={attachFrameRef}
+              title={`${title} (${mcpApp.serverName})`}
+              srcDoc={srcDoc}
+              sandbox={MCP_APP_SANDBOX}
+              allow=""
+              referrerPolicy="no-referrer"
+              onLoad={handleFrameLoad}
+              className="block h-full w-full border-0 bg-transparent"
+              style={{ colorScheme: hostTheme.appearance }}
+              data-testid="mcp-app-frame"
+            />
+          ) : null}
+        </div>
+
+        {mcpApp.toolResult?.truncated && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]"
+            data-testid="mcp-app-truncated"
+          >
+            <AlertCircle size={13} className="shrink-0 text-[var(--warning)]" />
+            <span className="min-w-0 flex-1">
+              {mcpApp.toolResult.truncationError || 'Tool result exceeded the inline MCP App payload limit.'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setRawOpen(true)}
+              className="shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-white/10"
+            >
+              View raw output
+            </button>
           </div>
         )}
 
         {pendingLink && (
           <div
             role="alert"
-            className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]"
+            className="flex shrink-0 flex-col gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] text-[var(--text-secondary)]"
             data-testid="mcp-app-link-prompt"
           >
-            <ExternalLink size={13} className="shrink-0 text-[var(--text-muted)]" />
-            <span className="min-w-0 flex-1 truncate">
-              Open <span className="text-[var(--text-primary)]">{linkLabel(pendingLink.url)}</span> in your browser?
-            </span>
-            <button
-              type="button"
-              onClick={handleConfirmLink}
-              className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90"
-            >
-              Open
-            </button>
-            <IconBtn label="Dismiss link" onClick={handleDismissLink}>
-              <X size={13} />
-            </IconBtn>
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <ExternalLink size={13} className="shrink-0 text-[var(--text-muted)]" />
+                Open external link in your browser?
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={confirmingLink}
+                  onClick={() => void handleConfirmLink()}
+                  className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+                >
+                  {confirmingLink ? 'Opening…' : 'Open'}
+                </button>
+                <IconBtn label="Dismiss link" disabled={confirmingLink} onClick={handleDismissLink}>
+                  <X size={13} />
+                </IconBtn>
+              </div>
+            </div>
+            <pre className="max-h-[96px] overflow-auto whitespace-pre-wrap break-all rounded border border-[var(--border-subtle)] bg-[var(--bg-base)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]">
+              {pendingLink.url}
+            </pre>
           </div>
         )}
 
         {pendingMessage && (
           <div
             role="alert"
-            className="flex shrink-0 items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]"
+            className="flex shrink-0 flex-col gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] text-[var(--text-secondary)]"
             data-testid="mcp-app-message-prompt"
           >
-            <MessageSquarePlus size={13} className="shrink-0 text-[var(--accent)]" />
-            <span className="min-w-0 flex-1 truncate" title={pendingMessage.text}>
-              {onSendMessage ? 'Send follow-up: ' : 'Suggested message: '}
-              <span className="text-[var(--text-primary)]">“{pendingMessage.text}”</span>
-            </span>
-            <button
-              type="button"
-              onClick={handleConfirmMessage}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90"
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <MessageSquarePlus size={13} className="shrink-0 text-[var(--accent)]" />
+                {onSendMessage ? 'Review follow-up message before sending' : 'Suggested message from MCP App'}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={confirmingMessage}
+                  onClick={() => void handleConfirmMessage()}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+                >
+                  {onSendMessage ? (
+                    confirmingMessage ? 'Sending…' : 'Send'
+                  ) : copiedMessage ? (
+                    <>
+                      <Check size={12} /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={12} /> Copy
+                    </>
+                  )}
+                </button>
+                <IconBtn label="Dismiss message" disabled={confirmingMessage} onClick={handleDismissMessage}>
+                  <X size={13} />
+                </IconBtn>
+              </div>
+            </div>
+            <pre
+              className="max-h-[160px] overflow-auto whitespace-pre-wrap break-words rounded border border-[var(--border-subtle)] bg-[var(--bg-base)] px-2.5 py-1.5 font-sans text-[12px] leading-relaxed text-[var(--text-primary)]"
+              data-testid="mcp-app-message-text"
             >
-              {onSendMessage ? (
-                'Send'
-              ) : copiedMessage ? (
-                <>
-                  <Check size={12} /> Copied
-                </>
-              ) : (
-                <>
-                  <Copy size={12} /> Copy
-                </>
-              )}
-            </button>
-            <IconBtn label="Dismiss message" onClick={handleDismissMessage}>
-              <X size={13} />
-            </IconBtn>
+              {pendingMessage.text}
+            </pre>
           </div>
         )}
 

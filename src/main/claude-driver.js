@@ -64,7 +64,7 @@ import { claudeEffortForCli, claudeModelArgForContextWindow, defaultClaudeContex
 import { finalizingAgentRuns, startingAgentRuns } from './run-registry.js';
 import { execFileAsync, resolveCommandPath } from './shell-env.js';
 import { extractActivitiesFromJsonEvent, extractClaudeReasoningFromJsonEvent, extractClaudeTextFromJsonEvent, extractSessionIdFromJsonEvent, stringifySummary } from './stream-adapters.js';
-import { extractMcpAppFromToolResult, parseMcpQualifiedToolName } from './mcp-apps.js';
+import { extractMcpAppFromToolResult, issueMcpAppResourceHandle, parseMcpQualifiedToolName } from './mcp-apps.js';
 import { claudeTaskOutputCandidates, createSubagentTracker, handleClaudeSubagentLine } from './subagent-trackers.js';
 
 export let claudeSdkModulePromise = null;
@@ -1036,6 +1036,9 @@ export const createClaudeTurnState = (runId, snapshot) => ({
   snapshot,
   streamContext: { textSeen: false },
   knownToolActivities: new Map(),
+  // Raw structured arguments keyed by tool_use_id so MCP App cards discovered
+  // on tool_result still receive their original structured `toolInput`.
+  knownToolInputs: new Map(),
   pendingReasoning: '',
   reasoningSeq: 0,
   reasoningActive: false,
@@ -1937,6 +1940,32 @@ export const handleClaudeSessionMessage = async (session, message) => {
     });
   }
 
+  // Retain structured arguments per tool_use id so MCP Apps discovered at
+  // tool_result time still receive `toolInput`.
+  if (message?.type === 'assistant' && Array.isArray(message.message?.content)) {
+    for (const part of message.message.content) {
+      if (part?.type === 'tool_use' && typeof part.id === 'string' && part.id && part.input && typeof part.input === 'object') {
+        turn.knownToolInputs?.set(part.id, part.input);
+      }
+    }
+  }
+
+  const bindClaudeMcpApp = (mcpApp, existingHandle = null) => {
+    if (!mcpApp) return mcpApp;
+    if (existingHandle && mcpApp.resourceHandle === existingHandle) return mcpApp;
+    const handle = issueMcpAppResourceHandle({
+      runId: turn.runId,
+      threadId: session.threadId,
+      providerId: 'claude',
+      serverName: mcpApp.serverName,
+      serverId: mcpApp.serverId,
+      resourceUri: mcpApp.resourceUri,
+      projectPath: session.projectPath,
+      attachedServerIds: session.createParams?.input?.mcpServerIds,
+    });
+    return handle ? { ...mcpApp, resourceHandle: handle } : mcpApp;
+  };
+
   for (const { updateForKey, ...activity } of extractActivitiesFromJsonEvent(message)) {
     // Task tool calls and their results stay hidden — the plan card above is
     // their only surface (mirrors the Claude Code TUI).
@@ -1948,6 +1977,8 @@ export const handleClaudeSessionMessage = async (session, message) => {
     }
     if (updateForKey) {
       const known = turn.knownToolActivities.get(updateForKey);
+      const retainedInput = turn.knownToolInputs?.get(updateForKey);
+      turn.knownToolInputs?.delete(updateForKey);
       if (known) {
         // The result block carries what the tool returned; fold it onto the
         // original row so expanding it shows the call and its output.
@@ -1958,19 +1989,33 @@ export const handleClaudeSessionMessage = async (session, message) => {
           extractMcpAppFromToolResult(message?.tool_use_result ?? (activity.output ? { text: activity.output } : null), {
             serverName: known.mcpApp?.serverName ?? parsedKnown?.serverName ?? '',
             toolName: known.mcpApp?.toolName ?? parsedKnown?.toolName ?? '',
+            toolInput: known.mcpApp?.toolInput ?? retainedInput,
             meta: message?.tool_use_result?._meta,
           });
         if (resultMcpApp || known.mcpApp) {
-          known.mcpApp = {
+          const merged = {
             ...(known.mcpApp ?? {}),
             ...(resultMcpApp ?? {}),
-            ...(known.mcpApp?.toolInput ? { toolInput: known.mcpApp.toolInput } : {}),
+            ...(known.mcpApp?.toolInput
+              ? { toolInput: known.mcpApp.toolInput }
+              : resultMcpApp?.toolInput
+                ? { toolInput: resultMcpApp.toolInput }
+                : retainedInput && typeof retainedInput === 'object'
+                  ? { toolInput: retainedInput }
+                  : {}),
             ...(resultMcpApp?.toolResult
               ? { toolResult: resultMcpApp.toolResult }
               : activity.output
                 ? { toolResult: { content: [{ type: 'text', text: activity.output }], text: activity.output } }
                 : {}),
           };
+          const sameTarget =
+            known.mcpApp?.resourceHandle &&
+            known.mcpApp.resourceUri === merged.resourceUri &&
+            known.mcpApp.serverName === merged.serverName;
+          known.mcpApp = sameTarget
+            ? { ...merged, resourceHandle: known.mcpApp.resourceHandle }
+            : bindClaudeMcpApp(merged);
         }
         emitAgentEvent(session.sender, {
           runId: turn.runId,
@@ -1984,6 +2029,9 @@ export const handleClaudeSessionMessage = async (session, message) => {
         });
         continue;
       }
+    }
+    if (activity.mcpApp && !activity.mcpApp.resourceHandle) {
+      activity.mcpApp = bindClaudeMcpApp(activity.mcpApp);
     }
     if (!activity.key || !turn.knownToolActivities.has(activity.key)) {
       finishClaudeTurnReasoning(session, turn);

@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { externalWebUrl } from './linked-navigation.js';
-import { registerMcpAppTools } from './mcp-apps.js';
+import { MCP_APP_CLIENT_CAPABILITIES, registerMcpAppTools } from './mcp-apps.js';
 import { shellPathSyncPromise } from './shell-env.js';
 
 // ---------------------------------------------------------------------------
@@ -745,7 +745,10 @@ export const readOrionMcpRegistryForMatching = async () => {
 // credentials Orion will hand to agents.
 const listServerTools = async (server, { headers = {}, env = {}, signal } = {}) => {
   signal?.throwIfAborted();
-  const client = new Client({ name: 'Durango Code', version: app.getVersion() });
+  const client = new Client(
+    { name: 'Durango Code', version: app.getVersion() },
+    { capabilities: MCP_APP_CLIENT_CAPABILITIES }
+  );
   const connectAndList = async (transport) => {
     await client.connect(transport);
     signal?.throwIfAborted();
@@ -1137,12 +1140,14 @@ export const resolveOrionMcpsForRun = async (attachedIds = [], { signal } = {}) 
  * the main process can fetch a SEP-1865 `ui://` resource from it. Secrets stay
  * strictly in the main process.
  */
-export const resolveOrionMcpServerConnection = async ({ serverId, serverName, signal } = {}) => {
+export const resolveOrionMcpServerConnection = async ({ serverId, serverName, attachedServerIds = [], signal } = {}) => {
+  const attached = new Set(Array.isArray(attachedServerIds) ? attachedServerIds : []);
   const servers = await readOrionMcpRegistry();
   const match = servers.find(
     (entry) =>
-      (typeof serverId === 'string' && serverId && entry.id === serverId) ||
-      (typeof serverName === 'string' && serverName && entry.nickname === serverName)
+      (entry.enabled || attached.has(entry.id)) &&
+      ((typeof serverId === 'string' && serverId && entry.id === serverId) ||
+        (typeof serverName === 'string' && serverName && entry.nickname === serverName))
   );
   if (!match) return { ok: false, notFound: true };
   const credentials = await readCredentials();

@@ -732,19 +732,20 @@ export const withoutCodexNativeMcps = async (servers, options = {}) => {
 };
 
 /**
- * Resolve a provider-configured MCP server (Claude Code or Codex) by name in
- * the main process so `mcpApps:readResource` can fetch `ui://` HTML resources
- * for tools invoked directly via a provider's native MCP connection.
+ * Resolve a provider-configured MCP server (Claude Code or Codex) strictly for
+ * the bound `providerId` and canonical `projectPath` derived in the main
+ * process (never trusting renderer-supplied paths or arbitrary cross-provider
+ * lookups).
  */
-export const resolveProviderMcpConnection = async ({ serverName, projectPaths = [] } = {}) => {
+export const resolveProviderMcpConnection = async ({ providerId, serverName, projectPath = null } = {}) => {
   if (typeof serverName !== 'string' || !serverName.trim()) return { ok: false, notFound: true };
+  if (providerId !== 'claude' && providerId !== 'codex') return { ok: false, notFound: true };
   const target = serverName.trim();
-  const [claudeSources, codexSourcesList] = await Promise.all([
-    readClaudeCodeMcpSources({ projectPaths }).catch(() => []),
-    readCodexMcpSources({ fresh: false }).catch(() => []),
-  ]);
-  const all = [...claudeSources, ...codexSourcesList];
-  const candidate = all.find((source) => {
+  const sources =
+    providerId === 'claude'
+      ? await claudeNativeMcpSources(typeof projectPath === 'string' && projectPath ? projectPath : undefined).catch(() => [])
+      : await readCodexMcpSources({ fresh: false }).catch(() => []);
+  const candidate = sources.find((source) => {
     if (!source?.enabled) return false;
     const qualified = source.scope === 'plugin' ? `plugin:${source.plugin}:${source.name}` : source.name;
     return source.name === target || qualified === target;

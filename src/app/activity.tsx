@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
-import { McpAppVisual } from './McpAppVisual';
+import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
   if (!startedAt) return '';
@@ -708,7 +708,7 @@ const AgentActivityRow: React.FC<{
   onToggle: (id: string) => void;
   /** Clickable even without details of its own (the live row opens its group). */
   expandable?: boolean;
-  onSendMcpAppMessage?: (text: string) => void;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
 }> = React.memo(({ activity, runRunning, live = false, open, onToggle, expandable: forceExpandable, onSendMcpAppMessage }) => {
   const status = effectiveStatus(activity, runRunning);
   const failed = activityFailed(activity);
@@ -964,7 +964,7 @@ export const AgentActivityCard: React.FC<{
   live?: boolean;
   /** The agent is between steps: end the stretch with the Thinking line. */
   thinking?: boolean;
-  onSendMcpAppMessage?: (text: string) => void;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
 }> = ({ activities, runStatus, runRunning = runStatus === 'running', live = false, thinking = false, onSendMcpAppMessage }) => {
   const [openRows, toggleRow] = useToggleSet();
   if (activities.length === 0) return null;
