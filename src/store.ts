@@ -919,6 +919,12 @@ export type Thread = {
   /** Set when the thread's workspace was removed; its next turn creates a new one. */
   durangoWorkspaceRemovedAt?: string;
   /**
+   * Last confirmed Durango Source change owned by this thread (retained across
+   * post-land workspace cleanup so terminal statuses like `landed` stay visible
+   * for "Settle landed" without assuming missing workspace directories merged).
+   */
+  lastKnownChange?: ThreadLastKnownChange;
+  /**
    * Orion MCP servers this thread attached with @nickname mentions. They load
    * on every turn here (even when switched off in Settings) until detached.
    */
@@ -1225,6 +1231,14 @@ export type ThreadDurangoWorkspace = {
    * the header and cleans it up with the thread.
    */
   adopted?: boolean;
+};
+
+export type ThreadLastKnownChange = {
+  changeId: string;
+  status: 'open' | 'queued' | 'landed' | 'archived' | 'abandoned';
+  url?: string | null;
+  title?: string | null;
+  updatedAt: string;
 };
 
 export type OpenFile = {

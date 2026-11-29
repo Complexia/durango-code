@@ -11788,6 +11788,39 @@ const App: React.FC = () => {
             disabled={repositoryOperationBusy || activeWorkspaceUnavailable}
             onRemove={() => void handleRemoveThreadWorkspace(selectedThread.id)}
             onMissing={() => void releaseMissingDurangoWorkspaces([activeDurangoWorkspace.path])}
+            onChangeObserved={(observed) => {
+              const live = useOrionStore.getState();
+              const current = live.threads.find((t) => t.id === selectedThread.id);
+              if (!current || current.branchedFrom) return;
+              const prev = current.lastKnownChange;
+              const isTerminal =
+                observed.status === 'landed' || observed.status === 'archived' || observed.status === 'abandoned';
+              const prevTerminal =
+                prev &&
+                prev.changeId === observed.changeId &&
+                (prev.status === 'landed' || prev.status === 'archived' || prev.status === 'abandoned');
+              const nextStatus = prevTerminal ? prev.status : (observed.status ?? prev?.status ?? null);
+              if (
+                prev &&
+                prev.changeId === observed.changeId &&
+                prev.status === nextStatus &&
+                prev.url === (observed.url ?? prev.url ?? null) &&
+                prev.title === (observed.title ?? prev.title ?? null) &&
+                (!observed.sourceConfirmed || prev.sourceConfirmed)
+              ) {
+                return;
+              }
+              live.updateThread(selectedThread.id, {
+                lastKnownChange: {
+                  changeId: observed.changeId,
+                  status: nextStatus,
+                  url: observed.url ?? (prev?.changeId === observed.changeId ? prev.url : null),
+                  title: observed.title ?? (prev?.changeId === observed.changeId ? prev.title : null),
+                  sourceConfirmed: Boolean(observed.sourceConfirmed || isTerminal || (prev?.changeId === observed.changeId && prev.sourceConfirmed)),
+                  updatedAt: new Date().toISOString(),
+                },
+              });
+            }}
           />
         )}
         {showLocalGitControls && !activeDurangoWorkspace && (

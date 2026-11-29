@@ -418,15 +418,48 @@ const readLocalChange = (workspacePath) => {
 const landRuns = new Map(); // workspace path -> { promise, startedAt }
 const serveRuns = new Map(); // workspace path -> { child, queued }
 
+const CHANGE_ID = /^chg_[a-z0-9]{8,40}$/;
+const VALID_CHANGE_STATUSES = new Set(['open', 'queued', 'landed', 'archived', 'abandoned']);
+const BATCH_CONCURRENCY = 16;
+
+const validChangeId = (value) => (typeof value === 'string' && CHANGE_ID.test(value.trim()) ? value.trim() : null);
+const validChangeStatus = (value) => (typeof value === 'string' && VALID_CHANGE_STATUSES.has(value) ? value : null);
+
 const localChangeSummary = (local) => {
-  const changeId = local.changeId ?? local.lastChangeId ?? null;
+  if (!local || typeof local !== 'object') return null;
+  const openChangeId = validChangeId(local.changeId);
+  const lastChangeId = validChangeId(local.lastChangeId);
+  const changeId = openChangeId ?? lastChangeId;
   if (!changeId) return null;
+
+  const editsDigest = typeof local.editsDigest === 'string' && local.editsDigest.trim() ? local.editsDigest.trim() : null;
+  const baseOid = typeof local.baseOid === 'string' && local.baseOid.trim() ? local.baseOid.trim() : null;
   const checked = local.checked && typeof local.checked === 'object' ? local.checked : null;
-  const checksPassed = Boolean(checked && (!local.editsDigest || checked.digest === local.editsDigest));
+  // Require both matching editsDigest AND matching baseOid so checks from a prior
+  // revision or missing digest can never certify a different tree.
+  const checksPassed = Boolean(
+    checked &&
+      editsDigest &&
+      baseOid &&
+      typeof checked.digest === 'string' &&
+      typeof checked.baseOid === 'string' &&
+      checked.digest === editsDigest &&
+      checked.baseOid === baseOid
+  );
   const checkedTargets =
-    checksPassed && checked.commands && typeof checked.commands === 'object' ? Object.keys(checked.commands) : [];
-  const conflictCount = Array.isArray(local.conflictFiles) ? local.conflictFiles.length : 0;
-  const status = local.changeId ? (local.status ?? 'open') : (local.status ?? (local.lastChangeId ? 'landed' : null));
+    checksPassed && checked.commands && typeof checked.commands === 'object'
+      ? Object.keys(checked.commands)
+          .filter((name) => typeof name === 'string' && name.trim().length > 0)
+          .slice(0, 32)
+      : [];
+  const conflictCount = Array.isArray(local.conflictFiles)
+    ? local.conflictFiles.filter((file) => typeof file === 'string' && file.trim().length > 0).length
+    : 0;
+  const parsedStatus = validChangeStatus(local.status);
+  const status = openChangeId ? (parsedStatus ?? 'open') : (parsedStatus ?? (lastChangeId ? 'landed' : null));
+  const updatedAt =
+    typeof local.updatedAt === 'string' && Number.isFinite(Date.parse(local.updatedAt)) ? local.updatedAt : null;
+
   return {
     changeId,
     status,
@@ -436,34 +469,71 @@ const localChangeSummary = (local) => {
     ...(checksPassed ? { checksPassed: true } : {}),
     ...(checkedTargets.length ? { checkedTargets } : {}),
     ...(conflictCount > 0 ? { conflictCount } : {}),
-    ...(typeof local.updatedAt === 'string' ? { updatedAt: local.updatedAt } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
   };
+};
+
+const readLocalChangeAsync = async (workspacePath) => {
+  try {
+    const raw = await fs.readFile(path.join(workspacePath, '.durango', 'change.json'), 'utf8');
+    const state = JSON.parse(raw);
+    return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  } catch {
+    return {};
+  }
+};
+
+const realpathAsync = async (value) => {
+  try {
+    return await fs.realpath(value);
+  } catch {
+    return path.resolve(value);
+  }
+};
+
+const indexWorkspaceRegistry = (registry) => {
+  const byRawPath = new Map();
+  const byCanonicalPath = new Map();
+  const byNameRepo = new Map();
+  const byNameCanonicalRepo = new Map();
+  for (const entry of registry) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.path === 'string' && entry.path) {
+      if (!byRawPath.has(entry.path)) byRawPath.set(entry.path, entry);
+      const canon = realpath(entry.path);
+      if (!byCanonicalPath.has(canon)) byCanonicalPath.set(canon, entry);
+    }
+    if (typeof entry.name === 'string' && entry.name && typeof entry.repo === 'string' && entry.repo) {
+      const rawKey = `${entry.name}\0${entry.repo}`;
+      if (!byNameRepo.has(rawKey)) byNameRepo.set(rawKey, entry);
+      const canonKey = `${entry.name}\0${realpath(entry.repo)}`;
+      if (!byNameCanonicalRepo.has(canonKey)) byNameCanonicalRepo.set(canonKey, entry);
+    }
+  }
+  return { byRawPath, byCanonicalPath, byNameRepo, byNameCanonicalRepo };
+};
+
+const findIndexedWorkspace = (index, { path: workspacePath, canonicalPath, name, repo, canonicalRepo }) => {
+  if (workspacePath && index.byRawPath.has(workspacePath)) return index.byRawPath.get(workspacePath);
+  if (name && repo) {
+    const rawKey = `${name}\0${repo}`;
+    if (index.byNameRepo.has(rawKey)) return index.byNameRepo.get(rawKey);
+  }
+  if (canonicalPath && index.byCanonicalPath.has(canonicalPath)) return index.byCanonicalPath.get(canonicalPath);
+  if (name && canonicalRepo) {
+    const canonKey = `${name}\0${canonicalRepo}`;
+    if (index.byNameCanonicalRepo.has(canonKey)) return index.byNameCanonicalRepo.get(canonKey);
+  }
+  return undefined;
 };
 
 const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, registry, slots) => {
   const exists = typeof workspacePath === 'string' && existsSync(workspacePath);
   const local = exists ? readLocalChange(workspacePath) : {};
-  let entry = registry.find(
-    (candidate) =>
-      candidate.path === workspacePath ||
-      (Boolean(name) && candidate.name === name && candidate.repo === repo)
-  );
-  if (!entry && ((typeof workspacePath === 'string' && workspacePath) || (Boolean(name) && Boolean(repo)))) {
-    // Fall back to canonical paths so symlinks (e.g. macOS /var vs /private/var)
-    // still match when a caller passes a non-canonical workspace or repo path.
-    const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : null;
-    const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
-    entry = registry.find(
-      (candidate) =>
-        (canonicalPath !== null && typeof candidate.path === 'string' && candidate.path && realpath(candidate.path) === canonicalPath) ||
-        (Boolean(name) &&
-          candidate.name === name &&
-          canonicalRepo !== null &&
-          typeof candidate.repo === 'string' &&
-          candidate.repo &&
-          realpath(candidate.repo) === canonicalRepo)
-    );
-  }
+  const index = indexWorkspaceRegistry(registry);
+  const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : null;
+  const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
+  const entry = findIndexedWorkspace(index, { path: workspacePath, canonicalPath, name, repo, canonicalRepo });
   let server = null;
   if (entry?.name) {
     server = slots.running.has(entry.name) ? 'running' : slots.queued.has(entry.name) ? 'queued' : null;
@@ -504,38 +574,107 @@ export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, 
     if (shown?.json?.ok && shown.json.change) {
       change = {
         ...change,
-        status: shown.json.change.status ?? change.status,
-        url: shown.json.url ?? null,
-        title: shown.json.change.title ?? null,
-        rejection: shown.json.change.rejection?.message ?? null,
+        status: validChangeStatus(shown.json.change.status) ?? change.status,
+        url: typeof shown.json.url === 'string' ? shown.json.url : null,
+        title: typeof shown.json.change.title === 'string' ? shown.json.change.title : null,
+        rejection: typeof shown.json.change.rejection?.message === 'string' ? shown.json.change.rejection.message : null,
       };
     } else if (shown?.json && !shown.json.ok) {
-      change = { ...change, error: shown.json.error ?? null };
+      change = { ...change, error: typeof shown.json.error === 'string' ? shown.json.error : 'Could not fetch change status.' };
+    } else if (!shown) {
+      change = { ...change, error: 'Could not reach Durango Source for change status.' };
     }
   }
   return { ...base, change };
 };
 
 /**
- * Fast local-only batch lookup for many thread workspaces (Command Center,
- * Project Pipeline, Fleet Radar, Sweep). Reads workspaces.json and
- * server-slots.json once with zero subprocess spawns.
+ * Fast async local-only batch lookup for many thread workspaces (Command Center,
+ * Project Pipeline, Fleet Radar, Sweep). Indexes the registry once, deduplicates
+ * canonical paths, reads `.durango/change.json` asynchronously with bounded
+ * concurrency, and skips unused git stat probes to keep Electron's main process
+ * completely non-blocking.
  */
-export const durangoWorkspaceStatuses = (items) => {
+export const durangoWorkspaceStatuses = async (items) => {
+  const list = Array.isArray(items)
+    ? items.filter((item) => item && typeof item.id === 'string' && typeof item.path === 'string' && item.path)
+    : [];
+  if (list.length === 0) return { ok: true, statuses: {} };
+
   const registry = readWorkspaceRegistry();
   const slots = readWorkspaceServerSlots();
+  const index = indexWorkspaceRegistry(registry);
+
+  // Deduplicate disk probes by canonical path so shared/branched workspaces read once.
+  const uniquePaths = [...new Set(list.map((item) => item.path))];
+  const diskByRawPath = new Map();
+
+  const runBounded = async (inputs, concurrency, worker) => {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, inputs.length) }, async () => {
+      while (cursor < inputs.length) {
+        const current = inputs[cursor];
+        cursor += 1;
+        await worker(current);
+      }
+    });
+    await Promise.all(workers);
+  };
+
+  const probeByCanonical = new Map();
+  await runBounded(uniquePaths, BATCH_CONCURRENCY, async (rawPath) => {
+    let exists = false;
+    try {
+      await fs.access(rawPath);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    const canonicalPath = exists ? await realpathAsync(rawPath) : path.resolve(rawPath);
+    let probe = probeByCanonical.get(canonicalPath);
+    if (!probe) {
+      const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
+      probe = { exists, canonicalPath, change: localChangeSummary(local) };
+      probeByCanonical.set(canonicalPath, probe);
+    }
+    diskByRawPath.set(rawPath, probe);
+  });
+
+  const canonicalRepoCache = new Map();
   const statuses = {};
-  for (const item of Array.isArray(items) ? items : []) {
-    if (!item || typeof item.id !== 'string' || typeof item.path !== 'string' || !item.path) continue;
-    statuses[item.id] = resolveWorkspaceStatusLocal(
-      {
-        path: item.path,
-        name: typeof item.name === 'string' ? item.name : undefined,
-        repo: typeof item.repo === 'string' ? item.repo : undefined,
-      },
-      registry,
-      slots
-    );
+  for (const item of list) {
+    const probe = diskByRawPath.get(item.path) ?? { exists: false, canonicalPath: path.resolve(item.path), change: null };
+    const name = typeof item.name === 'string' ? item.name : undefined;
+    const repo = typeof item.repo === 'string' ? item.repo : undefined;
+    let canonicalRepo = null;
+    if (repo) {
+      if (canonicalRepoCache.has(repo)) canonicalRepo = canonicalRepoCache.get(repo);
+      else {
+        canonicalRepo = realpath(repo);
+        canonicalRepoCache.set(repo, canonicalRepo);
+      }
+    }
+    const entry = findIndexedWorkspace(index, {
+      path: item.path,
+      canonicalPath: probe.canonicalPath,
+      name,
+      repo,
+      canonicalRepo,
+    });
+    let server = null;
+    if (entry?.name) {
+      server = slots.running.has(entry.name) ? 'running' : slots.queued.has(entry.name) ? 'queued' : null;
+    }
+    const served = serveRuns.get(item.path) ?? serveRuns.get(probe.canonicalPath);
+    if (!server && served) server = served.queued ? 'queued' : 'starting';
+    statuses[item.id] = {
+      ok: true,
+      exists: probe.exists,
+      registered: Boolean(entry),
+      server,
+      change: probe.change,
+      landing: landRuns.has(item.path) || landRuns.has(probe.canonicalPath),
+    };
   }
   return { ok: true, statuses };
 };
@@ -567,8 +706,6 @@ export const landDurangoWorkspace = ({ path: workspacePath, env }) => {
   landRuns.set(workspacePath, { promise, startedAt: Date.now() });
   return promise;
 };
-
-const CHANGE_ID = /^chg_[a-z0-9]{8,40}$/;
 
 /**
  * Where a Durango Source change can be acted on from this computer (a bot's

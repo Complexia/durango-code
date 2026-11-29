@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   ArrowUpRight,
   Bot,
@@ -24,6 +25,7 @@ import {
   type CommandCenterProject,
   type EnrichedThread,
   type ProjectHealth,
+  type SettleLandedCandidate,
   type ThreadPipelineStage,
 } from './commandCenter';
 import {
@@ -35,6 +37,7 @@ import {
   ViewChangeButton,
 } from './CommandCenterPrimitives';
 import type { SidebarV2Actions } from './SidebarV2';
+import type { RemoteSyncBatchResult } from './useWorkspaceStatuses';
 import { formatShortTime } from './time';
 
 export type ProjectPageTab = 'work' | 'changes' | 'bots' | 'library';
@@ -53,11 +56,14 @@ export const ProjectDeliveryTabs: React.FC<{
   onChangeViewMode: (mode: 'list' | 'board') => void;
   threadActions: SidebarV2Actions;
   userActionHandlers?: UserActionHandlers;
+  onSettleLanded: (candidates: SettleLandedCandidate[]) => void;
   onOpenThread: (threadId: string) => void;
+  /** Opens a thread only if it exists locally/mirrored here; returns false otherwise (for BotNeedsYouPanel). */
+  onOpenThreadIfHere: (threadId: string) => boolean;
   onOpenBot: (botId: string) => void;
   onRequestNewBot: () => void;
   onRefreshWorkspaces: () => void;
-  onRefreshRemoteChange: (thread: Thread) => Promise<unknown>;
+  onRefreshRemoteMany: (threads: readonly Thread[]) => Promise<RemoteSyncBatchResult>;
   renderLibrary: () => React.ReactNode;
 }> = ({
   project,
@@ -70,11 +76,13 @@ export const ProjectDeliveryTabs: React.FC<{
   onChangeViewMode,
   threadActions,
   userActionHandlers,
+  onSettleLanded,
   onOpenThread,
+  onOpenThreadIfHere,
   onOpenBot,
   onRequestNewBot,
   onRefreshWorkspaces,
-  onRefreshRemoteChange,
+  onRefreshRemoteMany,
   renderLibrary,
 }) => {
   const [tab, setTab] = useState<ProjectPageTab>('work');
@@ -82,6 +90,7 @@ export const ProjectDeliveryTabs: React.FC<{
   const [starterFilter, setStarterFilter] = useState<string>('all');
   const [groupByBot, setGroupByBot] = useState(false);
   const [refreshingChanges, setRefreshingChanges] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const starterOptions = useMemo(() => projectStarterFilters(enrichedThreads), [enrichedThreads]);
 
@@ -91,6 +100,7 @@ export const ProjectDeliveryTabs: React.FC<{
       working: health.working,
       ready: health.ready,
       done: health.done,
+      draft: health.drafts,
       snoozed: health.snoozed,
       settled: health.settled,
     }),
@@ -98,21 +108,29 @@ export const ProjectDeliveryTabs: React.FC<{
   );
 
   const landedUnsettled = useMemo(
-    () => enrichedThreads.filter((item) => item.stage === 'done' && item.change?.isLanded),
+    () => enrichedThreads.filter((item) => item.stage === 'done' && item.change?.isLanded && !item.changeOwnerAmbiguous),
     [enrichedThreads]
   );
 
-  const projectChanges = useMemo(
-    () =>
-      enrichedThreads
-        .filter((item) => item.change !== null)
-        .sort(
-          (a, b) =>
-            Number(b.change?.isReadyToShip ?? false) - Number(a.change?.isReadyToShip ?? false) ||
-            b.activityAt - a.activityAt
-        ),
-    [enrichedThreads]
-  );
+  const projectChanges = useMemo(() => {
+    const seenChangeIds = new Set<string>();
+    const list: EnrichedThread[] = [];
+    const sorted = [...enrichedThreads]
+      .filter((item) => item.change !== null)
+      .sort(
+        (a, b) =>
+          Number(b.shipEligibility.eligible) - Number(a.shipEligibility.eligible) ||
+          Number(b.change?.isReadyToShip ?? false) - Number(a.change?.isReadyToShip ?? false) ||
+          b.activityAt - a.activityAt
+      );
+    for (const item of sorted) {
+      const cid = item.change!.changeId;
+      if (seenChangeIds.has(cid)) continue;
+      seenChangeIds.add(cid);
+      list.push(item);
+    }
+    return list;
+  }, [enrichedThreads]);
 
   const openChangeCount = useMemo(
     () => projectChanges.filter((item) => item.change?.isReadyToShip).length,
@@ -124,7 +142,7 @@ export const ProjectDeliveryTabs: React.FC<{
     if (stageFilter === 'settled') base = enrichedThreads.filter((item) => item.stage === 'settled');
     else if (stageFilter === 'snoozed') base = enrichedThreads.filter((item) => item.stage === 'snoozed');
     else if (stageFilter) base = enrichedThreads.filter((item) => item.stage === stageFilter);
-    else base = enrichedThreads.filter((item) => item.stage !== 'settled' && item.stage !== 'snoozed');
+    else base = enrichedThreads.filter((item) => item.stage !== 'settled' && item.stage !== 'snoozed' && item.stage !== 'draft');
 
     if (starterFilter !== 'all') {
       base = base.filter((item) => item.starterKey === starterFilter);
@@ -137,6 +155,7 @@ export const ProjectDeliveryTabs: React.FC<{
       (item) =>
         item.stage !== 'settled' &&
         item.stage !== 'snoozed' &&
+        item.stage !== 'draft' &&
         (starterFilter === 'all' || item.starterKey === starterFilter)
     );
     return BOARD_COLUMNS.map((stage) => ({
@@ -164,18 +183,34 @@ export const ProjectDeliveryTabs: React.FC<{
     return soleProjectPathOfBot(item.starter.bot);
   };
 
-  const settleLanded = () => {
-    if (!landedUnsettled.length) return;
-    for (const item of landedUnsettled) threadActions.settleThread(item.thread.id);
-    toast.success(`Settled ${landedUnsettled.length} landed thread${landedUnsettled.length === 1 ? '' : 's'}`);
+  const triggerSettleLanded = () => {
+    const candidates: SettleLandedCandidate[] = landedUnsettled
+      .filter((item) => Boolean(item.change?.changeId))
+      .map((item) => ({ threadId: item.thread.id, expectedChangeId: item.change!.changeId }));
+    onSettleLanded(candidates);
   };
 
   const refreshChangesFromSource = async () => {
     if (refreshingChanges) return;
     setRefreshingChanges(true);
+    setSyncError(null);
     try {
-      await Promise.all(projectChanges.slice(0, 20).map((item) => onRefreshRemoteChange(item.thread)));
-      onRefreshWorkspaces();
+      const threadsToSync = projectChanges
+        .filter((item) => Boolean(item.thread.durangoWorkspace?.path))
+        .map((item) => item.thread);
+      // Never trigger an overwriting local poll after Source refresh: refreshRemoteMany
+      // already updates the status map and caches authoritative terminal statuses.
+      const result = await onRefreshRemoteMany(threadsToSync);
+      if (result.failed > 0) {
+        const msg =
+          result.succeeded > 0
+            ? `Synced ${result.succeeded}/${result.total} changes (${result.failed} failed: ${result.firstError ?? 'Source lookup error'})`
+            : result.firstError ?? 'Could not reach Durango Source to sync change statuses.';
+        setSyncError(msg);
+        toast.error('Some changes failed to sync from Durango Source', { description: result.firstError ?? undefined });
+      } else if (result.total > 0) {
+        toast.success(`Synced ${result.succeeded} change${result.succeeded === 1 ? '' : 's'} from Durango Source`);
+      }
     } finally {
       setRefreshingChanges(false);
     }
@@ -185,7 +220,13 @@ export const ProjectDeliveryTabs: React.FC<{
 
   const tabs: { id: ProjectPageTab; label: string; icon: React.ReactNode; count?: number; highlight?: boolean }[] = [
     { id: 'work', label: 'Work', icon: <MessagesSquare size={15} />, count: openCount || undefined },
-    { id: 'changes', label: 'Changes', icon: <GitMerge size={15} />, count: openChangeCount || projectChanges.length || undefined, highlight: openChangeCount > 0 },
+    {
+      id: 'changes',
+      label: 'Changes',
+      icon: <GitMerge size={15} />,
+      count: openChangeCount || projectChanges.length || undefined,
+      highlight: openChangeCount > 0,
+    },
     { id: 'bots', label: 'Bots', icon: <Bot size={15} />, count: projectBots.length || undefined },
     { id: 'library', label: 'Library', icon: <Library size={15} /> },
   ];
@@ -198,7 +239,7 @@ export const ProjectDeliveryTabs: React.FC<{
 
   return (
     <>
-      <nav className="mt-7 flex items-end gap-1 border-b border-white/[0.07]" role="tablist" aria-label="Project sections">
+      <nav className="mt-7 flex items-end gap-1 border-b border-[var(--border-default)]" role="tablist" aria-label="Project sections">
         {tabs.map((item) => (
           <button
             key={item.id}
@@ -208,8 +249,8 @@ export const ProjectDeliveryTabs: React.FC<{
             aria-selected={tab === item.id}
             className={`-mb-px flex h-11 items-center gap-2 border-b-2 px-3 text-[14px] font-medium transition-colors duration-75 ${
               tab === item.id
-                ? 'border-neutral-100 text-neutral-50'
-                : 'border-transparent text-neutral-500 hover:text-neutral-200'
+                ? 'border-[var(--text-primary)] text-[var(--text-primary)]'
+                : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
             {item.icon}
@@ -217,7 +258,9 @@ export const ProjectDeliveryTabs: React.FC<{
             {item.count !== undefined && (
               <span
                 className={`rounded-full px-1.5 text-[11px] tabular-nums leading-[18px] ${
-                  item.highlight ? 'bg-emerald-400/15 text-emerald-300' : 'bg-white/[0.06] text-neutral-400'
+                  item.highlight
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[color-mix(in_srgb,var(--text-primary)_7%,transparent)] text-[var(--text-secondary)]'
                 }`}
               >
                 {item.count}
@@ -233,13 +276,13 @@ export const ProjectDeliveryTabs: React.FC<{
           {!project.local && remoteRequestBots.length > 0 && (
             <div className="mb-4 space-y-2">
               {remoteRequestBots.map((candidate) => (
-                <div key={candidate.id} className="overflow-hidden rounded-2xl bg-amber-400/[0.04] pb-2 ring-1 ring-amber-400/20">
-                  <div className="flex items-center justify-between px-4 pt-2.5 text-[12px] text-amber-200">
+                <div key={candidate.id} className="overflow-hidden rounded-2xl bg-amber-500/[0.06] pb-2 ring-1 ring-amber-500/25">
+                  <div className="flex items-center justify-between px-4 pt-2.5 text-[12px] text-amber-700 dark:text-amber-200">
                     <span className="font-medium">Waiting on you from {candidate.name}</span>
                     <button
                       type="button"
                       onClick={() => onOpenBot(candidate.id)}
-                      className="inline-flex items-center gap-1 text-[11.5px] text-amber-300/80 hover:text-amber-100"
+                      className="inline-flex items-center gap-1 text-[11.5px] opacity-85 hover:opacity-100"
                     >
                       Open bot <ArrowUpRight size={11} />
                     </button>
@@ -248,10 +291,7 @@ export const ProjectDeliveryTabs: React.FC<{
                     botId={candidate.id}
                     requests={candidate.requests}
                     handlers={userActionHandlers}
-                    onOpenThread={(tid) => {
-                      onOpenThread(tid);
-                      return true;
-                    }}
+                    onOpenThread={onOpenThreadIfHere}
                   />
                 </div>
               ))}
@@ -259,18 +299,18 @@ export const ProjectDeliveryTabs: React.FC<{
           )}
 
           {enrichedThreads.length === 0 ? (
-            <div className="rounded-2xl bg-white/[0.025] px-5 py-7 text-center ring-1 ring-white/[0.06]">
+            <div className="rounded-2xl bg-[var(--bg-raised)] px-5 py-7 text-center ring-1 ring-[var(--border-default)]">
               {!project.local ? (
                 <>
-                  <div className="text-[13.5px] font-medium text-neutral-200">Runs on another machine</div>
-                  <p className="mt-1 text-[12.5px] text-neutral-500">
+                  <div className="text-[13.5px] font-medium text-[var(--text-primary)]">Runs on another machine</div>
+                  <p className="mt-1 text-[12.5px] text-[var(--text-muted)]">
                     No mirrored threads from that machine are synced here right now. Message {projectBots[0]?.name ?? 'its bot'} above, or pair the machine in Settings → Remote Control to mirror live threads.
                   </p>
                 </>
               ) : (
                 <>
-                  <div className="text-[13.5px] font-medium text-neutral-200">No threads yet</div>
-                  <p className="mt-1 text-[12.5px] text-neutral-500">
+                  <div className="text-[13.5px] font-medium text-[var(--text-primary)]">No threads yet</div>
+                  <p className="mt-1 text-[12.5px] text-[var(--text-muted)]">
                     Start a new thread, or ask {projectBots[0]?.name ?? 'a bot'} above to kick off work in this project.
                   </p>
                 </>
@@ -292,14 +332,14 @@ export const ProjectDeliveryTabs: React.FC<{
                       aria-checked={active}
                       onClick={() => setStageFilter(active ? null : stage)}
                       className={`min-w-0 rounded-2xl px-3.5 py-3 text-left ring-1 transition duration-100 ${look.tint} ${
-                        active ? 'ring-2 ring-white/40 brightness-110' : `${look.ring} hover:brightness-125`
+                        active ? 'ring-2 ring-[var(--text-primary)]/40' : `${look.ring} hover:ring-[var(--border-strong)]`
                       } ${stageFilter && !active ? 'opacity-55 hover:opacity-90' : ''}`}
                     >
                       <div className="flex items-center gap-1.5">
-                        <span className={`h-1.5 w-1.5 rounded-full ${count > 0 ? look.dot : 'bg-neutral-600'}`} />
-                        <span className="truncate text-[12px] text-neutral-400">{look.card}</span>
+                        <span className={`h-1.5 w-1.5 rounded-full ${count > 0 ? look.dot : 'bg-[var(--text-muted)] opacity-50'}`} />
+                        <span className="truncate text-[12px] text-[var(--text-secondary)]">{look.card}</span>
                       </div>
-                      <div className={`mt-1.5 text-[24px] font-semibold leading-none tabular-nums ${count > 0 ? look.text : 'text-neutral-500'}`}>
+                      <div className={`mt-1.5 text-[24px] font-semibold leading-none tabular-nums ${count > 0 ? look.text : 'text-[var(--text-muted)]'}`}>
                         {count}
                       </div>
                     </button>
@@ -316,8 +356,8 @@ export const ProjectDeliveryTabs: React.FC<{
                     onClick={() => setStarterFilter('all')}
                     className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium transition-colors duration-75 ${
                       starterFilter === 'all'
-                        ? 'bg-white/[0.11] text-white ring-1 ring-white/[0.16]'
-                        : 'bg-white/[0.03] text-neutral-400 ring-1 ring-white/[0.06] hover:bg-white/[0.06] hover:text-neutral-200'
+                        ? 'bg-[color-mix(in_srgb,var(--text-primary)_12%,transparent)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                        : 'bg-[color-mix(in_srgb,var(--text-primary)_4%,transparent)] text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     All
@@ -331,8 +371,8 @@ export const ProjectDeliveryTabs: React.FC<{
                         onClick={() => setStarterFilter(active ? 'all' : option.key)}
                         className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition-colors duration-75 ${
                           active
-                            ? 'bg-white/[0.11] font-medium text-white ring-1 ring-white/[0.16]'
-                            : 'bg-white/[0.03] text-neutral-400 ring-1 ring-white/[0.06] hover:bg-white/[0.06] hover:text-neutral-200'
+                            ? 'bg-[color-mix(in_srgb,var(--text-primary)_12%,transparent)] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                            : 'bg-[color-mix(in_srgb,var(--text-primary)_4%,transparent)] text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] hover:text-[var(--text-primary)]'
                         }`}
                       >
                         {option.kind === 'bot' && option.bot && (
@@ -345,7 +385,7 @@ export const ProjectDeliveryTabs: React.FC<{
                           </span>
                         )}
                         <span className="max-w-[120px] truncate">{option.label}</span>
-                        <span className="text-[10.5px] tabular-nums opacity-60">{option.count}</span>
+                        <span className="text-[10.5px] tabular-nums opacity-65">{option.count}</span>
                       </button>
                     );
                   })}
@@ -356,12 +396,12 @@ export const ProjectDeliveryTabs: React.FC<{
                   {landedUnsettled.length > 0 && (
                     <button
                       type="button"
-                      onClick={settleLanded}
-                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/[0.045] px-2.5 text-[12px] font-medium text-neutral-300 ring-1 ring-white/[0.08] transition-colors hover:bg-white/[0.09] hover:text-white"
+                      onClick={triggerSettleLanded}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] transition-colors hover:bg-[color-mix(in_srgb,var(--text-primary)_10%,transparent)] hover:text-[var(--text-primary)]"
                     >
                       <Archive size={12} />
                       <span>Settle landed</span>
-                      <span className="tabular-nums text-neutral-400">{landedUnsettled.length}</span>
+                      <span className="tabular-nums text-[var(--text-muted)]">{landedUnsettled.length}</span>
                     </button>
                   )}
 
@@ -373,8 +413,8 @@ export const ProjectDeliveryTabs: React.FC<{
                       title="Group threads by who started them"
                       className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] transition-colors duration-75 ${
                         groupByBot
-                          ? 'bg-white/[0.1] font-medium text-white ring-1 ring-white/[0.16]'
-                          : 'bg-white/[0.03] text-neutral-400 ring-1 ring-white/[0.07] hover:bg-white/[0.07] hover:text-neutral-200'
+                          ? 'bg-[color-mix(in_srgb,var(--text-primary)_12%,transparent)] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                          : 'bg-[color-mix(in_srgb,var(--text-primary)_4%,transparent)] text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       <Layers size={12} />
@@ -386,7 +426,7 @@ export const ProjectDeliveryTabs: React.FC<{
                   <div
                     role="group"
                     aria-label="Layout view"
-                    className="inline-flex h-7 items-center rounded-lg bg-white/[0.035] p-0.5 ring-1 ring-white/[0.08]"
+                    className="inline-flex h-7 items-center rounded-lg bg-[color-mix(in_srgb,var(--text-primary)_4%,transparent)] p-0.5 ring-1 ring-[var(--border-default)]"
                   >
                     <button
                       type="button"
@@ -394,7 +434,9 @@ export const ProjectDeliveryTabs: React.FC<{
                       aria-pressed={viewMode === 'list'}
                       title="List view"
                       className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
-                        viewMode === 'list' ? 'bg-white/[0.12] text-white' : 'text-neutral-400 hover:text-neutral-200'
+                        viewMode === 'list'
+                          ? 'bg-[color-mix(in_srgb,var(--text-primary)_14%,transparent)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       <List size={12} />
@@ -409,7 +451,9 @@ export const ProjectDeliveryTabs: React.FC<{
                       aria-pressed={viewMode === 'board'}
                       title="Kanban board view"
                       className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
-                        viewMode === 'board' ? 'bg-white/[0.12] text-white' : 'text-neutral-400 hover:text-neutral-200'
+                        viewMode === 'board'
+                          ? 'bg-[color-mix(in_srgb,var(--text-primary)_14%,transparent)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       <Columns3 size={12} />
@@ -421,14 +465,14 @@ export const ProjectDeliveryTabs: React.FC<{
 
               {/* Active stage filter indicator */}
               {stageFilter && (
-                <div className="mt-3 flex items-center px-1 text-[12.5px] text-neutral-400">
+                <div className="mt-3 flex items-center px-1 text-[12.5px] text-[var(--text-secondary)]">
                   <span>
-                    Showing <span className="font-medium text-neutral-200">{PIPELINE_STAGES[stageFilter].card}</span> · {filteredListItems.length}
+                    Showing <span className="font-medium text-[var(--text-primary)]">{PIPELINE_STAGES[stageFilter].card}</span> · {filteredListItems.length}
                   </span>
                   <button
                     type="button"
                     onClick={() => setStageFilter(null)}
-                    className="ml-auto text-neutral-400 hover:text-neutral-100"
+                    className="ml-auto text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
                     Show all open ›
                   </button>
@@ -443,20 +487,20 @@ export const ProjectDeliveryTabs: React.FC<{
                     return (
                       <div
                         key={stage}
-                        className="flex min-h-[200px] flex-col rounded-2xl bg-white/[0.02] p-2.5 ring-1 ring-white/[0.06]"
+                        className="flex min-h-[200px] flex-col rounded-2xl bg-[var(--bg-raised)] p-2.5 ring-1 ring-[var(--border-subtle)]"
                       >
                         <div className="mb-2 flex items-center justify-between px-1.5 py-1">
-                          <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-neutral-200">
-                            <span className={`h-2 w-2 rounded-full ${items.length > 0 ? look.dot : 'bg-neutral-600'}`} />
+                          <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                            <span className={`h-2 w-2 rounded-full ${items.length > 0 ? look.dot : 'bg-[var(--text-muted)] opacity-50'}`} />
                             {look.card}
                           </span>
-                          <span className="rounded-full bg-white/[0.05] px-1.5 text-[11px] tabular-nums text-neutral-400">
+                          <span className="rounded-full bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] px-1.5 text-[11px] tabular-nums text-[var(--text-secondary)]">
                             {items.length}
                           </span>
                         </div>
 
                         {items.length === 0 ? (
-                          <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-white/[0.05] px-3 py-6 text-center text-[11.5px] text-neutral-600">
+                          <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-6 text-center text-[11.5px] text-[var(--text-muted)]">
                             No threads {look.shortLabel}
                           </div>
                         ) : (
@@ -468,16 +512,17 @@ export const ProjectDeliveryTabs: React.FC<{
                                 tabIndex={0}
                                 onClick={() => onOpenThread(item.thread.id)}
                                 onKeyDown={(event) => {
+                                  if (event.target !== event.currentTarget) return;
                                   if (event.key === 'Enter' || event.key === ' ') {
                                     event.preventDefault();
                                     onOpenThread(item.thread.id);
                                   }
                                 }}
-                                className="group cursor-pointer rounded-xl bg-white/[0.03] p-3 ring-1 ring-white/[0.07] transition-colors duration-75 hover:bg-white/[0.055] hover:ring-white/[0.13] focus-visible:ring-white/30"
+                                className="group cursor-pointer rounded-xl bg-[var(--bg-surface)] p-3 ring-1 ring-[var(--border-default)] transition-colors duration-75 outline-none hover:ring-[var(--border-strong)] focus-visible:ring-2 focus-visible:ring-[var(--text-primary)]/40"
                               >
                                 <div className="flex items-start gap-1.5">
-                                  {item.thread.pinnedAt && <Pin size={11} className="mt-1 shrink-0 text-neutral-500" />}
-                                  <span className="line-clamp-2 flex-1 text-[13px] font-medium leading-snug text-neutral-100">
+                                  {item.thread.pinnedAt && <Pin size={11} className="mt-1 shrink-0 text-[var(--text-muted)]" />}
+                                  <span className="line-clamp-2 flex-1 text-[13px] font-medium leading-snug text-[var(--text-primary)]">
                                     {item.thread.title || 'New thread'}
                                   </span>
                                 </div>
@@ -485,10 +530,10 @@ export const ProjectDeliveryTabs: React.FC<{
                                 <p
                                   className={`mt-1 line-clamp-2 text-[12px] leading-snug ${
                                     item.stage === 'needs'
-                                      ? 'text-amber-200/85'
+                                      ? 'text-amber-600 dark:text-amber-200/85'
                                       : item.stage === 'working'
-                                        ? 'text-sky-300/85'
-                                        : 'text-neutral-400'
+                                        ? 'text-sky-600 dark:text-sky-300/85'
+                                        : 'text-[var(--text-secondary)]'
                                   }`}
                                 >
                                   {item.preview}
@@ -500,18 +545,22 @@ export const ProjectDeliveryTabs: React.FC<{
                                   </div>
                                 )}
 
-                                <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-neutral-500">
+                                <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                                   <StarterBadge starter={item.starter} projectPath={starterPathOf(item)} compact />
                                   <span className="shrink-0 tabular-nums">{formatShortTime(new Date(item.activityAt))}</span>
                                 </div>
 
                                 {(item.change || item.stage === 'done') && (
-                                  <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-white/[0.05] pt-2">
+                                  <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)] pt-2">
                                     {item.change && <ViewChangeButton change={item.change} compact />}
-                                    {item.change?.isReadyToShip && (
+                                    {item.change && item.change.isReadyToShip && (
                                       <ShipChangeButton
                                         change={item.change}
-                                        threadId={item.thread.id}
+                                        ownerThreadId={item.changeOwnerThreadId}
+                                        eligibility={item.shipEligibility}
+                                        remoteShipTarget={item.remoteShipTarget}
+                                        threadStatus={item.thread.status}
+                                        lastRunCompletedAt={item.thread.summary.lastAgentRun?.completedAt ?? null}
                                         onOpenThread={onOpenThread}
                                         onShipped={onRefreshWorkspaces}
                                         compact
@@ -523,7 +572,7 @@ export const ProjectDeliveryTabs: React.FC<{
                                         event.stopPropagation();
                                         threadActions.settleThread(item.thread.id);
                                       }}
-                                      className="ml-auto rounded-md px-1.5 py-0.5 text-[11px] text-neutral-400 hover:bg-white/[0.07] hover:text-neutral-100"
+                                      className="ml-auto rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] hover:text-[var(--text-primary)]"
                                     >
                                       Settle
                                     </button>
@@ -541,7 +590,7 @@ export const ProjectDeliveryTabs: React.FC<{
                 /* LIST VIEW */
                 <div className="mt-3">
                   {filteredListItems.length === 0 ? (
-                    <p className="px-1 py-6 text-[13px] text-neutral-500">
+                    <p className="px-1 py-6 text-[13px] text-[var(--text-muted)]">
                       {stageFilter
                         ? `No threads ${PIPELINE_STAGES[stageFilter].label}.`
                         : starterFilter !== 'all'
@@ -552,14 +601,14 @@ export const ProjectDeliveryTabs: React.FC<{
                     <div className="space-y-5">
                       {groupedByStarter.map((group) => (
                         <div key={group.key}>
-                          <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-neutral-400">
+                          <div className="mb-1 flex items-center gap-2 px-2 text-[12px] font-medium text-[var(--text-secondary)]">
                             <StarterBadge
                               starter={group.starter}
                               projectPath={group.starter.kind === 'bot' ? soleProjectPathOfBot(group.starter.bot) : null}
                             />
-                            <span className="text-neutral-600">· {group.items.length}</span>
+                            <span className="text-[var(--text-muted)]">· {group.items.length}</span>
                           </div>
-                          <div className="overflow-hidden rounded-xl ring-1 ring-white/[0.06]">
+                          <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl bg-[var(--bg-raised)] ring-1 ring-[var(--border-default)]">
                             {group.items.map((item) => (
                               <PipelineThreadRow
                                 key={item.thread.id}
@@ -575,7 +624,7 @@ export const ProjectDeliveryTabs: React.FC<{
                       ))}
                     </div>
                   ) : (
-                    <div className="divide-y divide-white/[0.05] overflow-hidden rounded-xl bg-white/[0.015] ring-1 ring-white/[0.06]">
+                    <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl bg-[var(--bg-raised)] ring-1 ring-[var(--border-default)]">
                       {filteredListItems.map((item) => (
                         <PipelineThreadRow
                           key={item.thread.id}
@@ -589,15 +638,26 @@ export const ProjectDeliveryTabs: React.FC<{
                     </div>
                   )}
 
-                  {!stageFilter && counts.snoozed > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setStageFilter('snoozed')}
-                      className="mt-2 px-1 py-1.5 text-[12.5px] text-neutral-500 hover:text-neutral-200"
-                    >
-                      {counts.snoozed} snoozed ›
-                    </button>
-                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-3 px-1">
+                    {!stageFilter && counts.snoozed > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setStageFilter('snoozed')}
+                        className="py-1.5 text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {counts.snoozed} snoozed ›
+                      </button>
+                    )}
+                    {!stageFilter && counts.draft > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setStageFilter('draft')}
+                        className="py-1.5 text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {counts.draft} empty draft{counts.draft === 1 ? '' : 's'} ›
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </>
@@ -608,48 +668,57 @@ export const ProjectDeliveryTabs: React.FC<{
       {tab === 'changes' && (
         <div className="mt-5">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="text-[12.5px] text-neutral-400">
+            <div className="text-[12.5px] text-[var(--text-secondary)]">
               {openChangeCount > 0
-                ? `${openChangeCount} open change${openChangeCount === 1 ? '' : 's'} ready to review & ship`
+                ? `${openChangeCount} open change${openChangeCount === 1 ? '' : 's'} in this project`
                 : 'Changes tracked across this project’s workspaces'}
             </div>
             <button
               type="button"
               disabled={refreshingChanges || projectChanges.length === 0}
               onClick={() => void refreshChangesFromSource()}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-white/[0.045] px-2.5 text-[12px] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-white disabled:opacity-45"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] px-2.5 text-[12px] text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_10%,transparent)] hover:text-[var(--text-primary)] disabled:opacity-45"
             >
               <RefreshCw size={12} className={refreshingChanges ? 'animate-spin' : ''} />
               <span>Sync status</span>
             </button>
           </div>
+          {syncError && (
+            <div
+              role="alert"
+              className="mb-3 flex items-center gap-2 rounded-xl bg-amber-500/10 px-3.5 py-2 text-[12px] text-amber-700 dark:text-amber-200 ring-1 ring-amber-500/25"
+            >
+              <AlertTriangle size={13} className="shrink-0" />
+              <span className="min-w-0 flex-1">{syncError}</span>
+            </div>
+          )}
           {projectChanges.length === 0 ? (
-            <div className="rounded-2xl bg-white/[0.025] px-5 py-8 text-center ring-1 ring-white/[0.06]">
-              <div className="text-[13.5px] font-medium text-neutral-200">No active changes tracked yet</div>
-              <p className="mt-1 text-[12.5px] text-neutral-500">
+            <div className="rounded-2xl bg-[var(--bg-raised)] px-5 py-8 text-center ring-1 ring-[var(--border-default)]">
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">No active changes tracked yet</div>
+              <p className="mt-1 text-[12.5px] text-[var(--text-muted)]">
                 Changes opened in Durango workspaces (`durango-code change create`) appear here automatically with check status and one-click shipping.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-white/[0.05] overflow-hidden rounded-2xl bg-white/[0.02] ring-1 ring-white/[0.07]">
+            <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-2xl bg-[var(--bg-raised)] ring-1 ring-[var(--border-default)]">
               {projectChanges.map((item) => {
                 const change = item.change!;
                 return (
                   <div
                     key={`${item.thread.id}:${change.changeId}`}
-                    className="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-white/[0.025]"
+                    className="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-[color-mix(in_srgb,var(--text-primary)_3%,transparent)]"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <ChangeStatusPill change={change} />
-                        <span className="truncate text-[13.5px] font-medium text-neutral-100">
+                        <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
                           {change.title || item.thread.title || change.changeId}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-neutral-400">
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                         <span className="truncate">{item.preview}</span>
                         {change.checkedTargets.length > 0 && (
-                          <span className="shrink-0 text-[11px] text-emerald-300/80">
+                          <span className="shrink-0 text-[11px] text-emerald-600 dark:text-emerald-300/85">
                             · checks passed ({change.checkedTargets.join(', ')})
                           </span>
                         )}
@@ -660,7 +729,11 @@ export const ProjectDeliveryTabs: React.FC<{
                       {change.isReadyToShip && (
                         <ShipChangeButton
                           change={change}
-                          threadId={item.thread.id}
+                          ownerThreadId={item.changeOwnerThreadId}
+                          eligibility={item.shipEligibility}
+                          remoteShipTarget={item.remoteShipTarget}
+                          threadStatus={item.thread.status}
+                          lastRunCompletedAt={item.thread.summary.lastAgentRun?.completedAt ?? null}
                           onOpenThread={onOpenThread}
                           onShipped={onRefreshWorkspaces}
                         />
@@ -668,7 +741,7 @@ export const ProjectDeliveryTabs: React.FC<{
                       <button
                         type="button"
                         onClick={() => onOpenThread(item.thread.id)}
-                        className="inline-flex h-7 items-center gap-1 rounded-md bg-white/[0.045] px-2.5 text-[12px] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.09] hover:text-white"
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] px-2.5 text-[12px] text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_10%,transparent)] hover:text-[var(--text-primary)]"
                       >
                         Open thread <ArrowUpRight size={11} />
                       </button>
@@ -690,23 +763,23 @@ export const ProjectDeliveryTabs: React.FC<{
               return (
                 <div
                   key={candidate.id}
-                  className="flex flex-col rounded-2xl bg-white/[0.025] p-4 ring-1 ring-white/[0.07] transition-colors hover:bg-white/[0.04]"
+                  className="flex flex-col rounded-2xl bg-[var(--bg-raised)] p-4 ring-1 ring-[var(--border-default)] transition-colors hover:bg-[var(--bg-surface)]"
                 >
                   <div className="flex items-start gap-3">
-                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-[17px] ring-1 ring-white/[0.09]">
+                    <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] text-[17px] ring-1 ring-[var(--border-default)]">
                       <BotFaceMini bot={candidate} px={22} projectPath={projectBots.length === 1 ? project.path : null} />
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[14px] font-semibold text-neutral-100">{candidate.name}</span>
+                        <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">{candidate.name}</span>
                         {candidate.projectPrimary && (
-                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-400/12 px-1.5 text-[10px] font-medium leading-[16px] text-amber-300 ring-1 ring-amber-400/20">
+                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 text-[10px] font-medium leading-[16px] text-amber-600 dark:text-amber-300 ring-1 ring-amber-500/25">
                             <Crown size={9} /> Primary
                           </span>
                         )}
-                        {working && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />}
+                        {working && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-500" />}
                       </div>
-                      <div className="mt-0.5 line-clamp-2 text-[12px] text-neutral-400">
+                      <div className="mt-0.5 line-clamp-2 text-[12px] text-[var(--text-secondary)]">
                         {candidate.job?.trim() || 'Project assistant'}
                       </div>
                     </div>
@@ -728,14 +801,14 @@ export const ProjectDeliveryTabs: React.FC<{
                         {summary.workingCount} working
                       </span>
                     )}
-                    <span className="ml-auto text-neutral-500">Active {relativeBotTime(candidate.lastActivityAt)}</span>
+                    <span className="ml-auto text-[var(--text-muted)]">Active {relativeBotTime(candidate.lastActivityAt)}</span>
                   </div>
 
-                  <div className="mt-3 flex items-center justify-end gap-2 border-t border-white/[0.05] pt-2.5">
+                  <div className="mt-3 flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2.5">
                     <button
                       type="button"
                       onClick={() => onOpenBot(candidate.id)}
-                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/[0.07] px-2.5 text-[12px] font-medium text-neutral-100 ring-1 ring-white/[0.1] hover:bg-white/[0.12]"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_13%,transparent)]"
                     >
                       Open chat <ArrowUpRight size={12} />
                     </button>
@@ -743,11 +816,11 @@ export const ProjectDeliveryTabs: React.FC<{
                 </div>
               );
             })}
-            {(project.local || project.key) && (
+            {(project.local || project.key) && !project.isUnassigned && (
               <button
                 type="button"
                 onClick={onRequestNewBot}
-                className="flex min-h-[120px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-white/[0.12] bg-white/[0.015] p-4 text-[13px] text-neutral-400 transition-colors hover:border-white/[0.2] hover:bg-white/[0.035] hover:text-neutral-100"
+                className="flex min-h-[120px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[var(--border-default)] bg-[color-mix(in_srgb,var(--text-primary)_2%,transparent)] p-4 text-[13px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] hover:text-[var(--text-primary)]"
               >
                 <Plus size={16} />
                 <span>Add specialist bot</span>
@@ -781,7 +854,7 @@ const PipelineThreadRow: React.FC<{
         event.stopPropagation();
         run();
       }}
-      className="rounded-md px-2 py-1 text-[11.5px] text-neutral-400 hover:bg-white/[0.08] hover:text-neutral-100"
+      className="rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[color-mix(in_srgb,var(--text-primary)_9%,transparent)] hover:text-[var(--text-primary)]"
     >
       {label}
     </button>
@@ -793,42 +866,59 @@ const PipelineThreadRow: React.FC<{
       tabIndex={0}
       onClick={onOpen}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           onOpen();
         }
       }}
-      className="group flex cursor-pointer items-center gap-3 px-3.5 py-2.5 outline-none transition-colors duration-75 hover:bg-white/[0.03] focus-visible:bg-white/[0.04]"
+      className="group flex cursor-pointer items-center gap-3 px-3.5 py-2.5 outline-none transition-colors duration-75 hover:bg-[color-mix(in_srgb,var(--text-primary)_4%,transparent)] focus-visible:bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)]"
     >
       <span className={`h-2 w-2 shrink-0 rounded-full ${look.dot}`} aria-label={look.card} />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
-          {thread.pinnedAt && <Pin size={11} className="shrink-0 text-neutral-500" />}
-          <span className={`truncate text-[14px] ${unseen || stage === 'needs' ? 'font-medium text-neutral-50' : 'text-neutral-100'}`}>
+          {thread.pinnedAt && <Pin size={11} className="shrink-0 text-[var(--text-muted)]" />}
+          <span className={`truncate text-[14px] ${unseen || stage === 'needs' ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-primary)]'}`}>
             {thread.title || 'New thread'}
           </span>
           {item.machineName && (
-            <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-400">{item.machineName}</span>
+            <span className="rounded bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+              {item.machineName}
+            </span>
           )}
           {change && <ChangeStatusPill change={change} compact />}
         </div>
         <div
           className={`mt-0.5 truncate text-[12.5px] ${
-            stage === 'needs' ? 'text-amber-200/85' : stage === 'working' ? 'text-sky-300/85' : 'text-neutral-400'
+            stage === 'needs'
+              ? 'text-amber-600 dark:text-amber-200/85'
+              : stage === 'working'
+                ? 'text-sky-600 dark:text-sky-300/85'
+                : 'text-[var(--text-secondary)]'
           }`}
         >
           {preview}
-          {model ? <span className="text-neutral-600"> · {model}</span> : null}
+          {model ? <span className="text-[var(--text-muted)]"> · {model}</span> : null}
         </div>
       </div>
 
-      {/* Inline change actions (always visible for ready changes, hover for secondary actions) */}
+      {/* Inline change actions (keyboard reachable via group-focus-within as well as hover) */}
       <div className="flex shrink-0 items-center gap-1">
         {change && <ViewChangeButton change={change} compact />}
-        {change?.isReadyToShip && (
-          <ShipChangeButton change={change} threadId={thread.id} onOpenThread={() => onOpen()} onShipped={onShipped} compact />
+        {change && change.isReadyToShip && (
+          <ShipChangeButton
+            change={change}
+            ownerThreadId={item.changeOwnerThreadId}
+            eligibility={item.shipEligibility}
+            remoteShipTarget={item.remoteShipTarget}
+            threadStatus={thread.status}
+            lastRunCompletedAt={thread.summary.lastAgentRun?.completedAt ?? null}
+            onOpenThread={() => onOpen()}
+            onShipped={onShipped}
+            compact
+          />
         )}
-        <div className="hidden items-center gap-0.5 group-hover:flex">
+        <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
           {thread.pinnedAt ? quick('Unpin', () => actions.unpinThread(thread.id)) : quick('Pin', () => actions.pinThread(thread.id))}
           {!thread.settledAt && (thread.snoozedAt ? quick('Wake', () => actions.unsnoozeThread(thread.id)) : quick('Snooze', () => actions.snoozeThread(thread.id)))}
           {thread.settledAt ? quick('Reopen', () => actions.unsettleThread(thread.id)) : quick('Settle', () => actions.settleThread(thread.id))}
@@ -838,7 +928,7 @@ const PipelineThreadRow: React.FC<{
       <div className="hidden w-24 shrink-0 sm:block">
         <StarterBadge starter={starter} projectPath={starterProjectPath} compact />
       </div>
-      <span className="w-11 shrink-0 text-right text-[12px] tabular-nums text-neutral-500">
+      <span className="w-11 shrink-0 text-right text-[12px] tabular-nums text-[var(--text-muted)]">
         {formatShortTime(new Date(item.activityAt))}
       </span>
     </div>

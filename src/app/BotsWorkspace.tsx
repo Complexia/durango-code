@@ -143,13 +143,16 @@ import {
   computeFleetOverview,
   computeProjectHealth,
   enrichProjectThreads,
+  resolveWorkspaceOwnership,
+  settleLandedThreads,
   type BotWorkSummary,
   type CommandCenterProject,
   type EnrichedThread,
   type FleetOverview,
   type ProjectWithHealth,
+  type SettleLandedCandidate,
 } from './commandCenter';
-import { useWorkspaceStatuses } from './useWorkspaceStatuses';
+import { useWorkspaceStatuses, type RemoteSyncBatchResult } from './useWorkspaceStatuses';
 import { ProjectsCommandCenter } from './ProjectsCommandCenter';
 import { ProjectDeliveryTabs } from './ProjectDeliveryView';
 import { BotWorkRadarRail } from './BotWorkRadarRail';
@@ -630,11 +633,12 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     return { primaryBots: primary, standaloneBots: standalone, sidebarProjectGroups: groups };
   }, [bots, projectKeys, projectOrder, projects]);
 
-  // Local workspace status polling (zero subprocess spawns, reads .durango/change.json directly).
+  // Local workspace status polling (async non-blocking batch reader, zero subprocess spawns).
   const {
     statuses: workspaceStatuses,
+    staleError: workspaceStatusError,
     refresh: refreshWorkspaces,
-    refreshRemote: refreshRemoteChange,
+    refreshRemoteMany: refreshRemoteChanges,
   } = useWorkspaceStatuses(threads, true);
 
   // Gentle 4s tick only while at least one thread is running, so elapsed working
@@ -696,6 +700,8 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [bots, projectKeys, projects, sentAnswers, threads]
   );
 
+  const workspaceOwnership = useMemo(() => resolveWorkspaceOwnership(threads), [threads]);
+
   const projectsWithHealth = useMemo<ProjectWithHealth[]>(() => {
     void liveTick;
     const transcripts = useOrionStore.getState().transcripts;
@@ -704,9 +710,11 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     return projectEntries.map((project) => {
       const enrichedThreads = enrichProjectThreads({
         project,
+        allThreads: threads,
         allBots: list,
         attentionThreadIds,
         workspaceStatuses,
+        workspaceOwnership,
         transcripts,
         sentAnswers,
         now,
@@ -717,7 +725,7 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
         health: computeProjectHealth(project, enrichedThreads),
       };
     });
-  }, [attentionThreadIds, bots, liveTick, projectEntries, sentAnswers, workspaceStatuses]);
+  }, [attentionThreadIds, bots, liveTick, projectEntries, sentAnswers, threads, workspaceOwnership, workspaceStatuses]);
 
   const allEnrichedItems = useMemo<EnrichedThread[]>(
     () => projectsWithHealth.flatMap((entry) => entry.enrichedThreads),
@@ -749,11 +757,41 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     return map;
   }, [allEnrichedItems, bots]);
 
+  // Centralized live-revalidated bulk "Settle landed" handler used by Projects, Project, and Sweep.
+  const handleSettleLanded = useCallback(
+    (candidates: SettleLandedCandidate[]) => {
+      const { settledIds, skippedIds } = settleLandedThreads({
+        candidates,
+        getLiveThreads: () => useOrionStore.getState().threads,
+        attentionThreadIds,
+        workspaceStatuses,
+        settleThread: threadActions.settleThread,
+      });
+      if (settledIds.length === 0) {
+        toast.message(
+          skippedIds.length > 0
+            ? 'No landed threads were settled — they are now running, waiting on you, or hold a newer change.'
+            : 'No landed threads to settle.'
+        );
+        return;
+      }
+      const plural = settledIds.length === 1 ? '' : 's';
+      if (skippedIds.length > 0) {
+        toast.success(`Settled ${settledIds.length} landed thread${plural}`, {
+          description: `${skippedIds.length} skipped because they became active, needed attention, or changed.`,
+        });
+      } else {
+        toast.success(`Settled ${settledIds.length} landed thread${plural}`);
+      }
+    },
+    [attentionThreadIds, threadActions.settleThread, workspaceStatuses]
+  );
+
   // Every project selectable in the New Bot modal (local projects + remote projects with bots).
   const newBotProjectOptions = useMemo<NewBotProjectOption[]>(
     () =>
       projectEntries
-        .filter((entry) => !entry.id.startsWith('bot:') && (!entry.id.startsWith('project:') || Boolean(entry.key)))
+        .filter((entry) => !entry.isUnassigned && !entry.id.startsWith('bot:') && (!entry.id.startsWith('project:') || Boolean(entry.key)))
         .map((entry) => ({
           projectId: !entry.id.startsWith('project:') ? entry.id : null,
           key: entry.key,
@@ -789,12 +827,17 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   );
 
   // A thread opened from Projects, a Project page, or Sweep shows in the usual
-  // thread view. Esc returns to where it came from when no menu is open.
+  // thread view. Esc returns to where it came from when no menu/dialog is open.
   const threadFromProjectId = v3?.threadFromProjectId ?? null;
   const threadFromView = v3?.threadFromView ?? (threadFromProjectId ? 'project' : null);
   const openProjectThread = (threadId: string) => {
     threadActions.selectThread(threadId);
     setSidebarV3Settings({ view: 'thread', threadFromProjectId: selectedProjectId, threadFromView: 'project' });
+  };
+  const openProjectThreadIfHere = (threadId: string) => {
+    if (!threadIsHere(threadId)) return false;
+    openProjectThread(threadId);
+    return true;
   };
   const openCommandCenterThread = (threadId: string) => {
     threadActions.selectThread(threadId);
@@ -803,6 +846,11 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   const openSweepThread = (threadId: string) => {
     threadActions.selectThread(threadId);
     setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'sweep' });
+  };
+  const openSweepThreadIfHere = (threadId: string) => {
+    if (!threadIsHere(threadId)) return false;
+    openSweepThread(threadId);
+    return true;
   };
   // A bot reply's Open thread button: the thread in the usual thread view.
   const openBotThread = (threadId: string) => {
@@ -1500,7 +1548,9 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               soleProjectPathOfBot={soleProjectPathOfBot}
               threadActions={threadActions}
               userActionHandlers={userActionHandlers}
+              onSettleLanded={handleSettleLanded}
               onOpenThread={openSweepThread}
+              onOpenThreadIfHere={openSweepThreadIfHere}
               onOpenBot={openBot}
               onOpenProject={openProject}
               onOpenProjects={openProjects}
@@ -1512,8 +1562,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               entries={projectsWithHealth}
               fleet={fleetOverview}
               sweepCount={sweepQueue.totalActionable}
+              staleError={workspaceStatusError}
               soleProjectPathOfBot={soleProjectPathOfBot}
               threadActions={threadActions}
+              onSettleLanded={handleSettleLanded}
               onOpenProject={openProject}
               onOpenThread={openCommandCenterThread}
               onOpenBot={openBot}
@@ -1532,12 +1584,14 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               onOpenBot={openBot}
               onNewThread={newProjectThread}
               onOpenThread={openProjectThread}
+              onOpenThreadIfHere={openProjectThreadIfHere}
               onBotAdded={botAdded}
               onRequestNewBot={(project) => setBotModal({ mode: 'create', project })}
               threadActions={threadActions}
               userActionHandlers={userActionHandlers}
+              onSettleLanded={handleSettleLanded}
               onRefreshWorkspaces={() => void refreshWorkspaces()}
-              onRefreshRemoteChange={refreshRemoteChange}
+              onRefreshRemoteMany={refreshRemoteChanges}
               account={account}
             />
           ) : !ready ? (
@@ -2106,12 +2160,14 @@ const ProjectPage: React.FC<{
   onOpenBot: (botId: string) => void;
   onNewThread: (projectId: string) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenThreadIfHere: (threadId: string) => boolean;
   onBotAdded: (bot: DesktopBot) => void;
   onRequestNewBot: (project: NewBotProjectOption) => void;
   threadActions: SidebarV2Actions;
   userActionHandlers?: UserActionHandlers;
+  onSettleLanded: (candidates: SettleLandedCandidate[]) => void;
   onRefreshWorkspaces: () => void;
-  onRefreshRemoteChange: (thread: Thread) => Promise<unknown>;
+  onRefreshRemoteMany: (threads: readonly Thread[]) => Promise<RemoteSyncBatchResult>;
   /** The account the Bots view shows ('local' signed out): unsent prompts are kept per account. */
   account: string | null;
 }> = ({
@@ -2124,12 +2180,14 @@ const ProjectPage: React.FC<{
   onOpenBot,
   onNewThread,
   onOpenThread,
+  onOpenThreadIfHere,
   onBotAdded,
   onRequestNewBot,
   threadActions,
   userActionHandlers,
+  onSettleLanded,
   onRefreshWorkspaces,
-  onRefreshRemoteChange,
+  onRefreshRemoteMany,
   account,
 }) => {
   const { project: entry, enrichedThreads, health } = entryWithHealth;
@@ -2172,23 +2230,23 @@ const ProjectPage: React.FC<{
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-white/[0.06] px-5">
-        <button type="button" onClick={onBack} className="text-[13.5px] text-neutral-500 hover:text-neutral-200">
+      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-5">
+        <button type="button" onClick={onBack} className="text-[13.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]">
           Projects
         </button>
-        <ChevronRight size={13} className="text-neutral-600" />
-        <span className="truncate text-[14.5px] font-semibold text-neutral-100">{entry.name}</span>
+        <ChevronRight size={13} className="text-[var(--text-muted)] opacity-70" />
+        <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">{entry.name}</span>
         {entry.path && (
-          <span className="ml-1 hidden truncate rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-neutral-400 md:inline">
+          <span className="ml-1 hidden truncate rounded-md bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] md:inline">
             {entry.path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')}
           </span>
         )}
         <span className="ml-auto flex items-center gap-1.5">
-          {(local || entry.key) && (
+          {(local || entry.key) && !entry.isUnassigned && (
             <button
               type="button"
               onClick={requestNewBot}
-              className="flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.06]"
+              className="flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_7%,transparent)] hover:text-[var(--text-primary)]"
             >
               <Plus size={14} /> New bot
             </button>
@@ -2197,32 +2255,34 @@ const ProjectPage: React.FC<{
             <button
               type="button"
               onClick={() => onNewThread(entry.id)}
-              className="flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.06]"
+              className="flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] text-[var(--text-secondary)] ring-1 ring-[var(--border-default)] hover:bg-[color-mix(in_srgb,var(--text-primary)_7%,transparent)] hover:text-[var(--text-primary)]"
             >
               <Plus size={14} /> New thread
             </button>
           )}
         </span>
       </div>
-      {error && <div className="border-b border-white/[0.06] bg-red-500/10 px-5 py-2 text-[12.5px] text-red-300">{error}</div>}
+      {error && <div className="border-b border-[var(--border-subtle)] bg-red-500/10 px-5 py-2 text-[12.5px] text-red-500 dark:text-red-300">{error}</div>}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <div className="mx-auto w-full max-w-[1160px] px-8 pb-10 pt-7">
-          <ProjectBotBox
-            entry={entry}
-            account={account}
-            bots={projectBots}
-            bot={bot}
-            local={local}
-            onSelectBot={setSelectedProjectBotId}
-            onOpenBot={onOpenBot}
-            onRequestNewBot={requestNewBot}
-            onBotCreated={(created) => {
-              setCreatedBot(created);
-              setSelectedProjectBotId(created.id);
-              onBotAdded(created);
-            }}
-            onError={setError}
-          />
+          {!entry.isUnassigned && (
+            <ProjectBotBox
+              entry={entry}
+              account={account}
+              bots={projectBots}
+              bot={bot}
+              local={local}
+              onSelectBot={setSelectedProjectBotId}
+              onOpenBot={onOpenBot}
+              onRequestNewBot={requestNewBot}
+              onBotCreated={(created) => {
+                setCreatedBot(created);
+                setSelectedProjectBotId(created.id);
+                onBotAdded(created);
+              }}
+              onError={setError}
+            />
+          )}
           <ProjectDeliveryTabs
             project={entry}
             enrichedThreads={enrichedThreads}
@@ -2234,23 +2294,29 @@ const ProjectPage: React.FC<{
             onChangeViewMode={onChangeViewMode}
             threadActions={threadActions}
             userActionHandlers={userActionHandlers}
+            onSettleLanded={onSettleLanded}
             onOpenThread={onOpenThread}
+            onOpenThreadIfHere={onOpenThreadIfHere}
             onOpenBot={onOpenBot}
             onRequestNewBot={requestNewBot}
             onRefreshWorkspaces={onRefreshWorkspaces}
-            onRefreshRemoteChange={onRefreshRemoteChange}
+            onRefreshRemoteMany={onRefreshRemoteMany}
             renderLibrary={() =>
-              local || bot ? (
+              (local && !entry.isUnassigned) || bot ? (
                 <ProjectLibrary
                   key={entry.id}
-                  target={(local ? { projectId: entry.id } : { botId: bot!.id }) as BotProjectTarget}
+                  target={(local && !entry.isUnassigned ? { projectId: entry.id } : { botId: bot!.id }) as BotProjectTarget}
                   name={entry.name}
                   path={entry.path}
                   bots={projectBots}
                   onOpenBot={onOpenBot}
                 />
               ) : (
-                <div className="px-4 py-6 text-[13px] text-neutral-500">Create a bot for this project to keep notes and files.</div>
+                <div className="px-4 py-6 text-[13px] text-[var(--text-muted)]">
+                  {entry.isUnassigned
+                    ? 'Library notes and files belong to named projects.'
+                    : 'Create a bot for this project to keep notes and files.'}
+                </div>
               )
             }
           />
@@ -2514,6 +2580,8 @@ const ProjectBotBox: React.FC<{
  * going back from a thread to the project it was opened from.
  */
 const THREAD_VIEW_OPEN_MENUS = [
+  '[role="dialog"]',
+  '[aria-modal="true"]',
   '[role="menu"]',
   '[role="listbox"]',
   '[aria-haspopup][aria-expanded="true"]',
@@ -3534,16 +3602,21 @@ const BotPane: React.FC<{
     if (element && stick.current && range.following) element.scrollTop = element.scrollHeight;
   }, [thread?.messages.length, pending.length, liveKey, range.following]);
 
+  // Decouple Radar computation from unrelated live bot typing / message polls by
+  // keying strictly on stable bot identity fields rather than the full `thread` object.
+  const radarBotId = thread?.bot.id ?? null;
+  const radarBotRole = thread?.bot.role ?? null;
+  const radarBotName = thread?.bot.name ?? '';
   const radarSummary = useMemo(
     () =>
-      thread
+      radarBotId && radarBotRole
         ? computeBotWorkSummary({
-            bot: thread.bot,
+            bot: { id: radarBotId, name: radarBotName, role: radarBotRole } as DesktopBot,
             allItems: allEnrichedItems,
-            scope: thread.bot.role === 'primary' ? 'fleet' : 'bot',
+            scope: radarBotRole === 'primary' ? 'fleet' : 'bot',
           })
         : null,
-    [allEnrichedItems, thread]
+    [allEnrichedItems, radarBotId, radarBotName, radarBotRole]
   );
 
   if (!thread) {

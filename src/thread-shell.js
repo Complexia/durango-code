@@ -72,13 +72,16 @@ export const workStartedAt = (messages, message) => {
 const finiteOrNull = (value) => (Number.isFinite(value) ? value : null);
 
 const OUTCOME_PREVIEW_MAX = 180;
+const OUTCOME_PREVIEW_SCAN_CHARS = 2_000;
 
 /** Crisp single-line plain-text preview from a completed message's markdown/text. */
 export const formatOutcomePreview = (raw, max = OUTCOME_PREVIEW_MAX) => {
-  if (typeof raw !== 'string' || !raw.trim()) return undefined;
-  let cleaned = raw
-    // Drop fenced code blocks so code dumps don't drown out the human summary.
-    .replace(/```[\s\S]*?```/g, ' ')
+  if (typeof raw !== 'string') return undefined;
+  const bounded = raw.length > OUTCOME_PREVIEW_SCAN_CHARS ? raw.slice(0, OUTCOME_PREVIEW_SCAN_CHARS) : raw;
+  if (!bounded.trim()) return undefined;
+  let cleaned = bounded
+    // Drop fenced code blocks (closed or truncated by the scan cap).
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
     // Replace markdown images/links with their visible text.
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     // Strip heading markers, list bullets, blockquotes, inline formatting.
@@ -99,18 +102,9 @@ export const summarizeThreadMessages = (messages) => {
   let workedMs = 0;
   const runningRunStarts = [];
   let lastAgentRun = null;
-  let outcomePreview;
-  let fallbackUserPreview;
   for (const message of list) {
     if (!message || typeof message !== 'object') continue;
-    if (message.role === 'user') {
-      hasUserMessage = true;
-      const preview = formatOutcomePreview(message.content);
-      if (preview) fallbackUserPreview = preview;
-    } else if (message.role === 'agent' && message.status !== 'running') {
-      const preview = formatOutcomePreview(message.content) ?? (message.status === 'error' ? formatOutcomePreview(message.statusText) : undefined);
-      if (preview) outcomePreview = preview;
-    }
+    if (message.role === 'user') hasUserMessage = true;
     if (message.kind !== 'agent-run') continue;
     if (message.role === 'agent') agentRunCount += 1;
     lastAgentRun = message;
@@ -123,7 +117,35 @@ export const summarizeThreadMessages = (messages) => {
       runningRunStarts.push(started);
     }
   }
-  const resolvedOutcomePreview = outcomePreview ?? fallbackUserPreview;
+  // Scan backward so we only format the single newest eligible finished reply
+  // (or user prompt fallback) instead of formatting every historical message.
+  let resolvedOutcomePreview;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i];
+    if (!message || typeof message !== 'object') continue;
+    if (message.role === 'agent' && message.status !== 'running') {
+      const preview =
+        formatOutcomePreview(message.content) ??
+        (message.status === 'error' ? formatOutcomePreview(message.statusText) : undefined);
+      if (preview) {
+        resolvedOutcomePreview = preview;
+        break;
+      }
+    }
+  }
+  if (!resolvedOutcomePreview) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const message = list[i];
+      if (!message || typeof message !== 'object') continue;
+      if (message.role === 'user') {
+        const preview = formatOutcomePreview(message.content);
+        if (preview) {
+          resolvedOutcomePreview = preview;
+          break;
+        }
+      }
+    }
+  }
   const last = list.at(-1);
   // "Working 12s" in the sidebar: the start of the newest stretch of work.
   let workingSince = null;

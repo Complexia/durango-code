@@ -44,15 +44,33 @@ type Props = {
   onRemove: () => void;
   /** The workspace directory is gone (removed by the agent or outside the app). */
   onMissing: () => void;
+  /** Observed change status (e.g. from Source lookup or successful land) so the owning thread retains terminal status after workspace cleanup. */
+  onChangeObserved?: (change: {
+    changeId: string;
+    status: NonNullable<DurangoWorkspaceStatus['change']>['status'];
+    url: string | null;
+    title: string | null;
+    sourceConfirmed?: boolean;
+  }) => void;
 };
 
-const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({ workspace, disabled, onRemove, onMissing }: Props) {
+const TERMINAL_STATUSES = new Set(['landed', 'archived', 'abandoned']);
+
+const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
+  workspace,
+  disabled,
+  onRemove,
+  onMissing,
+  onChangeObserved,
+}: Props) {
   const [open, setOpen] = React.useState(false);
   const [status, setStatus] = React.useState<DurangoWorkspaceStatus | null>(null);
   const [busy, setBusy] = React.useState<'land' | 'serve' | 'stop' | null>(null);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const onMissingRef = React.useRef(onMissing);
   onMissingRef.current = onMissing;
+  const onChangeObservedRef = React.useRef(onChangeObserved);
+  onChangeObservedRef.current = onChangeObserved;
   const focusCooldownRef = React.useRef(createFocusCooldown(FOCUS_REFRESH_COOLDOWN_MS));
   const visibilityCooldownRef = React.useRef(createFocusCooldown(VISIBILITY_REFRESH_COOLDOWN_MS));
   const lastPorts = workspace.portBase + workspace.portBlock - 1;
@@ -67,7 +85,16 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({ wo
         .catch(() => null);
       if (next?.ok && !next.exists) onMissingRef.current();
       if (next?.ok) {
-        // A local poll keeps the URL and title the last remote lookup found.
+        if (next.change) {
+          onChangeObservedRef.current?.({
+            changeId: next.change.changeId,
+            status: next.change.status,
+            url: next.change.url,
+            title: next.change.title,
+            sourceConfirmed: remote,
+          });
+        }
+        // A local poll keeps the URL, title, and any confirmed terminal status the last remote lookup found.
         setStatus((current) =>
           !remote && next.change && current?.change?.changeId === next.change.changeId
             ? {
@@ -76,7 +103,10 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({ wo
                   ...next.change,
                   url: current.change.url,
                   title: current.change.title,
-                  status: next.change.status ?? current.change.status,
+                  status:
+                    current.change.status && TERMINAL_STATUSES.has(current.change.status)
+                      ? current.change.status
+                      : (next.change.status ?? current.change.status),
                 },
               }
             : next
@@ -152,6 +182,13 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({ wo
     try {
       const result = await window.orion.landDurangoWorkspace({ path: workspace.path });
       if (result.ok) {
+        onChangeObservedRef.current?.({
+          changeId: result.changeId ?? change.changeId,
+          status: 'landed',
+          url: result.url ?? change.url ?? null,
+          title: change.title ?? null,
+          sourceConfirmed: true,
+        });
         toast.success(`${result.changeId ?? change.changeId} is merged and live`, {
           ...(result.url
             ? { action: { label: 'Open', onClick: () => void window.orion?.openExternalUrl(result.url!) } }
