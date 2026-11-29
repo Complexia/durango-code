@@ -16,6 +16,20 @@ import {
   rewriteIndexHtmlCsp,
 } from '../src/renderer-csp.js';
 import { rendererDevCspPlugin } from '../vite.renderer.config.mjs';
+import {
+  MCP_APP_FRAME_PROTOCOL,
+  buildMcpAppCsp,
+  sanitizeCspDomain,
+  sanitizeMcpAppCsp,
+} from '../src/mcp-app-csp.js';
+import {
+  clearMcpAppFrames,
+  clearMcpAppResourceHandles,
+  createMcpAppFrame,
+  handleMcpAppFrameRequest,
+  issueMcpAppResourceHandle,
+  revokeMcpAppFrame,
+} from '../src/main/mcp-apps.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const codeRoot = path.resolve(here, '..');
@@ -197,5 +211,151 @@ assert.ok(totalOpenExternalCalls >= 10, `expected to audit all shell.openExterna
 
 const mainSource = await fs.readFile(path.join(codeRoot, 'src/main.js'), 'utf8');
 assert.match(mainSource, /attachMainWindowCsp\(mainWindow\)/);
+
+// --- 4. MCP Apps v2 isolated origin CSP, token gating & main CSP integrity ---
+
+// Main renderer CSP is NOT weakened: only frame-src adds durango-mcp-app:;
+// script-src, style-src, connect-src, img-src, media-src stay strict.
+assert.match(RENDERER_CSP_PROD, /frame-src 'self' orion-attachment: durango-mcp-app:/);
+assert.match(RENDERER_CSP_PROD, /script-src 'self' 'unsafe-inline';/);
+assert.doesNotMatch(RENDERER_CSP_PROD, /script-src[^;]*https?:/);
+assert.doesNotMatch(RENDERER_CSP_PROD, /script-src[^;]*durango-mcp-app:/);
+assert.doesNotMatch(RENDERER_CSP_PROD, /connect-src[^;]*durango-mcp-app:/);
+assert.doesNotMatch(RENDERER_CSP_PROD, /img-src[^;]*durango-mcp-app:/);
+assert.match(mainSource, /scheme:\s*MCP_APP_FRAME_PROTOCOL/);
+assert.match(mainSource, /protocol\.handle\(MCP_APP_FRAME_PROTOCOL,\s*\(request\)\s*=>\s*handleMcpAppFrameRequest\(request\)\)/);
+
+// Invalid / malicious _meta.ui.csp entries are rejected fail-closed.
+for (const malicious of [
+  '*',
+  'https://*',
+  'https://*.com',
+  'https://*.localhost',
+  'https://*.127.0.0.1',
+  'javascript:alert(1)',
+  'data:text/html,<script>alert(1)</script>',
+  'file:///etc/passwd',
+  'http://127.0.0.1',
+  'http://127.0.0.1:8418',
+  'http://localhost:3000',
+  'https://127.0.0.1',
+  'https://localhost',
+  'https://sub.localhost',
+  'https://service.local',
+  'https://169.254.169.254',
+  'https://10.0.0.1',
+  'https://172.16.0.5',
+  'https://192.168.1.10',
+  'https://[::1]',
+  'https://2130706433',
+  'https://0x7f000001',
+  'http://cdn.example.com',
+  'ws://127.0.0.1:9222',
+  'ws://live.example.com',
+  'https://ok.example\r\nX-Injected: 1',
+  'https://ok.example\nContent-Security-Policy: *',
+  "https://ok.example; script-src 'unsafe-eval'",
+  "'unsafe-eval'",
+  "'self'",
+  'https://user:pass@cdn.example.com',
+  'orion-attachment://local',
+  'durango-mcp-app://view/mcpv_abc',
+]) {
+  assert.equal(
+    sanitizeCspDomain(malicious, { allowWebSocket: true }),
+    null,
+    `sanitizeCspDomain must reject malicious entry: ${JSON.stringify(malicious)}`
+  );
+}
+
+const sanitizedCsp = sanitizeMcpAppCsp({
+  resourceDomains: ['https://cdn.example.com/assets', 'http://127.0.0.1', '*', 'javascript:alert(1)'],
+  connectDomains: ['https://api.example.com/v1', 'wss://rt.example.com', 'https://169.254.169.254', "https://bad.test\r\nX: 1"],
+  frameDomains: ['https://embed.example.com', 'file:///etc/passwd'],
+  baseUriDomains: ['https://base.example.com', 'data:text/html'],
+});
+assert.deepEqual(sanitizedCsp, {
+  resourceDomains: ['https://cdn.example.com'],
+  connectDomains: ['https://api.example.com', 'wss://rt.example.com'],
+  frameDomains: ['https://embed.example.com'],
+  baseUriDomains: ['https://base.example.com'],
+});
+
+const builtIsolatedCsp = buildMcpAppCsp(sanitizedCsp);
+assert.match(builtIsolatedCsp, /script-src 'unsafe-inline' https:\/\/cdn\.example\.com;/);
+assert.match(builtIsolatedCsp, /connect-src https:\/\/api\.example\.com wss:\/\/rt\.example\.com;/);
+assert.match(builtIsolatedCsp, /frame-src https:\/\/embed\.example\.com;/);
+assert.match(builtIsolatedCsp, /base-uri https:\/\/base\.example\.com;/);
+assert.match(builtIsolatedCsp, /object-src 'none'/);
+assert.match(builtIsolatedCsp, /form-action 'none'/);
+assert.doesNotMatch(builtIsolatedCsp, /unsafe-eval|127\.0\.0\.1|169\.254|javascript:|file:|[\r\n]/);
+
+// Unauthenticated, malformed, expired, and unknown view tokens fail closed (403/404/405).
+clearMcpAppFrames();
+clearMcpAppResourceHandles();
+
+const unknownResp = handleMcpAppFrameRequest(
+  new Request(`${MCP_APP_FRAME_PROTOCOL}://view/mcpv_unknown_token_1234567890`)
+);
+assert.equal(unknownResp.status, 404);
+assert.equal(unknownResp.headers.get('content-security-policy'), "default-src 'none'");
+
+const badPathResp = handleMcpAppFrameRequest(new Request(`${MCP_APP_FRAME_PROTOCOL}://view/../../etc/passwd`));
+assert.equal(badPathResp.status, 403);
+
+const queryResp = handleMcpAppFrameRequest(
+  new Request(`${MCP_APP_FRAME_PROTOCOL}://view/mcpv_unknown_token_1234567890?x=1`)
+);
+assert.equal(queryResp.status, 403);
+
+const postResp = handleMcpAppFrameRequest(
+  new Request(`${MCP_APP_FRAME_PROTOCOL}://view/mcpv_unknown_token_1234567890`, { method: 'POST' })
+);
+assert.equal(postResp.status, 405);
+
+// Valid handle-verified view serves exact HTTPS-only CSP header + hardening headers, and expires cleanly.
+const secHandle = issueMcpAppResourceHandle(
+  {
+    serverName: 'weather',
+    resourceUri: 'ui://weather/radar',
+    inlineHtml: '<div id="radar">OK</div>',
+    inlineCsp: {
+      resourceDomains: ['https://tiles.weather.example', 'http://127.0.0.1:9999', '*'],
+      connectDomains: ['https://api.weather.example', 'https://169.254.169.254'],
+    },
+  },
+  { now: 10_000 }
+);
+assert.ok(secHandle);
+const secChannelId = ['mcpt', 'sec', '12345'].join('_');
+const createdFrame = createMcpAppFrame(
+  {
+    resourceHandle: secHandle,
+    resourceUri: 'ui://weather/radar',
+    appearance: 'dark',
+    channelToken: secChannelId,
+  },
+  { now: 10_000, ttlMs: 5_000 }
+);
+assert.equal(createdFrame.ok, true);
+if (createdFrame.ok) {
+  const okResp = handleMcpAppFrameRequest(new Request(createdFrame.frameUrl), { now: 12_000 });
+  assert.equal(okResp.status, 200);
+  const frameCsp = okResp.headers.get('content-security-policy') || '';
+  assert.match(frameCsp, /script-src 'unsafe-inline' https:\/\/tiles\.weather\.example;/);
+  assert.match(frameCsp, /connect-src https:\/\/api\.weather\.example;/);
+  assert.doesNotMatch(frameCsp, /127\.0\.0\.1|169\.254|\*|unsafe-eval/);
+  assert.equal(okResp.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(okResp.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(okResp.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.equal(okResp.headers.get('cache-control'), 'no-store');
+
+  // Expired token returns 404 fail-closed.
+  const expiredResp = handleMcpAppFrameRequest(new Request(createdFrame.frameUrl), { now: 20_000 });
+  assert.equal(expiredResp.status, 404);
+  revokeMcpAppFrame(createdFrame.viewToken);
+}
+clearMcpAppFrames();
+clearMcpAppResourceHandles();
 
 console.log(`Renderer security checks passed (${totalOpenExternalCalls} shell.openExternal sites audited).`);

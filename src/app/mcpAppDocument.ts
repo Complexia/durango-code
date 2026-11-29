@@ -1,223 +1,115 @@
 /**
- * Sandboxed inline MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): pure,
+ * Sandboxed MCP Apps v2 (SEP-1865 / io.modelcontextprotocol/ui): pure,
  * DOM-free helpers for McpAppVisual.tsx and unit tests.
  *
  * Security invariants:
- * - Rendered in `<iframe sandbox="allow-scripts" srcDoc=…>` (NEVER
- *   `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`).
- *   The iframe has an opaque `null` origin and cannot touch Electron's preload,
- *   renderer DOM, cookies, or storage.
- * - `buildMcpAppDocument` puts a strict `<meta http-equiv="Content-Security-Policy">`
- *   as the very first element in `<head>`, before any app-authored byte. By
- *   default all network & framing are denied (`default-src 'none'; connect-src 'none';
- *   frame-src 'none'`). Only strictly validated origins from `_meta.ui.csp` are
- *   added to their respective directives. `object-src 'none'`, `base-uri 'none'`,
- *   and `form-action 'none'` are ALWAYS enforced and cannot be loosened.
- *   Note: because the frame renders as an `about:srcdoc` child of the main
- *   window, external network origins declared in `_meta.ui.csp` remain
- *   additionally bounded by Electron's renderer CSP (`src/renderer-csp.js`),
- *   which is intentionally never weakened.
+ * - Rendered in `<iframe sandbox="allow-scripts">` (NEVER `allow-same-origin`,
+ *   `allow-top-navigation`, `allow-popups`, or `allow-forms`). Both inline
+ *   `srcDoc` and isolated `durango-mcp-app://view/<token>` frames run with an
+ *   opaque `null` origin and cannot touch Electron's preload, renderer DOM,
+ *   cookies, or storage.
+ * - Inline zero-network apps render via `srcDoc` with a strict `<meta>` CSP as
+ *   the very first element in `<head>`. Apps declaring external HTTPS origins
+ *   in `_meta.ui.csp` load from the isolated `durango-mcp-app://` protocol
+ *   origin with an exact HTTP `Content-Security-Policy` response header built
+ *   by the main process from verified resource metadata — never loosening
+ *   Durango Code's main renderer CSP.
  * - Main-process `guardVisualFrames` (visual-tools.js) refuses any navigation
- *   of an `about:srcdoc` subframe before the request starts.
+ *   of an `about:srcdoc` or `durango-mcp-app://` subframe before the request starts.
  * - Host postMessage handler verifies `event.source === iframe.contentWindow`,
- *   validates `ui/open-link` URLs to `http:` / `https:` only, requires explicit
- *   user confirmation for links and `ui/message`, and NEVER executes arbitrary
- *   tool calls (`tools/call`).
+ *   opaque `event.origin === 'null'`, and per-instance `channelToken` on all
+ *   internal bootstrap messages (`channelToken` disambiguates sibling frames
+ *   and reload lifecycles alongside `event.source`; bootstrap messages remain
+ *   untrusted UI hints). `ui/open-link` URLs are restricted to `http:` /
+ *   `https:` with explicit confirmation, `ui/message` requires user review,
+ *   and `tools/call` is strictly handle-bound and confirmation-gated in the
+ *   main process.
  */
 
 import type { McpAppCsp, McpAppToolResult } from '../store';
-import { sanitizeThemeVars } from './visualDocument';
+import {
+  buildMcpAppCsp as buildMcpAppCspRaw,
+  buildMcpAppDocumentHtml,
+  buildMcpAppStyleVariables as buildMcpAppStyleVariablesRaw,
+  hasExternalMcpAppCsp as hasExternalMcpAppCspRaw,
+  MCP_APP_FRAME_PROTOCOL,
+  MCP_APP_INTERNAL_SOURCE,
+  MCP_APP_MAX_ERROR_CHARS,
+  normalizeMcpAppHtml as normalizeMcpAppHtmlRaw,
+  sanitizeCspDomain as sanitizeCspDomainRaw,
+  sanitizeMcpAppCsp as sanitizeMcpAppCspRaw,
+  sanitizeMcpAppThemeVars,
+} from '../mcp-app-csp.js';
+
+export { MCP_APP_FRAME_PROTOCOL, MCP_APP_INTERNAL_SOURCE, MCP_APP_MAX_ERROR_CHARS };
 
 export const MCP_APP_SANDBOX = 'allow-scripts';
 export const MCP_APP_PROTOCOL_VERSION = '2026-01-26';
-export const MCP_APP_INTERNAL_SOURCE = 'durango-mcp-app-bootstrap';
+
+export type McpAppDisplayMode = 'inline' | 'pip' | 'fullscreen';
+export const MCP_APP_AVAILABLE_DISPLAY_MODES: readonly McpAppDisplayMode[] = ['inline', 'pip', 'fullscreen'];
 
 export const MCP_APP_MIN_HEIGHT = 80;
 export const MCP_APP_MAX_HEIGHT = 720;
 export const MCP_APP_DEFAULT_HEIGHT = 280;
-export const MCP_APP_MAX_ERROR_CHARS = 300;
 export const MCP_APP_MAX_MESSAGE_CHARS = 4000;
+export const MCP_APP_MAX_TOOL_NAME_CHARS = 256;
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-
-/**
- * Validate a single CSP domain/origin entry from `_meta.ui.csp`.
- * Allows `https://host[:port]` (and `https://*.domain.tld[:port]` subdomain
- * wildcards), loopback `http://localhost[:port]` / `http://127.0.0.1[:port]`,
- * and `wss://` (or loopback `ws://`) when `allowWebSocket` is true.
- * Rejects CSP syntax characters, bare wildcards, `data:`, `file:`, `javascript:`,
- * `'unsafe-eval'`, `'self'`, etc.
- */
 export function sanitizeCspDomain(
   entry: unknown,
-  { allowWebSocket = false }: { allowWebSocket?: boolean } = {}
+  options?: { allowWebSocket?: boolean }
 ): string | null {
-  if (typeof entry !== 'string') return null;
-  const trimmed = entry.trim();
-  if (!trimmed || trimmed.length > 253) return null;
-  if (/[\s;,'"<>\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
-
-  const wildcardMatch = /^(https?|wss?):\/\/\*\.([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::(\d{1,5}))?$/i.exec(trimmed);
-  if (wildcardMatch) {
-    const scheme = wildcardMatch[1].toLowerCase();
-    const host = wildcardMatch[2].toLowerCase();
-    const port = wildcardMatch[3];
-    if (scheme === 'http' || scheme === 'ws') return null;
-    if (scheme === 'wss' && !allowWebSocket) return null;
-    if (port) {
-      const portNum = Number(port);
-      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
-      return `${scheme}://*.${host}:${portNum}`;
-    }
-    return `${scheme}://*.${host}`;
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.username || parsed.password) return null;
-    // Strip path/query/hash: CSP origin allowlists should never carry wildcards
-    // or unexpected path tricks beyond origin.
-    const scheme = parsed.protocol.slice(0, -1).toLowerCase();
-    const hostname = parsed.hostname.toLowerCase();
-    if (!hostname || hostname.includes('*')) return null;
-    if (!/^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)$/.test(hostname)) {
-      return null;
-    }
-    if (scheme === 'https') return parsed.origin;
-    if (scheme === 'http' && LOOPBACK_HOSTS.has(hostname)) return parsed.origin;
-    if (allowWebSocket && scheme === 'wss') return parsed.origin;
-    if (allowWebSocket && scheme === 'ws' && LOOPBACK_HOSTS.has(hostname)) return parsed.origin;
-    return null;
-  } catch {
-    return null;
-  }
+  return sanitizeCspDomainRaw(entry, options);
 }
 
-const sanitizeDomains = (domains: unknown, options?: { allowWebSocket?: boolean }): string[] => {
-  if (!Array.isArray(domains)) return [];
-  const out: string[] = [];
-  for (const entry of domains) {
-    const clean = sanitizeCspDomain(entry, options);
-    if (clean && !out.includes(clean)) out.push(clean);
-  }
-  return out;
-};
+export function sanitizeMcpAppCsp(raw: unknown): McpAppCsp | undefined {
+  return sanitizeMcpAppCspRaw(raw) as McpAppCsp | undefined;
+}
 
-/**
- * Build a strict CSP string for an MCP App iframe.
- * Denies all network and external framing by default, allows only strictly
- * validated domains from `_meta.ui.csp`, and ALWAYS locks `object-src 'none'`,
- * `base-uri 'none'`, and `form-action 'none'`.
- */
+export function hasExternalMcpAppCsp(csp?: McpAppCsp | null): boolean {
+  return hasExternalMcpAppCspRaw(csp);
+}
+
 export function buildMcpAppCsp(csp?: McpAppCsp | null): string {
-  const resourceDomains = sanitizeDomains(csp?.resourceDomains);
-  const connectDomains = sanitizeDomains(csp?.connectDomains, { allowWebSocket: true });
-  const frameDomains = sanitizeDomains(csp?.frameDomains);
-
-  const withResources = (base: string[]) => [...base, ...resourceDomains].join(' ');
-
-  return [
-    "default-src 'none'",
-    `script-src ${withResources(["'unsafe-inline'"])}`,
-    `style-src ${withResources(["'unsafe-inline'"])}`,
-    `img-src ${withResources(['data:', 'blob:'])}`,
-    `font-src ${withResources(['data:'])}`,
-    `media-src ${withResources(['data:', 'blob:'])}`,
-    `connect-src ${connectDomains.length > 0 ? connectDomains.join(' ') : "'none'"}`,
-    `frame-src ${frameDomains.length > 0 ? frameDomains.join(' ') : "'none'"}`,
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-  ].join('; ');
+  return buildMcpAppCspRaw(csp);
 }
 
-// --- HTML normalization ------------------------------------------------------
-
-const tagPattern = (names: string) =>
-  new RegExp(`<\\/?(?:${names})(?=[\\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>`, 'gi');
-const DOCTYPE_PATTERN = /<!doctype(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-const WRAPPER_TAGS = tagPattern('html|head');
-const META_TAGS = tagPattern('meta');
-const BASE_TAGS = tagPattern('base');
-const LINK_TAGS = tagPattern('link');
-
-export function normalizeMcpAppHtml(html: string, { allowExternalLinks = false } = {}): string {
-  let out = html
-    .replace(/^\uFEFF/, '')
-    .replace(DOCTYPE_PATTERN, '')
-    .replace(WRAPPER_TAGS, '')
-    .replace(META_TAGS, (tag) => (/http-equiv/i.test(tag) ? '' : tag))
-    .replace(BASE_TAGS, '');
-  if (!allowExternalLinks) {
-    out = out.replace(LINK_TAGS, '');
-  }
-  return out.trim();
+export function normalizeMcpAppHtml(
+  html: string,
+  options?: { allowExternalLinks?: boolean; allowBase?: boolean }
+): string {
+  return normalizeMcpAppHtmlRaw(html, options);
 }
 
-// --- Bootstrap script --------------------------------------------------------
-
-/**
- * Lightweight host bootstrap injected before app code.
- * - Disables WebRTC APIs inside the sandbox.
- * - Forwards uncaught errors and CSP violations to the host UI.
- * - Auto-measures content height via ResizeObserver (used as fallback when the
- *   app does not emit explicit SEP-1865 `ui/notifications/size-changed`).
- * - Intercepts non-prevented external `<a href="https://...">` clicks and
- *   forwards them via `ui/open-link` so links never fail silently or navigate.
- */
-const MCP_APP_BOOTSTRAP = `(function(){
-"use strict";
-var S=${JSON.stringify(MCP_APP_INTERNAL_SOURCE)},P=window.parent,sent=0,seen={};
-function postInternal(m){try{m.source=S;P.postMessage(m,"*");}catch(e){}}
-function report(text){text=String(text||"Script error").slice(0,${MCP_APP_MAX_ERROR_CHARS});if(seen[text]||sent>=8)return;seen[text]=1;sent++;postInternal({type:"error",message:text});}
-["RTCPeerConnection","webkitRTCPeerConnection","RTCDataChannel"].forEach(function(k){try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false});}catch(e){}});
-window.addEventListener("error",function(e){if(!(e instanceof ErrorEvent))return;report(e.message||"Script error");e.preventDefault();});
-window.addEventListener("unhandledrejection",function(e){var r=e.reason;report("Unhandled promise rejection: "+(r&&r.message?r.message:String(r)));e.preventDefault();});
-document.addEventListener("securitypolicyviolation",function(e){var u=e.blockedURI||"";report("Blocked by CSP: "+(e.effectiveDirective||e.violatedDirective||"policy")+(u&&u!=="inline"&&u!=="eval"?" "+u.slice(0,120):""));});
-window.addEventListener("keydown",function(e){if(e.key!=="Escape"||e.isComposing)return;setTimeout(function(){if(!e.defaultPrevented)postInternal({type:"escape"});},0);});
-document.addEventListener("click",function(e){if(e.defaultPrevented)return;var t=e.target,a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.charAt(0)==="#")return;e.preventDefault();if(/^https?:\\/\\//i.test(h))P.postMessage({jsonrpc:"2.0",method:"ui/open-link",params:{url:h.slice(0,2048)}},"*");},false);
-var last=-1,queued=false;
-function measure(){queued=false;var b=document.body,R=document.documentElement;if(!b)return;var h=Math.ceil(Math.max(R.getBoundingClientRect().height,b.getBoundingClientRect().height,b.scrollHeight));if(h>0&&Math.abs(h-last)>1){last=h;postInternal({type:"auto-resize",height:h});}}
-function schedule(){if(!queued){queued=true;requestAnimationFrame(measure);}}
-function start(){schedule();if(typeof ResizeObserver==="function"){var ro=new ResizeObserver(schedule);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}window.addEventListener("load",schedule);}
-if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start);else start();
-})();`;
-
-const buildBaseStyle = (appearance: 'dark' | 'light') => `*,*::before,*::after{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%;color-scheme:${appearance};--font-sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--font-mono:ui-monospace,SFMono-Regular,Menlo,monospace}
-body{margin:0;padding:12px;background:transparent;color:var(--foreground);font:13.5px/1.5 var(--font-sans);overflow-wrap:break-word}
-img,svg,canvas,video{max-width:100%}
-a{color:var(--primary)}
-button,input,select,textarea{font:inherit;color:inherit}`;
-
-/**
- * Map Durango Code theme tokens into SEP-1865 CSS custom property names as well
- * as Durango's visual tokens so both generic MCP Apps and Durango-styled apps
- * look crisp in dark and light themes.
- */
 export function buildMcpAppStyleVariables(
   themeVars: Record<string, string>,
   appearance: 'dark' | 'light' = 'dark'
 ): Record<string, string> {
-  const clean = sanitizeThemeVars(themeVars);
-  const bg = clean['--background'] ?? (appearance === 'light' ? '#ffffff' : '#101012');
-  const fg = clean['--foreground'] ?? (appearance === 'light' ? '#18181b' : '#ececef');
-  const card = clean['--card'] ?? (appearance === 'light' ? '#f4f4f5' : '#1d1d21');
-  const mutedFg = clean['--muted-foreground'] ?? (appearance === 'light' ? '#71717a' : '#a0a0a8');
-  const border = clean['--border'] ?? (appearance === 'light' ? 'rgb(0 0 0 / 10%)' : 'rgb(255 255 255 / 8%)');
-  const primary = clean['--primary'] ?? '#4d8dff';
-  const radius = clean['--radius'] ?? '10px';
+  return buildMcpAppStyleVariablesRaw(themeVars, appearance);
+}
 
-  return sanitizeThemeVars({
-    ...clean,
-    '--color-background-primary': bg,
-    '--color-background-secondary': card,
-    '--color-text-primary': fg,
-    '--color-text-secondary': mutedFg,
-    '--color-border-primary': border,
-    '--color-accent-primary': primary,
-    '--border-radius-md': radius,
-  });
+export function generateMcpAppChannelToken(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    let out = 'mcpt_';
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    for (let i = 0; i < bytes.length; i += 1) {
+      out += alphabet[bytes[i] & 63];
+    }
+    return out;
+  }
+  return `mcpt_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+}
+
+/**
+ * Both `srcDoc` and `durango-mcp-app://` frames with `sandbox="allow-scripts"`
+ * (WITHOUT `allow-same-origin`) execute in an opaque origin that serializes
+ * to `'null'`. Rejecting any non-opaque origin ensures an unsandboxed frame
+ * can never talk to the host bridge.
+ */
+export function isAllowedMcpAppMessageOrigin(origin: unknown): boolean {
+  return origin === 'null';
 }
 
 /**
@@ -230,34 +122,21 @@ export function buildMcpAppDocument(
     themeVars = {},
     appearance = 'dark',
     csp = null,
+    channelToken = '',
   }: {
     themeVars?: Record<string, string>;
     appearance?: 'dark' | 'light';
     csp?: McpAppCsp | null;
+    channelToken?: string;
   } = {}
 ): string {
-  const cspHeader = buildMcpAppCsp(csp);
-  const allowExternalLinks = sanitizeDomains(csp?.resourceDomains).length > 0;
-  const vars = buildMcpAppStyleVariables(themeVars, appearance);
-  const declarations = Object.entries(vars).map(([name, value]) => `${name}:${value}`);
-
-  return [
-    '<!DOCTYPE html>',
-    `<html lang="en" data-theme="${appearance}">`,
-    '<head>',
-    `<meta http-equiv="Content-Security-Policy" content="${cspHeader}">`,
-    '<meta charset="utf-8">',
-    '<meta name="referrer" content="no-referrer">',
-    '<meta http-equiv="x-dns-prefetch-control" content="off">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<style>:root{${declarations.join(';')}}\n${buildBaseStyle(appearance)}</style>`,
-    `<script>${MCP_APP_BOOTSTRAP}</script>`,
-    '</head>',
-    '<body>',
-    normalizeMcpAppHtml(html, { allowExternalLinks }),
-    '</body>',
-    '</html>',
-  ].join('\n');
+  return buildMcpAppDocumentHtml(html, {
+    themeVars,
+    appearance,
+    csp,
+    channelToken,
+    includeMetaCsp: true,
+  });
 }
 
 // --- Height clamping & URL validation ----------------------------------------
@@ -290,15 +169,21 @@ const isRpcId = (value: unknown): value is JsonRpcId =>
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
+const isDisplayMode = (value: unknown): value is McpAppDisplayMode =>
+  value === 'inline' || value === 'pip' || value === 'fullscreen';
+
 export type ParsedMcpAppMessage =
   | { kind: 'initialize'; id: JsonRpcId; protocolVersion?: string; appInfo?: { name?: string; version?: string } }
   | { kind: 'initialized' }
   | { kind: 'size-changed'; height: number; width?: number }
+  | { kind: 'request-display-mode'; id?: JsonRpcId; mode: McpAppDisplayMode }
+  | { kind: 'invalid-display-mode'; id?: JsonRpcId }
   | { kind: 'open-link'; id?: JsonRpcId; url: string }
   | { kind: 'invalid-open-link'; id?: JsonRpcId }
   | { kind: 'message'; id?: JsonRpcId; text: string }
   | { kind: 'invalid-message'; id?: JsonRpcId }
-  | { kind: 'forbidden-tool-call'; id?: JsonRpcId }
+  | { kind: 'tool-call'; id: JsonRpcId; name: string; arguments: Record<string, unknown> }
+  | { kind: 'invalid-tool-call'; id?: JsonRpcId }
   | { kind: 'unsupported'; id: JsonRpcId; method: string }
   | { kind: 'internal-auto-resize'; height: number }
   | { kind: 'internal-error'; message: string }
@@ -327,13 +212,18 @@ const extractMessageText = (params: Record<string, unknown>): string | null => {
 
 /**
  * Parse and validate an incoming `MessageEvent.data` from an MCP App iframe.
- * Caller MUST verify `event.source === iframe.contentWindow` first!
+ * Caller MUST verify `event.source === iframe.contentWindow` and
+ * `isAllowedMcpAppMessageOrigin(event.origin)` first!
  */
-export function parseMcpAppRpcMessage(data: unknown): ParsedMcpAppMessage | null {
+export function parseMcpAppRpcMessage(
+  data: unknown,
+  { expectedChannelToken }: { expectedChannelToken?: string } = {}
+): ParsedMcpAppMessage | null {
   if (!isPlainObject(data)) return null;
 
   // Internal bootstrap messages (auto-resize, script error, Escape key).
   if (data.source === MCP_APP_INTERNAL_SOURCE) {
+    if (expectedChannelToken && data.channelToken !== expectedChannelToken) return null;
     if (data.type === 'auto-resize' && typeof data.height === 'number' && Number.isFinite(data.height) && data.height > 0) {
       return { kind: 'internal-auto-resize', height: data.height };
     }
@@ -381,6 +271,11 @@ export function parseMcpAppRpcMessage(data: unknown): ParsedMcpAppMessage | null
       return { kind: 'size-changed', height, ...(width !== undefined ? { width } : {}) };
     }
 
+    case 'ui/request-display-mode': {
+      if (!isDisplayMode(params.mode)) return { kind: 'invalid-display-mode', id };
+      return { kind: 'request-display-mode', id, mode: params.mode };
+    }
+
     case 'ui/open-link': {
       const safeUrl = validateMcpAppExternalUrl(params.url);
       if (!safeUrl) return { kind: 'invalid-open-link', id };
@@ -393,10 +288,22 @@ export function parseMcpAppRpcMessage(data: unknown): ParsedMcpAppMessage | null
       return { kind: 'message', id, text };
     }
 
-    // Security: NEVER allow an untrusted MCP App iframe to execute arbitrary
-    // MCP tools without explicit user permission.
-    case 'tools/call':
-      return { kind: 'forbidden-tool-call', id };
+    case 'tools/call': {
+      if (id === undefined) return { kind: 'invalid-tool-call', id };
+      const name = typeof params.name === 'string' ? params.name.trim() : '';
+      if (!name || name.length > MCP_APP_MAX_TOOL_NAME_CHARS || /[\s\u0000-\u001f\u007f]/.test(name)) {
+        return { kind: 'invalid-tool-call', id };
+      }
+      if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+        return { kind: 'invalid-tool-call', id };
+      }
+      return {
+        kind: 'tool-call',
+        id,
+        name,
+        arguments: isPlainObject(params.arguments) ? params.arguments : {},
+      };
+    }
 
     default:
       return id !== undefined ? { kind: 'unsupported', id, method } : null;
@@ -424,7 +331,7 @@ export function buildMcpAppInitializeResponse(
     styles?: Record<string, string>;
     containerDimensions?: { width?: number; maxWidth?: number; height?: number; maxHeight?: number };
     protocolVersion?: string;
-    displayMode?: 'inline' | 'fullscreen';
+    displayMode?: McpAppDisplayMode;
   } = {}
 ) {
   return buildMcpAppRpcResult(id, {
@@ -436,14 +343,15 @@ export function buildMcpAppInitializeResponse(
     hostCapabilities: {
       openLinks: {},
       message: { text: {} },
+      serverTools: {},
     },
     hostContext: {
       theme,
       displayMode,
-      availableDisplayModes: ['inline', 'fullscreen'],
+      availableDisplayModes: [...MCP_APP_AVAILABLE_DISPLAY_MODES],
       containerDimensions,
       styles: {
-        variables: sanitizeThemeVars(styles),
+        variables: sanitizeMcpAppThemeVars(styles),
       },
     },
   });
@@ -486,7 +394,7 @@ export function buildMcpAppHostContextChangedNotification({
   theme?: 'dark' | 'light';
   styles?: Record<string, string>;
   containerDimensions?: { width?: number; maxWidth?: number; height?: number; maxHeight?: number };
-  displayMode?: 'inline' | 'fullscreen';
+  displayMode?: McpAppDisplayMode;
 }) {
   return {
     jsonrpc: '2.0' as const,
@@ -495,7 +403,21 @@ export function buildMcpAppHostContextChangedNotification({
       ...(theme ? { theme } : {}),
       ...(displayMode ? { displayMode } : {}),
       ...(containerDimensions ? { containerDimensions } : {}),
-      ...(styles ? { styles: { variables: sanitizeThemeVars(styles) } } : {}),
+      ...(styles ? { styles: { variables: sanitizeMcpAppThemeVars(styles) } } : {}),
     },
+  };
+}
+
+export function buildMcpAppThemeUpdateMessage(
+  channelToken: string,
+  appearance: 'dark' | 'light',
+  variables: Record<string, string>
+) {
+  return {
+    source: MCP_APP_INTERNAL_SOURCE,
+    channelToken,
+    type: 'host-theme-update' as const,
+    appearance,
+    variables: sanitizeMcpAppThemeVars(variables),
   };
 }

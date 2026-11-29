@@ -64,6 +64,29 @@ const noTurn =
 /** A visual's document: about:srcdoc, with or without a fragment. */
 export const isVisualDocumentUrl = (url) => typeof url === 'string' && /^about:srcdoc(?:#|$)/.test(url);
 
+/** An isolated MCP App view document (`durango-mcp-app://view/<token>`). */
+export const isMcpAppFrameUrl = (url) =>
+  typeof url === 'string' && /^durango-mcp-app:\/\/view\/mcpv_[A-Za-z0-9_-]+(?:#.*)?$/.test(url);
+
+const stripUrlHash = (url) => {
+  if (typeof url !== 'string') return '';
+  const idx = url.indexOf('#');
+  return idx === -1 ? url : url.slice(0, idx);
+};
+
+/**
+ * Whether a committed isolated MCP App frame must be refused a navigation:
+ * once a subframe has loaded `durango-mcp-app://view/<token>`, it may only
+ * navigate within its own fragment and never to external URLs or other views.
+ */
+export const shouldBlockMcpAppFrameNavigation = ({ isMainFrame, url, frameUrl, committedMcpAppUrl = null }) => {
+  if (isMainFrame) return false;
+  const committed =
+    committedMcpAppUrl || (isMcpAppFrameUrl(frameUrl) ? stripUrlHash(frameUrl) : null);
+  if (!committed) return false;
+  return stripUrlHash(url) !== committed;
+};
+
 /**
  * Whether the main window must refuse a frame navigation: a sub-frame that
  * shows a visual navigating anywhere but its own document (location =, a
@@ -88,12 +111,69 @@ export const shouldBlockVisualFrameNavigation = ({ isMainFrame, url, frameUrl, i
  */
 export const guardVisualFrames = (webContents, webFrameMain) => {
   const visualFrames = new Set();
-  // The first load of a visual's srcdoc fires no will-frame-navigate; record
-  // the frame once it commits.
+  const mcpAppFrames = new Map(); // frameTreeNodeId -> committed url without hash
+  const MAX_TRACKED_FRAMES = 512;
+
+  const pruneDetachedFrames = () => {
+    if (visualFrames.size === 0 && mcpAppFrames.size === 0) return;
+    const subtree = !webContents?.isDestroyed?.() ? webContents?.mainFrame?.framesInSubtree : null;
+    if (Array.isArray(subtree) && subtree.length > 0) {
+      const liveIds = new Set();
+      for (const frame of subtree) {
+        if (typeof frame?.frameTreeNodeId === 'number') liveIds.add(frame.frameTreeNodeId);
+      }
+      for (const id of visualFrames) {
+        if (!liveIds.has(id)) visualFrames.delete(id);
+      }
+      for (const id of mcpAppFrames.keys()) {
+        if (!liveIds.has(id)) mcpAppFrames.delete(id);
+      }
+    }
+    while (mcpAppFrames.size > MAX_TRACKED_FRAMES) {
+      const oldest = mcpAppFrames.keys().next().value;
+      if (oldest === undefined) break;
+      mcpAppFrames.delete(oldest);
+    }
+  };
+
+  // The first load of a visual's srcdoc or MCP App view commits here.
   webContents.on('did-frame-navigate', (_event, url, _code, _status, isMainFrame, processId, routingId) => {
-    if (isMainFrame || !isVisualDocumentUrl(url)) return;
+    if (isMainFrame) {
+      visualFrames.clear();
+      mcpAppFrames.clear();
+      return;
+    }
+    pruneDetachedFrames();
     const id = webFrameMain.fromId(processId, routingId)?.frameTreeNodeId;
-    if (typeof id === 'number') visualFrames.add(id);
+    if (typeof id !== 'number') return;
+    if (isVisualDocumentUrl(url)) {
+      visualFrames.add(id);
+    } else if (isMcpAppFrameUrl(url)) {
+      mcpAppFrames.set(id, stripUrlHash(url));
+    }
+  });
+  webContents.on('did-navigate', () => {
+    visualFrames.clear();
+    mcpAppFrames.clear();
+  });
+  webContents.on('render-frame-deleted', (_event, ...args) => {
+    const frameArg = args[0];
+    const id =
+      typeof frameArg?.frameTreeNodeId === 'number'
+        ? frameArg.frameTreeNodeId
+        : typeof args[0] === 'number' && typeof args[1] === 'number'
+          ? webFrameMain.fromId(args[0], args[1])?.frameTreeNodeId
+          : null;
+    if (typeof id === 'number') {
+      visualFrames.delete(id);
+      mcpAppFrames.delete(id);
+    } else {
+      pruneDetachedFrames();
+    }
+  });
+  webContents.on('destroyed', () => {
+    visualFrames.clear();
+    mcpAppFrames.clear();
   });
   webContents.on('will-frame-navigate', (details) => {
     const id = details.frame?.frameTreeNodeId;
@@ -104,11 +184,18 @@ export const guardVisualFrames = (webContents, webFrameMain) => {
         frameUrl: details.frame?.url,
         initiatorUrl: details.initiator?.url,
         knownVisualFrame: typeof id === 'number' && visualFrames.has(id),
+      }) ||
+      shouldBlockMcpAppFrameNavigation({
+        isMainFrame: details.isMainFrame,
+        url: details.url,
+        frameUrl: details.frame?.url,
+        committedMcpAppUrl: typeof id === 'number' ? (mcpAppFrames.get(id) ?? null) : null,
       })
     ) {
       details.preventDefault();
     }
   });
+  visualFrames.mcpAppFrames = mcpAppFrames;
   return visualFrames;
 };
 

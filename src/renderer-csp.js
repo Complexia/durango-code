@@ -19,8 +19,9 @@
 //   dev mode adds loopback `http:` origins for local Durango stacks.
 // - `worker-src 'self' blob:`: Shiki syntax-highlight module worker (`'self'`)
 //   and Monaco workers (`'self'` / `blob:`).
-// - `frame-src 'self' orion-attachment:`: `about:srcdoc` visuals/theme scenes
-//   and Code-tab PDF preview iframes (`orion-attachment://`).
+// - `frame-src 'self' orion-attachment: durango-mcp-app:`: `about:srcdoc`
+//   visuals/theme scenes, Code-tab PDF preview iframes (`orion-attachment://`),
+//   and isolated MCP App frames (`durango-mcp-app://view/<token>`).
 // - `connect-src`: no external network in production (the renderer talks to
 //   main over IPC); dev mode adds loopback + configured Vite dev server HTTP
 //   and WebSocket origins for HMR so the HTTP header and `<meta>` CSP always
@@ -109,7 +110,7 @@ export const buildRendererCsp = ({
     "font-src 'self' data:",
     `connect-src ${connectSrc}`,
     "worker-src 'self' blob:",
-    "frame-src 'self' orion-attachment:",
+    "frame-src 'self' orion-attachment: durango-mcp-app:",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'none'",

@@ -81,7 +81,7 @@
     "test:work-log": "bun scripts/test-work-log.tsx",
     "test:mid-turn-model-picker": "bun scripts/test-mid-turn-model-picker.tsx",
     "test:html-visuals": "bun scripts/test-html-visuals.tsx",
-    "test:mcp-apps": "bun scripts/test-mcp-apps.tsx",
+    "test:mcp-apps": "bun --loader .png:file scripts/test-mcp-apps.tsx",
     "test:mcp-apps-runtime": "node scripts/run-electron-test.mjs scripts/test-mcp-apps-runtime.mjs",
     "test:steered-runs": "bun scripts/test-steered-runs.tsx",
     "test:ui-themes": "node --no-warnings scripts/test-ui-themes.mjs",

@@ -554,6 +554,76 @@ export type McpAppReadResourceResult =
       error: string;
     };
 
+/** Input to `mcpApps:createFrame` — registers a verified view on the isolated `durango-mcp-app://` origin. */
+export type McpAppCreateFrameInput = {
+  resourceHandle: string;
+  resourceUri: string;
+  themeVars?: Record<string, string>;
+  appearance?: 'dark' | 'light';
+  channelToken?: string;
+};
+
+/** Result of `mcpApps:createFrame`. */
+export type McpAppCreateFrameResult =
+  | {
+      ok: true;
+      viewToken: string;
+      frameUrl: string;
+      cspHeader: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/** Sanitized MCP tool annotations used for fail-closed app-initiated confirmation. */
+export type McpAppToolAnnotations = {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
+/** Input to `mcpApps:callTool` — invokes a declared tool strictly on the handle's bound MCP server. */
+export type McpAppCallToolInput = {
+  resourceHandle: string;
+  toolName: string;
+  arguments?: Record<string, unknown>;
+  approvalToken?: string;
+  approvalScope?: 'once' | 'card';
+};
+
+/** Result of `mcpApps:callTool`. */
+export type McpAppCallToolResult =
+  | {
+      ok: true;
+      result: {
+        content: Array<{ type: string; text?: string; mimeType?: string; data?: string; resource?: unknown }>;
+        structuredContent?: Record<string, unknown>;
+        _meta?: Record<string, unknown>;
+        isError?: boolean;
+      };
+    }
+  | {
+      ok: false;
+      needsConfirmation: true;
+      approvalToken: string;
+      tool: {
+        serverName: string;
+        toolName: string;
+        title?: string;
+        description?: string;
+        annotations?: McpAppToolAnnotations;
+      };
+    }
+  | {
+      ok: false;
+      needsConfirmation?: false;
+      code?: number;
+      error: string;
+    };
+
 // A process holding a listening TCP socket inside one of the user's project
 // or workspace roots (Settings > Dev Servers). Rebuilt from lsof/ps on every scan.
 export type DevServerEntry = {
@@ -1821,6 +1891,14 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       /** Reads a SEP-1865 `ui://` HTML resource from its owning MCP server in main. */
       readMcpAppResource?: (input: McpAppReadResourceInput) => Promise<McpAppReadResourceResult>;
+      /** Registers an isolated `durango-mcp-app://` frame for a verified MCP App resource. */
+      createMcpAppFrame?: (input: McpAppCreateFrameInput) => Promise<McpAppCreateFrameResult>;
+      /** Revokes an isolated `durango-mcp-app://` frame token on unmount/reload. */
+      revokeMcpAppFrame?: (input: { viewToken: string }) => Promise<{ ok: boolean }>;
+      /** Invokes a declared tool on the handle's bound MCP server (approval-gated in main). */
+      callMcpAppTool?: (input: McpAppCallToolInput) => Promise<McpAppCallToolResult>;
+      /** Revokes an unused single-use tool approval token when the user clicks Deny. */
+      revokeMcpAppToolApproval?: (input: { resourceHandle: string; approvalToken: string }) => Promise<{ ok: boolean }>;
       /** `roots` are project/workspace directories; servers outside them (and unattributed to a thread) are excluded. */
       listDevServers?: (input?: { roots?: string[] }) => Promise<DevServersListResult>;
       /** Usage view report built from the agents' session logs (see src/main/usage-stats.js). */

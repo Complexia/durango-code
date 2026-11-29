@@ -1975,17 +1975,26 @@ export const handleClaudeSessionMessage = async (session, message) => {
   const bindClaudeMcpApp = (mcpApp, existingHandle = null) => {
     if (!mcpApp) return mcpApp;
     if (existingHandle && mcpApp.resourceHandle === existingHandle) return mcpApp;
-    const handle = issueMcpAppResourceHandle({
-      runId: turn.runId,
-      threadId: session.threadId,
-      providerId: 'claude',
-      serverName: mcpApp.serverName,
-      serverId: mcpApp.serverId,
-      resourceUri: mcpApp.resourceUri,
-      projectPath: session.projectPath,
-      attachedServerIds: session.createParams?.input?.mcpServerIds,
-    });
-    return handle ? { ...mcpApp, resourceHandle: handle } : mcpApp;
+    const safeMcpApp = redactSecrets(mcpApp);
+    const handle = issueMcpAppResourceHandle(
+      {
+        runId: turn.runId,
+        threadId: session.threadId,
+        providerId: 'claude',
+        serverKind: safeMcpApp.serverId ? 'orion' : null,
+        serverName: safeMcpApp.serverName,
+        serverId: safeMcpApp.serverId,
+        resourceUri: safeMcpApp.resourceUri,
+        projectPath: session.projectPath,
+        accessMode: session.accessMode ?? session.createParams?.input?.accessMode ?? null,
+        attachedServerIds: session.createParams?.input?.mcpServerIds,
+        inlineHtml: safeMcpApp.inlineHtml ?? null,
+        inlineCsp: safeMcpApp.csp ?? null,
+        inlineMimeType: safeMcpApp.mimeType ?? null,
+      },
+      { redact: redactSecrets }
+    );
+    return handle ? { ...safeMcpApp, resourceHandle: handle } : safeMcpApp;
   };
 
   for (const { updateForKey, ...activity } of extractActivitiesFromJsonEvent(message)) {
@@ -2013,6 +2022,7 @@ export const handleClaudeSessionMessage = async (session, message) => {
             toolName: known.mcpApp?.toolName ?? parsedKnown?.toolName ?? '',
             toolInput: known.mcpApp?.toolInput ?? retainedInput,
             meta: message?.tool_use_result?._meta,
+            redact: redactSecrets,
           });
         if (resultMcpApp || known.mcpApp) {
           const merged = {

@@ -153,6 +153,10 @@ contextBridge.exposeInMainWorld('orion', {
   shareProviderMcp: (input) => ipcRenderer.invoke('providerMcps:share', input),
   // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui)
   readMcpAppResource: (input) => ipcRenderer.invoke('mcpApps:readResource', input),
+  createMcpAppFrame: (input) => ipcRenderer.invoke('mcpApps:createFrame', input),
+  revokeMcpAppFrame: (input) => ipcRenderer.invoke('mcpApps:revokeFrame', input),
+  callMcpAppTool: (input) => ipcRenderer.invoke('mcpApps:callTool', input),
+  revokeMcpAppToolApproval: (input) => ipcRenderer.invoke('mcpApps:revokeToolApproval', input),
   // Dev servers (Settings > Dev Servers)
   listDevServers: (input) => ipcRenderer.invoke('devServers:list', input),
   usageReport: (input) => ipcRenderer.invoke('usage:report', input),

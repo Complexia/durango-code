@@ -4,26 +4,57 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { shellPathSyncPromise } from './shell-env.js';
+import { redactSecrets } from './secret-requests.js';
+import {
+  buildMcpAppCsp,
+  buildMcpAppDocumentHtml,
+  hasExternalMcpAppCsp,
+  MCP_APP_FRAME_HOST,
+  MCP_APP_FRAME_PROTOCOL,
+  sanitizeCspDomain,
+  sanitizeMcpAppCsp,
+} from '../mcp-app-csp.js';
+
+export {
+  buildMcpAppCsp,
+  hasExternalMcpAppCsp,
+  MCP_APP_FRAME_PROTOCOL,
+  sanitizeCspDomain,
+  sanitizeMcpAppCsp,
+};
 
 // ---------------------------------------------------------------------------
 // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui)
 //
 // Detects `_meta.ui.resourceUri` (and legacy `_meta['ui/resourceUri']`) on MCP
 // tool definitions and tool results, enforces `_meta.ui.visibility`, binds each
-// emitted MCP App to an opaque main-owned `resourceHandle` (TTL + LRU), and
+// emitted MCP App to an opaque main-owned `resourceHandle` (TTL + LRU),
 // fetches `ui://` HTML resources safely from ONLY that bound server/origin with
-// strict URI/MIME matching, single abortable deadline, and 2 MB cap.
+// strict URI/MIME matching, single abortable deadline, and 2 MB cap, serves
+// external-CSP views on an isolated `durango-mcp-app://` protocol origin with
+// opaque per-view capability tokens, and executes handle-bound app-initiated
+// `tools/call` actions with fail-closed annotation confirmation.
 // ---------------------------------------------------------------------------
 
 export const MCP_APP_URI_SCHEME = 'ui://';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 export const MCP_APP_MAX_HTML_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MCP_APP_READ_TIMEOUT_MS = 20_000;
+export const MCP_APP_TOOL_CALL_TIMEOUT_MS = 30_000;
 export const MCP_APP_HANDLE_MAX_ENTRIES = 256;
 export const MCP_APP_HANDLE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const MCP_APP_VIEW_MAX_ENTRIES = 128;
+export const MCP_APP_VIEW_TTL_MS = 30 * 60 * 1000; // 30 minutes
+export const MCP_APP_APPROVAL_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const MCP_APP_TOOLS_CACHE_TTL_MS = 60 * 1000; // 1 minute
+export const MCP_APP_MAX_TOOL_CALL_ARGS_BYTES = 64 * 1024; // 64 KB
+export const MCP_APP_RATE_LIMIT_MAX_CALLS = 30;
+export const MCP_APP_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+export const MCP_APP_MAX_CONCURRENT_TOOL_CALLS = 4;
 const MAX_URI_LENGTH = 2048;
 export const MCP_APP_MAX_RESULT_CHARS = 120_000;
-const MAX_CSP_DOMAINS = 32;
+const MAX_TOOLS_PER_SERVER = 500;
+const MAX_PENDING_APPROVALS_PER_HANDLE = 16;
 
 /**
  * SEP-1865 (`io.modelcontextprotocol/ui`) capability advertised during MCP
@@ -47,6 +78,51 @@ const isPlainRecord = (value) =>
 
 const boundString = (value, maxLen = 256) =>
   typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, maxLen) : '';
+
+const applyRedact = (value, redact) => (typeof redact === 'function' ? redact(value) : value);
+
+const redactText = (value, redact) => {
+  if (typeof value !== 'string') return '';
+  const scrubbed = applyRedact(value, redact);
+  return typeof scrubbed === 'string' ? scrubbed : String(scrubbed ?? '');
+};
+
+const VALID_SERVER_KINDS = new Set(['bridge', 'orion', 'account-connector', 'provider']);
+
+const normalizeServerKind = (kind) =>
+  typeof kind === 'string' && VALID_SERVER_KINDS.has(kind.trim()) ? kind.trim() : null;
+
+/**
+ * Deterministic SHA-256 connection fingerprint for an MCP server config
+ * (transport + structural endpoint only, never storing raw secrets). Used to
+ * bind a `resourceHandle` to its exact originating server identity.
+ */
+export const computeMcpServerFingerprint = (server) => {
+  if (!isPlainRecord(server)) return null;
+  const transport = typeof server.transport === 'string' ? server.transport.trim().toLowerCase() : '';
+  const id = typeof server.id === 'string' && server.id.trim() ? server.id.trim() : undefined;
+  if (transport === 'http' && typeof server.url === 'string' && server.url.trim()) {
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ transport: 'http', url: server.url.trim(), ...(id ? { id } : {}) }))
+      .digest('hex');
+  }
+  if (transport === 'stdio' && typeof server.command === 'string' && server.command.trim()) {
+    return crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          transport: 'stdio',
+          command: server.command.trim(),
+          args: Array.isArray(server.args) ? server.args.map((entry) => String(entry)) : [],
+          cwd: typeof server.cwd === 'string' ? server.cwd.trim() : '',
+          ...(id ? { id } : {}),
+        })
+      )
+      .digest('hex');
+  }
+  return null;
+};
 
 /**
  * Strictly validate an MCP App resource URI: must start with `ui://`, parse
@@ -117,6 +193,57 @@ export const isModelVisibleMcpTool = (tool) => {
 };
 
 /**
+ * Enforce SEP-1865 `_meta.ui.visibility` for app-initiated `tools/call`:
+ * default visibility (when omitted) is `["model", "app"]`; when `visibility`
+ * is explicitly specified, the app may call the tool ONLY if `"app"` is listed
+ * (e.g. `["app"]` or `["model", "app"]`, never `["model"]` or `[]`).
+ */
+export const isAppCallableMcpTool = (tool) => {
+  if (!isPlainRecord(tool)) return false;
+  const meta = isPlainRecord(tool._meta) ? tool._meta : isPlainRecord(tool.meta) ? tool.meta : null;
+  const uiMeta = isPlainRecord(meta?.ui) ? meta.ui : null;
+  if (!uiMeta || !Array.isArray(uiMeta.visibility)) return true;
+  return uiMeta.visibility.includes('app');
+};
+
+export const sanitizeMcpToolAnnotations = (raw, { redact = null } = {}) => {
+  if (!isPlainRecord(raw)) return undefined;
+  const out = {};
+  if (typeof raw.title === 'string' && raw.title.trim()) {
+    const scrubbedTitle = boundString(redactText(raw.title, redact), 120);
+    if (scrubbedTitle) out.title = scrubbedTitle;
+  }
+  if (typeof raw.readOnlyHint === 'boolean') out.readOnlyHint = raw.readOnlyHint;
+  if (typeof raw.destructiveHint === 'boolean') out.destructiveHint = raw.destructiveHint;
+  if (typeof raw.idempotentHint === 'boolean') out.idempotentHint = raw.idempotentHint;
+  if (typeof raw.openWorldHint === 'boolean') out.openWorldHint = raw.openWorldHint;
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
+/**
+ * Fail-closed confirmation policy for app-initiated `tools/call`:
+ * Per the MCP SDK annotation contract, server-provided annotations
+ * (`readOnlyHint`, `destructiveHint`, etc.) are UNTRUSTED hints and MUST NOT
+ * silently bypass user confirmation for untrusted/external MCP servers.
+ *
+ * By default (`trustedServer === false`), EVERY app-initiated tool call
+ * requires explicit user confirmation (with annotations shown as informational
+ * badges so the user can approve once or per app card). Unattended auto-allow
+ * is reserved ONLY for when the host main process explicitly sets
+ * `trustedServer: true` AND the tool has `readOnlyHint: true` with
+ * `destructiveHint !== true`.
+ */
+export const requiresMcpAppToolConfirmation = (tool, { trustedServer = false } = {}) => {
+  if (!trustedServer) return true;
+  if (!isPlainRecord(tool)) return true;
+  const annotations = isPlainRecord(tool.annotations) ? tool.annotations : null;
+  if (!annotations) return true;
+  if (annotations.destructiveHint === true) return true;
+  if (annotations.readOnlyHint === true) return false;
+  return true;
+};
+
+/**
  * Extract a validated `ui://` resource URI from an MCP `_meta` object.
  * Supports SEP-1865 `_meta.ui.resourceUri` and legacy `_meta['ui/resourceUri']`.
  */
@@ -129,34 +256,6 @@ export const extractMcpAppResourceUri = (meta) => {
   if (!candidate) return null;
   const trimmed = candidate.trim();
   return isValidMcpAppUri(trimmed) ? trimmed : null;
-};
-
-const sanitizeDomainList = (value) => {
-  if (!Array.isArray(value)) return undefined;
-  const out = [];
-  for (const entry of value) {
-    if (typeof entry !== 'string') continue;
-    const trimmed = entry.trim();
-    if (!trimmed || trimmed.length > 253 || /[\s;,'"<>\u0000-\u001f]/.test(trimmed)) continue;
-    if (!out.includes(trimmed)) out.push(trimmed);
-    if (out.length >= MAX_CSP_DOMAINS) break;
-  }
-  return out.length > 0 ? out : undefined;
-};
-
-export const sanitizeMcpAppCsp = (raw) => {
-  if (!isPlainRecord(raw)) return undefined;
-  const connectDomains = sanitizeDomainList(raw.connectDomains);
-  const resourceDomains = sanitizeDomainList(raw.resourceDomains);
-  const frameDomains = sanitizeDomainList(raw.frameDomains);
-  const baseUriDomains = sanitizeDomainList(raw.baseUriDomains);
-  if (!connectDomains && !resourceDomains && !frameDomains && !baseUriDomains) return undefined;
-  return {
-    ...(connectDomains ? { connectDomains } : {}),
-    ...(resourceDomains ? { resourceDomains } : {}),
-    ...(frameDomains ? { frameDomains } : {}),
-    ...(baseUriDomains ? { baseUriDomains } : {}),
-  };
 };
 
 export const sanitizeMcpAppPermissions = (raw) => {
@@ -283,14 +382,26 @@ export const issueMcpAppResourceHandle = (
     runId = null,
     threadId = null,
     providerId = null,
+    serverKind = null,
     serverName = '',
     serverId = null,
+    serverFingerprint = null,
     resourceUri = '',
     projectPath = null,
     bridgeToken = null,
+    accessMode = null,
+    trustedServer = false,
     attachedServerIds = null,
+    inlineHtml = null,
+    inlineCsp = null,
+    inlineMimeType = null,
   } = {},
-  { now = Date.now(), ttlMs = MCP_APP_HANDLE_TTL_MS, maxEntries = MCP_APP_HANDLE_MAX_ENTRIES } = {}
+  {
+    now = Date.now(),
+    ttlMs = MCP_APP_HANDLE_TTL_MS,
+    maxEntries = MCP_APP_HANDLE_MAX_ENTRIES,
+    redact = redactSecrets,
+  } = {}
 ) => {
   const uri = typeof resourceUri === 'string' ? resourceUri.trim() : '';
   const server = typeof serverName === 'string' ? serverName.trim() : '';
@@ -310,18 +421,52 @@ export const issueMcpAppResourceHandle = (
   const normalizedAttached = Array.isArray(attachedServerIds)
     ? [...new Set(attachedServerIds.filter((entry) => typeof entry === 'string' && entry.trim()))]
     : [];
+  const normalizedBridgeToken = typeof bridgeToken === 'string' && bridgeToken.trim() ? bridgeToken.trim() : null;
+  const normalizedServerKind =
+    normalizeServerKind(serverKind) ?? (normalizedBridgeToken ? 'bridge' : id ? 'orion' : null);
+  const normalizedFingerprint =
+    typeof serverFingerprint === 'string' && serverFingerprint.trim() ? serverFingerprint.trim() : null;
+  const normalizedAccessMode =
+    typeof accessMode === 'string' && accessMode.trim() ? accessMode.trim() : null;
+
+  // Always scrub inline HTML through the secret redactor BEFORE caching on the handle.
+  const scrubbedInlineHtml =
+    typeof inlineHtml === 'string' && inlineHtml.trim() ? redactText(inlineHtml, redact) : null;
+  const verifiedInlineResource =
+    typeof scrubbedInlineHtml === 'string' &&
+    scrubbedInlineHtml.trim() &&
+    Buffer.byteLength(scrubbedInlineHtml, 'utf8') <= MCP_APP_MAX_HTML_BYTES
+      ? {
+          html: scrubbedInlineHtml,
+          csp: sanitizeMcpAppCsp(inlineCsp) ?? null,
+          mimeType: isMcpAppHtmlMimeType(inlineMimeType) ? inlineMimeType.trim() : MCP_APP_MIME_TYPE,
+        }
+      : null;
 
   resourceHandles.set(handle, {
     handle,
     runId: typeof runId === 'string' && runId ? runId : null,
     threadId: typeof threadId === 'string' && threadId ? threadId : null,
     providerId: typeof providerId === 'string' && providerId ? providerId : null,
+    serverKind: normalizedServerKind,
+    resolvedKind: normalizedServerKind,
     serverName: server,
     serverId: id,
+    serverFingerprint: normalizedFingerprint,
     resourceUri: uri,
     projectPath: canonicalProjectPath,
-    bridgeToken: typeof bridgeToken === 'string' && bridgeToken ? bridgeToken : null,
+    bridgeToken: normalizedBridgeToken,
+    accessMode: normalizedAccessMode,
+    trustedServer: Boolean(trustedServer),
     attachedServerIds: normalizedAttached,
+    inlineResource: verifiedInlineResource,
+    loadedResource: null,
+    cachedTools: null,
+    toolsDiscoveryPromise: null,
+    cardApprovedTools: new Set(),
+    pendingApprovals: new Map(),
+    callTimestamps: [],
+    inFlightCalls: 0,
     createdAt: now,
     expiresAt: now + ttlMs,
   });
@@ -505,7 +650,7 @@ export const extractMcpAppFromToolResult = (
     toolDefinition,
     meta,
     knownLookup = lookupMcpAppTool,
-    redact = null,
+    redact = redactSecrets,
     maxResultChars = MCP_APP_MAX_RESULT_CHARS,
   } = {}
 ) => {
@@ -594,7 +739,7 @@ export const extractMcpAppFromToolResult = (
  */
 export const extractMcpAppFromAntigravityUpdate = (
   update,
-  { existing = null, toolName = '', rawInput = null, knownLookup = lookupMcpAppTool, redact = null } = {}
+  { existing = null, toolName = '', rawInput = null, knownLookup = lookupMcpAppTool, redact = redactSecrets } = {}
 ) => {
   if (!isPlainRecord(update)) return existing;
   const effectiveName = (typeof update.name === 'string' && update.name) || toolName || '';
@@ -783,11 +928,7 @@ export const extractHtmlFromMcpResourceResult = (
   };
 };
 
-const defaultConnectAndRead = async (
-  server,
-  resourceUri,
-  { timeoutMs = MCP_APP_READ_TIMEOUT_MS, signal, clientVersion = '1.0.0' } = {}
-) => {
+const withMcpClient = async (server, fn, { signal, clientVersion = '1.0.0' } = {}) => {
   const client = new Client(
     { name: 'Durango Code', version: clientVersion },
     { capabilities: MCP_APP_CLIENT_CAPABILITIES }
@@ -822,24 +963,180 @@ const defaultConnectAndRead = async (
         ...(fetchWithSignal ? { fetch: fetchWithSignal } : {}),
       });
     } else {
-      throw new Error('Unsupported MCP server transport for reading UI resources.');
+      throw new Error('Unsupported MCP server transport for MCP Apps.');
     }
 
     await raceAbort(client.connect(transport), signal);
     signal?.throwIfAborted();
-    return await raceAbort(
-      client.readResource({ uri: resourceUri }, { ...(signal ? { signal } : {}), timeout: timeoutMs }),
-      signal
-    );
+    return await fn(client);
   } finally {
     signal?.removeEventListener('abort', onAbort);
     await client.close().catch(() => {});
   }
 };
 
-const safeErrorMessage = (error, fallback) => {
+const defaultConnectAndRead = async (
+  server,
+  resourceUri,
+  { timeoutMs = MCP_APP_READ_TIMEOUT_MS, signal, clientVersion = '1.0.0' } = {}
+) =>
+  withMcpClient(
+    server,
+    (client) =>
+      raceAbort(
+        client.readResource({ uri: resourceUri }, { ...(signal ? { signal } : {}), timeout: timeoutMs }),
+        signal
+      ),
+    { signal, clientVersion }
+  );
+
+const defaultConnectAndListTools = async (
+  server,
+  { timeoutMs = MCP_APP_READ_TIMEOUT_MS, signal, clientVersion = '1.0.0' } = {}
+) =>
+  withMcpClient(
+    server,
+    async (client) => {
+      const tools = [];
+      let cursor;
+      do {
+        const page = await raceAbort(
+          client.listTools(cursor ? { cursor } : undefined, { ...(signal ? { signal } : {}), timeout: timeoutMs }),
+          signal
+        );
+        tools.push(...(page?.tools ?? []));
+        cursor = page?.nextCursor;
+      } while (cursor && tools.length < MAX_TOOLS_PER_SERVER);
+      return tools;
+    },
+    { signal, clientVersion }
+  );
+
+const defaultConnectAndCallTool = async (
+  server,
+  toolName,
+  toolArgs,
+  { timeoutMs = MCP_APP_TOOL_CALL_TIMEOUT_MS, signal, clientVersion = '1.0.0' } = {}
+) =>
+  withMcpClient(
+    server,
+    (client) =>
+      raceAbort(
+        client.callTool(
+          { name: toolName, arguments: toolArgs },
+          undefined,
+          { ...(signal ? { signal } : {}), timeout: timeoutMs }
+        ),
+        signal
+      ),
+    { signal, clientVersion }
+  );
+
+const safeErrorMessage = (error, fallback, redact = redactSecrets) => {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  return (message || fallback).slice(0, 300);
+  return redactText(message || fallback, redact).slice(0, 300);
+};
+
+const verifyResolvedServerIdentity = (binding, server, matchedKind) => {
+  if (!isPlainRecord(server)) {
+    return { ok: false, error: `Could not resolve the bound MCP server "${binding.serverName || binding.serverId}".` };
+  }
+  const resolvedId = typeof server.id === 'string' && server.id.trim() ? server.id.trim() : null;
+  if (binding.serverId && resolvedId !== binding.serverId) {
+    return {
+      ok: false,
+      error: `Bound MCP server identity "${binding.serverId}" no longer matches "${binding.serverName || binding.serverId}".`,
+    };
+  }
+  const fingerprint = computeMcpServerFingerprint(server);
+  if (binding.serverFingerprint && fingerprint && fingerprint !== binding.serverFingerprint) {
+    return {
+      ok: false,
+      error: `Bound MCP server configuration for "${binding.serverName || binding.serverId}" changed; re-run the tool to continue.`,
+    };
+  }
+  // Pin resolved identity on first successful resolution so discovery,
+  // confirmation, and execution always target the exact same server.
+  if (!binding.resolvedKind && matchedKind) binding.resolvedKind = matchedKind;
+  if (!binding.serverId && resolvedId) binding.serverId = resolvedId;
+  if (!binding.serverFingerprint && fingerprint) binding.serverFingerprint = fingerprint;
+  return { ok: true, server };
+};
+
+const resolveBoundMcpServer = async (
+  binding,
+  { resolveOrionServer, resolveAccountConnector, resolveProviderServer, deadline }
+) => {
+  // Bridge-bound handles MUST NEVER fall back to non-bridge resolvers by nickname.
+  if (binding.serverKind === 'bridge' || binding.bridgeToken) {
+    return {
+      ok: false,
+      error: 'The originating MCP bridge session is no longer active.',
+    };
+  }
+
+  const expectedKind = binding.resolvedKind || binding.serverKind || null;
+  let server = null;
+  let matchedKind = null;
+
+  if ((!expectedKind || expectedKind === 'orion') && typeof resolveOrionServer === 'function') {
+    const resolved = await raceAbort(
+      resolveOrionServer({
+        serverId: binding.serverId,
+        serverName: binding.serverName,
+        attachedServerIds: binding.attachedServerIds,
+        signal: deadline.signal,
+      }),
+      deadline.signal
+    );
+    if (resolved?.ok && resolved.server) {
+      server = resolved.server;
+      matchedKind = 'orion';
+    } else if (resolved && !resolved.notFound && resolved.error) {
+      return { ok: false, error: resolved.error };
+    }
+  }
+  // Never fall back from a bound serverId to another server kind by nickname.
+  if (
+    !server &&
+    !binding.serverId &&
+    (!expectedKind || expectedKind === 'account-connector') &&
+    binding.serverName &&
+    typeof resolveAccountConnector === 'function'
+  ) {
+    const resolved = await raceAbort(resolveAccountConnector(binding.serverName), deadline.signal);
+    if (resolved) {
+      server = resolved;
+      matchedKind = 'account-connector';
+    }
+  }
+  if (
+    !server &&
+    !binding.serverId &&
+    (!expectedKind || expectedKind === 'provider') &&
+    binding.serverName &&
+    typeof resolveProviderServer === 'function'
+  ) {
+    const resolved = await raceAbort(
+      resolveProviderServer({
+        providerId: binding.providerId,
+        serverName: binding.serverName,
+        projectPath: binding.projectPath,
+      }),
+      deadline.signal
+    );
+    if (resolved?.ok && resolved.server) {
+      server = resolved.server;
+      matchedKind = 'provider';
+    }
+  }
+  if (!server) {
+    return {
+      ok: false,
+      error: `Could not resolve the bound MCP server "${binding.serverName || binding.serverId}".`,
+    };
+  }
+  return verifyResolvedServerIdentity(binding, server, matchedKind);
 };
 
 /**
@@ -851,7 +1148,13 @@ const safeErrorMessage = (error, fallback) => {
  *   tool call's run, provider, server identity, canonical project directory,
  *   and exact `resourceUri`. Fails closed if missing, expired, or mismatched.
  * - Never trusts renderer-supplied server names, IDs, or project directories.
+ * - Bridge-bound handles fail closed if the originating bridge session vanishes
+ *   (never falling back to a different server resolved by nickname).
+ * - Scrubs fetched resource HTML and error messages through `redact` BEFORE
+ *   caching on the handle or returning to the renderer.
  * - Uses one single abortable deadline across connect + readResource.
+ * - Caches the main-verified HTML + CSP on the handle binding so
+ *   `createMcpAppFrame` serves ONLY main-verified content and CSP headers.
  */
 export const readMcpAppResource = async (
   input = {},
@@ -862,6 +1165,7 @@ export const readMcpAppResource = async (
     resolveAccountConnector,
     resolveProviderServer,
     connectAndRead = defaultConnectAndRead,
+    redact = redactSecrets,
     timeoutMs = MCP_APP_READ_TIMEOUT_MS,
     maxBytes = MCP_APP_MAX_HTML_BYTES,
     clientVersion = '1.0.0',
@@ -886,78 +1190,657 @@ export const readMcpAppResource = async (
     return { ok: false, error: 'Requested MCP App URI does not match the bound tool call.' };
   }
 
+  const storeVerifiedResource = (extracted) => {
+    if (!extracted?.ok) {
+      return {
+        ok: false,
+        error: safeErrorMessage(extracted?.error, 'Could not read MCP App UI resource.', redact),
+      };
+    }
+    const scrubbedHtml = redactText(extracted.html, redact);
+    const scrubbedTitle = extracted.title ? boundString(redactText(extracted.title, redact), 120) : undefined;
+    binding.loadedResource = {
+      html: scrubbedHtml,
+      csp: extracted.csp ?? null,
+      mimeType: extracted.mimeType,
+    };
+    return {
+      ...extracted,
+      html: scrubbedHtml,
+      ...(scrubbedTitle ? { title: scrubbedTitle } : {}),
+    };
+  };
+
   const deadline = createDeadlineController(timeoutMs, 'Timed out loading MCP App UI resource.', externalSignal);
   try {
-    // 1. If the originating tool call ran via a specific bridge session, try
-    //    ONLY that exact session token (never scan other sessions by nickname).
-    if (binding.bridgeToken && binding.serverName && typeof readFromBridgeSession === 'function') {
+    const isBridgeBound = binding.serverKind === 'bridge' || Boolean(binding.bridgeToken);
+    // 1. If the originating tool call ran via a specific bridge session, query
+    //    ONLY that exact session token and fail closed if it vanished (never
+    //    fall back to a different server resolved by nickname).
+    if (isBridgeBound) {
+      if (!binding.bridgeToken || !binding.serverName || typeof readFromBridgeSession !== 'function') {
+        return {
+          ok: false,
+          error: 'The originating MCP bridge session is no longer active. Re-run the tool to load this UI.',
+        };
+      }
       const activeResult = await raceAbort(
         readFromBridgeSession(binding.bridgeToken, binding.serverName, binding.resourceUri, {
           signal: deadline.signal,
           timeoutMs,
+          expectedServerId: binding.serverId,
+          expectedServerFingerprint: binding.serverFingerprint,
         }),
         deadline.signal
       );
-      if (activeResult) {
-        return extractHtmlFromMcpResourceResult(activeResult, binding.resourceUri, { maxBytes });
+      if (!activeResult) {
+        return {
+          ok: false,
+          error: 'The originating MCP bridge session is no longer active. Re-run the tool to load this UI.',
+        };
       }
+      return storeVerifiedResource(extractHtmlFromMcpResourceResult(activeResult, binding.resourceUri, { maxBytes }));
     }
 
     // 2. Resolve ONLY the bound server in the main process.
-    let server = null;
-    if (typeof resolveOrionServer === 'function') {
-      const resolved = await raceAbort(
-        resolveOrionServer({
-          serverId: binding.serverId,
-          serverName: binding.serverName,
-          attachedServerIds: binding.attachedServerIds,
-          signal: deadline.signal,
-        }),
-        deadline.signal
-      );
-      if (resolved?.ok && resolved.server) server = resolved.server;
-      else if (resolved && !resolved.notFound && resolved.error) {
-        return { ok: false, error: resolved.error };
-      }
-    }
-    if (!server && binding.serverName && typeof resolveAccountConnector === 'function') {
-      const resolved = await raceAbort(resolveAccountConnector(binding.serverName), deadline.signal);
-      if (resolved) server = resolved;
-    }
-    if (!server && binding.serverName && typeof resolveProviderServer === 'function') {
-      const resolved = await raceAbort(
-        resolveProviderServer({
-          providerId: binding.providerId,
-          serverName: binding.serverName,
-          projectPath: binding.projectPath,
-        }),
-        deadline.signal
-      );
-      if (resolved?.ok && resolved.server) server = resolved.server;
-    }
-
-    if (!server) {
+    const resolvedServer = await resolveBoundMcpServer(binding, {
+      resolveOrionServer,
+      resolveAccountConnector,
+      resolveProviderServer,
+      deadline,
+    });
+    if (!resolvedServer.ok) {
+      const safeErr = safeErrorMessage(resolvedServer.error, 'Could not resolve the bound MCP server.', redact);
       return {
         ok: false,
-        error: `Could not resolve the bound MCP server "${binding.serverName || binding.serverId}" to load this UI resource.`,
+        error: safeErr.includes('load this UI') ? safeErr : `${safeErr} Unable to load this UI resource.`,
       };
     }
 
     const rawResult = await raceAbort(
-      connectAndRead(server, binding.resourceUri, {
+      connectAndRead(resolvedServer.server, binding.resourceUri, {
         timeoutMs,
         signal: deadline.signal,
         clientVersion,
       }),
       deadline.signal
     );
-    return extractHtmlFromMcpResourceResult(rawResult, binding.resourceUri, { maxBytes });
+    return storeVerifiedResource(extractHtmlFromMcpResourceResult(rawResult, binding.resourceUri, { maxBytes }));
   } catch (error) {
     return {
       ok: false,
-      error: safeErrorMessage(error, 'Could not read MCP App UI resource.'),
+      error: safeErrorMessage(error, 'Could not read MCP App UI resource.', redact),
     };
   } finally {
     deadline.cleanup();
+  }
+};
+
+// --- Isolated MCP App frame store & `durango-mcp-app://` protocol handler ----
+
+const mcpAppFrames = new Map(); // viewToken -> { viewToken, handle, html, cspHeader, createdAt, expiresAt }
+
+const pruneExpiredFrames = (now = Date.now()) => {
+  for (const [key, entry] of mcpAppFrames) {
+    if (entry.expiresAt <= now) mcpAppFrames.delete(key);
+  }
+};
+
+/**
+ * Register a wrapped MCP App HTML document on the isolated `durango-mcp-app://`
+ * origin under an unguessable per-view capability token.
+ *
+ * Security:
+ * - Resolves HTML and `_meta.ui.csp` STRICTLY from the main-process-verified
+ *   `resourceHandle` (`binding.loadedResource` or `binding.inlineResource`),
+ *   NEVER trusting renderer-supplied HTML or CSP domain allowlists.
+ * - Scrubs HTML through `redact` before serving on `durango-mcp-app://`.
+ * - Builds both an HTTP `Content-Security-Policy` response header and a
+ *   matching `<meta>` CSP using `buildMcpAppCsp` (strict HTTPS-only allowlists).
+ */
+export const createMcpAppFrame = (
+  input = {},
+  {
+    lookupHandle = lookupMcpAppResourceHandle,
+    redact = redactSecrets,
+    now = Date.now(),
+    ttlMs = MCP_APP_VIEW_TTL_MS,
+    maxEntries = MCP_APP_VIEW_MAX_ENTRIES,
+  } = {}
+) => {
+  const resourceHandle = typeof input?.resourceHandle === 'string' ? input.resourceHandle.trim() : '';
+  const resourceUri = typeof input?.resourceUri === 'string' ? input.resourceUri.trim() : '';
+  if (!resourceHandle || !isValidMcpAppUri(resourceUri)) {
+    return { ok: false, error: 'Missing or invalid MCP App handle or URI.' };
+  }
+  const binding = typeof lookupHandle === 'function' ? lookupHandle(resourceHandle, { now }) : null;
+  if (!binding) {
+    return { ok: false, error: 'This MCP App resource handle is invalid or has expired.' };
+  }
+  if (binding.resourceUri !== resourceUri) {
+    return { ok: false, error: 'Requested MCP App URI does not match the bound tool call.' };
+  }
+
+  const verified = binding.loadedResource || binding.inlineResource;
+  if (!verified || typeof verified.html !== 'string' || !verified.html.trim()) {
+    return { ok: false, error: 'MCP App resource has not been verified in the main process.' };
+  }
+
+  const scrubbedHtml = redactText(verified.html, redact);
+  const verifiedCsp = sanitizeMcpAppCsp(verified.csp) ?? null;
+  const cspHeader = buildMcpAppCsp(verifiedCsp);
+  const appearance = input?.appearance === 'light' ? 'light' : 'dark';
+  const themeVars = isPlainRecord(input?.themeVars) ? input.themeVars : {};
+  const channelToken =
+    typeof input?.channelToken === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(input.channelToken)
+      ? input.channelToken
+      : '';
+
+  const wrappedHtml = buildMcpAppDocumentHtml(scrubbedHtml, {
+    themeVars,
+    appearance,
+    csp: verifiedCsp,
+    channelToken,
+    includeMetaCsp: true,
+  });
+
+  pruneExpiredFrames(now);
+  while (mcpAppFrames.size >= maxEntries) {
+    const oldestKey = mcpAppFrames.keys().next().value;
+    if (oldestKey === undefined) break;
+    mcpAppFrames.delete(oldestKey);
+  }
+
+  const viewToken = `mcpv_${crypto.randomBytes(24).toString('base64url')}`;
+  mcpAppFrames.set(viewToken, {
+    viewToken,
+    handle: resourceHandle,
+    html: wrappedHtml,
+    cspHeader,
+    createdAt: now,
+    expiresAt: now + ttlMs,
+  });
+
+  return {
+    ok: true,
+    viewToken,
+    frameUrl: `${MCP_APP_FRAME_PROTOCOL}://${MCP_APP_FRAME_HOST}/${viewToken}`,
+    cspHeader,
+  };
+};
+
+export const revokeMcpAppFrame = (viewToken) => {
+  if (typeof viewToken !== 'string' || !viewToken) return false;
+  return mcpAppFrames.delete(viewToken);
+};
+
+export const clearMcpAppFrames = () => {
+  mcpAppFrames.clear();
+};
+
+const DENIED_FRAME_HEADERS = Object.freeze({
+  'Content-Type': 'text/plain; charset=utf-8',
+  'Content-Security-Policy': "default-src 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Cache-Control': 'no-store',
+});
+
+/**
+ * Electron `protocol.handle('durango-mcp-app', ...)` request handler.
+ * Pure Web Fetch Request -> Response so it runs identically in Electron and
+ * plain Node security tests.
+ *
+ * Security:
+ * - Accepts ONLY `GET durango-mcp-app://view/mcpv_<token>` with no query string.
+ * - Rejects malformed paths/methods with 403/405 and unknown/expired tokens with 404.
+ * - Serves valid views with strict per-view HTTP `Content-Security-Policy`,
+ *   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+ *   `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store`.
+ */
+export const handleMcpAppFrameRequest = (request, { now = Date.now() } = {}) => {
+  const method = String(request?.method ?? 'GET').toUpperCase();
+  if (method !== 'GET') {
+    return new Response('Method Not Allowed', { status: 405, headers: DENIED_FRAME_HEADERS });
+  }
+  let parsed;
+  try {
+    parsed = new URL(String(request?.url ?? ''));
+  } catch {
+    return new Response('Forbidden', { status: 403, headers: DENIED_FRAME_HEADERS });
+  }
+  if (
+    parsed.protocol !== `${MCP_APP_FRAME_PROTOCOL}:` ||
+    parsed.hostname !== MCP_APP_FRAME_HOST ||
+    parsed.search ||
+    parsed.username ||
+    parsed.password
+  ) {
+    return new Response('Forbidden', { status: 403, headers: DENIED_FRAME_HEADERS });
+  }
+  const match = /^\/(mcpv_[A-Za-z0-9_-]{16,64})$/.exec(parsed.pathname);
+  if (!match) {
+    return new Response('Forbidden', { status: 403, headers: DENIED_FRAME_HEADERS });
+  }
+  const viewToken = match[1];
+  const entry = mcpAppFrames.get(viewToken);
+  if (!entry) {
+    return new Response('Not Found', { status: 404, headers: DENIED_FRAME_HEADERS });
+  }
+  if (entry.expiresAt <= now) {
+    mcpAppFrames.delete(viewToken);
+    return new Response('Not Found', { status: 404, headers: DENIED_FRAME_HEADERS });
+  }
+  // Touch LRU order.
+  mcpAppFrames.delete(viewToken);
+  mcpAppFrames.set(viewToken, entry);
+
+  return new Response(entry.html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': entry.cspHeader,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': 'no-store',
+    },
+  });
+};
+
+// --- App-initiated `tools/call` (handle-bound, visibility & approval gated) ---
+
+const canonicalizeJson = (value) => {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`).join(',')}}`;
+};
+
+const hashToolArguments = (args) =>
+  crypto.createHash('sha256').update(canonicalizeJson(args ?? {})).digest('hex');
+
+const prunePendingApprovals = (map, now) => {
+  for (const [token, entry] of map) {
+    if (entry.expiresAt <= now) map.delete(token);
+  }
+  while (map.size >= MAX_PENDING_APPROVALS_PER_HANDLE) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+};
+
+const normalizeAppCallToolResult = (result, { maxChars = MCP_APP_MAX_RESULT_CHARS } = {}) => {
+  if (!isPlainRecord(result)) {
+    return {
+      content: [{ type: 'text', text: typeof result === 'string' ? result.slice(0, maxChars) : '' }],
+      isError: false,
+    };
+  }
+  const normalized = normalizeToolResultPayload(result, { maxChars });
+  const content = Array.isArray(normalized?.content)
+    ? normalized.content
+    : typeof normalized?.text === 'string'
+      ? [{ type: 'text', text: normalized.text }]
+      : [];
+  return {
+    content,
+    ...(isPlainRecord(normalized?.structuredContent) ? { structuredContent: normalized.structuredContent } : {}),
+    ...(isPlainRecord(normalized?._meta) ? { _meta: normalized._meta } : {}),
+    ...(typeof normalized?.isError === 'boolean' ? { isError: normalized.isError } : {}),
+  };
+};
+
+export const revokeMcpAppToolApproval = (input = {}, { lookupHandle = lookupMcpAppResourceHandle } = {}) => {
+  const resourceHandle = typeof input?.resourceHandle === 'string' ? input.resourceHandle.trim() : '';
+  const approvalToken = typeof input?.approvalToken === 'string' ? input.approvalToken.trim() : '';
+  if (!resourceHandle || !approvalToken) return false;
+  const binding = typeof lookupHandle === 'function' ? lookupHandle(resourceHandle) : null;
+  if (!binding?.pendingApprovals) return false;
+  return binding.pendingApprovals.delete(approvalToken);
+};
+
+/**
+ * Main-process executor for app-initiated `tools/call` (`mcpApps:callTool`).
+ *
+ * Security:
+ * - Strictly bound to the server-side `resourceHandle` (NEVER trusts
+ *   renderer-supplied `serverName`/`serverId` and NEVER falls back from a
+ *   vanished bridge session or mismatched `serverId` to another server).
+ * - Enforces persisted handle `accessMode` and live bridge session `accessMode`
+ *   and abort signals.
+ * - Verifies the requested tool is declared by THAT exact server and passes
+ *   `isAppCallableMcpTool` (`visibility` omitted, includes `"app"`, e.g.
+ *   `["app"]` or `["model", "app"]`; rejects `["model"]` and `[]`).
+ * - Fail-closed confirmation policy: per the MCP SDK annotation contract,
+ *   server annotations (`readOnlyHint`, `destructiveHint`) are UNTRUSTED hints.
+ *   By default (`trustedServer === false`), EVERY app-initiated tool call
+ *   requires explicit user approval (`approvalToken` bound to
+ *   `(resourceHandle, toolName, sha256(arguments))`, or prior `card` approval).
+ * - Reserves BOTH rate-limit budget and concurrency slot synchronously BEFORE
+ *   any `await` and coalesces concurrent tool-discovery calls per binding.
+ * - Scrubs confirmation metadata, thrown errors, and tool results through `redact`.
+ */
+export const callMcpAppTool = async (
+  input = {},
+  {
+    lookupHandle = lookupMcpAppResourceHandle,
+    listFromBridgeSession,
+    callFromBridgeSession,
+    resolveOrionServer,
+    resolveAccountConnector,
+    resolveProviderServer,
+    connectAndListTools = defaultConnectAndListTools,
+    connectAndCallTool = defaultConnectAndCallTool,
+    redact = redactSecrets,
+    trustedServer = false,
+    isTrustedTool = null,
+    timeoutMs = MCP_APP_TOOL_CALL_TIMEOUT_MS,
+    maxArgsBytes = MCP_APP_MAX_TOOL_CALL_ARGS_BYTES,
+    maxResultChars = MCP_APP_MAX_RESULT_CHARS,
+    rateLimitMax = MCP_APP_RATE_LIMIT_MAX_CALLS,
+    rateLimitWindowMs = MCP_APP_RATE_LIMIT_WINDOW_MS,
+    maxConcurrent = MCP_APP_MAX_CONCURRENT_TOOL_CALLS,
+    toolsCacheTtlMs = MCP_APP_TOOLS_CACHE_TTL_MS,
+    approvalTtlMs = MCP_APP_APPROVAL_TTL_MS,
+    clientVersion = '1.0.0',
+    now = Date.now(),
+    signal: externalSignal,
+  } = {}
+) => {
+  const resourceHandle = typeof input?.resourceHandle === 'string' ? input.resourceHandle.trim() : '';
+  if (!resourceHandle) {
+    return { ok: false, code: -32001, error: 'Missing MCP App resource handle.' };
+  }
+  const binding = typeof lookupHandle === 'function' ? lookupHandle(resourceHandle, { now }) : null;
+  if (!binding) {
+    return { ok: false, code: -32001, error: 'This MCP App session handle is invalid or has expired.' };
+  }
+
+  // Ensure handle tracking structures exist (in case a custom lookupHandle is used in tests).
+  binding.cardApprovedTools ??= new Set();
+  binding.pendingApprovals ??= new Map();
+  binding.callTimestamps ??= [];
+  binding.inFlightCalls ??= 0;
+  binding.toolsDiscoveryPromise ??= null;
+
+  // Synchronously reserve BOTH concurrency slot and rate-limit budget BEFORE
+  // any `await` (covers discovery, rejected names, confirmation prompts, and
+  // execution so parallel arrivals cannot bypass limits).
+  if (binding.inFlightCalls >= maxConcurrent) {
+    return { ok: false, code: -32029, error: 'Too many concurrent tool calls from this MCP App.' };
+  }
+  binding.callTimestamps = binding.callTimestamps.filter((ts) => now - ts < rateLimitWindowMs);
+  if (binding.callTimestamps.length >= rateLimitMax) {
+    return { ok: false, code: -32029, error: 'Rate limit exceeded for MCP App tool calls. Try again shortly.' };
+  }
+  binding.callTimestamps.push(now);
+  binding.inFlightCalls += 1;
+
+  let deadline = null;
+  let toolName = '';
+  try {
+    toolName = typeof input?.toolName === 'string' ? input.toolName.trim() : '';
+    if (!toolName || toolName.length > 256 || /[\s\u0000-\u001f\u007f]/.test(toolName)) {
+      return { ok: false, code: -32602, error: 'Invalid MCP tool name.' };
+    }
+
+    const rawArgs = input?.arguments;
+    if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
+      return { ok: false, code: -32602, error: 'Tool arguments must be a JSON object.' };
+    }
+    const toolArgs = rawArgs ?? {};
+    let serializedArgs;
+    try {
+      serializedArgs = JSON.stringify(toolArgs);
+    } catch {
+      return { ok: false, code: -32602, error: 'Tool arguments could not be serialized.' };
+    }
+    if (Buffer.byteLength(serializedArgs, 'utf8') > maxArgsBytes) {
+      return {
+        ok: false,
+        code: -32602,
+        error: `Tool arguments exceed the ${Math.round(maxArgsBytes / 1024)} KB limit.`,
+      };
+    }
+
+    if (binding.accessMode === 'read-only') {
+      return {
+        ok: false,
+        code: -32003,
+        error: 'Read-only access mode does not allow MCP App tool calls.',
+      };
+    }
+
+    const approvalToken = typeof input?.approvalToken === 'string' ? input.approvalToken.trim() : '';
+    const approvalScope = input?.approvalScope === 'card' ? 'card' : 'once';
+
+    deadline = createDeadlineController(timeoutMs, 'Timed out calling MCP App tool.', externalSignal);
+    const isBridgeBound = binding.serverKind === 'bridge' || Boolean(binding.bridgeToken);
+
+    let resolvedServer = null;
+    const ensureResolvedServer = async (activeDeadline = deadline) => {
+      if (resolvedServer) return { ok: true, server: resolvedServer };
+      const outcome = await resolveBoundMcpServer(binding, {
+        resolveOrionServer,
+        resolveAccountConnector,
+        resolveProviderServer,
+        deadline: activeDeadline,
+      });
+      if (outcome.ok) resolvedServer = outcome.server;
+      return outcome;
+    };
+
+    // 1. Fetch & verify the bound server's declared tool list (cached briefly
+    //    on handle, with concurrent cold-cache discovery coalesced per binding).
+    let tools = null;
+    if (binding.cachedTools && now - binding.cachedTools.fetchedAt < toolsCacheTtlMs) {
+      tools = binding.cachedTools.tools;
+    } else {
+      if (!binding.toolsDiscoveryPromise) {
+        const discoveryDeadline = createDeadlineController(timeoutMs, 'Timed out listing MCP App tools.');
+        const discoveryPromise = (async () => {
+          try {
+            let discovered = null;
+            if (isBridgeBound) {
+              if (!binding.bridgeToken || !binding.serverName || typeof listFromBridgeSession !== 'function') {
+                throw Object.assign(new Error('The originating MCP bridge session is no longer active.'), {
+                  code: -32001,
+                });
+              }
+              const bridgeTools = await raceAbort(
+                listFromBridgeSession(binding.bridgeToken, binding.serverName, {
+                  signal: discoveryDeadline.signal,
+                  timeoutMs,
+                  accessMode: binding.accessMode,
+                  expectedServerId: binding.serverId,
+                  expectedServerFingerprint: binding.serverFingerprint,
+                }),
+                discoveryDeadline.signal
+              );
+              if (!Array.isArray(bridgeTools)) {
+                throw Object.assign(new Error('The originating MCP bridge session is no longer active.'), {
+                  code: -32001,
+                });
+              }
+              discovered = bridgeTools;
+            } else {
+              const srv = await resolveBoundMcpServer(binding, {
+                resolveOrionServer,
+                resolveAccountConnector,
+                resolveProviderServer,
+                deadline: discoveryDeadline,
+              });
+              if (!srv.ok) {
+                throw Object.assign(new Error(srv.error), { code: -32000 });
+              }
+              const listed = await raceAbort(
+                connectAndListTools(srv.server, {
+                  timeoutMs,
+                  signal: discoveryDeadline.signal,
+                  clientVersion,
+                }),
+                discoveryDeadline.signal
+              );
+              discovered = Array.isArray(listed) ? listed : [];
+            }
+            binding.cachedTools = { tools: discovered, fetchedAt: now };
+            return discovered;
+          } finally {
+            discoveryDeadline.cleanup();
+          }
+        })();
+        binding.toolsDiscoveryPromise = discoveryPromise;
+        discoveryPromise.then(
+          () => {
+            if (binding.toolsDiscoveryPromise === discoveryPromise) binding.toolsDiscoveryPromise = null;
+          },
+          () => {
+            if (binding.toolsDiscoveryPromise === discoveryPromise) binding.toolsDiscoveryPromise = null;
+          }
+        );
+      }
+      tools = await raceAbort(binding.toolsDiscoveryPromise, deadline.signal);
+    }
+
+    const toolDef = tools.find((entry) => isPlainRecord(entry) && entry.name === toolName);
+    if (!toolDef) {
+      return {
+        ok: false,
+        code: -32601,
+        error: safeErrorMessage(
+          `Tool "${toolName}" is not declared by MCP server "${binding.serverName || binding.serverId}".`,
+          'Requested tool is not declared.',
+          redact
+        ),
+      };
+    }
+
+    if (!isAppCallableMcpTool(toolDef)) {
+      return {
+        ok: false,
+        code: -32601,
+        error: safeErrorMessage(
+          `Tool "${toolName}" cannot be invoked by MCP Apps (visibility restricts app access).`,
+          'Requested tool cannot be invoked by MCP Apps.',
+          redact
+        ),
+      };
+    }
+
+    // 2. Fail-closed user confirmation gate (untrusted server `readOnlyHint: true`
+    //    NEVER silently bypasses confirmation unless host explicitly trusts it).
+    const hostTrusted = Boolean(
+      (trustedServer || binding.trustedServer) &&
+        (typeof isTrustedTool !== 'function' || isTrustedTool({ binding, toolDef }))
+    );
+    const needsConfirmation = requiresMcpAppToolConfirmation(toolDef, { trustedServer: hostTrusted });
+    const argsHash = hashToolArguments(toolArgs);
+    if (needsConfirmation && !binding.cardApprovedTools.has(toolName)) {
+      prunePendingApprovals(binding.pendingApprovals, now);
+      const pending = approvalToken ? binding.pendingApprovals.get(approvalToken) : null;
+      const validApproval =
+        pending &&
+        pending.expiresAt > now &&
+        pending.toolName === toolName &&
+        pending.argsHash === argsHash;
+      if (!validApproval) {
+        const nextToken = `mcpa_${crypto.randomBytes(18).toString('base64url')}`;
+        binding.pendingApprovals.set(nextToken, {
+          toolName,
+          argsHash,
+          expiresAt: now + approvalTtlMs,
+        });
+        const annotations = sanitizeMcpToolAnnotations(toolDef.annotations, { redact });
+        const safeServerName = redactText(binding.serverName || binding.serverId || 'mcp', redact) || 'mcp';
+        const safeToolName = redactText(toolName, redact) || toolName;
+        const safeTitle = boundString(redactText(toolDef.annotations?.title || toolDef.title, redact), 120);
+        const safeDescription =
+          typeof toolDef.description === 'string' && toolDef.description.trim()
+            ? redactText(toolDef.description, redact).trim().slice(0, 240)
+            : '';
+        return {
+          ok: false,
+          needsConfirmation: true,
+          approvalToken: nextToken,
+          tool: {
+            serverName: safeServerName,
+            toolName: safeToolName,
+            ...(safeTitle ? { title: safeTitle } : {}),
+            ...(safeDescription ? { description: safeDescription } : {}),
+            ...(annotations ? { annotations } : {}),
+          },
+        };
+      }
+      // Consume single-use approval token.
+      binding.pendingApprovals.delete(approvalToken);
+      if (approvalScope === 'card') {
+        binding.cardApprovedTools.add(toolName);
+      }
+    }
+
+    // 3. Execute tool call against ONLY the bound server (NEVER fall back from
+    //    a vanished bridge session to another server resolved by nickname).
+    let rawResult = null;
+    if (isBridgeBound) {
+      if (!binding.bridgeToken || !binding.serverName || typeof callFromBridgeSession !== 'function') {
+        return {
+          ok: false,
+          code: -32001,
+          error: 'The originating MCP bridge session is no longer active. Re-run the tool to continue.',
+        };
+      }
+      rawResult = await raceAbort(
+        callFromBridgeSession(binding.bridgeToken, binding.serverName, toolName, toolArgs, {
+          signal: deadline.signal,
+          timeoutMs,
+          accessMode: binding.accessMode,
+          expectedServerId: binding.serverId,
+          expectedServerFingerprint: binding.serverFingerprint,
+        }),
+        deadline.signal
+      );
+      if (rawResult === null || rawResult === undefined) {
+        return {
+          ok: false,
+          code: -32001,
+          error: 'The originating MCP bridge session is no longer active. Re-run the tool to continue.',
+        };
+      }
+    } else {
+      const srv = await ensureResolvedServer(deadline);
+      if (!srv.ok) {
+        return {
+          ok: false,
+          code: -32000,
+          error: safeErrorMessage(srv.error, 'Could not resolve the bound MCP server.', redact),
+        };
+      }
+      rawResult = await raceAbort(
+        connectAndCallTool(srv.server, toolName, toolArgs, {
+          timeoutMs,
+          signal: deadline.signal,
+          clientVersion,
+        }),
+        deadline.signal
+      );
+    }
+
+    const safeResult = applyRedact(rawResult, redact);
+    return {
+      ok: true,
+      result: normalizeAppCallToolResult(safeResult, { maxChars: maxResultChars }),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: typeof error?.code === 'number' ? error.code : -32000,
+      error: safeErrorMessage(error, `Tool "${toolName || 'unknown'}" failed.`, redact),
+    };
+  } finally {
+    deadline?.cleanup();
+    binding.inFlightCalls = Math.max(0, binding.inFlightCalls - 1);
   }
 };
