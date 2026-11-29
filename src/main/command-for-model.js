@@ -7,6 +7,9 @@ import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
 import { browserModeFor } from './browser-tools.js';
 
 export const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+export const ANTIGRAVITY_MAX_AGENT_LENGTH = 256;
+export const ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES = 64;
+export const ANTIGRAVITY_MAX_DIR_LENGTH = 4096;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 
@@ -28,6 +31,12 @@ export const validateAntigravityAgent = (value) => {
   }
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.length > ANTIGRAVITY_MAX_AGENT_LENGTH) {
+    return {
+      ok: false,
+      error: `Antigravity agent name is too long (max ${ANTIGRAVITY_MAX_AGENT_LENGTH} characters).`,
+    };
+  }
   if (trimmed.startsWith('-')) {
     return { ok: false, error: 'Antigravity agent name cannot start with "-".' };
   }
@@ -59,6 +68,12 @@ export const validateAntigravityAdditionalDirectories = (value) => {
     }
     const trimmed = entry.trim();
     if (!trimmed) continue;
+    if (trimmed.length > ANTIGRAVITY_MAX_DIR_LENGTH) {
+      return {
+        ok: false,
+        error: `Additional directory path is too long (max ${ANTIGRAVITY_MAX_DIR_LENGTH} characters).`,
+      };
+    }
     if (trimmed.startsWith('-')) {
       return { ok: false, error: 'Additional directory path cannot start with "-".' };
     }
@@ -66,9 +81,120 @@ export const validateAntigravityAdditionalDirectories = (value) => {
     if (!seen.has(normalized)) {
       seen.add(normalized);
       out.push(normalized);
+      if (out.length > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
+        return {
+          ok: false,
+          error: `Too many Antigravity additional directories (max ${ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES}).`,
+        };
+      }
     }
   }
   return { ok: true, value: out };
+};
+
+export const validateAntigravityScopeOverrides = (scope) => {
+  if (scope === undefined || scope === null) {
+    return {
+      ok: true,
+      normalized: {
+        hasAgentOverride: false,
+        agent: '',
+        additionalDirectories: [],
+        replaceAdditionalDirectories: false,
+      },
+    };
+  }
+  if (typeof scope !== 'object' || Array.isArray(scope)) {
+    return { ok: false, error: 'Antigravity scope overrides must be an object.' };
+  }
+  const hasAgentOverride = scope.agent !== undefined && scope.agent !== null;
+  const agent = hasAgentOverride ? validateAntigravityAgent(scope.agent) : { ok: true, value: '' };
+  if (!agent.ok) return agent;
+  const dirs = validateAntigravityAdditionalDirectories(scope.additionalDirectories);
+  if (!dirs.ok) return dirs;
+  return {
+    ok: true,
+    normalized: {
+      hasAgentOverride,
+      agent: agent.value,
+      additionalDirectories: dirs.value,
+      replaceAdditionalDirectories: scope.replaceAdditionalDirectories === true,
+    },
+  };
+};
+
+const mergeAdditionalDirectoryLists = (baseDirs, layerDirs, replace = false) => {
+  const source = replace ? layerDirs : [...baseDirs, ...layerDirs];
+  const seen = new Set();
+  const merged = [];
+  for (const dir of source) {
+    if (!seen.has(dir)) {
+      seen.add(dir);
+      merged.push(dir);
+    }
+  }
+  return merged;
+};
+
+/**
+ * Resolves layered Antigravity options across global defaults, project overrides,
+ * and thread overrides, validating every layer strictly.
+ *
+ * Resolution rules:
+ * - `antigravityAgent`: thread override (if present) -> project override (if present)
+ *   -> global default -> `''`. An explicit empty string (`""`) on a project or thread
+ *   clears an inherited agent back to Antigravity's default agent.
+ * - `antigravityAdditionalDirectories`: starts with global directories, then merges
+ *   project directories (or replaces when `replaceAdditionalDirectories` is true),
+ *   then merges thread directories (or replaces when `replaceAdditionalDirectories`
+ *   is true), deduplicated and capped at `ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES`.
+ */
+export const resolveAntigravityLayeredOptions = ({
+  globalOptions,
+  projectOverrides,
+  threadOverrides,
+} = {}) => {
+  const checkedGlobal = validateAntigravityProviderOptions(globalOptions);
+  if (!checkedGlobal.ok) return checkedGlobal;
+
+  const checkedProject = validateAntigravityScopeOverrides(projectOverrides);
+  if (!checkedProject.ok) return checkedProject;
+
+  const checkedThread = validateAntigravityScopeOverrides(threadOverrides);
+  if (!checkedThread.ok) return checkedThread;
+
+  const effectiveAgent = checkedThread.normalized.hasAgentOverride
+    ? checkedThread.normalized.agent
+    : checkedProject.normalized.hasAgentOverride
+      ? checkedProject.normalized.agent
+      : checkedGlobal.normalized.antigravityAgent;
+
+  const afterProject = mergeAdditionalDirectoryLists(
+    checkedGlobal.normalized.antigravityAdditionalDirectories,
+    checkedProject.normalized.additionalDirectories,
+    checkedProject.normalized.replaceAdditionalDirectories
+  );
+  const effectiveDirs = mergeAdditionalDirectoryLists(
+    afterProject,
+    checkedThread.normalized.additionalDirectories,
+    checkedThread.normalized.replaceAdditionalDirectories
+  );
+
+  if (effectiveDirs.length > ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES) {
+    return {
+      ok: false,
+      error: `Too many Antigravity additional directories across global, project, and thread settings (max ${ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    normalized: {
+      ...checkedGlobal.normalized,
+      antigravityAgent: effectiveAgent,
+      antigravityAdditionalDirectories: effectiveDirs,
+    },
+  };
 };
 
 export const validateAntigravityAutoCompactOverride = (value) => {

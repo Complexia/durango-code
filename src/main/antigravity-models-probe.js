@@ -92,8 +92,65 @@ export const extractAntigravityPlanTier = (sessionSetup) => {
   };
 };
 
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+
+const sanitizeTerminalAuthArgs = (rawArgs) => {
+  if (!Array.isArray(rawArgs)) return undefined;
+  const cleaned = [];
+  for (const item of rawArgs) {
+    if (typeof item !== 'string') continue;
+    if (CONTROL_CHAR_PATTERN.test(item)) continue;
+    const trimmed = item.trim();
+    if (trimmed) cleaned.push(trimmed);
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+};
+
+const extractTerminalAuthMetadata = (entry) => {
+  if (!entry || typeof entry !== 'object') return null;
+  const metaTerminal =
+    entry._meta && typeof entry._meta === 'object' && entry._meta['terminal-auth'] && typeof entry._meta['terminal-auth'] === 'object'
+      ? entry._meta['terminal-auth']
+      : null;
+  const isTerminalType = typeof entry.type === 'string' && entry.type.trim().toLowerCase() === 'terminal';
+  if (!metaTerminal && !isTerminalType) return null;
+
+  const rawCommand =
+    typeof metaTerminal?.command === 'string' && !CONTROL_CHAR_PATTERN.test(metaTerminal.command)
+      ? metaTerminal.command.trim()
+      : '';
+  const args = sanitizeTerminalAuthArgs(metaTerminal?.args ?? entry.args);
+  const rawLabel =
+    typeof metaTerminal?.label === 'string' && !CONTROL_CHAR_PATTERN.test(metaTerminal.label)
+      ? metaTerminal.label.trim()
+      : '';
+  return {
+    ...(rawCommand ? { command: rawCommand } : {}),
+    ...(args ? { args } : {}),
+    ...(rawLabel ? { label: rawLabel } : {}),
+  };
+};
+
+const cloneAuthMethod = (method) => ({
+  id: method.id,
+  name: method.name,
+  ...(method.description ? { description: method.description } : {}),
+  ...(method.type ? { type: method.type } : {}),
+  ...(method.terminalAuth
+    ? {
+        terminalAuth: {
+          ...(method.terminalAuth.command ? { command: method.terminalAuth.command } : {}),
+          ...(Array.isArray(method.terminalAuth.args) ? { args: [...method.terminalAuth.args] } : {}),
+          ...(method.terminalAuth.label ? { label: method.terminalAuth.label } : {}),
+        },
+      }
+    : {}),
+});
+
 /**
- * Extracts `{ authMethods, supportsLogout }` from an ACP `initialize` response.
+ * Extracts `{ authMethods, supportsLogout }` from an ACP `initialize` response,
+ * including ACP terminal-auth metadata (`type: 'terminal'`, `args`, and/or
+ * `_meta['terminal-auth']`).
  */
 export const extractAntigravityAuthCapabilities = (initResult) => {
   const rawMethods = Array.isArray(initResult?.authMethods) ? initResult.authMethods : [];
@@ -106,10 +163,14 @@ export const extractAntigravityAuthCapabilities = (initResult) => {
     seen.add(id);
     const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : id;
     const description = typeof entry.description === 'string' ? entry.description.trim() : '';
+    const type = typeof entry.type === 'string' && entry.type.trim() ? entry.type.trim() : '';
+    const terminalAuth = extractTerminalAuthMetadata(entry);
     authMethods.push({
       id,
       name,
       ...(description ? { description } : {}),
+      ...(type ? { type } : {}),
+      ...(terminalAuth ? { terminalAuth } : {}),
     });
   }
   const supportsLogout = Boolean(initResult?.agentCapabilities?.auth?.logout != null);
@@ -148,7 +209,7 @@ const planTierSignature = (tier) =>
 
 export const getCachedAntigravityAcpInfo = () => ({
   planTier: cachedAntigravityAcpInfo.planTier ? { ...cachedAntigravityAcpInfo.planTier } : null,
-  authMethods: cachedAntigravityAcpInfo.authMethods.map((method) => ({ ...method })),
+  authMethods: cachedAntigravityAcpInfo.authMethods.map(cloneAuthMethod),
   supportsLogout: cachedAntigravityAcpInfo.supportsLogout,
   updatedAt: cachedAntigravityAcpInfo.updatedAt,
   probedAuth: cachedAntigravityAcpInfo.probedAuth,
@@ -182,13 +243,17 @@ export const setCachedAntigravityAuthInfo = ({ authMethods, supportsLogout } = {
   const nextMethods = Array.isArray(authMethods)
     ? authMethods
         .filter((method) => method && typeof method.id === 'string' && method.id.trim())
-        .map((method) => ({
-          id: method.id.trim(),
-          name: typeof method.name === 'string' && method.name.trim() ? method.name.trim() : method.id.trim(),
-          ...(typeof method.description === 'string' && method.description.trim()
-            ? { description: method.description.trim() }
-            : {}),
-        }))
+        .map((method) =>
+          cloneAuthMethod({
+            id: method.id.trim(),
+            name: typeof method.name === 'string' && method.name.trim() ? method.name.trim() : method.id.trim(),
+            ...(typeof method.description === 'string' && method.description.trim()
+              ? { description: method.description.trim() }
+              : {}),
+            ...(typeof method.type === 'string' && method.type.trim() ? { type: method.type.trim() } : {}),
+            ...(method.terminalAuth ? { terminalAuth: method.terminalAuth } : {}),
+          })
+        )
     : cachedAntigravityAcpInfo.authMethods;
   cachedAntigravityAcpInfo = {
     ...cachedAntigravityAcpInfo,
@@ -503,7 +568,11 @@ export const probeAntigravityModelsOverAcp = async ({
     async ({ tempCwd, rpc, isClosed, setCapturedSessionId }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          auth: { terminal: true },
+          _meta: { 'terminal-auth': true },
+        },
         clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error || generation !== antigravityAuthGeneration) return [];
@@ -590,7 +659,11 @@ export const probeAntigravityAcpMetadata = async ({
     async ({ tempCwd, rpc, setCapturedSessionId }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          auth: { terminal: true },
+          _meta: { 'terminal-auth': true },
+        },
         clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {
@@ -650,7 +723,7 @@ export const probeAntigravityAcpMetadata = async ({
     authenticated: null,
     planTier: cachedAntigravityAcpInfo.planTier ? { ...cachedAntigravityAcpInfo.planTier } : null,
     tierChanged: false,
-    authMethods: cachedAntigravityAcpInfo.authMethods.map((method) => ({ ...method })),
+    authMethods: cachedAntigravityAcpInfo.authMethods.map(cloneAuthMethod),
     supportsLogout: cachedAntigravityAcpInfo.supportsLogout,
     error: outcome?.error || 'Antigravity ACP metadata probe failed.',
   };
@@ -677,7 +750,11 @@ export const authenticateAntigravityOverAcp = async ({
     async ({ rpc }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          auth: { terminal: true },
+          _meta: { 'terminal-auth': true },
+        },
         clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {
@@ -715,7 +792,11 @@ export const logoutAntigravityOverAcp = async ({
     async ({ rpc }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          auth: { terminal: true },
+          _meta: { 'terminal-auth': true },
+        },
         clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {

@@ -1865,7 +1865,7 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => () => void;
       authenticateProvider: (
         providerId: string,
-        options?: { methodId?: string }
+        options?: { methodId?: string; headless?: boolean }
       ) => Promise<{
         ok: boolean;
         error?: string;
@@ -1873,6 +1873,10 @@ type OrionCodexBrowserIntegrationStatus = {
         /** The sign-in finishes on a page showing a code to paste back (Antigravity). */
         codeRequired?: boolean;
         url?: string;
+        headless?: boolean;
+        noDisplay?: boolean;
+        ssh?: boolean;
+        terminalOutput?: string;
       }>;
       submitProviderAuthCode?: (input: { providerId: string; code: string }) => Promise<{
         ok: boolean;
@@ -1895,12 +1899,56 @@ type OrionCodexBrowserIntegrationStatus = {
           id: string;
           name: string;
           description?: string;
+          type?: string;
+          terminalAuth?: {
+            command?: string;
+            args?: string[];
+            label?: string;
+          };
         }>;
         supportsLogout: boolean;
+        environment?: {
+          headless: boolean;
+          ssh: boolean;
+          noDisplay: boolean;
+        };
         tierChanged?: boolean;
         stale?: boolean;
         error?: string;
       }>;
+      getAntigravityOrchestratorConfig?: () => Promise<{
+        ok: boolean;
+        exists?: boolean;
+        path?: string;
+        planner: string | null;
+        executor: string | null;
+        singleAgentFastPath: boolean;
+        error?: string;
+      }>;
+      setAntigravityOrchestratorConfig?: (input: {
+        planner?: string | null;
+        executor?: string | null;
+      }) => Promise<{
+        ok: boolean;
+        path?: string;
+        planner?: string | null;
+        executor?: string | null;
+        singleAgentFastPath?: boolean;
+        error?: string;
+      }>;
+      onProviderAuthProgress?: (
+        callback: (event: {
+          providerId: string;
+          methodId?: string;
+          status: 'starting' | 'awaiting-code' | 'submitting' | 'completed' | 'cancelled' | 'expired' | 'error';
+          headless?: boolean;
+          noDisplay?: boolean;
+          ssh?: boolean;
+          url?: string;
+          output?: string;
+          error?: string;
+        }) => void
+      ) => () => void;
       onProviderAuthenticated: (
         callback: (event: { providerId: string }) => void
       ) => () => void;
@@ -2065,6 +2113,18 @@ type OrionCodexBrowserIntegrationStatus = {
           antigravityAdditionalDirectories?: string[];
           antigravityAutoCompactOverride?: number | null;
           extraArgs?: string;
+        };
+        /** Project-level Antigravity `--agent` / `--add-dir` overrides layered over global defaults. */
+        antigravityProjectOverrides?: {
+          agent?: string;
+          additionalDirectories?: string[];
+          replaceAdditionalDirectories?: boolean;
+        };
+        /** Thread-level Antigravity `--agent` / `--add-dir` overrides layered over project + global defaults. */
+        antigravityThreadOverrides?: {
+          agent?: string;
+          additionalDirectories?: string[];
+          replaceAdditionalDirectories?: boolean;
         };
         /** Set when the thread runs the Orion pseudo-model: the roles it may delegate to. */
         orchestration?: {

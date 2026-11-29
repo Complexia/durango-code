@@ -27,8 +27,19 @@ const defaultSpawnProcess = ({ commandArgs, cwd, env }) =>
 
 // envKey: what of the spawn environment must match to reuse a warm process
 // (the run's DURANGO_MODEL), since a running process keeps its environment.
-const signatureFor = ({ cwd, accessMode, commandArgs, mcpKey, envKey }) =>
-  JSON.stringify([cwd || '', accessMode || '', commandArgs || [], mcpKey || '', envKey || '']);
+// agent & additionalDirectories are also included explicitly so a thread with
+// custom per-project / per-thread overrides never reuses a warm ACP worker
+// spawned or initialized with different agent / workspace directory roots.
+const signatureFor = ({ cwd, accessMode, commandArgs, mcpKey, envKey, agent, additionalDirectories }) =>
+  JSON.stringify([
+    cwd || '',
+    accessMode || '',
+    commandArgs || [],
+    mcpKey || '',
+    envKey || '',
+    typeof agent === 'string' ? agent : '',
+    Array.isArray(additionalDirectories) ? additionalDirectories : [],
+  ]);
 
 export const createAntigravitySessionManager = ({
   spawnProcess = defaultSpawnProcess,
@@ -167,12 +178,14 @@ export const createAntigravitySessionManager = ({
     env,
     mcpKey = '',
     envKey = '',
+    agent = '',
+    additionalDirectories = [],
     resumeSessionId = null,
     createMcp,
     rebindMcp,
   }) => {
     const key = typeof threadId === 'string' && threadId ? threadId : null;
-    const signature = signatureFor({ cwd, accessMode, commandArgs, mcpKey, envKey });
+    const signature = signatureFor({ cwd, accessMode, commandArgs, mcpKey, envKey, agent, additionalDirectories });
     const existing = key ? sessions.get(key) : null;
 
     if (

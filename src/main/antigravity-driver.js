@@ -226,6 +226,25 @@ const extractAvailableModes = (setupResult) => {
 const supportsSystemPromptAppend = (agentCapabilities) =>
   agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true;
 
+const supportsAdditionalDirectories = (agentCapabilities) =>
+  agentCapabilities?.sessionCapabilities?.additionalDirectories != null ||
+  agentCapabilities?.session_capabilities?.additionalDirectories != null;
+
+const mergeUniqueDirectories = (...lists) => {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      const trimmed = typeof entry === 'string' ? entry.trim() : '';
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+};
+
 const mergeFallbackSystemPrompt = (promptText, systemPromptAppend) => {
   const append = typeof systemPromptAppend === 'string' ? systemPromptAppend.trim() : '';
   if (!append) return promptText;
@@ -284,6 +303,7 @@ export const createAntigravityAcpDriver = ({
   resumeSessionId,
   accessMode,
   extraWorkspaceDirs = [],
+  additionalDirectories = [],
   mcpServers = [],
   httpMcpServers = [],
   threadId = null,
@@ -1416,6 +1436,8 @@ export const createAntigravityAcpDriver = ({
           protocolVersion: 1,
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
+            auth: { terminal: true },
+            _meta: { 'terminal-auth': true },
             // Questions come over elicitation only when someone can answer them.
             ...(callbacks.onUserInput ? { elicitation: { form: {} } } : {}),
           },
@@ -1443,6 +1465,11 @@ export const createAntigravityAcpDriver = ({
     }
 
     const activeMcpServers = chooseMcpServers();
+    const effectiveAdditionalDirs = mergeUniqueDirectories(additionalDirectories, extraWorkspaceDirs);
+    const acpAdditionalDirsParam =
+      supportsAdditionalDirectories(agentCapabilities) && effectiveAdditionalDirs.length > 0
+        ? { additionalDirectories: effectiveAdditionalDirs }
+        : {};
     const trimmedSystemPromptAppend =
       typeof systemPromptAppend === 'string' ? systemPromptAppend.trim() : '';
     const canAppendSystemPrompt =
@@ -1478,7 +1505,7 @@ export const createAntigravityAcpDriver = ({
       if (supportsResume) {
         const resumed = await request(
           'session/resume',
-          { sessionId: resumeSessionId, cwd, mcpServers: activeMcpServers },
+          { sessionId: resumeSessionId, cwd, mcpServers: activeMcpServers, ...acpAdditionalDirsParam },
           handshake
         );
         if (!resumed.error) {
@@ -1499,7 +1526,7 @@ export const createAntigravityAcpDriver = ({
         replayingSession = true;
         const loaded = await request(
           'session/load',
-          { sessionId: resumeSessionId, cwd, mcpServers: activeMcpServers },
+          { sessionId: resumeSessionId, cwd, mcpServers: activeMcpServers, ...acpAdditionalDirsParam },
           handshake
         );
         replayingSession = false;
@@ -1521,6 +1548,7 @@ export const createAntigravityAcpDriver = ({
         {
           cwd,
           mcpServers: activeMcpServers,
+          ...acpAdditionalDirsParam,
           ...(sessionMeta ? { _meta: sessionMeta } : {}),
         },
         handshake
@@ -1602,8 +1630,7 @@ export const createAntigravityAcpDriver = ({
     // - `plan` for Read only / Plan mode
     // Fall back to `default` so every action goes through answerPermission.
     const hasOutsideExtraDirs =
-      Array.isArray(extraWorkspaceDirs) &&
-      extraWorkspaceDirs.some((dir) => typeof dir === 'string' && dir.trim() && !isInsideWorkspace(dir));
+      effectiveAdditionalDirs.some((dir) => typeof dir === 'string' && dir.trim() && !isInsideWorkspace(dir));
     const desiredModeId =
       accessMode === 'auto' && availableModes.includes('auto')
         ? 'auto'

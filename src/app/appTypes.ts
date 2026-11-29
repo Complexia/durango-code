@@ -26,10 +26,46 @@ export type AntigravityPlanTier = {
   upgradeUri?: string | null;
 };
 
+export type AntigravityTerminalAuthMeta = {
+  command?: string;
+  args?: string[];
+  label?: string;
+};
+
 export type AntigravityAuthMethod = {
   id: string;
   name: string;
   description?: string;
+  type?: string;
+  terminalAuth?: AntigravityTerminalAuthMeta;
+};
+
+export type AntigravityEnvironmentInfo = {
+  headless: boolean;
+  ssh: boolean;
+  noDisplay: boolean;
+};
+
+export type AntigravityOrchestratorConfig = {
+  ok: boolean;
+  exists?: boolean;
+  path?: string;
+  planner: string | null;
+  executor: string | null;
+  singleAgentFastPath: boolean;
+  error?: string;
+};
+
+export type ProviderAuthProgressEvent = {
+  providerId: string;
+  methodId?: string;
+  status: 'starting' | 'awaiting-code' | 'submitting' | 'completed' | 'cancelled' | 'expired' | 'error';
+  headless?: boolean;
+  noDisplay?: boolean;
+  ssh?: boolean;
+  url?: string;
+  output?: string;
+  error?: string;
 };
 
 export type ProviderUpdateItem = {

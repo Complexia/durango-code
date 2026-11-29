@@ -36,9 +36,13 @@ import {
 } from '../src/main/antigravity-session-files.js';
 import { parseAntigravityLoginUrl, parseAntigravityModelRows } from '../src/main/provider-updates.js';
 import {
+  ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES,
+  ANTIGRAVITY_MAX_AGENT_LENGTH,
+  ANTIGRAVITY_MAX_DIR_LENGTH,
   antigravityEnvForOptions,
   commandForModel,
   normalizeAntigravityAdditionalDirectories,
+  resolveAntigravityLayeredOptions,
   validateAntigravityProviderOptions,
 } from '../src/main/command-for-model.js';
 import { createProviderSignInWatch } from '../src/main/provider-sign-in-watch.js';
@@ -2747,6 +2751,328 @@ await check('plan normalization: Claude aliases/delete/subject-only & Codex roll
     message: { content: [{ type: 'tool_result', tool_use_id: 'tu3', content: 'ok' }] },
   });
   assert.equal(session.tasks.has('42'), false, 'TaskUpdate cancelled still deletes task');
+});
+
+await check('Antigravity layered options resolve global + project + thread overrides and validate strictly', () => {
+  // Agent resolution: thread -> project -> global -> none; explicit "" clears inherited agent.
+  const fromGlobal = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAgent: 'global-agent', antigravityAdditionalDirectories: ['/shared/a', '/shared/b/'] },
+  });
+  assert.equal(fromGlobal.ok, true);
+  assert.equal(fromGlobal.normalized.antigravityAgent, 'global-agent');
+  assert.deepEqual(fromGlobal.normalized.antigravityAdditionalDirectories, ['/shared/a', '/shared/b']);
+
+  const fromProject = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAgent: 'global-agent', antigravityAdditionalDirectories: ['/shared/a'] },
+    projectOverrides: { agent: 'project-agent', additionalDirectories: ['/proj/x', '/shared/a/'] },
+  });
+  assert.equal(fromProject.ok, true);
+  assert.equal(fromProject.normalized.antigravityAgent, 'project-agent');
+  assert.deepEqual(fromProject.normalized.antigravityAdditionalDirectories, ['/shared/a', '/proj/x']);
+
+  const fromThread = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAgent: 'global-agent', antigravityAdditionalDirectories: ['/shared/a'] },
+    projectOverrides: { agent: 'project-agent', additionalDirectories: ['/proj/x'] },
+    threadOverrides: { agent: 'thread-agent', additionalDirectories: ['/thread/y', '/proj/x'] },
+  });
+  assert.equal(fromThread.ok, true);
+  assert.equal(fromThread.normalized.antigravityAgent, 'thread-agent');
+  assert.deepEqual(fromThread.normalized.antigravityAdditionalDirectories, ['/shared/a', '/proj/x', '/thread/y']);
+
+  // Explicit empty string clears inherited agent back to default (none).
+  const clearedAgent = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAgent: 'global-agent' },
+    projectOverrides: { agent: 'project-agent' },
+    threadOverrides: { agent: '' },
+  });
+  assert.equal(clearedAgent.ok, true);
+  assert.equal(clearedAgent.normalized.antigravityAgent, '');
+
+  // replaceAdditionalDirectories overrides inherited dirs cleanly at project or thread scope.
+  const projectReplaced = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAdditionalDirectories: ['/global/one'] },
+    projectOverrides: { additionalDirectories: ['/proj/only'], replaceAdditionalDirectories: true },
+    threadOverrides: { additionalDirectories: ['/thread/extra'] },
+  });
+  assert.equal(projectReplaced.ok, true);
+  assert.deepEqual(projectReplaced.normalized.antigravityAdditionalDirectories, ['/proj/only', '/thread/extra']);
+
+  const threadReplaced = resolveAntigravityLayeredOptions({
+    globalOptions: { antigravityAdditionalDirectories: ['/global/one'] },
+    projectOverrides: { additionalDirectories: ['/proj/two'] },
+    threadOverrides: { additionalDirectories: [], replaceAdditionalDirectories: true },
+  });
+  assert.equal(threadReplaced.ok, true);
+  assert.deepEqual(threadReplaced.normalized.antigravityAdditionalDirectories, []);
+
+  // Strict validation rejects control chars, NUL bytes, leading '-', non-strings, excessive length/count.
+  assert.equal(
+    resolveAntigravityLayeredOptions({ projectOverrides: { agent: '-bad-flag' } }).ok,
+    false
+  );
+  assert.equal(
+    resolveAntigravityLayeredOptions({ threadOverrides: { agent: 'bad\u0000agent' } }).ok,
+    false
+  );
+  assert.equal(
+    resolveAntigravityLayeredOptions({ threadOverrides: { agent: 'a'.repeat(ANTIGRAVITY_MAX_AGENT_LENGTH + 1) } }).ok,
+    false
+  );
+  assert.equal(
+    resolveAntigravityLayeredOptions({ projectOverrides: { additionalDirectories: ['--inject'] } }).ok,
+    false
+  );
+  assert.equal(
+    resolveAntigravityLayeredOptions({ threadOverrides: { additionalDirectories: ['/ok', 123] } }).ok,
+    false
+  );
+  assert.equal(
+    resolveAntigravityLayeredOptions({
+      threadOverrides: { additionalDirectories: [`/${'x'.repeat(ANTIGRAVITY_MAX_DIR_LENGTH)}`] },
+    }).ok,
+    false
+  );
+  const tooMany = Array.from({ length: ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES + 1 }, (_, i) => `/dir/${i}`);
+  assert.equal(
+    resolveAntigravityLayeredOptions({ globalOptions: { antigravityAdditionalDirectories: tooMany } }).ok,
+    false
+  );
+  // Merged count exceeding limit across scopes is also rejected.
+  const halfDirs = Array.from({ length: 40 }, (_, i) => `/g/${i}`);
+  const moreDirs = Array.from({ length: 30 }, (_, i) => `/t/${i}`);
+  assert.equal(
+    resolveAntigravityLayeredOptions({
+      globalOptions: { antigravityAdditionalDirectories: halfDirs },
+      threadOverrides: { additionalDirectories: moreDirs },
+    }).ok,
+    false
+  );
+
+  // commandForModel renders resolved agent & additional dirs onto `agy acp`.
+  const cmd = commandForModel(
+    { id: 'antigravity:gemini-4-neon', providerId: 'antigravity', slug: 'gemini-4-neon' },
+    { prompt: 'hi', projectPath: '/repo', accessMode: 'workspace-write', providerOptions: fromThread.normalized }
+  );
+  assert.ok(cmd.includes('--agent') && cmd[cmd.indexOf('--agent') + 1] === 'thread-agent');
+  assert.deepEqual(antigravityExtraDirsFromArgs(cmd), ['/shared/a', '/proj/x', '/thread/y']);
+});
+
+await check('ACP driver advertises terminal-auth and passes additionalDirectories on session/new, session/resume, session/load when advertised', async () => {
+  const model = {
+    id: 'antigravity:gemini-4-neon',
+    providerId: 'antigravity',
+    slug: 'gemini-4-neon',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+  };
+
+  const runScenario = async ({ advertiseAdditionalDirs, resumeSessionId = null, resumeFailCode = null }) => {
+    const sent = [];
+    const child = {
+      stdin: {
+        write(line) {
+          const msg = JSON.parse(line);
+          sent.push(msg);
+          queueMicrotask(() => {
+            if (msg.method === 'initialize') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { version: '1.5.20' },
+                  agentCapabilities: {
+                    sessionCapabilities: {
+                      resume: {},
+                      load: {},
+                      ...(advertiseAdditionalDirs ? { additionalDirectories: {} } : {}),
+                    },
+                  },
+                },
+              });
+            } else if (msg.method === 'session/resume') {
+              if (resumeFailCode) {
+                driver.handleMessage({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  error: { code: resumeFailCode, message: 'Method not found' },
+                });
+              } else {
+                driver.handleMessage({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }] } },
+                });
+              }
+            } else if (msg.method === 'session/load') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }] } },
+              });
+            } else if (msg.method === 'session/new') {
+              driver.handleMessage({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessionId: 'sess-add-dir',
+                  modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }] },
+                },
+              });
+            } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: {} });
+            } else if (msg.method === 'session/prompt') {
+              driver.handleMessage({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+            }
+          });
+        },
+      },
+    };
+
+    let ended = false;
+    const driver = createAntigravityAcpDriver({
+      child,
+      cwd: '/tmp/workspace',
+      model,
+      promptText: 'hi',
+      resumeSessionId,
+      accessMode: 'workspace-write',
+      additionalDirectories: ['/tmp/extra-a', '/tmp/extra-b'],
+      extraWorkspaceDirs: ['/tmp/extra-b', '/tmp/extra-c'],
+      callbacks: {
+        onSessionId: () => {},
+        onReasoning: () => {},
+        onActivity: () => {},
+        onText: () => {},
+        onTurnEnd: () => {
+          ended = true;
+        },
+        onFatal: (err) => {
+          throw new Error(`unexpected fatal: ${err}`);
+        },
+      },
+    });
+    await driver.start();
+    assert.equal(ended, true);
+    return sent;
+  };
+
+  // 1. session/new with advertised additionalDirectories + terminal-auth clientCapabilities
+  const newSent = await runScenario({ advertiseAdditionalDirs: true });
+  const initReq = newSent.find((m) => m.method === 'initialize');
+  assert.equal(initReq.params.clientCapabilities.auth?.terminal, true);
+  assert.equal(initReq.params.clientCapabilities._meta?.['terminal-auth'], true);
+  const newReq = newSent.find((m) => m.method === 'session/new');
+  assert.deepEqual(newReq.params.additionalDirectories, ['/tmp/extra-a', '/tmp/extra-b', '/tmp/extra-c']);
+  // Outside extra dirs must keep workspace-write on `default` (not `accept-edits`).
+  const modeReq = newSent.find((m) => m.method === 'session/set_mode');
+  assert.equal(modeReq.params.modeId, 'default');
+
+  // 2. session/resume with advertised additionalDirectories
+  const resumeSent = await runScenario({ advertiseAdditionalDirs: true, resumeSessionId: 'prev-1' });
+  const resumeReq = resumeSent.find((m) => m.method === 'session/resume');
+  assert.deepEqual(resumeReq.params.additionalDirectories, ['/tmp/extra-a', '/tmp/extra-b', '/tmp/extra-c']);
+
+  // 3. session/load fallback (resume returns -32601) also forwards additionalDirectories
+  const loadSent = await runScenario({
+    advertiseAdditionalDirs: true,
+    resumeSessionId: 'prev-2',
+    resumeFailCode: -32601,
+  });
+  const loadReq = loadSent.find((m) => m.method === 'session/load');
+  assert.deepEqual(loadReq.params.additionalDirectories, ['/tmp/extra-a', '/tmp/extra-b', '/tmp/extra-c']);
+
+  // 4. Older server without sessionCapabilities.additionalDirectories omits the param
+  const legacySent = await runScenario({ advertiseAdditionalDirs: false });
+  const legacyNew = legacySent.find((m) => m.method === 'session/new');
+  assert.equal('additionalDirectories' in legacyNew.params, false);
+});
+
+await check('Antigravity warm session manager isolates sessions by effective agent and additionalDirectories', async () => {
+  let spawnCount = 0;
+  let terminateCount = 0;
+  const manager = createAntigravitySessionManager({
+    spawnProcess: () => {
+      spawnCount += 1;
+      const child = Object.assign(new EventEmitter(), {
+        pid: 1000 + spawnCount,
+        exitCode: null,
+        signalCode: null,
+        killed: false,
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        stdin: { write: () => true, destroyed: false, writableEnded: false },
+      });
+      return child;
+    },
+    terminateProcess: async (child) => {
+      terminateCount += 1;
+      child.killed = true;
+      child.exitCode = 0;
+    },
+    trackShutdown: () => {},
+  });
+
+  const lease1 = await manager.acquire({
+    threadId: 'thread-iso',
+    cwd: '/repo',
+    accessMode: 'workspace-write',
+    commandArgs: ['agy', 'acp', '--process-per-session'],
+    agent: 'reviewer',
+    additionalDirectories: ['/extra/a'],
+    resumeSessionId: 'sess-1',
+  });
+  assert.equal(lease1.reused, false);
+  lease1.entry.initialized = { agentVersion: '1.5.20', agentCapabilities: {} };
+  lease1.entry.sessionId = 'sess-1';
+  await lease1.release({ keepAlive: true });
+
+  // Matching agent + additionalDirectories reuses warm worker.
+  const lease2 = await manager.acquire({
+    threadId: 'thread-iso',
+    cwd: '/repo',
+    accessMode: 'workspace-write',
+    commandArgs: ['agy', 'acp', '--process-per-session'],
+    agent: 'reviewer',
+    additionalDirectories: ['/extra/a'],
+    resumeSessionId: 'sess-1',
+  });
+  assert.equal(lease2.reused, true);
+  assert.equal(spawnCount, 1);
+  await lease2.release({ keepAlive: true });
+
+  // Changing agent forces a fresh worker even with identical commandArgs.
+  const lease3 = await manager.acquire({
+    threadId: 'thread-iso',
+    cwd: '/repo',
+    accessMode: 'workspace-write',
+    commandArgs: ['agy', 'acp', '--process-per-session'],
+    agent: 'architect',
+    additionalDirectories: ['/extra/a'],
+    resumeSessionId: 'sess-1',
+  });
+  assert.equal(lease3.reused, false);
+  assert.equal(spawnCount, 2);
+  assert.equal(terminateCount, 1);
+  lease3.entry.initialized = { agentVersion: '1.5.20', agentCapabilities: {} };
+  lease3.entry.sessionId = 'sess-1';
+  await lease3.release({ keepAlive: true });
+
+  // Changing additionalDirectories also forces a fresh worker.
+  const lease4 = await manager.acquire({
+    threadId: 'thread-iso',
+    cwd: '/repo',
+    accessMode: 'workspace-write',
+    commandArgs: ['agy', 'acp', '--process-per-session'],
+    agent: 'architect',
+    additionalDirectories: ['/extra/a', '/extra/b'],
+    resumeSessionId: 'sess-1',
+  });
+  assert.equal(lease4.reused, false);
+  assert.equal(spawnCount, 3);
+  assert.equal(terminateCount, 2);
+  await lease4.release({ keepAlive: false });
+  await manager.shutdown();
 });
 
 if (process.env.AGY_LIVE === '1') {
