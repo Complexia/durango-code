@@ -1209,6 +1209,7 @@ await server.connect(new StdioServerTransport());
     const fxLaunch = null;
     const usePersistentAntigravity = false;
     const antigravityLease = null;
+    const antigravityEnv = {};
     const runAgentEnv = { DURANGO_MODEL: 'codex:gpt-5.6-sol' };
     const loginShell = '/bin/zsh';
     const process = { env: {} };
@@ -1277,6 +1278,7 @@ await server.connect(new StdioServerTransport());
     'model', 'input', 'orionMcps', 'accountMcps', 'codexMcpServers', 'isMcpBridgeProvider', 'providerSupportsRunPlugin',
     'registerMcpBridgeForRun', 'openCodeMcpConfigContent', 'writeMuseMcpConfigRoot',
     'isEffectiveThreadReaderBridgeReady', 'isRequiredThreadReaderBridgeMissing', 'browserModeFor', 'runId',
+    'antigravitySkillsGeneration', 'antigravityEnvForOptions', 'runtimeInput',
     runTurnSource.slice(bridgeStart, bridgeEnd) + '\nreturn { proceeded: true };',
   );
   for (const providerId of ['cursor', 'grok', 'kimi', 'opencode', 'muse', 'codex']) {
@@ -1297,6 +1299,7 @@ await server.connect(new StdioServerTransport());
           () => failure === 'config' ? null : '{}', async () => failure === 'config' ? null : '/fixture/config',
           routing.isEffectiveThreadReaderBridgeReady, routing.isRequiredThreadReaderBridgeMissing,
           () => 'builtin', 'bridge-run',
+          0, () => ({}), {},
         );
         const mustFail = hasServers &&
           (failure === 'unsupported' || failure === 'registration' ||

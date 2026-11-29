@@ -2,15 +2,16 @@ import React, { useMemo, useState } from 'react';
 import { Check, Loader2, MoreHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AgentModel } from '../agentCatalog';
-import { ClaudeBrandIcon, CodexBrandIcon, OrionBrandIcon } from '../providerIcons';
+import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, OrionBrandIcon } from '../providerIcons';
 import { type Project, type Thread, type ThreadRecord, useOrionStore } from '../store';
-import type { ImportableSessionSummary, ImportedSessionTranscript } from '../types';
+import type { ImportableSessionSummary, ImportedSessionTranscript, SessionImportWarning } from '../types';
 
 type ImportProviderId = ImportableSessionSummary['providerId'];
 
 const PROVIDER_LABELS: Record<ImportProviderId, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
+  antigravity: 'Antigravity',
 };
 
 // Transcripts are read a few sessions per IPC round trip so no single
@@ -30,7 +31,7 @@ type RangeId = (typeof RANGES)[number]['id'];
 type Phase =
   | { kind: 'idle' }
   | { kind: 'scanning' }
-  | { kind: 'ready'; sessions: ImportableSessionSummary[]; range: RangeId }
+  | { kind: 'ready'; sessions: ImportableSessionSummary[]; range: RangeId; warnings: SessionImportWarning[] }
   | { kind: 'importing'; done: number; total: number }
   | { kind: 'done'; imported: number; projectsAdded: number };
 
@@ -67,7 +68,13 @@ const resolveImportedModelId = (
     (model) => model.providerId === providerId && model.id !== 'claude:claude-code-cli'
   );
   if (slug) {
-    const candidates = [slug, slug.replace(/-\d{8}$/, '')];
+    const candidates = [
+      slug,
+      slug.replace(/-\d{8}$/, ''),
+      ...(providerId === 'antigravity'
+        ? [slug.replace(/-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i, '')]
+        : []),
+    ];
     for (const candidate of candidates) {
       const match = providerModels.find((model) => model.slug === candidate);
       if (match) return match.id;
@@ -112,15 +119,22 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       setPhase({ kind: 'idle' });
       return;
     }
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
     if (result.sessions.length === 0) {
-      toast('Everything is already imported', {
-        description: 'No new Claude Code or Codex conversations were found.',
-      });
+      if (warnings.length > 0) {
+        toast.warning('Could not check all providers', {
+          description: warnings.map((warning) => warning.message).join(' '),
+        });
+      } else {
+        toast('Everything is already imported', {
+          description: 'No new Claude Code, Codex, or Antigravity conversations were found.',
+        });
+      }
       setPhase({ kind: 'idle' });
       return;
     }
     const hasRecent = result.sessions.some((session) => inRange(session, '30d'));
-    setPhase({ kind: 'ready', sessions: result.sessions, range: hasRecent ? '30d' : 'all' });
+    setPhase({ kind: 'ready', sessions: result.sessions, range: hasRecent ? '30d' : 'all', warnings });
   };
 
   const runImport = async (sessions: ImportableSessionSummary[]) => {
@@ -133,7 +147,11 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
       const batch = sessions.slice(offset, offset + READ_BATCH_SIZE);
       const result = await window.orion
         .readImportableSessions({
-          sessions: batch.map(({ providerId, filePath }) => ({ providerId, filePath })),
+          sessions: batch.map(({ providerId, filePath, sessionId, cwd, title, createdAt, updatedAt }) => ({
+            providerId,
+            filePath,
+            ...(providerId === 'antigravity' ? { sessionId, cwd, title, createdAt, updatedAt } : {}),
+          })),
         })
         .catch((error: unknown) => ({ ok: false as const, error: String(error) }));
       if (!result.ok) {
@@ -179,7 +197,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     const sessions = phase.sessions.filter((session) => inRange(session, phase.range));
     const projectPaths = new Set(useOrionStore.getState().projects.map((project) => normalizePath(project.path)));
     const folders = new Map<string, number>();
-    const byProvider: Record<ImportProviderId, number> = { claude: 0, codex: 0 };
+    const byProvider: Record<ImportProviderId, number> = { claude: 0, codex: 0, antigravity: 0 };
     for (const session of sessions) {
       const key = normalizePath(session.cwd);
       folders.set(key, (folders.get(key) ?? 0) + 1);
@@ -227,13 +245,16 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
           <span className="session-import-logo codex">
             <CodexBrandIcon size={13} />
           </span>
+          <span className="session-import-logo antigravity">
+            <AntigravityBrandIcon size={13} />
+          </span>
           <MoreHorizontal size={14} className="session-import-dots" />
           <span className="session-import-logo orion">
             <OrionBrandIcon size={18} />
           </span>
         </span>
         <span className="session-import-copy">
-          <span className="session-import-title">Import your Claude Code &amp; Codex conversations</span>
+          <span className="session-import-title">Import Claude Code, Codex &amp; Antigravity conversations</span>
           <span className="session-import-subtitle">
             {busy && <Loader2 size={12} className="animate-spin" />}
             {phase.kind === 'done' && <Check size={12} />}
@@ -268,6 +289,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
               : `${plural(selection.sessions.length, 'conversation')} (${[
                   selection.byProvider.claude > 0 && `${selection.byProvider.claude.toLocaleString()} Claude Code`,
                   selection.byProvider.codex > 0 && `${selection.byProvider.codex.toLocaleString()} Codex`,
+                  selection.byProvider.antigravity > 0 && `${selection.byProvider.antigravity.toLocaleString()} Antigravity`,
                 ]
                   .filter(Boolean)
                   .join(', ')}) from ${plural(selection.folders.length, 'folder')}.${
@@ -278,6 +300,11 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
                     : ''
                 }`}
           </p>
+          {phase.warnings.length > 0 && (
+            <p className="session-import-summary text-[var(--warning)]" role="status">
+              {phase.warnings.map((warning) => warning.message).join(' ')}
+            </p>
+          )}
           {selection.folders.length > 0 && (
             <ul className="session-import-folders">
               {selection.folders.slice(0, 6).map(([folder, count]) => (

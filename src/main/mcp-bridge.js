@@ -14,6 +14,9 @@ import { DURANGO_TOOL_NAMES, runDurangoTool } from './durango-tools.js';
 import { USER_ACTION_TOOL_NAMES, runUserActionTool } from './user-actions.js';
 import { SECRET_TOOL_NAMES, cancelSecretRequests, redactSecrets, resolveSecretRefs, runSecretTool } from './secret-requests.js';
 import { VISUAL_TOOL_NAMES, runVisualTool } from './visual-tools.js';
+import { emitAgentEvent } from './events.js';
+import { issueMcpAppResourceHandle } from './mcp-apps.js';
+import { formatToolInput } from './stream-adapters.js';
 import { THEME_TOOL_NAMES, runThemeTool, themeMcpToolDefinitions } from './theme-tools.js';
 import { APP_TOOL_NAMES, appBridgeToolDefinitions, runAppTool } from './app-tools.js';
 import { PROJECT_NOTES_TOOL_NAMES, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
@@ -188,6 +191,20 @@ export const requestSubagentStop = ({ getSender, threadId }, args) =>
 // path carries an exact token, so concurrent runs never route by cwd.
 export const mcpBridgeSessions = new Map(); // token -> { getSender, threadId, runId, projectPath, accessMode }
 
+/**
+ * Read a SEP-1865 `ui://` resource strictly from the exact bound bridge
+ * session token (never scanning other sessions by nickname). Returns `null`
+ * if that session is gone, released, or does not own `serverName`.
+ */
+export const readMcpResourceFromBridgeSession = async (bridgeToken, serverName, resourceUri, options = {}) => {
+  if (typeof bridgeToken !== 'string' || !bridgeToken || typeof serverName !== 'string' || !serverName.trim()) {
+    return null;
+  }
+  const session = mcpBridgeSessions.get(bridgeToken);
+  if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
+  return await session.onDemandMcps.readResource(serverName, resourceUri, options);
+};
+
 let mcpBridgeInstanceIdCache = null;
 // The single-instance lock already prevents two processes from sharing one
 // profile. Hashing userData keeps dev and packaged profiles distinct while
@@ -290,11 +307,61 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       appArgs = resolved.value;
       alsoValues = resolved.values;
     }
+    // Capture turn identity before async dispatch so late results after a turn
+    // ends or rebinds never emit activities onto the next turn.
+    const capturedRunId = session.runId;
+    const capturedThreadId = session.threadId;
+    const capturedGeneration = session.turnGeneration ?? 0;
+    const redactCall = (value) => redactSecrets(value, { alsoValues });
     try {
-      const { ok, text, content } =
+      const { ok, text, content, mcpApp } =
         tool === LOAD_TOOLS_TOOL_NAME
           ? await session.onDemandMcps.load(args)
-          : await session.onDemandMcps.call(appArgs, { accessMode: session.accessMode });
+          : await session.onDemandMcps.call(appArgs, { accessMode: session.accessMode, redact: redactCall });
+      const sameTurn =
+        !session.released &&
+        !session.abortController?.signal?.aborted &&
+        session.runId === capturedRunId &&
+        session.threadId === capturedThreadId &&
+        (session.turnGeneration ?? 0) === capturedGeneration;
+      if (tool === CALL_APP_TOOL_NAME && mcpApp && sameTurn && capturedRunId && capturedThreadId) {
+        const sender = session.getSender?.();
+        if (sender && !sender.isDestroyed?.()) {
+          const safeMcpApp = redactCall(mcpApp);
+          const resourceHandle = issueMcpAppResourceHandle({
+            runId: capturedRunId,
+            threadId: capturedThreadId,
+            providerId: session.providerId,
+            serverName: safeMcpApp.serverName,
+            serverId: safeMcpApp.serverId,
+            resourceUri: safeMcpApp.resourceUri,
+            projectPath: session.projectPath,
+            bridgeToken: session.token,
+            attachedServerIds: session.attachedServerIds,
+          });
+          const boundMcpApp = resourceHandle ? { ...safeMcpApp, resourceHandle } : safeMcpApp;
+          const safeText = redactCall(text);
+          const safeInput = formatToolInput(boundMcpApp.toolInput);
+          try {
+            emitAgentEvent(sender, {
+              runId: capturedRunId,
+              threadId: capturedThreadId,
+              type: 'activity',
+              activity: {
+                key: `mcp-app:${crypto.randomUUID().slice(0, 8)}`,
+                type: 'tool',
+                kind: 'mcp-app',
+                title: boundMcpApp.title || `${boundMcpApp.toolName} · ${boundMcpApp.serverName}`,
+                toolName: `mcp__${boundMcpApp.serverName}__${boundMcpApp.toolName}`,
+                status: ok ? 'done' : 'error',
+                ...(safeInput ? { input: safeInput } : {}),
+                ...(typeof safeText === 'string' && safeText ? { output: safeText } : {}),
+                mcpApp: boundMcpApp,
+              },
+            });
+          } catch {}
+        }
+      }
       return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
     } catch (error) {
       return finish(false, `${tool} failed: ${error?.message ?? error}`);
@@ -969,6 +1036,7 @@ export const registerMcpBridgeForRun = async ({
   accessMode,
   browserMode = 'off',
   userServers = [],
+  attachedServerIds = [],
 }) => {
   try {
     await legacyMcpCleanupPromise;
@@ -1017,6 +1085,7 @@ export const registerMcpBridgeForRun = async ({
     });
     const onDemandMcps = createOnDemandMcps(userServers);
     const session = {
+      token,
       getSender,
       threadId,
       runId,
@@ -1032,6 +1101,7 @@ export const registerMcpBridgeForRun = async ({
       backgroundSubagents,
       describeServer,
       onDemandMcps,
+      attachedServerIds: Array.isArray(attachedServerIds) ? [...attachedServerIds] : [],
       // Fixed for the run, like the device tools (each call re-checks).
       machinesEnabled: machineToolsAvailable(),
       // Aborted when the run ends: tool calls still in flight stop.

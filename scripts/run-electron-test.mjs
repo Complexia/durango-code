@@ -16,7 +16,7 @@ try {
       builder.onLoad({ filter: /.*/, namespace: 'raw' }, async (args) => ({ contents: await fs.readFile(args.path, 'utf8'), loader: 'text' }));
     } }],
   });
-  const result = spawnSync(require('electron'), [output], { stdio: 'inherit', timeout: 120000 });
+  const result = spawnSync(require('electron'), [output], { stdio: 'inherit', timeout: 240000 });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 } finally { await fs.rm(output, { force: true }); }

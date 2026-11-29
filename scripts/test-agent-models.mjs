@@ -8,10 +8,12 @@ import path from 'node:path';
 import {
   agentModels,
   antigravityFallbackModels,
+  antigravityFavoriteModelSlugs,
   antigravityReasoningEffortForModel,
   antigravityWireModelId,
   claudeModelsFromCatalog,
   claudeOneMillionContextModels,
+  clearDiscoveredProviderModels,
   codexModelsFromCache,
   codexReasoningEffortForModel,
   configureAgentModelsCache,
@@ -309,7 +311,9 @@ assert.deepEqual(
 const streamAdapterSource = (await readFile(
   new URL('../src/main/stream-adapters.js', import.meta.url),
   'utf8'
-)).replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };');
+))
+  .replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };')
+  .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`);
 const {
   extractCursorTextFromJsonEvent,
   extractOpenCodeActivitiesFromJsonEvent,
@@ -693,12 +697,67 @@ assert.deepEqual(
   assert.equal((await getAgentModels()).length, refreshed.length, 'an invalidated catalog should still answer immediately');
   await getAgentModels({ fresh: true });
   assert.equal(discoveries, beforeInvalidate + 1, 'a fresh request after invalidation should await one new discovery');
+
+  // Clearing a provider's discovered catalog (logout / account switch) must
+  // drop both in-memory and persisted entries so signed-out empty discovery
+  // reverts to the static fallback instead of keeping stale previous-account models.
+  const staleAgy = {
+    id: 'antigravity:old-account-model',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Old Account Model',
+    slug: 'old-account-model',
+    command: 'agy',
+  };
+  let agyDiscovered = [staleAgy];
+  await configureAgentModelsCache(cacheFile, {
+    discoverers: {
+      antigravity: async () => agyDiscovered,
+    },
+  });
+  await getAgentModels({ fresh: true });
+  assert.deepEqual(
+    (await getAgentModels()).filter((m) => m.providerId === 'antigravity').map((m) => m.id),
+    ['antigravity:old-account-model']
+  );
+
+  agyDiscovered = [];
+  const afterClearEvent = new Promise((resolve) => {
+    const stop = onAgentModelsChanged((models) => {
+      stop();
+      resolve(models);
+    });
+  });
+  clearDiscoveredProviderModels('antigravity');
+  const clearedModels = await afterClearEvent;
+  assert.deepEqual(
+    clearedModels.filter((m) => m.providerId === 'antigravity').map((m) => m.slug),
+    antigravityFallbackModels.map((m) => m.slug),
+    'clearDiscoveredProviderModels should revert immediately to the updated fallback models'
+  );
+  await getAgentModels({ fresh: true });
+  assert.deepEqual(
+    (await getAgentModels()).filter((m) => m.providerId === 'antigravity').map((m) => m.slug),
+    antigravityFallbackModels.map((m) => m.slug),
+    'empty signed-out discovery after clearing must stay on the fallback catalog'
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const savedAfterClear = JSON.parse(await readFile(cacheFile, 'utf8'));
+  assert.equal(
+    'antigravity' in savedAfterClear.providers,
+    false,
+    'cleared provider block must also be removed from the persisted disk cache'
+  );
   await rm(dir, { recursive: true, force: true });
 }
 
-// Antigravity: flat `<model>-<effort>` rows group into one model with
-// `reasoningEfforts`, singletons stay ungrouped, and legacy flat ids still
-// resolve to their grouped model + effort.
+// Antigravity: current live fallback lineup (no Nov 30, 2026 deprecated models),
+// updated favorites, flat `<model>-<effort>` grouping, and legacy flat id resolution.
+assert.deepEqual(
+  [...antigravityFavoriteModelSlugs],
+  ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator-neon'],
+  'Antigravity favorites should highlight Gemini 4 Neon, Gemini 4 Hydrogen, and Orchestrator (Neon)'
+);
 assert.deepEqual(
   antigravityFallbackModels.map(({ id, label, reasoningEfforts, defaultReasoningEffort, shortcut, favorite }) => ({
     id,
@@ -710,40 +769,69 @@ assert.deepEqual(
   })),
   [
     {
-      id: 'antigravity:gemini-3.8-flash',
-      label: 'Gemini 3.8 Flash',
-      reasoningEfforts: ['low', 'medium', 'high'],
+      id: 'antigravity:gemini-4-neon',
+      label: 'Gemini 4 Neon',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
       defaultReasoningEffort: 'high',
       shortcut: '⌘1',
       favorite: true,
     },
     {
-      id: 'antigravity:claude-sonnet-4-6',
-      label: 'Claude Sonnet 4.6 (Thinking)',
-      reasoningEfforts: undefined,
-      defaultReasoningEffort: undefined,
+      id: 'antigravity:gemini-4-hydrogen',
+      label: 'Gemini 4 Hydrogen',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high',
       shortcut: '⌘2',
-      favorite: false,
+      favorite: true,
     },
     {
-      id: 'antigravity:claude-opus-4-6-thinking',
-      label: 'Claude Opus 4.6 (Thinking)',
-      reasoningEfforts: undefined,
-      defaultReasoningEffort: undefined,
+      id: 'antigravity:gemini-4-carbon',
+      label: 'Gemini 4 Carbon',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'medium',
       shortcut: '⌘3',
       favorite: false,
     },
     {
-      id: 'antigravity:gpt-oss-120b-medium',
-      label: 'GPT-OSS 120B (Medium)',
+      id: 'antigravity:gemini-pro-orchestrator-neon',
+      label: 'Orchestrator (Neon)',
       reasoningEfforts: undefined,
       defaultReasoningEffort: undefined,
       shortcut: '⌘4',
+      favorite: true,
+    },
+    {
+      id: 'antigravity:claude-sonnet-5-5',
+      label: 'Claude Sonnet 5.5',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'high',
+      shortcut: '⌘5',
+      favorite: false,
+    },
+    {
+      id: 'antigravity:claude-opus-5-5',
+      label: 'Claude Opus 5.5',
+      reasoningEfforts: ['low', 'medium', 'high'],
+      defaultReasoningEffort: 'high',
+      shortcut: '⌘6',
       favorite: false,
     },
   ],
-  'the Antigravity fallback should group Gemini 3.8 Flash tiers and leave single-tier models ungrouped'
+  'the Antigravity fallback should carry the current live models without Nov 30 deprecated models'
 );
+for (const deprecated of [
+  'gemini-4-argon',
+  'gemini-3.8-flash',
+  'claude-sonnet-4-6',
+  'claude-opus-4-6-thinking',
+  'gpt-oss-120b-medium',
+]) {
+  assert.equal(
+    antigravityFallbackModels.some((model) => model.slug === deprecated),
+    false,
+    `Antigravity fallback must not include deprecated model ${deprecated}`
+  );
+}
 const parsedAntigravity = parseAntigravityModelsOutput(`
 Fetching available models...
 gemini-4-neon-high\tGemini 4 Neon (High)
@@ -789,6 +877,34 @@ assert.equal(antigravityWireModelId(parsedAntigravity[0], 'xhigh'), 'gemini-4-ne
 assert.deepEqual(
   resolveLegacyAntigravityModelId(parsedAntigravity, 'antigravity:gemini-4-neon-xhigh'),
   { model: parsedAntigravity[0], effort: 'xhigh' }
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash-low');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'low' },
+  'retired effort-suffixed Antigravity model should resolve to its successor and preserve supported effort'
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash-xhigh');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'high' },
+  'retired effort-suffixed Antigravity model should clamp unsupported effort down on its successor'
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: undefined },
+  'retired base Antigravity model should resolve directly to its successor'
+);
+assert.equal(
+  resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:claude-opus-4-6-thinking')?.model.id,
+  'antigravity:claude-opus-5-5'
 );
 
 console.log('Agent model discovery and cache tests passed.');

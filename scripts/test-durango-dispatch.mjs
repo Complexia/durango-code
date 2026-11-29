@@ -66,6 +66,7 @@ const { extractActivitiesFromJsonEvent } = await import(
     (await fs.readFile(new URL('../src/main/stream-adapters.js', import.meta.url), 'utf8'))
       .replace("import { shell } from 'electron';", 'const shell = {};')
       .replace("import path from 'node:path';", "import path from 'node:path';")
+      .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`)
   ).toString('base64')}`
 );
 

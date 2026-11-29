@@ -253,7 +253,11 @@ export const parseAntigravityEffortVariant = (slug, label) => {
   return { baseSlug, baseLabel, effort };
 };
 
-export const antigravityFavoriteModelSlugs = new Set(['gemini-4-neon', 'gemini-3.8-flash']);
+export const antigravityFavoriteModelSlugs = new Set([
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
+  'gemini-pro-orchestrator-neon',
+]);
 
 export const groupAntigravityModelRows = (rows) => {
   const entries = [];
@@ -327,27 +331,124 @@ export const antigravityWireModelId = (model, effort) => {
   return effective ? `${model.slug}-${effective}` : model.slug;
 };
 
+// Retired Antigravity models with a direct successor in the catalog; mirrors
+// the Antigravity entries in agentModelSuccessors (src/agentCatalog.ts).
+export const antigravityModelSuccessors = {
+  'antigravity:gemini-4-argon': 'antigravity:gemini-4-carbon',
+  'antigravity:gemini-3.8-flash': 'antigravity:gemini-4-carbon',
+  'antigravity:claude-sonnet-4-6': 'antigravity:claude-sonnet-5-5',
+  'antigravity:claude-opus-4-6-thinking': 'antigravity:claude-opus-5-5',
+  'antigravity:gpt-oss-120b-medium': 'antigravity:gemini-4-carbon',
+};
+
 export const resolveLegacyAntigravityModelId = (models, modelId) => {
   if (typeof modelId !== 'string' || !modelId.startsWith('antigravity:')) return null;
+  const exact = models.find((candidate) => candidate.id === modelId);
+  if (exact) return { model: exact, effort: undefined };
+  const directSuccessorId = antigravityModelSuccessors[modelId];
+  if (directSuccessorId) {
+    const directSuccessor = models.find((candidate) => candidate.id === directSuccessorId);
+    if (directSuccessor) return { model: directSuccessor, effort: undefined };
+  }
   const rawSlug = modelId.slice('antigravity:'.length);
   const match = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(rawSlug);
   if (!match) return null;
   const baseId = `antigravity:${match[1]}`;
-  const effort = match[2].toLowerCase();
-  const model = models.find((candidate) => candidate.id === baseId);
-  if (!model) return null;
-  return { model, effort };
+  const rawEffort = match[2].toLowerCase();
+  const grouped = models.find((candidate) => candidate.id === baseId);
+  if (grouped) {
+    return {
+      model: grouped,
+      effort: antigravityReasoningEffortForModel(grouped, rawEffort),
+    };
+  }
+  const successorId = antigravityModelSuccessors[baseId];
+  if (successorId) {
+    const successor = models.find((candidate) => candidate.id === successorId);
+    if (successor) {
+      return {
+        model: successor,
+        effort: antigravityReasoningEffortForModel(successor, rawEffort),
+      };
+    }
+  }
+  return null;
 };
 
-const antigravityFallbackRows = [
-  ['gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)'],
-  ['gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)'],
-  ['gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)'],
-  ['claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)'],
-  ['claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)'],
-  ['gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)'],
+// Current live Antigravity lineup (agy 1.5.19), replacing the Nov 30, 2026
+// deprecated models (gemini-4-argon, gemini-3.8-flash, gpt-oss-120b, Claude 4.6).
+export const antigravityFallbackModels = [
+  {
+    id: 'antigravity:gemini-4-neon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Neon',
+    slug: 'gemini-4-neon',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘1',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:gemini-4-hydrogen',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Hydrogen',
+    slug: 'gemini-4-hydrogen',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘2',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:gemini-4-carbon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Gemini 4 Carbon',
+    slug: 'gemini-4-carbon',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'medium',
+    shortcut: '⌘3',
+    favorite: false,
+  },
+  {
+    id: 'antigravity:gemini-pro-orchestrator-neon',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Orchestrator (Neon)',
+    slug: 'gemini-pro-orchestrator-neon',
+    command: 'agy',
+    shortcut: '⌘4',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:claude-sonnet-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Sonnet 5.5',
+    slug: 'claude-sonnet-5-5',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘5',
+    favorite: false,
+  },
+  {
+    id: 'antigravity:claude-opus-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Opus 5.5',
+    slug: 'claude-opus-5-5',
+    command: 'agy',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘6',
+    favorite: false,
+  },
 ];
-export const antigravityFallbackModels = groupAntigravityModelRows(antigravityFallbackRows);
 
 // Kimi Code's managed models (K3.1 Pro shipped 2026-10-23), in the order
 // listKimiModels pins them; the live list (including any user-added
@@ -1290,6 +1391,7 @@ let discoveredProviderModels = {};
 let cachedAgentModels = null;
 let cachedAgentModelsAt = 0;
 let agentModelsCacheGeneration = 0;
+const clearedProvidersSinceBoot = new Set();
 const agentModelsListeners = new Set();
 // CLI availability as of the last probe (persisted with the model cache), and
 // whether this launch has probed yet; see listAgentModelsWithAvailability.
@@ -1342,7 +1444,9 @@ const loadAgentModelsDiskCache = async (filePath) => {
     const parsed = JSON.parse(await fs.readFile(filePath, 'utf8'));
     // A discovery that finished first is newer than anything on disk.
     if (parsed?.version !== AGENT_MODELS_DISK_CACHE_VERSION || cachedAgentModels) return;
-    discoveredProviderModels = sanitizeProviderBlocks(parsed.providers);
+    const loadedProviders = sanitizeProviderBlocks(parsed.providers);
+    for (const providerId of clearedProvidersSinceBoot) delete loadedProviders[providerId];
+    discoveredProviderModels = loadedProviders;
     cachedAgentModels = buildAgentModels(discoveredProviderModels);
     cachedAgentModelsAt = Math.min(Number(parsed.savedAt) || 0, Date.now());
     const knownCommands = new Set(Object.values(providerCommands));
@@ -1356,23 +1460,29 @@ const loadAgentModelsDiskCache = async (filePath) => {
   } catch {}
 };
 
-const saveAgentModelsDiskCache = async (providers) => {
-  if (!agentModelsCacheFile) return;
-  const tempPath = `${agentModelsCacheFile}.${process.pid}.tmp`;
-  try {
-    await fs.writeFile(
-      tempPath,
-      JSON.stringify({
-        version: AGENT_MODELS_DISK_CACHE_VERSION,
-        savedAt: Date.now(),
-        providers,
-        availability: Object.fromEntries(lastKnownCommandAvailability),
-      })
-    );
-    await fs.rename(tempPath, agentModelsCacheFile);
-  } catch {
-    await fs.rm(tempPath, { force: true }).catch(() => {});
-  }
+let diskCacheWriteSeq = 0;
+let diskCacheWriteQueue = Promise.resolve();
+
+const saveAgentModelsDiskCache = (providers) => {
+  if (!agentModelsCacheFile) return Promise.resolve();
+  const targetFile = agentModelsCacheFile;
+  const payload = JSON.stringify({
+    version: AGENT_MODELS_DISK_CACHE_VERSION,
+    savedAt: Date.now(),
+    providers,
+    availability: Object.fromEntries(lastKnownCommandAvailability),
+  });
+  const write = diskCacheWriteQueue.then(async () => {
+    const tempPath = `${targetFile}.${process.pid}.${++diskCacheWriteSeq}.tmp`;
+    try {
+      await fs.writeFile(tempPath, payload);
+      await fs.rename(tempPath, targetFile);
+    } catch {
+      await fs.rm(tempPath, { force: true }).catch(() => {});
+    }
+  });
+  diskCacheWriteQueue = write.catch(() => {});
+  return write;
 };
 
 // Called once at startup with a path under userData. Tests swap in fake
@@ -1391,6 +1501,38 @@ export const invalidateAgentModelsCache = () => {
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
   cachedAgentModelsAt = 0;
+};
+
+// Drops a provider's persisted and in-memory discovered catalog (e.g. after
+// logout or account switch) so stale models from the previous account revert
+// immediately to the static fallback and never survive a restart.
+export const clearDiscoveredProviderModels = (providerIds) => {
+  const ids = (Array.isArray(providerIds) ? providerIds : [providerIds]).filter(
+    (id) => typeof id === 'string' && id
+  );
+  if (ids.length === 0) return;
+  agentModelsCacheGeneration += 1;
+  agentModelsDiscoveryPromise = null;
+  cachedAgentModelsAt = 0;
+  let removedAny = false;
+  for (const providerId of ids) {
+    clearedProvidersSinceBoot.add(providerId);
+    if (providerId in discoveredProviderModels) {
+      delete discoveredProviderModels[providerId];
+      removedAny = true;
+    }
+  }
+  const nextModels = buildAgentModels(discoveredProviderModels);
+  const changed = !cachedAgentModels || JSON.stringify(nextModels) !== JSON.stringify(cachedAgentModels);
+  cachedAgentModels = nextModels;
+  if (removedAny || changed) {
+    void saveAgentModelsDiskCache(discoveredProviderModels);
+    for (const listener of agentModelsListeners) {
+      try {
+        listener(nextModels);
+      } catch {}
+    }
+  }
 };
 
 const refreshAgentModels = () => {

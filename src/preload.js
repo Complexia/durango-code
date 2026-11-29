@@ -121,6 +121,9 @@ contextBridge.exposeInMainWorld('orion', {
   durangoWorkspaceStatus: (input) => ipcRenderer.invoke('durangoWorkspace:status', input),
   missingDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:missing', input),
   pruneDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:prune', input),
+  inspectDurangoWorkspaceDebris: () => ipcRenderer.invoke('durangoWorkspace:debris'),
+  cleanDurangoWorkspaceDebris: (input) => ipcRenderer.invoke('durangoWorkspace:cleanDebris', input),
+  diffDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:diff', input),
   landDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:land', input),
   serveDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:serve', input),
   stopDurangoWorkspaceServer: (input) => ipcRenderer.invoke('durangoWorkspace:stopServer', input),
@@ -148,10 +151,14 @@ contextBridge.exposeInMainWorld('orion', {
   cancelOrionMcpSignIn: (input) => ipcRenderer.invoke('orionMcps:cancelSignIn', input),
   listProviderMcps: (input) => ipcRenderer.invoke('providerMcps:list', input),
   shareProviderMcp: (input) => ipcRenderer.invoke('providerMcps:share', input),
+  // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui)
+  readMcpAppResource: (input) => ipcRenderer.invoke('mcpApps:readResource', input),
   // Dev servers (Settings > Dev Servers)
   listDevServers: (input) => ipcRenderer.invoke('devServers:list', input),
   usageReport: (input) => ipcRenderer.invoke('usage:report', input),
   usageLiveLimits: (input) => ipcRenderer.invoke('usage:liveLimits', input),
+  listAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:listConversations', input),
+  cleanAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:cleanConversations', input),
   onUsageProgress: (callback) => {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('usage:progress', listener);
@@ -229,9 +236,12 @@ contextBridge.exposeInMainWorld('orion', {
     ipcRenderer.on('providers:updateProgress', listener);
     return () => ipcRenderer.removeListener('providers:updateProgress', listener);
   },
-  authenticateProvider: (providerId) => ipcRenderer.invoke('providers:authenticate', providerId),
+  authenticateProvider: (providerId, options) =>
+    ipcRenderer.invoke('providers:authenticate', options ? { providerId, ...options } : providerId),
   submitProviderAuthCode: (input) => ipcRenderer.invoke('providers:submitAuthCode', input),
   cancelProviderAuth: (providerId) => ipcRenderer.invoke('providers:cancelAuth', providerId),
+  logoutProvider: (providerId) => ipcRenderer.invoke('providers:logout', providerId),
+  getAntigravityInfo: (input) => ipcRenderer.invoke('providers:getAntigravityInfo', input),
   getFxConnections: () => ipcRenderer.invoke('fx:getConnections'),
   installFx: () => ipcRenderer.invoke('fx:install'),
   connectFx: (target) => ipcRenderer.invoke('fx:connect', target),

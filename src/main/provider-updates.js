@@ -4,6 +4,13 @@ import { readFile, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { loginShell, resolveCommandPath, resyncShellPath, runShellCommand, shellQuote } from './shell-env.js';
 import { readFxConnections } from './fx-provider.js';
+import {
+  authenticateAntigravityOverAcp,
+  getCachedAntigravityAcpInfo,
+  logoutAntigravityOverAcp,
+  probeAntigravityAcpMetadata,
+  setCachedAntigravityPlanTier,
+} from './antigravity-models-probe.js';
 
 export const providerUpdaterConfigs = [
   {
@@ -708,6 +715,49 @@ export const normalizeEnabledProviderIds = (input) => {
   return new Set(input.enabledProviderIds.map(String));
 };
 
+const ANTIGRAVITY_ACP_INFO_TTL_MS = 5 * 60 * 1000;
+
+export const getAntigravityProviderInfo = async ({ force = false, includeTier = true } = {}) => {
+  const installed = Boolean(await resolveCommandPath('agy'));
+  if (!installed) {
+    return {
+      ok: true,
+      installed: false,
+      planTier: null,
+      authMethods: [],
+      supportsLogout: false,
+      tierChanged: false,
+    };
+  }
+  const cached = getCachedAntigravityAcpInfo();
+  const isFresh =
+    !force &&
+    cached.probedAuth &&
+    Date.now() - cached.updatedAt < ANTIGRAVITY_ACP_INFO_TTL_MS &&
+    (!includeTier || cached.planTier !== null);
+  if (isFresh) {
+    return {
+      ok: true,
+      installed: true,
+      planTier: cached.planTier,
+      authMethods: cached.authMethods,
+      supportsLogout: cached.supportsLogout,
+      tierChanged: false,
+    };
+  }
+  const probed = await probeAntigravityAcpMetadata({ includeTier });
+  return {
+    ok: probed.ok === true,
+    installed: true,
+    planTier: probed.planTier ?? null,
+    authMethods: probed.authMethods ?? [],
+    supportsLogout: Boolean(probed.supportsLogout),
+    tierChanged: Boolean(probed.tierChanged),
+    ...(probed.stale ? { stale: true } : {}),
+    ...(probed.ok ? {} : { error: probed.error || 'Could not probe Antigravity ACP metadata.' }),
+  };
+};
+
 export const checkProviderUpdate = async (config, enabledProviderIds = null) => {
   const commandPath = await resolveCommandPath(config.command);
   const enabled = !enabledProviderIds || enabledProviderIds.has(config.id);
@@ -735,6 +785,22 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null) => 
     };
   }
   const auth = await getProviderAuthStatus(config);
+  let antigravityMeta = {};
+  if (config.id === 'antigravity' && commandPath) {
+    if (auth.authenticated === false) {
+      setCachedAntigravityPlanTier(null);
+    }
+    const info = await getAntigravityProviderInfo({
+      includeTier: auth.authenticated === true,
+    }).catch(() => null);
+    if (info) {
+      antigravityMeta = {
+        planTier: auth.authenticated === false ? null : info.planTier,
+        authMethods: info.authMethods,
+        supportsLogout: info.supportsLogout,
+      };
+    }
+  }
   const base = {
     id: config.id,
     label: config.label,
@@ -747,6 +813,7 @@ export const checkProviderUpdate = async (config, enabledProviderIds = null) => 
     updateAvailable: false,
     status: commandPath ? 'unknown' : 'missing',
     auth,
+    ...antigravityMeta,
   };
 
   if (!commandPath) return base;
@@ -1185,9 +1252,35 @@ export const cancelAntigravityLogin = () => {
   return { ok: true };
 };
 
-export const authenticateProviderTool = async (providerId) => {
-  if (providerId === 'antigravity' && (await resolveCommandPath('agy'))) {
-    return startAntigravityLogin();
+export const logoutProviderTool = async (providerId) => {
+  if (providerId !== 'antigravity') {
+    return { ok: false, error: `Sign-out is not supported for provider: ${providerId}` };
+  }
+  stopAntigravityLogin();
+  if (!(await resolveCommandPath('agy'))) {
+    return { ok: false, error: 'agy is not installed.' };
+  }
+  return logoutAntigravityOverAcp();
+};
+
+export const authenticateProviderTool = async (providerId, options = {}) => {
+  if (providerId === 'antigravity') {
+    const commandPath = await resolveCommandPath('agy');
+    if (!commandPath) {
+      return {
+        result: { ok: false, error: 'agy is not installed.' },
+        completion: null,
+      };
+    }
+    const methodId = typeof options?.methodId === 'string' ? options.methodId.trim() : '';
+    if (!methodId || methodId === 'oauth-personal' || methodId === 'terminal-login') {
+      return startAntigravityLogin();
+    }
+    const outcome = await authenticateAntigravityOverAcp({ methodId });
+    return {
+      result: outcome,
+      completion: outcome.ok ? Promise.resolve(outcome) : null,
+    };
   }
   const config = providerUpdaterConfigs.find((provider) => provider.id === providerId);
   if (!config) {

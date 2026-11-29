@@ -12,7 +12,7 @@ import {
   type ThreadSummary,
 } from './thread-shell.js';
 import { defaultWorkspaceSyncConsentSettings, migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent';
-import { adoptRemoteSettings, remoteSettingsOf } from './app/remoteThreads';
+import { adoptRemoteSettings, REMOTE_SETTING_FIELDS, remoteSettingsOf, type RemoteSettingField } from './app/remoteThreads';
 
 export type Project = {
   id: string;
@@ -390,9 +390,11 @@ export const defaultRemoteControlSettings: RemoteControlSettings = {
 
 export type AgentToolSource = { url: string; title?: string };
 
+export type AgentPlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
+
 export type AgentPlanEntry = {
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: AgentPlanEntryStatus;
 };
 
 /** A page an agent showed with show_html (src/main/visual-tools.js). */
@@ -401,6 +403,54 @@ export type AgentVisual = {
   title: string;
   /** Fixed frame height in CSS pixels; absent = fit the content. */
   height?: number;
+};
+
+/** Optional SEP-1865 (`io.modelcontextprotocol/ui`) CSP domain allowlists. */
+export type McpAppCsp = {
+  connectDomains?: string[];
+  resourceDomains?: string[];
+  frameDomains?: string[];
+  baseUriDomains?: string[];
+};
+
+/** Optional SEP-1865 permission declarations from an MCP App resource. */
+export type McpAppPermissions = {
+  camera?: Record<string, unknown>;
+  microphone?: Record<string, unknown>;
+  geolocation?: Record<string, unknown>;
+  clipboardWrite?: Record<string, unknown>;
+};
+
+/** Structured MCP tool call result forwarded to an MCP App via `ui/notifications/tool-result`. */
+export type McpAppToolResult = {
+  content?: Array<{ type: string; text?: string; mimeType?: string; data?: string; resource?: unknown }>;
+  structuredContent?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+  isError?: boolean;
+  text?: string;
+  truncated?: boolean;
+  truncationError?: string;
+};
+
+/**
+ * SEP-1865 (`io.modelcontextprotocol/ui`) interactive UI attached to an MCP
+ * tool call activity, rendered inline in a sandboxed iframe (`McpAppVisual`).
+ */
+export type McpAppDescriptor = {
+  /** Main-process opaque handle bound to this exact tool call's server + URI. */
+  resourceHandle?: string;
+  resourceUri: string;
+  serverName: string;
+  serverId?: string;
+  toolName: string;
+  title?: string;
+  toolInput?: Record<string, unknown>;
+  toolResult?: McpAppToolResult;
+  csp?: McpAppCsp;
+  permissions?: McpAppPermissions;
+  /** Optional inline HTML when the tool result itself embedded a ui:// resource. */
+  inlineHtml?: string;
+  mimeType?: string;
 };
 
 export type AgentActivity = {
@@ -434,6 +484,8 @@ export type AgentActivity = {
   status?: 'running' | 'done' | 'error' | 'waiting';
   /** An inline HTML page from show_html, rendered as its own block (HtmlVisual). */
   visual?: AgentVisual;
+  /** An interactive SEP-1865 MCP App attached to a tool call (McpAppVisual). */
+  mcpApp?: McpAppDescriptor;
   /** A theme an agent applied (src/main/theme-tools.js), rendered as a card (ThemeCard). */
   theme?: import('./ui-themes.js').ThemeSummary;
   ts: string;
@@ -763,11 +815,11 @@ export type Thread = {
   /** Monotonic run-index offset bumped when a message edit truncates the transcript so `seq` never repeats. */
   botThreadTurnSeqBase?: number;
   /**
-   * Set on threads imported from a Claude Code or Codex session the user ran
-   * outside Orion. The session id doubles as the dedupe key for re-imports;
-   * agentSessionIds carries the same id so the next turn resumes it.
+   * Set on threads imported from a Claude Code, Codex, or Antigravity session
+   * the user ran outside Orion. The session id doubles as the dedupe key for
+   * re-imports; agentSessionIds carries the same id so the next turn resumes it.
    */
-  importedFrom?: { providerId: 'claude' | 'codex'; sessionId: string; importedAt: string };
+  importedFrom?: { providerId: 'claude' | 'codex' | 'antigravity'; sessionId: string; importedAt: string };
   /** Imported but not opened yet: the sidebar shows the source provider's icon until then. */
   importedUnseen?: boolean;
   /**
@@ -899,6 +951,11 @@ export type ThreadRemote = {
    * access, effort). A turn sends only the settings changed here since.
    */
   hostSettings?: Partial<Record<string, string>>;
+  /**
+   * Setting fields edited locally on this mirror before the host acknowledges
+   * them (including fields the host's initial baseline omitted).
+   */
+  localEditedSettings?: RemoteSettingField[];
   /** Since when its agent waits there on a question or approval (sidebar "Needs you"). */
   needsInputSince?: string;
   /** Its title there when last seen: a rename here stands until it changes there. */
@@ -1234,6 +1291,14 @@ export type ProviderRuntimeOptions = {
   fxDurangoInference?: boolean;
   /** fx: billed provider tried first when no subscription serves the model */
   fxBilledProvider?: 'durango' | 'gateway';
+  /** antigravity: run `agy acp` with `--sandbox` */
+  antigravitySandbox?: boolean;
+  /** antigravity: named agent passed via `--agent <name>` */
+  antigravityAgent?: string;
+  /** antigravity: extra directories passed via repeatable `--add-dir <dir>` */
+  antigravityAdditionalDirectories?: string[];
+  /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` */
+  antigravityAutoCompactOverride?: number | null;
   /** any provider: extra CLI flags appended to every run */
   extraArgs?: string;
 };
@@ -2853,13 +2918,22 @@ export const useOrionStore = create<OrionState>()(
               const hostSettings = remoteSettingsOf({ ...entry.settings, modelId: entry.modelId });
               const adopted = adoptRemoteSettings(current, hostSettings);
               Object.assign(patch, adopted.patch);
+              const nextLocalEdits =
+                adopted.localEditedSettings.length > 0 ? adopted.localEditedSettings : undefined;
               const sameKnown =
-                JSON.stringify(adopted.hostSettings) === JSON.stringify(current.remote?.hostSettings ?? {});
-              if (current.remote?.machineName !== machine.name || !sameKnown || current.remote?.hostTitle !== entry.title) {
+                JSON.stringify(adopted.hostSettings) === JSON.stringify(current.remote?.hostSettings ?? {}) &&
+                JSON.stringify(nextLocalEdits ?? []) === JSON.stringify(current.remote?.localEditedSettings ?? []);
+              if (
+                current.remote?.machineName !== machine.name ||
+                !sameKnown ||
+                current.remote?.hostTitle !== entry.title ||
+                Object.keys(adopted.patch).length > 0
+              ) {
                 patch.remote = {
                   ...current.remote!,
                   machineName: machine.name,
                   hostSettings: adopted.hostSettings,
+                  localEditedSettings: nextLocalEdits,
                   ...(entry.title ? { hostTitle: entry.title } : {}),
                 };
               }
@@ -3376,7 +3450,32 @@ export const useOrionStore = create<OrionState>()(
         set((state) => {
           const index = threadIndexById(state.threads).get(id);
           if (index === undefined) return {};
-          const threads = replaceThreadAt(state.threads, index, withThreadUpdates(state, state.threads[index], updates));
+          const current = state.threads[index];
+          let effectiveUpdates = updates;
+          // Track local setting edits on remote mirrors so host syncs never
+          // clobber a newly picked setting whose baseline the host omitted.
+          if (current.remote?.threadId && !('remote' in updates)) {
+            const edited = REMOTE_SETTING_FIELDS.filter(
+              (field) =>
+                field in updates &&
+                typeof updates[field] === 'string' &&
+                updates[field] !== current[field]
+            );
+            if (edited.length > 0) {
+              const merged = Array.from(
+                new Set([...(current.remote.localEditedSettings ?? []), ...edited])
+              );
+              effectiveUpdates = {
+                ...updates,
+                remote: { ...current.remote, localEditedSettings: merged },
+              };
+            }
+          }
+          const threads = replaceThreadAt(
+            state.threads,
+            index,
+            withThreadUpdates(state, current, effectiveUpdates)
+          );
           return {
             threads,
             // Saved-view labels are derived from their current thread titles,
@@ -3576,12 +3675,17 @@ export const useOrionStore = create<OrionState>()(
                       : entry
                   );
                   const completed = plan.filter((entry) => entry.status === 'completed').length;
-                  const allDone = completed === plan.length;
+                  const skipped = plan.filter((entry) => entry.status === 'skipped').length;
+                  const failed = plan.filter((entry) => entry.status === 'failed').length;
+                  const allSettled = plan.length > 0 && completed + skipped + failed === plan.length;
+                  const parts = [`${completed}/${plan.length}`];
+                  if (failed > 0) parts.push(`${failed} failed`);
+                  if (skipped > 0) parts.push(`${skipped} skipped`);
                   return {
                     ...activity,
                     plan,
-                    ...(allDone ? { status: 'done' as const } : {}),
-                    title: `Tasks (${completed}/${plan.length})`,
+                    ...(allSettled ? { status: (failed > 0 ? 'error' : 'done') as 'error' | 'done' } : {}),
+                    title: `Tasks (${parts.join(' · ')})`,
                   };
                 });
                 return changed ? { ...message, activities } : message;

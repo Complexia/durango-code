@@ -65,9 +65,9 @@ type ProviderUpdateProgress = {
   updatedAt: string;
 };
 
-/** A Claude Code / Codex session found on disk that Orion can import. */
+/** A Claude Code, Codex, or Antigravity session found locally that Orion can import. */
 export type ImportableSessionSummary = {
-  providerId: 'claude' | 'codex';
+  providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   filePath: string;
   cwd: string;
@@ -77,7 +77,7 @@ export type ImportableSessionSummary = {
 };
 
 export type ImportedSessionTranscript = {
-  providerId: 'claude' | 'codex';
+  providerId: 'claude' | 'codex' | 'antigravity';
   sessionId: string;
   cwd: string;
   title: string;
@@ -86,6 +86,88 @@ export type ImportedSessionTranscript = {
   model: string | null;
   messages: import('./store').Message[];
 };
+
+export type SessionImportWarning = {
+  providerId: 'claude' | 'codex' | 'antigravity';
+  code: 'not-signed-in' | 'timeout' | 'truncated' | 'error';
+  message: string;
+};
+
+export type AntigravityConversationItem = {
+  id: string;
+  sizeLabel: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  status: string;
+  title: string;
+};
+
+export type AntigravityConversationsListResult =
+  | {
+      ok: true;
+      supported: true;
+      version: string | null;
+      totalCount: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      shownCount: number;
+      conversations: AntigravityConversationItem[];
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'parse-error' | 'error';
+      version?: string | null;
+      error: string;
+    };
+
+export type AntigravityCleanMatchedItem = {
+  id: string;
+  sizeLabel: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  role: 'main' | 'subagent';
+  parentId: string | null;
+  title: string;
+};
+
+export type AntigravityConversationsCleanInput = {
+  dryRun?: boolean;
+  previewToken?: string;
+  olderThan?: string;
+  keepRecent?: number;
+  minSize?: string;
+  ids?: string[];
+};
+
+export type AntigravityConversationsCleanResult =
+  | {
+      ok: true;
+      supported: true;
+      version: string | null;
+      dryRun: boolean;
+      previewToken?: string | null;
+      matchedMain: number;
+      matchedSubagents: number;
+      totalMatched: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      items: AntigravityCleanMatchedItem[];
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      reason?:
+        | 'not-installed'
+        | 'unsupported-version'
+        | 'invalid-args'
+        | 'parse-error'
+        | 'preview-expired'
+        | 'preview-stale'
+        | 'error';
+      version?: string | null;
+      error: string;
+    };
 
 export type DurangoCliStatus = {
   /** This build ships the durango-code CLI. */
@@ -117,7 +199,17 @@ export type DurangoWorkspaceStatus = {
   } | null;
   /** A `land` started from the app is waiting for the train. */
   landing?: boolean;
+  /** Newest sign of use (creation, change.json, git index/HEAD), ISO. */
+  lastUsedAt?: string | null;
+  /** Whole days since `lastUsedAt` (0 when fresh or unknown). */
+  staleDays?: number;
   error?: string;
+};
+
+export type DurangoLegacyDebris = {
+  path: string;
+  kind: 'legacy-backup' | 'rifts';
+  bytes: number | null;
 };
 
 /**
@@ -132,12 +224,13 @@ export type DurangoWorkspacePruneVerdict = {
   repo: string;
   repoName: string;
   path: string;
+  createdAt?: string | null;
   threadId: string | null;
   changeId: string | null;
   lastUsedAt: string | null;
 } & (
-  | { remove: true; reason: 'merged' | 'abandoned' | 'idle' | 'interrupted' | 'missing' }
-  | { remove: false; reason: string }
+  | { remove: true; reason: 'merged' | 'abandoned' | 'in-main' | 'idle' | 'interrupted' | 'missing' }
+  | { remove: false; reason: string; stale?: boolean }
 );
 
 export type SlashCommandInfo = {
@@ -149,6 +242,17 @@ export type SlashCommandInfo = {
   aliases?: string[];
 };
 
+export type SkillProviderId = 'claude' | 'antigravity';
+
+export type SkillLocation = {
+  root: 'claude' | 'agents' | 'gemini' | 'gemini-user';
+  provider: SkillProviderId;
+  id: string;
+  path: string;
+  enabled: boolean;
+  isSymlink: boolean;
+};
+
 export type SkillEntry = {
   /** Directory name; mutations also carry `path` and `enabled` to identify duplicate IDs exactly. */
   id: string;
@@ -158,10 +262,16 @@ export type SkillEntry = {
   version: string | null;
   license: string | null;
   path: string;
+  /** Canonical resolved path on disk (shared across symlinked roots). */
+  canonicalPath?: string;
   /** Absolute path of the skill's SKILL.md — always present. */
   skillFile: string;
   enabled: boolean;
   scope: 'user';
+  /** Providers whose user skill roots include this skill. */
+  providers?: SkillProviderId[];
+  /** Every managed root location pointing at this skill. */
+  locations?: SkillLocation[];
   bytes: number;
   files: number;
   updatedAt: string | null;
@@ -172,6 +282,12 @@ export type SkillsListResult = {
   skills: SkillEntry[];
   skillsPath: string;
   disabledPath: string;
+  roots?: Array<{
+    key: 'claude' | 'agents' | 'gemini' | 'gemini-user';
+    provider: SkillProviderId;
+    activePath: string;
+    disabledPath: string;
+  }>;
   error?: string;
 };
 
@@ -298,6 +414,29 @@ export type AddOrionMcpInput = {
   env?: Record<string, string>;
   enabled?: boolean;
 };
+
+/** Input to `mcpApps:readResource` — fetches a `ui://` HTML resource via its bound main-process handle. */
+export type McpAppReadResourceInput = {
+  resourceHandle: string;
+  resourceUri: string;
+};
+
+/** Result of `mcpApps:readResource` (SEP-1865 / io.modelcontextprotocol/ui). */
+export type McpAppReadResourceResult =
+  | {
+      ok: true;
+      resourceUri: string;
+      html: string;
+      mimeType: string;
+      csp?: import('./store').McpAppCsp;
+      permissions?: import('./store').McpAppPermissions;
+      prefersBorder?: boolean;
+      title?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
 
 // A process holding a listening TCP socket inside one of the user's project
 // or workspace roots (Settings > Dev Servers). Rebuilt from lsof/ps on every scan.
@@ -1177,16 +1316,24 @@ type OrionCodexBrowserIntegrationStatus = {
       /** Blocking quit-time flush — see preload. */
       saveThreadsSync?: (value: import('./store').ThreadsPatch) => boolean;
       clearStore: () => Promise<boolean>;
-      /** Lists Claude Code / Codex sessions the user ran outside Orion. */
+      /** Lists Claude Code / Codex / Antigravity sessions the user ran outside Orion. */
       scanImportableSessions?: (input: {
         excludeSessionIds: string[];
       }) => Promise<
-        | { ok: true; sessions: ImportableSessionSummary[]; missingDirectory: number }
+        | {
+            ok: true;
+            sessions: ImportableSessionSummary[];
+            missingDirectory: number;
+            warnings?: SessionImportWarning[];
+          }
         | { ok: false; error: string }
       >;
       /** Converts scanned sessions to transcripts; null entries could not be read. */
       readImportableSessions?: (input: {
-        sessions: Array<Pick<ImportableSessionSummary, 'providerId' | 'filePath'>>;
+        sessions: Array<
+          Pick<ImportableSessionSummary, 'providerId' | 'filePath'> &
+            Partial<Pick<ImportableSessionSummary, 'sessionId' | 'cwd' | 'title' | 'createdAt' | 'updatedAt'>>
+        >;
       }) => Promise<
         | { ok: true; sessions: Array<ImportedSessionTranscript | null> }
         | { ok: false; error: string }
@@ -1411,7 +1558,11 @@ type OrionCodexBrowserIntegrationStatus = {
         path?: string;
         /** Discard work that has not landed. */
         force?: boolean;
-      }) => Promise<{ ok: boolean; alreadyRemoved?: boolean; unlanded?: boolean; error?: string }>;
+        /** Guard against deleting a workspace recreated or edited after review. */
+        expectedPath?: string;
+        expectedCreatedAt?: string;
+        expectedFingerprint?: string;
+      }) => Promise<{ ok: boolean; alreadyRemoved?: boolean; unlanded?: boolean; changed?: boolean; error?: string }>;
       durangoWorkspaceStatus?: (input: {
         path: string;
         name?: string;
@@ -1427,16 +1578,39 @@ type OrionCodexBrowserIntegrationStatus = {
         only?: string[];
         dryRun?: boolean;
         idleDays?: number;
+        checkMain?: boolean;
       }) => Promise<
         | {
             ok: boolean;
             removed: DurangoWorkspacePruneVerdict[];
             kept: DurangoWorkspacePruneVerdict[];
             failed: Array<DurangoWorkspacePruneVerdict & { error: string }>;
+            legacyDebris?: DurangoLegacyDebris[];
+            checkMainUnsupported?: boolean;
             error?: undefined;
             unsupported?: undefined;
           }
         | { ok: false; error: string; unsupported?: boolean; removed?: undefined; kept?: undefined; failed?: undefined }
+      >;
+      inspectDurangoWorkspaceDebris?: () => Promise<{
+        ok: boolean;
+        items?: DurangoLegacyDebris[];
+        error?: string;
+      }>;
+      cleanDurangoWorkspaceDebris?: (input: { targetPath: string }) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
+      diffDurangoWorkspace?: (input: { path: string }) => Promise<
+        | {
+            ok: true;
+            status: string;
+            stat: string;
+            diff: string;
+            truncated: boolean;
+            fingerprint: string | null;
+          }
+        | { ok: false; error: string }
       >;
       landDurangoWorkspace?: (input: { path: string }) => Promise<{
         ok: boolean;
@@ -1465,10 +1639,12 @@ type OrionCodexBrowserIntegrationStatus = {
         cancelled?: boolean;
         results: SkillImportResult[];
       }>;
-      setSkillEnabled?: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
+      setSkillEnabled?: (input: { id: string; path?: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
       deleteSkill?: (input: { id: string; path: string; enabled: boolean; confirm?: boolean }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
+        disposition?: 'trashed' | 'removed' | 'unlinked';
+        removedLinks?: number;
         error?: string;
       }>;
       revealSkill?: (input: { id: string; path: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
@@ -1502,12 +1678,18 @@ type OrionCodexBrowserIntegrationStatus = {
         tools?: string[];
         error?: string;
       }>;
+      /** Reads a SEP-1865 `ui://` HTML resource from its owning MCP server in main. */
+      readMcpAppResource?: (input: McpAppReadResourceInput) => Promise<McpAppReadResourceResult>;
       /** `roots` are project/workspace directories; servers outside them (and unattributed to a thread) are excluded. */
       listDevServers?: (input?: { roots?: string[] }) => Promise<DevServersListResult>;
       /** Usage view report built from the agents' session logs (see src/main/usage-stats.js). */
       usageReport?: (input: UsageReportInput) => Promise<{ ok: true; report: UsageReport } | { ok: false; error: string }>;
       /** Plan limits read live from the providers (src/main/provider-usage-limits.js). */
       usageLiveLimits?: (input?: { force?: boolean; providers?: string[] }) => Promise<{ ok: true; limits: LiveUsageLimits } | { ok: false; error: string }>;
+      /** Antigravity conversation storage listing via `agy conversations list`. */
+      listAntigravityConversations?: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
+      /** Antigravity conversation cleanup (dry-run preview or explicit delete) via `agy conversations clean`. */
+      cleanAntigravityConversations?: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
       onUsageProgress?: (callback: (progress: UsageScanProgress) => void) => () => void;
       /** Opens a validated localhost HTTP URL for a listed dev-server port. */
       openDevServer?: (input: { port: number }) => Promise<{ ok: boolean; error?: string }>;
@@ -1573,6 +1755,17 @@ type OrionCodexBrowserIntegrationStatus = {
             label: string;
             detail?: string;
           };
+          planTier?: {
+            name: string;
+            id?: string | null;
+            upgradeUri?: string | null;
+          } | null;
+          authMethods?: Array<{
+            id: string;
+            name: string;
+            description?: string;
+          }>;
+          supportsLogout?: boolean;
           error?: string;
         }>;
       }>;
@@ -1596,6 +1789,17 @@ type OrionCodexBrowserIntegrationStatus = {
             label: string;
             detail?: string;
           };
+          planTier?: {
+            name: string;
+            id?: string | null;
+            upgradeUri?: string | null;
+          } | null;
+          authMethods?: Array<{
+            id: string;
+            name: string;
+            description?: string;
+          }>;
+          supportsLogout?: boolean;
           error?: string;
         }>;
       }>;
@@ -1636,6 +1840,17 @@ type OrionCodexBrowserIntegrationStatus = {
               label: string;
               detail?: string;
             };
+            planTier?: {
+              name: string;
+              id?: string | null;
+              upgradeUri?: string | null;
+            } | null;
+            authMethods?: Array<{
+              id: string;
+              name: string;
+              description?: string;
+            }>;
+            supportsLogout?: boolean;
             error?: string;
           }>;
         };
@@ -1648,9 +1863,13 @@ type OrionCodexBrowserIntegrationStatus = {
       onProviderUpdateProgress: (
         callback: (event: ProviderUpdateProgress) => void
       ) => () => void;
-      authenticateProvider: (providerId: string) => Promise<{
+      authenticateProvider: (
+        providerId: string,
+        options?: { methodId?: string }
+      ) => Promise<{
         ok: boolean;
         error?: string;
+        methodId?: string;
         /** The sign-in finishes on a page showing a code to paste back (Antigravity). */
         codeRequired?: boolean;
         url?: string;
@@ -1660,6 +1879,28 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       cancelProviderAuth?: (providerId: string) => Promise<{ ok: boolean }>;
+      logoutProvider?: (providerId: string) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
+      getAntigravityInfo?: (input?: { force?: boolean }) => Promise<{
+        ok?: boolean;
+        installed: boolean;
+        planTier: {
+          name: string;
+          id?: string | null;
+          upgradeUri?: string | null;
+        } | null;
+        authMethods: Array<{
+          id: string;
+          name: string;
+          description?: string;
+        }>;
+        supportsLogout: boolean;
+        tierChanged?: boolean;
+        stale?: boolean;
+        error?: string;
+      }>;
       onProviderAuthenticated: (
         callback: (event: { providerId: string }) => void
       ) => () => void;
@@ -1819,6 +2060,10 @@ type OrionCodexBrowserIntegrationStatus = {
           browserAutoConnect?: boolean;
           browserUseMode?: 'disabled' | 'builtin' | 'extension' | 'mcp';
           browser?: 'builtin' | 'chrome' | 'off';
+          antigravitySandbox?: boolean;
+          antigravityAgent?: string;
+          antigravityAdditionalDirectories?: string[];
+          antigravityAutoCompactOverride?: number | null;
           extraArgs?: string;
         };
         /** Set when the thread runs the Orion pseudo-model: the roles it may delegate to. */
@@ -1949,9 +2194,11 @@ type OrionCodexBrowserIntegrationStatus = {
       onAgentTurnEvent?: (cb: (event: {
         runId: string;
         threadId: string;
-        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken';
+        type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title';
         /** prompt-suggestion events only: the agent's predicted next user prompt for this thread. */
         suggestion?: string;
+        /** session-title events only: native thread title streamed by the provider (e.g. ACP session_info_update). */
+        title?: string;
         /** started events only: the persistent claude session opened this turn itself (background task finished). */
         background?: boolean;
         /** subagent events: lifecycle upsert for a provider-native subagent of this thread's run. */
@@ -2017,7 +2264,7 @@ type OrionCodexBrowserIntegrationStatus = {
           exitCode?: number;
           diff?: { path: string; additions: number; deletions: number; patch?: string };
           sources?: Array<{ url: string; title?: string }>;
-          plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>;
+          plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
           status?: 'running' | 'done' | 'error' | 'waiting';
         };
         /** goal events: the codex goal's latest state (null after clear). */

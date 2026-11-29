@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { bundledCliCommand, bundledCliEntry, bundledCliError, runBundledCli } from './bundled-cli.js';
@@ -227,12 +229,71 @@ export const findDurangoWorkspace = async ({ projectPath, name }) => {
  * ask before discarding it. A workspace the CLI no longer knows is reported
  * as removed.
  */
-export const removeDurangoWorkspace = async ({ name, repo, force = false }) => {
+export const removeDurangoWorkspace = async ({
+  name,
+  repo,
+  path: workspacePath,
+  force = false,
+  expectedPath,
+  expectedCreatedAt,
+  expectedFingerprint,
+  stopServer = false,
+}) => {
+  let verifiedPath = workspacePath;
+  if (expectedPath || expectedCreatedAt || expectedFingerprint) {
+    const registry = readWorkspaceRegistry();
+    const canonicalRepo = repo ? realpath(repo) : null;
+    const entry = registry.find(
+      (candidate) =>
+        candidate?.name === name &&
+        (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
+    );
+    if (!entry) return { ok: true, alreadyRemoved: true };
+    if (expectedPath && realpath(entry.path ?? '') !== realpath(expectedPath)) {
+      return { ok: false, error: 'Workspace registration changed since the last scan; rescan before removing.' };
+    }
+    if (expectedCreatedAt && entry.createdAt !== expectedCreatedAt) {
+      return { ok: false, error: 'Workspace was recreated since the last scan; rescan before removing.' };
+    }
+    if (expectedFingerprint && existsSync(entry.path)) {
+      const current = await workspaceStateFingerprint(entry.path, entry.baseOid);
+      if (!current || current !== expectedFingerprint) {
+        return { ok: false, changed: true, error: 'Workspace contents changed since you reviewed the diff; inspect the updated diff first.' };
+      }
+    }
+    verifiedPath = entry.path;
+  }
+  if (stopServer && typeof verifiedPath === 'string' && verifiedPath) {
+    await stopDurangoWorkspaceServer({ path: verifiedPath, name, repo });
+  }
   const cwd = repo && existsSync(repo) ? repo : os.homedir();
-  const result = await runBundledCli(
-    ['ws', 'rm', name, ...(repo ? ['--repo', repo] : []), '--json', ...(force ? ['--force'] : [])],
-    { cwd, timeout: 120_000 }
-  );
+  const buildArgs = (includeExpected) => [
+    'ws',
+    'rm',
+    name,
+    ...(repo ? ['--repo', repo] : []),
+    ...(includeExpected && expectedCreatedAt ? ['--expected-created-at', expectedCreatedAt] : []),
+    '--json',
+    ...(force ? ['--force'] : []),
+  ];
+  let result = await runBundledCli(buildArgs(Boolean(expectedCreatedAt)), { cwd, timeout: 120_000 });
+  if (expectedCreatedAt && !result.json?.ok) {
+    const errText = bundledCliError(result, '');
+    if (/Unknown option '--expected-created-at'/i.test(errText)) {
+      // Re-verify registration identity right before retrying on an older bundled CLI.
+      const canonicalRepo = repo ? realpath(repo) : null;
+      const latest = readWorkspaceRegistry().find(
+        (candidate) =>
+          candidate?.name === name &&
+          (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
+      );
+      if (!latest) return { ok: true, alreadyRemoved: true };
+      if (latest.createdAt !== expectedCreatedAt || (expectedPath && realpath(latest.path ?? '') !== realpath(expectedPath))) {
+        return { ok: false, error: 'Workspace registration changed since the last scan; rescan before removing.' };
+      }
+      result = await runBundledCli(buildArgs(false), { cwd, timeout: 120_000 });
+    }
+  }
   if (result.json?.ok) return { ok: true };
   const error = bundledCliError(result, 'durango-code ws rm failed.');
   if (/^No workspace named/i.test(error)) return { ok: true, alreadyRemoved: true };
@@ -251,24 +312,51 @@ const pruneRuns = new Map(); // args key -> pending result
  * what it would remove. Runs go one at a time; an identical pending one is shared.
  * `unsupported` means the bundled CLI predates `ws prune`.
  */
-export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, idleDays } = {}) => {
-  const args = ['ws', 'prune', '--json'];
-  if (dryRun) args.push('--dry-run');
-  if (Number.isFinite(idleDays) && idleDays >= 0) args.push('--idle-days', String(idleDays));
-  for (const dir of keep) args.push('--keep', dir);
-  for (const dir of only) args.push('--only', dir);
+export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, idleDays, checkMain = false } = {}) => {
+  const buildArgs = (includeCheckMain) => {
+    const args = ['ws', 'prune', '--json'];
+    if (dryRun) args.push('--dry-run');
+    if (includeCheckMain) args.push('--check-main');
+    if (Number.isFinite(idleDays) && idleDays >= 0) args.push('--idle-days', String(idleDays));
+    for (const dir of keep) args.push('--keep', dir);
+    for (const dir of only) args.push('--only', dir);
+    return args;
+  };
+  const args = buildArgs(checkMain === true);
   const key = JSON.stringify(args);
   const pending = pruneRuns.get(key);
   if (pending) return pending;
   const run = pruneTail
-    .then(() => runBundledCli(args, { cwd: os.homedir(), timeout: PRUNE_TIMEOUT_MS }))
-    .then((result) => {
+    .then(async () => {
+      let result = await runBundledCli(args, { cwd: os.homedir(), timeout: PRUNE_TIMEOUT_MS });
+      let checkMainUnsupported = false;
+      if (checkMain && !(result.json && Array.isArray(result.json.removed))) {
+        const errText = bundledCliError(result, '');
+        if (/Unknown option '--check-main'/i.test(errText)) {
+          checkMainUnsupported = true;
+          result = await runBundledCli(buildArgs(false), { cwd: os.homedir(), timeout: PRUNE_TIMEOUT_MS });
+        }
+      }
       if (result.json && Array.isArray(result.json.removed)) {
+        // Attach registration `createdAt` from workspaces.json when an older bundled CLI omits it.
+        const createdByPath = new Map(
+          readWorkspaceRegistry()
+            .filter((entry) => typeof entry?.path === 'string' && typeof entry?.createdAt === 'string')
+            .map((entry) => [realpath(entry.path), entry.createdAt])
+        );
+        const enrich = (items) =>
+          (Array.isArray(items) ? items : []).map((item) =>
+            item?.createdAt || typeof item?.path !== 'string'
+              ? item
+              : { ...item, createdAt: createdByPath.get(realpath(item.path)) ?? null }
+          );
         return {
           ok: result.json.ok !== false,
-          removed: result.json.removed,
-          kept: result.json.kept ?? [],
-          failed: result.json.failed ?? [],
+          removed: enrich(result.json.removed),
+          kept: enrich(result.json.kept),
+          failed: enrich(result.json.failed),
+          legacyDebris: Array.isArray(result.json.legacyDebris) ? result.json.legacyDebris : [],
+          ...(checkMainUnsupported ? { checkMainUnsupported: true } : {}),
         };
       }
       const error = bundledCliError(result, 'durango-code ws prune failed.');
@@ -286,6 +374,37 @@ export const pruneDurangoWorkspaces = ({ keep = [], only = [], dryRun = false, i
  * agent's own `ws rm`, or outside the app. Cheap enough to poll.
  */
 export const missingDurangoWorkspaces = (paths) => paths.filter((workspacePath) => !existsSync(workspacePath));
+
+const mtimeMs = (filePath) => {
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
+
+const workspaceLastUsedMs = (workspacePath, createdAt) => {
+  let gitDir = null;
+  const dotGit = path.join(workspacePath, '.git');
+  try {
+    const content = readFileSync(dotGit, 'utf8');
+    const match = /^gitdir:\s*(.+)$/m.exec(content);
+    if (match) gitDir = path.resolve(workspacePath, match[1].trim());
+  } catch {
+    if (existsSync(dotGit)) gitDir = dotGit;
+  }
+  return Math.max(
+    Date.parse(createdAt ?? '') || 0,
+    mtimeMs(path.join(workspacePath, '.durango', 'change.json')),
+    ...(gitDir
+      ? [
+          mtimeMs(path.join(gitDir, 'index')),
+          mtimeMs(path.join(gitDir, 'HEAD')),
+          mtimeMs(path.join(gitDir, 'logs', 'HEAD')),
+        ]
+      : [])
+  );
+};
 
 const readLocalChange = (workspacePath) => {
   try {
@@ -356,6 +475,8 @@ export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, 
       change.error = shown.json.error ?? null;
     }
   }
+  const lastUsed = exists ? workspaceLastUsedMs(workspacePath, entry?.createdAt) : 0;
+  const staleDays = lastUsed > 0 ? Math.floor((Date.now() - lastUsed) / (24 * 60 * 60 * 1000)) : 0;
   return {
     ok: true,
     exists,
@@ -363,6 +484,8 @@ export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, 
     server,
     change,
     landing: landRuns.has(workspacePath),
+    lastUsedAt: lastUsed > 0 ? new Date(lastUsed).toISOString() : null,
+    staleDays,
   };
 };
 
@@ -497,4 +620,264 @@ export const stopDurangoWorkspaceServer = async ({ path: workspacePath, name, re
 export const stopAllDurangoWorkspaceServers = () => {
   for (const run of serveRuns.values()) run.child.kill('SIGTERM');
   serveRuns.clear();
+};
+
+const dirSizeBytes = async (dirPath) => {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
+  try {
+    const { stdout } = await execFileAsync('du', ['-sk', dirPath], { timeout: 3_000, maxBuffer: 1024 * 1024 });
+    const kb = Number(String(stdout).trim().split(/\s+/)[0]);
+    return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : null;
+  } catch {
+    return null;
+  }
+};
+
+const isRealDirectory = (targetPath) => {
+  try {
+    const stat = lstatSync(targetPath);
+    return !stat.isSymbolicLink() && stat.isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+const knownDebrisRepos = (trustedProjectPaths = []) => {
+  const repos = new Set();
+  const addRepo = (candidate) => {
+    if (typeof candidate !== 'string' || !candidate || !existsSync(candidate)) return;
+    const canonical = realpath(candidate);
+    if (existsSync(path.join(canonical, '.git'))) repos.add(canonical);
+  };
+  for (const entry of readWorkspaceRegistry()) addRepo(entry?.repo);
+  for (const candidate of trustedProjectPaths) addRepo(candidate);
+  return [...repos];
+};
+
+const isUntrackedRiftsDir = async (repoRoot, riftsPath) => {
+  if (!isRealDirectory(riftsPath)) return false;
+  try {
+    // Never treat a git-tracked `.rifts` folder as legacy debris.
+    const tracked = await execFileAsync('git', ['-C', repoRoot, 'ls-files', '--', '.rifts'], { timeout: 10_000 });
+    return tracked.stdout.trim().length === 0;
+  } catch {
+    return false;
+  }
+};
+
+/** Legacy leftovers (`~/.durango/legacy-backup` and untracked `<repo>/.rifts`) surfaced in Settings → Workspaces. */
+export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] } = {}) => {
+  const candidates = [];
+  const home = durangoHome();
+  const legacyBackup = path.join(home, 'legacy-backup');
+  if (isRealDirectory(home) && isRealDirectory(legacyBackup)) {
+    candidates.push({ path: path.join(realpath(home), 'legacy-backup'), kind: 'legacy-backup' });
+  }
+  for (const repo of knownDebrisRepos(trustedProjectPaths)) {
+    const rifts = path.join(repo, '.rifts');
+    if (await isUntrackedRiftsDir(repo, rifts)) {
+      candidates.push({ path: rifts, kind: 'rifts' });
+    }
+  }
+  const items = await Promise.all(
+    candidates.map(async (item) => ({
+      ...item,
+      bytes: await dirSizeBytes(item.path),
+    }))
+  );
+  return { ok: true, items };
+};
+
+/**
+ * Safely deletes a verified legacy debris directory (`~/.durango/legacy-backup`
+ * or an untracked, non-symlink `<trusted-repo>/.rifts` directory). Always derives
+ * trusted repos from main-process state and deletes only the validated canonical path.
+ */
+export const cleanDurangoWorkspaceDebris = async ({ targetPath, trustedProjectPaths = [] } = {}) => {
+  if (typeof targetPath !== 'string' || !targetPath) {
+    return { ok: false, error: 'Missing debris path.' };
+  }
+  const home = durangoHome();
+  let validatedCanonical = null;
+  if (isRealDirectory(home)) {
+    const canonicalLegacy = path.join(realpath(home), 'legacy-backup');
+    if (path.resolve(targetPath) === path.resolve(path.join(home, 'legacy-backup')) || path.resolve(targetPath) === canonicalLegacy) {
+      if (isRealDirectory(canonicalLegacy)) validatedCanonical = canonicalLegacy;
+    }
+  }
+  if (!validatedCanonical) {
+    const resolved = path.resolve(targetPath);
+    if (path.basename(resolved) === '.rifts' && isRealDirectory(resolved)) {
+      const canonicalParent = realpath(path.dirname(resolved));
+      const candidatePath = path.join(canonicalParent, '.rifts');
+      if (knownDebrisRepos(trustedProjectPaths).includes(canonicalParent) && (await isUntrackedRiftsDir(canonicalParent, candidatePath))) {
+        validatedCanonical = candidatePath;
+      }
+    }
+  }
+  if (!validatedCanonical || !isRealDirectory(validatedCanonical)) {
+    return { ok: false, error: 'Path is not a recognized legacy debris directory.' };
+  }
+  try {
+    await fs.rm(validatedCanonical, { recursive: true, force: true });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+};
+
+const OID_PATTERN = /^[0-9a-f]{40,64}$/;
+const MAX_DIFF_CHARS = 48_000;
+
+/** Runs git and collects up to `maxChars` of stdout without hitting maxBuffer; rejects on non-zero exit (unless killed after cap). */
+const runGitBounded = (cwd, args, maxChars = MAX_DIFF_CHARS) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('git', ['-C', cwd, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    let truncated = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        child.kill('SIGKILL');
+        settled = true;
+        reject(new Error('git command timed out'));
+      }
+    }, 15_000);
+    child.stdout.on('data', (chunk) => {
+      if (truncated) return;
+      const text = chunk.toString('utf8');
+      if (stdout.length + text.length > maxChars) {
+        stdout += text.slice(0, Math.max(0, maxChars - stdout.length));
+        truncated = true;
+        child.kill('SIGTERM');
+      } else {
+        stdout += text;
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8');
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      if (truncated || code === 0) resolve({ stdout, truncated });
+      else reject(new Error(stderr.trim() || `git exited with code ${code}`));
+    });
+  });
+
+/**
+ * Cryptographic fingerprint of the workspace's exact contents (HEAD, base,
+ * working tree including unstaged & untracked file bytes via an isolated
+ * scratch git index/object dir, plus staged-only index state) so Discard
+ * detects any edit made after the user reviewed the diff.
+ */
+const workspaceStateFingerprint = async (workspacePath, fallbackBase) => {
+  let scratch = null;
+  try {
+    const local = readLocalChange(workspacePath);
+    const candidateBase = local.baseOid ?? fallbackBase ?? null;
+    const baseRef = typeof candidateBase === 'string' && OID_PATTERN.test(candidateBase) ? candidateBase : 'HEAD';
+    scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-ws-fp-'));
+    const objectsDir = path.join(scratch, 'objects');
+    await fs.mkdir(objectsDir, { recursive: true });
+    const commonDir = path.resolve(
+      workspacePath,
+      (await execFileAsync('git', ['-C', workspacePath, 'rev-parse', '--git-common-dir'], { timeout: 10_000 })).stdout.trim()
+    );
+    const altObjects = path.join(commonDir, 'objects');
+    const scratchEnv = {
+      ...process.env,
+      GIT_INDEX_FILE: path.join(scratch, 'index'),
+      GIT_OBJECT_DIRECTORY: objectsDir,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES
+        ? `${altObjects}${path.delimiter}${process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES}`
+        : altObjects,
+    };
+    await execFileAsync('git', ['-C', workspacePath, 'read-tree', baseRef], { timeout: 10_000, env: scratchEnv });
+    await execFileAsync('git', ['-C', workspacePath, 'add', '-A', '--', '.'], { timeout: 15_000, env: scratchEnv });
+    await execFileAsync('git', ['-C', workspacePath, 'rm', '-rf', '--cached', '--ignore-unmatch', '--', '.durango'], {
+      timeout: 10_000,
+      env: scratchEnv,
+    }).catch(() => {});
+    const [treeOid, head, status, cachedRaw, ignoredCachedRaw] = await Promise.all([
+      execFileAsync('git', ['-C', workspacePath, 'write-tree'], { timeout: 10_000, env: scratchEnv }).then((r) => r.stdout.trim()),
+      execFileAsync('git', ['-C', workspacePath, 'rev-parse', 'HEAD'], { timeout: 10_000 }).then((r) => r.stdout.trim()),
+      execFileAsync('git', ['-C', workspacePath, 'status', '--porcelain', '-z', '--untracked-files=all'], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }).then((r) => r.stdout),
+      execFileAsync('git', ['-C', workspacePath, 'diff', '--cached', '--raw', '--no-ext-diff', baseRef, '--'], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }).then((r) => r.stdout),
+      execFileAsync('git', ['-C', workspacePath, 'ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }).then((r) => r.stdout),
+    ]);
+    const hash = createHash('sha256').update(`${head}\0${baseRef}\0${treeOid}\0${status}\0${cachedRaw}`);
+    // Scratch `git add -A` skips gitignored files, so hash on-disk bytes of any force-added ignored paths too.
+    for (const rel of ignoredCachedRaw.split('\0').filter(Boolean).sort()) {
+      hash.update(`\0ignored:${rel}\0`);
+      const full = path.join(workspacePath, rel);
+      try {
+        const stat = lstatSync(full);
+        if (stat.isSymbolicLink()) hash.update(`link:${await fs.readlink(full)}`);
+        else if (stat.isFile()) hash.update(await fs.readFile(full));
+        else hash.update(`mode:${stat.mode}`);
+      } catch {
+        hash.update('missing');
+      }
+    }
+    return hash.digest('hex');
+  } catch {
+    return null;
+  } finally {
+    if (scratch) await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+};
+
+/**
+ * Returns a bounded status + diff preview for a registered workspace so the
+ * user can inspect stale unlanded edits before discarding them. Propagates real
+ * git errors rather than pretending the workspace is clean.
+ */
+export const diffDurangoWorkspace = async ({ path: workspacePath } = {}) => {
+  if (typeof workspacePath !== 'string' || !workspacePath) {
+    return { ok: false, error: 'Missing workspace path.' };
+  }
+  const canonical = realpath(workspacePath);
+  const entry = readWorkspaceRegistry().find(
+    (candidate) =>
+      typeof candidate?.path === 'string' &&
+      candidate.path &&
+      (candidate.path === workspacePath || realpath(candidate.path) === canonical)
+  );
+  if (!entry) {
+    return { ok: false, error: 'Workspace is not in the Durango workspace registry.' };
+  }
+  if (!existsSync(entry.path)) {
+    return { ok: false, error: 'Workspace directory is missing.' };
+  }
+  const local = readLocalChange(entry.path);
+  const candidateBase = local.baseOid ?? entry.baseOid ?? null;
+  const baseRef = typeof candidateBase === 'string' && OID_PATTERN.test(candidateBase) ? candidateBase : 'HEAD';
+  try {
+    const [statusRes, statRes, diffRes, fingerprint] = await Promise.all([
+      runGitBounded(entry.path, ['status', '--short', '--untracked-files=normal'], 16_000),
+      runGitBounded(entry.path, ['diff', '--stat', '--no-ext-diff', baseRef, '--'], 16_000),
+      runGitBounded(entry.path, ['diff', '--no-ext-diff', baseRef, '--'], MAX_DIFF_CHARS),
+      workspaceStateFingerprint(entry.path, entry.baseOid),
+    ]);
+    return {
+      ok: true,
+      status: statusRes.stdout.trim(),
+      stat: statRes.stdout.trim(),
+      diff: diffRes.truncated ? `${diffRes.stdout}\n… (diff truncated)` : diffRes.stdout,
+      truncated: statusRes.truncated || statRes.truncated || diffRes.truncated,
+      fingerprint,
+    };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
 };

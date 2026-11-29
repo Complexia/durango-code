@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { externalWebUrl } from './linked-navigation.js';
+import { MCP_APP_CLIENT_CAPABILITIES, registerMcpAppTools } from './mcp-apps.js';
 import { shellPathSyncPromise } from './shell-env.js';
 
 // ---------------------------------------------------------------------------
@@ -744,7 +745,10 @@ export const readOrionMcpRegistryForMatching = async () => {
 // credentials Orion will hand to agents.
 const listServerTools = async (server, { headers = {}, env = {}, signal } = {}) => {
   signal?.throwIfAborted();
-  const client = new Client({ name: 'Durango Code', version: app.getVersion() });
+  const client = new Client(
+    { name: 'Durango Code', version: app.getVersion() },
+    { capabilities: MCP_APP_CLIENT_CAPABILITIES }
+  );
   const connectAndList = async (transport) => {
     await client.connect(transport);
     signal?.throwIfAborted();
@@ -755,6 +759,7 @@ const listServerTools = async (server, { headers = {}, env = {}, signal } = {}) 
       tools.push(...(page.tools ?? []));
       cursor = page.nextCursor;
     } while (cursor && tools.length < 500);
+    if (server.nickname) registerMcpAppTools(server.nickname, tools, { serverId: server.id });
     return tools;
   };
   try {
@@ -1128,6 +1133,52 @@ export const resolveOrionMcpsForRun = async (attachedIds = [], { signal } = {}) 
     );
   }
   return { servers: resolved, needsSignIn };
+};
+
+/**
+ * Resolve one saved Orion MCP server's live connection (by id or nickname) so
+ * the main process can fetch a SEP-1865 `ui://` resource from it. Secrets stay
+ * strictly in the main process.
+ */
+export const resolveOrionMcpServerConnection = async ({ serverId, serverName, attachedServerIds = [], signal } = {}) => {
+  const attached = new Set(Array.isArray(attachedServerIds) ? attachedServerIds : []);
+  const servers = await readOrionMcpRegistry();
+  const match = servers.find(
+    (entry) =>
+      (entry.enabled || attached.has(entry.id)) &&
+      ((typeof serverId === 'string' && serverId && entry.id === serverId) ||
+        (typeof serverName === 'string' && serverName && entry.nickname === serverName))
+  );
+  if (!match) return { ok: false, notFound: true };
+  const credentials = await readCredentials();
+  const entry = credentials[match.id] ?? {};
+  const server = withPrivateConnection(match, entry);
+  let headers = serverHeaders(entry);
+  if (server.auth === 'oauth') {
+    const { token, needsSignIn } = await waitForRunRefresh(accessTokenForRun(server), signal);
+    if (needsSignIn || !token) {
+      return {
+        ok: false,
+        error: `Sign in to @${server.nickname} in Settings → Skills & MCPs to load this MCP App.`,
+      };
+    }
+    headers = withMcpBearerToken(headers, token);
+  }
+  return {
+    ok: true,
+    server:
+      server.transport === 'http'
+        ? { id: server.id, name: server.nickname, transport: 'http', url: server.url, headers }
+        : {
+            id: server.id,
+            name: server.nickname,
+            transport: 'stdio',
+            command: server.command,
+            args: serverArgs(entry),
+            env: serverEnv(entry),
+            ...(server.cwd ? { cwd: server.cwd } : {}),
+          },
+  };
 };
 
 // --- Provider config shapes --------------------------------------------------------

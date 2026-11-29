@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { killAgentChild } from './run-registry.js';
+import { killAgentChild, trackAgentShutdown } from './run-registry.js';
 import { loginShell, shellQuote } from './shell-env.js';
+import { ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS, closeAntigravitySession } from './antigravity-protocol.js';
 
 // Persistent per-thread `agy acp` process pool.
 //
@@ -32,11 +33,15 @@ const signatureFor = ({ cwd, accessMode, commandArgs, mcpKey, envKey }) =>
 export const createAntigravitySessionManager = ({
   spawnProcess = defaultSpawnProcess,
   terminateProcess = killAgentChild,
+  trackShutdown = trackAgentShutdown,
   idleTimeoutMs = ANTIGRAVITY_SESSION_IDLE_MS,
   maxIdleSessions = MAX_IDLE_ANTIGRAVITY_SESSIONS,
+  sessionCloseTimeoutMs = ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS,
 } = {}) => {
   /** @type {Map<string, any>} */
   const sessions = new Map();
+  /** @type {Set<Promise<void>>} */
+  const pendingDestroys = new Set();
   let shuttingDown = false;
 
   const clearIdleTimer = (entry) => {
@@ -51,22 +56,53 @@ export const createAntigravitySessionManager = ({
     entry.exitFallbackTimer = null;
   };
 
-  const destroyEntry = async (entry) => {
-    if (!entry || entry.destroyed) return;
+  const destroyEntry = (entry, { notifyClose = false, code = 1, signal = 'SIGTERM' } = {}) => {
+    if (!entry) return Promise.resolve();
+    if (entry.destroyPromise) return entry.destroyPromise;
+    if (entry.destroyed) return Promise.resolve();
+    const aliveBeforeDestroy = isAlive(entry);
+    const closeHandler = notifyClose ? entry.onClose : null;
+    entry.onMessage = null;
+    entry.onStderr = null;
+    entry.onClose = null;
+    entry.busy = false;
     entry.destroyed = true;
     clearIdleTimer(entry);
     clearExitTimer(entry);
     if (sessions.get(entry.threadId) === entry) {
       sessions.delete(entry.threadId);
     }
-    const mcp = entry.orionMcp;
-    entry.orionMcp = null;
-    try {
-      mcp?.release?.();
-    } catch {}
-    if (entry.child) {
-      await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
+    const op = (async () => {
+      if (aliveBeforeDestroy && entry.sessionId) {
+        await closeAntigravitySession({
+          child: entry.child,
+          sessionId: entry.sessionId,
+          requestId: entry.nextRequestId++,
+          timeoutMs: sessionCloseTimeoutMs,
+        });
+      }
+      const mcp = entry.orionMcp;
+      entry.orionMcp = null;
+      try {
+        mcp?.release?.();
+      } catch {}
+      if (entry.child) {
+        await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
+      }
+      if (closeHandler) {
+        try {
+          closeHandler(code, signal);
+        } catch {}
+      }
+    })().finally(() => {
+      pendingDestroys.delete(op);
+    });
+    entry.destroyPromise = op;
+    pendingDestroys.add(op);
+    if (typeof trackShutdown === 'function') {
+      trackShutdown(op);
     }
+    return op;
   };
 
   const evictOverflowIdleSessions = () => {
@@ -178,7 +214,9 @@ export const createAntigravitySessionManager = ({
       child,
       orionMcp,
       busy: true,
+      retireOnRelease: false,
       destroyed: false,
+      recycleOnRelease: false,
       idleTimer: null,
       idleSince: 0,
       exitFallbackTimer: null,
@@ -299,6 +337,8 @@ export const createAntigravitySessionManager = ({
         const canKeep =
           keepAlive &&
           !shuttingDown &&
+          !entry.retireOnRelease &&
+          !entry.recycleOnRelease &&
           entry.threadId &&
           sessions.get(entry.threadId) === entry &&
           isAlive(entry) &&
@@ -316,15 +356,61 @@ export const createAntigravitySessionManager = ({
   const disposeThread = async (threadId) => {
     const entry = sessions.get(threadId);
     if (!entry) return false;
-    await destroyEntry(entry);
+    await destroyEntry(entry, { notifyClose: entry.busy });
     return true;
   };
 
-  const shutdown = async () => {
-    shuttingDown = true;
+  /**
+   * Recycle all idle warm `agy acp` processes immediately (and mark any
+   * currently busy ones to recycle once their active turn finishes) so
+   * changes to user skills take effect on the very next turn.
+   */
+  const recycleIdleSessions = async () => {
+    const idleEntries = [];
+    for (const entry of sessions.values()) {
+      if (entry.destroyed) continue;
+      if (entry.busy) {
+        entry.recycleOnRelease = true;
+      } else {
+        idleEntries.push(entry);
+      }
+    }
+    if (idleEntries.length === 0) return 0;
+    await Promise.all(idleEntries.map((entry) => destroyEntry(entry)));
+    return idleEntries.length;
+  };
+
+  // Recycles idle warm sessions immediately. Busy sessions are retired on
+  // release by default (so in-flight turns finish cleanly without hanging), or
+  // terminated immediately with their close callback fired once when
+  // `terminateBusy: true` (explicit logout / app shutdown).
+  const disposeAll = async ({ terminateBusy = false } = {}) => {
     const all = [...sessions.values()];
     sessions.clear();
-    await Promise.all(all.map((entry) => destroyEntry(entry)));
+    const toDestroy = [];
+    for (const entry of all) {
+      if (entry.busy && !terminateBusy) {
+        entry.retireOnRelease = true;
+      } else {
+        toDestroy.push(destroyEntry(entry, { notifyClose: entry.busy }));
+      }
+    }
+    await Promise.all(toDestroy);
+  };
+
+  const shutdown = () => {
+    shuttingDown = true;
+    void disposeAll({ terminateBusy: true });
+    if (!pendingDestroys.size) return Promise.resolve();
+    const drain = (async () => {
+      while (pendingDestroys.size > 0) {
+        await Promise.all([...pendingDestroys]);
+      }
+    })();
+    if (typeof trackShutdown === 'function') {
+      trackShutdown(drain);
+    }
+    return drain;
   };
 
   const snapshot = () => ({
@@ -340,6 +426,8 @@ export const createAntigravitySessionManager = ({
   return {
     acquire,
     disposeThread,
+    disposeAll,
+    recycleIdleSessions,
     shutdown,
     snapshot,
   };

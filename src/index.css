@@ -3073,6 +3073,10 @@ body {
   color: var(--text-primary);
 }
 
+.thread-import-badge.antigravity {
+  color: var(--usage-antigravity, #4285f4);
+}
+
 .thread-import-badge svg {
   display: block;
 }
@@ -4181,6 +4185,12 @@ body {
   box-shadow: -3px 0 0 var(--bg-base);
 }
 
+.session-import-logo.antigravity {
+  color: var(--usage-antigravity, #4285f4);
+  margin-left: -12px;
+  box-shadow: -3px 0 0 var(--bg-base);
+}
+
 .session-import-dots {
   color: var(--text-muted);
 }
@@ -4555,6 +4565,26 @@ body {
   text-decoration-color: rgb(255 255 255 / 25%);
 }
 
+.agent-plan-entry.skipped .agent-plan-marker {
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+.agent-plan-entry.skipped .agent-plan-content {
+  color: var(--text-muted);
+  opacity: 0.78;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
+
+.agent-plan-entry.failed .agent-plan-marker {
+  color: var(--danger);
+}
+
+.agent-plan-entry.failed .agent-plan-content {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
 .agent-plan-entry.in_progress .agent-plan-content {
   color: var(--text-primary);
 }
@@ -4912,6 +4942,18 @@ body {
   letter-spacing: 0.02em;
 }
 
+.tasks-float-count {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--text-muted);
+}
+
+.tasks-float-count.failed {
+  color: var(--danger);
+}
+
 .tasks-float-state.done {
   display: inline-flex;
   align-items: center;
@@ -4929,7 +4971,8 @@ body {
   color: var(--text-muted);
 }
 
-.tasks-float-card.failed .tasks-float-state.ended {
+.tasks-float-card.failed .tasks-float-state.ended,
+.tasks-float-state.ended.failed {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--danger);
 }
@@ -5022,6 +5065,10 @@ body {
   color: var(--text-secondary);
 }
 
+.tasks-float-current.failed .tasks-float-current-text {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
 .tasks-float-current-label {
   flex-shrink: 0;
   font-size: 10px;
@@ -5029,6 +5076,10 @@ body {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-muted);
+}
+
+.tasks-float-current-label.failed {
+  color: var(--danger);
 }
 
 .tasks-float-card.ended .tasks-float-meter-fill {
@@ -6332,6 +6383,16 @@ html.theme-light .setting-row .release-notes-list {
   overflow: hidden;
 }
 
+.model-picker-hint {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 /* Claude tab: floating Claude Code CLI entry — glass pill, top-right so the
    model rows stay unobstructed. Sits over the search strip only. */
 .model-cli-overlay {
@@ -6689,6 +6750,22 @@ html.theme-light .setting-row .release-notes-list {
   box-shadow: var(--shadow-lg);
   z-index: 110;
   animation: popover-in 220ms var(--ease-out) both;
+}
+
+.codex-settings-hint {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.composer-menu-panel .codex-settings-hint {
+  margin-bottom: 8px;
+  font-size: 11px;
 }
 
 .codex-settings-section {
@@ -8499,6 +8576,26 @@ html.theme-light .setting-row .release-notes-list {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.skills-provider-badge {
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 4%);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.skills-row.inactive .skills-provider-badge {
+  color: var(--text-muted);
+  opacity: 0.7;
 }
 
 /* The name doubles as the "edit this skill" affordance, so it is a button

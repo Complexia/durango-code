@@ -75,23 +75,28 @@ import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { spawnCodexServerProcess } from './main/codex-server-process.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
-import { commandForModel } from './main/command-for-model.js';
+import { antigravityEnvForOptions, commandForModel, validateAntigravityProviderOptions } from './main/command-for-model.js';
 import { durangoAgentEnv } from './main/durango-agent-env.js';
 import { validateAgentWorkspace } from './main/agent-run-preflight.js';
 import { captureGitChangeSnapshot, commandSucceeds, commitMessageForEntries, getCurrentGitBranch, getDetachedGitHead, getGitRoot, getGitStateForPath, getGitStatusMap, invalidateTreeGitStatusCache, readGitStatusEntries, summarizeChangedFiles, validateNewBranchName } from './main/git-utils.js';
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from './main/fx-driver.js';
 import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } from './main/fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
-import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
+import { antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
-import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
+import { clearCachedAntigravityAcpInfo, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
+import {
+  createAntigravityCleanupController,
+  listAntigravityConversations,
+  sweepOrphanAntigravityTempSessions,
+} from './main/antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from './main/antigravity-skills.js';
 import { createReasoningStream } from './main/reasoning-stream.js';
 import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiStatsFromSessionDisk, watchKimiSubagentSpawns } from './main/kimi-driver.js';
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
 import { subagentReportsMessage } from './main/background-subagents.js';
-import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
+import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromBridgeSession, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from './main/thread-reader-routing.js';
 import { DurangoError, accountKeyOf, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createBoardTasks, durangoTasksEnabled } from './main/board-tasks.js';
@@ -138,6 +143,7 @@ import {
   antigravityReasoningEffortForModel,
   antigravityWireModelId,
   clampReasoningEffort,
+  clearDiscoveredProviderModels,
   codexReasoningEffortForModel,
   getAgentModels,
   invalidateAgentModelsCache,
@@ -147,7 +153,7 @@ import {
   resolveLegacyAntigravityModelId,
 } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getNoProjectDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
-import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { checkCommandAvailable, execFileAsync, loginShell, runShellCommand, shellPathSyncPromise, shellQuote, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
@@ -155,9 +161,10 @@ import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvi
 import { syncOrchestrationInstructionFiles } from './main/orchestration-files.js';
 import { deleteSkill, ensureBundledSkills, importSkills, listSkills, openSkillsFolder, revealSkill, setSkillEnabled } from './main/skills.js';
 import { listMcps, readMcpRuntimeConfig, setMcpEnabled } from './main/mcps.js';
-import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
+import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
 import { createAccountConnectors } from './main/account-connectors.js';
-import { listProviderMcps, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
+import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
+import { issueMcpAppResourceHandle, readMcpAppResource } from './main/mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from './main/session-fork.js';
 import { addAgentEventListener, emitAgentEvent, sendToAllWindows } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
@@ -260,9 +267,12 @@ import { cliSupportsClone, createSourceCheckout } from './main/source-checkout.j
 import { installGitCredentialHelper } from './main/git-credential-helper.js';
 import { disposeSnapShot, registerSnapShotIpc, startSnapShot } from './main/snapshot.js';
 import {
+  cleanDurangoWorkspaceDebris,
   createDurangoWorkspace,
+  diffDurangoWorkspace,
   durangoWorkspaceStatus,
   findDurangoWorkspace,
+  inspectDurangoWorkspaceDebris,
   inspectDurangoWorkspaceProject,
   landDurangoChange,
   landDurangoWorkspace,
@@ -1509,15 +1519,21 @@ app.whenReady().then(async () => {
   // Seed the model catalog from the last discovery so the first picker render
   // and first turn never wait on provider CLIs, then revalidate it in the
   // background; windows refetch whenever a refresh changes the list.
+  setAntigravityClientVersion(app.getVersion?.());
   onAgentModelsChanged(() => sendToAllWindows('agent:modelsChanged'));
   void configureAgentModelsCache(path.join(app.getPath('userData'), 'agent-models-cache.json')).then(() =>
     getAgentModels().catch(() => {})
   );
   // A sign-in changed in a terminal (another account, or signed out) shows up
-  // when the user comes back to the window: refresh that provider's models
-  // and status as if it had signed in here (providers:authenticated).
-  const providerSignInWatch = createProviderSignInWatch({
+  // when the user comes back to the window or edits a watched auth/config file:
+  // refresh that provider's models, plan tier and status as if it had signed in here.
+  providerSignInWatch = createProviderSignInWatch({
     onChange: (providerIds) => {
+      if (providerIds.includes('antigravity')) {
+        clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        clearDiscoveredProviderModels('antigravity');
+        void antigravitySessionManager.disposeAll();
+      }
       invalidateAgentModelsCache();
       clearProviderUsageLimitsCache(providerIds);
       getAgentModels({ fresh: true }).catch(() => {});
@@ -1525,8 +1541,9 @@ app.whenReady().then(async () => {
     },
   });
   void providerSignInWatch.check();
+  providerSignInWatch.start();
   app.on('browser-window-focus', () => {
-    void providerSignInWatch.check();
+    void providerSignInWatch?.check();
   });
 
   // Workspace sync (opt-in, off by default).
@@ -1911,9 +1928,15 @@ const reapActiveAgentRuns = () => {
     } else {
       const driver = codexSteerableRunDrivers.get(runId);
       codexSteerableRunDrivers.delete(runId);
+      const agyDriver = antigravityRunDrivers.get(runId);
+      antigravityRunDrivers.delete(runId);
       shutdowns.push(
         (async () => {
           await driver?.dispose?.();
+          if (agyDriver) {
+            await agyDriver.closeSession?.().catch(() => {});
+            agyDriver.dispose?.();
+          }
           await killAgentChild(run.child);
         })()
       );
@@ -1954,11 +1977,15 @@ app.on('window-all-closed', () => {
   }
 });
 
+let providerSignInWatch = null;
+
 // Persistent claude sessions outlive individual turns; kill their CLI
 // processes (and any background subagents inside them) when Orion exits.
 const disposeForQuit = (reason = 'quit') => {
   appShutdownRequested = true;
   appShutdownReason ??= reason;
+  providerSignInWatch?.close?.();
+  providerSignInWatch = null;
   disposeAllClaudeSdkSessions();
   disposeAllTerminalSessions();
   disposeAllCodexGoalOps();
@@ -1969,7 +1996,7 @@ const disposeForQuit = (reason = 'quit') => {
   // Idempotent and bounded; waitForPendingQuitWork awaits the same promise.
   void shutdownDevices();
   reapActiveAgentRuns();
-  void antigravitySessionManager.shutdown();
+  trackAgentShutdown(antigravitySessionManager.shutdown());
   void closeMcpBridge();
   if (!codexAppServerShutdownPromise) {
     // Goal runs must record their pause through the shared server before it
@@ -2324,7 +2351,13 @@ ipcMain.handle('storage:loadThreadsBatch', async (_event, input) => {
 // so no single response carries the whole history.
 ipcMain.handle('sessionImport:scan', async (_event, input) => {
   try {
-    return { ok: true, ...(await scanImportableSessions({ excludeSessionIds: input?.excludeSessionIds })) };
+    return {
+      ok: true,
+      ...(await scanImportableSessions({
+        excludeSessionIds: input?.excludeSessionIds,
+        clientVersion: app.getVersion?.() ?? '0.0.0',
+      })),
+    };
   } catch (error) {
     console.error('sessionImport:scan error', error);
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -3419,10 +3452,16 @@ ipcMain.handle('durangoWorkspace:remove', async (_event, input) => {
     return { ok: false, error: 'Missing workspace name.' };
   }
   try {
-    if (isPathInput(input?.path)) {
-      await stopDurangoWorkspaceServer({ path: input.path, name: input.name, repo: input.repo });
-    }
-    return await removeDurangoWorkspace({ name: input.name, repo: input.repo, force: input.force === true });
+    return await removeDurangoWorkspace({
+      name: input.name,
+      repo: input.repo,
+      path: isPathInput(input?.path) ? input.path : undefined,
+      force: input.force === true,
+      stopServer: isPathInput(input?.path),
+      expectedPath: isPathInput(input?.expectedPath) ? input.expectedPath : undefined,
+      expectedCreatedAt: typeof input?.expectedCreatedAt === 'string' ? input.expectedCreatedAt : undefined,
+      expectedFingerprint: typeof input?.expectedFingerprint === 'string' ? input.expectedFingerprint : undefined,
+    });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -3451,7 +3490,44 @@ ipcMain.handle('durangoWorkspace:prune', async (_event, input) => {
       only: paths(input?.only),
       dryRun: input?.dryRun === true,
       idleDays: typeof input?.idleDays === 'number' ? input.idleDays : undefined,
+      checkMain: input?.checkMain === true,
     });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+const trustedDurangoProjectPaths = async () => {
+  const persisted = await readPersistedStoreState().catch(() => null);
+  return Array.isArray(persisted?.projects)
+    ? persisted.projects.map((project) => project?.path).filter(isPathInput).slice(0, 500)
+    : [];
+};
+
+ipcMain.handle('durangoWorkspace:debris', async () => {
+  try {
+    return await inspectDurangoWorkspaceDebris({ trustedProjectPaths: await trustedDurangoProjectPaths() });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:cleanDebris', async (_event, input) => {
+  if (!isPathInput(input?.targetPath)) return { ok: false, error: 'Missing debris path.' };
+  try {
+    return await cleanDurangoWorkspaceDebris({
+      targetPath: input.targetPath,
+      trustedProjectPaths: await trustedDurangoProjectPaths(),
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:diff', async (_event, input) => {
+  if (!isPathInput(input?.path)) return { ok: false, error: 'Missing workspace path.' };
+  try {
+    return await diffDurangoWorkspace({ path: input.path });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -6075,17 +6151,62 @@ ipcMain.handle('agent:readThreadsForMention', async (_event, input) => {
 });
 
 const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
+const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
+// Monotonic counter incremented on every skill mutation so retiring `agy acp`
+// turns or overlapping discovery promises cannot overwrite newer slash commands.
+let antigravitySkillsGeneration = 0;
 const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
   { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
   { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
   { name: 'plan', description: 'Plan carefully before executing', argumentHint: '' },
 ];
 
+const refreshAntigravityAfterSkillChange = async () => {
+  const generation = ++antigravitySkillsGeneration;
+  const projectPaths = new Set([
+    ...antigravityKnownSlashCommandProjects,
+    ...antigravityLiveSlashCommandsByProject.keys(),
+  ]);
+  // Live ACP command snapshots came from pre-mutation `agy acp` processes;
+  // drop them so removed/disabled skills don't linger in the slash menu.
+  antigravityLiveSlashCommandsByProject.clear();
+
+  await antigravitySessionManager.recycleIdleSessions().catch(() => {});
+
+  const windows = BrowserWindow.getAllWindows().filter(
+    (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
+  );
+  if (windows.length === 0 || projectPaths.size === 0) return;
+
+  await Promise.all(
+    [...projectPaths].map(async (projectPath) => {
+      const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+      if (generation !== antigravitySkillsGeneration) return;
+      const commands = mergeAntigravitySlashCommands(ANTIGRAVITY_FALLBACK_SLASH_COMMANDS, skills);
+      for (const win of windows) {
+        if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+        win.webContents.send('agent:slashCommands', {
+          projectPath,
+          providerId: 'antigravity',
+          commands,
+        });
+      }
+    })
+  );
+};
+
 ipcMain.handle('agent:listSlashCommands', async (event, input) => {
   const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
   if (input?.providerId === 'antigravity') {
-    const live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
-    const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    if (projectPath) antigravityKnownSlashCommandProjects.add(projectPath);
+    let generation = antigravitySkillsGeneration;
+    let live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
+    let skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    if (generation !== antigravitySkillsGeneration) {
+      generation = antigravitySkillsGeneration;
+      live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
+      skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    }
     const base = live.length > 0 ? live : ANTIGRAVITY_FALLBACK_SLASH_COMMANDS;
     const commands = mergeAntigravitySlashCommands(base, skills);
     return {
@@ -6340,8 +6461,10 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
   }
 });
 
-ipcMain.handle('providers:authenticate', async (event, providerId) => {
-  const { result, completion } = await authenticateProviderTool(providerId);
+ipcMain.handle('providers:authenticate', async (event, input) => {
+  const providerId = typeof input === 'string' ? input : input?.providerId;
+  const methodId = typeof input === 'object' && input && typeof input.methodId === 'string' ? input.methodId : undefined;
+  const { result, completion } = await authenticateProviderTool(providerId, { methodId });
   // Antigravity's sign-in waits for a code the user pastes from the page
   // this link lands on (submitAuthCode below).
   const safeAuthUrl = result?.url ? externalWebUrl(result.url) : null;
@@ -6353,7 +6476,9 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
       ? { ...result, url: safeAuthUrl ?? undefined }
       : result;
   if (result?.ok) {
-    invalidateAgentModelsCache();
+    if (!result.codeRequired) {
+      invalidateAgentModelsCache();
+    }
     const sender = event.sender;
     const generation = (providerAuthenticationGenerations.get(providerId) ?? 0) + 1;
     providerAuthenticationGenerations.set(providerId, generation);
@@ -6361,6 +6486,11 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
       if (providerAuthenticationGenerations.get(providerId) !== generation) return;
       providerAuthenticationGenerations.delete(providerId);
       if (!authenticated) return;
+      if (providerId === 'antigravity') {
+        clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        clearDiscoveredProviderModels('antigravity');
+        void antigravitySessionManager.disposeAll();
+      }
       invalidateAgentModelsCache();
       if (!sender.isDestroyed()) {
         sender.send('providers:authenticated', { providerId });
@@ -6373,13 +6503,41 @@ ipcMain.handle('providers:authenticate', async (event, providerId) => {
 ipcMain.handle('providers:submitAuthCode', async (_event, input) => {
   if (input?.providerId !== 'antigravity') return { ok: false, error: 'This provider takes no sign-in code.' };
   const result = await submitAntigravityLoginCode(input?.code);
-  if (result.ok) invalidateAgentModelsCache();
+  if (result.ok) {
+    clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+    clearDiscoveredProviderModels('antigravity');
+    void antigravitySessionManager.disposeAll();
+    invalidateAgentModelsCache();
+  }
   return result;
 });
 
 ipcMain.handle('providers:cancelAuth', (_event, providerId) =>
   providerId === 'antigravity' ? cancelAntigravityLogin() : { ok: true }
 );
+
+ipcMain.handle('providers:logout', async (_event, providerId) => {
+  const result = await logoutProviderTool(providerId);
+  if (result.ok && providerId === 'antigravity') {
+    clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+    clearDiscoveredProviderModels('antigravity');
+    void antigravitySessionManager.disposeAll({ terminateBusy: true });
+    invalidateAgentModelsCache();
+    getAgentModels({ fresh: true }).catch(() => {});
+    sendToAllWindows('providers:authenticated', { providerId: 'antigravity' });
+  }
+  return result;
+});
+
+ipcMain.handle('providers:getAntigravityInfo', async (_event, input) => {
+  const force = input?.force === true;
+  const info = await getAntigravityProviderInfo({ force });
+  if (force && info.tierChanged) {
+    invalidateAgentModelsCache();
+    getAgentModels({ fresh: true }).catch(() => {});
+  }
+  return info;
+});
 
 // fx connections (Settings → Providers → fx): subscription logins run fx's
 // own browser sign-in, detached like other provider logins.
@@ -7543,6 +7701,14 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       return { ok: false, error: `Unknown model: ${input.modelId}` };
     }
 
+    if (model.providerId === 'antigravity') {
+      const checkedOptions = validateAntigravityProviderOptions(input.providerOptions);
+      if (!checkedOptions.ok) {
+        return { ok: false, error: checkedOptions.error };
+      }
+      input = { ...input, providerOptions: checkedOptions.normalized };
+    }
+
     // Safety net: the renderer resolves the Orion pseudo-model to its
     // configured main-driver model before ever calling runTurn.
     if (model.providerId === 'orion' || input.modelId === 'orion:orchestrator') {
@@ -7779,7 +7945,11 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               model.providerId === 'codex'
                 ? await codexMcpServers()
                 : [...orionMcps.servers, ...accountMcps],
+            attachedServerIds: Array.isArray(input.mcpServerIds) ? input.mcpServerIds : [],
           });
+    const antigravityEnv =
+      model.providerId === 'antigravity' ? antigravityEnvForOptions(runtimeInput.providerOptions) : {};
+    const turnSkillsGeneration = antigravitySkillsGeneration;
     let antigravityLease = usePersistentAntigravity
       ? await antigravitySessionManager.acquire({
           threadId: input.threadId,
@@ -7794,11 +7964,15 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             ...process.env,
             FORCE_COLOR: '0',
             NO_COLOR: '1',
+            ...antigravityEnv,
             ...runAgentEnv,
           }),
-          // A warm process keeps its environment: a new model needs a new one
-          // so DURANGO_MODEL stays right.
-          envKey: runAgentEnv.DURANGO_MODEL ?? '',
+          // A warm process keeps its environment: a new model or auto-compact
+          // override needs a new one so the env stays right.
+          envKey: JSON.stringify([
+            runAgentEnv.DURANGO_MODEL ?? '',
+            antigravityEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '',
+          ]),
           mcpKey: JSON.stringify({
             servers: [...orionMcps.servers, ...accountMcps],
             projectId: typeof input.projectId === 'string' ? input.projectId : null,
@@ -7816,6 +7990,9 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             }),
         })
       : null;
+    if (antigravityLease && !antigravityLease.reused) {
+      antigravityLease.entry.skillsGeneration = turnSkillsGeneration;
+    }
     const releaseRunStartupResources = async () => {
       if (antigravityLease) {
         const lease = antigravityLease;
@@ -7934,6 +8111,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             ...(openCodeConfig ? { OPENCODE_CONFIG_CONTENT: openCodeConfig } : {}),
             ...(museConfigRoot ? { XDG_CONFIG_HOME: museConfigRoot } : {}),
             ...(fxLaunch ? fxLaunch.env : {}),
+            ...antigravityEnv,
             // A per-run process; the shared Codex app-server gets these as
             // per-thread config instead (codexAgentEnvConfig).
             ...(useCodexAppServer ? {} : runAgentEnv),
@@ -8169,6 +8347,9 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       // A Codex recovery may have rolled back the failed user turn while its
       // compaction is still active. Let the driver restore that prompt before
       // closing its app-server transport.
+      if (model.providerId === 'antigravity' && !persistentAntigravity) {
+        await acpDriver?.closeSession?.().catch(() => {});
+      }
       await acpDriver?.dispose?.();
       // Persistent Antigravity sessions stay warm across clean turns and own
       // their MCP bridge lease; error/stop/broken turns tear the process down.
@@ -8264,7 +8445,32 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     });
     const finishReasoningActivity = () => reasoningStream.finishStep();
 
-    const emitActivity = (activity) => {
+    const boundMcpAppHandles = new Map(); // `${key}:${serverName}:${resourceUri}` -> handle
+    const emitActivity = (rawActivity) => {
+      let activity = rawActivity;
+      if (activity?.mcpApp && !activity.mcpApp.resourceHandle) {
+        const cacheKey = activity.key
+          ? `${activity.key}:${activity.mcpApp.serverName}:${activity.mcpApp.resourceUri}`
+          : null;
+        let handle = cacheKey ? boundMcpAppHandles.get(cacheKey) : null;
+        if (!handle) {
+          handle = issueMcpAppResourceHandle({
+            runId,
+            threadId: input.threadId,
+            providerId: model.providerId,
+            serverName: activity.mcpApp.serverName,
+            serverId: activity.mcpApp.serverId,
+            resourceUri: activity.mcpApp.resourceUri,
+            projectPath: input.projectPath,
+            bridgeToken: orionMcp?.token ?? null,
+            attachedServerIds: input.mcpServerIds,
+          });
+          if (handle && cacheKey) boundMcpAppHandles.set(cacheKey, handle);
+        }
+        if (handle) {
+          activity = { ...activity, mcpApp: { ...activity.mcpApp, resourceHandle: handle } };
+        }
+      }
       const isNewStep =
         activity.type !== 'thought' &&
         activity.type !== 'plan' &&
@@ -8385,7 +8591,10 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               : '';
         fatalError = text || null;
         fatalMeta = meta && typeof meta === 'object' ? meta : null;
-        if (!persistentAntigravity) killAgentChild(child);
+        // Non-persistent Antigravity runs send bounded `session/close` inside
+        // finalizeRun before killing the child so `--process-per-session` workers
+        // exit cleanly.
+        if (!persistentAntigravity && model.providerId !== 'antigravity') killAgentChild(child);
         finalizeRun(1);
       },
     };
@@ -8396,8 +8605,11 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     const finishDriverRun = () => {
       turnCompleted = true;
       if (!terminalEventTimer && !finalized) {
-        terminalEventTimer = setTimeout(() => {
+        terminalEventTimer = setTimeout(async () => {
           terminalEventTimer = null;
+          if (model.providerId === 'antigravity' && !persistentAntigravity) {
+            await acpDriver?.closeSession?.().catch(() => {});
+          }
           if (!persistentAntigravity) killAgentChild(child);
           finalizeRun(0);
         }, 400);
@@ -8444,6 +8656,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             attachments: input.attachments,
             resumeSessionId,
             accessMode: input.accessMode || 'full-access',
+            extraWorkspaceDirs: antigravityExtraDirsFromArgs(args),
             mcpServers: orionAcpMcpServers(orionMcp),
             httpMcpServers: orionAcpHttpMcpServers(orionMcp),
             threadId: input.threadId,
@@ -8477,12 +8690,33 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
                   providerId: 'antigravity',
                 });
               },
+              onSessionTitle: (title) => {
+                const cleaned = titleFromResponseText(title);
+                if (!cleaned) return;
+                // Cancel any redundant title-generation subprocess for this thread.
+                for (const generation of titleGenerationsByThread.get(input.threadId) ?? []) {
+                  if (generation.kind === 'title') generation.controller.abort();
+                }
+                emitAgentEvent(event.sender, {
+                  runId,
+                  threadId: input.threadId,
+                  type: 'session-title',
+                  providerId: 'antigravity',
+                  title: cleaned,
+                });
+              },
               onSlashCommands: (commands) => {
                 if (typeof input.projectPath !== 'string' || !input.projectPath) return;
+                const sessionGeneration = persistentAntigravity
+                  ? antigravityLease.entry.skillsGeneration
+                  : turnSkillsGeneration;
+                if (sessionGeneration !== antigravitySkillsGeneration) return;
+                antigravityKnownSlashCommandProjects.add(input.projectPath);
                 antigravityLiveSlashCommandsByProject.set(input.projectPath, commands);
                 void discoverAntigravitySkills({ cwd: input.projectPath })
                   .catch(() => [])
                   .then((skills) => {
+                    if (sessionGeneration !== antigravitySkillsGeneration) return;
                     if (event.sender.isDestroyed()) return;
                     event.sender.send('agent:slashCommands', {
                       projectPath: input.projectPath,
@@ -9878,7 +10112,7 @@ ipcMain.handle('agent:generateTitle', async (_event, input) => {
   const threadId = typeof input?.threadId === 'string' ? input.threadId : '';
   if (!threadId || !input?.prompt || !input?.modelId) return '';
   const controller = new AbortController();
-  const generation = { controller, promise: null };
+  const generation = { kind: 'title', controller, promise: null };
   let threadGenerations = titleGenerationsByThread.get(threadId);
   if (!threadGenerations) {
     threadGenerations = new Set();
@@ -9944,7 +10178,7 @@ ipcMain.handle('agent:explainApproval', async (_event, input) => {
   const cached = approvalExplanations.get(key);
   if (cached) return cached;
   const controller = new AbortController();
-  const generation = { controller, promise: null };
+  const generation = { kind: 'approval', controller, promise: null };
   let threadGenerations = titleGenerationsByThread.get(threadId);
   if (!threadGenerations) {
     threadGenerations = new Set();
@@ -10153,26 +10387,46 @@ ipcMain.handle('skills:list', async () => {
   return listSkills();
 });
 
-ipcMain.handle('skills:import', async (event, input) =>
-  importSkills({
+ipcMain.handle('skills:import', async (event, input) => {
+  const result = await importSkills({
     window: BrowserWindow.fromWebContents(event.sender),
     paths: input?.paths,
-  })
-);
+  });
+  const mutated =
+    !result?.cancelled &&
+    Array.isArray(result?.results) &&
+    result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced');
+  if (mutated) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:setEnabled', async (_event, input) =>
-  setSkillEnabled({ id: input?.id, enabled: input?.enabled })
-);
+ipcMain.handle('skills:setEnabled', async (_event, input) => {
+  const result = await setSkillEnabled({
+    id: input?.id,
+    skillPath: input?.path,
+    enabled: input?.enabled,
+  });
+  if (result?.ok) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
-ipcMain.handle('skills:delete', async (event, input) =>
-  deleteSkill({
+ipcMain.handle('skills:delete', async (event, input) => {
+  const result = await deleteSkill({
     window: BrowserWindow.fromWebContents(event.sender),
     id: input?.id,
     skillPath: input?.path,
     enabled: input?.enabled,
     confirm: input?.confirm !== false,
-  })
-);
+  });
+  if (result?.ok && !result?.cancelled) {
+    void refreshAntigravityAfterSkillChange();
+  }
+  return result;
+});
 
 ipcMain.handle('skills:reveal', async (_event, input) =>
   revealSkill({ id: input?.id, skillPath: input?.path, enabled: input?.enabled })
@@ -10203,6 +10457,21 @@ ipcMain.handle('orionMcps:cancelSignIn', async (_event, input) => cancelOrionMcp
 // into Orion so every provider loads it.
 ipcMain.handle('providerMcps:list', async (_event, input) => listProviderMcps(input));
 ipcMain.handle('providerMcps:share', async (_event, input) => shareProviderMcp(input));
+
+// MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): fetch `ui://` HTML
+// resources safely in main strictly via the bound main-owned `resourceHandle`.
+ipcMain.handle('mcpApps:readResource', async (_event, input) =>
+  readMcpAppResource(input, {
+    clientVersion: app.getVersion(),
+    readFromBridgeSession: readMcpResourceFromBridgeSession,
+    resolveOrionServer: resolveOrionMcpServerConnection,
+    resolveAccountConnector: async (serverName) => {
+      const connectors = await accountConnectors.forRun({ taken: [] }).catch(() => []);
+      return connectors.find((entry) => entry.name === serverName) ?? null;
+    },
+    resolveProviderServer: resolveProviderMcpConnection,
+  })
+);
 
 // --- Dev servers (Settings → Dev Servers) --------------------------------------
 
@@ -10313,6 +10582,29 @@ ipcMain.handle('usage:liveLimits', async (_event, input) => {
     };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+// Antigravity conversation storage & cleanup (`agy conversations list` / `clean`).
+// Destructive deletes are bound to a short-lived preview token generated on dry-run.
+const antigravityCleanupController = createAntigravityCleanupController();
+
+ipcMain.handle('antigravity:listConversations', async (_event, input) => {
+  try {
+    return await listAntigravityConversations({
+      limit: input?.limit,
+      sort: input?.sort,
+    });
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
+  try {
+    return await antigravityCleanupController.handleClean(input);
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }
 });
 

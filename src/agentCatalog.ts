@@ -861,39 +861,65 @@ export const fallbackAgentModels: AgentModel[] = [
     shortcut: '⌘6',
   },
   {
-    id: 'antigravity:gemini-3.8-flash',
+    id: 'antigravity:gemini-4-neon',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
-    label: 'Gemini 3.8 Flash',
-    slug: 'gemini-3.8-flash',
-    reasoningEfforts: ['low', 'medium', 'high'],
+    label: 'Gemini 4 Neon',
+    slug: 'gemini-4-neon',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     defaultReasoningEffort: 'high',
     shortcut: '⌘1',
     favorite: true,
   },
   {
-    id: 'antigravity:claude-sonnet-4-6',
+    id: 'antigravity:gemini-4-hydrogen',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
-    label: 'Claude Sonnet 4.6 (Thinking)',
-    slug: 'claude-sonnet-4-6',
+    label: 'Gemini 4 Hydrogen',
+    slug: 'gemini-4-hydrogen',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoningEffort: 'high',
     shortcut: '⌘2',
+    favorite: true,
   },
   {
-    id: 'antigravity:claude-opus-4-6-thinking',
+    id: 'antigravity:gemini-4-carbon',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
-    label: 'Claude Opus 4.6 (Thinking)',
-    slug: 'claude-opus-4-6-thinking',
+    label: 'Gemini 4 Carbon',
+    slug: 'gemini-4-carbon',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'medium',
     shortcut: '⌘3',
   },
   {
-    id: 'antigravity:gpt-oss-120b-medium',
+    id: 'antigravity:gemini-pro-orchestrator-neon',
     providerId: 'antigravity',
     providerLabel: 'Antigravity',
-    label: 'GPT-OSS 120B (Medium)',
-    slug: 'gpt-oss-120b-medium',
+    label: 'Orchestrator (Neon)',
+    slug: 'gemini-pro-orchestrator-neon',
     shortcut: '⌘4',
+    favorite: true,
+  },
+  {
+    id: 'antigravity:claude-sonnet-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Sonnet 5.5',
+    slug: 'claude-sonnet-5-5',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘5',
+  },
+  {
+    id: 'antigravity:claude-opus-5-5',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Claude Opus 5.5',
+    slug: 'claude-opus-5-5',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    defaultReasoningEffort: 'high',
+    shortcut: '⌘6',
   },
   // fx models are Durango catalog ids; each turn routes to a connected
   // subscription first, then Durango credits or Vercel AI Gateway. Mirrors
@@ -1092,10 +1118,49 @@ export const agentModelSuccessors: Record<string, string> = {
   'codex:gpt-5.4-mini': 'codex:gpt-6-luna',
   'codex:gpt-5.3-codex-spark': 'codex:gpt-6-luna',
   'grok:grok-composer-2.5-fast': 'grok:grok-4.7-build-fast',
+  'antigravity:gemini-4-argon': 'antigravity:gemini-4-carbon',
+  'antigravity:gemini-3.8-flash': 'antigravity:gemini-4-carbon',
+  'antigravity:claude-sonnet-4-6': 'antigravity:claude-sonnet-5-5',
+  'antigravity:claude-opus-4-6-thinking': 'antigravity:claude-opus-5-5',
+  'antigravity:gpt-oss-120b-medium': 'antigravity:gemini-4-carbon',
 };
 
 const providerIdOfModelId = (id: string | null | undefined) =>
   id && id.includes(':') ? id.slice(0, id.indexOf(':')) : '';
+
+export const resolveAntigravityModelAndEffort = (
+  models: AgentModel[],
+  id: string | null | undefined
+): { model: AgentModel; effort?: AntigravityReasoningEffort } | null => {
+  if (!id || !id.startsWith('antigravity:')) return null;
+  const exact = models.find((model) => model.id === id);
+  if (exact) return { model: exact };
+  const directSuccessorId = agentModelSuccessors[id];
+  if (directSuccessorId) {
+    const directSuccessor = models.find((model) => model.id === directSuccessorId);
+    if (directSuccessor) return { model: directSuccessor };
+  }
+  const legacy = splitLegacyAntigravityModelId(id);
+  if (!legacy) return null;
+  const grouped = models.find((model) => model.id === legacy.baseId);
+  if (grouped) {
+    return {
+      model: grouped,
+      effort: getEffectiveAntigravityReasoningEffort(grouped, legacy.effort),
+    };
+  }
+  const successorId = agentModelSuccessors[legacy.baseId];
+  if (successorId) {
+    const successor = models.find((model) => model.id === successorId);
+    if (successor) {
+      return {
+        model: successor,
+        effort: getEffectiveAntigravityReasoningEffort(successor, legacy.effort),
+      };
+    }
+  }
+  return null;
+};
 
 export const findAgentModel = (models: AgentModel[], id: string | null | undefined) => {
   const exact = models.find((model) => model.id === id);
@@ -1104,11 +1169,8 @@ export const findAgentModel = (models: AgentModel[], id: string | null | undefin
     const successor = models.find((model) => model.id === agentModelSuccessors[id]);
     if (successor) return successor;
   }
-  const legacyAntigravity = splitLegacyAntigravityModelId(id);
-  if (legacyAntigravity) {
-    const grouped = models.find((model) => model.id === legacyAntigravity.baseId);
-    if (grouped) return grouped;
-  }
+  const resolvedAntigravity = resolveAntigravityModelAndEffort(models, id);
+  if (resolvedAntigravity) return resolvedAntigravity.model;
   // Threads saved on a model the provider no longer lists (live discovery
   // dropped it, or it was retired) stay on that provider rather than
   // dropping to another provider's default.

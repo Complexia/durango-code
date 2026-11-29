@@ -1,9 +1,144 @@
+import path from 'node:path';
 import { app } from 'electron';
 import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextWindow, codexReasoningEffortForModel, defaultClaudeContextWindow, defaultClaudeReasoningEffort, defaultCodexServiceTier, defaultMuseReasoningEffort, parseExtraArgs } from './models.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexConfigArgs, codexModelConfig, codexPersonalizationConfig, splitCodexConfigContextArgs } from './codex-config.js';
 import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
 import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
 import { browserModeFor } from './browser-tools.js';
+
+export const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+const normalizeDirPath = (raw) => {
+  const normalized = path.normalize(raw);
+  if (normalized.length > 1 && /[\\/]+$/.test(normalized)) {
+    return normalized.replace(/[\\/]+$/, '');
+  }
+  return normalized;
+};
+
+export const validateAntigravityAgent = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: '' };
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'Antigravity agent must be a string.' };
+  }
+  if (CONTROL_CHAR_PATTERN.test(value)) {
+    return { ok: false, error: 'Antigravity agent name cannot contain control characters.' };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'Antigravity agent name cannot start with "-".' };
+  }
+  return { ok: true, value: trimmed };
+};
+
+export const validateAntigravityAdditionalDirectories = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: [] };
+  let rawList;
+  if (Array.isArray(value)) {
+    rawList = value;
+  } else if (typeof value === 'string') {
+    if (value.includes('\0')) {
+      return { ok: false, error: 'Additional directory path cannot contain control characters.' };
+    }
+    rawList = value.split(/\r?\n/);
+  } else {
+    return { ok: false, error: 'Antigravity additional directories must be a list of paths.' };
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') {
+      return { ok: false, error: 'Each Antigravity additional directory must be a string.' };
+    }
+    if (CONTROL_CHAR_PATTERN.test(entry)) {
+      return { ok: false, error: 'Additional directory path cannot contain control characters.' };
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('-')) {
+      return { ok: false, error: 'Additional directory path cannot start with "-".' };
+    }
+    const normalized = normalizeDirPath(trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return { ok: true, value: out };
+};
+
+export const validateAntigravityAutoCompactOverride = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: null };
+  let parsed;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    if (CONTROL_CHAR_PATTERN.test(value)) {
+      return { ok: false, error: 'Auto-compact threshold cannot contain control characters.' };
+    }
+    const trimmed = value.trim();
+    if (!trimmed) return { ok: true, value: null };
+    if (!POSITIVE_DECIMAL_PATTERN.test(trimmed)) {
+      return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+    }
+    parsed = Number(trimmed);
+  } else {
+    return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+  }
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+    return {
+      ok: false,
+      error: `Auto-compact threshold must be a finite number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+    };
+  }
+  return { ok: true, value: parsed };
+};
+
+export const validateAntigravityProviderOptions = (options) => {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return {
+      ok: true,
+      normalized: {
+        antigravitySandbox: false,
+        antigravityAgent: '',
+        antigravityAdditionalDirectories: [],
+        antigravityAutoCompactOverride: null,
+      },
+    };
+  }
+  const agent = validateAntigravityAgent(options.antigravityAgent);
+  if (!agent.ok) return agent;
+  const dirs = validateAntigravityAdditionalDirectories(options.antigravityAdditionalDirectories);
+  if (!dirs.ok) return dirs;
+  const compact = validateAntigravityAutoCompactOverride(options.antigravityAutoCompactOverride);
+  if (!compact.ok) return compact;
+  return {
+    ok: true,
+    normalized: {
+      ...options,
+      antigravitySandbox: options.antigravitySandbox === true,
+      antigravityAgent: agent.value,
+      antigravityAdditionalDirectories: dirs.value,
+      antigravityAutoCompactOverride: compact.value,
+    },
+  };
+};
+
+export const normalizeAntigravityAdditionalDirectories = (value) => {
+  const checked = validateAntigravityAdditionalDirectories(value);
+  return checked.ok ? checked.value : [];
+};
+
+export const antigravityEnvForOptions = (options) => {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return {};
+  const checked = validateAntigravityAutoCompactOverride(options.antigravityAutoCompactOverride);
+  if (!checked.ok || checked.value === null) return {};
+  return { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(checked.value) };
+};
 
 export const commandForModel = (model, input) => {
   const prompt =
@@ -306,15 +441,37 @@ export const commandForModel = (model, input) => {
   }
 
   if (model.providerId === 'antigravity') {
-    // agy always speaks ACP (`agy acp`): the prompt, cwd, session resume
-    // (session/resume / session/load), model (session/set_model) and permission
-    // mode (`auto` or `default`) travel over the dialog, and every approval is
-    // answered by the driver's access-mode policy. Flags such as --add-dir
-    // follow the subcommand. Full access also skips agy's own approvals: its
-    // subagents' requests never reach ACP, so without this a child stalls on
-    // its first command.
+    // agy always speaks ACP (`agy acp --process-per-session`): the prompt, cwd,
+    // session resume (session/resume / session/load), model (session/set_model)
+    // and permission mode (`auto`, `accept-edits`, `plan`, or `default`) travel
+    // over the dialog, and every approval is answered by the driver's
+    // access-mode policy. `--process-per-session` isolates each session in its
+    // own worker and enables direct HTTP MCP (`mcpCapabilities.http: true`).
+    // Documented `agy acp` flags (--sandbox, --agent, repeatable --add-dir,
+    // plus extraArgs) follow the subcommand. Full access also passes
+    // `--dangerously-skip-permissions` to auto-approve every tool call without
+    // round-trips (and avoids stalls on pre-1.5.16 builds whose subagents did
+    // not forward approval requests over ACP).
+    const processPerSessionArgs = extraArgs.includes('--process-per-session')
+      ? []
+      : ['--process-per-session'];
     const skipArgs = accessMode === 'full-access' ? ['--dangerously-skip-permissions'] : [];
-    return ['agy', 'acp', ...skipArgs, ...extraArgs];
+    const sandboxArgs = options.antigravitySandbox === true ? ['--sandbox'] : [];
+    const checkedAgent = validateAntigravityAgent(options.antigravityAgent);
+    const agentArgs = checkedAgent.ok && checkedAgent.value ? ['--agent', checkedAgent.value] : [];
+    const addDirArgs = normalizeAntigravityAdditionalDirectories(
+      options.antigravityAdditionalDirectories
+    ).flatMap((dir) => ['--add-dir', dir]);
+    return [
+      'agy',
+      'acp',
+      ...processPerSessionArgs,
+      ...skipArgs,
+      ...sandboxArgs,
+      ...agentArgs,
+      ...addDirArgs,
+      ...extraArgs,
+    ];
   }
 
   if (model.providerId === 'fx') {

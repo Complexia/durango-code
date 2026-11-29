@@ -95,14 +95,21 @@ Now:
   same synchronous step (a turn reserved before the mark is seen; one after it
   refuses to start), disposes their runtimes, runs `ws prune --only …`, releases the
   threads like any removed workspace, and shows a toast naming what it removed.
-- `durango-code ws prune [--dry-run] [--idle-days n] [--keep path] [--only name|path]`
+- `durango-code ws prune [--dry-run] [--idle-days n] [--check-main] [--keep path] [--only name|path]`
   is the same decision by hand (`cli/orion/src/ws-prune.ts`). It removes
   workspaces whose change was merged or abandoned and whose tree is exactly that
-  change (for a merge, also: the tree's patch reverse-applies to the merged
-  commit, so a stale revision of a change amended elsewhere stays), ones with no change and no edits idle for `--idle-days` (default 3; last
-  use is the newest of creation, `.durango/change.json` and the worktree's git
-  `index`/`HEAD`), half-created ones and registry entries whose directory is
-  gone. It keeps anything a process has its cwd in (`lsof` on macOS, `/proc` on
+  change (for a merge, matching the landed `commitOid` directly or verifying via
+  3-way `git merge-tree` against `landedOid^1` / `landedOid`, so changes merged
+  around nearby edits on `main` still clean up while stale revisions amended
+  elsewhere stay), ones with no change and no edits idle for `--idle-days`
+  (default 3; last use is the newest of creation, `.durango/change.json` and the
+  worktree's git `index`/`HEAD`), half-created ones and registry entries whose
+  directory is gone. With `--check-main`, it also removes workspaces whose edits
+  are already contained in the repository's `main` (e.g. batch-shipped changes).
+  Full sweeps rotate old deploy and train logs under `~/.durango/{deploys,train}/logs`
+  and surface stale kept workspaces and legacy leftovers (`~/.durango/legacy-backup`,
+  `<repo>/.rifts`) without deleting them silently; Settings → Workspaces lets you
+  inspect diffs, discard stale workspaces, and clean legacy folders. It keeps anything a process has its cwd in (`lsof` on macOS, `/proc` on
   Linux; where it can't tell, as on Windows, it keeps everything), a running dev
   server, open or archived changes, and edits not in a change (a nested
   repository counts as one). A runner pool (`train-pool-*`, `deploy-pool-*` with

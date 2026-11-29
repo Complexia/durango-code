@@ -31,7 +31,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { priceUsage } from './usage-pricing.js';
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const RESCAN_AFTER_MS = 20_000;
 
@@ -233,13 +233,53 @@ export const parseAntigravityLine = (line, file) => {
 };
 
 let sqliteModule;
-const readAntigravitySummaries = async (brainRoot) => {
+const statWithCode = async (targetPath) => {
+  try {
+    return { stat: await fs.stat(targetPath), code: null };
+  } catch (error) {
+    return { stat: null, code: error?.code ?? 'UNKNOWN' };
+  }
+};
+const statOrNull = async (targetPath) => (await statWithCode(targetPath)).stat;
+const isNotFoundCode = (code) => code === 'ENOENT' || code === 'ENOTDIR';
+
+const readAntigravitySummaries = async (brainRoot, agyCache = null, scanStats = null) => {
   const summaries = new Map();
   if (!brainRoot) return summaries;
   const dbPath = path.join(path.dirname(brainRoot), 'conversation_summaries.db');
-  try {
-    await fs.access(dbPath);
-  } catch {
+  const dbStat = await statOrNull(dbPath);
+  if (!dbStat || !dbStat.isFile()) {
+    if (agyCache && agyCache.summariesSig) {
+      agyCache.summariesSig = null;
+      agyCache.summaries = {};
+      agyCache.dirty = true;
+    }
+    return summaries;
+  }
+  const walStat = await statOrNull(`${dbPath}-wal`);
+  const sig = {
+    dbMtimeMs: dbStat.mtimeMs,
+    dbSize: dbStat.size,
+    walMtimeMs: walStat?.isFile() ? walStat.mtimeMs : 0,
+    walSize: walStat?.isFile() ? walStat.size : 0,
+  };
+  if (
+    agyCache?.summariesSig &&
+    agyCache.summaries &&
+    agyCache.summariesSig.dbMtimeMs === sig.dbMtimeMs &&
+    agyCache.summariesSig.dbSize === sig.dbSize &&
+    agyCache.summariesSig.walMtimeMs === sig.walMtimeMs &&
+    agyCache.summariesSig.walSize === sig.walSize
+  ) {
+    for (const [id, info] of Object.entries(agyCache.summaries)) {
+      if (info && typeof info === 'object') {
+        summaries.set(id, {
+          cwd: typeof info.cwd === 'string' ? info.cwd : null,
+          parentSessionId: typeof info.parentSessionId === 'string' ? info.parentSessionId : null,
+        });
+      }
+    }
+    if (scanStats) scanStats.antigravitySummariesCacheHit = true;
     return summaries;
   }
   if (sqliteModule === undefined) {
@@ -270,6 +310,11 @@ const readAntigravitySummaries = async (brainRoot) => {
       const parentSessionId =
         typeof row.parent_conversation_id === 'string' && row.parent_conversation_id ? row.parent_conversation_id : null;
       summaries.set(row.conversation_id, { cwd, parentSessionId });
+    }
+    if (agyCache) {
+      agyCache.summariesSig = sig;
+      agyCache.summaries = Object.fromEntries(summaries);
+      agyCache.dirty = true;
     }
   } catch {
     // Summaries DB is optional; transcript files still count without it.
@@ -341,7 +386,102 @@ const listJsonl = async (root, depth) => {
   return out;
 };
 
-export const discoverUsageFiles = async (roots = usageLogRoots()) => {
+const emptyAntigravityCache = () => ({
+  summariesSig: null,
+  summaries: {},
+  sessions: {},
+  dirty: false,
+});
+
+const sanitizeAntigravityCache = (raw) => {
+  const cache = emptyAntigravityCache();
+  if (!raw || typeof raw !== 'object') return cache;
+  if (
+    raw.summariesSig &&
+    typeof raw.summariesSig === 'object' &&
+    Number.isFinite(raw.summariesSig.dbMtimeMs) &&
+    Number.isFinite(raw.summariesSig.dbSize) &&
+    Number.isFinite(raw.summariesSig.walMtimeMs) &&
+    Number.isFinite(raw.summariesSig.walSize) &&
+    raw.summaries &&
+    typeof raw.summaries === 'object'
+  ) {
+    cache.summariesSig = {
+      dbMtimeMs: raw.summariesSig.dbMtimeMs,
+      dbSize: raw.summariesSig.dbSize,
+      walMtimeMs: raw.summariesSig.walMtimeMs,
+      walSize: raw.summariesSig.walSize,
+    };
+    cache.summaries = {};
+    for (const [id, info] of Object.entries(raw.summaries)) {
+      if (info && typeof info === 'object') {
+        cache.summaries[id] = {
+          cwd: typeof info.cwd === 'string' ? info.cwd : null,
+          parentSessionId: typeof info.parentSessionId === 'string' ? info.parentSessionId : null,
+        };
+      }
+    }
+  }
+  if (raw.sessions && typeof raw.sessions === 'object') {
+    for (const [sessionId, info] of Object.entries(raw.sessions)) {
+      if (!info || typeof info !== 'object') continue;
+      cache.sessions[sessionId] = {
+        sysGenMtimeMs: Number.isFinite(info.sysGenMtimeMs) ? info.sysGenMtimeMs : null,
+        hasSubagentsDir: Boolean(info.hasSubagentsDir),
+        subagentsMtimeMs: Number.isFinite(info.subagentsMtimeMs) ? info.subagentsMtimeMs : null,
+        subagentChildIds: Array.isArray(info.subagentChildIds)
+          ? info.subagentChildIds.filter((id) => typeof id === 'string' && id)
+          : [],
+        hasLogsDir: Boolean(info.hasLogsDir),
+        logsMtimeMs: Number.isFinite(info.logsMtimeMs) ? info.logsMtimeMs : null,
+        hasTranscript: Boolean(info.hasTranscript),
+      };
+    }
+  }
+  return cache;
+};
+
+const serializeAntigravityCache = (cache) => ({
+  summariesSig: cache.summariesSig,
+  summaries: cache.summaries,
+  sessions: cache.sessions,
+});
+
+const isNonNegativeFinite = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+const isValidRecordTuple = (record) =>
+  Array.isArray(record) &&
+  record.length >= 12 &&
+  typeof record[R.t] === 'number' &&
+  Number.isFinite(record[R.t]) &&
+  typeof record[R.model] === 'string' &&
+  isNonNegativeFinite(record[R.input]) &&
+  isNonNegativeFinite(record[R.cacheRead]) &&
+  isNonNegativeFinite(record[R.cw5]) &&
+  isNonNegativeFinite(record[R.cw1h]) &&
+  isNonNegativeFinite(record[R.output]) &&
+  isNonNegativeFinite(record[R.reasoning]) &&
+  isNonNegativeFinite(record[R.flags]) &&
+  (record[R.key] === null || typeof record[R.key] === 'string') &&
+  (record[R.cost] === null || isNonNegativeFinite(record[R.cost])) &&
+  (record[R.prompt] === undefined || record[R.prompt] === null || isNonNegativeFinite(record[R.prompt]));
+
+const isValidCachedFileEntry = (entry) =>
+  Boolean(
+    entry &&
+      typeof entry === 'object' &&
+      typeof entry.provider === 'string' &&
+      typeof entry.sessionId === 'string' &&
+      (entry.parentSessionId === undefined || entry.parentSessionId === null || typeof entry.parentSessionId === 'string') &&
+      isNonNegativeFinite(entry.size) &&
+      isNonNegativeFinite(entry.mtimeMs) &&
+      isNonNegativeFinite(entry.offset) &&
+      entry.offset <= entry.size &&
+      Array.isArray(entry.records) &&
+      entry.records.every(isValidRecordTuple)
+  );
+
+export const discoverUsageFiles = async (roots = usageLogRoots(), { antigravityCache = null, scanStats = null } = {}) => {
   const files = [];
   for (const file of await listJsonl(roots.claude, 3)) {
     const relative = path.relative(roots.claude, file).split(path.sep);
@@ -371,42 +511,223 @@ export const discoverUsageFiles = async (roots = usageLogRoots()) => {
     } catch {
       sessions = [];
     }
-    const summaries = sessions.length ? await readAntigravitySummaries(roots.antigravity) : new Map();
+    const summaries = sessions.length
+      ? await readAntigravitySummaries(roots.antigravity, antigravityCache, scanStats)
+      : new Map();
     const parentByChild = new Map();
     for (const [id, info] of summaries) {
       if (info.parentSessionId) parentByChild.set(id, info.parentSessionId);
     }
-    // Also discover parent→child links from brain/<parent>/.system_generated/subagents/*.json
-    // so subagent attribution works even without conversation_summaries.db.
-    for (const session of sessions) {
-      if (!session.isDirectory()) continue;
-      let subagents = [];
-      try {
-        subagents = await fs.readdir(path.join(roots.antigravity, session.name, '.system_generated', 'subagents'));
-      } catch {
-        continue;
-      }
-      for (const name of subagents) {
-        if (!name.endsWith('.json')) continue;
-        const childId = name.slice(0, -'.json'.length);
-        if (childId && !parentByChild.has(childId)) parentByChild.set(childId, session.name);
+
+    const sessionDirs = sessions.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    const presentSessionIds = new Set(sessionDirs);
+    if (antigravityCache?.sessions) {
+      for (const cachedId of Object.keys(antigravityCache.sessions)) {
+        if (!presentSessionIds.has(cachedId)) {
+          delete antigravityCache.sessions[cachedId];
+          antigravityCache.dirty = true;
+        }
       }
     }
-    for (const session of sessions) {
-      if (!session.isDirectory()) continue;
-      const transcriptPath = path.join(roots.antigravity, session.name, '.system_generated', 'logs', 'transcript.jsonl');
-      try {
-        await fs.access(transcriptPath);
-      } catch {
+
+    // Single pass per session dir: inspect `.system_generated`, `subagents/`,
+    // and `logs/transcript.jsonl` using per-directory mtime caching (checking
+    // `subagents/` directly so adding subagents never misses an unchanged
+    // parent mtime) and pass transcript stat forward so `scanFile` avoids a
+    // second `stat()` syscall.
+    const transcripts = [];
+    for (const sessionId of sessionDirs) {
+      const cached = antigravityCache?.sessions?.[sessionId] ?? null;
+      const sysGenDir = path.join(roots.antigravity, sessionId, '.system_generated');
+      const sysGenResult = await statWithCode(sysGenDir);
+      const sysGenStat = sysGenResult.stat;
+      if (!sysGenStat?.isDirectory()) {
+        // Only negative-cache confirmed ENOENT/ENOTDIR (never transient I/O errors).
+        if (antigravityCache && (sysGenStat || isNotFoundCode(sysGenResult.code))) {
+          if (!cached || cached.sysGenMtimeMs !== null || cached.hasTranscript || cached.hasSubagentsDir) {
+            antigravityCache.sessions[sessionId] = {
+              sysGenMtimeMs: null,
+              hasSubagentsDir: false,
+              subagentsMtimeMs: null,
+              subagentChildIds: [],
+              hasLogsDir: false,
+              logsMtimeMs: null,
+              hasTranscript: false,
+            };
+            antigravityCache.dirty = true;
+          }
+        }
         continue;
       }
-      const summary = summaries.get(session.name);
+
+      const sysGenUnchanged = cached !== null && cached.sysGenMtimeMs === sysGenStat.mtimeMs;
+      let hasSubagentsDir = false;
+      let subagentsMtimeMs = null;
+      let subagentChildIds = [];
+      let allowCacheWrite = true;
+
+      if (sysGenUnchanged && cached.hasSubagentsDir === false) {
+        if (scanStats) scanStats.antigravitySubagentCacheHits += 1;
+      } else {
+        const subagentsDir = path.join(sysGenDir, 'subagents');
+        const subResult = await statWithCode(subagentsDir);
+        const subStat = subResult.stat;
+        if (subStat?.isDirectory()) {
+          hasSubagentsDir = true;
+          subagentsMtimeMs = subStat.mtimeMs;
+          if (cached?.hasSubagentsDir && cached.subagentsMtimeMs === subStat.mtimeMs) {
+            subagentChildIds = cached.subagentChildIds;
+            if (scanStats) scanStats.antigravitySubagentCacheHits += 1;
+          } else {
+            try {
+              const subagents = await fs.readdir(subagentsDir);
+              subagentChildIds = [];
+              for (const name of subagents) {
+                if (!name.endsWith('.json')) continue;
+                const childId = name.slice(0, -'.json'.length);
+                if (childId) subagentChildIds.push(childId);
+              }
+            } catch {
+              allowCacheWrite = false;
+              subagentChildIds = cached?.subagentChildIds ?? [];
+            }
+          }
+        } else if (!subStat && !isNotFoundCode(subResult.code)) {
+          // Transient I/O error: do not negative-cache absence of subagents/.
+          allowCacheWrite = false;
+        }
+      }
+      for (const childId of subagentChildIds) {
+        if (!parentByChild.has(childId)) parentByChild.set(childId, sessionId);
+      }
+
+      let hasLogsDir = cached?.hasLogsDir ?? false;
+      let logsMtimeMs = cached?.logsMtimeMs ?? null;
+      let hasTranscript = false;
+      const logsDir = path.join(sysGenDir, 'logs');
+      const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+
+      if (sysGenUnchanged && cached.hasLogsDir === false) {
+        hasLogsDir = false;
+        logsMtimeMs = null;
+        hasTranscript = false;
+      } else if (cached && cached.hasTranscript === false && cached.logsMtimeMs !== null) {
+        // Stat logsDir BEFORE checking transcript absence so a concurrent
+        // transcript creation bumps logsDir mtime for the next scan.
+        const logsResult = await statWithCode(logsDir);
+        const logsStat = logsResult.stat;
+        if (!logsStat?.isDirectory()) {
+          if (logsStat || isNotFoundCode(logsResult.code)) {
+            hasLogsDir = false;
+            logsMtimeMs = null;
+            hasTranscript = false;
+          } else {
+            allowCacheWrite = false;
+          }
+        } else if (logsStat.mtimeMs === cached.logsMtimeMs) {
+          hasLogsDir = true;
+          logsMtimeMs = logsStat.mtimeMs;
+          hasTranscript = false;
+        } else {
+          hasLogsDir = true;
+          logsMtimeMs = logsStat.mtimeMs;
+          const transcriptResult = await statWithCode(transcriptPath);
+          if (transcriptResult.stat?.isFile()) {
+            hasTranscript = true;
+            transcripts.push({
+              path: transcriptPath,
+              sessionId,
+              stat: { size: transcriptResult.stat.size, mtimeMs: transcriptResult.stat.mtimeMs },
+            });
+          } else if (!transcriptResult.stat && !isNotFoundCode(transcriptResult.code)) {
+            allowCacheWrite = false;
+          }
+        }
+      } else {
+        // Fast path when transcript is expected to exist: stat transcriptPath
+        // first; if missing, stat logsDir BEFORE re-checking transcriptPath so
+        // we never pair a post-creation logsDir mtime with hasTranscript=false.
+        const firstTranscriptResult = await statWithCode(transcriptPath);
+        if (firstTranscriptResult.stat?.isFile()) {
+          hasLogsDir = true;
+          hasTranscript = true;
+          transcripts.push({
+            path: transcriptPath,
+            sessionId,
+            stat: { size: firstTranscriptResult.stat.size, mtimeMs: firstTranscriptResult.stat.mtimeMs },
+          });
+        } else if (!firstTranscriptResult.stat && !isNotFoundCode(firstTranscriptResult.code)) {
+          allowCacheWrite = false;
+        } else {
+          const logsResult = await statWithCode(logsDir);
+          const logsStat = logsResult.stat;
+          if (!logsStat?.isDirectory()) {
+            if (logsStat || isNotFoundCode(logsResult.code)) {
+              hasLogsDir = false;
+              logsMtimeMs = null;
+              hasTranscript = false;
+            } else {
+              allowCacheWrite = false;
+            }
+          } else {
+            // Re-stat transcriptPath AFTER logsStat to close the creation race.
+            const recheckResult = await statWithCode(transcriptPath);
+            if (recheckResult.stat?.isFile()) {
+              hasLogsDir = true;
+              logsMtimeMs = logsStat.mtimeMs;
+              hasTranscript = true;
+              transcripts.push({
+                path: transcriptPath,
+                sessionId,
+                stat: { size: recheckResult.stat.size, mtimeMs: recheckResult.stat.mtimeMs },
+              });
+            } else if (recheckResult.stat || isNotFoundCode(recheckResult.code)) {
+              hasLogsDir = true;
+              logsMtimeMs = logsStat.mtimeMs;
+              hasTranscript = false;
+            } else {
+              allowCacheWrite = false;
+            }
+          }
+        }
+      }
+
+      if (antigravityCache && allowCacheWrite) {
+        const nextCached = {
+          sysGenMtimeMs: sysGenStat.mtimeMs,
+          hasSubagentsDir,
+          subagentsMtimeMs,
+          subagentChildIds,
+          hasLogsDir,
+          logsMtimeMs,
+          hasTranscript,
+        };
+        const same =
+          cached &&
+          cached.sysGenMtimeMs === nextCached.sysGenMtimeMs &&
+          cached.hasSubagentsDir === nextCached.hasSubagentsDir &&
+          cached.subagentsMtimeMs === nextCached.subagentsMtimeMs &&
+          cached.hasLogsDir === nextCached.hasLogsDir &&
+          cached.logsMtimeMs === nextCached.logsMtimeMs &&
+          cached.hasTranscript === nextCached.hasTranscript &&
+          cached.subagentChildIds.length === nextCached.subagentChildIds.length &&
+          cached.subagentChildIds.every((id, index) => id === nextCached.subagentChildIds[index]);
+        if (!same) {
+          antigravityCache.sessions[sessionId] = nextCached;
+          antigravityCache.dirty = true;
+        }
+      }
+    }
+
+    for (const item of transcripts) {
+      const summary = summaries.get(item.sessionId);
       files.push({
-        path: transcriptPath,
+        path: item.path,
         provider: 'antigravity',
-        sessionId: session.name,
-        parentSessionId: parentByChild.get(session.name) ?? null,
+        sessionId: item.sessionId,
+        parentSessionId: parentByChild.get(item.sessionId) ?? null,
         cwd: summary?.cwd ?? null,
+        stat: item.stat,
       });
     }
   }
@@ -504,25 +825,47 @@ const rebuildKeyIndex = (entry) => {
 
 export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), onProgress = null } = {}) => {
   let files = new Map();
-  let loaded = false;
+  let antigravityCache = emptyAntigravityCache();
+  let loadPromise = null;
   let scanning = null;
   let lastScanAt = 0;
   let progress = { done: 0, total: 0, scanning: false };
+  let lastStats = {
+    cacheHits: 0,
+    parsedFiles: 0,
+    prunedFiles: 0,
+    antigravitySubagentCacheHits: 0,
+    antigravitySummariesCacheHit: false,
+  };
 
-  const load = async () => {
-    if (loaded) return;
-    loaded = true;
-    if (!cacheFile) return;
-    try {
-      const cached = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
-      if (cached?.version !== CACHE_VERSION) return;
-      for (const [filePath, entry] of Object.entries(cached.files ?? {})) {
-        rebuildKeyIndex(entry);
-        files.set(filePath, entry);
+  // Deduplicate initial cache load with a single shared promise so concurrent
+  // first scans always await the completed load before mutating `files`.
+  const load = () => {
+    if (loadPromise) return loadPromise;
+    loadPromise = (async () => {
+      if (!cacheFile) return;
+      try {
+        const cached = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+        if (cached?.version !== CACHE_VERSION && cached?.version !== 1) return;
+        const nextFiles = new Map();
+        for (const [filePath, entry] of Object.entries(cached.files ?? {})) {
+          if (!isValidCachedFileEntry(entry)) continue;
+          entry.meta = entry.meta && typeof entry.meta === 'object' ? entry.meta : {};
+          entry.state = entry.state && typeof entry.state === 'object' ? entry.state : {};
+          rebuildKeyIndex(entry);
+          nextFiles.set(filePath, entry);
+        }
+        files = nextFiles;
+        if (cached.version === CACHE_VERSION && cached.antigravity) {
+          antigravityCache = sanitizeAntigravityCache(cached.antigravity);
+        }
+      } catch {
+        // First run, or an unreadable/corrupt cache: rescan everything.
+        files = new Map();
+        antigravityCache = emptyAntigravityCache();
       }
-    } catch {
-      // First run, or an unreadable cache: rescan everything.
-    }
+    })();
+    return loadPromise;
   };
 
   const save = async () => {
@@ -533,41 +876,83 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
       out[filePath] = { ...entry, state };
     }
     const temp = `${cacheFile}.${process.pid}.tmp`;
-    await fs.writeFile(temp, JSON.stringify({ version: CACHE_VERSION, files: out }));
-    await fs.rename(temp, cacheFile);
+    try {
+      await fs.mkdir(path.dirname(cacheFile), { recursive: true });
+      await fs.writeFile(
+        temp,
+        JSON.stringify({
+          version: CACHE_VERSION,
+          files: out,
+          antigravity: serializeAntigravityCache(antigravityCache),
+        })
+      );
+      await fs.rename(temp, cacheFile);
+      antigravityCache.dirty = false;
+    } catch {
+      // Unwritable cache directory: keep working in-memory and clean up temp file.
+      await fs.unlink(temp).catch(() => {});
+    }
   };
 
-  const scanFile = async (descriptor) => {
-    let stat;
-    try {
-      stat = await fs.stat(descriptor.path);
-    } catch {
-      files.delete(descriptor.path);
-      return false;
-    }
-    let entry = files.get(descriptor.path);
-    if (entry && entry.size === stat.size && entry.mtimeMs === stat.mtimeMs) {
-      let metaChanged = false;
-      if (descriptor.parentSessionId && !entry.parentSessionId) {
-        entry.parentSessionId = descriptor.parentSessionId;
+  const reconcileEntryMeta = (entry, descriptor) => {
+    let metaChanged = false;
+    if (descriptor.provider === 'antigravity') {
+      const nextParent = descriptor.parentSessionId ?? null;
+      if ((entry.parentSessionId ?? null) !== nextParent) {
+        entry.parentSessionId = nextParent;
         metaChanged = true;
       }
-      if (descriptor.cwd && !entry.meta?.cwd) {
+      const nextCwd = descriptor.cwd ?? null;
+      if ((entry.meta?.cwd ?? null) !== nextCwd) {
         entry.meta ??= {};
-        entry.meta.cwd = descriptor.cwd;
+        if (nextCwd) entry.meta.cwd = nextCwd;
+        else delete entry.meta.cwd;
         metaChanged = true;
       }
       return metaChanged;
     }
-    // Rewritten (smaller) files and non-append formats start over.
-    if (!entry || stat.size < entry.offset || descriptor.provider === 'grok') entry = freshEntry(descriptor);
-    else {
-      if (descriptor.parentSessionId && !entry.parentSessionId) entry.parentSessionId = descriptor.parentSessionId;
-      if (descriptor.cwd && !entry.meta?.cwd) {
-        entry.meta ??= {};
-        entry.meta.cwd = descriptor.cwd;
+    if (descriptor.parentSessionId && !entry.parentSessionId) {
+      entry.parentSessionId = descriptor.parentSessionId;
+      metaChanged = true;
+    }
+    if (descriptor.cwd && !entry.meta?.cwd) {
+      entry.meta ??= {};
+      entry.meta.cwd = descriptor.cwd;
+      metaChanged = true;
+    }
+    return metaChanged;
+  };
+
+  const scanFile = async (descriptor, scanStats) => {
+    let stat = descriptor.stat ?? null;
+    if (!stat) {
+      try {
+        stat = await fs.stat(descriptor.path);
+      } catch {
+        files.delete(descriptor.path);
+        return false;
       }
     }
+    let entry = files.get(descriptor.path);
+    if (entry && entry.size === stat.size && entry.mtimeMs === stat.mtimeMs) {
+      scanStats.cacheHits += 1;
+      return reconcileEntryMeta(entry, descriptor);
+    }
+    // Rewritten (smaller or modified-in-place with same byte size, even when
+    // offset lagged behind size due to a trailing partial line) and non-append
+    // formats start over.
+    const rewrittenOrShrunk =
+      !entry ||
+      stat.size < entry.size ||
+      stat.size < entry.offset ||
+      (stat.size === entry.size && stat.mtimeMs !== entry.mtimeMs) ||
+      descriptor.provider === 'grok';
+    if (rewrittenOrShrunk) {
+      entry = freshEntry(descriptor);
+    } else {
+      reconcileEntryMeta(entry, descriptor);
+    }
+    scanStats.parsedFiles += 1;
     if (descriptor.provider === 'grok') {
       parseGrokUsage(await fs.readFile(descriptor.path, 'utf8'), entry);
     } else {
@@ -590,12 +975,20 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
     if (scanning) return scanning;
     if (!force && Date.now() - lastScanAt < RESCAN_AFTER_MS) return false;
     scanning = (async () => {
-      const descriptors = await discoverUsageFiles(roots);
+      const scanStats = {
+        cacheHits: 0,
+        parsedFiles: 0,
+        prunedFiles: 0,
+        antigravitySubagentCacheHits: 0,
+        antigravitySummariesCacheHit: false,
+      };
+      const descriptors = await discoverUsageFiles(roots, { antigravityCache, scanStats });
       const present = new Set(descriptors.map((descriptor) => descriptor.path));
-      let changed = false;
+      let changed = Boolean(antigravityCache.dirty);
       for (const filePath of files.keys()) {
         if (!present.has(filePath)) {
           files.delete(filePath);
+          scanStats.prunedFiles += 1;
           changed = true;
         }
       }
@@ -604,7 +997,7 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
       let lastReport = Date.now();
       for (const descriptor of descriptors) {
         try {
-          if (await scanFile(descriptor)) changed = true;
+          if (await scanFile(descriptor, scanStats)) changed = true;
         } catch {
           // An unreadable log is skipped; the rest still count.
         }
@@ -616,6 +1009,7 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
       }
       progress = { done: descriptors.length, total: descriptors.length, scanning: false };
       onProgress?.(progress);
+      lastStats = scanStats;
       lastScanAt = Date.now();
       if (changed) await save().catch(() => {});
       return changed;
@@ -631,6 +1025,7 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
     scan,
     progress: () => ({ ...progress }),
     entries: () => files,
+    stats: () => ({ ...lastStats }),
   };
 };
 

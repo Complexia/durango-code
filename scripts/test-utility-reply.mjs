@@ -5,10 +5,12 @@ import { readFile } from 'node:fs/promises';
 // stream-adapters.js imports Electron; load both modules with it stubbed.
 const dataUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 const streamAdapters = dataUrl(
-  (await readFile(new URL('../src/main/stream-adapters.js', import.meta.url), 'utf8')).replace(
-    "import { shell } from 'electron';",
-    'const shell = { openExternal: async () => {} };'
-  )
+  (await readFile(new URL('../src/main/stream-adapters.js', import.meta.url), 'utf8'))
+    .replace(
+      "import { shell } from 'electron';",
+      'const shell = { openExternal: async () => {} };'
+    )
+    .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`)
 );
 const { titleFromResponseText, utilityReplyFromOutput } = await import(
   dataUrl(

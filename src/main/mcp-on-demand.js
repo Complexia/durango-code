@@ -19,6 +19,13 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { shellPathSyncPromise } from './shell-env.js';
+import {
+  extractMcpAppFromToolResult,
+  isModelVisibleMcpTool,
+  isValidMcpAppUri,
+  MCP_APP_CLIENT_CAPABILITIES,
+  registerMcpAppTools,
+} from './mcp-apps.js';
 
 export const LOAD_TOOLS_TOOL_NAME = 'load_tools';
 export const CALL_APP_TOOL_NAME = 'call_app_tool';
@@ -82,7 +89,10 @@ export const onDemandMcpToolDefinitions = (names = [], { secretRefs = true } = {
       ];
 
 const defaultConnect = async (server) => {
-  const client = new Client({ name: 'Durango Code', version: app.getVersion() });
+  const client = new Client(
+    { name: 'Durango Code', version: app.getVersion() },
+    { capabilities: MCP_APP_CLIENT_CAPABILITIES }
+  );
   let transport;
   if (server.transport === 'stdio') {
     await shellPathSyncPromise;
@@ -137,6 +147,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
           client = await withTimeout(connect(byName.get(name)), timeoutMs, 'Timed out connecting.');
           const tools = await withTimeout(listAllTools(client), timeoutMs, 'Timed out listing tools.');
           if (closed) throw new Error('The run ended.');
+          registerMcpAppTools(name, tools);
           return { client, tools };
         } catch (error) {
           await client?.close?.().catch(() => {});
@@ -178,7 +189,7 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
         ? { app: result.name, error: result.error }
         : {
             app: result.name,
-            tools: result.tools.map((tool) => ({
+            tools: result.tools.filter(isModelVisibleMcpTool).map((tool) => ({
               name: tool.name,
               ...(tool.description ? { description: tool.description } : {}),
               inputSchema: tool.inputSchema ?? { type: 'object' },
@@ -195,8 +206,8 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     return { ok: apps.some((entry) => entry.tools), text: JSON.stringify(payload, null, 2) };
   };
 
-  /** call_app_tool: resolves with `{ ok, text, content? }`. */
-  const call = async (args = {}, { accessMode = 'full-access' } = {}) => {
+  /** call_app_tool: resolves with `{ ok, text, content?, mcpApp? }`. */
+  const call = async (args = {}, { accessMode = 'full-access', redact = null } = {}) => {
     const name = appName(args.app);
     const toolName = String(args.tool ?? '').trim();
     if (!byName.has(name)) {
@@ -213,27 +224,93 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     } catch (error) {
       return { ok: false, text: `Could not connect ${name}: ${errorText(error)}` };
     }
-    if (!connection.tools.some((tool) => tool.name === toolName)) {
+    const visibleTools = connection.tools.filter(isModelVisibleMcpTool);
+    const toolDef = connection.tools.find((tool) => tool.name === toolName);
+    if (!toolDef) {
       return {
         ok: false,
-        text: `${name} has no tool named ${toolName}. Its tools: ${connection.tools.map((tool) => tool.name).join(', ')}.`,
+        text: `${name} has no tool named ${toolName}. Its tools: ${visibleTools.map((tool) => tool.name).join(', ')}.`,
+      };
+    }
+    if (!isModelVisibleMcpTool(toolDef)) {
+      return {
+        ok: false,
+        text: `${name}.${toolName} is an app-only tool and cannot be called by the model.`,
       };
     }
     const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
     try {
       const result = await connection.client.callTool({ name: toolName, arguments: toolArgs });
-      const content = Array.isArray(result?.content) ? result.content : [];
+      const safeResult = typeof redact === 'function' ? redact(result) : result;
+      const content = Array.isArray(safeResult?.content) ? safeResult.content : [];
       const text = content
         .filter((block) => block?.type === 'text')
         .map((block) => block.text)
         .join('\n');
+      const mcpApp = extractMcpAppFromToolResult(result, {
+        serverName: name,
+        toolName,
+        toolInput: toolArgs,
+        toolDefinition: toolDef,
+        redact,
+      });
       return {
-        ok: !result?.isError,
-        text: text || (result?.structuredContent ? JSON.stringify(result.structuredContent) : '(no output)'),
+        ok: !safeResult?.isError,
+        text: text || (safeResult?.structuredContent ? JSON.stringify(safeResult.structuredContent) : '(no output)'),
         ...(content.length > 0 ? { content } : {}),
+        ...(mcpApp ? { mcpApp } : {}),
       };
     } catch (error) {
       return { ok: false, text: `${name}.${toolName} failed: ${errorText(error)}` };
+    }
+  };
+
+  const has = (name) => byName.has(appName(name));
+
+  /**
+   * Read a SEP-1865 `ui://` resource through this run's live MCP client session
+   * using a single abortable deadline across connect + readResource.
+   */
+  const readResource = async (name, resourceUri, { timeoutMs: readTimeoutMs = timeoutMs, signal: externalSignal } = {}) => {
+    const key = appName(name);
+    if (!byName.has(key) || !isValidMcpAppUri(resourceUri)) return null;
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error('Timed out reading MCP App resource.'));
+    }, readTimeoutMs);
+    timer.unref?.();
+    let onExternalAbort = null;
+    if (externalSignal) {
+      onExternalAbort = () => controller.abort(externalSignal.reason ?? new Error('Aborted'));
+      if (externalSignal.aborted) onExternalAbort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const raceSignal = (promise) => {
+      if (controller.signal.aborted) return Promise.reject(controller.signal.reason);
+      let onAbort;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          onAbort = () => reject(controller.signal.reason ?? new Error('Timed out reading MCP App resource.'));
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]).finally(() => {
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+      });
+    };
+    try {
+      const connection = await raceSignal(connectApp(key));
+      controller.signal.throwIfAborted();
+      const remainingMs = Math.max(1, readTimeoutMs - (Date.now() - startedAt));
+      return await raceSignal(
+        connection.client.readResource({ uri: resourceUri }, { signal: controller.signal, timeout: remainingMs })
+      );
+    } finally {
+      clearTimeout(timer);
+      if (onExternalAbort && externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   };
 
@@ -246,5 +323,5 @@ export const createOnDemandMcps = (servers = [], { connect = defaultConnect, tim
     );
   };
 
-  return { names, load, call, close };
+  return { names, has, load, call, readResource, close };
 };

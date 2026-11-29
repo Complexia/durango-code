@@ -730,3 +730,28 @@ export const withoutCodexNativeMcps = async (servers, options = {}) => {
   }
   return withoutNativeMcps(servers, sources, 'codex', options.cwd);
 };
+
+/**
+ * Resolve a provider-configured MCP server (Claude Code or Codex) strictly for
+ * the bound `providerId` and canonical `projectPath` derived in the main
+ * process (never trusting renderer-supplied paths or arbitrary cross-provider
+ * lookups).
+ */
+export const resolveProviderMcpConnection = async ({ providerId, serverName, projectPath = null } = {}) => {
+  if (typeof serverName !== 'string' || !serverName.trim()) return { ok: false, notFound: true };
+  if (providerId !== 'claude' && providerId !== 'codex') return { ok: false, notFound: true };
+  const target = serverName.trim();
+  const sources =
+    providerId === 'claude'
+      ? await claudeNativeMcpSources(typeof projectPath === 'string' && projectPath ? projectPath : undefined).catch(() => [])
+      : await readCodexMcpSources({ fresh: false }).catch(() => []);
+  const candidate = sources.find((source) => {
+    if (!source?.enabled) return false;
+    const qualified = source.scope === 'plugin' ? `plugin:${source.plugin}:${source.name}` : source.name;
+    return source.name === target || qualified === target;
+  });
+  if (!candidate) return { ok: false, notFound: true };
+  const resolved = await orionInputForSource(candidate);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  return { ok: true, server: { name: target, ...resolved.input } };
+};

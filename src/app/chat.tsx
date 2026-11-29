@@ -6,6 +6,7 @@ import type { AgentModel } from '../agentCatalog';
 import { SessionImportCard } from './SessionImport';
 import { agentProviders } from '../agentCatalog';
 import { HtmlVisual } from './HtmlVisual';
+import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 import { ThemeCard } from './themes/ThemeCard';
 import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, ThinkingRow, useRunTicker } from './activity';
 import { AttachmentThumb } from './attachments';
@@ -368,7 +369,9 @@ const reportsSteerReads = (message: Message | undefined) => Boolean(message?.mod
 
 /** Whether a run part lists any steps (what folding hides). */
 const runPartHasSteps = (message: Message) =>
-  (message.activities ?? []).some((activity) => !activity.visual && !activity.theme && !isSteerReadActivity(activity));
+  (message.activities ?? []).some(
+    (activity) => !activity.visual && !activity.mcpApp && !activity.theme && !isSteerReadActivity(activity)
+  );
 
 /**
  * What a run part shows: everything ('open'), what came after its last step
@@ -422,6 +425,7 @@ type AgentRunPartProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   /**
    * The run's header, on its first part. Plain values rather than an element,
    * so a part re-renders only when what it shows changed (the run streams
@@ -449,6 +453,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
   authenticatingProviderId,
   onContinueRetryableError,
   retryBusy,
+  onSendMcpAppMessage,
   header,
   headerRunning = false,
   headerStartedAt,
@@ -481,8 +486,9 @@ const AgentRunPart = React.memo(function AgentRunPart({
     return new Set(latest.values());
   }, [segments]);
   const lastStepIndex = segments.reduce((last, segment, index) => (segment.kind === 'activities' ? index : last), -1);
-  // Visuals (show_html) and theme cards stay visible when the steps around them fold.
-  const isPinned = (segment: (typeof segments)[number]) => segment.kind === 'visual' || segment.kind === 'theme';
+  // Visuals (show_html), MCP Apps (SEP-1865) and theme cards stay visible when the steps around them fold.
+  const isPinned = (segment: (typeof segments)[number]) =>
+    segment.kind === 'visual' || segment.kind === 'mcp-app' || segment.kind === 'theme';
   const visibleSegments =
     fold === 'visuals'
       ? segments.filter(isPinned)
@@ -495,6 +501,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
     isRunning &&
     (!lastSegment ||
       lastSegment.kind === 'visual' ||
+      lastSegment.kind === 'mcp-app' ||
       lastSegment.kind === 'theme' ||
       (lastSegment.kind === 'activities' &&
         !lastSegment.activities.some((activity) => activity.status === 'running' || activity.status === 'waiting')));
@@ -532,6 +539,17 @@ const AgentRunPart = React.memo(function AgentRunPart({
           // One stable element: remounting the frame would reload the page.
           <React.Fragment key={segment.activity.id}>
             <HtmlVisual visual={segment.activity.visual} />
+            {thinking && index === visibleSegments.length - 1 && <ThinkingRow />}
+          </React.Fragment>
+        ) : segment.kind === 'mcp-app' ? (
+          <React.Fragment key={segment.activity.id}>
+            <McpAppVisual
+              mcpApp={segment.activity.mcpApp}
+              rawInput={segment.activity.input}
+              rawOutput={segment.activity.output}
+              status={segment.activity.status}
+              onSendMessage={onSendMcpAppMessage}
+            />
             {thinking && index === visibleSegments.length - 1 && <ThinkingRow />}
           </React.Fragment>
         ) : segment.kind === 'theme' ? (
@@ -625,6 +643,7 @@ export type ChatMessageProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   onDiscardClaudeBackgroundTasks?: (messageId: string, runId: string) => void;
   /** Set on the user's own messages while the thread is idle: edit it and continue from there. */
   onEdit?: (messageId: string) => void;
@@ -644,6 +663,7 @@ export const ChatMessage = React.memo(function ChatMessage({
   authenticatingProviderId,
   onContinueRetryableError,
   retryBusy,
+  onSendMcpAppMessage,
   onDiscardClaudeBackgroundTasks,
   onEdit,
 }: ChatMessageProps) {
@@ -694,6 +714,7 @@ export const ChatMessage = React.memo(function ChatMessage({
         authenticatingProviderId={authenticatingProviderId}
         onContinueRetryableError={onContinueRetryableError}
         retryBusy={retryBusy}
+        onSendMcpAppMessage={onSendMcpAppMessage}
       />
     );
   }
@@ -817,6 +838,7 @@ export type AgentRunGroupProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
 };
 
 const sameItems = <T,>(a: readonly T[], b: readonly T[]) =>
@@ -852,6 +874,7 @@ export const AgentRunGroup = React.memo(
     authenticatingProviderId,
     onContinueRetryableError,
     retryBusy,
+    onSendMcpAppMessage,
   }: AgentRunGroupProps) {
     const [stepsOpen, setStepsOpen] = useState(false);
     const toggleSteps = useCallback(() => setStepsOpen((open) => !open), []);
@@ -887,6 +910,7 @@ export const AgentRunGroup = React.memo(
                 authenticatingProviderId={part.authProviderId ? authenticatingProviderId : undefined}
                 onContinueRetryableError={part.retryable ? onContinueRetryableError : undefined}
                 retryBusy={part.retryable ? retryBusy : undefined}
+                onSendMcpAppMessage={onSendMcpAppMessage}
                 {...(first && header
                   ? {
                       header: true,
@@ -1054,6 +1078,8 @@ export type ChatTranscriptProps = {
   onSteerQueuedMessage: (threadId: string, queuedId: string) => void;
   /** Edit an earlier user message: the transcript is cut there and the text goes back to the composer. */
   onEditMessage?: (threadId: string, messageId: string) => void;
+  /** Send a user-confirmed follow-up message proposed by an inline MCP App (`ui/message`). */
+  onSendMcpAppMessage?: (threadId: string, text: string) => Promise<McpAppSendMessageResult>;
 };
 
 /**
@@ -1168,6 +1194,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   onDiscardClaudeBackgroundTasks,
   onSteerQueuedMessage,
   onEditMessage,
+  onSendMcpAppMessage,
 }: ChatTranscriptProps) {
   // This thread's shell and transcript only: other threads' output, and
   // streaming into another pane, never re-render this one.
@@ -1480,6 +1507,13 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     (messageId: string) => onEditMessage?.(threadId, messageId),
     [onEditMessage, threadId]
   );
+  const handleSendMcpAppMessage = useCallback(
+    async (text: string): Promise<McpAppSendMessageResult> => {
+      if (!onSendMcpAppMessage) return { ok: false, error: 'Sending messages is unavailable here.' };
+      return await onSendMcpAppMessage(threadId, text);
+    },
+    [onSendMcpAppMessage, threadId]
+  );
   // Only while nothing runs: editing drops every later message and the
   // provider sessions, which a live run still writes to. A thread that runs
   // on another machine keeps its sessions there.
@@ -1669,6 +1703,12 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                     retryBusy={
                       parts.some((part) => part.retryable)
                         ? isSending || Boolean(pendingTurn) || thread.status === 'running'
+                        : undefined
+                    }
+                    onSendMcpAppMessage={
+                      onSendMcpAppMessage &&
+                      parts.some((part) => part.activities?.some((activity) => Boolean(activity.mcpApp)))
+                        ? handleSendMcpAppMessage
                         : undefined
                     }
                   />

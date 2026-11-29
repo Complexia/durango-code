@@ -263,17 +263,35 @@ export const remoteSettingsOf = (source: object | null | undefined): RemoteSetti
 export const adoptRemoteSettings = (
   thread: Pick<Thread, RemoteSettingField> & { remote?: Thread['remote'] },
   host: RemoteSettings
-): { patch: Partial<Thread>; hostSettings: RemoteSettings } => {
+): { patch: Partial<Thread>; hostSettings: RemoteSettings; localEditedSettings: RemoteSettingField[] } => {
   const known = thread.remote?.hostSettings;
+  const localEdits = new Set<RemoteSettingField>(
+    (thread.remote?.localEditedSettings ?? []).filter((field): field is RemoteSettingField =>
+      (REMOTE_SETTING_FIELDS as readonly string[]).includes(field)
+    )
+  );
   const patch: Record<string, string> = {};
   for (const field of REMOTE_SETTING_FIELDS) {
     const hostValue = host[field];
-    if (hostValue === undefined) continue;
     const localValue = thread[field] as string | undefined;
-    const changedHere = known?.[field] !== undefined && localValue !== known[field];
+    // Once the host reports the same value we edited locally, consider it acknowledged.
+    if (hostValue !== undefined && localValue === hostValue) {
+      localEdits.delete(field);
+    }
+    if (hostValue === undefined) continue;
+    const changedHere =
+      localEdits.has(field) ||
+      (known?.[field] !== undefined && localValue !== known[field]);
     if (!changedHere && localValue !== hostValue) patch[field] = hostValue;
   }
-  return { patch: patch as Partial<Thread>, hostSettings: { ...known, ...host } };
+  for (const field of [...localEdits]) {
+    if ((thread[field] as string | undefined) === undefined) localEdits.delete(field);
+  }
+  return {
+    patch: patch as Partial<Thread>,
+    hostSettings: { ...known, ...host },
+    localEditedSettings: [...localEdits],
+  };
 };
 
 const effortFieldOf = (providerId: ProviderId | null | undefined): RemoteSettingField | null =>
@@ -307,10 +325,16 @@ export const remoteTurnSettingsToSend = (thread: Thread, providerId: ProviderId 
     codexServiceTier: 'codexServiceTier',
     claudeContextWindow: 'claudeContextWindow',
   };
+  const localEdits = new Set(thread.remote?.localEditedSettings ?? []);
   return Object.fromEntries(
     Object.entries(all).filter(([key, value]) => {
       const field = fieldFor[key];
-      return value !== undefined && field !== null && field !== undefined && known[field] !== value;
+      return (
+        value !== undefined &&
+        field !== null &&
+        field !== undefined &&
+        (known[field] !== value || localEdits.has(field))
+      );
     })
   );
 };

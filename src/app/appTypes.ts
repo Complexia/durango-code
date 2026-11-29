@@ -20,6 +20,18 @@ export type GitRepoState = {
   error?: string;
 };
 
+export type AntigravityPlanTier = {
+  name: string;
+  id?: string | null;
+  upgradeUri?: string | null;
+};
+
+export type AntigravityAuthMethod = {
+  id: string;
+  name: string;
+  description?: string;
+};
+
 export type ProviderUpdateItem = {
   id: string;
   label: string;
@@ -37,6 +49,9 @@ export type ProviderUpdateItem = {
     label: string;
     detail?: string;
   };
+  planTier?: AntigravityPlanTier | null;
+  authMethods?: AntigravityAuthMethod[];
+  supportsLogout?: boolean;
   error?: string;
 };
 

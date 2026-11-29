@@ -519,15 +519,80 @@ await test('antigravity over ACP: instructions via its advertised systemPrompt e
   assert.equal(outcome.failure, undefined, outcome.failure);
   assert.equal(outcome.text, 'Done: 42.');
   assert.deepEqual(ctx.messages.map((m) => m.text), ['Checking.']);
-  assert.deepEqual(agy.spawned[0].argv, ['agy', 'acp', '--dangerously-skip-permissions']);
+  assert.deepEqual(agy.spawned[0].argv, ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions']);
   const created = agy.seen.find((m) => m.method === 'session/new').params;
   assert.match(created._meta.antigravity.systemPrompt.append, /You are Helper/);
   assert.deepEqual(created.mcpServers[0], { name: 'durango_bot', command: '/fake/electron', args: ['/fake/shim.cjs', '--socket', '/fake.sock', '--token', 'tok', '--bot-tools'], env: [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] });
   assert.deepEqual(created.additionalDirectories, [testRoot]);
   assert.equal(agy.seen.find((m) => m.method === 'session/set_model').params.modelId, 'gemini-4-neon-high');
   assert.equal(outcome.usage.cacheRead, 400);
-  // Only ACP methods: nothing else was ever sent.
-  assert.deepEqual([...new Set(agy.seen.filter((m) => m.method).map((m) => m.method))].sort(), ['initialize', 'session/new', 'session/prompt', 'session/set_model']);
+  // Only ACP methods: nothing else was ever sent (including graceful session/close before exit).
+  assert.deepEqual([...new Set(agy.seen.filter((m) => m.method).map((m) => m.method))].sort(), ['initialize', 'session/close', 'session/new', 'session/prompt', 'session/set_model']);
+  assert.deepEqual(agy.seen.find((m) => m.method === 'session/close')?.params, { sessionId: 'ses_1' });
+});
+
+await test('antigravity over ACP: uses direct HTTP MCP when mcpCapabilities.http is advertised via --process-per-session', async () => {
+  const baseRegistry = fakeRegistry();
+  const registry = {
+    ...baseRegistry,
+    register: async (opts) => {
+      const base = await baseRegistry.register(opts);
+      return {
+        ...base,
+        httpUrl: 'http://127.0.0.1:43210/mcp',
+        httpHeaders: [{ name: 'Authorization', value: 'Bearer bot-tok' }],
+      };
+    },
+  };
+  const agy = fakeAcp({
+    provider: 'antigravity',
+    registry,
+    caps: {
+      mcpCapabilities: { http: true },
+      _meta: { antigravity: { systemPrompt: { append: true } } },
+    },
+    onPrompt: async ({ message, peer, update }) => {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HTTP MCP ready.' } });
+      peer.reply(message, { stopReason: 'end_turn' });
+    },
+  });
+  const outcome = await runnerFor({
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess: agy.spawnProcess }) },
+    registry,
+  })(lane({ modelId: 'google/gemini-4-neon' }), ctxFor());
+  assert.equal(outcome.failure, undefined, outcome.failure);
+  assert.equal(outcome.text, 'HTTP MCP ready.');
+  assert.deepEqual(agy.spawned[0].argv, ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions']);
+  const created = agy.seen.find((m) => m.method === 'session/new').params;
+  assert.deepEqual(created.mcpServers, [
+    {
+      type: 'http',
+      name: 'durango_bot',
+      url: 'http://127.0.0.1:43210/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer bot-tok' }],
+    },
+  ]);
+  assert.deepEqual(agy.seen.find((m) => m.method === 'session/close')?.params, { sessionId: 'ses_1' });
+});
+
+await test('antigravity over ACP: setup failure after session/new sends session/close before closing peer', async () => {
+  const registry = fakeRegistry();
+  const seenMethods = [];
+  const spawnProcess = () =>
+    fakeChild(async (message, peer) => {
+      seenMethods.push(message.method);
+      if (message.method === 'initialize') return peer.reply(message, { protocolVersion: 1, agentCapabilities: {} });
+      if (message.method === 'session/new') return peer.reply(message, { sessionId: 'ses_fail_setup' });
+      if (message.method === 'session/set_model') return peer.fail(message, { message: 'bad model' });
+      if (message.method === 'session/set_config_option') return peer.fail(message, { message: 'bad config' });
+      if (message.method === 'session/close') return peer.reply(message, {});
+    });
+  const outcome = await runnerFor({
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess }) },
+    registry,
+  })(lane({ modelId: 'google/gemini-4-neon' }), ctxFor());
+  assert.ok(outcome.failure, 'setup failure surfaces failure');
+  assert.ok(seenMethods.includes('session/close'), `expected session/close on early setup failure, saw: ${seenMethods.join(', ')}`);
 });
 
 await test('antigravity: a message mid-turn goes in as a steer prompt; the newest prompt ends the turn', async () => {
@@ -983,7 +1048,7 @@ await test('antigravity over ACP: stay_silent is served in mcpServers and ends t
   const created = agy.seen.find((m) => m.method === 'session/new').params;
   assert.equal(created.mcpServers[0].name, 'durango_bot');
   assert.ok(registry.registered[0].tools.some((tool) => tool.name === 'stay_silent'));
-  assert.deepEqual([...new Set(agy.seen.filter((m) => m.method).map((m) => m.method))].sort(), ['initialize', 'session/new', 'session/prompt', 'session/set_model'], 'ACP only');
+  assert.deepEqual([...new Set(agy.seen.filter((m) => m.method).map((m) => m.method))].sort(), ['initialize', 'session/close', 'session/new', 'session/prompt', 'session/set_model'], 'ACP only');
 
   // A person's message arriving after stay_silent: the bot answers it normally.
   const registry2 = fakeRegistry();
@@ -1107,7 +1172,7 @@ await test('harness lanes: Durango connectors pass through registerTools, load o
   assert.match(seenPrompt, /Connected apps available on demand for this reply: durango-notion, durango-whoop\./);
   assert.deepEqual(
     [...new Set(agy.seen.filter((m) => m.method).map((m) => m.method))].sort(),
-    ['initialize', 'session/new', 'session/prompt', 'session/set_model'],
+    ['initialize', 'session/close', 'session/new', 'session/prompt', 'session/set_model'],
     'Antigravity uses official ACP only'
   );
 });

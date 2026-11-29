@@ -1,5 +1,6 @@
 import { shell } from 'electron';
 import path from 'node:path';
+import { extractMcpAppFromToolResult, parseMcpQualifiedToolName } from './mcp-apps.js';
 
 // Pull the harness's session/thread id out of its stream so follow-up turns
 // can resume the same conversation.
@@ -180,39 +181,84 @@ export const extractCodexReasoningFromJsonEvent = (value) => {
   return typeof text === 'string' && text ? `${text}\n\n` : '';
 };
 
+// Normalize a raw plan/checklist step status across ACP, Codex, Claude, and
+// Antigravity drivers into the renderer's canonical union.
+export const normalizePlanStepStatus = (rawStatus, completedFlag = false) => {
+  if (completedFlag === true) return 'completed';
+  const value = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+  if (value === 'completed' || value === 'done') return 'completed';
+  if (value === 'in_progress' || value === 'inprogress' || value === 'active') return 'in_progress';
+  if (value === 'skipped') return 'skipped';
+  if (value === 'failed' || value === 'error') return 'failed';
+  return 'pending';
+};
+
+export const summarizePlanProgress = (plan) => {
+  const list = Array.isArray(plan) ? plan : [];
+  const total = list.length;
+  let completed = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const entry of list) {
+    if (entry?.status === 'completed') completed += 1;
+    else if (entry?.status === 'skipped') skipped += 1;
+    else if (entry?.status === 'failed') failed += 1;
+  }
+  const settled = completed + skipped + failed;
+  const allSettled = total > 0 && settled === total;
+  const allDone = allSettled && failed === 0;
+  const parts = [`${completed}/${total}`];
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (skipped > 0) parts.push(`${skipped} skipped`);
+  return {
+    total,
+    completed,
+    skipped,
+    failed,
+    settled,
+    allSettled,
+    allDone,
+    summaryText: parts.join(' · '),
+  };
+};
+
 // Normalize codex's plan surfaces onto the same activity shape used by grok
 // and kimi. `codex exec --json` currently flattens update_plan statuses to
 // `{ text, completed }`; app-server and rollout records can retain explicit
-// pending/in-progress/completed statuses. When the stream only has booleans,
-// the first unfinished step is the best available active-step signal.
+// pending/in-progress/completed/skipped/failed statuses. When the stream only
+// has booleans, the first unfinished step is the best available active-step signal.
 export const codexPlanActivity = (items) => {
-  const plan = (Array.isArray(items) ? items : [])
-    .map((item) => {
-      const content = String(item?.text ?? item?.step ?? item?.content ?? '').trim();
-      const rawStatus = item?.status;
-      const completed = item?.completed === true || rawStatus === 'completed';
-      const inProgress =
-        rawStatus === 'in_progress' || rawStatus === 'inProgress' || rawStatus === 'active';
-      return {
-        content,
-        status: completed ? 'completed' : inProgress ? 'in_progress' : 'pending',
-      };
-    })
-    .filter((item) => item.content);
-  if (plan.length === 0) return null;
+  const rawItems = (Array.isArray(items) ? items : []).filter((item) =>
+    Boolean(String(item?.text ?? item?.step ?? item?.content ?? '').trim())
+  );
+  if (rawItems.length === 0) return null;
 
-  if (!plan.some((item) => item.status === 'in_progress')) {
+  const hasExplicitStatus = rawItems.some(
+    (item) => typeof item?.status === 'string' && item.status.trim().length > 0
+  );
+  const plan = rawItems.map((item) => ({
+    content: String(item?.text ?? item?.step ?? item?.content ?? '').trim(),
+    status: normalizePlanStepStatus(item?.status, item?.completed === true),
+  }));
+
+  // Only infer an active step when the input carries boolean-only `{ text, completed }`
+  // entries (`codex exec --json`). Rollout/app-server lists with explicit statuses
+  // (e.g. `pending` or `failed`) retain their exact reported statuses.
+  if (!hasExplicitStatus && !plan.some((item) => item.status === 'in_progress')) {
     const firstPending = plan.find((item) => item.status === 'pending');
     if (firstPending) firstPending.status = 'in_progress';
   }
 
-  const completed = plan.filter((item) => item.status === 'completed').length;
+  const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+  const active = plan.find((item) => item.status === 'in_progress');
   return {
     key: 'plan',
     type: 'plan',
     kind: 'plan',
-    title: `Plan - ${completed}/${plan.length} done`,
-    status: completed === plan.length ? 'done' : 'running',
+    title: active
+      ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+      : `Tasks (${summaryText})`,
+    status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
     plan,
   };
 };
@@ -266,6 +312,15 @@ export const codexActivityFromItem = (item, eventType) => {
     };
     const output = formatToolOutput(item.result ?? item.output);
     if (output) activity.output = output;
+    if (!(item.server === 'orion' && item.tool === 'call_app_tool')) {
+      const mcpApp = extractMcpAppFromToolResult(item.result ?? item.output ?? null, {
+        serverName: item.server ?? '',
+        toolName: item.tool ?? '',
+        toolInput: item.arguments,
+        meta: item._meta ?? item.result?._meta,
+      });
+      if (mcpApp) activity.mcpApp = mcpApp;
+    }
     return activity;
   }
   if (item.type === 'web_search') {
@@ -587,6 +642,20 @@ export const activityFromCandidate = (candidate) => {
   }
   if (isResult && typeof candidate.tool_use_id === 'string' && candidate.tool_use_id) {
     activity.updateForKey = candidate.tool_use_id;
+  }
+
+  const parsedMcp = parseMcpQualifiedToolName(rawName);
+  const skipOrionCallAppTool =
+    rawName === 'call_app_tool' ||
+    (parsedMcp?.serverName === 'orion' && parsedMcp?.toolName === 'call_app_tool');
+  if (!skipOrionCallAppTool) {
+    const mcpApp = extractMcpAppFromToolResult(isResult ? output : null, {
+      serverName: parsedMcp?.serverName ?? '',
+      toolName: parsedMcp?.toolName ?? rawName,
+      toolInput: !isResult && input && typeof input === 'object' ? input : undefined,
+      meta: candidate._meta ?? candidate.tool_use_result?._meta ?? (output && typeof output === 'object' ? output._meta : null),
+    });
+    if (mcpApp) activity.mcpApp = mcpApp;
   }
 
   return activity;

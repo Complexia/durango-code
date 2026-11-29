@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+import {
+  authenticateAntigravityOverAcp,
+  clearCachedAntigravityAcpInfo,
+  extractAntigravityAuthCapabilities,
+  extractAntigravityPlanTier,
+  getCachedAntigravityAcpInfo,
+  logoutAntigravityOverAcp,
+  probeAntigravityAcpMetadata,
+  setAntigravityClientVersion,
+} from '../src/main/antigravity-models-probe.js';
+import {
+  antigravitySignInFiles,
+  createProviderSignInWatch,
+} from '../src/main/provider-sign-in-watch.js';
 
 import {
   checkProviderUpdate,
@@ -131,7 +147,9 @@ try {
 const streamAdapterSource = (await readFile(
   new URL('../src/main/stream-adapters.js', import.meta.url),
   'utf8'
-)).replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };');
+))
+  .replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };')
+  .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`);
 const { isTerminalJsonEvent } = await import(
   `data:text/javascript;base64,${Buffer.from(streamAdapterSource).toString('base64')}`
 );
@@ -376,6 +394,374 @@ exit 0
   assert.match(completedChunks.join(''), /100%/, 'live progress should be emitted before completion');
 } finally {
   await rm(fixtureDir, { recursive: true });
+}
+
+// Antigravity ACP plan tier, authMethods, authenticate, and auth/logout
+{
+  assert.deepEqual(
+    extractAntigravityPlanTier({
+      _meta: {
+        antigravity: {
+          tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' },
+        },
+      },
+    }),
+    { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: null },
+    'empty upgradeUri (e.g. Ultra) should be omitted as null'
+  );
+  assert.deepEqual(
+    extractAntigravityPlanTier({
+      _meta: {
+        antigravity: {
+          tier: { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri: 'https://one.google.com/ai' },
+        },
+      },
+    }),
+    { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri: 'https://one.google.com/ai' },
+    'valid https:// upgradeUri should be preserved'
+  );
+  assert.deepEqual(
+    extractAntigravityPlanTier({
+      _meta: {
+        antigravity: {
+          tier: { name: 'Free', id: 'free-tier', upgradeUri: 'javascript:alert(1)' },
+        },
+      },
+    }),
+    { name: 'Free', id: 'free-tier', upgradeUri: null },
+    'non-https upgradeUri must be rejected'
+  );
+  assert.equal(extractAntigravityPlanTier({}), null);
+
+  assert.deepEqual(
+    extractAntigravityAuthCapabilities({
+      agentCapabilities: { auth: { logout: {} } },
+      authMethods: [
+        { id: 'oauth-personal', name: 'Log in with Google', description: 'Personal account' },
+        { id: 'oauth-business', name: 'Log in with Gemini Enterprise', description: 'Enterprise SSO' },
+        { id: 'gemini-api-key', name: 'Gemini API key', description: 'Developer API key' },
+        { id: 'agent-platform', name: 'Gemini Enterprise Agent Platform', description: 'Vertex ADC' },
+        { id: 'oauth-personal', name: 'Duplicate ignored' },
+      ],
+    }),
+    {
+      supportsLogout: true,
+      authMethods: [
+        { id: 'oauth-personal', name: 'Log in with Google', description: 'Personal account' },
+        { id: 'oauth-business', name: 'Log in with Gemini Enterprise', description: 'Enterprise SSO' },
+        { id: 'gemini-api-key', name: 'Gemini API key', description: 'Developer API key' },
+        { id: 'agent-platform', name: 'Gemini Enterprise Agent Platform', description: 'Vertex ADC' },
+      ],
+    }
+  );
+
+  const makeFakeAcpSpawn = (responder) => () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stderr.resume = () => {};
+    child.stdin = {
+      write: (line) => {
+        const msg = JSON.parse(line);
+        queueMicrotask(() => {
+          const reply = responder(msg);
+          if (reply) {
+            child.stdout.emit('data', `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...reply })}\n`);
+          }
+        });
+        return true;
+      },
+    };
+    return child;
+  };
+
+  clearCachedAntigravityAcpInfo();
+  const removedProbeSessions = [];
+  const probedMeta = await probeAntigravityAcpMetadata({
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') {
+        return {
+          result: {
+            agentCapabilities: { auth: { logout: {} } },
+            authMethods: [
+              { id: 'oauth-personal', name: 'Log in with Google' },
+              { id: 'gemini-api-key', name: 'Gemini API key' },
+            ],
+          },
+        };
+      }
+      if (msg.method === 'session/new') {
+        return {
+          result: {
+            sessionId: 'meta-probe-1',
+            _meta: { antigravity: { tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' } } },
+          },
+        };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+    removeSessionFiles: async (info) => {
+      removedProbeSessions.push(info.sessionId);
+    },
+  });
+  assert.equal(probedMeta.ok, true);
+  assert.equal(probedMeta.authenticated, true);
+  assert.equal(probedMeta.supportsLogout, true);
+  assert.equal(probedMeta.planTier?.name, 'Google AI Ultra');
+  assert.equal(probedMeta.planTier?.upgradeUri, null);
+  assert.deepEqual(
+    probedMeta.authMethods.map((m) => m.id),
+    ['oauth-personal', 'gemini-api-key']
+  );
+  assert.deepEqual(removedProbeSessions, ['meta-probe-1']);
+  assert.equal(getCachedAntigravityAcpInfo().planTier?.name, 'Google AI Ultra');
+
+  // ACP authenticate sends methodId and handles both success and error.
+  const sentAuthParams = [];
+  const authOk = await authenticateAntigravityOverAcp({
+    methodId: 'agent-platform',
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') return { result: { agentCapabilities: {} } };
+      if (msg.method === 'authenticate') {
+        sentAuthParams.push(msg.params);
+        return { result: {} };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+  });
+  assert.equal(authOk.ok, true);
+  assert.deepEqual(sentAuthParams, [{ methodId: 'agent-platform' }]);
+
+  const authFail = await authenticateAntigravityOverAcp({
+    methodId: 'gemini-api-key',
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') return { result: { agentCapabilities: {} } };
+      if (msg.method === 'authenticate') {
+        return { error: { code: -32000, message: 'GEMINI_API_KEY is not set' } };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+  });
+  assert.equal(authFail.ok, false);
+  assert.match(authFail.error, /GEMINI_API_KEY/);
+
+  // ACP auth/logout clears cached tier when supported and fails cleanly when unsupported.
+  let logoutCalled = false;
+  const logoutOk = await logoutAntigravityOverAcp({
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') return { result: { agentCapabilities: { auth: { logout: {} } } } };
+      if (msg.method === 'auth/logout') {
+        logoutCalled = true;
+        return { result: {} };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+  });
+  assert.equal(logoutOk.ok, true);
+  assert.equal(logoutCalled, true);
+  assert.equal(getCachedAntigravityAcpInfo().planTier, null, 'logout should clear cached plan tier');
+
+  const logoutUnsupported = await logoutAntigravityOverAcp({
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') return { result: { agentCapabilities: {} } };
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+  });
+  assert.equal(logoutUnsupported.ok, false);
+  assert.match(logoutUnsupported.error, /does not support ACP sign-out/i);
+
+  // Auth generation counter prevents an in-flight probe from before logout /
+  // account switch from overwriting the invalidated cache with stale tier data.
+  clearCachedAntigravityAcpInfo();
+  let releaseStaleSessionNew;
+  const staleSessionGate = new Promise((resolve) => {
+    releaseStaleSessionNew = resolve;
+  });
+  const inFlightProbe = probeAntigravityAcpMetadata({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.stdin = Object.assign(new EventEmitter(), {
+        write: (line) => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            queueMicrotask(() => {
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    agentCapabilities: { auth: { logout: {} } },
+                    authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+                  },
+                })}\n`
+              );
+            });
+          } else if (msg.method === 'session/new') {
+            void staleSessionGate.then(() => {
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    sessionId: 'stale-probe-sess',
+                    _meta: {
+                      antigravity: { tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' } },
+                    },
+                  },
+                })}\n`
+              );
+            });
+          }
+          return true;
+        },
+      });
+      return child;
+    },
+    terminateProcess: async () => {},
+    removeSessionFiles: async () => {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+  releaseStaleSessionNew();
+  const staleResult = await inFlightProbe;
+  assert.equal(staleResult.ok, false);
+  assert.equal(staleResult.stale, true);
+  assert.equal(
+    getCachedAntigravityAcpInfo().planTier,
+    null,
+    'a probe started before logout must never overwrite the cleared cache with the old account tier'
+  );
+
+  // Async EPIPE error emitted on child.stdin must reject cleanly without crashing.
+  let stdinTerminated = 0;
+  const stdinErrProbe = await probeAntigravityAcpMetadata({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.stdin = Object.assign(new EventEmitter(), {
+        write: () => {
+          queueMicrotask(() => {
+            child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+          });
+          return true;
+        },
+      });
+      return child;
+    },
+    terminateProcess: async () => {
+      stdinTerminated += 1;
+    },
+    removeSessionFiles: async () => {},
+  });
+  assert.equal(stdinErrProbe.ok, false);
+  assert.match(stdinErrProbe.error, /EPIPE/i);
+  assert.equal(stdinTerminated, 1, 'stdin error should still run process cleanup');
+
+  // Client version in ACP initialize uses configured desktop version.
+  const initVersions = [];
+  setAntigravityClientVersion('1.0.244');
+  await probeAntigravityAcpMetadata({
+    includeTier: false,
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') {
+        initVersions.push(msg.params?.clientInfo?.version);
+        return { result: { agentCapabilities: {}, authMethods: [] } };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+    removeSessionFiles: async () => {},
+  });
+  assert.deepEqual(initVersions, ['1.0.244']);
+  setAntigravityClientVersion(null);
+
+  // Settings gating & no premature session recycle on codeRequired login start.
+  const usageSettingsSource = await readFile(new URL('../src/app/UsageSettings.tsx', import.meta.url), 'utf8');
+  const settingsPageSource = await readFile(new URL('../src/app/SettingsPage.tsx', import.meta.url), 'utf8');
+  assert.match(
+    usageSettingsSource,
+    /antigravityEnabled = useOrionStore\(\(state\) => state\.providerSettings\?\.antigravity\?\.enabled !== false\)/,
+    'UsageSettings must gate Antigravity probes on Antigravity being enabled'
+  );
+  assert.match(
+    settingsPageSource,
+    /const antigravityEnabled = normalizedProviderSettings\.antigravity\?\.enabled !== false;/,
+    'SettingsPage must gate Antigravity probes on Antigravity being enabled'
+  );
+  const authHandler = mainSource.match(/ipcMain\.handle\('providers:authenticate'[\s\S]*?\n\}\);/)?.[0] ?? '';
+  assert.ok(authHandler, 'providers:authenticate handler should exist');
+  assert.doesNotMatch(
+    authHandler.split('waitForProviderAuthentication')[0],
+    /disposeAll\(/,
+    'starting personal OAuth (codeRequired) must not recycle warm sessions before login completes'
+  );
+}
+
+// Sign-in watch: expanded Antigravity paths & missing-dir ancestor fallback
+{
+  const watchRoot = await mkdtemp(path.join(os.tmpdir(), 'orion-sign-in-watch-'));
+  try {
+    const paths = antigravitySignInFiles({}, watchRoot);
+    assert.deepEqual(paths, [
+      path.join(watchRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      path.join(watchRoot, '.gemini', 'antigravity-cli', 'settings.json'),
+      path.join(watchRoot, '.gemini', 'settings.json'),
+      path.join(watchRoot, '.gemini', 'config.json'),
+      path.join(watchRoot, '.gemini', 'config', 'config.json'),
+      path.join(watchRoot, '.config', 'gcloud', 'application_default_credentials.json'),
+    ]);
+
+    const adcOverride = antigravitySignInFiles(
+      { GOOGLE_APPLICATION_CREDENTIALS: '/custom/adc.json' },
+      watchRoot
+    );
+    assert.equal(adcOverride.at(-1), '/custom/adc.json');
+
+    const seenChanges = [];
+    const watcher = createProviderSignInWatch({
+      files: () => ({ antigravity: paths }),
+      minIntervalMs: 0,
+      debounceMs: 25,
+      onChange: (ids) => seenChanges.push(ids),
+    });
+
+    // Baseline check with missing dirs must not throw and must not fire onChange.
+    assert.deepEqual(await watcher.check(), []);
+    watcher.start();
+    assert.ok(watcher.watchedDirCount() >= 1, 'should safely fall back to watching existing ancestor directory');
+
+    // Creating a missing directory and writing settings.json should be detected.
+    await mkdir(path.join(watchRoot, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(watchRoot, '.gemini', 'antigravity-cli', 'settings.json'), '{"auth":"api"}', 'utf8');
+    assert.deepEqual(await watcher.check({ force: true }), ['antigravity']);
+
+    // Writing Vertex ADC should also trigger a change.
+    await mkdir(path.join(watchRoot, '.config', 'gcloud'), { recursive: true });
+    await writeFile(
+      path.join(watchRoot, '.config', 'gcloud', 'application_default_credentials.json'),
+      '{"type":"authorized_user"}',
+      'utf8'
+    );
+    assert.deepEqual(await watcher.check({ force: true }), ['antigravity']);
+    assert.ok(seenChanges.length >= 2);
+
+    watcher.close();
+    assert.equal(watcher.watchedDirCount(), 0, 'close() should release all fs watchers');
+  } finally {
+    await rm(watchRoot, { recursive: true, force: true });
+  }
 }
 
 console.log('Provider update regression tests passed.');

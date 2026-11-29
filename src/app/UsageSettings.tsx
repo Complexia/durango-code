@@ -3,7 +3,9 @@ import { Check, ChevronDown, Info, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useOrionStore } from '../store';
 import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon, GrokBrandIcon } from '../providerIcons';
+import { AntigravityStorageCard } from './AntigravityStorageCard';
 import type { LiveProviderLimits, LiveUsageLimits, UsageRange, UsageReport, UsageScanProgress, UsageSourceFilter } from '../types';
+import type { AntigravityPlanTier } from './appTypes';
 
 // Settings → Usage: plan limits across every provider plus token usage and
 // API-price estimates read from the agents' own session logs
@@ -503,9 +505,19 @@ const LiveLimitsBody = ({ limits, loading, empty }: { limits: LiveProviderLimits
   );
 };
 
+const isSafeHttpsUpgradeUri = (value: string | null | undefined): value is string => {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 const PlanLimitsSection = ({
   report,
   live,
+  antigravityTier,
   liveLoading,
   providerFilter,
   onRefreshProvider,
@@ -513,6 +525,7 @@ const PlanLimitsSection = ({
 }: {
   report: UsageReport | null;
   live: LiveUsageLimits | null;
+  antigravityTier: AntigravityPlanTier | null;
   liveLoading: Record<string, boolean>;
   providerFilter: string;
   onRefreshProvider: (providerId: string) => void;
@@ -695,6 +708,7 @@ const PlanLimitsSection = ({
             <div className="usage-card-title">
               <AntigravityBrandIcon size={15} />
               <span>Antigravity</span>
+              {antigravityTier?.name && <span className="usage-pill">{antigravityTier.name}</span>}
               <InfoTip align="end">
                 Google has no way for other apps to read Antigravity&apos;s plan limits: its quota service is internal to Antigravity, and Google&apos;s terms don&apos;t allow other software to use Antigravity&apos;s sign-in. So Durango Code doesn&apos;t read them.
               </InfoTip>
@@ -703,6 +717,17 @@ const PlanLimitsSection = ({
               <p className="usage-empty-note">
                 Antigravity doesn&apos;t share its plan limits with other apps. Check them in Antigravity itself. Token use from Antigravity runs is still counted below.
               </p>
+              {isSafeHttpsUpgradeUri(antigravityTier?.upgradeUri) && (
+                <div className="usage-limit-extra">
+                  <button
+                    type="button"
+                    className="text-[var(--link,var(--accent))] underline underline-offset-2"
+                    onClick={() => void window.orion?.openExternalUrl?.(antigravityTier.upgradeUri!)}
+                  >
+                    Upgrade plan
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -747,6 +772,7 @@ const PlanLimitsSection = ({
 
 const UsageSettings = React.memo(function UsageSettings() {
   const threads = useOrionStore(useShallow((state) => state.threads));
+  const antigravityEnabled = useOrionStore((state) => state.providerSettings?.antigravity?.enabled !== false);
   const [range, setRange] = React.useState<UsageRange>('7d');
   const [view, setView] = React.useState<UsageView>('cost');
   const [provider, setProvider] = React.useState('all');
@@ -758,6 +784,7 @@ const UsageSettings = React.memo(function UsageSettings() {
   const [showAllModels, setShowAllModels] = React.useState(false);
   const [live, setLive] = React.useState<LiveUsageLimits | null>(null);
   const [liveLoading, setLiveLoading] = React.useState<Record<string, boolean>>({});
+  const [antigravityTier, setAntigravityTier] = React.useState<AntigravityPlanTier | null>(null);
   const requestRef = React.useRef(0);
 
   // Agent session ids → Durango Code threads, so usage can be attributed.
@@ -794,9 +821,37 @@ const UsageSettings = React.memo(function UsageSettings() {
     );
   }, []);
 
+  const loadAntigravityTier = React.useCallback(
+    async (force = false) => {
+      if (!antigravityEnabled) {
+        setAntigravityTier(null);
+        return;
+      }
+      const read = window.orion?.getAntigravityInfo;
+      if (!read) return;
+      const info = await read({ force }).catch(() => null);
+      if (info && info.ok !== false) setAntigravityTier(info.planTier ?? null);
+    },
+    [antigravityEnabled]
+  );
+
   React.useEffect(() => {
     void loadLive(false);
   }, [loadLive]);
+
+  React.useEffect(() => {
+    if (!antigravityEnabled) {
+      setAntigravityTier(null);
+      return undefined;
+    }
+    void loadAntigravityTier(false);
+    const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
+      if (event.providerId === 'antigravity') void loadAntigravityTier(true);
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [antigravityEnabled, loadAntigravityTier]);
 
   const load = React.useCallback(
     async (refresh = false) => {
@@ -864,6 +919,9 @@ const UsageSettings = React.memo(function UsageSettings() {
             onClick={() => {
               void load(true);
               void loadLive(true, liveLimitTargets(provider));
+              if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
+                void loadAntigravityTier(true);
+              }
             }}
             disabled={refreshingAll}
           >
@@ -877,10 +935,16 @@ const UsageSettings = React.memo(function UsageSettings() {
       <PlanLimitsSection
         report={report}
         live={live}
+        antigravityTier={antigravityEnabled ? antigravityTier : null}
         liveLoading={liveLoading}
         providerFilter={provider}
         onRefreshProvider={(providerId) => void loadLive(true, [providerId])}
-        onRefreshAll={() => void loadLive(true, liveLimitTargets(provider))}
+        onRefreshAll={() => {
+          void loadLive(true, liveLimitTargets(provider));
+          if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
+            void loadAntigravityTier(true);
+          }
+        }}
       />
 
       {firstScan && (
@@ -1072,6 +1136,10 @@ const UsageSettings = React.memo(function UsageSettings() {
               ` No list price for ${report.unpricedModels.join(', ')}: ${formatUsageTokens(report.totals.unpricedTokens)} tokens are counted without a cost.`}
           </p>
         </div>
+      )}
+
+      {(provider === 'all' || provider === 'antigravity') && (
+        <AntigravityStorageCard onCleaned={() => void load(true)} />
       )}
     </div>
   );

@@ -7,9 +7,16 @@ import { killAgentChild } from './run-registry.js';
 import { codexAgentEnvConfig, durangoAgentEnv } from './durango-agent-env.js';
 import { spawnCodexServerProcess } from './codex-server-process.js';
 import { loginShell } from './shell-env.js';
-import { formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
+import {
+  formatToolInput,
+  formatToolOutput,
+  normalizePlanStepStatus,
+  stringifySummary,
+  summarizePlanProgress,
+} from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
+import { extractMcpAppFromToolResult } from './mcp-apps.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 
 // ---------------------------------------------------------------------------
@@ -214,6 +221,15 @@ export const codexAppServerActivityFromItem = (item, completed) => {
     };
     const output = formatToolOutput(item.result ?? item.output);
     if (output) activity.output = output;
+    if (!(item.server === 'orion' && item.tool === 'call_app_tool')) {
+      const mcpApp = extractMcpAppFromToolResult(item.result ?? item.output ?? null, {
+        serverName: item.server ?? '',
+        toolName: item.tool ?? '',
+        toolInput: item.arguments,
+        meta: item._meta ?? item.result?._meta,
+      });
+      if (mcpApp) activity.mcpApp = mcpApp;
+    }
     return activity;
   }
   if (item.type === 'webSearch') {
@@ -889,22 +905,21 @@ export const createCodexAppServerDriver = ({
 
   const handlePlanUpdate = (params) => {
     const list = Array.isArray(params.plan) ? params.plan : [];
-    const total = list.length;
-    const completedCount = list.filter((step) => step?.status === 'completed').length;
-    const isActive = (step) => step?.status === 'inProgress' || step?.status === 'in_progress';
-    const active = list.find(isActive);
+    const plan = list.map((step) => ({
+      content: String(step?.step ?? ''),
+      status: normalizePlanStepStatus(step?.status),
+    }));
+    const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+    const active = plan.find((step) => step.status === 'in_progress');
     callbacks.onActivity({
       key: 'plan',
       type: 'plan',
       kind: 'plan',
       title: active
-        ? `Tasks (${completedCount}/${total}) - ${stringifySummary(active.step, 60)}`
-        : `Tasks (${completedCount}/${total})`,
-      status: total > 0 && completedCount === total ? 'done' : 'running',
-      plan: list.map((step) => ({
-        content: String(step?.step ?? ''),
-        status: step?.status === 'completed' ? 'completed' : isActive(step) ? 'in_progress' : 'pending',
-      })),
+        ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+        : `Tasks (${summaryText})`,
+      status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
+      plan,
     });
   };
 

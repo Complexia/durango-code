@@ -687,16 +687,24 @@ export const discoverAntigravitySkills = async ({ cwd, homeDir = os.homedir(), g
     budget: { bytes: 0, entries: 0 },
   };
 
-  // 1–5. Scan skill directory roots in priority order (first skill with a given name wins).
+  // 1–7. Scan skill directory roots in priority order (first skill with a given name wins):
+  // preserves the existing 1–5 root order, then appends user-global ~/.gemini/skills and
+  // ~/.agents/skills so project-local roots and ~/.gemini/* roots win over ~/.agents/skills.
   const roots = [
     { dir: path.join(resolvedGeminiHome, 'config', 'skills'), scope: 'user' },
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.gemini', 'skills'), scope: 'project' }] : []),
     { dir: path.join(resolvedGeminiHome, 'antigravity-cli', 'skills'), scope: 'user' },
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.agents', 'skills'), scope: 'project' }] : []),
     ...(resolvedCwd ? [{ dir: path.join(resolvedCwd, '.agent', 'skills'), scope: 'project' }] : []),
+    { dir: path.join(resolvedGeminiHome, 'skills'), scope: 'user' },
+    { dir: path.join(resolvedHome, '.agents', 'skills'), scope: 'user' },
   ];
 
+  const scannedRoots = new Set();
   for (const root of roots) {
+    const canonicalRoot = await canonicalPath(root.dir);
+    if (scannedRoots.has(canonicalRoot)) continue;
+    scannedRoots.add(canonicalRoot);
     await scanSkillsDirectory(root.dir, root.scope, [], state);
   }
 

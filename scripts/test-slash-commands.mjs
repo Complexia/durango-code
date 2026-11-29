@@ -128,13 +128,13 @@ for (const contextCall of [
 
 const modelCommand = section(
   appSource,
-  '    // `/model` — open the model picker instead of sending anything.',
-  '    // Agent mid-run:'
+  '    // `/model` — open the model picker locally instead of sending or queueing',
+  '    // `/btw <question>` — side question,'
 );
 assert.match(
   modelCommand,
-  /if \(isSending\) \{[\s\S]*return;[\s\S]*setModelPickerOpen\(true\)/,
-  '/model must reject active runs before opening the picker'
+  /if \(!isTerminalThread && \/\^\\\/model\$\/i\.test\(promptText\)\) \{[\s\S]*setModelPickerOpen\(true\);[\s\S]*return;/,
+  '/model must open the picker locally (including mid-turn) while preserving terminal threads'
 );
 
 const remoteCommands = section(
