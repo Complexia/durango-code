@@ -8,6 +8,7 @@ import {
   buildConversationsCleanArgs,
   buildConversationsListArgs,
   buildSingleConversationCleanArgs,
+  buildSingleConversationCleanDryRunArgs,
   cleanAntigravityConversations,
   createAntigravityCleanupController,
   deleteSingleAntigravityConversation,
@@ -23,8 +24,10 @@ import {
   ANTIGRAVITY_STORAGE_THRESHOLD_PRESETS,
   collectAntigravityCleanupTargets,
   evaluateStorageThreshold,
+  formatEditableStorageThreshold,
   formatStorageBytes,
   getLocalAntigravitySessionId,
+  getProtectedAntigravitySessionIds,
   parseStorageThresholdInput,
   thresholdPresetValueForBytes,
 } from '../src/antigravity-storage-helpers.js';
@@ -563,7 +566,22 @@ for (const badId of [
   );
 }
 
-// Ordered warm-session eviction BEFORE invoking `agy conversations clean --yes -- <id>`.
+// Ordered warm-session eviction + exact-ID dry-run cascade guard BEFORE invoking `agy conversations clean --yes -- <id>`.
+assert.deepEqual(buildSingleConversationCleanDryRunArgs(ID_ALPHA), [
+  'conversations',
+  'clean',
+  '--dry-run',
+  '--',
+  ID_ALPHA,
+]);
+
+const singleDryRunStdout = `Matched 1 main conversation(s) to delete (12.0 MB on disk):
+  ID                                    SIZE     MODIFIED    ROLE  TITLE
+  ${ID_ALPHA}  12.0 MB  2026-10-12  main  Sample conversation alpha
+
+Dry run only; no changes made.
+`;
+
 const deleteTrace = [];
 const singleDeleteOk = await deleteSingleAntigravityConversation({
   sessionId: ID_ALPHA,
@@ -574,10 +592,14 @@ const singleDeleteOk = await deleteSingleAntigravityConversation({
   execFile: async (_cmd, args) => {
     deleteTrace.push(`exec:${args.join(' ')}`);
     if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
-    assert.deepEqual(args, ['conversations', 'clean', '--yes', '--', ID_ALPHA]);
     assert.equal(args.includes('--older-than'), false);
     assert.equal(args.includes('--min-size'), false);
     assert.equal(args.includes('--keep-recent'), false);
+    if (args.includes('--dry-run')) {
+      assert.deepEqual(args, ['conversations', 'clean', '--dry-run', '--', ID_ALPHA]);
+      return { stdout: singleDryRunStdout, stderr: '' };
+    }
+    assert.deepEqual(args, ['conversations', 'clean', '--yes', '--', ID_ALPHA]);
     return {
       stdout: `Deleted 1 main conversation(s) (12.0 MB freed)\n`,
       stderr: '',
@@ -591,8 +613,121 @@ assert.equal(singleDeleteOk.totalSizeLabel, '12.0 MB');
 assert.deepEqual(deleteTrace, [
   'exec:--version',
   `close:${ID_ALPHA}`,
+  `exec:conversations clean --dry-run -- ${ID_ALPHA}`,
   `exec:conversations clean --yes -- ${ID_ALPHA}`,
 ]);
+
+// Dry-run returning 0 matches treats conversation as already removed without invoking --yes.
+const dryRunZeroCalls = [];
+const singleDeleteDryRunZero = await deleteSingleAntigravityConversation({
+  sessionId: ID_ALPHA,
+  remainingSessionIds: [],
+  execFile: async (_cmd, args) => {
+    dryRunZeroCalls.push(args);
+    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    return { stdout: 'No conversations matched.\n', stderr: '' };
+  },
+  command: '/usr/bin/agy',
+});
+assert.equal(singleDeleteDryRunZero.ok, true);
+assert.equal(singleDeleteDryRunZero.alreadyRemoved, true);
+assert.equal(
+  dryRunZeroCalls.some((args) => args.includes('--yes')),
+  false,
+  'never invokes --yes when dry-run matches 0 conversations'
+);
+
+// Dry-run cascade abort: if a parent session would cascade-delete subagents, abort fail-closed and NEVER run --yes!
+const cascadeAbortCalls = [];
+const singleDeleteCascadeAbort = await deleteSingleAntigravityConversation({
+  sessionId: ID_ALPHA,
+  remainingSessionIds: [],
+  execFile: async (_cmd, args) => {
+    cascadeAbortCalls.push(args);
+    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    return {
+      stdout: `Matched 1 main conversation(s) and 1 subagent(s) to delete (18.0 MB on disk):
+  ID                                    SIZE     MODIFIED    ROLE      TITLE
+  ${ID_ALPHA}  12.0 MB  2026-10-12  main      Parent conversation
+  └─ ${ID_SUB_1}  6.0 MB   2026-10-12  subagent  (untitled)
+
+Dry run only; no changes made.
+`,
+      stderr: '',
+    };
+  },
+  command: '/usr/bin/agy',
+});
+assert.equal(singleDeleteCascadeAbort.ok, false);
+assert.equal(singleDeleteCascadeAbort.reason, 'cascade-blocked');
+assert.equal(
+  cascadeAbortCalls.some((args) => args.includes('--yes')),
+  false,
+  'never invokes --yes when dry-run shows a subagent cascade'
+);
+
+// Dry-run unverifiable/truncated output abort: header without rows, truncated ID, or wrong ID all fail closed!
+for (const [label, badDryRunStdout] of [
+  ['header without rows', `Matched 1 main conversation(s) to delete (12.0 MB on disk):\nDry run only; no changes made.\n`],
+  [
+    'truncated ID row',
+    `Matched 1 main conversation(s) to delete (12.0 MB on disk):
+  ID         SIZE     MODIFIED    ROLE  TITLE
+  11111111…  12.0 MB  2026-10-12  main  Truncated
+Dry run only; no changes made.
+`,
+  ],
+  [
+    'mismatched ID row',
+    `Matched 1 main conversation(s) to delete (12.0 MB on disk):
+  ID                                    SIZE     MODIFIED    ROLE  TITLE
+  ${ID_BETA}  12.0 MB  2026-10-12  main  Wrong conversation
+Dry run only; no changes made.
+`,
+  ],
+]) {
+  const unverifiedCalls = [];
+  const res = await deleteSingleAntigravityConversation({
+    sessionId: ID_ALPHA,
+    remainingSessionIds: [],
+    execFile: async (_cmd, args) => {
+      unverifiedCalls.push(args);
+      if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+      return { stdout: badDryRunStdout, stderr: '' };
+    },
+    command: '/usr/bin/agy',
+  });
+  assert.equal(res.ok, false, `aborts on ${label}`);
+  assert.equal(res.reason, 'unverified-target', `reports unverified-target on ${label}`);
+  assert.equal(
+    unverifiedCalls.some((args) => args.includes('--yes')),
+    false,
+    `never invokes --yes on ${label}`
+  );
+}
+
+// Teardown failure fails closed and never invokes agy conversations clean.
+const teardownFailCalls = [];
+const teardownFailed = await deleteSingleAntigravityConversation({
+  sessionId: ID_ALPHA,
+  remainingSessionIds: [],
+  closeWarmSession: async () => {
+    throw new Error('process refused to terminate');
+  },
+  execFile: async (_cmd, args) => {
+    teardownFailCalls.push(args);
+    if (args[0] === '--version') return { stdout: '1.5.19\n', stderr: '' };
+    throw new Error('must never invoke clean after failed teardown');
+  },
+  command: '/usr/bin/agy',
+});
+assert.equal(teardownFailed.ok, false);
+assert.equal(teardownFailed.reason, 'teardown-failed');
+assert.equal(
+  teardownFailCalls.some((args) => args[0] === 'conversations'),
+  false,
+  'never invokes agy conversations clean when teardown fails'
+);
 
 // Shared-session guard in main process refuses deletion and never calls agy or closes warm session.
 let sharedCalled = false;
@@ -702,6 +837,87 @@ assert.deepEqual(
 );
 await manager.disposeAll({ terminateBusy: true });
 
+// --- Blocking #4: Cleanup reservation & in-progress close race regression ----
+{
+  let releasePendingKill;
+  const raceEvents = [];
+  const raceManager = createAntigravitySessionManager({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      child.killed = false;
+      child.kill = () => {
+        child.killed = true;
+        child.signalCode = 'SIGTERM';
+        child.emit('close', 0, 'SIGTERM');
+      };
+      return child;
+    },
+    terminateProcess: async (child) => {
+      raceEvents.push('terminate:start');
+      await new Promise((resolve) => {
+        releasePendingKill = () => {
+          child.kill();
+          raceEvents.push('terminate:done');
+          resolve();
+        };
+      });
+    },
+    trackShutdown: () => {},
+    sessionCloseTimeoutMs: 5,
+  });
+
+  const raceLease = await raceManager.acquire({
+    threadId: 'thread-race',
+    cwd: '/tmp/ws-race',
+    accessMode: 'full-access',
+    commandArgs: ['agy', 'acp'],
+  });
+  raceLease.entry.initialized = { protocolVersion: 1 };
+  raceLease.entry.sessionId = ID_ALPHA;
+  await raceLease.release({ keepAlive: true });
+
+  // Kick off an in-flight close (which immediately removes the entry from `sessions`
+  // while `terminateProcess` is still pending), then immediately start cleanup.
+  const closePromise = raceManager.disposeThread('thread-race');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(raceManager.snapshot().count, 0, 'entry already removed from sessions map while close is in flight');
+
+  let cleanBodyStarted = false;
+  const cleanupPromise = raceManager.withSessionCleanupReservation(ID_ALPHA, async () => {
+    cleanBodyStarted = true;
+    raceEvents.push('cleanup:run');
+    // While cleanup is reserved, acquiring the same sessionId must be rejected!
+    await assert.rejects(
+      () =>
+        raceManager.acquire({
+          threadId: 'thread-new',
+          cwd: '/tmp/ws-race',
+          accessMode: 'full-access',
+          commandArgs: ['agy', 'acp'],
+          resumeSessionId: ID_ALPHA,
+        }),
+      (err) => err?.code === 'CLEANUP_RESERVED',
+      'blocks new acquisitions while session cleanup is reserved'
+    );
+    return 'cleaned';
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(cleanBodyStarted, false, 'cleanup waits for in-progress close before running agy');
+  assert.equal(raceManager.isSessionCleanupReserved(ID_ALPHA), true);
+
+  releasePendingKill();
+  const [cleanupResult] = await Promise.all([cleanupPromise, closePromise]);
+  assert.equal(cleanupResult, 'cleaned');
+  assert.equal(raceManager.isSessionCleanupReserved(ID_ALPHA), false, 'releases reservation after cleanup');
+  assert.deepEqual(raceEvents, ['terminate:start', 'terminate:done', 'cleanup:run']);
+}
+
 // --- Shared-session guard helper (`collectAntigravityCleanupTargets`) --------
 assert.equal(getLocalAntigravitySessionId({ agentSessionIds: { antigravity: ID_ALPHA } }), ID_ALPHA);
 assert.equal(
@@ -717,6 +933,33 @@ assert.equal(
   ID_BETA
 );
 assert.equal(getLocalAntigravitySessionId({ agentSessionIds: { claude: 'claude-1' } }), null);
+
+// Blocking #3: surviving thread protects BOTH active session ID AND importedFrom.sessionId!
+const divergedSurviving = {
+  agentSessionIds: { antigravity: ID_BETA },
+  importedFrom: { providerId: 'antigravity', sessionId: ID_ALPHA, importedAt: '2026-11-01T00:00:00Z' },
+};
+assert.deepEqual(
+  getProtectedAntigravitySessionIds(divergedSurviving).sort(),
+  [ID_ALPHA, ID_BETA].sort(),
+  'protects both active session id and importedFrom.sessionId on surviving thread'
+);
+assert.equal(
+  getLocalAntigravitySessionId(divergedSurviving),
+  ID_BETA,
+  'deletion candidate selection remains separate from full protection set'
+);
+
+const importProtectedTargets = collectAntigravityCleanupTargets(
+  [{ agentSessionIds: { antigravity: ID_ALPHA } }],
+  [divergedSurviving]
+);
+assert.deepEqual(importProtectedTargets.cleanableSessionIds, [], 'never deletes a surviving thread import source');
+assert.deepEqual(importProtectedTargets.skippedSharedSessionIds, [ID_ALPHA]);
+assert.deepEqual(
+  importProtectedTargets.remainingAntigravitySessionIds.sort(),
+  [ID_ALPHA, ID_BETA].sort()
+);
 
 const targets = collectAntigravityCleanupTargets(
   [
@@ -740,6 +983,8 @@ assert.equal(formatStorageBytes(512), '512 B');
 assert.equal(formatStorageBytes(500 * 1024 * 1024), '500 MB');
 assert.equal(formatStorageBytes(1024 ** 3), '1 GB');
 assert.equal(formatStorageBytes(Math.round(1.5 * 1024 ** 3)), '1.5 GB');
+assert.equal(formatEditableStorageThreshold(1500 * 1024 ** 2), '1500 MB', 'preserves lossless MB threshold');
+assert.equal(formatEditableStorageThreshold(Math.round(1.255 * 1024 ** 3)), '1.255 GB', 'preserves lossless GB threshold');
 
 assert.equal(thresholdPresetValueForBytes(null), 'off');
 assert.equal(thresholdPresetValueForBytes(0), 'off');

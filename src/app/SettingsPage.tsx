@@ -90,7 +90,10 @@ import { ReleaseNotesList } from './AppUpdateUi';
 import { SnapShotSettingsPanel } from './SnapShotSettings';
 import { CustomizationsSettings } from './themes/CustomizationsSettings';
 import { WORKSPACE_SYNC_CONSENT_VERSION } from './workspaceSyncConsent';
-import { evaluateStorageThreshold } from '../antigravity-storage-helpers.js';
+import {
+  evaluateStorageThreshold,
+  nextAntigravityStorageStatusSeq,
+} from '../antigravity-storage-helpers.js';
 import type { AntigravityConversationsListResult } from '../types';
 
 const CODEX_BROWSER_EXTENSION_URL =
@@ -340,6 +343,15 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
       : null;
   const [antigravityStorageStatus, setAntigravityStorageStatus] =
     React.useState<AntigravityConversationsListResult | null>(null);
+  const antigravityStorageSeqRef = React.useRef(0);
+  const publishAntigravityStorageStatus = React.useCallback(
+    (nextStatus: AntigravityConversationsListResult | null, seq: number) => {
+      if (seq < antigravityStorageSeqRef.current) return;
+      antigravityStorageSeqRef.current = seq;
+      setAntigravityStorageStatus(nextStatus);
+    },
+    []
+  );
   const antigravityStorageThresholdEval = React.useMemo(
     () =>
       antigravityEnabled
@@ -350,23 +362,24 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
 
   React.useEffect(() => {
     if (!antigravityEnabled || antigravityStorageThresholdBytes === null) {
-      setAntigravityStorageStatus(null);
+      publishAntigravityStorageStatus(null, nextAntigravityStorageStatusSeq());
       return undefined;
     }
     const listFn = window.orion?.listAntigravityConversations;
     if (!listFn) return undefined;
     let cancelled = false;
+    const seq = nextAntigravityStorageStatusSeq();
     void listFn({ limit: 1, sort: 'size' })
       .then((result) => {
-        if (!cancelled) setAntigravityStorageStatus(result);
+        if (!cancelled) publishAntigravityStorageStatus(result, seq);
       })
       .catch(() => {
-        if (!cancelled) setAntigravityStorageStatus(null);
+        if (!cancelled) publishAntigravityStorageStatus(null, seq);
       });
     return () => {
       cancelled = true;
     };
-  }, [antigravityEnabled, antigravityStorageThresholdBytes]);
+  }, [antigravityEnabled, antigravityStorageThresholdBytes, publishAntigravityStorageStatus]);
 
   const [antigravityInfo, setAntigravityInfo] = React.useState<AntigravityPanelInfo | null>(null);
   const antigravityFocusCooldownRef = React.useRef(createFocusCooldown(3_000));
@@ -2001,7 +2014,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
 
           {settingsTab === 'usage' && (
             <React.Suspense fallback={null}>
-              <UsageSettings onAntigravityStorageStatusChange={setAntigravityStorageStatus} />
+              <UsageSettings onAntigravityStorageStatusChange={publishAntigravityStorageStatus} />
             </React.Suspense>
           )}
 

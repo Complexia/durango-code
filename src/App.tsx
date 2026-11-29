@@ -2809,13 +2809,31 @@ const App: React.FC = () => {
   const [syncingAntigravityThreadId, setSyncingAntigravityThreadId] = useState<string | null>(null);
 
   const handleSyncAntigravityThreadTurns = useCallback(async (thread: Thread) => {
-    if (!thread || thread.remote || thread.status === 'running') return;
+    if (
+      !thread ||
+      thread.remote ||
+      thread.status === 'running' ||
+      Boolean(activeRunsByThreadRef.current[thread.id]) ||
+      pendingTurnStartsRef.current.has(thread.id)
+    ) {
+      return;
+    }
     if (syncingAntigravityThreadId === thread.id) return;
     const state = useOrionStore.getState();
     const project = findProjectById({ projects: state.projects, noProject: state.noProject }, thread.projectId);
     setSyncingAntigravityThreadId(thread.id);
     try {
-      const result = await syncAntigravityThreadLatestTurns(thread, project?.path ?? null);
+      const result = await syncAntigravityThreadLatestTurns(thread, project?.path ?? null, {
+        isThreadBusy: () => {
+          const latest = useOrionStore.getState().threads.find((candidate) => candidate.id === thread.id);
+          return Boolean(
+            !latest ||
+              latest.status === 'running' ||
+              activeRunsByThreadRef.current[thread.id] ||
+              pendingTurnStartsRef.current.has(thread.id)
+          );
+        },
+      });
       if (!result.ok) {
         toast.warning('Could not sync Antigravity turns', { description: result.error });
         return;
@@ -2838,7 +2856,10 @@ const App: React.FC = () => {
   }, [syncingAntigravityThreadId]);
 
   const deleteThreadWithRuntime = useCallback(
-    async (threadId: string, options?: { deleteAntigravitySession?: boolean }) => {
+    async (
+      threadId: string,
+      options?: { deleteAntigravitySession?: boolean; cleanSessionIds?: string[] }
+    ) => {
       const state = useOrionStore.getState();
       // Deleting another machine's thread here removes it from this
       // machine's list only (that machine keeps it): don't list it again.
@@ -2896,24 +2917,36 @@ const App: React.FC = () => {
       for (const thread of [...removedThreads].reverse()) deleteThread(thread.id);
 
       // Optional thread-delete sync with local Antigravity storage (`agy conversations clean`).
-      const shouldSyncDeleteAntigravity =
-        options?.deleteAntigravitySession ??
-        (state.providerSettings?.antigravity?.options?.antigravitySyncDeleteOnThreadDelete === true);
+      // NEVER silently inherit host settings for unprompted/paired deletions: only clean
+      // when explicitly requested, and restrict targets strictly to the confirmed snapshot
+      // intersected with currently cleanable (non-shared) sessions.
+      const shouldSyncDeleteAntigravity = options?.deleteAntigravitySession === true;
+      const confirmedSessionIdSet = Array.isArray(options?.cleanSessionIds)
+        ? new Set(options.cleanSessionIds.filter((id) => typeof id === 'string' && id.trim()))
+        : null;
       const remaining = useOrionStore.getState().threads;
       if (shouldSyncDeleteAntigravity && window.orion?.deleteAntigravityThreadSession) {
         const { cleanableSessionIds, skippedSharedSessionIds, remainingAntigravitySessionIds } =
           collectAntigravityCleanupTargets(removedThreads, remaining);
-        if (skippedSharedSessionIds.length > 0) {
+        const targetsToClean = confirmedSessionIdSet
+          ? cleanableSessionIds.filter((id) => confirmedSessionIdSet.has(id))
+          : [];
+        const skippedConfirmedShared = confirmedSessionIdSet
+          ? skippedSharedSessionIds.filter((id) => confirmedSessionIdSet.has(id))
+          : skippedSharedSessionIds;
+        if (skippedConfirmedShared.length > 0) {
           toast('Kept local Antigravity conversation', {
             description: 'Another active Durango thread still uses the same Antigravity session.',
           });
         }
-        for (const sessionId of cleanableSessionIds) {
+        const deletedThreadIds = removedThreads.map((candidate) => candidate.id);
+        for (const sessionId of targetsToClean) {
           const owner = removedThreads.find((candidate) => getLocalAntigravitySessionId(candidate) === sessionId);
           void window.orion
             .deleteAntigravityThreadSession({
               sessionId,
               threadId: owner?.id ?? threadId,
+              deletedThreadIds,
               remainingSessionIds: remainingAntigravitySessionIds,
             })
             .then((result) => {
@@ -10759,7 +10792,9 @@ const App: React.FC = () => {
         const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
         if (!thread) return { ok: false, error: 'Thread not found on this machine.' };
         const mirrored = Boolean(thread.remote?.threadId);
-        await deleteThreadWithRuntime(threadId);
+        // Paired remote delete commands never inherit the host's Antigravity
+        // thread-delete sync preference without explicit storage-cleanup intent.
+        await deleteThreadWithRuntime(threadId, { deleteAntigravitySession: false });
         return { ok: true, threadId, ...(mirrored ? { mirrored: true } : {}) };
       }
       return { ok: false, error: 'Unsupported remote command.' };
@@ -12895,9 +12930,12 @@ const App: React.FC = () => {
                         setThreadMenuOpen(false);
                         const threadId = selectedThread.id;
                         void confirmDeleteThreadDialog(threadId).then(
-                          ({ confirmed, deleteAntigravitySession }) => {
+                          ({ confirmed, deleteAntigravitySession, cleanSessionIds }) => {
                             if (confirmed) {
-                              void deleteThreadWithRuntime(threadId, { deleteAntigravitySession });
+                              void deleteThreadWithRuntime(threadId, {
+                                deleteAntigravitySession,
+                                cleanSessionIds,
+                              });
                             }
                           }
                         );

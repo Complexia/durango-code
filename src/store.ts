@@ -602,6 +602,10 @@ export type Message = {
   linkedTasks?: Array<Pick<LinkedBoardTask, 'id' | 'title' | 'description'>>;
   /** A user message steered into a running turn (⌘⏎): it doesn't start new work. */
   steer?: boolean;
+  /** Provider record identity preserved on imported messages for stable re-sync alignment. */
+  externalId?: string;
+  /** Zero-based position in the source provider transcript at import/sync time. */
+  sourceTurnIndex?: number;
 };
 
 // The run captions live with the shell summary that reads them (thread-shell.js).
@@ -826,6 +830,9 @@ export type Thread = {
     importedAt: string;
     lastSyncedAt?: string;
     syncedMessageCount?: number;
+    sourceTurnCount?: number;
+    sourceMessageCount?: number;
+    sourceUpdatedAt?: string;
   };
   /** Imported but not opened yet: the sidebar shows the source provider's icon until then. */
   importedUnseen?: boolean;
@@ -1554,8 +1561,18 @@ interface OrionState {
       messages: Message[];
       title?: string;
       updatedAt?: string;
+      sourceTurnCount?: number;
+      sourceMessageCount?: number;
+      sourceUpdatedAt?: string;
+      expectedAgentSessionId?: string | null;
+      expectedImportedSessionId?: string | null;
     }
-  ) => { addedCount: number; updatedCount: number; changed: boolean };
+  ) => {
+    addedCount: number;
+    updatedCount: number;
+    changed: boolean;
+    skippedReason?: 'not-found' | 'active-run' | 'binding-changed';
+  };
   /**
    * List a paired machine's threads here, like this machine's own: add a
    * mirror for each new one, keep the rest current, and drop the mirrors of
@@ -2848,10 +2865,51 @@ export const useOrionStore = create<OrionState>()(
         });
       },
       syncImportedThread: (threadId, incoming) => {
-        let outcome = { addedCount: 0, updatedCount: 0, changed: false };
+        let outcome: {
+          addedCount: number;
+          updatedCount: number;
+          changed: boolean;
+          skippedReason?: 'not-found' | 'active-run' | 'binding-changed';
+        } = { addedCount: 0, updatedCount: 0, changed: false };
         const syncedAt = incoming.updatedAt || new Date().toISOString();
         set((state) => {
+          const targetThread = state.threads.find((candidate) => candidate.id === threadId);
+          if (!targetThread || targetThread.remote) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'not-found' };
+            return {};
+          }
           const existingTranscript = state.transcripts[threadId];
+          const threadStatus = targetThread.status as string;
+          const hasRunningMessage =
+            existingTranscript?.messages.some((message) => message.status === 'running') ?? false;
+          const hasActiveRun =
+            threadStatus === 'running' ||
+            threadStatus === 'starting' ||
+            targetThread.summary?.workingSince != null ||
+            (targetThread.summary?.runningRunStarts?.length ?? 0) > 0 ||
+            hasRunningMessage;
+          if (hasActiveRun) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'active-run' };
+            return {};
+          }
+
+          const liveSessionId = targetThread.agentSessionIds?.[incoming.providerId] ?? null;
+          const importedSessionId =
+            targetThread.importedFrom?.providerId === incoming.providerId
+              ? targetThread.importedFrom.sessionId
+              : null;
+          const bindingChanged =
+            (liveSessionId !== null && liveSessionId !== incoming.sessionId) ||
+            (liveSessionId === null && importedSessionId !== incoming.sessionId) ||
+            (incoming.expectedAgentSessionId !== undefined && liveSessionId !== incoming.expectedAgentSessionId) ||
+            (incoming.expectedImportedSessionId !== undefined &&
+              importedSessionId !== incoming.expectedImportedSessionId) ||
+            Boolean(targetThread.pendingResumeContext && liveSessionId === null);
+          if (bindingChanged) {
+            outcome = { addedCount: 0, updatedCount: 0, changed: false, skippedReason: 'binding-changed' };
+            return {};
+          }
+
           const precomputed = existingTranscript
             ? reconcileImportedMessages(existingTranscript.messages, incoming.messages)
             : null;
@@ -2887,11 +2945,23 @@ export const useOrionStore = create<OrionState>()(
                   ? precomputed.messages.length
                   : Math.max(shell.summary?.messageCount ?? 0, incoming.messages.length);
                 const existingImported = shell.importedFrom;
+                const sourceCounts = {
+                  ...(typeof incoming.sourceTurnCount === 'number' && Number.isFinite(incoming.sourceTurnCount)
+                    ? { sourceTurnCount: incoming.sourceTurnCount }
+                    : {}),
+                  ...(typeof incoming.sourceMessageCount === 'number' && Number.isFinite(incoming.sourceMessageCount)
+                    ? { sourceMessageCount: incoming.sourceMessageCount }
+                    : {}),
+                  ...(incoming.sourceUpdatedAt || incoming.updatedAt
+                    ? { sourceUpdatedAt: incoming.sourceUpdatedAt ?? incoming.updatedAt }
+                    : {}),
+                };
                 const nextImportedFrom = existingImported
                   ? {
                       ...existingImported,
                       lastSyncedAt: syncedAt,
                       syncedMessageCount,
+                      ...sourceCounts,
                     }
                   : {
                       providerId: incoming.providerId,
@@ -2899,6 +2969,7 @@ export const useOrionStore = create<OrionState>()(
                       importedAt: shell.createdAt,
                       lastSyncedAt: syncedAt,
                       syncedMessageCount,
+                      ...sourceCounts,
                     };
                 return {
                   ...(nextTitle !== shell.title ? { title: nextTitle } : {}),

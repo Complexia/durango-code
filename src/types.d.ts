@@ -89,6 +89,10 @@ export type ImportedSessionTranscript = {
   title: string;
   createdAt: string;
   updatedAt?: string;
+  /** Exact turn count reported from the source transcript on read. */
+  sourceTurnCount?: number;
+  /** Exact message count reported from the source transcript on read. */
+  sourceMessageCount?: number;
   /** Provider model slug of the last turn, when recorded. */
   model: string | null;
   messages: import('./store').Message[];
@@ -178,8 +182,9 @@ export type AntigravityConversationsCleanResult =
 
 export type AntigravityDeleteThreadSessionInput = {
   sessionId: string;
-  threadId?: string | null;
-  remainingSessionIds?: string[];
+  threadId: string;
+  deletedThreadIds?: string[];
+  remainingSessionIds: string[];
 };
 
 export type AntigravityDeleteThreadSessionResult =
@@ -202,7 +207,13 @@ export type AntigravityDeleteThreadSessionResult =
       skipped?: boolean;
       reason?:
         | 'invalid-session-id'
+        | 'invalid-args'
+        | 'ownership-mismatch'
         | 'shared-session'
+        | 'cascade-blocked'
+        | 'unverified-target'
+        | 'session-active'
+        | 'teardown-failed'
         | 'not-installed'
         | 'unsupported-version'
         | 'parse-error'

@@ -82,7 +82,7 @@ export type SidebarV2Actions = {
   unsettleThread: (threadId: string) => void;
   deleteThreadWithRuntime: (
     threadId: string,
-    options?: { deleteAntigravitySession?: boolean }
+    options?: { deleteAntigravitySession?: boolean; cleanSessionIds?: string[] }
   ) => Promise<void>;
   /** A thread on another machine is likely to be opened: read its copy now. */
   readAheadRemoteThread: (threadId: string) => void;
@@ -465,9 +465,16 @@ export const ThreadRow = React.memo(function ThreadRow({
       icon: <Trash2 size={13} />,
       danger: true,
       run: () => {
-        void confirmDeleteThreadDialog(thread.id).then(({ confirmed, deleteAntigravitySession }) => {
-          if (confirmed) void model.deleteThreadWithRuntime(thread.id, { deleteAntigravitySession });
-        });
+        void confirmDeleteThreadDialog(thread.id).then(
+          ({ confirmed, deleteAntigravitySession, cleanSessionIds }) => {
+            if (confirmed) {
+              void model.deleteThreadWithRuntime(thread.id, {
+                deleteAntigravitySession,
+                cleanSessionIds,
+              });
+            }
+          }
+        );
       },
     },
   ];

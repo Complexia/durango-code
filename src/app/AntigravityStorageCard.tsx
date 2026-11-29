@@ -4,7 +4,8 @@ import { toast } from 'sonner';
 import {
   ANTIGRAVITY_STORAGE_THRESHOLD_PRESETS,
   evaluateStorageThreshold,
-  formatStorageBytes,
+  formatEditableStorageThreshold,
+  nextAntigravityStorageStatusSeq,
   parseStorageThresholdInput,
   thresholdPresetValueForBytes,
 } from '../antigravity-storage-helpers.js';
@@ -45,8 +46,9 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   onStatusChange,
 }: {
   onCleaned?: () => void;
-  onStatusChange?: (status: AntigravityConversationsListResult | null) => void;
+  onStatusChange?: (status: AntigravityConversationsListResult | null, seq: number) => void;
 }) {
+  const antigravityEnabled = useOrionStore((state) => state.providerSettings?.antigravity?.enabled !== false);
   const antigravityOptions = useOrionStore((state) => state.providerSettings?.antigravity?.options);
   const setProviderOptions = useOrionStore((state) => state.setProviderOptions);
 
@@ -70,7 +72,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   const presetFromStore = thresholdPresetValueForBytes(thresholdBytes);
   const [customThresholdMode, setCustomThresholdMode] = React.useState(presetFromStore === 'custom');
   const [customThresholdDraft, setCustomThresholdDraft] = React.useState(
-    presetFromStore === 'custom' && thresholdBytes ? formatStorageBytes(thresholdBytes) : ''
+    presetFromStore === 'custom' && thresholdBytes ? formatEditableStorageThreshold(thresholdBytes) : ''
   );
   const [customThresholdError, setCustomThresholdError] = React.useState<string | null>(null);
 
@@ -78,7 +80,13 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
     const nextPreset = thresholdPresetValueForBytes(thresholdBytes);
     if (nextPreset === 'custom') {
       setCustomThresholdMode(true);
-      setCustomThresholdDraft(thresholdBytes ? formatStorageBytes(thresholdBytes) : '');
+      setCustomThresholdDraft((current) => {
+        const parsedCurrent = parseStorageThresholdInput(current);
+        if (parsedCurrent.ok && parsedCurrent.bytes === thresholdBytes && current.trim()) {
+          return current;
+        }
+        return thresholdBytes ? formatEditableStorageThreshold(thresholdBytes) : '';
+      });
     } else if (nextPreset !== 'off') {
       setCustomThresholdMode(false);
       setCustomThresholdError(null);
@@ -87,10 +95,13 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
 
   const selectedPreset = CLEANUP_PRESETS.find((p) => p.id === presetId) ?? CLEANUP_PRESETS[0];
   const thresholdSelectValue = customThresholdMode ? 'custom' : presetFromStore;
-  const thresholdEval = evaluateStorageThreshold(status, thresholdBytes);
+  const thresholdEval = antigravityEnabled
+    ? evaluateStorageThreshold(status, thresholdBytes)
+    : evaluateStorageThreshold(null, null);
 
   const onStatusChangeRef = React.useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const refreshSeqRef = React.useRef(0);
 
   const refresh = React.useCallback(async () => {
     const listFn = window.orion?.listAntigravityConversations;
@@ -98,12 +109,16 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
       setLoading(false);
       return;
     }
+    const seq = nextAntigravityStorageStatusSeq();
+    refreshSeqRef.current = seq;
     setLoading(true);
     try {
       const result = await listFn({ limit: 5, sort: 'size' });
+      if (seq !== refreshSeqRef.current) return;
       setStatus(result);
-      onStatusChangeRef.current?.(result);
+      onStatusChangeRef.current?.(result, seq);
     } catch (error) {
+      if (seq !== refreshSeqRef.current) return;
       const failed: AntigravityConversationsListResult = {
         ok: false,
         supported: false,
@@ -111,14 +126,19 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
         error: error instanceof Error ? error.message : String(error),
       };
       setStatus(failed);
-      onStatusChangeRef.current?.(failed);
+      onStatusChangeRef.current?.(failed, seq);
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   React.useEffect(() => {
     void refresh();
+    return () => {
+      refreshSeqRef.current = nextAntigravityStorageStatusSeq();
+    };
   }, [refresh]);
 
   const handlePresetChange = (nextId: string) => {
@@ -133,7 +153,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
     if (nextValue === 'custom') {
       setCustomThresholdMode(true);
       if (!customThresholdDraft && thresholdBytes) {
-        setCustomThresholdDraft(formatStorageBytes(thresholdBytes));
+        setCustomThresholdDraft(formatEditableStorageThreshold(thresholdBytes));
       }
       return;
     }
@@ -145,7 +165,8 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   };
 
   const handleApplyCustomThreshold = () => {
-    const parsed = parseStorageThresholdInput(customThresholdDraft);
+    const trimmed = customThresholdDraft.trim();
+    const parsed = parseStorageThresholdInput(trimmed);
     if (!parsed.ok) {
       setCustomThresholdError(parsed.error);
       return;
@@ -157,7 +178,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
     if (parsed.bytes === null) {
       setCustomThresholdMode(false);
     } else {
-      setCustomThresholdDraft(formatStorageBytes(parsed.bytes));
+      setCustomThresholdDraft(trimmed);
     }
   };
 

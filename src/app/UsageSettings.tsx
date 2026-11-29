@@ -781,7 +781,7 @@ const PlanLimitsSection = ({
 const UsageSettings = React.memo(function UsageSettings({
   onAntigravityStorageStatusChange,
 }: {
-  onAntigravityStorageStatusChange?: (status: AntigravityConversationsListResult | null) => void;
+  onAntigravityStorageStatusChange?: (status: AntigravityConversationsListResult | null, seq: number) => void;
 }) {
   const threads = useOrionStore(useShallow((state) => state.threads));
   const antigravityEnabled = useOrionStore((state) => state.providerSettings?.antigravity?.enabled !== false);
@@ -1150,7 +1150,7 @@ const UsageSettings = React.memo(function UsageSettings({
         </div>
       )}
 
-      {(provider === 'all' || provider === 'antigravity') && (
+      {antigravityEnabled && (provider === 'all' || provider === 'antigravity') && (
         <AntigravityStorageCard
           onCleaned={() => void load(true)}
           onStatusChange={onAntigravityStorageStatusChange}

@@ -12,12 +12,40 @@ export const IMPORT_DATE_RANGES = [
   { value: '90d', label: 'Past 90 days', days: 90 },
 ];
 
-export const normalizeImportPath = (value) =>
-  typeof value === 'string' ? value.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+const defaultCaseInsensitivePaths = () => {
+  if (typeof process !== 'undefined' && typeof process.platform === 'string') {
+    return process.platform === 'win32' || process.platform === 'darwin';
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.platform === 'string') {
+    return /mac|win/i.test(navigator.platform);
+  }
+  return false;
+};
+
+export const normalizeImportPath = (value) => {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const slashed = trimmed.replace(/\\/g, '/');
+  if (/^\/+$/.test(slashed)) return '/';
+  if (/^[A-Za-z]:\/+$/.test(slashed)) return `${slashed.slice(0, 2)}/`;
+  return slashed.replace(/\/+$/, '');
+};
+
+export const importPathComparisonKey = (
+  value,
+  { caseInsensitive = defaultCaseInsensitivePaths() } = {}
+) => {
+  const normalized = normalizeImportPath(value);
+  if (!normalized) return '';
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+};
 
 export const importFolderName = (value) => {
   const normalized = normalizeImportPath(value);
-  return normalized.split('/').filter(Boolean).at(-1) ?? value ?? '';
+  if (!normalized) return typeof value === 'string' ? value : '';
+  if (normalized === '/' || /^[A-Za-z]:\/$/.test(normalized)) return normalized;
+  return normalized.split('/').filter(Boolean).at(-1) ?? normalized;
 };
 
 const startOfLocalTodayMs = (nowMs) => {
@@ -31,7 +59,7 @@ export const isSessionInDateRange = (session, dateRange, nowMs = Date.now()) => 
   const parsed = Date.parse(session?.updatedAt ?? '');
   if (!Number.isFinite(parsed)) return false;
   if (dateRange === 'today') {
-    // "Today" matches since local midnight (or within the last 24h if midnight is < 24h ago).
+    // "Today" matches since local midnight.
     return parsed >= startOfLocalTodayMs(nowMs);
   }
   const entry = IMPORT_DATE_RANGES.find((item) => item.value === dateRange);
@@ -45,11 +73,18 @@ export const isSessionInDateRange = (session, dateRange, nowMs = Date.now()) => 
  */
 export const filterImportableSessions = (
   sessions,
-  { query = '', projectCwd = 'all', dateRange = 'any', providerId = 'all', nowMs = Date.now() } = {}
+  {
+    query = '',
+    projectCwd = 'all',
+    dateRange = 'any',
+    providerId = 'all',
+    nowMs = Date.now(),
+    caseInsensitive = defaultCaseInsensitivePaths(),
+  } = {}
 ) => {
   const list = Array.isArray(sessions) ? sessions : [];
   const normalizedProject =
-    projectCwd && projectCwd !== 'all' ? normalizeImportPath(projectCwd).toLowerCase() : '';
+    projectCwd && projectCwd !== 'all' ? importPathComparisonKey(projectCwd, { caseInsensitive }) : '';
   const tokens = String(query ?? '')
     .trim()
     .toLowerCase()
@@ -60,7 +95,10 @@ export const filterImportableSessions = (
     if (!session) return false;
     if (providerId && providerId !== 'all' && session.providerId !== providerId) return false;
     if (!isSessionInDateRange(session, dateRange, nowMs)) return false;
-    if (normalizedProject && normalizeImportPath(session.cwd).toLowerCase() !== normalizedProject) {
+    if (
+      normalizedProject &&
+      importPathComparisonKey(session.cwd, { caseInsensitive }) !== normalizedProject
+    ) {
       return false;
     }
     if (tokens.length > 0) {
@@ -80,21 +118,27 @@ export const filterImportableSessions = (
 
 /**
  * Returns distinct project folders from `sessions` with counts, placing
- * `currentProjectPath` first when present.
+ * `currentProjectPath` first when present. Preserves filesystem root `/` and
+ * uses platform-aware case sensitivity consistently with filtering.
  */
-export const distinctImportProjects = (sessions, currentProjectPath = null) => {
+export const distinctImportProjects = (
+  sessions,
+  currentProjectPath = null,
+  { caseInsensitive = defaultCaseInsensitivePaths() } = {}
+) => {
   const counts = new Map();
   const displayPaths = new Map();
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const normalized = normalizeImportPath(session?.cwd ?? '');
     if (!normalized) continue;
-    const key = normalized.toLowerCase();
+    const key = importPathComparisonKey(normalized, { caseInsensitive });
     counts.set(key, (counts.get(key) ?? 0) + 1);
     if (!displayPaths.has(key)) displayPaths.set(key, normalized);
   }
 
-  const currentNorm = normalizeImportPath(currentProjectPath ?? '');
-  const currentKey = currentNorm ? currentNorm.toLowerCase() : '';
+  const currentKey = currentProjectPath
+    ? importPathComparisonKey(currentProjectPath, { caseInsensitive })
+    : '';
 
   const entries = [...counts.entries()].map(([key, count]) => ({
     cwd: displayPaths.get(key),
@@ -106,9 +150,117 @@ export const distinctImportProjects = (sessions, currentProjectPath = null) => {
   entries.sort((a, b) => {
     if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
     if (b.count !== a.count) return b.count - a.count;
-    return a.name.localeCompare(b.name);
+    const byName = a.name.localeCompare(b.name);
+    if (byName !== 0) return byName;
+    return a.cwd.localeCompare(b.cwd);
   });
   return entries;
+};
+
+export const providerSessionKey = (providerId, sessionId) =>
+  providerId && sessionId ? `${providerId}:${sessionId}` : '';
+
+const parseIsoMs = (value) => {
+  if (typeof value !== 'string' || !value.trim()) return Number.NaN;
+  return Date.parse(value);
+};
+
+const comparableTimestampMs = (iso) => {
+  const ms = parseIsoMs(iso);
+  return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+};
+
+/**
+ * Indexes local Durango threads by `(providerId, sessionId)` with strict owner
+ * priority so picker targeting and re-sync never collide across providers or
+ * pick a prepended branched thread over the original imported owner:
+ * 1. Explicit `importedFrom` matching `(providerId, sessionId)` on an unbranched
+ *    thread still bound to the session (earliest `importedAt` wins).
+ * 2. Explicit `importedFrom` matching `(providerId, sessionId)` on an unbranched
+ *    thread (earliest `importedAt` wins).
+ * 3. Explicit `importedFrom` matching `(providerId, sessionId)` (other).
+ * 4. Unimported, unbranched thread actively bound via `agentSessionIds[providerId]`.
+ * 5. Branched / pending-fork thread inheriting `agentSessionIds[providerId]`.
+ */
+export const indexLinkedImportThreads = (threads) => {
+  const buckets = new Map();
+
+  const addCandidate = (providerId, sessionId, thread, isExplicit) => {
+    const key = providerSessionKey(providerId, sessionId);
+    if (!key) return;
+    const isBranched = Boolean(thread.branchedFromThreadId);
+    const isPendingFork =
+      Array.isArray(thread.pendingForkProviders) && thread.pendingForkProviders.includes(providerId);
+    const hasActiveBinding = thread.agentSessionIds?.[providerId] === sessionId;
+
+    let tier;
+    if (isExplicit) {
+      if (!isBranched && !isPendingFork && hasActiveBinding) tier = 0;
+      else if (!isBranched && !isPendingFork) tier = 1;
+      else tier = 2;
+    } else if (!isBranched && !isPendingFork) {
+      tier = 3;
+    } else {
+      tier = 4;
+    }
+
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    const existing = list.find((entry) => entry.thread.id === thread.id);
+    if (existing) {
+      if (tier < existing.tier) existing.tier = tier;
+      if (isExplicit) existing.isExplicit = true;
+      return;
+    }
+    list.push({
+      thread,
+      tier,
+      isExplicit,
+      rankMs: comparableTimestampMs(
+        isExplicit ? (thread.importedFrom?.importedAt ?? thread.createdAt) : thread.createdAt
+      ),
+    });
+  };
+
+  for (const thread of Array.isArray(threads) ? threads : []) {
+    if (!thread || thread.remote) continue;
+    const importedProvider = thread.importedFrom?.providerId;
+    const importedSession = thread.importedFrom?.sessionId;
+    if (importedProvider && importedSession) {
+      addCandidate(importedProvider, importedSession, thread, true);
+    }
+    for (const [providerId, sessionId] of Object.entries(thread.agentSessionIds ?? {})) {
+      if (providerId && sessionId) {
+        addCandidate(providerId, sessionId, thread, false);
+      }
+    }
+  }
+
+  const resolved = new Map();
+  for (const [key, list] of buckets) {
+    list.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.rankMs !== b.rankMs) return a.rankMs - b.rankMs;
+      return String(a.thread.id ?? '').localeCompare(String(b.thread.id ?? ''));
+    });
+    const explicitOwners = list.filter((entry) => entry.isExplicit);
+    resolved.set(key, {
+      thread: list[0].thread,
+      explicitOwner: list[0].isExplicit,
+      ambiguous: explicitOwners.length > 1,
+      candidates: list.map((entry) => entry.thread),
+    });
+  }
+  return resolved;
+};
+
+export const findLinkedImportThread = (threads, providerId, sessionId) => {
+  const key = providerSessionKey(providerId, sessionId);
+  if (!key) return null;
+  return indexLinkedImportThreads(threads).get(key)?.thread ?? null;
 };
 
 const isResumeOnlyPlaceholderMessage = (message) =>
@@ -120,14 +272,11 @@ const isResumeOnlyPlaceholderMessage = (message) =>
       (!Array.isArray(message.activities) || message.activities.length === 0)
   );
 
-const parseIsoMs = (value) => {
-  if (typeof value !== 'string' || !value.trim()) return Number.NaN;
-  return Date.parse(value);
-};
-
 /**
  * Detects whether an already-imported external session has newer turns or a
- * newer updated timestamp compared to its local Durango thread.
+ * newer updated timestamp compared to its local Durango thread, comparing
+ * source counts like-for-like so unanswered trailing prompts never cause
+ * sticky "Updated" badges.
  */
 export const detectImportedSessionUpdate = (summary, thread) => {
   if (!summary || !thread) {
@@ -136,9 +285,15 @@ export const detectImportedSessionUpdate = (summary, thread) => {
 
   const localMessageCount = thread.summary?.messageCount ?? 0;
   const localAgentRunCount = thread.summary?.agentRunCount ?? 0;
+  const savedSourceMessageCount = thread.importedFrom?.sourceMessageCount;
+  const savedSourceTurnCount = thread.importedFrom?.sourceTurnCount;
   const localSyncedCount = thread.importedFrom?.syncedMessageCount;
-  const baselineMessageCount =
-    typeof localSyncedCount === 'number' && Number.isFinite(localSyncedCount)
+
+  const hasSavedSourceMessageCount =
+    typeof savedSourceMessageCount === 'number' && Number.isFinite(savedSourceMessageCount);
+  const baselineMessageCount = hasSavedSourceMessageCount
+    ? savedSourceMessageCount
+    : typeof localSyncedCount === 'number' && Number.isFinite(localSyncedCount)
       ? Math.max(localMessageCount, localSyncedCount)
       : localMessageCount;
 
@@ -156,7 +311,7 @@ export const detectImportedSessionUpdate = (summary, thread) => {
     };
   }
 
-  // Higher explicit message count reported by the external transcript.
+  // Higher explicit message count reported by the external transcript (like-for-like).
   if (typeof summary.messageCount === 'number' && summary.messageCount > baselineMessageCount) {
     return {
       hasUpdates: true,
@@ -165,22 +320,47 @@ export const detectImportedSessionUpdate = (summary, thread) => {
     };
   }
 
-  // Higher explicit turn count (each user+agent exchange or user prompt turn).
-  if (
-    typeof summary.turnCount === 'number' &&
-    summary.turnCount > 0 &&
-    localAgentRunCount > 0 &&
-    summary.turnCount > localAgentRunCount
-  ) {
-    return {
-      hasUpdates: true,
-      newMessagesEstimate: summary.turnCount - localAgentRunCount,
-      reason: 'turn-count',
-    };
+  // Higher explicit turn count compared like-for-like against saved `sourceTurnCount`.
+  if (typeof summary.turnCount === 'number' && summary.turnCount > 0) {
+    if (typeof savedSourceTurnCount === 'number' && Number.isFinite(savedSourceTurnCount)) {
+      if (summary.turnCount > savedSourceTurnCount) {
+        return {
+          hasUpdates: true,
+          newMessagesEstimate: summary.turnCount - savedSourceTurnCount,
+          reason: 'turn-count',
+        };
+      }
+    } else if (
+      typeof summary.messageCount !== 'number' &&
+      localAgentRunCount > 0 &&
+      summary.turnCount > localAgentRunCount
+    ) {
+      return {
+        hasUpdates: true,
+        newMessagesEstimate: summary.turnCount - localAgentRunCount,
+        reason: 'turn-count',
+      };
+    }
   }
 
-  // Newer updatedAt timestamp compared to local thread's last sync / last message.
+  // Newer updatedAt timestamp compared like-for-like against saved `sourceUpdatedAt`
+  // or local thread's last sync / last message.
   const remoteUpdatedMs = parseIsoMs(summary.updatedAt);
+  const savedSourceUpdatedMs = parseIsoMs(thread.importedFrom?.sourceUpdatedAt);
+  if (Number.isFinite(remoteUpdatedMs) && Number.isFinite(savedSourceUpdatedMs)) {
+    if (remoteUpdatedMs > savedSourceUpdatedMs + 2_000) {
+      return {
+        hasUpdates: true,
+        newMessagesEstimate:
+          typeof summary.messageCount === 'number' && summary.messageCount > baselineMessageCount
+            ? summary.messageCount - baselineMessageCount
+            : 0,
+        reason: 'timestamp',
+      };
+    }
+    return { hasUpdates: false, newMessagesEstimate: 0, reason: null };
+  }
+
   const localCandidates = [
     parseIsoMs(thread.importedFrom?.lastSyncedAt),
     parseIsoMs(thread.importedFrom?.importedAt),
@@ -192,7 +372,11 @@ export const detectImportedSessionUpdate = (summary, thread) => {
 
   const localLatestMs = localCandidates.length > 0 ? Math.max(...localCandidates) : Number.NaN;
   // Require > 2s skew to avoid false positives from filesystem/clock rounding.
-  if (Number.isFinite(remoteUpdatedMs) && Number.isFinite(localLatestMs) && remoteUpdatedMs > localLatestMs + 2_000) {
+  if (
+    Number.isFinite(remoteUpdatedMs) &&
+    Number.isFinite(localLatestMs) &&
+    remoteUpdatedMs > localLatestMs + 2_000
+  ) {
     return {
       hasUpdates: true,
       newMessagesEstimate:
@@ -206,70 +390,206 @@ export const detectImportedSessionUpdate = (summary, thread) => {
   return { hasUpdates: false, newMessagesEstimate: 0, reason: null };
 };
 
+// Preserve internal/code-block whitespace verbatim; normalize only CRLF and outer edges.
 const normalizeMessageText = (text) =>
   String(text ?? '')
     .replace(/\r\n/g, '\n')
-    .replace(/\s+/g, ' ')
     .trim();
 
-const activitySignature = (activity) =>
-  `${activity?.type ?? ''}|${activity?.kind ?? ''}|${normalizeMessageText(activity?.title ?? '')}|${normalizeMessageText(activity?.detail ?? '')}`;
+const normalizeActivityText = (value) =>
+  typeof value === 'string' ? value.replace(/\r\n/g, '\n') : '';
 
-const activitiesMatch = (left, right) => {
+const activityIdentityKey = (activity) =>
+  JSON.stringify([
+    activity?.type ?? '',
+    activity?.kind ?? '',
+    normalizeActivityText(activity?.title),
+    normalizeActivityText(activity?.detail),
+    normalizeActivityText(activity?.input),
+  ]);
+
+const activityPayloadSignature = (activity) =>
+  JSON.stringify([
+    activity?.type ?? '',
+    activity?.kind ?? '',
+    normalizeActivityText(activity?.title),
+    normalizeActivityText(activity?.detail),
+    normalizeActivityText(activity?.input),
+    normalizeActivityText(activity?.output),
+    activity?.status ?? '',
+    typeof activity?.exitCode === 'number' ? activity.exitCode : null,
+    typeof activity?.contentOffset === 'number' ? activity.contentOffset : null,
+  ]);
+
+const activitiesEqual = (left, right) => {
   const a = Array.isArray(left) ? left : [];
   const b = Array.isArray(right) ? right : [];
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (activitySignature(a[i]) !== activitySignature(b[i])) return false;
+    if (activityPayloadSignature(a[i]) !== activityPayloadSignature(b[i])) return false;
   }
   return true;
 };
 
-const messagesSemanticallyMatch = (existing, incoming) => {
-  if (!existing || !incoming) return false;
-  if (existing.role !== incoming.role) return false;
+const mergeActivities = (existingActivities, incomingActivities) => {
+  const existing = Array.isArray(existingActivities) ? existingActivities : [];
+  const incoming = Array.isArray(incomingActivities) ? incomingActivities : [];
+  if (incoming.length === 0) return existing;
+  return incoming.map((act, index) => {
+    const prev = existing[index];
+    if (prev && prev.id && activityIdentityKey(prev) === activityIdentityKey(act)) {
+      return {
+        ...prev,
+        ...act,
+        id: prev.id,
+      };
+    }
+    return act;
+  });
+};
+
+const attachmentsSignature = (attachments) => {
+  const list = Array.isArray(attachments) ? attachments : [];
+  return JSON.stringify(
+    list.map((item) => [
+      item?.name ?? '',
+      item?.path ?? '',
+      item?.mimeType ?? '',
+      typeof item?.size === 'number' ? item.size : null,
+    ])
+  );
+};
+
+const toolCallsSignature = (toolCalls) => {
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  if (list.length === 0) return '';
+  try {
+    return JSON.stringify(list);
+  } catch {
+    return String(list.length);
+  }
+};
+
+const messagesHaveSameExternalId = (existing, incoming) =>
+  Boolean(
+    existing &&
+      incoming &&
+      existing.role === incoming.role &&
+      typeof existing.externalId === 'string' &&
+      existing.externalId &&
+      existing.externalId === incoming.externalId
+  );
+
+const messagesTextMatch = (existing, incoming) => {
+  if (!existing || !incoming || existing.role !== incoming.role) return false;
   const aText = normalizeMessageText(existing.content);
   const bText = normalizeMessageText(incoming.content);
   if (aText !== bText) return false;
-  if (existing.role === 'agent') {
-    // If both are text-empty (tool-only agent turns), compare activities.
-    if (!aText && !bText) {
-      return activitiesMatch(existing.activities, incoming.activities);
-    }
+  if (!aText && !bText && existing.role === 'agent') {
+    const aActs = Array.isArray(existing.activities) ? existing.activities : [];
+    const bActs = Array.isArray(incoming.activities) ? incoming.activities : [];
+    if (aActs.length === 0 && bActs.length === 0) return true;
+    return (
+      aActs.length > 0 &&
+      bActs.length >= aActs.length &&
+      aActs.every((act, idx) => activityIdentityKey(act) === activityIdentityKey(bActs[idx]))
+    );
   }
   return true;
 };
 
-const isInPlaceAgentTurnExtension = (existing, incoming) => {
-  if (!existing || !incoming) return false;
-  if (existing.role !== 'agent' || incoming.role !== 'agent') return false;
+/**
+ * Merges an aligned incoming message into an existing local message while
+ * preserving the local message `id`, local activity IDs, and local-only
+ * metadata. Detects content edits (whitespace-sensitive), newly available tool
+ * outputs/activities/toolCalls, attachments, and error status updates.
+ */
+const mergeAlignedMessage = (existing, incoming) => {
   const aText = normalizeMessageText(existing.content);
   const bText = normalizeMessageText(incoming.content);
-  const aActs = Array.isArray(existing.activities) ? existing.activities : [];
-  const bActs = Array.isArray(incoming.activities) ? incoming.activities : [];
+  const incomingHasActivities = Array.isArray(incoming.activities) && incoming.activities.length > 0;
+  const incomingHasError =
+    incoming.status === 'error' || Boolean(normalizeMessageText(incoming.error));
 
-  const textExtended = Boolean(bText) && (!aText || (bText.length > aText.length && bText.startsWith(aText)));
-  const actsExtended = bActs.length > aActs.length && aActs.every((act, idx) => activitySignature(act) === activitySignature(bActs[idx]));
-  if (!textExtended && !actsExtended) return false;
+  const contentChanged =
+    aText !== bText && (Boolean(bText) || incomingHasActivities || incomingHasError);
 
-  // Same starting timestamp if both present, or compatible prefix.
-  const aStart = parseIsoMs(existing.startedAt ?? existing.ts);
-  const bStart = parseIsoMs(incoming.startedAt ?? incoming.ts);
-  if (Number.isFinite(aStart) && Number.isFinite(bStart) && Math.abs(aStart - bStart) > 5 * 60_000) {
-    return false;
+  const activitiesChanged =
+    Array.isArray(incoming.activities) &&
+    (incoming.activities.length > 0 || (Array.isArray(existing.activities) && existing.activities.length > 0)) &&
+    !activitiesEqual(existing.activities, incoming.activities);
+
+  const toolCallsChanged =
+    Array.isArray(incoming.toolCalls) &&
+    incoming.toolCalls.length > 0 &&
+    toolCallsSignature(existing.toolCalls) !== toolCallsSignature(incoming.toolCalls);
+
+  const attachmentsChanged =
+    Array.isArray(incoming.attachments) &&
+    incoming.attachments.length > 0 &&
+    attachmentsSignature(existing.attachments) !== attachmentsSignature(incoming.attachments);
+
+  const statusChanged =
+    typeof incoming.status === 'string' &&
+    incoming.status !== existing.status &&
+    incoming.status !== 'running';
+
+  const errorChanged =
+    normalizeMessageText(incoming.error) !== normalizeMessageText(existing.error) &&
+    (Boolean(normalizeMessageText(incoming.error)) || statusChanged);
+
+  const updated =
+    contentChanged ||
+    activitiesChanged ||
+    toolCallsChanged ||
+    attachmentsChanged ||
+    statusChanged ||
+    errorChanged;
+
+  if (!updated) {
+    return { message: existing, updated: false };
   }
-  return true;
+
+  const nextActivities = activitiesChanged
+    ? mergeActivities(existing.activities, incoming.activities)
+    : existing.activities;
+
+  const nextMessage = {
+    ...existing,
+    ...(contentChanged ? { content: incoming.content } : {}),
+    ...(activitiesChanged ? { activities: nextActivities } : {}),
+    ...(toolCallsChanged ? { toolCalls: incoming.toolCalls } : {}),
+    ...(attachmentsChanged ? { attachments: incoming.attachments } : {}),
+    ...(statusChanged ? { status: incoming.status } : {}),
+    ...(errorChanged
+      ? normalizeMessageText(incoming.error)
+        ? { error: incoming.error }
+        : { error: undefined }
+      : {}),
+    ...(incoming.completedAt ? { completedAt: incoming.completedAt } : {}),
+    ...(incoming.modelId ? { modelId: incoming.modelId } : {}),
+    ...(incoming.externalId && !existing.externalId ? { externalId: incoming.externalId } : {}),
+    ...(typeof incoming.sourceTurnIndex === 'number'
+      ? { sourceTurnIndex: incoming.sourceTurnIndex }
+      : {}),
+    id: existing.id,
+  };
+
+  return { message: nextMessage, updated: true };
 };
 
 /**
  * Monotonically reconciles an existing thread's messages with a freshly read
  * external transcript:
  * - Replaces a lone resume-only placeholder once real transcript turns exist.
- * - Aligns existing messages forward by semantic role/content (survives fresh UUIDs
- *   generated on each read, and handles repeated short user prompts like "ok").
- * - Preserves all existing messages and their IDs (never truncates local history).
- * - Updates the final agent message in-place if the external turn gained extra text/tools.
- * - Appends only the strictly newer tail of incoming messages.
+ * - Aligns positionally (using provider `externalId`, role sequence, and index)
+ *   so repeated short exchanges like `ok / partial` never jump forward and drop
+ *   intermediate turns.
+ * - Updates rewritten/extended agent replies and newly available tool outputs,
+ *   attachments, or error status in place while preserving local IDs and
+ *   local-only metadata (never appending duplicate consecutive agent bubbles).
+ * - Compares message content without collapsing significant code/text whitespace.
+ * - Preserves all existing messages (never truncates local history).
  */
 export const reconcileImportedMessages = (existingMessages, incomingMessages) => {
   const existing = Array.isArray(existingMessages) ? existingMessages : [];
@@ -297,44 +617,79 @@ export const reconcileImportedMessages = (existingMessages, incomingMessages) =>
     };
   }
 
-  // Walk monotonically forward matching existing messages against incoming messages.
   let incomingCursor = 0;
-  let lastMatchedIncomingIndex = -1;
+  let lastAlignedExistingIndex = -1;
+  let lastAlignedIncomingIndex = -1;
   let matchedCount = 0;
   let updatedCount = 0;
   const merged = existing.slice();
 
   for (let existingIndex = 0; existingIndex < existing.length; existingIndex += 1) {
+    if (incomingCursor >= incoming.length) break;
     const current = existing[existingIndex];
-    let foundIndex = -1;
-    for (let j = incomingCursor; j < incoming.length; j += 1) {
-      if (messagesSemanticallyMatch(current, incoming[j])) {
-        foundIndex = j;
-        break;
+    // Local system banners do not exist in provider transcripts; preserve in place.
+    if (current.role === 'system') continue;
+
+    // 1. Authoritative provider identity match (`externalId`) at or ahead of cursor.
+    if (typeof current.externalId === 'string' && current.externalId) {
+      let idMatchIndex = -1;
+      for (let j = incomingCursor; j < incoming.length; j += 1) {
+        if (messagesHaveSameExternalId(current, incoming[j])) {
+          idMatchIndex = j;
+          break;
+        }
+      }
+      if (idMatchIndex !== -1) {
+        const res = mergeAlignedMessage(current, incoming[idMatchIndex]);
+        merged[existingIndex] = res.message;
+        if (res.updated) updatedCount += 1;
+        matchedCount += 1;
+        lastAlignedExistingIndex = existingIndex;
+        lastAlignedIncomingIndex = idMatchIndex;
+        incomingCursor = idMatchIndex + 1;
+        continue;
       }
     }
-    if (foundIndex !== -1) {
-      matchedCount += 1;
-      lastMatchedIncomingIndex = foundIndex;
-      incomingCursor = foundIndex + 1;
-      continue;
-    }
 
-    // Check if the final existing message is an agent turn that was extended externally.
-    if (
-      existingIndex === existing.length - 1 &&
-      incomingCursor < incoming.length &&
-      isInPlaceAgentTurnExtension(current, incoming[incomingCursor])
-    ) {
-      const ext = incoming[incomingCursor];
-      merged[existingIndex] = {
-        ...ext,
-        id: current.id,
-      };
-      matchedCount += 1;
-      updatedCount += 1;
-      lastMatchedIncomingIndex = incomingCursor;
-      incomingCursor += 1;
+    // 2. Positional alignment at `incomingCursor` (never jump forward across turns).
+    const candidate = incoming[incomingCursor];
+    if (current.role === candidate.role) {
+      if (messagesTextMatch(current, candidate)) {
+        const res = mergeAlignedMessage(current, candidate);
+        merged[existingIndex] = res.message;
+        if (res.updated) updatedCount += 1;
+        matchedCount += 1;
+        lastAlignedExistingIndex = existingIndex;
+        lastAlignedIncomingIndex = incomingCursor;
+        incomingCursor += 1;
+        continue;
+      }
+
+      if (current.role === 'agent') {
+        const followsAlignedTurn =
+          (existingIndex === 0 && incomingCursor === 0) ||
+          (lastAlignedExistingIndex >= 0 &&
+            lastAlignedIncomingIndex === incomingCursor - 1 &&
+            existing
+              .slice(lastAlignedExistingIndex + 1, existingIndex)
+              .every((msg) => msg.role === 'system'));
+        const nextPositionalMatches =
+          existingIndex + 1 < existing.length &&
+          incomingCursor + 1 < incoming.length &&
+          (messagesHaveSameExternalId(existing[existingIndex + 1], incoming[incomingCursor + 1]) ||
+            messagesTextMatch(existing[existingIndex + 1], incoming[incomingCursor + 1]));
+
+        if (followsAlignedTurn || nextPositionalMatches) {
+          const res = mergeAlignedMessage(current, candidate);
+          merged[existingIndex] = res.message;
+          if (res.updated) updatedCount += 1;
+          matchedCount += 1;
+          lastAlignedExistingIndex = existingIndex;
+          lastAlignedIncomingIndex = incomingCursor;
+          incomingCursor += 1;
+          continue;
+        }
+      }
     }
   }
 
@@ -353,7 +708,7 @@ export const reconcileImportedMessages = (existingMessages, incomingMessages) =>
     };
   }
 
-  const tail = incoming.slice(lastMatchedIncomingIndex + 1);
+  const tail = incoming.slice(lastAlignedIncomingIndex + 1);
   if (tail.length === 0 && updatedCount === 0) {
     return { messages: existing, addedCount: 0, updatedCount: 0, changed: false };
   }

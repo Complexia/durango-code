@@ -85,6 +85,7 @@ import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveA
 import { antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { clearCachedAntigravityAcpInfo, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
+import { getProtectedAntigravitySessionIds } from './antigravity-storage-helpers.js';
 import {
   createAntigravityCleanupController,
   deleteSingleAntigravityConversation,
@@ -10610,24 +10611,94 @@ ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
 });
 
 // Strictly scoped single-session Antigravity deletion for thread-delete sync.
-// Evicts any active warm ACP session for `sessionId` first and NEVER passes
-// bulk filter flags (`--older-than`, `--min-size`, `--keep-recent`).
+// Requires explicit `remainingSessionIds`, verifies thread ownership/binding
+// before touching any runtime or invoking `agy`, reserves/closes the session
+// fail-closed, verifies exact single-ID dry-run match, and NEVER passes bulk
+// filter flags (`--older-than`, `--min-size`, `--keep-recent`).
 ipcMain.handle('antigravity:deleteThreadSession', async (_event, input) => {
   try {
     const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : '';
     const threadId = typeof input?.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : null;
-    const remainingSessionIds = Array.isArray(input?.remainingSessionIds)
-      ? input.remainingSessionIds.filter((value) => typeof value === 'string')
-      : [];
+    if (
+      !Array.isArray(input?.remainingSessionIds) ||
+      !input.remainingSessionIds.every((value) => typeof value === 'string')
+    ) {
+      return {
+        ok: false,
+        supported: false,
+        reason: 'invalid-args',
+        error: 'Explicit remainingSessionIds array is required before deleting an Antigravity session.',
+      };
+    }
+    if (!threadId) {
+      return {
+        ok: false,
+        supported: false,
+        reason: 'invalid-args',
+        error: 'Owning threadId is required before deleting an Antigravity session.',
+      };
+    }
+    const remainingSessionIds = input.remainingSessionIds;
+    const deletedThreadIds = new Set([threadId]);
+    if (Array.isArray(input?.deletedThreadIds)) {
+      for (const id of input.deletedThreadIds) {
+        if (typeof id === 'string' && id.trim()) deletedThreadIds.add(id.trim());
+      }
+    }
+
+    // Verify live runtime ownership before touching any session process.
+    const liveThreadSessionId = antigravitySessionManager.getThreadSessionId(threadId);
+    if (liveThreadSessionId && liveThreadSessionId !== sessionId) {
+      return {
+        ok: false,
+        supported: true,
+        reason: 'ownership-mismatch',
+        error: 'Thread runtime is currently bound to a different Antigravity conversation.',
+      };
+    }
+
+    // Cross-check persisted thread index when available: reject if the named
+    // thread does not own `sessionId`, or if another surviving local thread
+    // still references `sessionId`.
+    const index = await readThreadsIndex().catch(() => null);
+    if (index && Array.isArray(index.entries)) {
+      const ownerEntry = index.entries.find((entry) => entry?.id === threadId);
+      if (ownerEntry) {
+        const ownerSessions = getProtectedAntigravitySessionIds(ownerEntry.shell);
+        if (!ownerSessions.includes(sessionId)) {
+          return {
+            ok: false,
+            supported: true,
+            reason: 'ownership-mismatch',
+            error: 'Specified thread does not own this Antigravity conversation.',
+          };
+        }
+      }
+      const otherPersistedOwner = index.entries.find(
+        (entry) =>
+          entry &&
+          !deletedThreadIds.has(entry.id) &&
+          !entry.shell?.remote &&
+          getProtectedAntigravitySessionIds(entry.shell).includes(sessionId)
+      );
+      if (otherPersistedOwner) {
+        return {
+          ok: false,
+          skipped: true,
+          supported: true,
+          reason: 'shared-session',
+          error: 'Another active thread still uses this Antigravity conversation.',
+        };
+      }
+    }
+
     return await deleteSingleAntigravityConversation({
       sessionId,
       remainingSessionIds,
-      closeWarmSession: async (targetSessionId) => {
-        if (threadId) {
-          await antigravitySessionManager.disposeThread(threadId).catch(() => {});
-        }
-        await antigravitySessionManager.disposeBySessionId(targetSessionId).catch(() => {});
-      },
+      withCleanupReservation: (targetSessionId, run) =>
+        antigravitySessionManager.withSessionCleanupReservation(targetSessionId, run, {
+          allowThreadIds: deletedThreadIds,
+        }),
     });
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };

@@ -122,11 +122,12 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         return;
       }
       if (event.key === 'Tab') {
-        const focusables = [
+        const candidates: Array<HTMLElement | null> = [
           checkboxRef.current && !checkboxRef.current.disabled ? checkboxRef.current : null,
           cancelRef.current,
           confirmRef.current,
-        ].filter((element): element is HTMLElement => element !== null);
+        ];
+        const focusables = candidates.filter((element): element is HTMLElement => element !== null);
         if (focusables.length < 2) return;
         const currentIndex = focusables.indexOf(document.activeElement as HTMLElement);
         event.preventDefault();

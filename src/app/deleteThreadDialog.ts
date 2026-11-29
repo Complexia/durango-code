@@ -5,6 +5,7 @@ import { confirmDialogWithChoice } from './ConfirmDialog';
 export type DeleteThreadConfirmResult = {
   confirmed: boolean;
   deleteAntigravitySession: boolean;
+  cleanSessionIds: string[];
 };
 
 /**
@@ -68,8 +69,10 @@ export const confirmDeleteThreadDialog = async (threadId: string): Promise<Delet
     tone: 'danger',
   });
 
+  const shouldClean = result.confirmed && hasCleanable && result.checked;
   return {
     confirmed: result.confirmed,
-    deleteAntigravitySession: result.confirmed && hasCleanable && result.checked,
+    deleteAntigravitySession: shouldClean,
+    cleanSessionIds: shouldClean ? [...cleanableSessionIds] : [],
   };
 };

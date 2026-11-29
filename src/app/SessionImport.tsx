@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Folder, Loader2, MoreHorizontal, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AgentModel } from '../agentCatalog';
@@ -9,7 +9,9 @@ import {
   filterImportableSessions,
   IMPORT_DATE_RANGES,
   importFolderName,
-  normalizeImportPath,
+  importPathComparisonKey,
+  indexLinkedImportThreads,
+  providerSessionKey,
   type ImportDateRangeId,
 } from '../session-import-helpers.js';
 import {
@@ -62,25 +64,60 @@ const formatRelativeUpdated = (iso: string) => {
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 };
 
-/** Maps provider session ids to their owning local Durango thread (excluding remote mirrors). */
-const threadsByProviderSessionId = (threads: Thread[]) => {
-  const map = new Map<string, Thread>();
-  for (const thread of threads) {
-    if (thread.remote) continue;
-    for (const id of Object.values(thread.agentSessionIds ?? {})) {
-      if (id && !map.has(id)) map.set(id, thread);
+/**
+ * Per-thread re-sync serializer + monotonic generation guard so concurrent or
+ * out-of-order re-syncs for the same thread never race or commit stale reads.
+ */
+const inFlightSyncByThreadId = new Map<string, Promise<unknown>>();
+const syncGenerationByThreadId = new Map<string, number>();
+
+const runSerializedThreadSync = <T,>(
+  threadId: string,
+  task: (isCurrent: () => boolean) => Promise<T>
+): Promise<T> => {
+  const gen = (syncGenerationByThreadId.get(threadId) ?? 0) + 1;
+  syncGenerationByThreadId.set(threadId, gen);
+  const previous = inFlightSyncByThreadId.get(threadId) ?? Promise.resolve();
+  const isCurrent = () => syncGenerationByThreadId.get(threadId) === gen;
+  const next = previous
+    .catch(() => {})
+    .then(() => task(isCurrent));
+  inFlightSyncByThreadId.set(threadId, next);
+  void next.finally(() => {
+    if (inFlightSyncByThreadId.get(threadId) === next) {
+      inFlightSyncByThreadId.delete(threadId);
     }
-    if (thread.importedFrom?.sessionId && !map.has(thread.importedFrom.sessionId)) {
-      map.set(thread.importedFrom.sessionId, thread);
-    }
-  }
-  return map;
+  });
+  return next;
+};
+
+const deriveTranscriptSourceCounts = (
+  transcript: ImportedSessionTranscript,
+  fallback?: Pick<ImportableSessionSummary, 'turnCount' | 'messageCount' | 'updatedAt'> | null
+) => {
+  const sourceMessageCount =
+    typeof transcript.sourceMessageCount === 'number' && Number.isFinite(transcript.sourceMessageCount)
+      ? transcript.sourceMessageCount
+      : typeof fallback?.messageCount === 'number' && Number.isFinite(fallback.messageCount)
+        ? fallback.messageCount
+        : transcript.messages.length;
+  const userCount = transcript.messages.filter((m) => m.role === 'user').length;
+  const agentCount = transcript.messages.filter((m) => m.role === 'agent').length;
+  const sourceTurnCount =
+    typeof transcript.sourceTurnCount === 'number' && Number.isFinite(transcript.sourceTurnCount)
+      ? transcript.sourceTurnCount
+      : typeof fallback?.turnCount === 'number' && Number.isFinite(fallback.turnCount)
+        ? fallback.turnCount
+        : Math.max(userCount, agentCount);
+  const sourceUpdatedAt = transcript.updatedAt ?? fallback?.updatedAt ?? undefined;
+  return { sourceTurnCount, sourceMessageCount, sourceUpdatedAt };
 };
 
 /**
  * Only exclude native non-Antigravity sessions that were NOT imported externally
  * (so previously imported sessions and Antigravity sessions remain visible for
- * update detection and one-click re-sync).
+ * update detection and one-click re-sync). Provider-qualified to avoid cross-
+ * provider ID collisions.
  */
 const scanExcludeSessionIds = (threads: Thread[]) => {
   const excluded = new Set<string>();
@@ -88,7 +125,9 @@ const scanExcludeSessionIds = (threads: Thread[]) => {
     if (thread.remote) continue;
     if (thread.importedFrom?.sessionId) continue;
     for (const [providerId, sessionId] of Object.entries(thread.agentSessionIds ?? {})) {
-      if (providerId !== 'antigravity' && sessionId) excluded.add(sessionId);
+      if (providerId !== 'antigravity' && sessionId) {
+        excluded.add(providerSessionKey(providerId, sessionId));
+      }
     }
   }
   return [...excluded];
@@ -123,9 +162,14 @@ const resolveImportedModelId = (
 const toThread = (
   transcript: ImportedSessionTranscript,
   projectId: string,
-  models: AgentModel[]
+  models: AgentModel[],
+  sourceSummary?: Pick<ImportableSessionSummary, 'turnCount' | 'messageCount' | 'updatedAt'> | null
 ): ThreadRecord => {
-  const syncedAt = transcript.updatedAt ?? new Date().toISOString();
+  const syncedAt = transcript.updatedAt ?? sourceSummary?.updatedAt ?? new Date().toISOString();
+  const { sourceTurnCount, sourceMessageCount, sourceUpdatedAt } = deriveTranscriptSourceCounts(
+    transcript,
+    sourceSummary
+  );
   return {
     id: crypto.randomUUID(),
     projectId,
@@ -141,6 +185,9 @@ const toThread = (
       importedAt: new Date().toISOString(),
       lastSyncedAt: syncedAt,
       syncedMessageCount: transcript.messages.length,
+      sourceTurnCount,
+      sourceMessageCount,
+      ...(sourceUpdatedAt ? { sourceUpdatedAt } : {}),
     },
     importedUnseen: true,
     messages: transcript.messages,
@@ -151,50 +198,131 @@ const toThread = (
  * Reads the latest local Antigravity transcript for an existing thread and
  * smoothly reconciles newly added turns into that thread without creating a
  * duplicate thread, duplicating messages, or clobbering local draft text.
+ * Serialized per thread and guarded against active runs / binding changes.
  */
 export const syncAntigravityThreadLatestTurns = async (
   thread: Thread,
-  projectPath: string | null | undefined
-): Promise<{ ok: boolean; addedCount: number; updatedCount: number; error?: string }> => {
+  projectPath: string | null | undefined,
+  options?: { isThreadBusy?: () => boolean }
+): Promise<{
+  ok: boolean;
+  addedCount: number;
+  updatedCount: number;
+  skippedReason?: 'active-run' | 'binding-changed' | 'stale' | 'not-found';
+  error?: string;
+}> => {
   const readFn = window.orion?.readImportableSessions;
-  const sessionId =
-    thread.agentSessionIds?.antigravity ||
-    (thread.importedFrom?.providerId === 'antigravity' ? thread.importedFrom.sessionId : null);
+  const expectedAgentSessionId = thread.agentSessionIds?.antigravity ?? null;
+  const expectedImportedSessionId =
+    thread.importedFrom?.providerId === 'antigravity' ? thread.importedFrom.sessionId : null;
+  const sessionId = expectedAgentSessionId || expectedImportedSessionId;
   if (!readFn || !sessionId) {
     return { ok: false, addedCount: 0, updatedCount: 0, error: 'This thread has no local Antigravity session to sync.' };
   }
 
-  const result = await readFn({
-    sessions: [
-      {
-        providerId: 'antigravity',
-        filePath: '',
-        sessionId,
-        cwd: projectPath ?? '',
-        title: thread.title,
-        createdAt: thread.createdAt,
-      },
-    ],
-  }).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
+  return runSerializedThreadSync(thread.id, async (isCurrent) => {
+    if (options?.isThreadBusy?.()) {
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        skippedReason: 'active-run' as const,
+        error: 'Wait for the active run to finish before syncing turns.',
+      };
+    }
 
-  if (!result.ok) {
-    return { ok: false, addedCount: 0, updatedCount: 0, error: result.error };
-  }
-  const transcript = result.sessions[0];
-  if (!transcript) {
-    return { ok: false, addedCount: 0, updatedCount: 0, error: 'No local Antigravity transcript was found for this thread.' };
-  }
+    const result = await readFn({
+      sessions: [
+        {
+          providerId: 'antigravity',
+          filePath: '',
+          sessionId,
+          cwd: projectPath ?? '',
+          title: thread.title,
+          createdAt: thread.createdAt,
+        },
+      ],
+    }).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
 
-  await ensureThreadTranscript(thread.id);
-  const outcome = useOrionStore.getState().syncImportedThread(thread.id, {
-    providerId: 'antigravity',
-    sessionId: transcript.sessionId,
-    messages: transcript.messages,
-    title: transcript.title,
-    updatedAt: transcript.updatedAt,
+    if (!isCurrent()) {
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        skippedReason: 'stale' as const,
+        error: 'A newer sync superseded this read.',
+      };
+    }
+    if (!result.ok) {
+      return { ok: false, addedCount: 0, updatedCount: 0, error: result.error };
+    }
+    const transcript = result.sessions[0];
+    if (!transcript) {
+      return { ok: false, addedCount: 0, updatedCount: 0, error: 'No local Antigravity transcript was found for this thread.' };
+    }
+
+    try {
+      await ensureThreadTranscript(thread.id);
+    } catch (error) {
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    if (!isCurrent()) {
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        skippedReason: 'stale' as const,
+        error: 'A newer sync superseded this read.',
+      };
+    }
+    if (options?.isThreadBusy?.()) {
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        skippedReason: 'active-run' as const,
+        error: 'Wait for the active run to finish before syncing turns.',
+      };
+    }
+
+    const { sourceTurnCount, sourceMessageCount, sourceUpdatedAt } = deriveTranscriptSourceCounts(transcript);
+    const outcome = useOrionStore.getState().syncImportedThread(thread.id, {
+      providerId: 'antigravity',
+      sessionId: transcript.sessionId,
+      messages: transcript.messages,
+      title: transcript.title,
+      updatedAt: transcript.updatedAt,
+      sourceTurnCount,
+      sourceMessageCount,
+      sourceUpdatedAt,
+      expectedAgentSessionId,
+      expectedImportedSessionId,
+    });
+
+    if (outcome.skippedReason) {
+      const error =
+        outcome.skippedReason === 'active-run'
+          ? 'Skipped sync because this thread is currently running.'
+          : outcome.skippedReason === 'binding-changed'
+            ? 'Skipped sync because this thread’s session binding changed.'
+            : 'Thread is no longer available.';
+      return {
+        ok: false,
+        addedCount: 0,
+        updatedCount: 0,
+        skippedReason: outcome.skippedReason,
+        error,
+      };
+    }
+
+    return { ok: true, addedCount: outcome.addedCount, updatedCount: outcome.updatedCount };
   });
-
-  return { ok: true, addedCount: outcome.addedCount, updatedCount: outcome.updatedCount };
 };
 
 const ProviderBadgeIcon = ({ providerId }: { providerId: ImportProviderId }) => {
@@ -222,19 +350,35 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
   const [dateRange, setDateRange] = useState<ImportDateRangeId>('30d');
   const [providerFilter, setProviderFilter] = useState<'all' | ImportProviderId>('all');
   const [showUpToDate, setShowUpToDate] = useState(false);
-  const [busySessionIds, setBusySessionIds] = useState<Record<string, boolean>>({});
+  const [busySessionKeys, setBusySessionKeys] = useState<Record<string, boolean>>({});
+  const scanSeqRef = useRef(0);
+
+  useEffect(
+    () => () => {
+      scanSeqRef.current += 1;
+    },
+    []
+  );
+
+  const closePanel = () => {
+    scanSeqRef.current += 1;
+    setPhase({ kind: 'idle' });
+  };
 
   const currentProject = useMemo(
     () => findProjectById({ projects, noProject }, selectedProjectId),
     [projects, noProject, selectedProjectId]
   );
 
-  const linkedBySessionId = useMemo(() => threadsByProviderSessionId(threads), [threads]);
+  const linkedByProviderSession = useMemo(() => indexLinkedImportThreads(threads), [threads]);
 
   const scan = async ({ keepOpen = false }: { keepOpen?: boolean } = {}) => {
     if (!window.orion?.scanImportableSessions) return;
-    if (keepOpen && phase.kind === 'ready') {
-      setPhase({ ...phase, refreshing: true });
+    const seq = ++scanSeqRef.current;
+    if (keepOpen) {
+      setPhase((current) =>
+        current.kind === 'ready' ? { ...current, refreshing: true } : { kind: 'scanning' }
+      );
     } else {
       setPhase({ kind: 'scanning' });
     }
@@ -242,19 +386,18 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     const result = await window.orion
       .scanImportableSessions({ excludeSessionIds })
       .catch((error: unknown) => ({ ok: false as const, error: String(error) }));
+    if (seq !== scanSeqRef.current) return;
     if (!result.ok) {
       toast.error('Could not look for conversations', { description: result.error });
-      if (keepOpen && phase.kind === 'ready') {
-        setPhase({ ...phase, refreshing: false });
-      } else {
-        setPhase({ kind: 'idle' });
-      }
+      setPhase((current) =>
+        keepOpen && current.kind === 'ready' ? { ...current, refreshing: false } : { kind: 'idle' }
+      );
       return;
     }
     const warnings = Array.isArray(result.warnings) ? result.warnings : [];
-    const currentLinked = threadsByProviderSessionId(useOrionStore.getState().threads);
+    const currentLinked = indexLinkedImportThreads(useOrionStore.getState().threads);
     const actionableCount = result.sessions.filter((session) => {
-      const linked = currentLinked.get(session.sessionId);
+      const linked = currentLinked.get(providerSessionKey(session.providerId, session.sessionId))?.thread;
       if (!linked) return true;
       return detectImportedSessionUpdate(session, linked).hasUpdates;
     }).length;
@@ -302,7 +445,8 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         sessions: batch.map(({ providerId, filePath, sessionId, cwd, title, createdAt, updatedAt }) => ({
           providerId,
           filePath,
-          ...(providerId === 'antigravity' ? { sessionId, cwd, title, createdAt, updatedAt } : {}),
+          sessionId,
+          ...(providerId === 'antigravity' ? { cwd, title, createdAt, updatedAt } : {}),
         })),
       })
       .catch((error: unknown) => ({ ok: false as const, error: String(error) }));
@@ -312,9 +456,9 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     }
 
     const state = useOrionStore.getState();
-    const linked = threadsByProviderSessionId(state.threads);
+    const linked = indexLinkedImportThreads(state.threads);
     const projectsByPath = new Map(
-      state.projects.map((project) => [normalizeImportPath(project.path), project])
+      state.projects.map((project) => [importPathComparisonKey(project.path), project])
     );
     const newProjects: Project[] = [];
     const newThreads: ThreadRecord[] = [];
@@ -328,18 +472,45 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         failed += 1;
         continue;
       }
-      const existingThread = linked.get(transcript.sessionId);
+      const sessionKey = providerSessionKey(transcript.providerId, transcript.sessionId);
+      const existingThread = linked.get(sessionKey)?.thread ?? null;
       if (existingThread) {
         if (mode === 'resync' || detectImportedSessionUpdate(source, existingThread).hasUpdates) {
-          await ensureThreadTranscript(existingThread.id);
-          useOrionStore.getState().syncImportedThread(existingThread.id, {
-            providerId: transcript.providerId,
-            sessionId: transcript.sessionId,
-            messages: transcript.messages,
-            title: transcript.title,
-            updatedAt: transcript.updatedAt ?? source?.updatedAt,
+          const expectedAgentSessionId = existingThread.agentSessionIds?.[transcript.providerId] ?? null;
+          const expectedImportedSessionId =
+            existingThread.importedFrom?.providerId === transcript.providerId
+              ? existingThread.importedFrom.sessionId
+              : null;
+          const syncedOk = await runSerializedThreadSync(existingThread.id, async (isCurrent) => {
+            try {
+              await ensureThreadTranscript(existingThread.id);
+            } catch {
+              return false;
+            }
+            if (!isCurrent()) return false;
+            const { sourceTurnCount, sourceMessageCount, sourceUpdatedAt } = deriveTranscriptSourceCounts(
+              transcript,
+              source
+            );
+            const outcome = useOrionStore.getState().syncImportedThread(existingThread.id, {
+              providerId: transcript.providerId,
+              sessionId: transcript.sessionId,
+              messages: transcript.messages,
+              title: transcript.title,
+              updatedAt: transcript.updatedAt ?? source?.updatedAt,
+              sourceTurnCount,
+              sourceMessageCount,
+              sourceUpdatedAt,
+              expectedAgentSessionId,
+              expectedImportedSessionId,
+            });
+            return !outcome.skippedReason;
           });
-          resynced += 1;
+          if (syncedOk) {
+            resynced += 1;
+          } else {
+            failed += 1;
+          }
         }
         continue;
       }
@@ -347,15 +518,15 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         failed += 1;
         continue;
       }
-      const key = normalizeImportPath(transcript.cwd);
+      const key = importPathComparisonKey(transcript.cwd);
       let project = projectsByPath.get(key);
       if (!project) {
         project = { id: crypto.randomUUID(), name: importFolderName(transcript.cwd), path: transcript.cwd };
         projectsByPath.set(key, project);
         newProjects.push(project);
       }
-      const record = toThread(transcript, project.id, agentModels);
-      linked.set(transcript.sessionId, {
+      const record = toThread(transcript, project.id, agentModels, source);
+      const syntheticThread: Thread = {
         ...record,
         summary: {
           messageCount: record.messages.length,
@@ -367,6 +538,12 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
           workedMs: 0,
           runningRunStarts: [],
         },
+      };
+      linked.set(sessionKey, {
+        thread: syntheticThread,
+        explicitOwner: true,
+        ambiguous: false,
+        candidates: [syntheticThread],
       });
       newThreads.push(record);
     }
@@ -384,85 +561,137 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
 
   const runBatch = async (sessions: ImportableSessionSummary[], mode: 'import' | 'resync') => {
     if (sessions.length === 0) return;
+    const priorReady = phase.kind === 'ready' ? { ...phase, refreshing: false } : null;
     setPhase({ kind: 'importing', done: 0, total: sessions.length, mode });
     let imported = 0;
     let resynced = 0;
     let projectsAdded = 0;
     let failed = 0;
-    for (let offset = 0; offset < sessions.length; offset += READ_BATCH_SIZE) {
-      const batch = sessions.slice(offset, offset + READ_BATCH_SIZE);
-      const outcome = await applyImportedBatch(batch, mode);
-      imported += outcome.imported;
-      resynced += outcome.resynced;
-      projectsAdded += outcome.projectsAdded;
-      failed += outcome.failed;
-      setPhase({
-        kind: 'importing',
-        done: Math.min(offset + batch.length, sessions.length),
-        total: sessions.length,
-        mode,
-      });
+    let fatalError: unknown = null;
+    try {
+      for (let offset = 0; offset < sessions.length; offset += READ_BATCH_SIZE) {
+        const batch = sessions.slice(offset, offset + READ_BATCH_SIZE);
+        const outcome = await applyImportedBatch(batch, mode);
+        imported += outcome.imported;
+        resynced += outcome.resynced;
+        projectsAdded += outcome.projectsAdded;
+        failed += outcome.failed;
+        setPhase({
+          kind: 'importing',
+          done: Math.min(offset + batch.length, sessions.length),
+          total: sessions.length,
+          mode,
+        });
+      }
+    } catch (error) {
+      fatalError = error;
+    } finally {
+      if (fatalError) {
+        toast.error(`Could not finish ${mode === 'resync' ? 're-syncing' : 'importing'} conversations`, {
+          description: fatalError instanceof Error ? fatalError.message : String(fatalError),
+        });
+      } else if (failed > 0) {
+        toast.error(`${plural(failed, 'conversation')} could not be ${mode === 'resync' ? 're-synced' : 'imported'}`);
+      }
+      if (mode === 'resync' && resynced > 0) {
+        toast.success(`Re-synced ${plural(resynced, 'conversation')}`);
+      }
+      if (fatalError && imported === 0 && resynced === 0) {
+        setPhase(priorReady ?? { kind: 'idle' });
+      } else {
+        setPhase({ kind: 'done', imported, resynced, projectsAdded });
+      }
     }
-    if (failed > 0) {
-      toast.error(`${plural(failed, 'conversation')} could not be ${mode === 'resync' ? 're-synced' : 'imported'}`);
-    }
-    if (mode === 'resync' && resynced > 0) {
-      toast.success(`Re-synced ${plural(resynced, 'conversation')}`);
-    }
-    setPhase({ kind: 'done', imported, resynced, projectsAdded });
   };
 
   const handleSingleAction = async (entry: EnrichedSession) => {
     const { session, linkedThread } = entry;
-    setBusySessionIds((prev) => ({ ...prev, [session.sessionId]: true }));
+    const rowKey = providerSessionKey(session.providerId, session.sessionId);
+    setBusySessionKeys((prev) => ({ ...prev, [rowKey]: true }));
     try {
       if (linkedThread) {
         const readFn = window.orion?.readImportableSessions;
         if (!readFn) return;
-        const result = await readFn({
-          sessions: [
-            {
-              providerId: session.providerId,
-              filePath: session.filePath,
-              ...(session.providerId === 'antigravity'
-                ? {
-                    sessionId: session.sessionId,
-                    cwd: session.cwd,
-                    title: session.title,
-                    createdAt: session.createdAt,
-                    updatedAt: session.updatedAt,
-                  }
-                : {}),
-            },
-          ],
-        }).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
-        if (!result.ok || !result.sessions[0]) {
-          toast.error('Could not re-sync conversation', {
-            description: result.ok ? 'Transcript was not available on disk.' : result.error,
+        const expectedAgentSessionId = linkedThread.agentSessionIds?.[session.providerId] ?? null;
+        const expectedImportedSessionId =
+          linkedThread.importedFrom?.providerId === session.providerId
+            ? linkedThread.importedFrom.sessionId
+            : null;
+        await runSerializedThreadSync(linkedThread.id, async (isCurrent) => {
+          const result = await readFn({
+            sessions: [
+              {
+                providerId: session.providerId,
+                filePath: session.filePath,
+                sessionId: session.sessionId,
+                ...(session.providerId === 'antigravity'
+                  ? {
+                      cwd: session.cwd,
+                      title: session.title,
+                      createdAt: session.createdAt,
+                      updatedAt: session.updatedAt,
+                    }
+                  : {}),
+              },
+            ],
+          }).catch((error: unknown) => ({ ok: false as const, error: String(error) }));
+          if (!isCurrent()) return;
+          if (!result.ok || !result.sessions[0]) {
+            toast.error('Could not re-sync conversation', {
+              description: result.ok ? 'Transcript was not available on disk.' : result.error,
+            });
+            return;
+          }
+          const transcript = result.sessions[0];
+          try {
+            await ensureThreadTranscript(linkedThread.id);
+          } catch (error) {
+            toast.error('Could not load local thread transcript', {
+              description: error instanceof Error ? error.message : String(error),
+            });
+            return;
+          }
+          if (!isCurrent()) return;
+          const { sourceTurnCount, sourceMessageCount, sourceUpdatedAt } = deriveTranscriptSourceCounts(
+            transcript,
+            session
+          );
+          const syncResult = useOrionStore.getState().syncImportedThread(linkedThread.id, {
+            providerId: transcript.providerId,
+            sessionId: transcript.sessionId,
+            messages: transcript.messages,
+            title: transcript.title,
+            updatedAt: transcript.updatedAt ?? session.updatedAt,
+            sourceTurnCount,
+            sourceMessageCount,
+            sourceUpdatedAt,
+            expectedAgentSessionId,
+            expectedImportedSessionId,
           });
-          return;
-        }
-        const transcript = result.sessions[0];
-        await ensureThreadTranscript(linkedThread.id);
-        const syncResult = useOrionStore.getState().syncImportedThread(linkedThread.id, {
-          providerId: transcript.providerId,
-          sessionId: transcript.sessionId,
-          messages: transcript.messages,
-          title: transcript.title,
-          updatedAt: transcript.updatedAt ?? session.updatedAt,
+          if (syncResult.skippedReason) {
+            toast.warning('Could not re-sync conversation', {
+              description:
+                syncResult.skippedReason === 'active-run'
+                  ? `"${linkedThread.title}" is currently running. Try again after the turn finishes.`
+                  : syncResult.skippedReason === 'binding-changed'
+                    ? `"${linkedThread.title}" is no longer bound to this external session.`
+                    : `"${linkedThread.title}" is no longer available.`,
+            });
+            return;
+          }
+          if (syncResult.addedCount > 0 || syncResult.updatedCount > 0) {
+            toast.success('Synced latest turns', {
+              description:
+                syncResult.addedCount > 0
+                  ? `Added ${plural(syncResult.addedCount, 'new message')} to "${linkedThread.title}".`
+                  : `Updated the latest turn in "${linkedThread.title}".`,
+            });
+          } else {
+            toast('Already up to date', {
+              description: `"${linkedThread.title}" already has all turns from this conversation.`,
+            });
+          }
         });
-        if (syncResult.addedCount > 0 || syncResult.updatedCount > 0) {
-          toast.success('Synced latest turns', {
-            description:
-              syncResult.addedCount > 0
-                ? `Added ${plural(syncResult.addedCount, 'new message')} to "${linkedThread.title}".`
-                : `Updated the latest turn in "${linkedThread.title}".`,
-          });
-        } else {
-          toast('Already up to date', {
-            description: `"${linkedThread.title}" already has all turns from this conversation.`,
-          });
-        }
       } else {
         const outcome = await applyImportedBatch([session], 'import');
         if (outcome.imported > 0) {
@@ -474,9 +703,9 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         }
       }
     } finally {
-      setBusySessionIds((prev) => {
+      setBusySessionKeys((prev) => {
         const next = { ...prev };
-        delete next[session.sessionId];
+        delete next[rowKey];
         return next;
       });
     }
@@ -499,7 +728,8 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     });
 
     const enriched: EnrichedSession[] = filtered.map((session) => {
-      const linkedThread = linkedBySessionId.get(session.sessionId) ?? null;
+      const linkedThread =
+        linkedByProviderSession.get(providerSessionKey(session.providerId, session.sessionId))?.thread ?? null;
       const updateCheck = linkedThread
         ? detectImportedSessionUpdate(session, linkedThread)
         : { hasUpdates: false, newMessagesEstimate: 0, reason: null };
@@ -519,10 +749,10 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         ? [...updatedEntries, ...newEntries, ...upToDateEntries]
         : [...updatedEntries, ...newEntries];
 
-    const projectPaths = new Set(projects.map((project) => normalizeImportPath(project.path)));
+    const projectPaths = new Set(projects.map((project) => importPathComparisonKey(project.path)));
     const newFolders = new Set(
       newEntries
-        .map((item) => normalizeImportPath(item.session.cwd))
+        .map((item) => importPathComparisonKey(item.session.cwd))
         .filter((cwd) => cwd && !projectPaths.has(cwd))
     );
 
@@ -542,7 +772,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     projectCwd,
     dateRange,
     providerFilter,
-    linkedBySessionId,
+    linkedByProviderSession,
     showUpToDate,
     projects,
   ]);
@@ -604,7 +834,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
         type="button"
         className="session-import-trigger"
         onClick={() => {
-          if (phase.kind === 'ready') setPhase({ kind: 'idle' });
+          if (phase.kind === 'ready') closePanel();
           else if (!busy) void scan();
         }}
         disabled={busy}
@@ -744,7 +974,8 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
             <ul className="mt-2 max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
               {viewModel.visibleEntries.slice(0, 50).map((entry) => {
                 const { session, linkedThread, hasUpdates } = entry;
-                const rowBusy = Boolean(busySessionIds[session.sessionId]);
+                const rowKey = providerSessionKey(session.providerId, session.sessionId);
+                const rowBusy = Boolean(busySessionKeys[rowKey]);
                 const displayTitle =
                   session.title ||
                   linkedThread?.title ||
@@ -828,7 +1059,7 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
           )}
 
           <div className="session-import-actions">
-            <button type="button" className="btn secondary small" onClick={() => setPhase({ kind: 'idle' })}>
+            <button type="button" className="btn secondary small" onClick={closePanel}>
               Close
             </button>
             {viewModel.updatedEntries.length > 0 && (

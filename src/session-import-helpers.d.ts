@@ -12,6 +12,10 @@ export declare const IMPORT_DATE_RANGES: ReadonlyArray<{
 }>;
 
 export declare function normalizeImportPath(value: string): string;
+export declare function importPathComparisonKey(
+  value: string,
+  options?: { caseInsensitive?: boolean }
+): string;
 export declare function importFolderName(value: string): string;
 
 export declare function isSessionInDateRange(
@@ -28,6 +32,7 @@ export declare function filterImportableSessions<T extends ImportableSessionSumm
     dateRange?: ImportDateRangeId | 'all';
     providerId?: 'all' | ImportableSessionSummary['providerId'];
     nowMs?: number;
+    caseInsensitive?: boolean;
   }
 ): T[];
 
@@ -40,8 +45,28 @@ export type ImportProjectOption = {
 
 export declare function distinctImportProjects(
   sessions: ReadonlyArray<Pick<ImportableSessionSummary, 'cwd'>>,
-  currentProjectPath?: string | null
+  currentProjectPath?: string | null,
+  options?: { caseInsensitive?: boolean }
 ): ImportProjectOption[];
+
+export declare function providerSessionKey(providerId: string, sessionId: string): string;
+
+export type LinkedImportThreadEntry<T extends Thread = Thread> = {
+  thread: T;
+  explicitOwner: boolean;
+  ambiguous: boolean;
+  candidates: T[];
+};
+
+export declare function indexLinkedImportThreads<T extends Thread = Thread>(
+  threads: readonly T[]
+): Map<string, LinkedImportThreadEntry<T>>;
+
+export declare function findLinkedImportThread<T extends Thread = Thread>(
+  threads: readonly T[],
+  providerId: string,
+  sessionId: string
+): T | null;
 
 export type ImportedSessionUpdateCheck = {
   hasUpdates: boolean;

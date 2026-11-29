@@ -42,7 +42,52 @@ export const createAntigravitySessionManager = ({
   const sessions = new Map();
   /** @type {Set<Promise<void>>} */
   const pendingDestroys = new Set();
+  /** @type {Map<string, Set<{ promise: Promise<void>, entry: any }>>} */
+  const pendingCloses = new Map();
+  /** @type {Set<string>} */
+  const cleanupReservedSessionIds = new Set();
   let shuttingDown = false;
+
+  const normalizeSessionId = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+
+  const entrySessionIds = (entry) => {
+    const ids = new Set();
+    const active = normalizeSessionId(entry?.sessionId);
+    const pending = normalizeSessionId(entry?.pendingResumeSessionId);
+    if (active) ids.add(active);
+    if (pending) ids.add(pending);
+    return [...ids];
+  };
+
+  const entryMatchesSessionId = (entry, target) =>
+    Boolean(
+      entry &&
+        (normalizeSessionId(entry.sessionId) === target ||
+          normalizeSessionId(entry.pendingResumeSessionId) === target)
+    );
+
+  const isChildStillAlive = (child) =>
+    Boolean(child && child.exitCode === null && child.signalCode === null && !child.killed);
+
+  const trackPendingClose = (sessionIds, record) => {
+    for (const id of sessionIds) {
+      let bucket = pendingCloses.get(id);
+      if (!bucket) {
+        bucket = new Set();
+        pendingCloses.set(id, bucket);
+      }
+      bucket.add(record);
+    }
+  };
+
+  const untrackPendingClose = (sessionIds, record) => {
+    for (const id of sessionIds) {
+      const bucket = pendingCloses.get(id);
+      if (!bucket) continue;
+      bucket.delete(record);
+      if (bucket.size === 0) pendingCloses.delete(id);
+    }
+  };
 
   const clearIdleTimer = (entry) => {
     if (!entry?.idleTimer) return;
@@ -61,6 +106,7 @@ export const createAntigravitySessionManager = ({
     if (entry.destroyPromise) return entry.destroyPromise;
     if (entry.destroyed) return Promise.resolve();
     const aliveBeforeDestroy = isAlive(entry);
+    const trackedSessionIds = entrySessionIds(entry);
     const closeHandler = notifyClose ? entry.onClose : null;
     entry.onMessage = null;
     entry.onStderr = null;
@@ -72,23 +118,32 @@ export const createAntigravitySessionManager = ({
     if (sessions.get(entry.threadId) === entry) {
       sessions.delete(entry.threadId);
     }
+    const closeRecord = { promise: null, entry };
     const op = (async () => {
       if (aliveBeforeDestroy && entry.sessionId) {
-        await closeAntigravitySession({
-          child: entry.child,
-          sessionId: entry.sessionId,
-          requestId: entry.nextRequestId++,
-          timeoutMs: sessionCloseTimeoutMs,
-        });
+        try {
+          await closeAntigravitySession({
+            child: entry.child,
+            sessionId: entry.sessionId,
+            requestId: entry.nextRequestId++,
+            timeoutMs: sessionCloseTimeoutMs,
+          });
+        } catch {}
       }
       const mcp = entry.orionMcp;
       entry.orionMcp = null;
       try {
         mcp?.release?.();
       } catch {}
+      let teardownError = null;
       if (entry.child) {
-        await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
+        try {
+          await Promise.resolve(terminateProcess(entry.child, entry.threadId));
+        } catch (error) {
+          teardownError = error instanceof Error ? error : new Error(String(error));
+        }
       }
+      entry.teardownError = teardownError;
       if (closeHandler) {
         try {
           closeHandler(code, signal);
@@ -96,9 +151,12 @@ export const createAntigravitySessionManager = ({
       }
     })().finally(() => {
       pendingDestroys.delete(op);
+      untrackPendingClose(trackedSessionIds, closeRecord);
     });
+    closeRecord.promise = op;
     entry.destroyPromise = op;
     pendingDestroys.add(op);
+    trackPendingClose(trackedSessionIds, closeRecord);
     if (typeof trackShutdown === 'function') {
       trackShutdown(op);
     }
@@ -172,6 +230,12 @@ export const createAntigravitySessionManager = ({
     rebindMcp,
   }) => {
     const key = typeof threadId === 'string' && threadId ? threadId : null;
+    const normalizedResumeId = normalizeSessionId(resumeSessionId);
+    if (normalizedResumeId && cleanupReservedSessionIds.has(normalizedResumeId)) {
+      const err = new Error(`Antigravity session "${normalizedResumeId}" is currently reserved for cleanup.`);
+      err.code = 'CLEANUP_RESERVED';
+      throw err;
+    }
     const signature = signatureFor({ cwd, accessMode, commandArgs, mcpKey, envKey });
     const existing = key ? sessions.get(key) : null;
 
@@ -181,7 +245,7 @@ export const createAntigravitySessionManager = ({
       isAlive(existing) &&
       existing.signature === signature &&
       existing.initialized &&
-      Boolean(resumeSessionId && existing.sessionId && existing.sessionId === resumeSessionId)
+      Boolean(normalizedResumeId && existing.sessionId && existing.sessionId === normalizedResumeId)
     ) {
       clearIdleTimer(existing);
       existing.busy = true;
@@ -195,7 +259,21 @@ export const createAntigravitySessionManager = ({
       await destroyEntry(existing);
     }
 
+    if (normalizedResumeId && cleanupReservedSessionIds.has(normalizedResumeId)) {
+      const err = new Error(`Antigravity session "${normalizedResumeId}" is currently reserved for cleanup.`);
+      err.code = 'CLEANUP_RESERVED';
+      throw err;
+    }
+
     const orionMcp = createMcp ? await createMcp() : null;
+    if (normalizedResumeId && cleanupReservedSessionIds.has(normalizedResumeId)) {
+      try {
+        orionMcp?.release?.();
+      } catch {}
+      const err = new Error(`Antigravity session "${normalizedResumeId}" is currently reserved for cleanup.`);
+      err.code = 'CLEANUP_RESERVED';
+      throw err;
+    }
     let child;
     try {
       child = spawnProcess({ commandArgs, cwd, env });
@@ -223,6 +301,8 @@ export const createAntigravitySessionManager = ({
       nextRequestId: 1,
       initialized: null,
       sessionId: null,
+      pendingResumeSessionId: normalizedResumeId,
+      teardownError: null,
       currentModelKey: null,
       currentModeId: null,
       availableModes: [],
@@ -334,6 +414,7 @@ export const createAntigravitySessionManager = ({
         entry.onStderr = null;
         entry.onClose = null;
         entry.busy = false;
+        const activeSessionId = normalizeSessionId(entry.sessionId);
         const canKeep =
           keepAlive &&
           !shuttingDown &&
@@ -343,7 +424,8 @@ export const createAntigravitySessionManager = ({
           sessions.get(entry.threadId) === entry &&
           isAlive(entry) &&
           Boolean(entry.initialized) &&
-          Boolean(entry.sessionId);
+          Boolean(activeSessionId) &&
+          !cleanupReservedSessionIds.has(activeSessionId);
         if (canKeep) {
           scheduleIdleRecycle(entry);
           return;
@@ -360,23 +442,128 @@ export const createAntigravitySessionManager = ({
     return true;
   };
 
+  const getThreadSessionId = (threadId) => {
+    const entry = typeof threadId === 'string' && threadId ? sessions.get(threadId) : null;
+    if (!entry || entry.destroyed) return null;
+    return normalizeSessionId(entry.sessionId) ?? normalizeSessionId(entry.pendingResumeSessionId);
+  };
+
+  const isSessionCleanupReserved = (sessionId) => {
+    const target = normalizeSessionId(sessionId);
+    return Boolean(target && cleanupReservedSessionIds.has(target));
+  };
+
   /**
    * Closes and evicts any active warm `agy acp` process currently bound to
-   * `sessionId` so on-disk cleanup (`agy conversations clean`) never races an
-   * open session handle.
+   * `sessionId`, and awaits any already-in-flight close for `sessionId`, so
+   * on-disk cleanup (`agy conversations clean`) never races an open handle.
    */
   const disposeBySessionId = async (sessionId) => {
-    if (typeof sessionId !== 'string' || !sessionId.trim()) return 0;
-    const target = sessionId.trim();
+    const target = normalizeSessionId(sessionId);
+    if (!target) return 0;
     const matches = [];
     for (const entry of sessions.values()) {
-      if (!entry.destroyed && entry.sessionId === target) {
+      if (!entry.destroyed && entryMatchesSessionId(entry, target)) {
         matches.push(entry);
       }
     }
-    if (matches.length === 0) return 0;
-    await Promise.all(matches.map((entry) => destroyEntry(entry, { notifyClose: entry.busy })));
+    const destroyOps = matches.map((entry) => destroyEntry(entry, { notifyClose: entry.busy }));
+    const inFlight = [...(pendingCloses.get(target) ?? [])].map((record) => record.promise);
+    if (destroyOps.length > 0 || inFlight.length > 0) {
+      await Promise.all([...destroyOps, ...inFlight]);
+    }
     return matches.length;
+  };
+
+  /**
+   * Reserves `sessionId` against new acquisitions, disposes any matching active
+   * warm entry, awaits all in-flight closes for `sessionId`, and fails closed
+   * if teardown fails or another live owner still holds `sessionId`.
+   */
+  const withSessionCleanupReservation = async (sessionId, fn, { allowThreadIds = null } = {}) => {
+    const target = normalizeSessionId(sessionId);
+    if (!target) {
+      const err = new Error('Invalid Antigravity session id');
+      err.code = 'INVALID_SESSION_ID';
+      throw err;
+    }
+    if (cleanupReservedSessionIds.has(target)) {
+      const err = new Error('Cleanup is already in progress for this Antigravity session.');
+      err.code = 'CLEANUP_IN_PROGRESS';
+      throw err;
+    }
+    const allowedThreads =
+      allowThreadIds instanceof Set
+        ? allowThreadIds
+        : Array.isArray(allowThreadIds)
+          ? new Set(allowThreadIds.filter((id) => typeof id === 'string' && id))
+          : null;
+
+    cleanupReservedSessionIds.add(target);
+    try {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const matches = [];
+        for (const entry of sessions.values()) {
+          if (!entry.destroyed && entryMatchesSessionId(entry, target)) {
+            if (allowedThreads && entry.threadId && !allowedThreads.has(entry.threadId)) {
+              const err = new Error('Another active thread currently holds this Antigravity session.');
+              err.code = 'SESSION_ACTIVE';
+              throw err;
+            }
+            matches.push(entry);
+          }
+        }
+
+        const pendingRecords = [...(pendingCloses.get(target) ?? [])];
+        if (matches.length === 0 && pendingRecords.length === 0) {
+          break;
+        }
+
+        const destroyOps = matches.map((entry) => ({
+          entry,
+          promise: destroyEntry(entry, { notifyClose: entry.busy }),
+        }));
+        const allRecords = [
+          ...destroyOps,
+          ...pendingRecords.filter((record) => !destroyOps.some((d) => d.entry === record.entry)),
+        ];
+        await Promise.all(allRecords.map((record) => record.promise));
+
+        for (const record of allRecords) {
+          if (record.entry?.teardownError) {
+            const err = new Error(
+              `Could not close active Antigravity session before cleanup: ${record.entry.teardownError.message}`
+            );
+            err.code = 'TEARDOWN_FAILED';
+            throw err;
+          }
+          if (isChildStillAlive(record.entry?.child)) {
+            const err = new Error('Active Antigravity process did not exit cleanly before cleanup.');
+            err.code = 'TEARDOWN_FAILED';
+            throw err;
+          }
+        }
+      }
+
+      // Final fail-closed verification: refuse cleanup if any live owner or
+      // unresolved close still holds this session ID.
+      for (const entry of sessions.values()) {
+        if (!entry.destroyed && entryMatchesSessionId(entry, target)) {
+          const err = new Error('Another active session currently holds this Antigravity conversation.');
+          err.code = 'SESSION_ACTIVE';
+          throw err;
+        }
+      }
+      if ((pendingCloses.get(target)?.size ?? 0) > 0) {
+        const err = new Error('Antigravity session close did not settle before cleanup.');
+        err.code = 'TEARDOWN_FAILED';
+        throw err;
+      }
+
+      return await fn();
+    } finally {
+      cleanupReservedSessionIds.delete(target);
+    }
   };
 
   /**
@@ -446,6 +633,9 @@ export const createAntigravitySessionManager = ({
     acquire,
     disposeThread,
     disposeBySessionId,
+    withSessionCleanupReservation,
+    getThreadSessionId,
+    isSessionCleanupReserved,
     disposeAll,
     recycleIdleSessions,
     shutdown,

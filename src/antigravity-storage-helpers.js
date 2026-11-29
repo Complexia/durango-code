@@ -35,6 +35,31 @@ export const formatStorageBytes = (bytes) => {
   return `${Math.round(bytes)} B`;
 };
 
+/** Formats a byte count into a lossless editable MB/GB string for custom inputs. */
+export const formatEditableStorageThreshold = (bytes) => {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  const rounded = Math.round(bytes);
+  const gib = 1024 ** 3;
+  const mib = 1024 ** 2;
+  if (rounded >= gib) {
+    const gb = rounded / gib;
+    if (Number.isInteger(gb)) return `${gb} GB`;
+    const exactGb = Number(gb.toFixed(6));
+    if (Math.round(exactGb * gib) === rounded) return `${exactGb} GB`;
+  }
+  const mb = rounded / mib;
+  if (Number.isInteger(mb)) return `${mb} MB`;
+  return `${Number(mb.toFixed(4))} MB`;
+};
+
+let antigravityStorageStatusSeq = 0;
+
+/** Monotonic sequence token shared across Settings/Usage storage refreshes. */
+export const nextAntigravityStorageStatusSeq = () => {
+  antigravityStorageStatusSeq += 1;
+  return antigravityStorageStatusSeq;
+};
+
 /** Maps a persisted threshold byte value back to a preset value or 'custom' / 'off'. */
 export const thresholdPresetValueForBytes = (bytes) => {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return 'off';
@@ -126,12 +151,44 @@ const isValidSessionId = (value) =>
   !value.includes('...') &&
   !value.includes('…');
 
-/** Extracts a valid local Antigravity session id from a thread (ignoring remote mirrors). */
+const isAntigravityImport = (importedFrom) =>
+  Boolean(
+    importedFrom &&
+      typeof importedFrom === 'object' &&
+      (importedFrom.providerId === 'antigravity' || importedFrom.provider === 'antigravity')
+  );
+
+/**
+ * Extracts ALL valid local Antigravity session IDs referenced by a thread
+ * (ignoring remote mirrors) for survival protection: includes both the
+ * active session binding AND any Antigravity `importedFrom.sessionId` so
+ * deleting another thread can never remove a surviving thread's import source.
+ */
+export const getProtectedAntigravitySessionIds = (thread) => {
+  if (!thread || typeof thread !== 'object' || thread.remote) return [];
+  const ids = [];
+  const add = (candidate) => {
+    if (isValidSessionId(candidate) && !ids.includes(candidate)) {
+      ids.push(candidate);
+    }
+  };
+  add(thread.agentSessionIds?.antigravity);
+  add(thread.antigravitySessionId);
+  if (isAntigravityImport(thread.importedFrom)) {
+    add(thread.importedFrom.sessionId);
+  }
+  return ids;
+};
+
+/**
+ * Chooses the primary local Antigravity session ID to offer for deletion when
+ * a thread is removed (kept separate from the broader survival protection set).
+ */
 export const getLocalAntigravitySessionId = (thread) => {
   if (!thread || typeof thread !== 'object' || thread.remote) return null;
-  const direct = thread.agentSessionIds?.antigravity;
+  const direct = thread.agentSessionIds?.antigravity ?? thread.antigravitySessionId;
   if (isValidSessionId(direct)) return direct;
-  if (thread.importedFrom?.providerId === 'antigravity' && isValidSessionId(thread.importedFrom.sessionId)) {
+  if (isAntigravityImport(thread.importedFrom) && isValidSessionId(thread.importedFrom.sessionId)) {
     return thread.importedFrom.sessionId;
   }
   return null;
@@ -139,13 +196,15 @@ export const getLocalAntigravitySessionId = (thread) => {
 
 /**
  * Determines which local Antigravity session IDs belong to `removedThreads` and
- * are safe to clean on disk (never referenced by any `remainingThreads`).
+ * are safe to clean on disk (never referenced by any `remainingThreads` via
+ * either active session binding or `importedFrom.sessionId`).
  */
 export const collectAntigravityCleanupTargets = (removedThreads, remainingThreads) => {
   const remainingSessionIds = new Set();
   for (const thread of Array.isArray(remainingThreads) ? remainingThreads : []) {
-    const id = getLocalAntigravitySessionId(thread);
-    if (id) remainingSessionIds.add(id);
+    for (const id of getProtectedAntigravitySessionIds(thread)) {
+      remainingSessionIds.add(id);
+    }
   }
 
   const cleanable = [];
