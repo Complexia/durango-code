@@ -526,4 +526,13 @@ await check('antigravitySessionManager.recycleIdleSessions recycles idle session
   assert.equal(manager.snapshot().count, 0);
 });
 
+await check('main.js guards Antigravity slash-command pushes with monotonic skills generation', async () => {
+  const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  assert.match(mainSource, /let antigravitySkillsGeneration = 0;/);
+  assert.match(mainSource, /const generation = \+\+antigravitySkillsGeneration;/);
+  assert.match(mainSource, /if \(generation !== antigravitySkillsGeneration\) return;/);
+  assert.match(mainSource, /antigravityLease\.entry\.skillsGeneration = turnSkillsGeneration;/);
+  assert.match(mainSource, /if \(sessionGeneration !== antigravitySkillsGeneration\) return;/);
+});
+
 console.log('antigravity skills and limits: ok');

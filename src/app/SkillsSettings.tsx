@@ -144,7 +144,13 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (failed) setError(result?.error ?? `Could not delete ${skill.name}.`);
         else {
           setError(null);
-          setNotice(`Moved “${skill.name}” to the Trash.`);
+          if (result?.disposition === 'unlinked') {
+            setNotice(`Removed symlink for “${skill.name}”.`);
+          } else if (result?.disposition === 'removed') {
+            setNotice(`Permanently removed “${skill.name}”.`);
+          } else {
+            setNotice(`Moved “${skill.name}” to the Trash.`);
+          }
         }
       } catch (caught) {
         failed = true;

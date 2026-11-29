@@ -6076,6 +6076,9 @@ ipcMain.handle('agent:readThreadsForMention', async (_event, input) => {
 
 const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
 const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
+// Monotonic counter incremented on every skill mutation so retiring `agy acp`
+// turns or overlapping discovery promises cannot overwrite newer slash commands.
+let antigravitySkillsGeneration = 0;
 const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
   { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
   { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
@@ -6083,6 +6086,7 @@ const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
 ];
 
 const refreshAntigravityAfterSkillChange = async () => {
+  const generation = ++antigravitySkillsGeneration;
   const projectPaths = new Set([
     ...antigravityKnownSlashCommandProjects,
     ...antigravityLiveSlashCommandsByProject.keys(),
@@ -6101,6 +6105,7 @@ const refreshAntigravityAfterSkillChange = async () => {
   await Promise.all(
     [...projectPaths].map(async (projectPath) => {
       const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+      if (generation !== antigravitySkillsGeneration) return;
       const commands = mergeAntigravitySlashCommands(ANTIGRAVITY_FALLBACK_SLASH_COMMANDS, skills);
       for (const win of windows) {
         if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
@@ -6118,8 +6123,14 @@ ipcMain.handle('agent:listSlashCommands', async (event, input) => {
   const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
   if (input?.providerId === 'antigravity') {
     if (projectPath) antigravityKnownSlashCommandProjects.add(projectPath);
-    const live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
-    const skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    let generation = antigravitySkillsGeneration;
+    let live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
+    let skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    if (generation !== antigravitySkillsGeneration) {
+      generation = antigravitySkillsGeneration;
+      live = projectPath ? antigravityLiveSlashCommandsByProject.get(projectPath) ?? [] : [];
+      skills = await discoverAntigravitySkills({ cwd: projectPath }).catch(() => []);
+    }
     const base = live.length > 0 ? live : ANTIGRAVITY_FALLBACK_SLASH_COMMANDS;
     const commands = mergeAntigravitySlashCommands(base, skills);
     return {
@@ -7814,6 +7825,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
                 ? await codexMcpServers()
                 : [...orionMcps.servers, ...accountMcps],
           });
+    const turnSkillsGeneration = antigravitySkillsGeneration;
     let antigravityLease = usePersistentAntigravity
       ? await antigravitySessionManager.acquire({
           threadId: input.threadId,
@@ -7850,6 +7862,9 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             }),
         })
       : null;
+    if (antigravityLease && !antigravityLease.reused) {
+      antigravityLease.entry.skillsGeneration = turnSkillsGeneration;
+    }
     const releaseRunStartupResources = async () => {
       if (antigravityLease) {
         const lease = antigravityLease;
@@ -8513,11 +8528,16 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
               },
               onSlashCommands: (commands) => {
                 if (typeof input.projectPath !== 'string' || !input.projectPath) return;
+                const sessionGeneration = persistentAntigravity
+                  ? antigravityLease.entry.skillsGeneration
+                  : turnSkillsGeneration;
+                if (sessionGeneration !== antigravitySkillsGeneration) return;
                 antigravityKnownSlashCommandProjects.add(input.projectPath);
                 antigravityLiveSlashCommandsByProject.set(input.projectPath, commands);
                 void discoverAntigravitySkills({ cwd: input.projectPath })
                   .catch(() => [])
                   .then((skills) => {
+                    if (sessionGeneration !== antigravitySkillsGeneration) return;
                     if (event.sender.isDestroyed()) return;
                     event.sender.send('agent:slashCommands', {
                       projectPath: input.projectPath,

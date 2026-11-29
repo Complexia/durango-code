@@ -1492,6 +1492,8 @@ type OrionCodexBrowserIntegrationStatus = {
       deleteSkill?: (input: { id: string; path: string; enabled: boolean; confirm?: boolean }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
+        disposition?: 'trashed' | 'removed' | 'unlinked';
+        removedLinks?: number;
         error?: string;
       }>;
       revealSkill?: (input: { id: string; path: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
