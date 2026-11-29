@@ -5436,10 +5436,16 @@ const App: React.FC = () => {
   // Deliberately not routed through handleSetActiveTab, which would snap the
   // workspace back to the active thread's working directory.
   const handleOpenSkillInEditor = useCallback(
-    async (skill: { path: string; skillFile?: string; name: string }) => {
+    async (skill: { path: string; skillFile?: string | null; name: string; readOnly?: boolean; readOnlyReason?: string }) => {
       if (!window.orion) return;
       if (activeWorkspaceUnavailable) {
         toast.error('Wait for the thread’s Durango workspace to become available');
+        return;
+      }
+      if (skill?.readOnly || skill?.skillFile === null) {
+        toast.error(`Cannot open ${skill?.name ?? 'this skill'}`, {
+          description: skill?.readOnlyReason || 'This skill points outside the project directory and is read-only.',
+        });
         return;
       }
       if (!skill?.path) {
@@ -5447,10 +5453,10 @@ const App: React.FC = () => {
         return;
       }
       // A main process that predates the skillFile field (main is not
-      // hot-reloaded) sends the folder only — derive the file rather than
-      // opening an undefined path.
+      // hot-reloaded) sends `undefined` — derive the file only when undefined,
+      // never when main explicitly returned `null` for a read-only skill.
       const separator = skill.path.includes('\\') && !skill.path.includes('/') ? '\\' : '/';
-      const skillFile = skill.skillFile || `${skill.path}${separator}SKILL.md`;
+      const skillFile = skill.skillFile !== undefined ? skill.skillFile : `${skill.path}${separator}SKILL.md`;
       let content: string;
       try {
         content = await window.orion.readFile(skillFile);
