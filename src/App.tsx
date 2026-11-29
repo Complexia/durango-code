@@ -91,6 +91,7 @@ import {
 } from './thread-branching';
 import { createThreadSteeringCoordinator } from './app/thread-steering';
 import { setSourceAttachmentAccount } from './app/sourceAttachments';
+import { activityRanWorkspaceCommand, lastWorkspaceCommand } from './app/durangoWorkspaceCommand';
 import { Toaster, toast } from 'sonner';
 import { pendingTurns, type PendingTurn } from './app/pendingTurns';
 import { pendingRemoteSteers, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
@@ -549,39 +550,6 @@ const cloudBillingUrl = (repoWebUrl: string | null | undefined) => {
 // directory — the thread's sessions were recorded in the project directory.
 const threadWorkingDir = (thread: Pick<Thread, 'durangoWorkspace'> | undefined, project: Project) =>
   thread?.durangoWorkspace && !thread.durangoWorkspace.adopted ? thread.durangoWorkspace.workingDir : project.path;
-
-// `durango-code ws new <name>` or `ws rm <name>` (or an alias) in a shell
-// command an agent ran.
-const WS_COMMAND = /\b(?:durango-code|ds|durango-source|orion-cli)\s+ws\s+(new|rm)\s+([^\n;&|]*)/g;
-// `ws new` options that take a value (`--from <rev>`, `--repo <dir>`, `--change <id>`).
-const WS_NEW_VALUE_FLAGS = new Set(['--from', '--repo', '--change']);
-const workspaceNameFromWsArgs = (args: string) =>
-  args
-    .split(/\s+/)
-    .map((token) => token.replace(/^["']|["']$/g, ''))
-    .find((token, index, tokens) => token && !token.startsWith('-') && !WS_NEW_VALUE_FLAGS.has(tokens[index - 1] ?? '')) ??
-  null;
-
-const activityRanWorkspaceCommand = (activity: AgentActivity) =>
-  /\bws\s+(?:new|rm)\s/.test(`${activity.title}\n${activity.input ?? ''}`);
-
-/**
- * The last `ws new` / `ws rm` that succeeded in a turn. Mid-turn only finished
- * commands count; once the turn is over, so does any that did not fail.
- */
-const lastWorkspaceCommand = (activities: AgentActivity[], turnOver: boolean) => {
-  let last: { action: 'new' | 'rm'; name: string } | null = null;
-  for (const activity of activities) {
-    if (!turnOver && activity.status !== 'done' && activity.exitCode === undefined) continue;
-    if (activity.status === 'error' || (activity.exitCode !== undefined && activity.exitCode !== 0)) continue;
-    const text = `${activity.title}\n${activity.input ?? ''}`;
-    for (const match of text.matchAll(WS_COMMAND)) {
-      const name = workspaceNameFromWsArgs(match[2]);
-      if (name) last = { action: match[1] as 'new' | 'rm', name };
-    }
-  }
-  return last;
-};
 
 const WORKSPACE_PRESENCE_POLL_MS = 15_000;
 /** The finished-workspace sweep (sweepDurangoWorkspaces): soon after launch, then every few hours. */

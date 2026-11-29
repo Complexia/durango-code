@@ -223,6 +223,11 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({ wo
               Ports {workspace.portBase}–{lastPorts} · <code>.durango/ws.env</code>
             </div>
             {status && !status.exists && <div className="text-[var(--danger)]">The workspace directory is missing.</div>}
+            {status?.exists && (status.staleDays ?? 0) >= 3 && status.change?.status !== 'landed' && (
+              <div className="text-[var(--warning)]">
+                No recorded git/change activity for {status.staleDays}d — inspect or remove if no longer needed.
+              </div>
+            )}
           </div>
           <div className="project-picker-divider" />
           {change ? (

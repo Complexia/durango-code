@@ -228,8 +228,114 @@ try {
   assert.equal(located?.repo, repo);
   await fs.rm(path.join(workspace.path, '.durango', 'change.json'), { force: true });
 
-  // --- ws rm ---------------------------------------------------------------------
+  // --- ws diff & rm --------------------------------------------------------------
   await fs.writeFile(path.join(workspace.workingDir, 'new.js'), 'export {};\n');
+  const diff = await workspaces.diffDurangoWorkspace({ path: workspace.path });
+  assert.equal(diff.ok, true, diff.error);
+  assert.match(diff.status, /new\.js/, 'diffDurangoWorkspace reports untracked edits');
+  const unknownDiff = await workspaces.diffDurangoWorkspace({ path: repo });
+  assert.equal(unknownDiff.ok, false, 'diffDurangoWorkspace refuses unregistered paths');
+
+  // --- Legacy debris inspection & safe cleanup -----------------------------------
+  const legacyBackup = path.join(process.env.HOME, '.durango', 'legacy-backup');
+  const riftsDir = path.join(repo, '.rifts');
+  const decoyDir = path.join(testRoot, 'not-debris');
+  const unrelatedRepo = path.join(testRoot, 'unrelated-repo');
+  const unrelatedRifts = path.join(unrelatedRepo, '.rifts');
+  const trackedRifts = path.join(plain, '.rifts');
+  const symlinkParent = path.join(testRoot, 'symlink-parent');
+  const symlinkRifts = path.join(symlinkParent, '.rifts');
+  await fs.mkdir(legacyBackup, { recursive: true });
+  await fs.writeFile(path.join(legacyBackup, 'saved.patch'), 'patch\n');
+  await fs.mkdir(riftsDir, { recursive: true });
+  await fs.writeFile(path.join(riftsDir, 'old.txt'), 'rift\n');
+  await fs.mkdir(decoyDir, { recursive: true });
+  await fs.mkdir(unrelatedRifts, { recursive: true });
+  git(unrelatedRepo, 'init', '-q');
+  await fs.writeFile(path.join(unrelatedRifts, 'data.txt'), 'keep\n');
+  await fs.mkdir(trackedRifts, { recursive: true });
+  await fs.writeFile(path.join(trackedRifts, 'tracked.txt'), 'tracked\n');
+  git(plain, 'add', '.rifts/tracked.txt');
+  git(plain, 'commit', '-q', '-m', 'track .rifts');
+  await fs.mkdir(symlinkParent, { recursive: true });
+  git(symlinkParent, 'init', '-q');
+  await fs.symlink(decoyDir, symlinkRifts);
+
+  const debris = await workspaces.inspectDurangoWorkspaceDebris({ trustedProjectPaths: [repo, plain, symlinkParent] });
+  assert.equal(debris.ok, true);
+  assert.deepEqual(
+    debris.items.map((item) => item.kind).sort(),
+    ['legacy-backup', 'rifts'],
+    'tracked .rifts and symlinked .rifts are ignored while real legacy-backup and untracked .rifts are surfaced'
+  );
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: decoyDir, trustedProjectPaths: [repo] })).ok,
+    false,
+    'refuses arbitrary directory'
+  );
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: unrelatedRifts, trustedProjectPaths: [repo] })).ok,
+    false,
+    'refuses unrelated real .rifts directory outside trusted projects'
+  );
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: trackedRifts, trustedProjectPaths: [plain] })).ok,
+    false,
+    'refuses git-tracked .rifts directory'
+  );
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: symlinkRifts, trustedProjectPaths: [symlinkParent] })).ok,
+    false,
+    'refuses symlinked .rifts'
+  );
+  assert.ok(existsSync(decoyDir) && existsSync(unrelatedRifts) && existsSync(trackedRifts), 'protected dirs untouched');
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: legacyBackup, trustedProjectPaths: [repo] })).ok,
+    true
+  );
+  assert.equal(existsSync(legacyBackup), false);
+  assert.equal(
+    (await workspaces.cleanDurangoWorkspaceDebris({ targetPath: riftsDir, trustedProjectPaths: [repo] })).ok,
+    true
+  );
+  assert.equal(existsSync(riftsDir), false);
+
+  // Generation/fingerprint guard on removeDurangoWorkspace (including unstaged/untracked byte edits)
+  const diffBeforeEdit = await workspaces.diffDurangoWorkspace({ path: workspace.path });
+  assert.equal(diffBeforeEdit.ok, true);
+  assert.ok(diffBeforeEdit.fingerprint);
+  await fs.writeFile(path.join(workspace.workingDir, 'new.js'), 'export const changedAfterReview = true;\n');
+  const editedAfterReview = await workspaces.removeDurangoWorkspace({
+    name: workspace.name,
+    repo,
+    force: true,
+    expectedPath: workspace.path,
+    expectedFingerprint: diffBeforeEdit.fingerprint,
+  });
+  assert.equal(editedAfterReview.ok, false);
+  assert.equal(editedAfterReview.changed, true, 'fingerprint detects content edits to already-untracked files');
+  assert.ok(existsSync(workspace.path));
+  const wrongGen = await workspaces.removeDurangoWorkspace({
+    name: workspace.name,
+    repo,
+    force: true,
+    expectedPath: workspace.path,
+    expectedCreatedAt: '1999-01-01T00:00:00.000Z',
+  });
+  assert.equal(wrongGen.ok, false, 'refuses removal when registration createdAt does not match');
+  assert.ok(existsSync(workspace.path));
+  const wrongFp = await workspaces.removeDurangoWorkspace({
+    name: workspace.name,
+    repo,
+    force: true,
+    expectedPath: workspace.path,
+    expectedFingerprint: 'stale-fingerprint',
+  });
+  assert.equal(wrongFp.ok, false);
+  assert.equal(wrongFp.changed, true, 'refuses removal when workspace contents changed after review');
+  assert.ok(existsSync(workspace.path));
+
+  // --- ws rm ---------------------------------------------------------------------
   const refused = await workspaces.removeDurangoWorkspace({ name: workspace.name, repo });
   assert.equal(refused.ok, false);
   assert.equal(refused.unlanded, true, refused.error);

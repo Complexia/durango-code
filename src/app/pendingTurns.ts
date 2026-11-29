@@ -37,6 +37,9 @@ export const pendingTurns = {
     emit();
     return turn;
   },
+  has(threadId: string): boolean {
+    return pending.has(threadId);
+  },
   /** Drops the placeholders, only if they are still `turn` when given. */
   clear(threadId: string, turn?: PendingTurn) {
     const current = pending.get(threadId);

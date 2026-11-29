@@ -260,9 +260,12 @@ import { cliSupportsClone, createSourceCheckout } from './main/source-checkout.j
 import { installGitCredentialHelper } from './main/git-credential-helper.js';
 import { disposeSnapShot, registerSnapShotIpc, startSnapShot } from './main/snapshot.js';
 import {
+  cleanDurangoWorkspaceDebris,
   createDurangoWorkspace,
+  diffDurangoWorkspace,
   durangoWorkspaceStatus,
   findDurangoWorkspace,
+  inspectDurangoWorkspaceDebris,
   inspectDurangoWorkspaceProject,
   landDurangoChange,
   landDurangoWorkspace,
@@ -3419,10 +3422,16 @@ ipcMain.handle('durangoWorkspace:remove', async (_event, input) => {
     return { ok: false, error: 'Missing workspace name.' };
   }
   try {
-    if (isPathInput(input?.path)) {
-      await stopDurangoWorkspaceServer({ path: input.path, name: input.name, repo: input.repo });
-    }
-    return await removeDurangoWorkspace({ name: input.name, repo: input.repo, force: input.force === true });
+    return await removeDurangoWorkspace({
+      name: input.name,
+      repo: input.repo,
+      path: isPathInput(input?.path) ? input.path : undefined,
+      force: input.force === true,
+      stopServer: isPathInput(input?.path),
+      expectedPath: isPathInput(input?.expectedPath) ? input.expectedPath : undefined,
+      expectedCreatedAt: typeof input?.expectedCreatedAt === 'string' ? input.expectedCreatedAt : undefined,
+      expectedFingerprint: typeof input?.expectedFingerprint === 'string' ? input.expectedFingerprint : undefined,
+    });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
@@ -3451,7 +3460,44 @@ ipcMain.handle('durangoWorkspace:prune', async (_event, input) => {
       only: paths(input?.only),
       dryRun: input?.dryRun === true,
       idleDays: typeof input?.idleDays === 'number' ? input.idleDays : undefined,
+      checkMain: input?.checkMain === true,
     });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+const trustedDurangoProjectPaths = async () => {
+  const persisted = await readPersistedStoreState().catch(() => null);
+  return Array.isArray(persisted?.projects)
+    ? persisted.projects.map((project) => project?.path).filter(isPathInput).slice(0, 500)
+    : [];
+};
+
+ipcMain.handle('durangoWorkspace:debris', async () => {
+  try {
+    return await inspectDurangoWorkspaceDebris({ trustedProjectPaths: await trustedDurangoProjectPaths() });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:cleanDebris', async (_event, input) => {
+  if (!isPathInput(input?.targetPath)) return { ok: false, error: 'Missing debris path.' };
+  try {
+    return await cleanDurangoWorkspaceDebris({
+      targetPath: input.targetPath,
+      trustedProjectPaths: await trustedDurangoProjectPaths(),
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:diff', async (_event, input) => {
+  if (!isPathInput(input?.path)) return { ok: false, error: 'Missing workspace path.' };
+  try {
+    return await diffDurangoWorkspace({ path: input.path });
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }

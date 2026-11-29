@@ -117,7 +117,17 @@ export type DurangoWorkspaceStatus = {
   } | null;
   /** A `land` started from the app is waiting for the train. */
   landing?: boolean;
+  /** Newest sign of use (creation, change.json, git index/HEAD), ISO. */
+  lastUsedAt?: string | null;
+  /** Whole days since `lastUsedAt` (0 when fresh or unknown). */
+  staleDays?: number;
   error?: string;
+};
+
+export type DurangoLegacyDebris = {
+  path: string;
+  kind: 'legacy-backup' | 'rifts';
+  bytes: number | null;
 };
 
 /**
@@ -132,12 +142,13 @@ export type DurangoWorkspacePruneVerdict = {
   repo: string;
   repoName: string;
   path: string;
+  createdAt?: string | null;
   threadId: string | null;
   changeId: string | null;
   lastUsedAt: string | null;
 } & (
-  | { remove: true; reason: 'merged' | 'abandoned' | 'idle' | 'interrupted' | 'missing' }
-  | { remove: false; reason: string }
+  | { remove: true; reason: 'merged' | 'abandoned' | 'in-main' | 'idle' | 'interrupted' | 'missing' }
+  | { remove: false; reason: string; stale?: boolean }
 );
 
 export type SlashCommandInfo = {
@@ -1411,7 +1422,11 @@ type OrionCodexBrowserIntegrationStatus = {
         path?: string;
         /** Discard work that has not landed. */
         force?: boolean;
-      }) => Promise<{ ok: boolean; alreadyRemoved?: boolean; unlanded?: boolean; error?: string }>;
+        /** Guard against deleting a workspace recreated or edited after review. */
+        expectedPath?: string;
+        expectedCreatedAt?: string;
+        expectedFingerprint?: string;
+      }) => Promise<{ ok: boolean; alreadyRemoved?: boolean; unlanded?: boolean; changed?: boolean; error?: string }>;
       durangoWorkspaceStatus?: (input: {
         path: string;
         name?: string;
@@ -1427,16 +1442,39 @@ type OrionCodexBrowserIntegrationStatus = {
         only?: string[];
         dryRun?: boolean;
         idleDays?: number;
+        checkMain?: boolean;
       }) => Promise<
         | {
             ok: boolean;
             removed: DurangoWorkspacePruneVerdict[];
             kept: DurangoWorkspacePruneVerdict[];
             failed: Array<DurangoWorkspacePruneVerdict & { error: string }>;
+            legacyDebris?: DurangoLegacyDebris[];
+            checkMainUnsupported?: boolean;
             error?: undefined;
             unsupported?: undefined;
           }
         | { ok: false; error: string; unsupported?: boolean; removed?: undefined; kept?: undefined; failed?: undefined }
+      >;
+      inspectDurangoWorkspaceDebris?: () => Promise<{
+        ok: boolean;
+        items?: DurangoLegacyDebris[];
+        error?: string;
+      }>;
+      cleanDurangoWorkspaceDebris?: (input: { targetPath: string }) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
+      diffDurangoWorkspace?: (input: { path: string }) => Promise<
+        | {
+            ok: true;
+            status: string;
+            stat: string;
+            diff: string;
+            truncated: boolean;
+            fingerprint: string | null;
+          }
+        | { ok: false; error: string }
       >;
       landDurangoWorkspace?: (input: { path: string }) => Promise<{
         ok: boolean;
