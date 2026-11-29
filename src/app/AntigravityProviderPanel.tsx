@@ -1,23 +1,35 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Plus, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { FolderOpen, Plus, RefreshCw, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProviderRuntimeOptions } from '../store';
 import type { AntigravityAuthMethod, AntigravityPlanTier } from './appTypes';
 import { SelectMenu } from './SelectMenu';
-import { createFocusCooldown } from './focusCooldown';
+
+export type AntigravityPanelInfo = {
+  ok: boolean;
+  planTier: AntigravityPlanTier | null;
+  authMethods: AntigravityAuthMethod[];
+  supportsLogout: boolean;
+  error?: string | null;
+  loading?: boolean;
+};
 
 type AntigravityProviderPanelProps = {
   options: ProviderRuntimeOptions;
   setOptions: (patch: Partial<ProviderRuntimeOptions>) => void;
+  enabled: boolean;
   installed: boolean;
   authenticated: boolean;
-  initialPlanTier?: AntigravityPlanTier | null;
-  initialAuthMethods?: AntigravityAuthMethod[];
-  initialSupportsLogout?: boolean;
+  info: AntigravityPanelInfo | null;
   authenticating: boolean;
   onAuthenticate: (methodId?: string) => Promise<void>;
   onRefreshStatus: () => Promise<void>;
+  onRefreshInfo: (force?: boolean) => Promise<void>;
 };
+
+const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 
 const isSafeHttpsUrl = (value: string | null | undefined): value is string => {
   if (typeof value !== 'string' || !value.trim()) return false;
@@ -28,90 +40,111 @@ const isSafeHttpsUrl = (value: string | null | undefined): value is string => {
   }
 };
 
+const validateAgentInput = (raw: string): { ok: true; value: string } | { ok: false; error: string } => {
+  if (CONTROL_CHAR_PATTERN.test(raw)) {
+    return { ok: false, error: 'Agent name cannot contain control characters.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'Agent name cannot start with "-".' };
+  }
+  return { ok: true, value: trimmed };
+};
+
+const validateDirectoryInput = (raw: string): { ok: true; value: string } | { ok: false; error: string } => {
+  if (CONTROL_CHAR_PATTERN.test(raw)) {
+    return { ok: false, error: 'Directory path cannot contain control characters.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a directory path.' };
+  }
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'Directory path cannot start with "-".' };
+  }
+  return { ok: true, value: trimmed };
+};
+
+const validateAutoCompactInput = (
+  raw: string
+): { ok: true; value: number | null } | { ok: false; error: string } => {
+  if (CONTROL_CHAR_PATTERN.test(raw)) {
+    return { ok: false, error: 'Threshold cannot contain control characters.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!POSITIVE_DECIMAL_PATTERN.test(trimmed)) {
+    return { ok: false, error: 'Enter a positive number (e.g. 0.8 or 120000).' };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+    return {
+      ok: false,
+      error: `Enter a number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+    };
+  }
+  return { ok: true, value: parsed };
+};
+
 export const AntigravityProviderPanel = ({
   options,
   setOptions,
+  enabled,
   installed,
   authenticated,
-  initialPlanTier = null,
-  initialAuthMethods = [],
-  initialSupportsLogout = false,
+  info,
   authenticating,
   onAuthenticate,
   onRefreshStatus,
+  onRefreshInfo,
 }: AntigravityProviderPanelProps) => {
-  const [planTier, setPlanTier] = useState<AntigravityPlanTier | null>(initialPlanTier);
-  const [authMethods, setAuthMethods] = useState<AntigravityAuthMethod[]>(initialAuthMethods);
-  const [supportsLogout, setSupportsLogout] = useState<boolean>(initialSupportsLogout);
-  const [selectedMethodId, setSelectedMethodId] = useState<string>(initialAuthMethods[0]?.id ?? 'oauth-personal');
+  const planTier = enabled && authenticated ? (info?.planTier ?? null) : null;
+  const authMethods = info?.authMethods ?? [];
+  const supportsLogout = Boolean(info?.supportsLogout);
+  const infoError = info && info.ok === false ? (info.error || 'Could not load Antigravity ACP details.') : null;
+  const infoLoading = Boolean(info?.loading);
+
+  const [selectedMethodId, setSelectedMethodId] = useState<string>(authMethods[0]?.id ?? 'oauth-personal');
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const [agentDraft, setAgentDraft] = useState<string>(
+    typeof options.antigravityAgent === 'string' ? options.antigravityAgent : ''
+  );
+  const [agentError, setAgentError] = useState<string | null>(null);
+
   const [dirDraft, setDirDraft] = useState('');
+  const [dirError, setDirError] = useState<string | null>(null);
+
   const [autoCompactDraft, setAutoCompactDraft] = useState<string>(
     typeof options.antigravityAutoCompactOverride === 'number' && Number.isFinite(options.antigravityAutoCompactOverride)
       ? String(options.antigravityAutoCompactOverride)
       : ''
   );
-
-  const focusCooldownRef = useRef(createFocusCooldown(3_000));
-
-  useEffect(() => {
-    if (initialPlanTier !== undefined) setPlanTier(initialPlanTier);
-  }, [initialPlanTier]);
+  const [autoCompactError, setAutoCompactError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (initialAuthMethods.length > 0) {
-      setAuthMethods(initialAuthMethods);
-      setSelectedMethodId((current) =>
-        initialAuthMethods.some((method) => method.id === current) ? current : initialAuthMethods[0].id
-      );
+    if (authMethods.length === 0) {
+      setSelectedMethodId('');
+      return;
     }
-  }, [initialAuthMethods]);
-
-  useEffect(() => {
-    if (initialSupportsLogout) setSupportsLogout(true);
-  }, [initialSupportsLogout]);
-
-  useEffect(() => {
-    setAutoCompactDraft(
-      typeof options.antigravityAutoCompactOverride === 'number' &&
-        Number.isFinite(options.antigravityAutoCompactOverride)
-        ? String(options.antigravityAutoCompactOverride)
-        : ''
+    setSelectedMethodId((current) =>
+      authMethods.some((method) => method.id === current) ? current : authMethods[0].id
     );
-  }, [options.antigravityAutoCompactOverride]);
-
-  const refreshInfo = useCallback(async (force = false) => {
-    focusCooldownRef.current.mark();
-    const info = await window.orion?.getAntigravityInfo?.({ force }).catch(() => null);
-    if (!info) return;
-    setPlanTier(info.planTier ?? null);
-    if (Array.isArray(info.authMethods) && info.authMethods.length > 0) {
-      setAuthMethods(info.authMethods);
-      setSelectedMethodId((current) =>
-        info.authMethods.some((method) => method.id === current) ? current : info.authMethods[0].id
-      );
-    }
-    setSupportsLogout(Boolean(info.supportsLogout));
-  }, []);
+  }, [authMethods]);
 
   useEffect(() => {
-    if (!installed) return undefined;
-    void refreshInfo(false);
-    const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
-      if (event.providerId === 'antigravity') void refreshInfo(true);
-    });
-    const onFocus = () => {
-      focusCooldownRef.current.trigger(() => {
-        void refreshInfo(true);
-      });
-    };
-    window.addEventListener('focus', onFocus);
-    return () => {
-      focusCooldownRef.current.cancel();
-      unsubscribe?.();
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [installed, refreshInfo]);
+    const persisted = typeof options.antigravityAgent === 'string' ? options.antigravityAgent : '';
+    setAgentDraft((current) => (validateAgentInput(current).ok ? persisted : current));
+  }, [options.antigravityAgent]);
+
+  useEffect(() => {
+    const persisted =
+      typeof options.antigravityAutoCompactOverride === 'number' &&
+      Number.isFinite(options.antigravityAutoCompactOverride)
+        ? String(options.antigravityAutoCompactOverride)
+        : '';
+    setAutoCompactDraft((current) => (validateAutoCompactInput(current).ok ? persisted : current));
+  }, [options.antigravityAutoCompactOverride]);
 
   const activeMethod = authMethods.find((method) => method.id === selectedMethodId) ?? authMethods[0] ?? null;
   const additionalDirs = Array.isArray(options.antigravityAdditionalDirectories)
@@ -124,9 +157,8 @@ export const AntigravityProviderPanel = ({
     try {
       const result = await window.orion.logoutProvider('antigravity');
       if (result.ok) {
-        setPlanTier(null);
         toast.success('Signed out of Antigravity');
-        await onRefreshStatus();
+        await Promise.all([onRefreshStatus(), onRefreshInfo(true)]);
       } else {
         toast.error(result.error ?? 'Could not sign out of Antigravity');
       }
@@ -137,14 +169,29 @@ export const AntigravityProviderPanel = ({
     }
   };
 
+  const handleAgentChange = (raw: string) => {
+    setAgentDraft(raw);
+    const checked = validateAgentInput(raw);
+    if (!checked.ok) {
+      setAgentError(checked.error);
+      return;
+    }
+    setAgentError(null);
+    setOptions({ antigravityAgent: checked.value });
+  };
+
   const addDirectory = (rawPath: string) => {
-    const trimmed = rawPath.trim();
-    if (!trimmed) return;
-    if (additionalDirs.includes(trimmed)) {
+    const checked = validateDirectoryInput(rawPath);
+    if (!checked.ok) {
+      setDirError(checked.error);
+      return;
+    }
+    setDirError(null);
+    if (additionalDirs.includes(checked.value)) {
       setDirDraft('');
       return;
     }
-    setOptions({ antigravityAdditionalDirectories: [...additionalDirs, trimmed] });
+    setOptions({ antigravityAdditionalDirectories: [...additionalDirs, checked.value] });
     setDirDraft('');
   };
 
@@ -163,22 +210,20 @@ export const AntigravityProviderPanel = ({
 
   const handleAutoCompactChange = (raw: string) => {
     setAutoCompactDraft(raw);
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      setOptions({ antigravityAutoCompactOverride: null });
+    const checked = validateAutoCompactInput(raw);
+    if (!checked.ok) {
+      setAutoCompactError(checked.error);
       return;
     }
-    const parsed = Number(trimmed);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      setOptions({ antigravityAutoCompactOverride: parsed });
-    }
+    setAutoCompactError(null);
+    setOptions({ antigravityAutoCompactOverride: checked.value });
   };
 
   const upgradeUri = isSafeHttpsUrl(planTier?.upgradeUri) ? planTier.upgradeUri : null;
 
   return (
     <>
-      {installed && (planTier?.name || authMethods.length > 0 || (authenticated && supportsLogout)) && (
+      {enabled && installed && (
         <>
           {planTier?.name && (
             <div className="provider-option">
@@ -203,13 +248,33 @@ export const AntigravityProviderPanel = ({
             </div>
           )}
 
-          {(authMethods.length > 0 || (authenticated && supportsLogout)) && (
+          {infoError && (
+            <div className="provider-option">
+              <span className="provider-option-text">
+                <span className="provider-option-label">Antigravity ACP status</span>
+                <span className="provider-option-description text-[var(--danger)]">{infoError}</span>
+              </span>
+              <button
+                type="button"
+                className="provider-auth-button compact"
+                disabled={infoLoading}
+                onClick={() => void onRefreshInfo(true)}
+              >
+                <RefreshCw size={12} className={infoLoading ? 'spinning' : ''} />
+                Retry
+              </button>
+            </div>
+          )}
+
+          {(authMethods.length > 0 || (authenticated && supportsLogout) || (info?.ok && authMethods.length === 0)) && (
             <div className="provider-option">
               <span className="provider-option-text">
                 <span className="provider-option-label">Authentication</span>
                 <span className="provider-option-description">
                   {activeMethod?.description ||
-                    'Sign in with an Antigravity ACP authentication method or sign out of the active session.'}
+                    (info?.ok && authMethods.length === 0
+                      ? 'This Antigravity installation advertised no ACP authentication methods.'
+                      : 'Sign in with an Antigravity ACP authentication method or sign out of the active session.')}
                 </span>
               </span>
               <div className="flex flex-wrap items-center justify-end gap-2">
@@ -278,9 +343,15 @@ export const AntigravityProviderPanel = ({
           type="text"
           className="provider-option-input"
           placeholder="Default agent"
-          value={typeof options.antigravityAgent === 'string' ? options.antigravityAgent : ''}
-          onChange={(event) => setOptions({ antigravityAgent: event.target.value })}
+          aria-invalid={agentError ? true : undefined}
+          value={agentDraft}
+          onChange={(event) => handleAgentChange(event.target.value)}
         />
+        {agentError && (
+          <span className="text-[11.5px] text-[var(--danger)]" role="alert">
+            {agentError}
+          </span>
+        )}
       </div>
 
       <div className="provider-option column">
@@ -318,8 +389,12 @@ export const AntigravityProviderPanel = ({
             type="text"
             className="provider-option-input min-w-0 flex-1"
             placeholder="/path/to/directory"
+            aria-invalid={dirError ? true : undefined}
             value={dirDraft}
-            onChange={(event) => setDirDraft(event.target.value)}
+            onChange={(event) => {
+              setDirDraft(event.target.value);
+              if (dirError) setDirError(null);
+            }}
             onKeyDown={(event) => {
               if (event.key === 'Enter') {
                 event.preventDefault();
@@ -345,6 +420,11 @@ export const AntigravityProviderPanel = ({
             Browse
           </button>
         </div>
+        {dirError && (
+          <span className="text-[11.5px] text-[var(--danger)]" role="alert">
+            {dirError}
+          </span>
+        )}
       </div>
 
       <div className="provider-option column">
@@ -355,14 +435,19 @@ export const AntigravityProviderPanel = ({
           </span>
         </span>
         <input
-          type="number"
-          min="0"
-          step="any"
+          type="text"
+          inputMode="decimal"
           className="provider-option-input"
           placeholder="Default"
+          aria-invalid={autoCompactError ? true : undefined}
           value={autoCompactDraft}
           onChange={(event) => handleAutoCompactChange(event.target.value)}
         />
+        {autoCompactError && (
+          <span className="text-[11.5px] text-[var(--danger)]" role="alert">
+            {autoCompactError}
+          </span>
+        )}
       </div>
     </>
   );

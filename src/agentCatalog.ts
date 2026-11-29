@@ -1128,6 +1128,40 @@ export const agentModelSuccessors: Record<string, string> = {
 const providerIdOfModelId = (id: string | null | undefined) =>
   id && id.includes(':') ? id.slice(0, id.indexOf(':')) : '';
 
+export const resolveAntigravityModelAndEffort = (
+  models: AgentModel[],
+  id: string | null | undefined
+): { model: AgentModel; effort?: AntigravityReasoningEffort } | null => {
+  if (!id || !id.startsWith('antigravity:')) return null;
+  const exact = models.find((model) => model.id === id);
+  if (exact) return { model: exact };
+  const directSuccessorId = agentModelSuccessors[id];
+  if (directSuccessorId) {
+    const directSuccessor = models.find((model) => model.id === directSuccessorId);
+    if (directSuccessor) return { model: directSuccessor };
+  }
+  const legacy = splitLegacyAntigravityModelId(id);
+  if (!legacy) return null;
+  const grouped = models.find((model) => model.id === legacy.baseId);
+  if (grouped) {
+    return {
+      model: grouped,
+      effort: getEffectiveAntigravityReasoningEffort(grouped, legacy.effort),
+    };
+  }
+  const successorId = agentModelSuccessors[legacy.baseId];
+  if (successorId) {
+    const successor = models.find((model) => model.id === successorId);
+    if (successor) {
+      return {
+        model: successor,
+        effort: getEffectiveAntigravityReasoningEffort(successor, legacy.effort),
+      };
+    }
+  }
+  return null;
+};
+
 export const findAgentModel = (models: AgentModel[], id: string | null | undefined) => {
   const exact = models.find((model) => model.id === id);
   if (exact) return exact;
@@ -1135,11 +1169,8 @@ export const findAgentModel = (models: AgentModel[], id: string | null | undefin
     const successor = models.find((model) => model.id === agentModelSuccessors[id]);
     if (successor) return successor;
   }
-  const legacyAntigravity = splitLegacyAntigravityModelId(id);
-  if (legacyAntigravity) {
-    const grouped = models.find((model) => model.id === legacyAntigravity.baseId);
-    if (grouped) return grouped;
-  }
+  const resolvedAntigravity = resolveAntigravityModelAndEffort(models, id);
+  if (resolvedAntigravity) return resolvedAntigravity.model;
   // Threads saved on a model the provider no longer lists (live discovery
   // dropped it, or it was retired) stay on that provider rather than
   // dropping to another provider's default.

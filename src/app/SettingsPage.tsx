@@ -60,8 +60,9 @@ import { InstructionsSetting } from './InstructionsSetting';
 import { RoleModelPicker } from './RoleModelPicker';
 import { resolveOrionMainDriverModel } from './orionDriver';
 import { BuiltinBrowserSettings } from './BrowserSettings';
-import { AntigravityProviderPanel } from './AntigravityProviderPanel';
+import { AntigravityProviderPanel, type AntigravityPanelInfo } from './AntigravityProviderPanel';
 import { FxConnectionsPanel } from './FxConnectionsPanel';
+import { createFocusCooldown } from './focusCooldown';
 import { DurangoDispatchSettings } from './DurangoDispatchSettings';
 import { DurangoDeployWatcherSetting } from './DurangoDeployWatcherSetting';
 import { DurangoBotsSetting } from './DurangoBotsSetting';
@@ -76,8 +77,6 @@ import RemoteControlSettings from './RemoteControlSettings';
 const UsageSettings = React.lazy(() => import('./UsageSettings'));
 import { orchestrationRoleMeta } from './promptContext';
 import type {
-  AntigravityAuthMethod,
-  AntigravityPlanTier,
   AppUpdateState,
   OrionAccountState,
   ProviderUpdateItem,
@@ -327,35 +326,73 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
   // in its setup card.
   const [fxInstallOnOpen, setFxInstallOnOpen] = React.useState(false);
   const clearFxInstallOnOpen = React.useCallback(() => setFxInstallOnOpen(false), []);
-  // Live Antigravity ACP metadata (plan tier + advertised authMethods / logout)
-  // refreshed whenever the user opens Settings → Providers or finishes auth.
-  const [antigravityInfo, setAntigravityInfo] = React.useState<{
-    planTier: AntigravityPlanTier | null;
-    authMethods: AntigravityAuthMethod[];
-    supportsLogout: boolean;
-  } | null>(null);
-  React.useEffect(() => {
-    if (settingsTab !== 'providers' || normalizedProviderSettings.antigravity?.enabled === false) return undefined;
-    let cancelled = false;
-    const loadInfo = async (force: boolean) => {
-      const info = await window.orion?.getAntigravityInfo?.({ force }).catch(() => null);
-      if (!cancelled && info) {
-        setAntigravityInfo({
-          planTier: info.planTier ?? null,
-          authMethods: info.authMethods ?? [],
-          supportsLogout: Boolean(info.supportsLogout),
-        });
+  // Live Antigravity ACP metadata (plan tier + advertised authMethods / logout),
+  // fetched once here (never duplicated inside AntigravityProviderPanel) and
+  // strictly gated on Antigravity being enabled in Settings.
+  const antigravityEnabled = normalizedProviderSettings.antigravity?.enabled !== false;
+  const [antigravityInfo, setAntigravityInfo] = React.useState<AntigravityPanelInfo | null>(null);
+  const antigravityFocusCooldownRef = React.useRef(createFocusCooldown(3_000));
+  const antigravityInfoSeqRef = React.useRef(0);
+
+  const refreshAntigravityInfo = React.useCallback(
+    async (force = false) => {
+      if (!antigravityEnabled) {
+        setAntigravityInfo(null);
+        return;
       }
-    };
-    void loadInfo(true);
+      const read = window.orion?.getAntigravityInfo;
+      if (!read) return;
+      const seq = ++antigravityInfoSeqRef.current;
+      antigravityFocusCooldownRef.current.mark();
+      setAntigravityInfo((current) => (current ? { ...current, loading: true } : current));
+      const info = await read({ force }).catch((error) => ({
+        ok: false,
+        installed: true,
+        planTier: null,
+        authMethods: [],
+        supportsLogout: false,
+        error: error instanceof Error ? error.message : 'Could not load Antigravity ACP details.',
+      }));
+      if (seq !== antigravityInfoSeqRef.current) return;
+      if (info.stale) {
+        void refreshAntigravityInfo(true);
+        return;
+      }
+      setAntigravityInfo({
+        ok: info.ok !== false,
+        planTier: info.planTier ?? null,
+        authMethods: Array.isArray(info.authMethods) ? info.authMethods : [],
+        supportsLogout: Boolean(info.supportsLogout),
+        error: info.ok === false ? (info.error ?? 'Could not load Antigravity ACP details.') : null,
+        loading: false,
+      });
+    },
+    [antigravityEnabled]
+  );
+
+  React.useEffect(() => {
+    if (!antigravityEnabled) {
+      antigravityInfoSeqRef.current += 1;
+      setAntigravityInfo(null);
+      return undefined;
+    }
+    if (settingsTab !== 'providers') return undefined;
+    void refreshAntigravityInfo(true);
     const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
-      if (event.providerId === 'antigravity') void loadInfo(true);
+      if (event.providerId === 'antigravity') void refreshAntigravityInfo(true);
     });
-    return () => {
-      cancelled = true;
-      unsubscribe?.();
+    const onFocus = () => {
+      antigravityFocusCooldownRef.current.trigger(() => {
+        void refreshAntigravityInfo(true);
+      });
     };
-  }, [settingsTab, normalizedProviderSettings.antigravity?.enabled]);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      antigravityFocusCooldownRef.current.cancel();
+      unsubscribe?.();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [settingsTab, antigravityEnabled, refreshAntigravityInfo]);
   const configuredCodexBrowserMode = providerSettings.codex?.options?.browserUseMode;
   // Mirrors codexBrowserUseMode (main/codex-config.js): no choice means the
   // built-in browser.
@@ -1304,14 +1341,24 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                             <AntigravityProviderPanel
                               options={optionValues}
                               setOptions={(patch) => setProviderOptions('antigravity', patch)}
+                              enabled={providerEnabled}
                               installed={status?.installed !== false}
                               authenticated={authenticated}
-                              initialPlanTier={antigravityPlanTier}
-                              initialAuthMethods={antigravityInfo?.authMethods ?? status?.authMethods}
-                              initialSupportsLogout={antigravityInfo?.supportsLogout ?? status?.supportsLogout}
+                              info={
+                                antigravityInfo ??
+                                (status
+                                  ? {
+                                      ok: true,
+                                      planTier: antigravityPlanTier,
+                                      authMethods: status.authMethods ?? [],
+                                      supportsLogout: Boolean(status.supportsLogout),
+                                    }
+                                  : null)
+                              }
                               authenticating={authenticatingProviderId === 'antigravity'}
                               onAuthenticate={(methodId) => handleAuthenticateProvider('antigravity', methodId)}
                               onRefreshStatus={refreshProviderUpdates}
+                              onRefreshInfo={refreshAntigravityInfo}
                             />
                           )}
                           {optionDefs.map((option) => {

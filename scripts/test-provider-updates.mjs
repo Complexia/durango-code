@@ -12,6 +12,7 @@ import {
   getCachedAntigravityAcpInfo,
   logoutAntigravityOverAcp,
   probeAntigravityAcpMetadata,
+  setAntigravityClientVersion,
 } from '../src/main/antigravity-models-probe.js';
 import {
   antigravitySignInFiles,
@@ -571,6 +572,139 @@ exit 0
   });
   assert.equal(logoutUnsupported.ok, false);
   assert.match(logoutUnsupported.error, /does not support ACP sign-out/i);
+
+  // Auth generation counter prevents an in-flight probe from before logout /
+  // account switch from overwriting the invalidated cache with stale tier data.
+  clearCachedAntigravityAcpInfo();
+  let releaseStaleSessionNew;
+  const staleSessionGate = new Promise((resolve) => {
+    releaseStaleSessionNew = resolve;
+  });
+  const inFlightProbe = probeAntigravityAcpMetadata({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.stdin = Object.assign(new EventEmitter(), {
+        write: (line) => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            queueMicrotask(() => {
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    agentCapabilities: { auth: { logout: {} } },
+                    authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+                  },
+                })}\n`
+              );
+            });
+          } else if (msg.method === 'session/new') {
+            void staleSessionGate.then(() => {
+              child.stdout.emit(
+                'data',
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: {
+                    sessionId: 'stale-probe-sess',
+                    _meta: {
+                      antigravity: { tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' } },
+                    },
+                  },
+                })}\n`
+              );
+            });
+          }
+          return true;
+        },
+      });
+      return child;
+    },
+    terminateProcess: async () => {},
+    removeSessionFiles: async () => {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+  releaseStaleSessionNew();
+  const staleResult = await inFlightProbe;
+  assert.equal(staleResult.ok, false);
+  assert.equal(staleResult.stale, true);
+  assert.equal(
+    getCachedAntigravityAcpInfo().planTier,
+    null,
+    'a probe started before logout must never overwrite the cleared cache with the old account tier'
+  );
+
+  // Async EPIPE error emitted on child.stdin must reject cleanly without crashing.
+  let stdinTerminated = 0;
+  const stdinErrProbe = await probeAntigravityAcpMetadata({
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stderr.resume = () => {};
+      child.stdin = Object.assign(new EventEmitter(), {
+        write: () => {
+          queueMicrotask(() => {
+            child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+          });
+          return true;
+        },
+      });
+      return child;
+    },
+    terminateProcess: async () => {
+      stdinTerminated += 1;
+    },
+    removeSessionFiles: async () => {},
+  });
+  assert.equal(stdinErrProbe.ok, false);
+  assert.match(stdinErrProbe.error, /EPIPE/i);
+  assert.equal(stdinTerminated, 1, 'stdin error should still run process cleanup');
+
+  // Client version in ACP initialize uses configured desktop version.
+  const initVersions = [];
+  setAntigravityClientVersion('1.0.244');
+  await probeAntigravityAcpMetadata({
+    includeTier: false,
+    spawnProcess: makeFakeAcpSpawn((msg) => {
+      if (msg.method === 'initialize') {
+        initVersions.push(msg.params?.clientInfo?.version);
+        return { result: { agentCapabilities: {}, authMethods: [] } };
+      }
+      return { result: {} };
+    }),
+    terminateProcess: async () => {},
+    removeSessionFiles: async () => {},
+  });
+  assert.deepEqual(initVersions, ['1.0.244']);
+  setAntigravityClientVersion(null);
+
+  // Settings gating & no premature session recycle on codeRequired login start.
+  const usageSettingsSource = await readFile(new URL('../src/app/UsageSettings.tsx', import.meta.url), 'utf8');
+  const settingsPageSource = await readFile(new URL('../src/app/SettingsPage.tsx', import.meta.url), 'utf8');
+  assert.match(
+    usageSettingsSource,
+    /antigravityEnabled = useOrionStore\(\(state\) => state\.providerSettings\?\.antigravity\?\.enabled !== false\)/,
+    'UsageSettings must gate Antigravity probes on Antigravity being enabled'
+  );
+  assert.match(
+    settingsPageSource,
+    /const antigravityEnabled = normalizedProviderSettings\.antigravity\?\.enabled !== false;/,
+    'SettingsPage must gate Antigravity probes on Antigravity being enabled'
+  );
+  const authHandler = mainSource.match(/ipcMain\.handle\('providers:authenticate'[\s\S]*?\n\}\);/)?.[0] ?? '';
+  assert.ok(authHandler, 'providers:authenticate handler should exist');
+  assert.doesNotMatch(
+    authHandler.split('waitForProviderAuthentication')[0],
+    /disposeAll\(/,
+    'starting personal OAuth (codeRequired) must not recycle warm sessions before login completes'
+  );
 }
 
 // Sign-in watch: expanded Antigravity paths & missing-dir ancestor fallback

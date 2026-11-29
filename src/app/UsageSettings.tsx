@@ -771,6 +771,7 @@ const PlanLimitsSection = ({
 
 const UsageSettings = React.memo(function UsageSettings() {
   const threads = useOrionStore(useShallow((state) => state.threads));
+  const antigravityEnabled = useOrionStore((state) => state.providerSettings?.antigravity?.enabled !== false);
   const [range, setRange] = React.useState<UsageRange>('7d');
   const [view, setView] = React.useState<UsageView>('cost');
   const [provider, setProvider] = React.useState('all');
@@ -819,15 +820,29 @@ const UsageSettings = React.memo(function UsageSettings() {
     );
   }, []);
 
-  const loadAntigravityTier = React.useCallback(async (force = false) => {
-    const read = window.orion?.getAntigravityInfo;
-    if (!read) return;
-    const info = await read({ force }).catch(() => null);
-    if (info) setAntigravityTier(info.planTier ?? null);
-  }, []);
+  const loadAntigravityTier = React.useCallback(
+    async (force = false) => {
+      if (!antigravityEnabled) {
+        setAntigravityTier(null);
+        return;
+      }
+      const read = window.orion?.getAntigravityInfo;
+      if (!read) return;
+      const info = await read({ force }).catch(() => null);
+      if (info && info.ok !== false) setAntigravityTier(info.planTier ?? null);
+    },
+    [antigravityEnabled]
+  );
 
   React.useEffect(() => {
     void loadLive(false);
+  }, [loadLive]);
+
+  React.useEffect(() => {
+    if (!antigravityEnabled) {
+      setAntigravityTier(null);
+      return undefined;
+    }
     void loadAntigravityTier(false);
     const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
       if (event.providerId === 'antigravity') void loadAntigravityTier(true);
@@ -835,7 +850,7 @@ const UsageSettings = React.memo(function UsageSettings() {
     return () => {
       unsubscribe?.();
     };
-  }, [loadLive, loadAntigravityTier]);
+  }, [antigravityEnabled, loadAntigravityTier]);
 
   const load = React.useCallback(
     async (refresh = false) => {
@@ -903,7 +918,9 @@ const UsageSettings = React.memo(function UsageSettings() {
             onClick={() => {
               void load(true);
               void loadLive(true, liveLimitTargets(provider));
-              if (provider === 'all' || provider === 'antigravity') void loadAntigravityTier(true);
+              if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
+                void loadAntigravityTier(true);
+              }
             }}
             disabled={refreshingAll}
           >
@@ -917,13 +934,15 @@ const UsageSettings = React.memo(function UsageSettings() {
       <PlanLimitsSection
         report={report}
         live={live}
-        antigravityTier={antigravityTier}
+        antigravityTier={antigravityEnabled ? antigravityTier : null}
         liveLoading={liveLoading}
         providerFilter={provider}
         onRefreshProvider={(providerId) => void loadLive(true, [providerId])}
         onRefreshAll={() => {
           void loadLive(true, liveLimitTargets(provider));
-          if (provider === 'all' || provider === 'antigravity') void loadAntigravityTier(true);
+          if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
+            void loadAntigravityTier(true);
+          }
         }}
       />
 

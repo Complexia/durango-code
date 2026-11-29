@@ -13,6 +13,7 @@ import {
   antigravityWireModelId,
   claudeModelsFromCatalog,
   claudeOneMillionContextModels,
+  clearDiscoveredProviderModels,
   codexModelsFromCache,
   codexReasoningEffortForModel,
   configureAgentModelsCache,
@@ -694,6 +695,57 @@ assert.deepEqual(
   assert.equal((await getAgentModels()).length, refreshed.length, 'an invalidated catalog should still answer immediately');
   await getAgentModels({ fresh: true });
   assert.equal(discoveries, beforeInvalidate + 1, 'a fresh request after invalidation should await one new discovery');
+
+  // Clearing a provider's discovered catalog (logout / account switch) must
+  // drop both in-memory and persisted entries so signed-out empty discovery
+  // reverts to the static fallback instead of keeping stale previous-account models.
+  const staleAgy = {
+    id: 'antigravity:old-account-model',
+    providerId: 'antigravity',
+    providerLabel: 'Antigravity',
+    label: 'Old Account Model',
+    slug: 'old-account-model',
+    command: 'agy',
+  };
+  let agyDiscovered = [staleAgy];
+  await configureAgentModelsCache(cacheFile, {
+    discoverers: {
+      antigravity: async () => agyDiscovered,
+    },
+  });
+  await getAgentModels({ fresh: true });
+  assert.deepEqual(
+    (await getAgentModels()).filter((m) => m.providerId === 'antigravity').map((m) => m.id),
+    ['antigravity:old-account-model']
+  );
+
+  agyDiscovered = [];
+  const afterClearEvent = new Promise((resolve) => {
+    const stop = onAgentModelsChanged((models) => {
+      stop();
+      resolve(models);
+    });
+  });
+  clearDiscoveredProviderModels('antigravity');
+  const clearedModels = await afterClearEvent;
+  assert.deepEqual(
+    clearedModels.filter((m) => m.providerId === 'antigravity').map((m) => m.slug),
+    antigravityFallbackModels.map((m) => m.slug),
+    'clearDiscoveredProviderModels should revert immediately to the updated fallback models'
+  );
+  await getAgentModels({ fresh: true });
+  assert.deepEqual(
+    (await getAgentModels()).filter((m) => m.providerId === 'antigravity').map((m) => m.slug),
+    antigravityFallbackModels.map((m) => m.slug),
+    'empty signed-out discovery after clearing must stay on the fallback catalog'
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const savedAfterClear = JSON.parse(await readFile(cacheFile, 'utf8'));
+  assert.equal(
+    'antigravity' in savedAfterClear.providers,
+    false,
+    'cleared provider block must also be removed from the persisted disk cache'
+  );
   await rm(dir, { recursive: true, force: true });
 }
 
@@ -823,6 +875,34 @@ assert.equal(antigravityWireModelId(parsedAntigravity[0], 'xhigh'), 'gemini-4-ne
 assert.deepEqual(
   resolveLegacyAntigravityModelId(parsedAntigravity, 'antigravity:gemini-4-neon-xhigh'),
   { model: parsedAntigravity[0], effort: 'xhigh' }
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash-low');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'low' },
+  'retired effort-suffixed Antigravity model should resolve to its successor and preserve supported effort'
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash-xhigh');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'high' },
+  'retired effort-suffixed Antigravity model should clamp unsupported effort down on its successor'
+);
+assert.deepEqual(
+  (() => {
+    const resolved = resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:gemini-3.8-flash');
+    return resolved ? { id: resolved.model.id, effort: resolved.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: undefined },
+  'retired base Antigravity model should resolve directly to its successor'
+);
+assert.equal(
+  resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:claude-opus-4-6-thinking')?.model.id,
+  'antigravity:claude-opus-5-5'
 );
 
 console.log('Agent model discovery and cache tests passed.');

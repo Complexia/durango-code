@@ -36,6 +36,7 @@ import {
   antigravityEnvForOptions,
   commandForModel,
   normalizeAntigravityAdditionalDirectories,
+  validateAntigravityProviderOptions,
 } from '../src/main/command-for-model.js';
 import { createProviderSignInWatch } from '../src/main/provider-sign-in-watch.js';
 import { antigravityVersionError } from '../src/main/antigravity-driver.js';
@@ -162,8 +163,8 @@ await check('command and labels', () => {
     ]
   );
   assert.deepEqual(
-    normalizeAntigravityAdditionalDirectories('/a\n\n /b \n/a'),
-    ['/a', '/b']
+    normalizeAntigravityAdditionalDirectories('/a//x/\n\n /b/ \n/a/x'),
+    ['/a/x', '/b']
   );
   assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 0.75 }), {
     AGY_CLI_AUTO_COMPACT_OVERRIDE: '0.75',
@@ -174,6 +175,50 @@ await check('command and labels', () => {
   assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: null }), {});
   assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 0 }), {});
   assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: -5 }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: [100] }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: { value: 100 } }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: true }), {});
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 1e12 }), {});
+
+  // Strict validation rejects option-shaped values, control chars, and non-primitive thresholds.
+  assert.equal(validateAntigravityProviderOptions({ antigravityAgent: '--sandbox' }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAgent: 'bad\0agent' }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAgent: 'bad\nagent' }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAdditionalDirectories: ['--add-dir'] }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAdditionalDirectories: ['/tmp/\0evil'] }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAutoCompactOverride: [100] }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAutoCompactOverride: {} }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAutoCompactOverride: 0 }).ok, false);
+  assert.equal(validateAntigravityProviderOptions({ antigravityAutoCompactOverride: 99_999_999 }).ok, false);
+  const validOpts = validateAntigravityProviderOptions({
+    antigravitySandbox: true,
+    antigravityAgent: ' reviewer ',
+    antigravityAdditionalDirectories: ['/dir//one/', '/dir/one'],
+    antigravityAutoCompactOverride: '0.8',
+  });
+  assert.equal(validOpts.ok, true);
+  assert.deepEqual(validOpts.normalized, {
+    antigravitySandbox: true,
+    antigravityAgent: 'reviewer',
+    antigravityAdditionalDirectories: ['/dir/one'],
+    antigravityAutoCompactOverride: 0.8,
+  });
+  // Defense in depth: commandForModel ignores option-shaped agent/dir even if called directly.
+  assert.deepEqual(
+    commandForModel(
+      { providerId: 'antigravity', slug: 'gemini-4-neon' },
+      {
+        prompt: 'x',
+        projectPath: '/tmp',
+        accessMode: 'workspace-write',
+        providerOptions: {
+          antigravityAgent: '--dangerously-skip-permissions',
+          antigravityAdditionalDirectories: ['--sandbox'],
+        },
+      }
+    ),
+    ['agy', 'acp']
+  );
   assert.equal(antigravityToolLabel('run_command'), 'Command');
   assert.equal(antigravityToolLabel('mcp_orion_read_thread'), 'orion · read thread');
 });
@@ -1697,6 +1742,75 @@ await check('fake: driver captures _meta.antigravity.tier and auth capabilities'
   });
   assert.equal(cached.supportsLogout, true);
   clearCachedAntigravityAcpInfo();
+});
+
+await check('session manager: disposeAll retires busy turns cleanly and terminateBusy notifies onClose once', async () => {
+  const spawned = [];
+  const terminated = [];
+  const makeChild = () => {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { write: () => true };
+    spawned.push(child);
+    return child;
+  };
+  const manager = createAntigravitySessionManager({
+    spawnProcess: () => makeChild(),
+    terminateProcess: async (child) => {
+      terminated.push(child);
+      child.killed = true;
+      child.signalCode = 'SIGTERM';
+      // Even if the child also emits close during teardown, onClose must only fire once.
+      child.emit('close', null, 'SIGTERM');
+    },
+    idleTimeoutMs: 60_000,
+  });
+
+  // 1) Default disposeAll(): idle session destroyed immediately; busy session
+  //    stays alive until turn releases, then destroys instead of keeping warm.
+  const idleLease = await manager.acquire({ threadId: 't-idle', cwd: '/tmp', accessMode: 'full-access', commandArgs: ['agy', 'acp'] });
+  idleLease.entry.initialized = { agentVersion: '1.5.19', agentCapabilities: {} };
+  idleLease.entry.sessionId = 's-idle';
+  await idleLease.release({ keepAlive: true });
+
+  const busyLease = await manager.acquire({ threadId: 't-busy', cwd: '/tmp', accessMode: 'full-access', commandArgs: ['agy', 'acp'] });
+  busyLease.entry.initialized = { agentVersion: '1.5.19', agentCapabilities: {} };
+  busyLease.entry.sessionId = 's-busy';
+  let busyCloseCount = 0;
+  busyLease.attachHandlers({
+    onClose: () => {
+      busyCloseCount += 1;
+    },
+  });
+
+  await manager.disposeAll();
+  assert.equal(terminated.length, 1, 'idle session should be destroyed immediately');
+  assert.equal(terminated[0], spawned[0]);
+  assert.equal(busyCloseCount, 0, 'busy turn must not be aborted by non-terminating disposeAll');
+  assert.equal(manager.snapshot().count, 0, 'retired busy session must not be reused by new turns');
+
+  await busyLease.release({ keepAlive: true });
+  assert.equal(terminated.length, 2, 'retired busy session must be destroyed on release even with keepAlive: true');
+  assert.equal(terminated[1], spawned[1]);
+
+  // 2) Explicit logout (terminateBusy: true): busy session is terminated
+  //    immediately and its onClose fires cleanly once so active turns never hang.
+  const logoutLease = await manager.acquire({ threadId: 't-logout', cwd: '/tmp', accessMode: 'full-access', commandArgs: ['agy', 'acp'] });
+  let logoutCloseCalls = [];
+  logoutLease.attachHandlers({
+    onClose: (code, signal) => {
+      logoutCloseCalls.push({ code, signal });
+    },
+  });
+
+  await manager.disposeAll({ terminateBusy: true });
+  assert.equal(terminated.length, 3);
+  assert.equal(logoutCloseCalls.length, 1, 'terminateBusy must invoke onClose exactly once');
+  await manager.shutdown();
 });
 
 if (process.env.AGY_LIVE === '1') {

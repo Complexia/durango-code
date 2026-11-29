@@ -331,16 +331,48 @@ export const antigravityWireModelId = (model, effort) => {
   return effective ? `${model.slug}-${effective}` : model.slug;
 };
 
+// Retired Antigravity models with a direct successor in the catalog; mirrors
+// the Antigravity entries in agentModelSuccessors (src/agentCatalog.ts).
+export const antigravityModelSuccessors = {
+  'antigravity:gemini-4-argon': 'antigravity:gemini-4-carbon',
+  'antigravity:gemini-3.8-flash': 'antigravity:gemini-4-carbon',
+  'antigravity:claude-sonnet-4-6': 'antigravity:claude-sonnet-5-5',
+  'antigravity:claude-opus-4-6-thinking': 'antigravity:claude-opus-5-5',
+  'antigravity:gpt-oss-120b-medium': 'antigravity:gemini-4-carbon',
+};
+
 export const resolveLegacyAntigravityModelId = (models, modelId) => {
   if (typeof modelId !== 'string' || !modelId.startsWith('antigravity:')) return null;
+  const exact = models.find((candidate) => candidate.id === modelId);
+  if (exact) return { model: exact, effort: undefined };
+  const directSuccessorId = antigravityModelSuccessors[modelId];
+  if (directSuccessorId) {
+    const directSuccessor = models.find((candidate) => candidate.id === directSuccessorId);
+    if (directSuccessor) return { model: directSuccessor, effort: undefined };
+  }
   const rawSlug = modelId.slice('antigravity:'.length);
   const match = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(rawSlug);
   if (!match) return null;
   const baseId = `antigravity:${match[1]}`;
-  const effort = match[2].toLowerCase();
-  const model = models.find((candidate) => candidate.id === baseId);
-  if (!model) return null;
-  return { model, effort };
+  const rawEffort = match[2].toLowerCase();
+  const grouped = models.find((candidate) => candidate.id === baseId);
+  if (grouped) {
+    return {
+      model: grouped,
+      effort: antigravityReasoningEffortForModel(grouped, rawEffort),
+    };
+  }
+  const successorId = antigravityModelSuccessors[baseId];
+  if (successorId) {
+    const successor = models.find((candidate) => candidate.id === successorId);
+    if (successor) {
+      return {
+        model: successor,
+        effort: antigravityReasoningEffortForModel(successor, rawEffort),
+      };
+    }
+  }
+  return null;
 };
 
 // Current live Antigravity lineup (agy 1.5.19), replacing the Nov 30, 2026
@@ -1359,6 +1391,7 @@ let discoveredProviderModels = {};
 let cachedAgentModels = null;
 let cachedAgentModelsAt = 0;
 let agentModelsCacheGeneration = 0;
+const clearedProvidersSinceBoot = new Set();
 const agentModelsListeners = new Set();
 // CLI availability as of the last probe (persisted with the model cache), and
 // whether this launch has probed yet; see listAgentModelsWithAvailability.
@@ -1411,7 +1444,9 @@ const loadAgentModelsDiskCache = async (filePath) => {
     const parsed = JSON.parse(await fs.readFile(filePath, 'utf8'));
     // A discovery that finished first is newer than anything on disk.
     if (parsed?.version !== AGENT_MODELS_DISK_CACHE_VERSION || cachedAgentModels) return;
-    discoveredProviderModels = sanitizeProviderBlocks(parsed.providers);
+    const loadedProviders = sanitizeProviderBlocks(parsed.providers);
+    for (const providerId of clearedProvidersSinceBoot) delete loadedProviders[providerId];
+    discoveredProviderModels = loadedProviders;
     cachedAgentModels = buildAgentModels(discoveredProviderModels);
     cachedAgentModelsAt = Math.min(Number(parsed.savedAt) || 0, Date.now());
     const knownCommands = new Set(Object.values(providerCommands));
@@ -1425,23 +1460,29 @@ const loadAgentModelsDiskCache = async (filePath) => {
   } catch {}
 };
 
-const saveAgentModelsDiskCache = async (providers) => {
-  if (!agentModelsCacheFile) return;
-  const tempPath = `${agentModelsCacheFile}.${process.pid}.tmp`;
-  try {
-    await fs.writeFile(
-      tempPath,
-      JSON.stringify({
-        version: AGENT_MODELS_DISK_CACHE_VERSION,
-        savedAt: Date.now(),
-        providers,
-        availability: Object.fromEntries(lastKnownCommandAvailability),
-      })
-    );
-    await fs.rename(tempPath, agentModelsCacheFile);
-  } catch {
-    await fs.rm(tempPath, { force: true }).catch(() => {});
-  }
+let diskCacheWriteSeq = 0;
+let diskCacheWriteQueue = Promise.resolve();
+
+const saveAgentModelsDiskCache = (providers) => {
+  if (!agentModelsCacheFile) return Promise.resolve();
+  const targetFile = agentModelsCacheFile;
+  const payload = JSON.stringify({
+    version: AGENT_MODELS_DISK_CACHE_VERSION,
+    savedAt: Date.now(),
+    providers,
+    availability: Object.fromEntries(lastKnownCommandAvailability),
+  });
+  const write = diskCacheWriteQueue.then(async () => {
+    const tempPath = `${targetFile}.${process.pid}.${++diskCacheWriteSeq}.tmp`;
+    try {
+      await fs.writeFile(tempPath, payload);
+      await fs.rename(tempPath, targetFile);
+    } catch {
+      await fs.rm(tempPath, { force: true }).catch(() => {});
+    }
+  });
+  diskCacheWriteQueue = write.catch(() => {});
+  return write;
 };
 
 // Called once at startup with a path under userData. Tests swap in fake
@@ -1460,6 +1501,38 @@ export const invalidateAgentModelsCache = () => {
   agentModelsCacheGeneration += 1;
   agentModelsDiscoveryPromise = null;
   cachedAgentModelsAt = 0;
+};
+
+// Drops a provider's persisted and in-memory discovered catalog (e.g. after
+// logout or account switch) so stale models from the previous account revert
+// immediately to the static fallback and never survive a restart.
+export const clearDiscoveredProviderModels = (providerIds) => {
+  const ids = (Array.isArray(providerIds) ? providerIds : [providerIds]).filter(
+    (id) => typeof id === 'string' && id
+  );
+  if (ids.length === 0) return;
+  agentModelsCacheGeneration += 1;
+  agentModelsDiscoveryPromise = null;
+  cachedAgentModelsAt = 0;
+  let removedAny = false;
+  for (const providerId of ids) {
+    clearedProvidersSinceBoot.add(providerId);
+    if (providerId in discoveredProviderModels) {
+      delete discoveredProviderModels[providerId];
+      removedAny = true;
+    }
+  }
+  const nextModels = buildAgentModels(discoveredProviderModels);
+  const changed = !cachedAgentModels || JSON.stringify(nextModels) !== JSON.stringify(cachedAgentModels);
+  cachedAgentModels = nextModels;
+  if (removedAny || changed) {
+    void saveAgentModelsDiskCache(discoveredProviderModels);
+    for (const listener of agentModelsListeners) {
+      try {
+        listener(nextModels);
+      } catch {}
+    }
+  }
 };
 
 const refreshAgentModels = () => {

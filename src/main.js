@@ -75,7 +75,7 @@ import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { spawnCodexServerProcess } from './main/codex-server-process.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
-import { antigravityEnvForOptions, commandForModel } from './main/command-for-model.js';
+import { antigravityEnvForOptions, commandForModel, validateAntigravityProviderOptions } from './main/command-for-model.js';
 import { durangoAgentEnv } from './main/durango-agent-env.js';
 import { validateAgentWorkspace } from './main/agent-run-preflight.js';
 import { captureGitChangeSnapshot, commandSucceeds, commitMessageForEntries, getCurrentGitBranch, getDetachedGitHead, getGitRoot, getGitStateForPath, getGitStatusMap, invalidateTreeGitStatusCache, readGitStatusEntries, summarizeChangedFiles, validateNewBranchName } from './main/git-utils.js';
@@ -84,7 +84,7 @@ import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } fr
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
 import { antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
-import { clearCachedAntigravityAcpInfo } from './main/antigravity-models-probe.js';
+import { clearCachedAntigravityAcpInfo, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from './main/antigravity-skills.js';
 import { createReasoningStream } from './main/reasoning-stream.js';
@@ -139,6 +139,7 @@ import {
   antigravityReasoningEffortForModel,
   antigravityWireModelId,
   clampReasoningEffort,
+  clearDiscoveredProviderModels,
   codexReasoningEffortForModel,
   getAgentModels,
   invalidateAgentModelsCache,
@@ -1510,6 +1511,7 @@ app.whenReady().then(async () => {
   // Seed the model catalog from the last discovery so the first picker render
   // and first turn never wait on provider CLIs, then revalidate it in the
   // background; windows refetch whenever a refresh changes the list.
+  setAntigravityClientVersion(app.getVersion?.());
   onAgentModelsChanged(() => sendToAllWindows('agent:modelsChanged'));
   void configureAgentModelsCache(path.join(app.getPath('userData'), 'agent-models-cache.json')).then(() =>
     getAgentModels().catch(() => {})
@@ -1521,6 +1523,7 @@ app.whenReady().then(async () => {
     onChange: (providerIds) => {
       if (providerIds.includes('antigravity')) {
         clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        clearDiscoveredProviderModels('antigravity');
         void antigravitySessionManager.disposeAll();
       }
       invalidateAgentModelsCache();
@@ -6365,11 +6368,9 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
       ? { ...result, url: safeAuthUrl ?? undefined }
       : result;
   if (result?.ok) {
-    if (providerId === 'antigravity') {
-      clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
-      void antigravitySessionManager.disposeAll();
+    if (!result.codeRequired) {
+      invalidateAgentModelsCache();
     }
-    invalidateAgentModelsCache();
     const sender = event.sender;
     const generation = (providerAuthenticationGenerations.get(providerId) ?? 0) + 1;
     providerAuthenticationGenerations.set(providerId, generation);
@@ -6379,6 +6380,7 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
       if (!authenticated) return;
       if (providerId === 'antigravity') {
         clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+        clearDiscoveredProviderModels('antigravity');
         void antigravitySessionManager.disposeAll();
       }
       invalidateAgentModelsCache();
@@ -6395,6 +6397,7 @@ ipcMain.handle('providers:submitAuthCode', async (_event, input) => {
   const result = await submitAntigravityLoginCode(input?.code);
   if (result.ok) {
     clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+    clearDiscoveredProviderModels('antigravity');
     void antigravitySessionManager.disposeAll();
     invalidateAgentModelsCache();
   }
@@ -6409,7 +6412,8 @@ ipcMain.handle('providers:logout', async (_event, providerId) => {
   const result = await logoutProviderTool(providerId);
   if (result.ok && providerId === 'antigravity') {
     clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
-    void antigravitySessionManager.disposeAll();
+    clearDiscoveredProviderModels('antigravity');
+    void antigravitySessionManager.disposeAll({ terminateBusy: true });
     invalidateAgentModelsCache();
     getAgentModels({ fresh: true }).catch(() => {});
     sendToAllWindows('providers:authenticated', { providerId: 'antigravity' });
@@ -7587,6 +7591,14 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       models.find((candidate) => candidate.id === input.modelId) ?? legacyAntigravity?.model;
     if (!model) {
       return { ok: false, error: `Unknown model: ${input.modelId}` };
+    }
+
+    if (model.providerId === 'antigravity') {
+      const checkedOptions = validateAntigravityProviderOptions(input.providerOptions);
+      if (!checkedOptions.ok) {
+        return { ok: false, error: checkedOptions.error };
+      }
+      input = { ...input, providerOptions: checkedOptions.normalized };
     }
 
     // Safety net: the renderer resolves the Orion pseudo-model to its

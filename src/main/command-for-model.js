@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { app } from 'electron';
 import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextWindow, codexReasoningEffortForModel, defaultClaudeContextWindow, defaultClaudeReasoningEffort, defaultCodexServiceTier, defaultMuseReasoningEffort, parseExtraArgs } from './models.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexConfigArgs, codexModelConfig, codexPersonalizationConfig, splitCodexConfigContextArgs } from './codex-config.js';
@@ -5,30 +6,138 @@ import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
 import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
 import { browserModeFor } from './browser-tools.js';
 
-export const normalizeAntigravityAdditionalDirectories = (value) => {
-  const rawList = Array.isArray(value)
-    ? value
-    : typeof value === 'string'
-      ? value.split(/\r?\n/)
-      : [];
+export const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+const normalizeDirPath = (raw) => {
+  const normalized = path.normalize(raw);
+  if (normalized.length > 1 && /[\\/]+$/.test(normalized)) {
+    return normalized.replace(/[\\/]+$/, '');
+  }
+  return normalized;
+};
+
+export const validateAntigravityAgent = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: '' };
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'Antigravity agent must be a string.' };
+  }
+  if (CONTROL_CHAR_PATTERN.test(value)) {
+    return { ok: false, error: 'Antigravity agent name cannot contain control characters.' };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'Antigravity agent name cannot start with "-".' };
+  }
+  return { ok: true, value: trimmed };
+};
+
+export const validateAntigravityAdditionalDirectories = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: [] };
+  let rawList;
+  if (Array.isArray(value)) {
+    rawList = value;
+  } else if (typeof value === 'string') {
+    if (value.includes('\0')) {
+      return { ok: false, error: 'Additional directory path cannot contain control characters.' };
+    }
+    rawList = value.split(/\r?\n/);
+  } else {
+    return { ok: false, error: 'Antigravity additional directories must be a list of paths.' };
+  }
+
   const seen = new Set();
   const out = [];
   for (const entry of rawList) {
-    const trimmed = typeof entry === 'string' ? entry.trim() : '';
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
+    if (typeof entry !== 'string') {
+      return { ok: false, error: 'Each Antigravity additional directory must be a string.' };
+    }
+    if (CONTROL_CHAR_PATTERN.test(entry)) {
+      return { ok: false, error: 'Additional directory path cannot contain control characters.' };
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('-')) {
+      return { ok: false, error: 'Additional directory path cannot start with "-".' };
+    }
+    const normalized = normalizeDirPath(trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
   }
-  return out;
+  return { ok: true, value: out };
+};
+
+export const validateAntigravityAutoCompactOverride = (value) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: null };
+  let parsed;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    if (CONTROL_CHAR_PATTERN.test(value)) {
+      return { ok: false, error: 'Auto-compact threshold cannot contain control characters.' };
+    }
+    const trimmed = value.trim();
+    if (!trimmed) return { ok: true, value: null };
+    if (!POSITIVE_DECIMAL_PATTERN.test(trimmed)) {
+      return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+    }
+    parsed = Number(trimmed);
+  } else {
+    return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+  }
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+    return {
+      ok: false,
+      error: `Auto-compact threshold must be a finite number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+    };
+  }
+  return { ok: true, value: parsed };
+};
+
+export const validateAntigravityProviderOptions = (options) => {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return {
+      ok: true,
+      normalized: {
+        antigravitySandbox: false,
+        antigravityAgent: '',
+        antigravityAdditionalDirectories: [],
+        antigravityAutoCompactOverride: null,
+      },
+    };
+  }
+  const agent = validateAntigravityAgent(options.antigravityAgent);
+  if (!agent.ok) return agent;
+  const dirs = validateAntigravityAdditionalDirectories(options.antigravityAdditionalDirectories);
+  if (!dirs.ok) return dirs;
+  const compact = validateAntigravityAutoCompactOverride(options.antigravityAutoCompactOverride);
+  if (!compact.ok) return compact;
+  return {
+    ok: true,
+    normalized: {
+      ...options,
+      antigravitySandbox: options.antigravitySandbox === true,
+      antigravityAgent: agent.value,
+      antigravityAdditionalDirectories: dirs.value,
+      antigravityAutoCompactOverride: compact.value,
+    },
+  };
+};
+
+export const normalizeAntigravityAdditionalDirectories = (value) => {
+  const checked = validateAntigravityAdditionalDirectories(value);
+  return checked.ok ? checked.value : [];
 };
 
 export const antigravityEnvForOptions = (options) => {
-  if (!options || typeof options !== 'object') return {};
-  const raw = options.antigravityAutoCompactOverride;
-  if (raw === null || raw === undefined || raw === '') return {};
-  const parsed = typeof raw === 'number' ? raw : Number(String(raw).trim());
-  if (!Number.isFinite(parsed) || parsed <= 0) return {};
-  return { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(parsed) };
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return {};
+  const checked = validateAntigravityAutoCompactOverride(options.antigravityAutoCompactOverride);
+  if (!checked.ok || checked.value === null) return {};
+  return { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(checked.value) };
 };
 
 export const commandForModel = (model, input) => {
@@ -342,8 +451,8 @@ export const commandForModel = (model, input) => {
     // command.
     const skipArgs = accessMode === 'full-access' ? ['--dangerously-skip-permissions'] : [];
     const sandboxArgs = options.antigravitySandbox === true ? ['--sandbox'] : [];
-    const agentName = typeof options.antigravityAgent === 'string' ? options.antigravityAgent.trim() : '';
-    const agentArgs = agentName ? ['--agent', agentName] : [];
+    const checkedAgent = validateAntigravityAgent(options.antigravityAgent);
+    const agentArgs = checkedAgent.ok && checkedAgent.value ? ['--agent', checkedAgent.value] : [];
     const addDirArgs = normalizeAntigravityAdditionalDirectories(
       options.antigravityAdditionalDirectories
     ).flatMap((dir) => ['--add-dir', dir]);

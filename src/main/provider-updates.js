@@ -721,6 +721,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
   const installed = Boolean(await resolveCommandPath('agy'));
   if (!installed) {
     return {
+      ok: true,
       installed: false,
       planTier: null,
       authMethods: [],
@@ -736,6 +737,7 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
     (!includeTier || cached.planTier !== null);
   if (isFresh) {
     return {
+      ok: true,
       installed: true,
       planTier: cached.planTier,
       authMethods: cached.authMethods,
@@ -745,11 +747,14 @@ export const getAntigravityProviderInfo = async ({ force = false, includeTier = 
   }
   const probed = await probeAntigravityAcpMetadata({ includeTier });
   return {
+    ok: probed.ok === true,
     installed: true,
     planTier: probed.planTier ?? null,
     authMethods: probed.authMethods ?? [],
     supportsLogout: Boolean(probed.supportsLogout),
     tierChanged: Boolean(probed.tierChanged),
+    ...(probed.stale ? { stale: true } : {}),
+    ...(probed.ok ? {} : { error: probed.error || 'Could not probe Antigravity ACP metadata.' }),
   };
 };
 

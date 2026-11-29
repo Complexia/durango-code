@@ -1702,6 +1702,7 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       getAntigravityInfo?: (input?: { force?: boolean }) => Promise<{
+        ok?: boolean;
         installed: boolean;
         planTier: {
           name: string;
@@ -1715,6 +1716,8 @@ type OrionCodexBrowserIntegrationStatus = {
         }>;
         supportsLogout: boolean;
         tierChanged?: boolean;
+        stale?: boolean;
+        error?: string;
       }>;
       onProviderAuthenticated: (
         callback: (event: { providerId: string }) => void

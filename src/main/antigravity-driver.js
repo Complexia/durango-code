@@ -38,6 +38,8 @@ import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import {
   extractAntigravityAuthCapabilities,
   extractAntigravityPlanTier,
+  getAntigravityAuthGeneration,
+  getAntigravityClientVersion,
   setCachedAntigravityAuthInfo,
   setCachedAntigravityPlanTier,
 } from './antigravity-models-probe.js';
@@ -1305,6 +1307,7 @@ export const createAntigravityAcpDriver = ({
 
   const start = async () => {
     const handshake = { timeoutMs: handshakeTimeoutMs };
+    const authGeneration = getAntigravityAuthGeneration();
     let reusedProcess = Boolean(sessionState?.initialized);
     if (!reusedProcess) {
       const init = await request(
@@ -1316,14 +1319,16 @@ export const createAntigravityAcpDriver = ({
             // Questions come over elicitation only when someone can answer them.
             ...(callbacks.onUserInput ? { elicitation: { form: {} } } : {}),
           },
-          clientInfo: { name: 'durango-code', version: '1' },
+          clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
         },
         handshake
       );
       if (init.error) return fail(init.error);
       agentVersion = init.result?.agentInfo?.version ?? null;
       agentCapabilities = init.result?.agentCapabilities ?? {};
-      setCachedAntigravityAuthInfo(extractAntigravityAuthCapabilities(init.result));
+      setCachedAntigravityAuthInfo(extractAntigravityAuthCapabilities(init.result), {
+        expectedGeneration: authGeneration,
+      });
       const versionError = antigravityVersionError(agentVersion);
       if (versionError) return fail(versionError);
       const unsupported = mcpServers.filter((server) => server?.type === 'http');
@@ -1427,7 +1432,7 @@ export const createAntigravityAcpDriver = ({
       }
       const planTier = extractAntigravityPlanTier(sessionSetupResult);
       if (planTier) {
-        setCachedAntigravityPlanTier(planTier);
+        setCachedAntigravityPlanTier(planTier, { expectedGeneration: authGeneration });
         callbacks.onPlanTier?.(planTier);
       }
     }

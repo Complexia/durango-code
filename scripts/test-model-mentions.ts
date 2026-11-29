@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 
-import { fallbackAgentModels, type AgentModel } from '../src/agentCatalog';
+import {
+  fallbackAgentModels,
+  findAgentModel,
+  resolveAntigravityModelAndEffort,
+  type AgentModel,
+} from '../src/agentCatalog';
 import { buildModelMentionsContext, parseModelMentions } from '../src/app/promptContext';
 
 const model = (id: string, providerLabel: string, label: string, slug: string) =>
@@ -75,5 +80,36 @@ const context = buildModelMentionsContext(parseModelMentions('@grok-4.7 and gpt-
 assert.match(context, /spawn_subagent/);
 assert.match(context, /^- @grok-4\.7 → Grok 4\.7 \(grok:grok-4\.7\)$/m);
 assert.match(context, /^- gpt-6-sol → GPT-6 Sol \(codex:gpt-6-sol\)$/m);
+
+// Retired Antigravity effort-suffixed models resolve to their successor and preserve/clamp effort.
+assert.equal(
+  findAgentModel(fallbackAgentModels, 'antigravity:gemini-3.8-flash-low').id,
+  'antigravity:gemini-4-carbon',
+  'retired effort-suffixed Antigravity model should resolve to its successor, not generic provider fallback'
+);
+assert.equal(
+  findAgentModel(fallbackAgentModels, 'antigravity:gemini-3.8-flash').id,
+  'antigravity:gemini-4-carbon'
+);
+assert.deepEqual(
+  (() => {
+    const res = resolveAntigravityModelAndEffort(fallbackAgentModels, 'antigravity:gemini-3.8-flash-low');
+    return res ? { id: res.model.id, effort: res.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'low' },
+  'retired Antigravity effort-suffixed model should preserve supported effort on its successor'
+);
+assert.deepEqual(
+  (() => {
+    const res = resolveAntigravityModelAndEffort(fallbackAgentModels, 'antigravity:gemini-3.8-flash-xhigh');
+    return res ? { id: res.model.id, effort: res.effort } : null;
+  })(),
+  { id: 'antigravity:gemini-4-carbon', effort: 'high' },
+  'retired Antigravity effort unsupported by successor should clamp down'
+);
+assert.equal(
+  findAgentModel(fallbackAgentModels, 'antigravity:claude-opus-4-6-thinking').id,
+  'antigravity:claude-opus-5-5'
+);
 
 console.log('model mentions: ok');

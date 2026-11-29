@@ -118,6 +118,10 @@ export const extractAntigravityAuthCapabilities = (initResult) => {
 // In-memory cache of the last observed Antigravity ACP metadata (plan tier +
 // advertised authMethods / logout capability), shared between model probes,
 // live ACP sessions (antigravity-driver.js), and Settings → Providers / Usage.
+// `antigravityAuthGeneration` bumps on logout or cache invalidation so an
+// in-flight probe from an earlier account can never write stale tier/auth data.
+let antigravityAuthGeneration = 0;
+let antigravityClientVersion = null;
 let cachedAntigravityAcpInfo = {
   planTier: null,
   authMethods: [],
@@ -125,6 +129,18 @@ let cachedAntigravityAcpInfo = {
   updatedAt: 0,
   probedAuth: false,
 };
+
+export const setAntigravityClientVersion = (version) => {
+  const clean = typeof version === 'string' ? version.trim() : '';
+  antigravityClientVersion = clean || null;
+};
+
+export const getAntigravityClientVersion = () =>
+  antigravityClientVersion ||
+  (typeof process.env.npm_package_version === 'string' && process.env.npm_package_version.trim()) ||
+  '1';
+
+export const getAntigravityAuthGeneration = () => antigravityAuthGeneration;
 
 const planTierSignature = (tier) =>
   tier ? `${tier.name}|${tier.id ?? ''}|${tier.upgradeUri ?? ''}` : '';
@@ -137,7 +153,10 @@ export const getCachedAntigravityAcpInfo = () => ({
   probedAuth: cachedAntigravityAcpInfo.probedAuth,
 });
 
-export const setCachedAntigravityPlanTier = (tier) => {
+export const setCachedAntigravityPlanTier = (tier, { expectedGeneration } = {}) => {
+  if (expectedGeneration !== undefined && expectedGeneration !== antigravityAuthGeneration) {
+    return false;
+  }
   const normalized =
     tier && typeof tier === 'object' && typeof tier.name === 'string' && tier.name.trim()
       ? {
@@ -155,7 +174,10 @@ export const setCachedAntigravityPlanTier = (tier) => {
   return changed;
 };
 
-export const setCachedAntigravityAuthInfo = ({ authMethods, supportsLogout } = {}) => {
+export const setCachedAntigravityAuthInfo = ({ authMethods, supportsLogout } = {}, { expectedGeneration } = {}) => {
+  if (expectedGeneration !== undefined && expectedGeneration !== antigravityAuthGeneration) {
+    return false;
+  }
   const nextMethods = Array.isArray(authMethods)
     ? authMethods
         .filter((method) => method && typeof method.id === 'string' && method.id.trim())
@@ -174,9 +196,11 @@ export const setCachedAntigravityAuthInfo = ({ authMethods, supportsLogout } = {
     probedAuth: true,
     updatedAt: Date.now(),
   };
+  return true;
 };
 
 export const clearCachedAntigravityAcpInfo = ({ keepAuthCapabilities = false } = {}) => {
+  antigravityAuthGeneration += 1;
   cachedAntigravityAcpInfo = {
     planTier: null,
     authMethods: keepAuthCapabilities ? cachedAntigravityAcpInfo.authMethods : [],
@@ -394,6 +418,7 @@ const withAntigravityAcpClient = async (
       }
     });
     child.stderr?.resume?.();
+    child.stdin?.on?.('error', (error) => rejectAll(error?.message || 'Antigravity ACP stdin error.'));
     child.on?.('error', () => rejectAll('Antigravity ACP process failed.'));
     child.on?.('close', () => rejectAll('Antigravity ACP process closed.'));
 
@@ -449,23 +474,28 @@ export const probeAntigravityModelsOverAcp = async ({
   onMetadata,
   timeoutMs = 15_000,
 } = {}) => {
+  const generation = antigravityAuthGeneration;
   const outcome = await withAntigravityAcpClient(
     { spawnProcess, terminateProcess, removeSessionFiles, timeoutMs },
     async ({ tempCwd, rpc, isClosed, setCapturedSessionId }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-        clientInfo: { name: 'durango-code', version: '1' },
+        clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
-      if (init.error) return [];
+      if (init.error || generation !== antigravityAuthGeneration) return [];
 
       const authInfo = extractAntigravityAuthCapabilities(init.result);
-      setCachedAntigravityAuthInfo(authInfo);
+      setCachedAntigravityAuthInfo(authInfo, { expectedGeneration: generation });
 
       const session = await rpc('session/new', { cwd: tempCwd, mcpServers: [] });
+      if (generation !== antigravityAuthGeneration) {
+        if (typeof session.result?.sessionId === 'string') setCapturedSessionId(session.result.sessionId);
+        return [];
+      }
       if (session.error || typeof session.result?.sessionId !== 'string') {
         if (isAuthRpcError(session.error)) {
-          setCachedAntigravityPlanTier(null);
+          setCachedAntigravityPlanTier(null, { expectedGeneration: generation });
         }
         onMetadata?.({ planTier: null, ...authInfo });
         return [];
@@ -475,7 +505,7 @@ export const probeAntigravityModelsOverAcp = async ({
 
       const sessionSetup = session.result;
       const planTier = extractAntigravityPlanTier(sessionSetup);
-      setCachedAntigravityPlanTier(planTier);
+      setCachedAntigravityPlanTier(planTier, { expectedGeneration: generation });
       onMetadata?.({ planTier, ...authInfo });
 
       const modelSelect = extractAntigravityModelSelectConfig(sessionSetup.configOptions);
@@ -489,14 +519,19 @@ export const probeAntigravityModelsOverAcp = async ({
           );
         }
         for (const entry of modelSelect.entries) {
-          if (isClosed()) return [];
+          if (isClosed() || generation !== antigravityAuthGeneration) return [];
           if (entry.value === modelSelect.currentModel) continue;
           const switched = await rpc('session/set_config_option', {
             sessionId,
             configId: 'model',
             value: entry.value,
           });
-          if (isClosed() || switched.error || !Array.isArray(switched.result?.configOptions)) {
+          if (
+            isClosed() ||
+            generation !== antigravityAuthGeneration ||
+            switched.error ||
+            !Array.isArray(switched.result?.configOptions)
+          ) {
             return [];
           }
           thinkingLevelsByModel.set(
@@ -506,7 +541,7 @@ export const probeAntigravityModelsOverAcp = async ({
         }
       }
 
-      if (isClosed()) return [];
+      if (isClosed() || generation !== antigravityAuthGeneration) return [];
       return buildAntigravityModelsFromAcpProbe(sessionSetup, thinkingLevelsByModel, {
         fallbackGroupRows,
       });
@@ -526,19 +561,23 @@ export const probeAntigravityAcpMetadata = async ({
   includeTier = true,
   timeoutMs = 15_000,
 } = {}) => {
+  const generation = antigravityAuthGeneration;
   const outcome = await withAntigravityAcpClient(
     { spawnProcess, terminateProcess, removeSessionFiles, timeoutMs },
     async ({ tempCwd, rpc, setCapturedSessionId }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-        clientInfo: { name: 'durango-code', version: '1' },
+        clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {
         return { ok: false, error: init.error?.message || 'Antigravity ACP initialize failed.' };
       }
+      if (generation !== antigravityAuthGeneration) {
+        return { ok: false, stale: true, error: 'Antigravity sign-in state changed during probe.' };
+      }
       const authInfo = extractAntigravityAuthCapabilities(init.result);
-      setCachedAntigravityAuthInfo(authInfo);
+      setCachedAntigravityAuthInfo(authInfo, { expectedGeneration: generation });
 
       if (!includeTier) {
         return {
@@ -551,9 +590,17 @@ export const probeAntigravityAcpMetadata = async ({
       }
 
       const session = await rpc('session/new', { cwd: tempCwd, mcpServers: [] });
+      if (typeof session.result?.sessionId === 'string') {
+        setCapturedSessionId(session.result.sessionId);
+      }
+      if (generation !== antigravityAuthGeneration) {
+        return { ok: false, stale: true, error: 'Antigravity sign-in state changed during probe.' };
+      }
       if (session.error || typeof session.result?.sessionId !== 'string') {
         const unauthenticated = isAuthRpcError(session.error);
-        const tierChanged = unauthenticated ? setCachedAntigravityPlanTier(null) : false;
+        const tierChanged = unauthenticated
+          ? setCachedAntigravityPlanTier(null, { expectedGeneration: generation })
+          : false;
         return {
           ok: true,
           authenticated: unauthenticated ? false : null,
@@ -562,9 +609,8 @@ export const probeAntigravityAcpMetadata = async ({
           ...authInfo,
         };
       }
-      setCapturedSessionId(session.result.sessionId);
       const planTier = extractAntigravityPlanTier(session.result);
-      const tierChanged = setCachedAntigravityPlanTier(planTier);
+      const tierChanged = setCachedAntigravityPlanTier(planTier, { expectedGeneration: generation });
       return {
         ok: true,
         authenticated: true,
@@ -577,6 +623,7 @@ export const probeAntigravityAcpMetadata = async ({
   if (outcome?.ok) return outcome;
   return {
     ok: false,
+    ...(outcome?.stale ? { stale: true } : {}),
     authenticated: null,
     planTier: cachedAntigravityAcpInfo.planTier ? { ...cachedAntigravityAcpInfo.planTier } : null,
     tierChanged: false,
@@ -601,19 +648,20 @@ export const authenticateAntigravityOverAcp = async ({
   if (!cleanMethodId) {
     return { ok: false, error: 'Missing Antigravity authentication method.' };
   }
+  const generation = antigravityAuthGeneration;
   const outcome = await withAntigravityAcpClient(
     { spawnProcess, terminateProcess, env, timeoutMs },
     async ({ rpc }) => {
       const init = await rpc('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-        clientInfo: { name: 'durango-code', version: '1' },
+        clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {
         return { ok: false, error: init.error?.message || 'Antigravity ACP initialize failed.' };
       }
       const authInfo = extractAntigravityAuthCapabilities(init.result);
-      setCachedAntigravityAuthInfo(authInfo);
+      setCachedAntigravityAuthInfo(authInfo, { expectedGeneration: generation });
 
       const authRes = await rpc('authenticate', { methodId: cleanMethodId });
       if (authRes.error) {
@@ -645,7 +693,7 @@ export const logoutAntigravityOverAcp = async ({
       const init = await rpc('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-        clientInfo: { name: 'durango-code', version: '1' },
+        clientInfo: { name: 'durango-code', version: getAntigravityClientVersion() },
       });
       if (init.error) {
         return { ok: false, error: init.error?.message || 'Antigravity ACP initialize failed.' };
@@ -664,7 +712,7 @@ export const logoutAntigravityOverAcp = async ({
       if (logoutRes.error) {
         return { ok: false, error: logoutRes.error?.message || 'Antigravity sign-out failed.' };
       }
-      setCachedAntigravityPlanTier(null);
+      clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
       return { ok: true };
     }
   );

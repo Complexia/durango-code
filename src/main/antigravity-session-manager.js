@@ -51,8 +51,13 @@ export const createAntigravitySessionManager = ({
     entry.exitFallbackTimer = null;
   };
 
-  const destroyEntry = async (entry) => {
+  const destroyEntry = async (entry, { notifyClose = false, code = 1, signal = 'SIGTERM' } = {}) => {
     if (!entry || entry.destroyed) return;
+    const closeHandler = notifyClose ? entry.onClose : null;
+    entry.onMessage = null;
+    entry.onStderr = null;
+    entry.onClose = null;
+    entry.busy = false;
     entry.destroyed = true;
     clearIdleTimer(entry);
     clearExitTimer(entry);
@@ -66,6 +71,11 @@ export const createAntigravitySessionManager = ({
     } catch {}
     if (entry.child) {
       await Promise.resolve(terminateProcess(entry.child, entry.threadId)).catch(() => {});
+    }
+    if (closeHandler) {
+      try {
+        closeHandler(code, signal);
+      } catch {}
     }
   };
 
@@ -178,6 +188,7 @@ export const createAntigravitySessionManager = ({
       child,
       orionMcp,
       busy: true,
+      retireOnRelease: false,
       destroyed: false,
       idleTimer: null,
       idleSince: 0,
@@ -299,6 +310,7 @@ export const createAntigravitySessionManager = ({
         const canKeep =
           keepAlive &&
           !shuttingDown &&
+          !entry.retireOnRelease &&
           entry.threadId &&
           sessions.get(entry.threadId) === entry &&
           isAlive(entry) &&
@@ -316,19 +328,31 @@ export const createAntigravitySessionManager = ({
   const disposeThread = async (threadId) => {
     const entry = sessions.get(threadId);
     if (!entry) return false;
-    await destroyEntry(entry);
+    await destroyEntry(entry, { notifyClose: entry.busy });
     return true;
   };
 
-  const disposeAll = async () => {
+  // Recycles idle warm sessions immediately. Busy sessions are retired on
+  // release by default (so in-flight turns finish cleanly without hanging), or
+  // terminated immediately with their close callback fired once when
+  // `terminateBusy: true` (explicit logout / app shutdown).
+  const disposeAll = async ({ terminateBusy = false } = {}) => {
     const all = [...sessions.values()];
     sessions.clear();
-    await Promise.all(all.map((entry) => destroyEntry(entry)));
+    const toDestroy = [];
+    for (const entry of all) {
+      if (entry.busy && !terminateBusy) {
+        entry.retireOnRelease = true;
+      } else {
+        toDestroy.push(destroyEntry(entry, { notifyClose: entry.busy }));
+      }
+    }
+    await Promise.all(toDestroy);
   };
 
   const shutdown = async () => {
     shuttingDown = true;
-    await disposeAll();
+    await disposeAll({ terminateBusy: true });
   };
 
   const snapshot = () => ({

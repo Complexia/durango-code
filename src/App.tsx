@@ -120,7 +120,7 @@ import {
   isClaudeCodeCliModelId,
   isOrionModelId,
   providerFollowUpSupport,
-  splitLegacyAntigravityModelId,
+  resolveAntigravityModelAndEffort,
   type AgentModel,
   type AgentProviderId,
   type AntigravityReasoningEffort,
@@ -511,8 +511,8 @@ const legacyAntigravityEffortForThread = (
 ): AntigravityReasoningEffort | undefined => {
   if (thread?.antigravityReasoningEffort) return thread.antigravityReasoningEffort;
   if (!thread || !model || model.providerId !== 'antigravity' || thread.modelId === model.id) return undefined;
-  const legacy = splitLegacyAntigravityModelId(thread.modelId);
-  return legacy && legacy.baseId === model.id ? legacy.effort : undefined;
+  const resolved = resolveAntigravityModelAndEffort([model], thread.modelId);
+  return resolved && resolved.model.id === model.id ? resolved.effort : undefined;
 };
 
 // Orion Cloud builds on Railway, which takes minutes; poll until the app row
