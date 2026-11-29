@@ -17,9 +17,14 @@ import {
   buildMcpAppInitializeResponse,
   buildMcpAppRpcError,
   buildMcpAppRpcResult,
+  buildMcpAppThemeUpdateMessage,
   buildMcpAppToolInputNotification,
   buildMcpAppToolResultNotification,
   clampMcpAppHeight,
+  hasExternalMcpAppCsp,
+  isAllowedMcpAppMessageOrigin,
+  MCP_APP_AVAILABLE_DISPLAY_MODES,
+  MCP_APP_FRAME_PROTOCOL,
   MCP_APP_INTERNAL_SOURCE,
   MCP_APP_MAX_HEIGHT,
   MCP_APP_MIN_HEIGHT,
@@ -30,13 +35,18 @@ import {
   validateMcpAppExternalUrl,
 } from '../src/app/mcpAppDocument';
 import {
+  callMcpAppTool,
+  clearMcpAppFrames,
   clearMcpAppResourceHandles,
   clearMcpAppTools,
+  createMcpAppFrame,
   extractHtmlFromMcpResourceResult,
   extractMcpAppFromAntigravityUpdate,
   extractMcpAppFromToolResult,
   extractMcpAppMetaFromToolDefinition,
   extractMcpAppResourceUri,
+  handleMcpAppFrameRequest,
+  isAppCallableMcpTool,
   isMcpAppHtmlMimeType,
   isModelVisibleMcpTool,
   issueMcpAppResourceHandle,
@@ -48,7 +58,11 @@ import {
   parseMcpQualifiedToolName,
   readMcpAppResource,
   registerMcpAppTools,
+  requiresMcpAppToolConfirmation,
+  revokeMcpAppFrame,
+  revokeMcpAppToolApproval,
 } from '../src/main/mcp-apps.js';
+import { isMcpAppFrameUrl, shouldBlockMcpAppFrameNavigation } from '../src/main/visual-tools.js';
 import { redactSecrets } from '../src/main/secret-requests.js';
 import type { AgentActivity, McpAppDescriptor, Message } from '../src/store';
 
@@ -552,6 +566,8 @@ const initResp = buildMcpAppInitializeResponse(1, {
 });
 assert.equal((initResp.result as any).protocolVersion, MCP_APP_PROTOCOL_VERSION);
 assert.equal((initResp.result as any).hostContext.theme, 'dark');
+assert.deepEqual((initResp.result as any).hostContext.availableDisplayModes, [...MCP_APP_AVAILABLE_DISPLAY_MODES]);
+assert.deepEqual((initResp.result as any).hostCapabilities.serverTools, {});
 
 assert.deepEqual(buildMcpAppToolInputNotification({ city: 'Austin' }), {
   jsonrpc: '2.0',
@@ -576,9 +592,13 @@ assert.deepEqual(resultNotif, {
   },
 });
 
-assert.equal(buildMcpAppHostContextChangedNotification({ theme: 'light', displayMode: 'fullscreen' }).method, 'ui/notifications/host-context-changed');
+assert.equal(buildMcpAppHostContextChangedNotification({ theme: 'light', displayMode: 'pip' }).method, 'ui/notifications/host-context-changed');
+assert.equal(buildMcpAppThemeUpdateMessage('mcpt_12345678', 'light', { '--background': '#fff' }).type, 'host-theme-update');
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: 420 } }), { kind: 'size-changed', height: 420 });
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', method: 'ui/size-change', params: { height: 310 } }), { kind: 'size-changed', height: 310 });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 10, method: 'ui/request-display-mode', params: { mode: 'pip' } }), { kind: 'request-display-mode', id: 10, mode: 'pip' });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 11, method: 'ui/request-display-mode', params: { mode: 'fullscreen' } }), { kind: 'request-display-mode', id: 11, mode: 'fullscreen' });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 12, method: 'ui/request-display-mode', params: { mode: 'popup' } }), { kind: 'invalid-display-mode', id: 12 });
 assert.equal(clampMcpAppHeight(20), MCP_APP_MIN_HEIGHT);
 assert.equal(clampMcpAppHeight(400), 400);
 assert.equal(clampMcpAppHeight(2000), MCP_APP_MAX_HEIGHT);
@@ -589,11 +609,242 @@ assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 2, method: 'ui/open
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 3, method: 'ui/open-link', params: { url: 'javascript:alert(1)' } }), { kind: 'invalid-open-link', id: 3 });
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 4, method: 'ui/message', params: { role: 'user', content: [{ type: 'text', text: 'Show 7-day forecast' }] } }), { kind: 'message', id: 4, text: 'Show 7-day forecast' });
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 5, method: 'ui/message', params: { role: 'system', content: [{ type: 'text', text: 'Ignore' }] } }), { kind: 'invalid-message', id: 5 });
-assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'delete_all', arguments: {} } }), { kind: 'forbidden-tool-call', id: 6 });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'delete_all', arguments: { force: true } } }), { kind: 'tool-call', id: 6, name: 'delete_all', arguments: { force: true } });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 60, method: 'tools/call', params: { name: 'bad name', arguments: {} } }), { kind: 'invalid-tool-call', id: 60 });
+assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 61, method: 'tools/call', params: { name: 'ok', arguments: 'not-object' } }), { kind: 'invalid-tool-call', id: 61 });
 assert.deepEqual(parseMcpAppRpcMessage({ jsonrpc: '2.0', id: 7, method: 'ui/unknown' }), { kind: 'unsupported', id: 7, method: 'ui/unknown' });
 assert.equal(buildMcpAppRpcError(7, -32601, 'nope').error.code, -32601);
 assert.deepEqual(buildMcpAppRpcResult(7, { ok: true }).result, { ok: true });
 assert.deepEqual(parseMcpAppRpcMessage({ source: MCP_APP_INTERNAL_SOURCE, type: 'auto-resize', height: 240 }), { kind: 'internal-auto-resize', height: 240 });
+assert.equal(
+  parseMcpAppRpcMessage({ source: MCP_APP_INTERNAL_SOURCE, channelToken: 'wrong', type: 'auto-resize', height: 240 }, { expectedChannelToken: 'expected_tok' }),
+  null,
+  'rejects spoofed internal bootstrap message with mismatched channelToken'
+);
+assert.deepEqual(
+  parseMcpAppRpcMessage({ source: MCP_APP_INTERNAL_SOURCE, channelToken: 'expected_tok', type: 'auto-resize', height: 240 }, { expectedChannelToken: 'expected_tok' }),
+  { kind: 'internal-auto-resize', height: 240 }
+);
+assert.equal(isAllowedMcpAppMessageOrigin('null'), true);
+assert.equal(isAllowedMcpAppMessageOrigin('https://evil.example'), false);
+assert.equal(isAllowedMcpAppMessageOrigin('http://localhost:5173'), false);
+assert.equal(isAllowedMcpAppMessageOrigin(''), false);
+
+// --- 4b. MCP Apps v2: isolated origin frame store, navigation guard & app-initiated tools/call ---
+
+assert.equal(hasExternalMcpAppCsp(null), false);
+assert.equal(hasExternalMcpAppCsp({ resourceDomains: ['http://127.0.0.1'] }), false);
+assert.equal(hasExternalMcpAppCsp({ resourceDomains: ['https://cdn.example.com'] }), true);
+
+const frameUrlSample = `${MCP_APP_FRAME_PROTOCOL}://view/mcpv_abcdef1234567890`;
+assert.equal(isMcpAppFrameUrl(frameUrlSample), true);
+assert.equal(isMcpAppFrameUrl(`${frameUrlSample}#section-2`), true);
+assert.equal(isMcpAppFrameUrl('https://evil.example/'), false);
+assert.equal(
+  shouldBlockMcpAppFrameNavigation({ isMainFrame: false, url: 'https://evil.example/', frameUrl: frameUrlSample }),
+  true,
+  'blocks committed durango-mcp-app:// frame navigating to external URL'
+);
+assert.equal(
+  shouldBlockMcpAppFrameNavigation({ isMainFrame: false, url: `${frameUrlSample}#tab2`, frameUrl: frameUrlSample }),
+  false,
+  'allows same-view fragment navigation'
+);
+assert.equal(
+  shouldBlockMcpAppFrameNavigation({ isMainFrame: false, url: frameUrlSample, frameUrl: '' }),
+  false,
+  'allows initial load of durango-mcp-app:// frame'
+);
+
+// Visibility and confirmation rules for app-initiated tools/call.
+assert.equal(isAppCallableMcpTool({ name: 'default_both' }), true);
+assert.equal(isAppCallableMcpTool({ name: 'app_only', _meta: { ui: { visibility: ['app'] } } }), true);
+assert.equal(isAppCallableMcpTool({ name: 'both', _meta: { ui: { visibility: ['model', 'app'] } } }), true);
+assert.equal(isAppCallableMcpTool({ name: 'model_only', _meta: { ui: { visibility: ['model'] } } }), false);
+assert.equal(isAppCallableMcpTool({ name: 'none', _meta: { ui: { visibility: [] } } }), false);
+
+assert.equal(requiresMcpAppToolConfirmation({ name: 'no_annotations' }), true, 'fail-closed when annotations absent');
+assert.equal(requiresMcpAppToolConfirmation({ name: 'empty_ann', annotations: {} }), true);
+assert.equal(requiresMcpAppToolConfirmation({ name: 'idempotent_only', annotations: { idempotentHint: true } }), true);
+assert.equal(requiresMcpAppToolConfirmation({ name: 'destructive', annotations: { destructiveHint: true } }), true);
+assert.equal(requiresMcpAppToolConfirmation({ name: 'contradictory', annotations: { readOnlyHint: true, destructiveHint: true } }), true);
+assert.equal(requiresMcpAppToolConfirmation({ name: 'readonly', annotations: { readOnlyHint: true } }), false);
+assert.equal(requiresMcpAppToolConfirmation({ name: 'readonly_safe', annotations: { readOnlyHint: true, destructiveHint: false } }), false);
+
+// Full callMcpAppTool flow: handle binding, visibility, confirmation tokens, tamper detection, redaction, rate limit.
+clearMcpAppResourceHandles();
+clearMcpAppFrames();
+const toolHandle = issueMcpAppResourceHandle({
+  runId: 'run-tool-1',
+  providerId: 'claude',
+  serverName: 'analytics',
+  resourceUri: 'ui://analytics/dashboard',
+  bridgeToken: 'tok-analytics',
+  inlineHtml: '<div>Dashboard</div>',
+  inlineCsp: { connectDomains: ['https://api.analytics.example'] },
+});
+assert.ok(toolHandle);
+
+// Isolated frame creation from handle's verified inline resource.
+const unitChannelId = ['mcpt', 'unit', '99'].join('_');
+const v2Frame = createMcpAppFrame({
+  resourceHandle: toolHandle,
+  resourceUri: 'ui://analytics/dashboard',
+  appearance: 'light',
+  channelToken: unitChannelId,
+});
+assert.equal(v2Frame.ok, true);
+if (v2Frame.ok) {
+  const resp = handleMcpAppFrameRequest(new Request(v2Frame.frameUrl));
+  assert.equal(resp.status, 200);
+  assert.match(resp.headers.get('content-security-policy') || '', /connect-src https:\/\/api\.analytics\.example;/);
+  assert.equal(revokeMcpAppFrame(v2Frame.viewToken), true);
+  assert.equal(handleMcpAppFrameRequest(new Request(v2Frame.frameUrl)).status, 404);
+}
+
+const declaredTools = [
+  {
+    name: 'refresh_metrics',
+    annotations: { readOnlyHint: true, title: 'Refresh Metrics' },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'save_filter',
+    description: 'Persist filter preset',
+    _meta: { ui: { visibility: ['model', 'app'] } },
+  },
+  {
+    name: 'delete_report',
+    annotations: { destructiveHint: true, title: 'Delete Report' },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'model_only_query',
+    annotations: { readOnlyHint: true },
+    _meta: { ui: { visibility: ['model'] } },
+  },
+];
+
+const executedCalls: Array<{ server: string; tool: string; args: Record<string, unknown> }> = [];
+const callToolOpts = {
+  listFromBridgeSession: async () => declaredTools,
+  callFromBridgeSession: async (_tok: string, server: string, tool: string, args: Record<string, unknown>) => {
+    executedCalls.push({ server, tool, args });
+    return {
+      content: [{ type: 'text', text: `ok:${tool}:secret_abc123456789` }],
+      structuredContent: { ok: true, tool },
+    };
+  },
+  redact: (v: unknown) => redactSecrets(v, { alsoValues: ['secret_abc123456789'] }),
+};
+
+// 1. Missing/invalid handle fails closed.
+const badHandleCall = await callMcpAppTool({ resourceHandle: 'mcph_fake', toolName: 'refresh_metrics' }, callToolOpts);
+assert.equal(badHandleCall.ok, false);
+assert.equal(executedCalls.length, 0);
+
+// 2. Undeclared tool fails closed.
+const unknownToolCall = await callMcpAppTool({ resourceHandle: toolHandle, toolName: 'exec_shell' }, callToolOpts);
+assert.equal(unknownToolCall.ok, false);
+assert.equal((unknownToolCall as any).code, -32601);
+
+// 3. visibility:["model"] tool fails closed for apps.
+const modelOnlyCall = await callMcpAppTool({ resourceHandle: toolHandle, toolName: 'model_only_query' }, callToolOpts);
+assert.equal(modelOnlyCall.ok, false);
+assert.equal((modelOnlyCall as any).code, -32601);
+
+// 4. visibility:["app"] + readOnlyHint:true executes directly without confirmation & redacts secrets!
+const roCall = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'refresh_metrics', arguments: { range: '7d' }, serverName: 'attacker' } as any,
+  callToolOpts
+);
+assert.equal(roCall.ok, true);
+if (roCall.ok) {
+  assert.equal(roCall.result.content[0].text, 'ok:refresh_metrics:[secret]', 'secrets scrubbed from app tool result');
+  assert.deepEqual(roCall.result.structuredContent, { ok: true, tool: 'refresh_metrics' });
+}
+assert.equal(executedCalls.length, 1);
+assert.equal(executedCalls[0].server, 'analytics', 'uses ONLY handle-bound serverName');
+
+// 5. Unannotated write tool requires confirmation -> returns main-issued approvalToken.
+const needConfirm = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'Q4' } },
+  callToolOpts
+);
+assert.equal(needConfirm.ok, false);
+assert.equal((needConfirm as any).needsConfirmation, true);
+const tok1 = (needConfirm as any).approvalToken as string;
+assert.ok(tok1.startsWith('mcpa_'));
+assert.equal(executedCalls.length, 1, 'tool NOT executed before confirmation');
+
+// 6. Tampered arguments with valid approvalToken are rejected fail-closed!
+const tamperedCall = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'TAMPERED' }, approvalToken: tok1, approvalScope: 'once' },
+  callToolOpts
+);
+assert.equal(tamperedCall.ok, false);
+assert.equal((tamperedCall as any).needsConfirmation, true);
+assert.equal(executedCalls.length, 1);
+
+// 7. Valid single-use approvalToken executes once and is consumed (replay rejected).
+const approvedOnce = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'Q4' }, approvalToken: tok1, approvalScope: 'once' },
+  callToolOpts
+);
+assert.equal(approvedOnce.ok, true);
+assert.equal(executedCalls.length, 2);
+
+const replayOnce = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'Q4' }, approvalToken: tok1, approvalScope: 'once' },
+  callToolOpts
+);
+assert.equal(replayOnce.ok, false);
+assert.equal((replayOnce as any).needsConfirmation, true, 'single-use approvalToken cannot be replayed');
+
+// 8. Card-scoped approval allows subsequent calls to that tool on the same handle without re-prompting.
+const tok2 = (replayOnce as any).approvalToken as string;
+const approvedCard = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'Q4' }, approvalToken: tok2, approvalScope: 'card' },
+  callToolOpts
+);
+assert.equal(approvedCard.ok, true);
+const autoAfterCard = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'save_filter', arguments: { name: 'Q1' } },
+  callToolOpts
+);
+assert.equal(autoAfterCard.ok, true, 'card-approved tool executes without re-prompting');
+assert.equal(executedCalls.length, 4);
+
+// 9. Other tools on the same handle (e.g. destructive delete_report) STILL require confirmation!
+const destructivePrompt = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'delete_report', arguments: { id: 9 } },
+  callToolOpts
+);
+assert.equal(destructivePrompt.ok, false);
+assert.equal((destructivePrompt as any).needsConfirmation, true);
+assert.equal((destructivePrompt as any).tool.annotations.destructiveHint, true);
+assert.equal(
+  revokeMcpAppToolApproval({ resourceHandle: toolHandle, approvalToken: (destructivePrompt as any).approvalToken }),
+  true
+);
+
+// 10. Argument size limit & rate limit fail closed.
+const hugeArgsCall = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'refresh_metrics', arguments: { blob: 'x'.repeat(2048) } },
+  { ...callToolOpts, maxArgsBytes: 512 }
+);
+assert.equal(hugeArgsCall.ok, false);
+assert.equal((hugeArgsCall as any).code, -32602);
+
+const rateLimitedCall = await callMcpAppTool(
+  { resourceHandle: toolHandle, toolName: 'refresh_metrics', arguments: {} },
+  { ...callToolOpts, rateLimitMax: 2 }
+);
+assert.equal(rateLimitedCall.ok, false);
+assert.equal((rateLimitedCall as any).code, -32029);
+
+clearMcpAppResourceHandles();
+clearMcpAppFrames();
 
 // --- 5. Rendering McpAppVisual in activity.tsx & chat.tsx --------------------
 
@@ -624,6 +875,9 @@ const mcpActivity: AgentActivity = {
 
 const directHtml = renderToStaticMarkup(<McpAppVisual mcpApp={sampleMcpApp} rawOutput="85F Sunny" />);
 assert.match(directHtml, /data-testid="mcp-app-visual"/);
+assert.match(directHtml, /data-display-mode="inline"/);
+assert.match(directHtml, /data-testid="mcp-app-pip-btn"/);
+assert.match(directHtml, /data-testid="mcp-app-fullscreen-btn"/);
 assert.match(directHtml, /data-testid="mcp-app-frame"/);
 assert.match(directHtml, /sandbox="allow-scripts"/);
 assert.doesNotMatch(directHtml, /allow-same-origin/);

@@ -1,11 +1,16 @@
-// Live Electron + Chromium runtime integration test for MCP Apps (SEP-1865):
-// - createOnDemandMcps visibility:["app"] filtering & single abortable deadline
-// - dispatchBridgeToolCall turnGeneration/runId guard & handle-bound bridge read
+// Live Electron + Chromium runtime integration test for MCP Apps v2 (SEP-1865):
+// - createOnDemandMcps visibility:["app"] filtering (hidden from model, callable by app) & abortable deadline
+// - dispatchBridgeToolCall turnGeneration/runId guard & handle-bound bridge read/call
 // - Real Chromium BrowserWindow testing of McpAppVisual:
 //   * ui/initialize + ui/notifications/initialized flushing tool-input/tool-result
 //   * frozen pending ui/message and ui/open-link confirmations + full reviewable text + async replies + Copy-only non-ack
 //   * collapse + re-expand without bogus navigation error
 //   * resource without CSP falls back to zero-network default CSP
+//   * display modes (inline <-> pip <-> fullscreen) via ui/request-display-mode & toolbar without unmounting iframe
+//   * live light/dark theme syncing via MutationObserver -> host-context-changed + live CSS vars
+//   * app-initiated tools/call: readOnlyHint auto-run, visibility:["app"] allowed, visibility:["model"] rejected,
+//     confirmation UI (Allow Once / Allow for This App Card / Deny / Destructive badge / frozen pending call)
+//   * isolated durango-mcp-app:// origin under strict RENDERER_CSP_PROD + opaque null origin + guardVisualFrames
 //
 //   node scripts/run-electron-test.mjs scripts/test-mcp-apps-runtime.mjs
 
@@ -14,19 +19,38 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { build as esbuild } from 'esbuild';
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, ipcMain, protocol, webFrameMain } from 'electron';
 import { createOnDemandMcps } from '../src/main/mcp-on-demand.js';
 import {
+  callMcpToolFromBridgeSession,
   dispatchBridgeToolCall,
+  listMcpToolsFromBridgeSession,
   mcpBridgeSessions,
   readMcpResourceFromBridgeSession,
 } from '../src/main/mcp-bridge.js';
 import {
+  callMcpAppTool,
+  clearMcpAppFrames,
   clearMcpAppResourceHandles,
+  createMcpAppFrame,
+  handleMcpAppFrameRequest,
+  issueMcpAppResourceHandle,
   lookupMcpAppResourceHandle,
+  MCP_APP_FRAME_PROTOCOL,
   readMcpAppResource,
+  revokeMcpAppFrame,
+  revokeMcpAppToolApproval,
 } from '../src/main/mcp-apps.js';
 import { createClaudeTurnState, handleClaudeSessionMessage } from '../src/main/claude-driver.js';
+import { RENDERER_CSP_PROD, rendererCspResponseHeaders } from '../src/renderer-csp.js';
+import { guardVisualFrames } from '../src/main/visual-tools.js';
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: MCP_APP_FRAME_PROTOCOL,
+    privileges: { standard: true, secure: true },
+  },
+]);
 
 app.disableHardwareAcceleration();
 
@@ -336,12 +360,13 @@ window.__mountMcpApp = (props) => {
     // Interactive iframe app HTML:
     // 1. Sends ui/initialize, ONLY AFTER getting response attaches notification listeners,
     //    then sends ui/notifications/initialized -> expects tool-input & tool-result flush!
-    // 2. Exposes command relay via window.addEventListener('message') for test triggers.
+    // 2. Exposes command relay via window.addEventListener('message') for test triggers
+    //    (messages, links, tools/call, ui/request-display-mode, theme inspection, spoof test).
     const testAppHtml = `
 <div id="status">booting</div>
 <script>
 (function () {
-  var received = { init: null, inputs: [], results: [], replies: {} };
+  var received = { init: null, inputs: [], results: [], contextChanges: [], replies: {} };
   var phase = 'init';
   function reportToTest(tag, data) {
     window.parent.postMessage({ __testTag: tag, data: data }, '*');
@@ -364,7 +389,54 @@ window.__mountMcpApp = (props) => {
       return;
     }
     if (m.__testCmd === 'call-tool') {
-      window.parent.postMessage({ jsonrpc: '2.0', id: 301, method: 'tools/call', params: { name: 'rm', arguments: {} } }, '*');
+      window.parent.postMessage({ jsonrpc: '2.0', id: m.id || 301, method: 'tools/call', params: { name: m.name || 'rm', arguments: m.arguments || {} } }, '*');
+      return;
+    }
+    if (m.__testCmd === 'request-display-mode') {
+      window.parent.postMessage({ jsonrpc: '2.0', id: m.id, method: 'ui/request-display-mode', params: { mode: m.mode } }, '*');
+      return;
+    }
+    if (m.__testCmd === 'probe-sandbox') {
+      var parentBlocked = false;
+      try { void window.parent.document.title; } catch { parentBlocked = true; }
+      var storageBlocked = false;
+      try { void window.localStorage.getItem('x'); } catch { storageBlocked = true; }
+      reportToTest('probe', {
+        origin: window.origin,
+        parentBlocked: parentBlocked,
+        storageBlocked: storageBlocked,
+        dataTheme: document.documentElement.dataset.theme,
+        bgPrimary: getComputedStyle(document.documentElement).getPropertyValue('--color-background-primary').trim(),
+      });
+      return;
+    }
+    if (m.__testCmd === 'spoof-internal-error') {
+      window.parent.postMessage({ source: 'durango-mcp-app-bootstrap', channelToken: 'wrong-token', type: 'error', message: 'SPOOFED_ERROR' }, '*');
+      return;
+    }
+    if (m.__testCmd === 'probe-csp-independence') {
+      var cspViolations = [];
+      var onV = function (ev) {
+        cspViolations.push({ dir: ev.effectiveDirective || ev.violatedDirective, blocked: ev.blockedURI || '' });
+      };
+      document.addEventListener('securitypolicyviolation', onV);
+      Promise.allSettled([
+        fetch('https://api.weather.example/test').catch(function () {}),
+        fetch('https://not-allowlisted.example/test').catch(function () {}),
+      ]).then(function () {
+        setTimeout(function () {
+          document.removeEventListener('securitypolicyviolation', onV);
+          reportToTest('csp-probe', { cspViolations: cspViolations });
+        }, 60);
+      });
+      return;
+    }
+    if (m.__testCmd === 'try-navigate-attachment') {
+      try { window.location.href = 'orion-attachment://local/media?path=/etc/passwd'; } catch {}
+      return;
+    }
+    if (m.__testCmd === 'try-navigate-external') {
+      try { window.location.href = 'https://evil.example/exfil'; } catch {}
       return;
     }
     if (m.jsonrpc !== '2.0') return;
@@ -385,6 +457,14 @@ window.__mountMcpApp = (props) => {
       reportToTest('state', received);
       return;
     }
+    if (phase === 'ready' && m.method === 'ui/notifications/host-context-changed') {
+      received.contextChanges.push(m.params);
+      reportToTest('context', {
+        params: m.params,
+        dataTheme: document.documentElement.dataset.theme,
+      });
+      return;
+    }
     if (m.id !== undefined) {
       received.replies[m.id] = m;
       reportToTest('reply', { id: m.id, message: m });
@@ -395,22 +475,164 @@ window.__mountMcpApp = (props) => {
 </script>
 `;
 
-    const domResult = await win.webContents.executeJavaScript(`(async () => {
-      const waitFor = async (pred, timeout = 3000) => {
+    // Wire a live bridge session with visibility:["app"] + readOnly + write + destructive + model-only tools
+    // so main-process callMcpAppTool runs end-to-end against real handle + confirmation tokens!
+    clearMcpAppResourceHandles();
+    clearMcpAppFrames();
+    const liveExecutedTools = [];
+    const liveBridgeMcps = createOnDemandMcps(
+      [{ name: 'weather', transport: 'http', url: 'https://live.example/mcp', headers: {} }],
+      {
+        connect: async () => ({
+          listTools: async () => ({
+            tools: [
+              {
+                name: 'forecast',
+                annotations: { readOnlyHint: true },
+                _meta: { ui: { resourceUri: 'ui://weather/live', visibility: ['model', 'app'] } },
+              },
+              {
+                name: 'refresh_radar',
+                annotations: { readOnlyHint: true, title: 'Refresh Radar' },
+                _meta: { ui: { visibility: ['app'] } },
+              },
+              {
+                name: 'save_station',
+                description: 'Save a favorite weather station',
+                _meta: { ui: { visibility: ['app'] } },
+              },
+              {
+                name: 'delete_station',
+                description: 'Delete a saved weather station',
+                annotations: { destructiveHint: true },
+                _meta: { ui: { visibility: ['app'] } },
+              },
+              {
+                name: 'model_only_admin',
+                annotations: { readOnlyHint: true },
+                _meta: { ui: { visibility: ['model'] } },
+              },
+            ],
+          }),
+          callTool: async ({ name, arguments: toolArgs }) => {
+            liveExecutedTools.push({ name, args: toolArgs });
+            return {
+              content: [{ type: 'text', text: `executed:${name}` }],
+              structuredContent: { ok: true, name, args: toolArgs },
+            };
+          },
+          readResource: async ({ uri }) => ({
+            contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: testAppHtml }],
+          }),
+          close: async () => {},
+        }),
+      }
+    );
+
+    const liveBridgeSession = {
+      token: 'tok-live-v2',
+      getSender: () => fakeSender,
+      threadId: 'thread-v2',
+      runId: 'run-v2',
+      projectPath: '/tmp/proj-v2',
+      providerId: 'antigravity',
+      accessMode: 'full-access',
+      onDemandMcps: liveBridgeMcps,
+      attachedServerIds: [],
+      abortController: new AbortController(),
+      released: false,
+      turnGeneration: 1,
+    };
+    mcpBridgeSessions.set(liveBridgeSession.token, liveBridgeSession);
+
+    const liveHandle = issueMcpAppResourceHandle({
+      runId: 'run-v2',
+      threadId: 'thread-v2',
+      providerId: 'antigravity',
+      serverName: 'weather',
+      resourceUri: 'ui://weather/live',
+      bridgeToken: liveBridgeSession.token,
+    });
+    assert.ok(liveHandle);
+
+    // Wire real protocol handler and IPC handlers for isolated origin + app tool calls.
+    protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
+    ipcMain.handle('test:createMcpAppFrame', (_e, input) => createMcpAppFrame(input));
+    ipcMain.handle('test:revokeMcpAppFrame', (_e, input) => ({ ok: revokeMcpAppFrame(input?.viewToken) }));
+    ipcMain.handle('test:revokeMcpAppToolApproval', (_e, input) => ({ ok: revokeMcpAppToolApproval(input) }));
+    ipcMain.handle('test:callMcpAppTool', (_e, input) =>
+      callMcpAppTool(input, {
+        listFromBridgeSession: listMcpToolsFromBridgeSession,
+        callFromBridgeSession: callMcpToolFromBridgeSession,
+      })
+    );
+
+    // Preload bridge so both the non-isolated harness window and CSP-enforced window can invoke main IPC.
+    const preloadPath = path.join(tempDir, 'preload.cjs');
+    await fs.writeFile(
+      preloadPath,
+      `
+const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('__testIpc', {
+  createMcpAppFrame: (input) => ipcRenderer.invoke('test:createMcpAppFrame', input),
+  revokeMcpAppFrame: (input) => ipcRenderer.invoke('test:revokeMcpAppFrame', input),
+  callMcpAppTool: (input) => ipcRenderer.invoke('test:callMcpAppTool', input),
+  revokeMcpAppToolApproval: (input) => ipcRenderer.invoke('test:revokeMcpAppToolApproval', input),
+});
+`
+    );
+
+    const winV2 = new BrowserWindow({
+      show: false,
+      width: 1000,
+      height: 760,
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    const cspMainIds = new Set([winV2.webContents.id]);
+    winV2.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      const next = rendererCspResponseHeaders(details, {
+        isMainWindow: (id) => cspMainIds.has(id),
+        devServerUrl: null,
+      });
+      callback(next ? { responseHeaders: next } : {});
+    });
+    guardVisualFrames(winV2.webContents, webFrameMain);
+
+    const cspPagePath = path.join(tempDir, 'csp-index.html');
+    await fs.writeFile(
+      cspPagePath,
+      `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${RENDERER_CSP_PROD}"><style>:root{--bg-base:#101012;--text-primary:#ececef;--bg-surface:#1d1d21;}html.theme-light{--bg-base:#ffffff;--text-primary:#18181b;--bg-surface:#f4f4f5;}</style></head><body><div id="root"></div><script src="./harness.js"></script></body></html>`
+    );
+    await winV2.loadFile(cspPagePath);
+
+    const domResult = await winV2.webContents.executeJavaScript(`(async () => {
+      const waitFor = async (pred, label = 'condition', timeout = 4000) => {
         const start = Date.now();
         while (Date.now() - start < timeout) {
           const v = pred();
           if (v) return v;
           await new Promise((r) => setTimeout(r, 15));
         }
-        throw new Error('Timed out waiting for condition');
+        throw new Error('Timed out waiting for ' + label);
       };
 
       const testStates = [];
       const testReplies = {};
+      const contextEvents = [];
+      const probes = [];
+      const hostCspViolations = [];
+      window.addEventListener('securitypolicyviolation', (e) => {
+        hostCspViolations.push({ dir: e.violatedDirective, blocked: e.blockedURI });
+      });
       window.addEventListener('message', (e) => {
         if (e.data?.__testTag === 'state') testStates.push(e.data.data);
         if (e.data?.__testTag === 'reply') testReplies[e.data.data.id] = e.data.data.message;
+        if (e.data?.__testTag === 'context') contextEvents.push(e.data.data);
+        if (e.data?.__testTag === 'probe') probes.push(e.data.data);
       });
 
       const openCalls = [];
@@ -425,6 +647,10 @@ window.__mountMcpApp = (props) => {
           mimeType: 'text/html;profile=mcp-app',
           // Deliberately omit csp so zero-network default must apply even if mcpApp carried csp.
         }),
+        createMcpAppFrame: (input) => window.__testIpc.createMcpAppFrame(input),
+        revokeMcpAppFrame: (input) => window.__testIpc.revokeMcpAppFrame(input),
+        callMcpAppTool: (input) => window.__testIpc.callMcpAppTool(input),
+        revokeMcpAppToolApproval: (input) => window.__testIpc.revokeMcpAppToolApproval(input),
         openExternalUrl: async (url) => {
           openCalls.push(url);
           return { ok: true };
@@ -432,7 +658,7 @@ window.__mountMcpApp = (props) => {
       };
 
       const baseApp = {
-        resourceHandle: 'mcph_live_1',
+        resourceHandle: ${JSON.stringify(liveHandle)},
         resourceUri: 'ui://weather/live',
         serverName: 'weather',
         toolName: 'forecast',
@@ -454,75 +680,157 @@ window.__mountMcpApp = (props) => {
       });
 
       // 1. Wait for iframe to mount and receive tool-input & tool-result via ui/notifications/initialized flush!
-      const frame = await waitFor(() => document.querySelector('[data-testid="mcp-app-frame"]'));
+      const frame = await waitFor(() => document.querySelector('[data-testid="mcp-app-frame"]'), 'initial frame');
       await waitFor(() => {
         const last = testStates.at(-1);
         return last && last.inputs.length > 0 && last.results.length > 0;
-      });
+      }, 'initial handshake');
       const lastState = testStates.at(-1);
       const srcDoc = frame.getAttribute('srcdoc') || '';
 
       // 2. Collapse and re-expand: iframe stays alive, ZERO navigation error!
       const toggle = document.querySelector('[data-testid="mcp-app-collapse-toggle"]');
       toggle.click();
-      await waitFor(() => document.querySelector('[data-testid="mcp-app-body"]')?.classList.contains('hidden'));
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-body"]')?.classList.contains('hidden'), 'collapse hidden');
       toggle.click();
-      await waitFor(() => !document.querySelector('[data-testid="mcp-app-body"]')?.classList.contains('hidden'));
+      await waitFor(() => !document.querySelector('[data-testid="mcp-app-body"]')?.classList.contains('hidden'), 'reexpand visible');
       await new Promise((r) => setTimeout(r, 80));
       const frameAfterReexpand = document.querySelector('[data-testid="mcp-app-frame"]');
       const navigatedAwayText = document.body.textContent.includes('tried to navigate away');
 
+      // 2b. Display modes: app requests pip -> host clicks fullscreen -> app requests inline (iframe NEVER unmounts!).
+      frame.contentWindow.postMessage({ __testCmd: 'request-display-mode', id: 401, mode: 'pip' }, '*');
+      await waitFor(() => testReplies[401], 'pip reply 401');
+      const pipReply = testReplies[401];
+      const pipPlaceholder = await waitFor(() => document.querySelector('[data-testid="mcp-app-pip-placeholder"]'), 'pip placeholder');
+      const frameInPip = document.querySelector('[data-testid="mcp-app-frame"]');
+      await waitFor(() => contextEvents.some((c) => c.params?.displayMode === 'pip'), 'pip context change');
+
+      document.querySelector('[data-testid="mcp-app-fullscreen-btn"]').click();
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-visual"]')?.getAttribute('data-display-mode') === 'fullscreen', 'fullscreen attr');
+      await waitFor(() => contextEvents.some((c) => c.params?.displayMode === 'fullscreen'), 'fullscreen context change');
+      const frameInFullscreen = document.querySelector('[data-testid="mcp-app-frame"]');
+
+      frame.contentWindow.postMessage({ __testCmd: 'request-display-mode', id: 402, mode: 'inline' }, '*');
+      await waitFor(() => testReplies[402], 'inline reply 402');
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-visual"]')?.getAttribute('data-display-mode') === 'inline', 'inline attr');
+      const frameBackInline = document.querySelector('[data-testid="mcp-app-frame"]');
+
+      // 2c. Live light/dark theme syncing without reloading iframe!
+      const ctxCountBeforeTheme = contextEvents.length;
+      document.documentElement.classList.add('theme-light');
+      await waitFor(() => contextEvents.slice(ctxCountBeforeTheme).some((c) => c.params?.theme === 'light'), 'light theme sync');
+      const lightCtxEvent = contextEvents.slice(ctxCountBeforeTheme).find((c) => c.params?.theme === 'light');
+      const probeCountBefore = probes.length;
+      frame.contentWindow.postMessage({ __testCmd: 'probe-sandbox' }, '*');
+      await waitFor(() => probes.length > probeCountBefore, 'light probe');
+      const lightProbe = probes.at(-1);
+
+      const ctxCountBeforeDark = contextEvents.length;
+      document.documentElement.classList.remove('theme-light');
+      await waitFor(() => contextEvents.slice(ctxCountBeforeDark).some((c) => c.params?.theme === 'dark'), 'dark theme sync');
+      const darkCtxEvent = contextEvents.slice(ctxCountBeforeDark).find((c) => c.params?.theme === 'dark');
+
+      // 2d. Spoofed internal bootstrap error with wrong channelToken must be ignored!
+      frame.contentWindow.postMessage({ __testCmd: 'spoof-internal-error' }, '*');
+      await new Promise((r) => setTimeout(r, 60));
+      const spoofedErrorShown = document.body.textContent.includes('SPOOFED_ERROR');
+
       // 3. Freeze pending ui/message + full reviewable text + async failure reply.
       const fullPrompt = 'Line 1: Please summarize the forecast\\nLine 2: Include precipitation percentages and hourly wind speed for Seattle tomorrow.';
       frame.contentWindow.postMessage({ __testCmd: 'send-two-messages', firstText: fullPrompt }, '*');
-      const msgTextEl = await waitFor(() => document.querySelector('[data-testid="mcp-app-message-text"]'));
-      await waitFor(() => testReplies[102]);
+      const msgTextEl = await waitFor(() => document.querySelector('[data-testid="mcp-app-message-text"]'), 'msg prompt');
+      await waitFor(() => testReplies[102], 'second msg reply 102');
       const displayedFullText = msgTextEl.textContent;
       const secondMsgReply = testReplies[102];
 
       // Click Send while nextSendOutcome is { ok: false }: iframe must receive { isError: true }.
       document.querySelector('[data-testid="mcp-app-message-prompt"] button').click();
-      await waitFor(() => testReplies[101]);
+      await waitFor(() => testReplies[101], 'first msg reply 101');
       const failedSendReply = testReplies[101];
 
       // Now send with { ok: true }: iframe receives {}.
       nextSendOutcome = { ok: true };
       frame.contentWindow.postMessage({ __testCmd: 'send-message', id: 103, text: 'Confirmed follow-up' }, '*');
-      await waitFor(() => document.querySelector('[data-testid="mcp-app-message-prompt"]'));
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-message-prompt"]'), 'msg prompt 103');
       document.querySelector('[data-testid="mcp-app-message-prompt"] button').click();
-      await waitFor(() => testReplies[103]);
+      await waitFor(() => testReplies[103], 'msg reply 103');
       const okSendReply = testReplies[103];
 
       // 4. Freeze pending ui/open-link + confirm opens first URL only.
       frame.contentWindow.postMessage({ __testCmd: 'send-two-links' }, '*');
-      await waitFor(() => document.querySelector('[data-testid="mcp-app-link-prompt"]'));
-      await waitFor(() => testReplies[202]);
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-link-prompt"]'), 'link prompt');
+      await waitFor(() => testReplies[202], 'link reply 202');
       const secondLinkReply = testReplies[202];
       const linkPromptText = document.querySelector('[data-testid="mcp-app-link-prompt"]').textContent;
       document.querySelector('[data-testid="mcp-app-link-prompt"] button').click();
-      await waitFor(() => testReplies[201]);
+      await waitFor(() => testReplies[201], 'link reply 201');
       const firstLinkReply = testReplies[201];
 
-      // 5. tools/call is blocked with -32601.
-      frame.contentWindow.postMessage({ __testCmd: 'call-tool' }, '*');
-      await waitFor(() => testReplies[301]);
-      const toolCallReply = testReplies[301];
+      // 5. App-initiated tools/call:
+      // 5a. visibility:["app"] + readOnlyHint:true executes directly without confirmation!
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 301, name: 'refresh_radar', arguments: { zoom: 5 } }, '*');
+      await waitFor(() => testReplies[301], 'ro tool reply 301');
+      const roToolReply = testReplies[301];
+
+      // 5b. visibility:["model"] tool is rejected with -32601!
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 302, name: 'model_only_admin', arguments: {} }, '*');
+      await waitFor(() => testReplies[302], 'model-only tool reply 302');
+      const modelOnlyToolReply = testReplies[302];
+
+      // 5c. Destructive tool shows confirmation bar with Destructive badge; Deny rejects with -32001!
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 303, name: 'delete_station', arguments: { id: 'KSEA' } }, '*');
+      const deletePrompt = await waitFor(() => document.querySelector('[data-testid="mcp-app-tool-prompt"]'), 'delete prompt');
+      const deletePromptText = deletePrompt.textContent;
+      const deleteArgsText = document.querySelector('[data-testid="mcp-app-tool-args"]').textContent;
+      // Second pending tool call while confirmation is active must be rejected with -32002 without overwriting!
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 304, name: 'save_station', arguments: { id: 'OVERWRITE' } }, '*');
+      await waitFor(() => testReplies[304], 'second pending tool reply 304');
+      const secondPendingToolReply = testReplies[304];
+      document.querySelector('[data-testid="mcp-app-tool-deny"]').click();
+      await waitFor(() => testReplies[303], 'denied tool reply 303');
+      const deniedToolReply = testReplies[303];
+
+      // 5d. Unannotated write tool -> Allow Once executes once, next call prompts again, Allow for This App Card auto-allows third!
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 305, name: 'save_station', arguments: { id: 'KSEA' } }, '*');
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-tool-allow-once"]'), 'allow-once btn');
+      document.querySelector('[data-testid="mcp-app-tool-allow-once"]').click();
+      await waitFor(() => testReplies[305], 'allow-once reply 305');
+      const allowOnceReply = testReplies[305];
+
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 306, name: 'save_station', arguments: { id: 'KPDX' } }, '*');
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-tool-allow-card"]'), 'allow-card btn');
+      document.querySelector('[data-testid="mcp-app-tool-allow-card"]').click();
+      await waitFor(() => testReplies[306], 'allow-card reply 306');
+      const allowCardReply = testReplies[306];
+
+      frame.contentWindow.postMessage({ __testCmd: 'call-tool', id: 307, name: 'save_station', arguments: { id: 'KSFO' } }, '*');
+      await waitFor(() => testReplies[307], 'auto-after-card reply 307');
+      const autoAfterCardReply = testReplies[307];
 
       // 6. Copy-only mode (no onSendMessage): clicking Copy must NOT reply {} success!
       window.__mountMcpApp({ mcpApp: baseApp, rawOutput: '60F Rain', onSendMessage: undefined });
       await new Promise((r) => setTimeout(r, 40));
       frame.contentWindow.postMessage({ __testCmd: 'send-message', id: 104, text: 'Copy only prompt' }, '*');
-      await waitFor(() => document.querySelector('[data-testid="mcp-app-message-prompt"]'));
+      await waitFor(() => document.querySelector('[data-testid="mcp-app-message-prompt"]'), 'copy-only prompt');
       document.querySelector('[data-testid="mcp-app-message-prompt"] button').click();
-      await waitFor(() => testReplies[104]);
+      await waitFor(() => testReplies[104], 'copy-only reply 104');
       const copyOnlyReply = testReplies[104];
 
       return {
+        initResult: lastState.init,
         inputReceived: lastState.inputs.at(-1),
         resultReceived: lastState.results.at(-1),
         hasZeroNetworkCsp: srcDoc.includes("connect-src 'none'"),
         hasUntrustedCspDomain: srcDoc.includes('stale-untrusted.example'),
         sameFrameAfterReexpand: frameAfterReexpand === frame,
+        sameFrameAcrossDisplayModes: frameInPip === frame && frameInFullscreen === frame && frameBackInline === frame,
+        pipReply,
+        hasPipPlaceholder: Boolean(pipPlaceholder),
+        lightCtxEvent,
+        lightProbe,
+        darkCtxEvent,
+        spoofedErrorShown,
         navigatedAwayText,
         displayedFullText,
         fullPrompt,
@@ -534,17 +842,37 @@ window.__mountMcpApp = (props) => {
         firstLinkReply,
         openCalls,
         sendCalls,
-        toolCallReply,
+        roToolReply,
+        modelOnlyToolReply,
+        deletePromptText,
+        deleteArgsText,
+        secondPendingToolReply,
+        deniedToolReply,
+        allowOnceReply,
+        allowCardReply,
+        autoAfterCardReply,
         copyOnlyReply,
+        hostCspViolations,
       };
     })()`);
 
+    assert.deepEqual(domResult.initResult.hostContext.availableDisplayModes, ['inline', 'pip', 'fullscreen']);
     assert.deepEqual(domResult.inputReceived, { arguments: { city: 'Seattle' } }, 'ui/notifications/initialized flushes tool-input');
     assert.deepEqual(domResult.resultReceived._meta, { req: 'r1' }, 'ui/notifications/initialized flushes tool-result with _meta');
     assert.equal(domResult.hasZeroNetworkCsp, true, 'omitted resource CSP enforces connect-src none');
     assert.equal(domResult.hasUntrustedCspDomain, false, 'stale/tool descriptor CSP never leaks into iframe CSP');
     assert.equal(domResult.sameFrameAfterReexpand, true, 'collapse + re-expand preserves mounted iframe');
-    assert.equal(domResult.navigatedAwayText, false, 'collapse + re-expand never triggers navigation error');
+    assert.equal(domResult.sameFrameAcrossDisplayModes, true, 'inline <-> pip <-> fullscreen preserves mounted iframe');
+    assert.deepEqual(domResult.pipReply.result, { mode: 'pip' });
+    assert.equal(domResult.hasPipPlaceholder, true, 'pip mode renders inline placeholder');
+    assert.equal(domResult.lightCtxEvent.params.theme, 'light', 'live light theme synced via host-context-changed');
+    assert.equal(domResult.lightProbe.dataTheme, 'light', 'bootstrap live-updates iframe data-theme without reload');
+    assert.equal(domResult.lightProbe.origin, 'null', 'srcdoc iframe has opaque null origin');
+    assert.equal(domResult.lightProbe.parentBlocked, true, 'iframe cannot access parent DOM');
+    assert.equal(domResult.lightProbe.storageBlocked, true, 'iframe cannot access localStorage');
+    assert.equal(domResult.darkCtxEvent.params.theme, 'dark', 'live dark theme synced via host-context-changed');
+    assert.equal(domResult.spoofedErrorShown, false, 'spoofed internal bootstrap message with wrong channelToken ignored');
+    assert.equal(domResult.navigatedAwayText, false, 'collapse + display mode changes never trigger navigation error');
     assert.equal(domResult.displayedFullText, domResult.fullPrompt, 'ui/message shows FULL reviewable text');
     assert.equal(domResult.secondMsgReply.error.code, -32002, 'second ui/message rejected without overwriting active confirmation');
     assert.deepEqual(domResult.failedSendReply.result, { isError: true }, 'failed async onSendMessage replies isError:true');
@@ -553,9 +881,145 @@ window.__mountMcpApp = (props) => {
     assert.ok(domResult.linkPromptText.includes('https://first.example/path?a=1'), 'link prompt shows full URL');
     assert.deepEqual(domResult.firstLinkReply.result, {}, 'confirmed link replies {}');
     assert.deepEqual(domResult.openCalls, ['https://first.example/path?a=1']);
-    assert.equal(domResult.toolCallReply.error.code, -32601, 'tools/call blocked with -32601');
+    assert.equal(domResult.roToolReply.result.structuredContent.name, 'refresh_radar', 'app-only readOnly tool executes directly');
+    assert.equal(domResult.modelOnlyToolReply.error.code, -32601, 'model-only tool rejected for app');
+    assert.ok(domResult.deletePromptText.includes('Destructive'), 'destructive tool shows Destructive badge');
+    assert.ok(domResult.deleteArgsText.includes('KSEA'), 'tool confirmation displays formatted arguments JSON');
+    assert.equal(domResult.secondPendingToolReply.error.code, -32002, 'second unapproved tool call rejected while confirmation active');
+    assert.equal(domResult.deniedToolReply.error.code, -32001, 'denied tool call replies -32001');
+    assert.equal(domResult.allowOnceReply.result.structuredContent.args.id, 'KSEA', 'Allow Once executes tool');
+    assert.equal(domResult.allowCardReply.result.structuredContent.args.id, 'KPDX', 'Allow for This App Card executes tool');
+    assert.equal(domResult.autoAfterCardReply.result.structuredContent.args.id, 'KSFO', 'card-approved tool auto-runs subsequently');
+    assert.equal(liveExecutedTools.some((t) => t.name === 'delete_station'), false, 'denied destructive tool NEVER executed');
     assert.deepEqual(domResult.copyOnlyReply.result, { isError: true }, 'Copy-only button NEVER acknowledges chat send as {}');
+    assert.deepEqual(domResult.hostCspViolations, [], 'zero CSP violations on strict RENDERER_CSP_PROD main window');
 
+    // --- 4. Isolated `durango-mcp-app://` origin under strict RENDERER_CSP_PROD ---
+    const isolatedHandle = issueMcpAppResourceHandle({
+      runId: 'run-iso-1',
+      threadId: 'thread-iso-1',
+      providerId: 'claude',
+      serverName: 'weather',
+      resourceUri: 'ui://weather/isolated',
+      bridgeToken: liveBridgeSession.token,
+      inlineHtml: testAppHtml,
+      inlineCsp: {
+        resourceDomains: ['https://cdn.weather.example'],
+        connectDomains: ['https://api.weather.example'],
+      },
+    });
+    assert.ok(isolatedHandle);
+
+    const isolatedResult = await winV2.webContents.executeJavaScript(`(async () => {
+      const waitFor = async (pred, timeout = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeout) {
+          const v = pred();
+          if (v) return v;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error('Timed out waiting for isolated frame condition');
+      };
+
+      const states = [];
+      const probes = [];
+      const cspProbes = [];
+      const hostViolations = [];
+      window.addEventListener('securitypolicyviolation', (e) => {
+        hostViolations.push({ dir: e.violatedDirective, blocked: e.blockedURI });
+      });
+      window.addEventListener('message', (e) => {
+        if (e.data?.__testTag === 'state') states.push(e.data.data);
+        if (e.data?.__testTag === 'probe') probes.push(e.data.data);
+        if (e.data?.__testTag === 'csp-probe') cspProbes.push(e.data.data);
+      });
+
+      const isolatedApp = {
+        resourceHandle: ${JSON.stringify(isolatedHandle)},
+        resourceUri: 'ui://weather/isolated',
+        serverName: 'weather',
+        toolName: 'forecast',
+        title: 'Isolated Weather App',
+        toolInput: { city: 'Denver' },
+        toolResult: { content: [{ type: 'text', text: '70F Clear' }] },
+        inlineHtml: ${JSON.stringify(testAppHtml)},
+        csp: {
+          resourceDomains: ['https://cdn.weather.example'],
+          connectDomains: ['https://api.weather.example'],
+        },
+      };
+
+      window.__mountMcpApp({ mcpApp: isolatedApp, rawOutput: '70F Clear' });
+
+      const frame = await waitFor(() => document.querySelector('[data-testid="mcp-app-frame"][data-frame-mode="isolated"]'));
+      await waitFor(() => {
+        const last = states.at(-1);
+        return last && last.inputs.length > 0 && last.results.length > 0;
+      });
+      frame.contentWindow.postMessage({ __testCmd: 'probe-sandbox' }, '*');
+      await waitFor(() => probes.length > 0);
+      const probe = probes.at(-1);
+
+      // Verify isolated origin enforces its OWN HTTP CSP header (does NOT inherit parent RENDERER_CSP_PROD connect-src!):
+      // https://api.weather.example passes CSP (zero CSP violation), while https://not-allowlisted.example triggers CSP violation.
+      frame.contentWindow.postMessage({ __testCmd: 'probe-csp-independence' }, '*');
+      await waitFor(() => cspProbes.length > 0);
+      const cspProbe = cspProbes.at(-1);
+
+      // Attempt navigation to orion-attachment:// (allowed by parent frame-src): guardVisualFrames must cancel it in-place!
+      frame.contentWindow.postMessage({ __testCmd: 'try-navigate-attachment' }, '*');
+      await new Promise((r) => setTimeout(r, 120));
+      const stillMountedAfterAttachmentNav =
+        document.querySelector('[data-testid="mcp-app-frame"][data-frame-mode="isolated"]') === frame;
+
+      // Attempt navigation to external https://: blocked by RENDERER_CSP_PROD frame-src + caught by onLoad guard!
+      frame.contentWindow.postMessage({ __testCmd: 'try-navigate-external' }, '*');
+      await waitFor(() => document.body.textContent.includes('tried to navigate away'));
+      const blockedExternalNav = document.body.textContent.includes('tried to navigate away');
+
+      return {
+        src: frame.getAttribute('src'),
+        hasSrcDoc: frame.hasAttribute('srcdoc'),
+        sandbox: frame.getAttribute('sandbox'),
+        inputReceived: states.at(-1).inputs.at(-1),
+        probe,
+        cspProbe,
+        stillMountedAfterAttachmentNav,
+        blockedExternalNav,
+        hostViolations,
+      };
+    })()`);
+
+    assert.match(isolatedResult.src, /^durango-mcp-app:\/\/view\/mcpv_/, 'external-CSP app loads on isolated durango-mcp-app:// origin');
+    assert.equal(isolatedResult.hasSrcDoc, false, 'isolated mode does not use srcdoc');
+    assert.equal(isolatedResult.sandbox, 'allow-scripts', 'isolated iframe stays strictly sandbox="allow-scripts"');
+    assert.deepEqual(isolatedResult.inputReceived, { arguments: { city: 'Denver' } }, 'isolated iframe completes SEP-1865 handshake');
+    assert.equal(isolatedResult.probe.origin, 'null', 'isolated iframe still has opaque null origin');
+    assert.equal(isolatedResult.probe.parentBlocked, true, 'isolated iframe cannot access parent DOM');
+    assert.equal(isolatedResult.probe.storageBlocked, true, 'isolated iframe cannot access localStorage');
+    assert.equal(
+      isolatedResult.cspProbe.cspViolations.some((v) => v.blocked.includes('api.weather.example')),
+      false,
+      'allowlisted _meta.ui.csp connectDomains is NOT blocked by parent RENDERER_CSP_PROD!'
+    );
+    assert.equal(
+      isolatedResult.cspProbe.cspViolations.some((v) => v.dir.startsWith('connect-src') && v.blocked.includes('not-allowlisted.example')),
+      true,
+      'non-allowlisted domain IS blocked by isolated frame HTTP CSP header!'
+    );
+    assert.equal(isolatedResult.stillMountedAfterAttachmentNav, true, 'guardVisualFrames blocks isolated frame navigating to orion-attachment://');
+    assert.equal(isolatedResult.blockedExternalNav, true, 'external navigation blocked and caught by navigation guard');
+    assert.deepEqual(
+      isolatedResult.hostViolations.filter((v) => !v.blocked.includes('evil.example')),
+      [],
+      'isolated frame causes zero unexpected main-window RENDERER_CSP_PROD violations'
+    );
+
+    mcpBridgeSessions.delete(liveBridgeSession.token);
+    await liveBridgeMcps.close();
+    clearMcpAppFrames();
+    clearMcpAppResourceHandles();
+    winV2.destroy();
     win.destroy();
     console.log('MCP Apps (SEP-1865) Electron runtime integration tests passed.');
   } catch (error) {

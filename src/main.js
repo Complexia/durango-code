@@ -62,7 +62,7 @@ import { appUpdateDownloadedVersion, appUpdateState, checkForAppUpdate, getAppIc
 import { withClaudeEnv } from './main/claude-env.js';
 import { claudeSdkSessions, createClaudeInputQueue, discardClaudeBackgroundShellTasks, disposeAllClaudeSdkSessions, disposeClaudeSdkSession, disposeClaudeSdkSessionAndWait, interruptClaudeSdkRun, listClaudeSlashCommands, loadClaudeSdk, loadZod, notifyClaudeSession, resolveClaudeBinary, runClaudeSdkTurn, steerClaudeSdkRun } from './main/claude-driver.js';
 import { unwatchUserActions, watchUserAction } from './main/user-actions.js';
-import { answerSecretRequest, listPendingSecretRequests, startSecretFileSweeps } from './main/secret-requests.js';
+import { answerSecretRequest, listPendingSecretRequests, redactSecrets, startSecretFileSweeps } from './main/secret-requests.js';
 import { createBotThreadRequestsBridge } from './main/bot-thread-requests.js';
 import { devServerUrlForPort, killDevServers, listDevServers } from './main/dev-servers.js';
 import { buildUsageReport, createUsageStore, latestCodexLimits } from './main/usage-stats.js';
@@ -96,7 +96,7 @@ import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiS
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
 import { subagentReportsMessage } from './main/background-subagents.js';
-import { closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromBridgeSession, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
+import { callMcpToolFromBridgeSession, closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, listMcpToolsFromBridgeSession, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromBridgeSession, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from './main/thread-reader-routing.js';
 import { DurangoError, accountKeyOf, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createBoardTasks, durangoTasksEnabled } from './main/board-tasks.js';
@@ -164,7 +164,16 @@ import { listMcps, readMcpRuntimeConfig, setMcpEnabled } from './main/mcps.js';
 import { addOrionMcp, cancelOrionMcpSignIn, claudeOrionMcpServers, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, resolveOrionMcpsForRun, updateOrionMcp } from './main/orion-mcps.js';
 import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp, withoutClaudeNativeMcps, withoutCodexNativeMcps } from './main/provider-mcps.js';
-import { issueMcpAppResourceHandle, readMcpAppResource } from './main/mcp-apps.js';
+import {
+  callMcpAppTool,
+  createMcpAppFrame,
+  handleMcpAppFrameRequest,
+  issueMcpAppResourceHandle,
+  MCP_APP_FRAME_PROTOCOL,
+  readMcpAppResource,
+  revokeMcpAppFrame,
+  revokeMcpAppToolApproval,
+} from './main/mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from './main/session-fork.js';
 import { addAgentEventListener, emitAgentEvent, sendToAllWindows } from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
@@ -506,6 +515,15 @@ protocol.registerSchemesAsPrivileged([
       standard: true,
       secure: true,
       supportFetchAPI: true,
+    },
+  },
+  {
+    // Isolated MCP Apps v2 frame origin (SEP-1865 / _meta.ui.csp).
+    // Strictly standard + secure (NO bypassCSP, NO supportFetchAPI, NO corsEnabled).
+    scheme: MCP_APP_FRAME_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
     },
   },
 ]);
@@ -1711,6 +1729,7 @@ app.whenReady().then(async () => {
   }
 
   protocol.handle(SOURCE_ATTACHMENT_PROTOCOL, sourceAttachments.handle);
+  protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
 
   protocol.handle(attachmentProtocol, async (request) => {
     try {
@@ -8464,6 +8483,9 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             projectPath: input.projectPath,
             bridgeToken: orionMcp?.token ?? null,
             attachedServerIds: input.mcpServerIds,
+            inlineHtml: activity.mcpApp.inlineHtml ?? null,
+            inlineCsp: activity.mcpApp.csp ?? null,
+            inlineMimeType: activity.mcpApp.mimeType ?? null,
           });
           if (handle && cacheKey) boundMcpAppHandles.set(cacheKey, handle);
         }
@@ -10459,17 +10481,39 @@ ipcMain.handle('providerMcps:list', async (_event, input) => listProviderMcps(in
 ipcMain.handle('providerMcps:share', async (_event, input) => shareProviderMcp(input));
 
 // MCP Apps (SEP-1865 / io.modelcontextprotocol/ui): fetch `ui://` HTML
-// resources safely in main strictly via the bound main-owned `resourceHandle`.
+// resources, register isolated `durango-mcp-app://` views, and execute
+// handle-bound app-initiated `tools/call` actions safely in main.
+const resolveAccountConnectorForMcpApp = async (serverName) => {
+  const connectors = await accountConnectors.forRun({ taken: [] }).catch(() => []);
+  return connectors.find((entry) => entry.name === serverName) ?? null;
+};
+
 ipcMain.handle('mcpApps:readResource', async (_event, input) =>
   readMcpAppResource(input, {
     clientVersion: app.getVersion(),
     readFromBridgeSession: readMcpResourceFromBridgeSession,
     resolveOrionServer: resolveOrionMcpServerConnection,
-    resolveAccountConnector: async (serverName) => {
-      const connectors = await accountConnectors.forRun({ taken: [] }).catch(() => []);
-      return connectors.find((entry) => entry.name === serverName) ?? null;
-    },
+    resolveAccountConnector: resolveAccountConnectorForMcpApp,
     resolveProviderServer: resolveProviderMcpConnection,
+  })
+);
+
+ipcMain.handle('mcpApps:createFrame', async (_event, input) => createMcpAppFrame(input));
+ipcMain.handle('mcpApps:revokeFrame', async (_event, input) => ({
+  ok: revokeMcpAppFrame(input?.viewToken),
+}));
+ipcMain.handle('mcpApps:revokeToolApproval', async (_event, input) => ({
+  ok: revokeMcpAppToolApproval(input),
+}));
+ipcMain.handle('mcpApps:callTool', async (_event, input) =>
+  callMcpAppTool(input, {
+    clientVersion: app.getVersion(),
+    listFromBridgeSession: listMcpToolsFromBridgeSession,
+    callFromBridgeSession: callMcpToolFromBridgeSession,
+    resolveOrionServer: resolveOrionMcpServerConnection,
+    resolveAccountConnector: resolveAccountConnectorForMcpApp,
+    resolveProviderServer: resolveProviderMcpConnection,
+    redact: redactSecrets,
   })
 );
 

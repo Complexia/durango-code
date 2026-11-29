@@ -1984,6 +1984,9 @@ export const handleClaudeSessionMessage = async (session, message) => {
       resourceUri: mcpApp.resourceUri,
       projectPath: session.projectPath,
       attachedServerIds: session.createParams?.input?.mcpServerIds,
+      inlineHtml: mcpApp.inlineHtml ?? null,
+      inlineCsp: mcpApp.csp ?? null,
+      inlineMimeType: mcpApp.mimeType ?? null,
     });
     return handle ? { ...mcpApp, resourceHandle: handle } : mcpApp;
   };

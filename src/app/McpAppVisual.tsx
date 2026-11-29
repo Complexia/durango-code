@@ -10,10 +10,15 @@ import {
   ExternalLink,
   Maximize2,
   MessageSquarePlus,
+  Minimize2,
+  PanelRightOpen,
   RotateCw,
+  ShieldAlert,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { AgentActivity, McpAppDescriptor, McpAppToolResult } from '../store';
+import type { McpAppToolAnnotations } from '../types';
 import { resolveVisualTheme } from './visualDocument';
 import {
   buildMcpAppDocument,
@@ -22,22 +27,34 @@ import {
   buildMcpAppRpcError,
   buildMcpAppRpcResult,
   buildMcpAppStyleVariables,
+  buildMcpAppThemeUpdateMessage,
   buildMcpAppToolInputNotification,
   buildMcpAppToolResultNotification,
   clampMcpAppHeight,
+  generateMcpAppChannelToken,
+  hasExternalMcpAppCsp,
+  isAllowedMcpAppMessageOrigin,
   MCP_APP_DEFAULT_HEIGHT,
   MCP_APP_MAX_HEIGHT,
   MCP_APP_SANDBOX,
   parseMcpAppRpcMessage,
   type JsonRpcId,
+  type McpAppDisplayMode,
 } from './mcpAppDocument';
 
 const readHostTheme = (): { appearance: 'dark' | 'light'; vars: Record<string, string> } => {
   if (typeof document === 'undefined') return { appearance: 'dark', vars: {} };
   const root = document.documentElement;
   const style = getComputedStyle(root);
-  const rawAppearance = root.dataset.appearance || root.dataset.theme || style.colorScheme || 'dark';
-  const appearance: 'dark' | 'light' = rawAppearance.includes('light') ? 'light' : 'dark';
+  let appearance: 'dark' | 'light' = 'dark';
+  if (root.classList.contains('theme-light')) {
+    appearance = 'light';
+  } else if (root.classList.contains('theme-dark')) {
+    appearance = 'dark';
+  } else {
+    const rawAppearance = root.dataset.appearance || root.dataset.theme || style.colorScheme || 'dark';
+    appearance = rawAppearance.includes('light') ? 'light' : 'dark';
+  }
   return {
     appearance,
     vars: resolveVisualTheme((name) => style.getPropertyValue(name)),
@@ -80,6 +97,14 @@ const formatFallbackInput = (rawInput?: string, toolInput?: Record<string, unkno
   }
 };
 
+const formatJsonPreview = (value: Record<string, unknown>): string => {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return '{}';
+  }
+};
+
 const ICON_BTN =
   'inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-white/10 hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:opacity-40';
 
@@ -89,8 +114,9 @@ const IconBtn: React.FC<{
   active?: boolean;
   disabled?: boolean;
   buttonRef?: React.Ref<HTMLButtonElement>;
+  testId?: string;
   children: React.ReactNode;
-}> = ({ label, onClick, active = false, disabled = false, buttonRef, children }) => (
+}> = ({ label, onClick, active = false, disabled = false, buttonRef, testId, children }) => (
   <button
     ref={buttonRef}
     type="button"
@@ -99,6 +125,7 @@ const IconBtn: React.FC<{
     title={label}
     aria-label={label}
     aria-pressed={active ? true : undefined}
+    data-testid={testId}
     className={`${ICON_BTN}${active ? ' bg-white/10 text-[var(--text-primary)]' : ''}`}
   >
     {children}
@@ -114,8 +141,23 @@ type LoadedResource = {
   title?: string;
 };
 
+type IsolatedFrameHandle = {
+  viewToken: string;
+  frameUrl: string;
+};
+
 type PendingLink = { url: string; id?: JsonRpcId };
 type PendingMessage = { text: string; id?: JsonRpcId };
+type PendingToolCall = {
+  id: JsonRpcId;
+  serverName: string;
+  toolName: string;
+  title?: string;
+  description?: string;
+  annotations?: McpAppToolAnnotations;
+  arguments: Record<string, unknown>;
+  approvalToken: string;
+};
 
 export type McpAppSendMessageResult = { ok: boolean; error?: string };
 
@@ -131,11 +173,14 @@ export type McpAppVisualProps = {
 };
 
 /**
- * Sandboxed inline renderer for MCP Apps (`SEP-1865` / `io.modelcontextprotocol/ui`).
- * Fetches `ui://` HTML resources via `window.orion.readMcpAppResource` using
- * the main-owned `resourceHandle` (or uses embedded inline HTML), renders
- * inside `<iframe sandbox="allow-scripts">` (opaque origin, strict CSP meta),
- * and speaks JSON-RPC 2.0 `postMessage`.
+ * Sandboxed renderer for MCP Apps v2 (`SEP-1865` / `io.modelcontextprotocol/ui`).
+ * - Zero-network inline apps render via `<iframe sandbox="allow-scripts" srcDoc=…>`.
+ * - Apps declaring external HTTPS origins in `_meta.ui.csp` load from the
+ *   isolated `durango-mcp-app://view/<token>` origin with exact HTTP CSP
+ *   response headers, without weakening the main renderer CSP.
+ * - Supports `inline`, docked side-panel (`pip`), and `fullscreen` display
+ *   modes without unmounting the iframe, live light/dark theme syncing, and
+ *   handle-bound confirmation-gated `tools/call` actions.
  */
 export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   mcpApp,
@@ -165,7 +210,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [displayMode, setDisplayMode] = useState<McpAppDisplayMode>('inline');
   const [height, setHeight] = useState(MCP_APP_DEFAULT_HEIGHT);
   const [navigatedAway, setNavigatedAway] = useState(false);
   const [errors, setErrors] = useState<{ shown: string[]; more: number }>({ shown: [], more: 0 });
@@ -174,6 +219,11 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const [pendingMessage, setPendingMessage] = useState<PendingMessage | null>(null);
   const [confirmingMessage, setConfirmingMessage] = useState(false);
   const [copiedMessage, setCopiedMessage] = useState(false);
+  const [pendingToolCall, setPendingToolCall] = useState<PendingToolCall | null>(null);
+  const [confirmingToolCall, setConfirmingToolCall] = useState(false);
+  const [isolatedFrame, setIsolatedFrame] = useState<IsolatedFrameHandle | null>(null);
+  const [preparingFrame, setPreparingFrame] = useState(false);
+  const [hostAppearance, setHostAppearance] = useState<'dark' | 'light'>(() => readHostTheme().appearance);
 
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const holderRef = useRef<HTMLDivElement | null>(null);
@@ -182,11 +232,23 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
   const loadsRef = useRef(0);
   const initializedRef = useRef(false);
   const explicitSizeRef = useRef(false);
+  const frameEpochRef = useRef(0);
+  const displayModeRef = useRef<McpAppDisplayMode>(displayMode);
   const pendingLinkRef = useRef<PendingLink | null>(null);
   const pendingMessageRef = useRef<PendingMessage | null>(null);
+  const pendingToolCallRef = useRef<PendingToolCall | null>(null);
+  const lastSentThemeKeyRef = useRef<string>('');
+  displayModeRef.current = displayMode;
   pendingLinkRef.current = pendingLink;
   pendingMessageRef.current = pendingMessage;
+  pendingToolCallRef.current = pendingToolCall;
   const headingId = useId();
+
+  // Per-mount unguessable channel token for internal host<->bootstrap messages.
+  const channelToken = useMemo(
+    () => generateMcpAppChannelToken(),
+    [reloadNonce, mcpApp.resourceUri, mcpApp.resourceHandle]
+  );
 
   // Reset per-mount load/protocol state whenever a fresh <iframe> DOM node mounts.
   const attachFrameRef = useCallback((node: HTMLIFrameElement | null) => {
@@ -210,6 +272,31 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     } catch {}
   }, []);
 
+  const computeContainerDimensions = useCallback((mode: McpAppDisplayMode) => {
+    const winHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const winWidth = typeof window !== 'undefined' ? window.innerWidth : undefined;
+    const holderWidth = holderRef.current?.clientWidth || undefined;
+    const holderHeight = holderRef.current?.clientHeight || undefined;
+    if (mode === 'fullscreen') {
+      return {
+        width: holderWidth ?? winWidth,
+        height: holderHeight ?? Math.max(400, winHeight - 48),
+        maxHeight: winHeight,
+      };
+    }
+    if (mode === 'pip') {
+      return {
+        width: holderWidth ?? 460,
+        height: holderHeight ?? Math.max(320, winHeight - 120),
+        maxHeight: Math.max(320, winHeight - 96),
+      };
+    }
+    return {
+      width: holderWidth,
+      maxHeight: MCP_APP_MAX_HEIGHT,
+    };
+  }, []);
+
   const flushToolDataToApp = useCallback(() => {
     if (toolInputRef.current) {
       postToApp(buildMcpAppToolInputNotification(toolInputRef.current));
@@ -226,6 +313,11 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         ? { ...current, shown: [...current.shown, message] }
         : { ...current, more: current.more + 1 };
     });
+  }, []);
+
+  const setDisplayModeSafe = useCallback((nextMode: McpAppDisplayMode) => {
+    if (nextMode !== 'inline') setCollapsed(false);
+    setDisplayMode(nextMode);
   }, []);
 
   // Fetch `ui://` HTML resource from main process strictly via the bound handle.
@@ -291,19 +383,92 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
 
   // Restrictive zero-network default whenever the loaded resource omits CSP.
   const effectiveCsp = resource?.csp ?? null;
-  const hostTheme = useMemo(() => readHostTheme(), [reloadNonce]);
+  const initialTheme = useMemo(() => readHostTheme(), [reloadNonce, resource?.html]);
+
+  const canUseIsolatedOrigin = Boolean(
+    resource?.html &&
+      hasExternalMcpAppCsp(effectiveCsp) &&
+      mcpApp.resourceHandle &&
+      typeof window !== 'undefined' &&
+      typeof window.orion?.createMcpAppFrame === 'function'
+  );
+
+  // When `_meta.ui.csp` declares external HTTPS domains, register the verified
+  // document on the isolated `durango-mcp-app://view/<token>` origin so the
+  // frame gets its own HTTP CSP header without loosening the main renderer CSP.
+  useEffect(() => {
+    if (!canUseIsolatedOrigin || !mcpApp.resourceHandle) {
+      setIsolatedFrame(null);
+      setPreparingFrame(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let activeToken: string | null = null;
+    setPreparingFrame(true);
+    setIsolatedFrame(null);
+
+    void window.orion
+      ?.createMcpAppFrame?.({
+        resourceHandle: mcpApp.resourceHandle,
+        resourceUri: mcpApp.resourceUri,
+        themeVars: initialTheme.vars,
+        appearance: initialTheme.appearance,
+        channelToken,
+      })
+      .then((res) => {
+        if (cancelled) {
+          if (res?.ok && res.viewToken) {
+            void window.orion?.revokeMcpAppFrame?.({ viewToken: res.viewToken }).catch(() => {});
+          }
+          return;
+        }
+        if (res?.ok && res.frameUrl && res.viewToken) {
+          activeToken = res.viewToken;
+          setIsolatedFrame({ viewToken: res.viewToken, frameUrl: res.frameUrl });
+        } else {
+          // Fail closed to inline srcDoc fallback.
+          setIsolatedFrame(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIsolatedFrame(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPreparingFrame(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (activeToken) {
+        void window.orion?.revokeMcpAppFrame?.({ viewToken: activeToken }).catch(() => {});
+      }
+    };
+  }, [
+    canUseIsolatedOrigin,
+    mcpApp.resourceHandle,
+    mcpApp.resourceUri,
+    initialTheme.vars,
+    initialTheme.appearance,
+    channelToken,
+    reloadNonce,
+  ]);
 
   const srcDoc = useMemo(() => {
-    if (!resource?.html) return '';
+    if (!resource?.html || isolatedFrame) return '';
     return buildMcpAppDocument(resource.html, {
-      themeVars: hostTheme.vars,
-      appearance: hostTheme.appearance,
+      themeVars: initialTheme.vars,
+      appearance: initialTheme.appearance,
       csp: effectiveCsp,
+      channelToken,
     });
-  }, [resource?.html, hostTheme.vars, hostTheme.appearance, effectiveCsp]);
+  }, [resource?.html, isolatedFrame, initialTheme.vars, initialTheme.appearance, effectiveCsp, channelToken]);
 
-  // Reset per-frame state whenever srcDoc or reloadNonce changes.
+  const frameReady = Boolean(isolatedFrame?.frameUrl || (!preparingFrame && srcDoc));
+  const frameSourceKey = isolatedFrame?.frameUrl || srcDoc;
+
+  // Reset per-frame state whenever frame document or reloadNonce changes.
   useEffect(() => {
+    frameEpochRef.current += 1;
     loadsRef.current = 0;
     initializedRef.current = false;
     explicitSizeRef.current = false;
@@ -312,7 +477,12 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     setConfirmingLink(false);
     setPendingMessage(null);
     setConfirmingMessage(false);
-  }, [srcDoc, reloadNonce]);
+    setPendingToolCall(null);
+    setConfirmingToolCall(false);
+    return () => {
+      frameEpochRef.current += 1;
+    };
+  }, [frameSourceKey, reloadNonce]);
 
   // Push live tool-input updates after initialization.
   const toolInputKey = useMemo(() => {
@@ -342,25 +512,98 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     postToApp(buildMcpAppToolResultNotification(toolResultRef.current));
   }, [toolResultKey, postToApp]);
 
-  // Notify app when displayMode flips between inline and fullscreen.
+  // Notify app when displayMode flips between inline, pip, and fullscreen.
   useEffect(() => {
-    if (!initializedRef.current) return;
-    postToApp(
-      buildMcpAppHostContextChangedNotification({
-        displayMode: expanded ? 'fullscreen' : 'inline',
-        containerDimensions: {
-          width: holderRef.current?.clientWidth || undefined,
-          maxHeight: expanded ? window.innerHeight : MCP_APP_MAX_HEIGHT,
-        },
-      })
-    );
-  }, [expanded, postToApp]);
+    if (!initializedRef.current) return undefined;
+    const emitDims = () => {
+      postToApp(
+        buildMcpAppHostContextChangedNotification({
+          displayMode,
+          containerDimensions: computeContainerDimensions(displayMode),
+        })
+      );
+    };
+    emitDims();
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(emitDims) : 0;
+    return () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    };
+  }, [displayMode, postToApp, computeContainerDimensions]);
 
-  // Fullscreen <dialog> management (keeps the same iframe DOM node alive).
+  // Live theme syncing: watch Durango Code's active theme class, data attributes,
+  // and dynamic theme <style> nodes, and immediately push `host-context-changed`
+  // + live CSS variables to the open iframe without reloading it.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const syncTheme = () => {
+      timerId = null;
+      const next = readHostTheme();
+      const styleVars = buildMcpAppStyleVariables(next.vars, next.appearance);
+      const fingerprint = JSON.stringify({ appearance: next.appearance, vars: styleVars });
+      if (fingerprint === lastSentThemeKeyRef.current) return;
+      lastSentThemeKeyRef.current = fingerprint;
+      setHostAppearance(next.appearance);
+      if (frameRef.current?.contentWindow) {
+        postToApp(buildMcpAppThemeUpdateMessage(channelToken, next.appearance, styleVars));
+        if (initializedRef.current) {
+          postToApp(
+            buildMcpAppHostContextChangedNotification({
+              theme: next.appearance,
+              styles: styleVars,
+            })
+          );
+        }
+      }
+    };
+
+    const scheduleSync = () => {
+      if (timerId !== null) return;
+      timerId = setTimeout(syncTheme, 0);
+    };
+
+    // Seed initial fingerprint so no spurious notification fires before a real change.
+    const seed = readHostTheme();
+    const seedVars = buildMcpAppStyleVariables(seed.vars, seed.appearance);
+    lastSentThemeKeyRef.current = JSON.stringify({ appearance: seed.appearance, vars: seedVars });
+    setHostAppearance(seed.appearance);
+
+    const rootObserver = new MutationObserver(scheduleSync);
+    rootObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme', 'data-appearance'],
+    });
+
+    const headObserver = new MutationObserver(scheduleSync);
+    if (document.head) {
+      headObserver.observe(document.head, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : null;
+    mediaQuery?.addEventListener?.('change', scheduleSync);
+
+    return () => {
+      if (timerId !== null) clearTimeout(timerId);
+      rootObserver.disconnect();
+      headObserver.disconnect();
+      mediaQuery?.removeEventListener?.('change', scheduleSync);
+    };
+  }, [channelToken, postToApp]);
+
+  // Fullscreen <dialog> management (keeps the exact same iframe DOM node alive
+  // across inline <-> pip <-> fullscreen transitions).
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (!expanded) {
+    if (displayMode !== 'fullscreen') {
       if (dialog.open) dialog.close();
       return;
     }
@@ -368,37 +611,115 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
       try {
         dialog.showModal();
       } catch {
-        setExpanded(false);
+        setDisplayMode('inline');
         return;
       }
     }
     closeRef.current?.focus();
-  }, [expanded]);
+  }, [displayMode]);
+
+  // Handle app-initiated `tools/call` through the handle-bound main-process gate.
+  const handleAppToolCall = useCallback(
+    async (id: JsonRpcId, toolName: string, toolArgs: Record<string, unknown>) => {
+      const caller = window.orion?.callMcpAppTool;
+      const handle = mcpApp.resourceHandle;
+      if (!caller || !handle) {
+        postToApp(
+          buildMcpAppRpcError(
+            id,
+            -32601,
+            'App-initiated tool calls are unavailable for this MCP App session.'
+          )
+        );
+        return;
+      }
+      const epoch = frameEpochRef.current;
+      try {
+        const outcome = await caller({
+          resourceHandle: handle,
+          toolName,
+          arguments: toolArgs,
+        });
+        if (frameEpochRef.current !== epoch) return;
+        if (outcome && outcome.ok) {
+          postToApp(buildMcpAppRpcResult(id, outcome.result));
+          return;
+        }
+        if (outcome && !outcome.ok && outcome.needsConfirmation) {
+          if (pendingToolCallRef.current) {
+            void window.orion
+              ?.revokeMcpAppToolApproval?.({
+                resourceHandle: handle,
+                approvalToken: outcome.approvalToken,
+              })
+              .catch(() => {});
+            postToApp(
+              buildMcpAppRpcError(id, -32002, 'Another tool call confirmation is already pending.')
+            );
+            return;
+          }
+          const next: PendingToolCall = {
+            id,
+            serverName: outcome.tool.serverName,
+            toolName: outcome.tool.toolName,
+            title: outcome.tool.title,
+            description: outcome.tool.description,
+            annotations: outcome.tool.annotations,
+            arguments: toolArgs,
+            approvalToken: outcome.approvalToken,
+          };
+          pendingToolCallRef.current = next;
+          setPendingToolCall(next);
+          return;
+        }
+        postToApp(
+          buildMcpAppRpcError(
+            id,
+            (outcome && !outcome.ok && outcome.code) || -32000,
+            (outcome && !outcome.ok && outcome.error) || 'Tool call failed.'
+          )
+        );
+      } catch (error) {
+        if (frameEpochRef.current !== epoch) return;
+        postToApp(
+          buildMcpAppRpcError(
+            id,
+            -32000,
+            error instanceof Error ? error.message : 'Tool call failed.'
+          )
+        );
+      }
+    },
+    [mcpApp.resourceHandle, postToApp]
+  );
 
   // SEP-1865 JSON-RPC 2.0 window.postMessage host bridge.
   useEffect(() => {
-    if (!srcDoc || navigatedAway) return undefined;
+    if (!frameReady || navigatedAway) return undefined;
 
     const onMessage = (event: MessageEvent) => {
-      // Strictly accept messages ONLY from this iframe's contentWindow.
+      // Strictly accept messages ONLY from this iframe's exact contentWindow
+      // AND opaque sandbox origin ('null').
       if (!frameRef.current || event.source !== frameRef.current.contentWindow) return;
+      if (!isAllowedMcpAppMessageOrigin(event.origin)) return;
 
-      const parsed = parseMcpAppRpcMessage(event.data);
+      const parsed = parseMcpAppRpcMessage(event.data, { expectedChannelToken: channelToken });
       if (!parsed) return;
 
       switch (parsed.kind) {
         case 'initialize': {
           const currentTheme = readHostTheme();
           const styleVars = buildMcpAppStyleVariables(currentTheme.vars, currentTheme.appearance);
+          lastSentThemeKeyRef.current = JSON.stringify({
+            appearance: currentTheme.appearance,
+            vars: styleVars,
+          });
           postToApp(
             buildMcpAppInitializeResponse(parsed.id, {
               theme: currentTheme.appearance,
               styles: styleVars,
-              displayMode: expanded ? 'fullscreen' : 'inline',
-              containerDimensions: {
-                width: holderRef.current?.clientWidth || undefined,
-                maxHeight: expanded ? window.innerHeight : MCP_APP_MAX_HEIGHT,
-              },
+              displayMode: displayModeRef.current,
+              containerDimensions: computeContainerDimensions(displayModeRef.current),
             })
           );
           initializedRef.current = true;
@@ -421,6 +742,25 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         case 'internal-auto-resize': {
           if (!explicitSizeRef.current) {
             setHeight(clampMcpAppHeight(parsed.height));
+          }
+          break;
+        }
+        case 'request-display-mode': {
+          setDisplayModeSafe(parsed.mode);
+          if (parsed.id !== undefined) {
+            postToApp(buildMcpAppRpcResult(parsed.id, { mode: parsed.mode }));
+          }
+          break;
+        }
+        case 'invalid-display-mode': {
+          if (parsed.id !== undefined) {
+            postToApp(
+              buildMcpAppRpcError(
+                parsed.id,
+                -32602,
+                'Display mode must be one of "inline", "pip", or "fullscreen".'
+              )
+            );
           }
           break;
         }
@@ -464,10 +804,14 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
           }
           break;
         }
-        case 'forbidden-tool-call': {
+        case 'tool-call': {
+          void handleAppToolCall(parsed.id, parsed.name, parsed.arguments);
+          break;
+        }
+        case 'invalid-tool-call': {
           if (parsed.id !== undefined) {
             postToApp(
-              buildMcpAppRpcError(parsed.id, -32601, 'Direct tool execution from MCP Apps is disabled for security.')
+              buildMcpAppRpcError(parsed.id, -32602, 'tools/call requires a valid tool name and JSON object arguments.')
             );
           }
           break;
@@ -481,7 +825,7 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
           break;
         }
         case 'internal-escape': {
-          if (expanded) setExpanded(false);
+          if (displayModeRef.current !== 'inline') setDisplayMode('inline');
           break;
         }
       }
@@ -489,7 +833,17 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [srcDoc, navigatedAway, expanded, postToApp, flushToolDataToApp, recordError]);
+  }, [
+    frameReady,
+    navigatedAway,
+    channelToken,
+    postToApp,
+    flushToolDataToApp,
+    recordError,
+    computeContainerDimensions,
+    setDisplayModeSafe,
+    handleAppToolCall,
+  ]);
 
   const handleFrameLoad = useCallback(() => {
     loadsRef.current += 1;
@@ -580,6 +934,76 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     setPendingMessage(null);
   }, [confirmingMessage, postToApp]);
 
+  const handleApproveToolCall = useCallback(
+    async (scope: 'once' | 'card') => {
+      const active = pendingToolCallRef.current;
+      const handle = mcpApp.resourceHandle;
+      const caller = window.orion?.callMcpAppTool;
+      if (!active || confirmingToolCall) return;
+      if (!handle || !caller) {
+        postToApp(buildMcpAppRpcError(active.id, -32601, 'MCP App tool execution is unavailable.'));
+        pendingToolCallRef.current = null;
+        setPendingToolCall(null);
+        return;
+      }
+      setConfirmingToolCall(true);
+      const epoch = frameEpochRef.current;
+      try {
+        const outcome = await caller({
+          resourceHandle: handle,
+          toolName: active.toolName,
+          arguments: active.arguments,
+          approvalToken: active.approvalToken,
+          approvalScope: scope,
+        });
+        if (frameEpochRef.current !== epoch) return;
+        if (outcome && outcome.ok) {
+          postToApp(buildMcpAppRpcResult(active.id, outcome.result));
+        } else {
+          postToApp(
+            buildMcpAppRpcError(
+              active.id,
+              (outcome && !outcome.ok && outcome.code) || -32000,
+              (outcome && !outcome.ok && outcome.error) || 'Tool call failed.'
+            )
+          );
+        }
+      } catch (error) {
+        if (frameEpochRef.current !== epoch) return;
+        postToApp(
+          buildMcpAppRpcError(
+            active.id,
+            -32000,
+            error instanceof Error ? error.message : 'Tool call failed.'
+          )
+        );
+      } finally {
+        pendingToolCallRef.current = null;
+        setPendingToolCall(null);
+        setConfirmingToolCall(false);
+      }
+    },
+    [confirmingToolCall, mcpApp.resourceHandle, postToApp]
+  );
+
+  const handleDenyToolCall = useCallback(() => {
+    const active = pendingToolCallRef.current;
+    if (confirmingToolCall) return;
+    if (active) {
+      if (mcpApp.resourceHandle) {
+        void window.orion
+          ?.revokeMcpAppToolApproval?.({
+            resourceHandle: mcpApp.resourceHandle,
+            approvalToken: active.approvalToken,
+          })
+          .catch(() => {});
+      }
+      postToApp(buildMcpAppRpcError(active.id, -32001, 'User denied tool execution.'));
+    }
+    pendingToolCallRef.current = null;
+    setPendingToolCall(null);
+  }, [confirmingToolCall, mcpApp.resourceHandle, postToApp]);
+
   const title = resource?.title || mcpApp.title || humanToolLabel(mcpApp.toolName);
   const fallbackInput = useMemo(
     () => formatFallbackInput(rawInput, mcpApp.toolInput),
@@ -589,26 +1013,35 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
     () => formatFallbackOutput(rawOutput, mcpApp.toolResult),
     [rawOutput, mcpApp.toolResult]
   );
-  const isBodyHidden = collapsed && !expanded;
+  const isFullscreen = displayMode === 'fullscreen';
+  const isPip = displayMode === 'pip';
+  const isExpandedView = isFullscreen || isPip;
+  const isBodyHidden = collapsed && !isExpandedView;
 
   const header = (
     <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5">
       <button
         type="button"
-        onClick={() => (expanded ? setExpanded(false) : setCollapsed((v) => !v))}
+        onClick={() => (isExpandedView ? setDisplayMode('inline') : setCollapsed((v) => !v))}
         className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         aria-expanded={!isBodyHidden}
-        title={isBodyHidden ? 'Expand MCP App' : 'Collapse MCP App'}
+        title={
+          isExpandedView
+            ? 'Return inline'
+            : isBodyHidden
+              ? 'Expand MCP App'
+              : 'Collapse MCP App'
+        }
         data-testid="mcp-app-collapse-toggle"
       >
-        {!expanded && (
+        {!isExpandedView && (
           <span className="shrink-0 text-[var(--text-muted)]">
             {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
           </span>
         )}
         <AppWindow size={13} className="shrink-0 text-[var(--accent)]" />
         <span
-          id={expanded ? headingId : undefined}
+          id={isFullscreen ? headingId : undefined}
           className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-primary)]"
         >
           {title}
@@ -616,6 +1049,11 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         <span className="shrink-0 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-px font-mono text-[10.5px] text-[var(--text-secondary)]">
           {mcpApp.serverName}
         </span>
+        {isPip && (
+          <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-base)] px-1.5 py-px text-[10px] text-[var(--text-muted)]">
+            Side panel
+          </span>
+        )}
         {status === 'running' && (
           <span className="shrink-0 text-[11px] text-[var(--text-muted)]">Running…</span>
         )}
@@ -627,38 +1065,85 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         <IconBtn label="Reload MCP App" onClick={handleReload}>
           <RotateCw size={12} />
         </IconBtn>
-        {expanded ? (
-          <IconBtn label="Exit fullscreen" onClick={() => setExpanded(false)} buttonRef={closeRef}>
-            <X size={14} />
+        {!isPip && (
+          <IconBtn
+            label={isFullscreen ? 'Dock to side panel' : 'Open in side panel'}
+            onClick={() => setDisplayModeSafe('pip')}
+            testId="mcp-app-pip-btn"
+          >
+            <PanelRightOpen size={12} />
           </IconBtn>
-        ) : (
-          <IconBtn label="Fullscreen" onClick={() => { setCollapsed(false); setExpanded(true); }}>
+        )}
+        {!isFullscreen && (
+          <IconBtn
+            label="Fullscreen"
+            onClick={() => setDisplayModeSafe('fullscreen')}
+            testId="mcp-app-fullscreen-btn"
+          >
             <Maximize2 size={12} />
+          </IconBtn>
+        )}
+        {isExpandedView && (
+          <IconBtn
+            label={isFullscreen ? 'Exit fullscreen' : 'Return inline'}
+            onClick={() => setDisplayMode('inline')}
+            buttonRef={isFullscreen ? closeRef : undefined}
+            testId="mcp-app-inline-btn"
+          >
+            {isFullscreen ? <X size={14} /> : <Minimize2 size={12} />}
           </IconBtn>
         )}
       </div>
     </div>
   );
 
+  const dialogClassName = isFullscreen
+    ? 'fixed inset-0 m-0 flex h-screen max-h-none w-screen max-w-none flex-col overflow-hidden border-0 bg-[var(--bg-base)] text-inherit backdrop:bg-black/70'
+    : isPip
+      ? 'fixed right-4 top-14 bottom-4 z-40 m-0 flex w-[min(460px,calc(100vw-2rem))] max-h-none max-w-none flex-col overflow-hidden rounded-[var(--radius-xl)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-inherit shadow-2xl'
+      : 'm-0 block h-auto max-h-none w-full max-w-none overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-inherit';
+
   return (
-    <div className="mcp-app-visual my-2" data-testid="mcp-app-visual" data-resource-uri={mcpApp.resourceUri}>
+    <div
+      className="mcp-app-visual my-2"
+      data-testid="mcp-app-visual"
+      data-resource-uri={mcpApp.resourceUri}
+      data-display-mode={displayMode}
+    >
+      {isPip ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-dashed border-[var(--border-default)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+          data-testid="mcp-app-pip-placeholder"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <AppWindow size={13} className="shrink-0 text-[var(--accent)]" />
+            <span className="truncate font-medium text-[var(--text-primary)]">{title}</span>
+            <span className="shrink-0 text-[var(--text-muted)]">is open in the side panel</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setDisplayMode('inline')}
+            className="shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] transition hover:bg-white/10"
+          >
+            Return inline
+          </button>
+        </div>
+      ) : null}
+
       <dialog
+        key="mcp-app-dialog"
         ref={dialogRef}
-        role={expanded ? undefined : 'group'}
-        aria-modal={expanded ? true : undefined}
-        aria-label={expanded ? undefined : `${title} (${mcpApp.serverName})`}
-        aria-labelledby={expanded ? headingId : undefined}
+        role={isFullscreen ? undefined : 'group'}
+        aria-modal={isFullscreen ? true : undefined}
+        aria-label={isFullscreen ? undefined : `${title} (${mcpApp.serverName})`}
+        aria-labelledby={isFullscreen ? headingId : undefined}
         onClose={(event) => {
-          if (expanded && !event.currentTarget.open) setExpanded(false);
+          if (isFullscreen && !event.currentTarget.open) setDisplayMode('inline');
         }}
         onKeyDown={(event) => {
-          if (expanded && event.key === 'Escape') event.stopPropagation();
+          if (isFullscreen && event.key === 'Escape') event.stopPropagation();
         }}
-        className={
-          expanded
-            ? 'fixed inset-0 m-0 flex h-screen max-h-none w-screen max-w-none flex-col overflow-hidden border-0 bg-[var(--bg-base)] text-inherit backdrop:bg-black/70'
-            : 'm-0 block h-auto max-h-none w-full max-w-none overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-0 text-inherit'
-        }
+        className={dialogClassName}
       >
         {header}
 
@@ -670,14 +1155,14 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
           className={
             isBodyHidden
               ? 'hidden'
-              : expanded
+              : isExpandedView
                 ? 'relative min-h-0 w-full flex-1 overflow-hidden'
                 : 'relative w-full overflow-hidden'
           }
-          style={!expanded && !isBodyHidden && !loadError && !loading ? { height } : undefined}
+          style={!isExpandedView && !isBodyHidden && !loadError && !loading && !preparingFrame ? { height } : undefined}
           data-testid="mcp-app-body"
         >
-          {loading ? (
+          {loading || preparingFrame ? (
             <div
               className="flex h-[140px] flex-col items-center justify-center gap-2 px-4 text-[12px] text-[var(--text-muted)]"
               data-testid="mcp-app-loading"
@@ -713,9 +1198,24 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
             <div role="note" className="grid h-full min-h-[100px] w-full place-items-center p-4 text-center text-[12px] text-[var(--text-muted)]">
               This MCP App tried to navigate away and was stopped. Use Reload to run it again.
             </div>
+          ) : isolatedFrame?.frameUrl ? (
+            <iframe
+              key={`${reloadNonce}:${mcpApp.resourceUri}:isolated:${isolatedFrame.viewToken}`}
+              ref={attachFrameRef}
+              title={`${title} (${mcpApp.serverName})`}
+              src={isolatedFrame.frameUrl}
+              sandbox={MCP_APP_SANDBOX}
+              allow=""
+              referrerPolicy="no-referrer"
+              onLoad={handleFrameLoad}
+              className="block h-full w-full border-0 bg-transparent"
+              style={{ colorScheme: hostAppearance }}
+              data-testid="mcp-app-frame"
+              data-frame-mode="isolated"
+            />
           ) : srcDoc ? (
             <iframe
-              key={`${reloadNonce}:${mcpApp.resourceUri}`}
+              key={`${reloadNonce}:${mcpApp.resourceUri}:srcdoc`}
               ref={attachFrameRef}
               title={`${title} (${mcpApp.serverName})`}
               srcDoc={srcDoc}
@@ -724,8 +1224,9 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
               referrerPolicy="no-referrer"
               onLoad={handleFrameLoad}
               className="block h-full w-full border-0 bg-transparent"
-              style={{ colorScheme: hostTheme.appearance }}
+              style={{ colorScheme: hostAppearance }}
               data-testid="mcp-app-frame"
+              data-frame-mode="srcdoc"
             />
           ) : null}
         </div>
@@ -747,6 +1248,76 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
             >
               View raw output
             </button>
+          </div>
+        )}
+
+        {pendingToolCall && (
+          <div
+            role="alert"
+            className="flex shrink-0 flex-col gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-[12px] text-[var(--text-secondary)]"
+            data-testid="mcp-app-tool-prompt"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {pendingToolCall.annotations?.destructiveHint ? (
+                  <ShieldAlert size={14} className="shrink-0 text-[var(--danger)]" />
+                ) : (
+                  <Wrench size={13} className="shrink-0 text-[var(--accent)]" />
+                )}
+                <span className="font-medium text-[var(--text-primary)]">
+                  Allow MCP App to run tool?
+                </span>
+                <span className="rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-px font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  {pendingToolCall.serverName}
+                </span>
+                <code className="rounded bg-[var(--bg-base)] px-1.5 py-px font-mono text-[11px] text-[var(--text-primary)]">
+                  {pendingToolCall.toolName}
+                </code>
+                {pendingToolCall.annotations?.destructiveHint && (
+                  <span className="rounded-full border border-[var(--danger)]/40 bg-[var(--danger)]/15 px-1.5 py-px text-[10px] font-medium text-[var(--danger)]">
+                    Destructive
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  disabled={confirmingToolCall}
+                  onClick={() => void handleApproveToolCall('once')}
+                  data-testid="mcp-app-tool-allow-once"
+                  className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+                >
+                  {confirmingToolCall ? 'Running…' : 'Allow Once'}
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingToolCall}
+                  onClick={() => void handleApproveToolCall('card')}
+                  data-testid="mcp-app-tool-allow-card"
+                  className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] transition hover:bg-white/10 disabled:opacity-50"
+                >
+                  Allow for This App Card
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingToolCall}
+                  onClick={handleDenyToolCall}
+                  data-testid="mcp-app-tool-deny"
+                  className="rounded-md border border-[var(--border-subtle)] bg-transparent px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:bg-white/10 hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  Deny
+                </button>
+              </div>
+            </div>
+            {pendingToolCall.description && (
+              <p className="text-[11.5px] text-[var(--text-muted)]">{pendingToolCall.description}</p>
+            )}
+            <pre
+              className="max-h-[140px] overflow-auto whitespace-pre-wrap break-words rounded border border-[var(--border-subtle)] bg-[var(--bg-base)] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]"
+              data-testid="mcp-app-tool-args"
+            >
+              {formatJsonPreview(pendingToolCall.arguments)}
+            </pre>
           </div>
         )}
 

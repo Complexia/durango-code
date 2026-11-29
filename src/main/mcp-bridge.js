@@ -205,6 +205,26 @@ export const readMcpResourceFromBridgeSession = async (bridgeToken, serverName, 
   return await session.onDemandMcps.readResource(serverName, resourceUri, options);
 };
 
+export const listMcpToolsFromBridgeSession = async (bridgeToken, serverName, options = {}) => {
+  if (typeof bridgeToken !== 'string' || !bridgeToken || typeof serverName !== 'string' || !serverName.trim()) {
+    return null;
+  }
+  const session = mcpBridgeSessions.get(bridgeToken);
+  if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
+  if (typeof session.onDemandMcps.listToolsForApp !== 'function') return null;
+  return await session.onDemandMcps.listToolsForApp(serverName, options);
+};
+
+export const callMcpToolFromBridgeSession = async (bridgeToken, serverName, toolName, toolArgs, options = {}) => {
+  if (typeof bridgeToken !== 'string' || !bridgeToken || typeof serverName !== 'string' || !serverName.trim()) {
+    return null;
+  }
+  const session = mcpBridgeSessions.get(bridgeToken);
+  if (!session || session.released || !session.onDemandMcps?.has?.(serverName)) return null;
+  if (typeof session.onDemandMcps.callToolForApp !== 'function') return null;
+  return await session.onDemandMcps.callToolForApp(serverName, toolName, toolArgs, options);
+};
+
 let mcpBridgeInstanceIdCache = null;
 // The single-instance lock already prevents two processes from sharing one
 // profile. Hashing userData keeps dev and packaged profiles distinct while
@@ -338,6 +358,9 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
             projectPath: session.projectPath,
             bridgeToken: session.token,
             attachedServerIds: session.attachedServerIds,
+            inlineHtml: safeMcpApp.inlineHtml ?? null,
+            inlineCsp: safeMcpApp.csp ?? null,
+            inlineMimeType: safeMcpApp.mimeType ?? null,
           });
           const boundMcpApp = resourceHandle ? { ...safeMcpApp, resourceHandle } : safeMcpApp;
           const safeText = redactCall(text);
