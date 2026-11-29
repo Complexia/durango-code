@@ -16,10 +16,12 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/api/v1/connectors') {
     listCalls += 1;
     assert.equal(req.headers.authorization, 'Bearer dgo_test');
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(listResponse.status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(listResponse.body));
     }, listDelayMs);
+    timer.unref?.();
     return;
   }
   res.writeHead(404).end();
@@ -48,6 +50,7 @@ const connectors = createAccountConnectors({
   isSignedIn: async () => Boolean(session.value),
   reservedNames: new Set(['orion']),
   now: () => clock,
+  runWaitMs: 80,
 });
 
 const reset = () => {
@@ -114,10 +117,10 @@ listResponse = {
 {
   reset();
   listResponse = { status: 200, body: { connectors: [] } };
-  listDelayMs = 4_500;
+  listDelayMs = 300;
   const started = Date.now();
   assert.deepEqual(await connectors.forRun(), []);
-  assert.ok(Date.now() - started < 4_400, 'forRun waited for the slow listing');
+  assert.ok(Date.now() - started < 260, 'forRun waited for the slow listing');
 }
 
 // A listing that was in flight when the account changed is never handed out.
@@ -127,9 +130,9 @@ listResponse = {
     status: 200,
     body: { connectors: [{ id: 'cn_1', kind: 'notion', name: 'Notion', serverName: 'durango-notion', url: `${base}/api/v1/connectors/cn_1/mcp` }] },
   };
-  listDelayMs = 300;
+  listDelayMs = 100;
   const before = connectors.forRun();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 25));
   connectors.clear();
   listResponse = { status: 200, body: { connectors: [] } };
   listDelayMs = 0;
@@ -148,6 +151,6 @@ listResponse = {
   assert.equal(listCalls, 0);
 }
 
-await new Promise((resolve) => setTimeout(resolve, 600));
+server.closeAllConnections?.();
 server.close();
 console.log('account connectors: ok');

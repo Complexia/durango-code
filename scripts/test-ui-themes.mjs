@@ -39,6 +39,7 @@ import {
   runThemeTool,
   setThemeToolsClient,
   setThemeToolsMetrics,
+  setThemeToolsWait,
   themeMcpToolDefinitions,
 } from '../src/main/theme-tools.js';
 import { ORION_THEME_TOOL_NAMES, isPreapprovedOrionTool, orionThemeToolNamesForAccessMode } from '../src/main/thread-reader-routing.js';
@@ -205,6 +206,12 @@ await test('built-in themes are valid and keep every field', () => {
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-themes-'));
 const broadcasts = [];
 store.configureThemeStore({ dir, send: (snapshot) => broadcasts.push(snapshot) });
+const recordedWaits = [];
+setThemeToolsWait(async (ms, signal) => {
+  recordedWaits.push(ms);
+  if (signal?.aborted) return;
+  await new Promise((resolve) => setImmediate(resolve));
+});
 
 const events = [];
 const sent = [];
@@ -353,9 +360,11 @@ await test('generate_theme_media: video polls until done', async () => {
     videoGeneration: async () => (++polls < 2 ? { status: 'running', videoUrls: [] } : { status: 'completed', videoUrls: ['https://durango.sh/api/v1/videos/v1'], creditsUsed: 30 }),
     downloadGeneratedMedia: async () => ({ data: Buffer.from([0, 0, 0, 24]), mimeType: 'video/mp4' }),
   });
-  // Poll interval is real time; keep the test fast by aborting nothing and waiting.
+  const waitsBefore = recordedWaits.length;
   const result = await runThemeTool('generate_theme_media', { prompt: 'rain', kind: 'video' }, context('thread-e'));
   assert.equal(result.ok, true, result.text);
+  assert.equal(polls, 2, 'polled twice until completed');
+  assert.deepEqual(recordedWaits.slice(waitsBefore), [5000, 5000, 1400], 'waits with production poll and settle delays');
   const theme = await store.workingThemeFor('thread-e');
   assert.equal(theme.backdrop.type, 'video');
   assert.match(theme.backdrop.asset, /\.mp4$/);
@@ -466,9 +475,11 @@ await test('manage_app_themes measure reports CPU per process', async () => {
       { pid: 3, type: 'Tab', name: '', cpu: 9, memoryKb: 100_000 },
     ];
   });
+  const waitsBefore = recordedWaits.length;
   const result = await runThemeTool('manage_app_themes', { action: 'measure', seconds: 2 }, context('thread-m'));
   assert.equal(result.ok, true, result.text);
   assert.equal(calls, 2, 'one call resets the counters, one reads them');
+  assert.deepEqual(recordedWaits.slice(waitsBefore), [2000], 'waits the requested sample duration');
   assert.match(result.text, /22\.8% of one CPU core over 2s/);
   assert.match(result.text, /GPU pid 2: 12\.3%/);
   assert.match(result.text, /window focused/);
@@ -489,7 +500,7 @@ await test('performance notes flag per-frame costs and stay quiet for a light th
   assert.match(notes, /canvas gradients/);
   assert.match(notes, /shadowBlur/);
   assert.match(notes, /document\.hidden/);
-  assert.match(notes, /not focused/);
+  assert.doesNotMatch(notes, /not focused/);
   assert.match(notes, /reducedMotion/);
   assert.match(notes, /devicePixelRatio is not capped/);
   assert.match(notes, /css animates/);
@@ -925,6 +936,29 @@ await test('a paused scene freezes: animation frames held, CSS paused, videos pa
   const docListeners = {};
   const video = { paused: false, pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); } };
   const parent = { postMessage() {} };
+  let clock = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, at: clock + Number(ms || 0) });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    timers.delete(id);
+  };
+  const advance = (ms) => {
+    clock += ms;
+    for (;;) {
+      let due = null;
+      for (const [id, entry] of timers) {
+        if (entry.at <= clock && (!due || entry.at < due.entry.at)) due = { id, entry };
+      }
+      if (!due) break;
+      timers.delete(due.id);
+      due.entry.fn();
+    }
+  };
   const sandbox = {
     requestAnimationFrame: (fn) => { frames.push(fn); return frames.length; },
     cancelAnimationFrame: (id) => { nativeCancels.push(id); },
@@ -934,8 +968,8 @@ await test('a paused scene freezes: animation frames held, CSS paused, videos pa
       querySelectorAll: (selector) => (selector.split(',').includes('video') ? [video] : []),
       addEventListener: (type, fn) => { (docListeners[type] ??= []).push(fn); },
     },
-    setTimeout,
-    clearTimeout,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
     Map,
     Array,
     Promise,
@@ -955,7 +989,9 @@ await test('a paused scene freezes: animation frames held, CSS paused, videos pa
   assert.equal(sandbox.durango.state.paused, true);
   sandbox.window.requestAnimationFrame(tick);
   assert.equal(frames.length, 2, 'for a second, so a still frame can draw');
-  await new Promise((resolve) => setTimeout(resolve, 1100));
+  advance(999);
+  assert.equal(classes.has('durango-paused'), false, 'waits the full second before freezing');
+  advance(1);
   assert.ok(classes.has('durango-paused'), 'CSS animations pause');
   assert.equal(video.paused, true, 'a playing video pauses');
   const held = sandbox.window.requestAnimationFrame(tick);
@@ -984,9 +1020,11 @@ await test('a paused scene freezes: animation frames held, CSS paused, videos pa
   frames[3](0);
   send({ paused: true });
   send({ paused: false });
-  await new Promise((resolve) => setTimeout(resolve, 1100));
+  advance(1100);
   assert.equal(classes.has('durango-paused'), false, 'unpausing within the second cancels the freeze');
 });
+
+setThemeToolsWait(null);
 
 await fs.rm(dir, { recursive: true, force: true });
 console.log(`ui themes: ${passed} checks passed`);

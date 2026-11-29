@@ -132,19 +132,39 @@ if (role) {
   // The host announces a local route only once a test turns it on ('lan-on').
   let hostLanAddresses = [];
   const uploadProgress = [];
+  const uploadProgressWaiters = new Set();
+  const waitForUploadProgress = (predicate, timeoutMs = 20_000) => {
+    const existing = uploadProgress.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        uploadProgressWaiters.delete(check);
+        resolve(null);
+      }, timeoutMs);
+      const check = (event) => {
+        if (!predicate(event)) return;
+        clearTimeout(timer);
+        uploadProgressWaiters.delete(check);
+        resolve(event);
+      };
+      uploadProgressWaiters.add(check);
+    });
+  };
   const heldChunks = new Set();
   await engine.initRemoteControl({
     lanAddresses: () => hostLanAddresses,
     allowLoopbackLan: true,
     // A file a refused command named waits for a retry this long.
-    unclaimedUploadTtlMs: 1500,
+    unclaimedUploadTtlMs: 250,
+    relayReconnectBaseMs: 30,
+    relayReconnectMaxMs: 60,
     freeDiskBytes: async () => 700 * 1024 * 1024,
-    // Chunks past 8 MiB are held 3 s the first time they arrive, so an upload
-    // can be interrupted halfway (its resend waits for that first write).
+    // Hold the first window past 8 MiB briefly the first time each chunk arrives,
+    // so an upload can be interrupted halfway (its resend waits for that first write).
     beforeUploadChunk: (offset) => {
-      if (offset < 8 * 1024 * 1024 || heldChunks.has(offset)) return undefined;
+      if (offset < 8 * 1024 * 1024 || offset >= 16 * 1024 * 1024 || heldChunks.has(offset)) return undefined;
       heldChunks.add(offset);
-      return new Promise((resolve) => setTimeout(resolve, 3000));
+      return new Promise((resolve) => setTimeout(resolve, 400));
     },
     readSession: async () => activeSession(),
     readStoreState: async () => ({
@@ -156,7 +176,10 @@ if (role) {
       entries: fixtureThreads.map((thread) => ({ id: thread.id, hash: `v-${thread.id}`, shell: thread, summary: null })),
     }),
     broadcast: (channel, payload) => {
-      if (channel === 'remote:uploadProgress') uploadProgress.push(payload);
+      if (channel === 'remote:uploadProgress') {
+        uploadProgress.push(payload);
+        for (const waiter of [...uploadProgressWaiters]) waiter(payload);
+      }
       return 1;
     },
     dispatchRendererCommand: (payload) => {
@@ -217,7 +240,7 @@ if (role) {
       machineId: crypto.randomUUID(),
       code: 'ABCD-EFGH-JKMN-PQRS',
     });
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     engine.shutdownRemoteControl();
     send({ kind: 'directMode', state, pairing, byMachineId, relayCalls });
     process.exit(0);
@@ -480,15 +503,11 @@ if (role) {
             const attachment = { id: 'big', name: 'screen-recording.mov', path: bigPath, mimeType: 'video/quicktime', size: bigBytes.length };
             uploadProgress.length = 0;
             lanResults.prepared = await engine.prepareRemoteAttachmentUpload({ machineId: hostMachineId, attachment });
-            const halfway = Date.now() + 20_000;
-            const interrupted = () =>
-              uploadProgress.find(
-                (event) => event.path === bigPath && event.state === 'uploading' && event.sent >= 8 * 1024 * 1024
-              );
-            while (!interrupted() && Date.now() < halfway) {
-              await new Promise((resolve) => setTimeout(resolve, 10));
-            }
-            lanResults.interruptedAt = interrupted()?.sent ?? null;
+            const interruptedEvent = await waitForUploadProgress(
+              (event) => event.path === bigPath && event.state === 'uploading' && event.sent >= 8 * 1024 * 1024,
+              20_000
+            );
+            lanResults.interruptedAt = interruptedEvent?.sent ?? null;
             lanResults.bigSize = bigBytes.length;
             const beforeDrop = uploadProgress.length;
             engine.disconnectRemoteMachine({ machineId: hostMachineId });
@@ -514,11 +533,11 @@ if (role) {
             fs.writeFileSync(notePath, 'remember the intro shot');
             const note = { id: 'note', name: 'notes.txt', path: notePath, mimeType: 'text/plain', size: 23 };
             await engine.prepareRemoteAttachmentUpload({ machineId: hostMachineId, attachment: note });
-            const noteDeadline = Date.now() + 10_000;
-            while (!uploadProgress.some((event) => event.path === notePath && event.state === 'done') && Date.now() < noteDeadline) {
-              await new Promise((resolve) => setTimeout(resolve, 10));
-            }
-            await new Promise((resolve) => setTimeout(resolve, 2500));
+            await waitForUploadProgress(
+              (event) => event.path === notePath && event.state === 'done',
+              10_000
+            );
+            await new Promise((resolve) => setTimeout(resolve, 450));
             lanResults.expiredTurn = await engine.runRemoteTurn({
               machineId: hostMachineId,
               projectId: 'p1',
@@ -1135,22 +1154,22 @@ if (role) {
 
   {
     const cancelled = spawnRole('relay-api-cancel');
-    const result = await cancelled.waitFor('relayApiCancelled');
-    assert.equal(result.connectionResult.ok, false);
-    assert.match(result.connectionResult.error, /cancel|off|disabled/i);
-    assert.equal(result.pairingResult.ok, false);
-    assert.match(result.pairingResult.error, /cancel|off|disabled/i);
-    assert.equal(result.relayCalls.ticket, 2);
-    console.log('ok  disabling remote control aborts stalled relay API requests');
-  }
-
-  {
     const reregistered = spawnRole('relay-reregister', {
       ORION_RELAY_TEST_PORT: String(basePort + 2),
     });
-    const result = await reregistered.waitFor('relayReregistered');
-    assert.equal(result.relayCalls.register, 2);
-    assert.deepEqual(result.relayCalls.registeredUsers, ['user_test_1', 'user_test_1']);
+    const [cancelResult, reregisterResult] = await Promise.all([
+      cancelled.waitFor('relayApiCancelled'),
+      reregistered.waitFor('relayReregistered'),
+    ]);
+    assert.equal(cancelResult.connectionResult.ok, false);
+    assert.match(cancelResult.connectionResult.error, /cancel|off|disabled/i);
+    assert.equal(cancelResult.pairingResult.ok, false);
+    assert.match(cancelResult.pairingResult.error, /cancel|off|disabled/i);
+    assert.equal(cancelResult.relayCalls.ticket, 2);
+    console.log('ok  disabling remote control aborts stalled relay API requests');
+
+    assert.equal(reregisterResult.relayCalls.register, 2);
+    assert.deepEqual(reregisterResult.relayCalls.registeredUsers, ['user_test_1', 'user_test_1']);
     console.log('ok  signing back in re-registers relay presence for the account');
   }
 

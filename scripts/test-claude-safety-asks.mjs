@@ -150,17 +150,34 @@ const settingsHook = (root) => {
 };
 
 let safetyAsksSeen = 0;
+const runConcurrent = async (limit, tasks) => {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+      while (next < tasks.length) {
+        const index = next++;
+        await tasks[index]();
+      }
+    })
+  );
+};
+
+const safetyCounts = new Map();
+const tasks = [];
 for (const binary of runtimes) {
   const name = binary ? path.basename(binary) : 'bundled runtime';
-  // A safety-check ask: approved under Full access, and only there.
-  const safety = await asksFor({ binary, command: UNCLEAR_SHELL });
-  for (const call of safety) {
-    assert.equal(call.toolName, 'Bash', name);
-    assert.equal(claudeSafetyCheckAsk(call.toolName, call.options), true, `${name}: an unrecognized safety ask: ${call.options.decisionReason}`);
-    assert.equal(fullAccessApproves('full-access', call.toolName, call.options), true, name);
-    assert.equal(fullAccessApproves('workspace-write', call.toolName, call.options), false, name);
-    safetyAsksSeen += 1;
-  }
+  tasks.push(async () => {
+    // A safety-check ask: approved under Full access, and only there.
+    const safety = await asksFor({ binary, command: UNCLEAR_SHELL });
+    safetyCounts.set(name, safety.length);
+    for (const call of safety) {
+      assert.equal(call.toolName, 'Bash', name);
+      assert.equal(claudeSafetyCheckAsk(call.toolName, call.options), true, `${name}: an unrecognized safety ask: ${call.options.decisionReason}`);
+      assert.equal(fullAccessApproves('full-access', call.toolName, call.options), true, name);
+      assert.equal(fullAccessApproves('workspace-write', call.toolName, call.options), false, name);
+      safetyAsksSeen += 1;
+    }
+  });
   // A plain ask rule (permissions.ask: ["Bash"]): reaches canUseTool with no
   // reason and no matchedAskRule. Still the person's.
   for (const [label, settings, command] of [
@@ -168,23 +185,31 @@ for (const binary of runtimes) {
     ['prefix ask rule', { permissions: { ask: ['Bash(echo:*)'] } }, 'echo hello'],
     ['ask rule on an unclear command', { permissions: { ask: ['Bash'] } }, UNCLEAR_SHELL],
   ]) {
-    const calls = await asksFor({ binary, command, settings });
-    assert.ok(calls.length > 0, `${name}: the ${label} should ask`);
-    for (const call of calls) assert.equal(fullAccessApproves('full-access', call.toolName, call.options), false, `${name}: ${label} must stay with the person`);
+    tasks.push(async () => {
+      const calls = await asksFor({ binary, command, settings });
+      assert.ok(calls.length > 0, `${name}: the ${label} should ask`);
+      for (const call of calls) assert.equal(fullAccessApproves('full-access', call.toolName, call.options), false, `${name}: ${label} must stay with the person`);
+    });
   }
   // A PreToolUse hook asking for confirmation (SDK hook and settings command hook).
   for (const [label, options] of [
     ['SDK hook', { hooks: askHook }],
     ['settings hook', { settings: settingsHook }],
   ]) {
-    const calls = await asksFor({ binary, command: 'echo hello', ...options });
-    assert.ok(calls.length > 0, `${name}: the ${label} should ask`);
-    for (const call of calls) {
-      assert.ok(call.options.decisionReason, `${name}: a ${label} ask carries its reason`);
-      assert.equal(fullAccessApproves('full-access', call.toolName, call.options), false, `${name}: ${label} must stay with the person`);
-    }
+    tasks.push(async () => {
+      const calls = await asksFor({ binary, command: 'echo hello', ...options });
+      assert.ok(calls.length > 0, `${name}: the ${label} should ask`);
+      for (const call of calls) {
+        assert.ok(call.options.decisionReason, `${name}: a ${label} ask carries its reason`);
+        assert.equal(fullAccessApproves('full-access', call.toolName, call.options), false, `${name}: ${label} must stay with the person`);
+      }
+    });
   }
-  console.log(`  ${name}: safety asks ${safety.length}, rule and hook asks kept`);
+}
+await runConcurrent(4, tasks);
+for (const binary of runtimes) {
+  const name = binary ? path.basename(binary) : 'bundled runtime';
+  console.log(`  ${name}: safety asks ${safetyCounts.get(name) ?? 0}, rule and hook asks kept`);
 }
 if (runtimes.length > 1) assert.ok(safetyAsksSeen > 0, 'no runtime sent the unclear-shell safety ask: update UNCLEAR_SHELL or the reason patterns');
 else console.log('  (no installed Claude Code runtime: only the bundled one was checked)');

@@ -25,8 +25,10 @@ for (const running of [true, false]) {
   const thread: any = { id: 'thread', messages: [{ id: 'agent', role: 'agent', content: 'Working', status: running ? 'running' : 'done' }], linkedTasks: [] };
   const tracked = new Map(running ? [['run', { threadId: 'thread', messageId: 'agent' }]] : []);
   let nextId = 0;
-  const record = new Function('pinThreadToBottom', 'flushChunkBuffers', 'runOutputMessages', 'useOrionStore', 'updateThreadMessage', 'updateThread', 'pushLinkedTaskStatus', 'addMessageToThread', `${recordCode}\nreturn recordSteeredMessage;`)(
+  const record = new Function('pinThreadToBottom', 'flushChunkBuffers', 'runOutputMessages', 'useOrionStore', 'loadedMessages', 'STEERED_RUN_CAPTION', 'updateThreadMessage', 'updateThread', 'pushLinkedTaskStatus', 'addMessageToThread', `${recordCode}\nreturn recordSteeredMessage;`)(
     () => {}, () => {}, { current: tracked }, { getState: () => ({ threads: [thread] }) },
+    (id: string) => (id === thread.id ? thread.messages : undefined),
+    'Steered',
     (_threadId: string, id: string, patch: object) => Object.assign(thread.messages.find((message: any) => message.id === id), patch),
     (_threadId: string, patch: object) => Object.assign(thread, patch), () => {},
     (_threadId: string, message: object) => {

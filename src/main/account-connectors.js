@@ -14,7 +14,13 @@ const CACHE_MS = 60_000;
 // How long a turn waits for a listing it has no cached copy of.
 const RUN_WAIT_MS = 4_000;
 
-export const createAccountConnectors = ({ getClient, isSignedIn, reservedNames = new Set(), now = Date.now }) => {
+export const createAccountConnectors = ({
+  getClient,
+  isSignedIn,
+  reservedNames = new Set(),
+  now = Date.now,
+  runWaitMs = RUN_WAIT_MS,
+}) => {
   let cached = null; // { at, value: { connectors, authorization } }
   let inflight = null;
   let generation = 0;
@@ -81,7 +87,7 @@ export const createAccountConnectors = ({ getClient, isSignedIn, reservedNames =
     async forRun({ taken = [] } = {}) {
       let value;
       try {
-        value = await current({ waitMs: RUN_WAIT_MS });
+        value = await current({ waitMs: runWaitMs });
       } catch (error) {
         console.warn('Durango connectors unavailable for this run:', error?.message ?? error);
         return [];

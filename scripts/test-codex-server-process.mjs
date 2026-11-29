@@ -44,11 +44,15 @@ const assertReaped = async (pids) => {
     'both the launcher and its SIGTERM-resistant native server must exit');
 };
 
+const TEST_FORCE_KILL_DELAY_MS = 100;
+
 // The production helper must preserve protocol stdio and strip the Electron
 // flag before executing provider launchers. A launcher exiting early must not
 // let its native child outlive Orion's ownership lease.
-for (const mode of ['shutdown', 'launcher-exit', 'owner-disconnect']) {
-  const child = spawnCodexServerProcess(process.execPath, ['-e', launcherSource]);
+await Promise.all(['shutdown', 'launcher-exit', 'owner-disconnect'].map(async (mode) => {
+  const child = spawnCodexServerProcess(process.execPath, ['-e', launcherSource], {
+    forceKillDelayMs: TEST_FORCE_KILL_DELAY_MS,
+  });
   const exited = once(child, 'exit');
   let pids;
   try {
@@ -63,7 +67,7 @@ for (const mode of ['shutdown', 'launcher-exit', 'owner-disconnect']) {
     await killAgentChild(child);
     if (pids && alive(pids.native)) process.kill(pids.native, 'SIGKILL');
   }
-}
+}));
 
 // Simulate Orion being killed, without running any app teardown handler.
 // Only the IPC ownership pipe can notify the supervisor in this case.
@@ -71,7 +75,9 @@ for (const mode of ['shutdown', 'launcher-exit', 'owner-disconnect']) {
   const moduleUrl = new URL('../src/main/codex-server-process.js', import.meta.url).href;
   const owner = spawn(process.execPath, ['--input-type=module', '-e', `
     import { spawnCodexServerProcess } from ${JSON.stringify(moduleUrl)};
-    const child = spawnCodexServerProcess(process.execPath, ['-e', ${JSON.stringify(launcherSource)}]);
+    const child = spawnCodexServerProcess(process.execPath, ['-e', ${JSON.stringify(launcherSource)}], {
+      forceKillDelayMs: ${TEST_FORCE_KILL_DELAY_MS},
+    });
     child.stdout.pipe(process.stdout);
     child.stderr.pipe(process.stderr);
     console.log(JSON.stringify({ supervisor: child.pid }));

@@ -354,7 +354,7 @@ export const setThemeToolsMetrics = (source) => {
 
 const fail = (text) => ({ ok: false, text });
 
-const wait = (ms, signal) =>
+const defaultWait = (ms, signal) =>
   new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     signal?.addEventListener(
@@ -366,6 +366,14 @@ const wait = (ms, signal) =>
       { once: true }
     );
   });
+
+let waitImpl = defaultWait;
+/** Tests can substitute a faster waiter without changing production delays. */
+export const setThemeToolsWait = (fn) => {
+  waitImpl = typeof fn === 'function' ? fn : defaultWait;
+};
+
+const wait = (ms, signal) => waitImpl(ms, signal);
 
 const SCREENSHOT_MAX_WIDTH = 1280;
 

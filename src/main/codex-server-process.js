@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 // so it works from the packaged main bundle without an unpacked helper file.
 const supervisorSource = String.raw`
 const { spawn } = require('node:child_process');
-const [command, args] = JSON.parse(process.argv[1]);
+const [command, args, forceKillDelayMs = 1500] = JSON.parse(process.argv[1]);
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(command, args, {
@@ -48,8 +48,8 @@ const stop = () => {
   signalGroup('SIGTERM');
   // Finish before killAgentChild's two-second escalation can kill the
   // supervisor itself. A launcher exiting does not mean its children exited.
-  forceTimer = setTimeout(() => signalGroup('SIGKILL'), 1500);
-  exitTimer = setTimeout(finish, 1750);
+  forceTimer = setTimeout(() => signalGroup('SIGKILL'), forceKillDelayMs);
+  exitTimer = setTimeout(finish, forceKillDelayMs + 250);
   pollTimer = setInterval(() => { if (!groupAlive()) finish(); }, 25);
   if (!groupAlive()) finish();
 };
@@ -68,8 +68,8 @@ child.on('exit', (code, signal) => {
 if (!process.connected) stop();
 `;
 
-export const spawnCodexServerProcess = (command, args, { cwd, env = process.env } = {}) =>
-  spawn(process.execPath, ['-e', supervisorSource, JSON.stringify([command, args])], {
+export const spawnCodexServerProcess = (command, args, { cwd, env = process.env, forceKillDelayMs = 1500 } = {}) =>
+  spawn(process.execPath, ['-e', supervisorSource, JSON.stringify([command, args, forceKillDelayMs])], {
     cwd,
     env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
     // An owner process-group kill must leave the supervisor alive long

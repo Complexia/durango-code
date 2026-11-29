@@ -808,6 +808,8 @@ const startRelayListener = () => {
       relayError = error ?? null;
       publishState();
     },
+    ...(Number.isFinite(deps?.relayReconnectBaseMs) ? { reconnectBaseMs: deps.relayReconnectBaseMs } : {}),
+    ...(Number.isFinite(deps?.relayReconnectMaxMs) ? { reconnectMaxMs: deps.relayReconnectMaxMs } : {}),
   });
   relayListener.start();
 };

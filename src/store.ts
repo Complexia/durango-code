@@ -1938,6 +1938,7 @@ const orionStorage: PersistStorage<unknown> = {
         storeSaveTimer = null;
         void flushOrionStoreSave();
       }, STORE_SAVE_DEBOUNCE_MS);
+      (storeSaveTimer as { unref?: () => void } | null)?.unref?.();
     }
   },
   removeItem: async (name) => {
@@ -4114,6 +4115,7 @@ const scheduleThreadsSave = () => {
     threadsSaveTimer = null;
     flushThreadsSave();
   }, THREADS_SAVE_MS);
+  (threadsSaveTimer as { unref?: () => void } | null)?.unref?.();
 };
 
 const shellForSave = (shell: Thread): Omit<Thread, 'summary'> => {
@@ -4504,6 +4506,7 @@ const scheduleTranscriptEviction = () => {
     transcriptEvictionTimer = null;
     evictTranscripts();
   }, TRANSCRIPT_EVICTION_DELAY_MS);
+  (transcriptEvictionTimer as { unref?: () => void } | null)?.unref?.();
 };
 
 // What is on screen loads (and counts as recently opened); threads that start

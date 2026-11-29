@@ -576,8 +576,8 @@ await test('config: an older Durango Source without the endpoint falls back to t
   other.watcher.accountChanged(true);
   other.enable();
   await waitFor(() => other.watcher.getState().status === 'error', 'error');
+  await waitFor(() => other.calls.sleeps.includes(90_000), 'backs off');
   assert.equal(other.calls.starts.length, 0);
-  assert.ok(other.calls.sleeps.includes(90_000), 'backs off');
   other.world.configError = null;
   await waitFor(() => other.calls.starts.length === 1, 'starts once Source answers');
 });

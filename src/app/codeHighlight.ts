@@ -208,6 +208,7 @@ const release = (client: Client) => {
     if (index !== -1) orphans.splice(index, 1);
     dispose(client);
   }, ORPHAN_TTL_MS);
+  (client.releaseTimer as { unref?: () => void } | null)?.unref?.();
   if (orphans.length > ORPHAN_LIMIT) {
     const oldest = orphans.shift();
     if (oldest) {

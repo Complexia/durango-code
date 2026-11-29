@@ -343,7 +343,7 @@ if (
   }
 
   if (role === 'account-expiry') {
-    const expiresAt = new Date(Date.now() + 700).toISOString();
+    const expiresAt = new Date(Date.now() + 200).toISOString();
     await engine.initRemoteControl({
       readSession: async () => ({ token: testSessionToken, user: { id: userId }, expiresAt }),
       readStoreState: async () => ({}),
@@ -359,8 +359,12 @@ if (
       port: Number(process.env.ORION_REMOTE_TEST_PORT),
     });
     const before = engine.getRemoteControlState();
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    const after = engine.getRemoteControlState();
+    const deadline = Date.now() + 3000;
+    let after = engine.getRemoteControlState();
+    while ((after.authenticated || after.host.listening) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      after = engine.getRemoteControlState();
+    }
     engine.shutdownRemoteControl();
     send({ kind: 'accountExpiry', before, after });
     process.exit(0);
@@ -1136,56 +1140,61 @@ if (
     // they are checked: they take a few seconds, which timing checks of other
     // runs would count.
     if (process.env.ORION_REMOTE_TEST_EXEC === '1') {
-    results.exec = await engine.execOnRemoteMachine({
-      machineId: results.pair.machine?.id,
-      command: 'printf "%s|%s" "$PWD" "$DURANGO_REMOTE_MACHINE"; echo oops >&2; exit 3',
-      cwd: os.tmpdir(),
-    });
-    results.execStdin = await engine.execOnRemoteMachine({
-      machineId: results.pair.machine?.id,
-      command: 'cat',
-      stdin: 'hello from the controller',
-    });
-    results.execTimeout = await engine.execOnRemoteMachine({
-      machineId: results.pair.machine?.id,
-      command: 'sleep 20',
-      timeoutMs: 1000,
-    });
-    results.execMissingProject = await engine.execOnRemoteMachine({
-      machineId: results.pair.machine?.id,
-      command: 'true',
-      projectId: 'no-such-project',
-    });
-    // Requests that arrive together (each awaiting its project lookup) still
-    // share the 16-command limit.
-    results.execBurst = await Promise.all(
-      Array.from({ length: 20 }, () =>
-        engine.execOnRemoteMachine({
-          machineId: results.pair.machine?.id,
-          command: 'sleep 1',
-          projectId: 'p1',
-          cwd: os.tmpdir(),
-        })
-      )
-    );
-    {
       const stopped = new AbortController();
       stopped.abort();
-      results.execStoppedFirst = await engine.execOnRemoteMachine({
-        machineId: results.pair.machine?.id,
-        command: 'true',
-        signal: stopped.signal,
-      });
-    }
-    {
       const cancel = new AbortController();
-      setTimeout(() => cancel.abort(), 500);
-      results.execCancelled = await engine.execOnRemoteMachine({
-        machineId: results.pair.machine?.id,
-        command: 'sleep 20',
-        signal: cancel.signal,
-      });
-    }
+      setTimeout(() => cancel.abort(), 150);
+      [
+        results.exec,
+        results.execStdin,
+        results.execTimeout,
+        results.execMissingProject,
+        results.execStoppedFirst,
+        results.execCancelled,
+      ] = await Promise.all([
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'printf "%s|%s" "$PWD" "$DURANGO_REMOTE_MACHINE"; echo oops >&2; exit 3',
+          cwd: os.tmpdir(),
+        }),
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'cat',
+          stdin: 'hello from the controller',
+        }),
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'sleep 20',
+          timeoutMs: 1000,
+        }),
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'true',
+          projectId: 'no-such-project',
+        }),
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'true',
+          signal: stopped.signal,
+        }),
+        engine.execOnRemoteMachine({
+          machineId: results.pair.machine?.id,
+          command: 'sleep 20',
+          signal: cancel.signal,
+        }),
+      ]);
+      // Requests that arrive together (each awaiting its project lookup) still
+      // share the 16-command limit.
+      results.execBurst = await Promise.all(
+        Array.from({ length: 20 }, () =>
+          engine.execOnRemoteMachine({
+            machineId: results.pair.machine?.id,
+            command: 'sleep 0.35',
+            projectId: 'p1',
+            cwd: os.tmpdir(),
+          })
+        )
+      );
     }
     results.state = engine.getRemoteControlState();
     send({ kind: 'results', results });
@@ -1274,10 +1283,24 @@ if (
     return { child, waitFor, send: (line) => child.stdin.write(`${line}\n`) };
   };
 
+  const runConcurrent = async (limit, tasks) => {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+      while (next < tasks.length) {
+        const index = next++;
+        await tasks[index]();
+      }
+    });
+    await Promise.all(workers);
+  };
+
+  // Independent child-process scenarios each use their own userData directory
+  // and port, so they can run in small parallel batches.
+  await runConcurrent(4, [
   // A packaged build without OS-backed safeStorage must fail closed. In
   // particular, revocation/removal may not report success while leaving the
   // old credential on disk to return after restart.
-  {
+  async () => {
     const unavailable = spawnRole('persistence-unavailable', {
       ORION_TEST_PACKAGED: '1',
     });
@@ -1288,13 +1311,14 @@ if (
     assert.equal(result.remove.ok, false);
     assert.equal(result.fileUnchanged, true);
     console.log('ok  unavailable secure storage fails pairing mutations closed');
-  }
+  },
 
   // Electron reports encryption as available for Linux's basic_text backend,
   // but that backend uses a fixed plaintext password and must not hold remote
   // control credentials.
-  {
+  async () => {
     const basicText = spawnRole('persistence-unavailable', {
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'persistence-basic-text'),
       ORION_TEST_PACKAGED: '1',
       ORION_TEST_SAFE_STORAGE: '1',
       ORION_TEST_STORAGE_BACKEND: 'basic_text',
@@ -1306,12 +1330,12 @@ if (
     assert.equal(result.remove.ok, false);
     assert.equal(result.fileUnchanged, true);
     console.log('ok  Linux basic-text credential storage fails pairing mutations closed');
-  }
+  },
 
   // If even one saved secret cannot decrypt, the complete credential file is
   // held read-only. Silently dropping that entry would let the next ordinary
   // pairing mutation permanently rewrite the file without it.
-  {
+  async () => {
     const corrupt = spawnRole('persistence-corrupt', {
       ORION_TEST_PACKAGED: '1',
       ORION_TEST_SAFE_STORAGE: '1',
@@ -1323,12 +1347,12 @@ if (
     assert.equal(result.revoke.ok, false);
     assert.equal(result.fileUnchanged, true);
     console.log('ok  undecryptable persisted secrets fail closed without rewriting pairings');
-  }
+  },
 
   // A failed persistence write must roll back only its own mutation before a
   // later revoke snapshots state. Otherwise memory can resurrect both devices
   // after the second revoke has durably removed them.
-  {
+  async () => {
     const persistenceRace = spawnRole('persistence-race');
     const result = await persistenceRace.waitFor('persistenceRace');
     assert.equal(result.firstResult.ok, false, 'the simulated failed revoke must report failure');
@@ -1336,9 +1360,9 @@ if (
     assert.deepEqual(result.state.host.devices.map((device) => device.id), ['device-a']);
     assert.deepEqual(result.persisted.hostDevices.map((device) => device.id), ['device-a']);
     console.log('ok  persisted credential mutations serialize through rollback');
-  }
+  },
 
-  {
+  async () => {
     const persistenceDrain = spawnRole('persistence-drain');
     const result = await persistenceDrain.waitFor('persistenceDrain');
     assert.equal(result.drainedBeforeWrite, false, 'the persistence drain must wait for the pending rename');
@@ -1350,29 +1374,31 @@ if (
     assert.deepEqual(result.persisted.hostDevices.map((device) => device.id), ['device-b']);
     assert.deepEqual(result.persisted.remoteMachines.map((machine) => machine.id), ['machine-a']);
     console.log('ok  shutdown drains in-flight persistence and rejects later credential mutations');
-  }
+  },
 
   // will-quit can race an account refresh already queued by configure. Once
   // shutdown begins, that reconciliation must not start the listener after
   // its await resumes.
-  {
-    const shutdownRace = spawnRole('shutdown-race');
+  async () => {
+    const shutdownRace = spawnRole('shutdown-race', {
+      ORION_REMOTE_TEST_PORT: String(port + 19),
+    });
     const result = await shutdownRace.waitFor('shutdownRace');
     assert.equal(result.state.host.listening, false);
     assert.equal(result.state.host.enabled, true, 'settings remain enabled while lifecycle is terminal');
     console.log('ok  shutdown prevents awaited reconciliation from reopening the listener');
-  }
+  },
 
   // Linux ufw rule parsing and identity-cutover pairing migration.
-  {
+  async () => {
     const child = spawnRole('firewall-and-identity');
     await child.waitFor('firewallAndIdentityOk');
     console.log('ok  ufw check and remote-control identity migration passed');
-  }
+  },
 
   // Remote authorization must end at the persisted account-session expiry,
   // even if no renderer asks the global account manager to verify it.
-  {
+  async () => {
     const expiring = spawnRole('account-expiry', {
       ORION_REMOTE_TEST_PORT: String(port + 4),
     });
@@ -1382,11 +1408,11 @@ if (
     assert.equal(result.after.authenticated, false);
     assert.equal(result.after.host.listening, false);
     console.log('ok  account expiry automatically stops incoming remote control');
-  }
+  },
 
   // A renderer that finishes preparation after the host's startup deadline may
   // not claim the command and begin work after the controller saw a timeout.
-  {
+  async () => {
     const timeoutPort = port + 9;
     const timeoutHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(timeoutPort),
@@ -1411,11 +1437,11 @@ if (
     assert.equal((await claimResult).result.ok, false, 'an expired command must not be reclaimable');
     timeoutHost.send('exit');
     console.log('ok  timed-out renderer commands cannot claim ownership and start later');
-  }
+  },
 
   // A renderer reload/crash after delivery must release unclaimed controller
   // work immediately. The replacement renderer never receives the old event.
-  {
+  async () => {
     const lossPort = port + 14;
     const lossHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(lossPort),
@@ -1444,24 +1470,24 @@ if (
     assert.equal((await claimResult).result.ok, false, 'a renderer-lost command must not remain claimable');
     lossHost.send('exit');
     console.log('ok  renderer loss immediately settles unclaimed remote commands');
-  }
+  },
 
   // Claiming transfers a renderer command from its startup budget to a fresh,
   // bounded completion budget. The controller must observe that transition or
   // it can report failure while the host still applies the command.
-  {
+  async () => {
     const claimedPort = port + 13;
     const timingEnv = {
-      ORION_REMOTE_TEST_REQUEST_TIMEOUT_MS: '1000',
-      ORION_REMOTE_TEST_COMPLETION_TIMEOUT_MS: '1500',
-      ORION_REMOTE_TEST_RESPONSE_GRACE_MS: '500',
+      ORION_REMOTE_TEST_REQUEST_TIMEOUT_MS: '350',
+      ORION_REMOTE_TEST_COMPLETION_TIMEOUT_MS: '600',
+      ORION_REMOTE_TEST_RESPONSE_GRACE_MS: '150',
     };
     const claimedHost = spawnRole('host', {
       ...timingEnv,
       ORION_REMOTE_TEST_PORT: String(claimedPort),
       ORION_REMOTE_TEST_DELAY_CLAIMED_STOP: '1',
-      ORION_REMOTE_TEST_CLAIM_DELAY_MS: '600',
-      ORION_REMOTE_TEST_COMPLETION_DELAY_MS: '1200',
+      ORION_REMOTE_TEST_CLAIM_DELAY_MS: '200',
+      ORION_REMOTE_TEST_COMPLETION_DELAY_MS: '400',
       ORION_TEST_USERDATA: path.join(tmpRoot, 'claimed-deadline-host'),
     });
     const claimedReady = await claimedHost.waitFor('ready');
@@ -1477,12 +1503,12 @@ if (
     assert.equal(claimedResults.results.stopTurn.ok, true, claimedResults.results.stopTurn.error);
     claimedHost.send('exit');
     console.log('ok  claimed commands extend the controller completion deadline');
-  }
+  },
 
   // Delivery to the renderer is not authorization forever. Revoking the
   // source device before claim must cancel the queued command and make the
   // command id permanently unclaimable.
-  {
+  async () => {
     const revokePort = port + 10;
     const revokeHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(revokePort),
@@ -1506,12 +1532,12 @@ if (
     revokeController.child.kill();
     revokeHost.child.kill();
     console.log('ok  revocation cancels unclaimed renderer commands from that device');
-  }
+  },
 
   // Incoming-control opt-out invalidates the whole host authorization
   // generation synchronously, before the account refresh inside configure can
   // complete.
-  {
+  async () => {
     const optOutPort = port + 11;
     const optOutHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(optOutPort),
@@ -1535,11 +1561,11 @@ if (
     optOutController.child.kill();
     optOutHost.child.kill();
     console.log('ok  incoming opt-out cancels unclaimed renderer commands immediately');
-  }
+  },
 
   // Stop is a mutating renderer command too. If account authorization ends
   // while its event is queued, main must reject the later atomic claim.
-  {
+  async () => {
     const stopPort = port + 12;
     const stopHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(stopPort),
@@ -1563,11 +1589,11 @@ if (
     stopController.child.kill();
     stopHost.child.kill();
     console.log('ok  queued remote Stop cannot claim after account authorization ends');
-  }
+  },
 
   // Invalid hello frames are failed handshakes too. After the per-IP budget is
   // spent, a well-formed follow-up must be refused before handshake work.
-  {
+  async () => {
     const net = await import('node:net');
     const { REMOTE_PROTOCOL_VERSION, SecureChannel, createEphemeralKeyPair } = await import(
       '../src/main/remote-crypto.js'
@@ -1614,12 +1640,12 @@ if (
     assert.equal(outcome, 'closed', 'rate-limited IP must be refused before helloAck');
     malformedHost.send('exit');
     console.log('ok  malformed hellos consume the failed-handshake rate limit');
-  }
+  },
 
   // Disabling remote control while openChannel is awaiting the host's confirm
   // used to remove the map entry before the channel was attached. Once the slow
   // host resumed, that orphan could still be promoted and dispatch runTurn.
-  {
+  async () => {
     const net = await import('node:net');
     const {
       REMOTE_PROTOCOL_VERSION,
@@ -1716,13 +1742,13 @@ if (
     assert.equal(requestSeen, false, 'the orphaned handshake must not dispatch runTurn');
     await new Promise((resolve) => fakeServer.close(resolve));
     console.log('ok  disabling remote control aborts an outbound handshake before dispatch');
-  }
+  },
 
   // The master switch must also close an already-established outbound
   // session before configure awaits its account refresh. Otherwise a runTurn
   // already waiting on the host renderer remains claimable while Settings
   // visibly says Remote Control is off.
-  {
+  async () => {
     const net = await import('node:net');
     const {
       REMOTE_PROTOCOL_VERSION,
@@ -1829,12 +1855,12 @@ if (
     raceController.child.kill();
     await new Promise((resolve) => fakeServer.close(resolve));
     console.log('ok  disabling remote control closes established outbound sessions before account refresh');
-  }
+  },
 
   // Inbound authorization ends synchronously at the opt-out boundary, even
   // while account reconciliation is blocked. A direct A -> B account change
   // also drops A's established controller before the listener is re-armed.
-  {
+  async () => {
     const lifecyclePort = port + 6;
     const lifecycleHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(lifecyclePort),
@@ -1914,11 +1940,11 @@ if (
 
     lifecycleController.send('exit');
     lifecycleHost.send('exit');
-  }
+  },
 
   // Closing the authenticated channel while host-side proof verification is
   // pending must leave neither an authorized device nor a consumed code.
-  {
+  async () => {
     const closeRacePort = port + 7;
     const closeRaceHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(closeRacePort),
@@ -1938,18 +1964,18 @@ if (
       await new Promise((resolve) => closeRaceController.child.once('exit', resolve));
     }
     await proofAborted;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 40));
     closeRaceHost.send('state');
     const afterClose = await closeRaceHost.waitFor('state');
     assert.equal(afterClose.state.host.devices.length, 0, 'closed pairing must not authorize the controller');
     assert.equal(afterClose.state.host.pairing?.code, closeRaceReady.code, 'the unused code should remain active');
     closeRaceHost.send('exit');
     console.log('ok  pairing aborts when its authenticated channel closes');
-  }
+  },
 
   // Replacing a live code owns the same host-side proof lifecycle even while
   // the authenticated controller remains connected.
-  {
+  async () => {
     const retryPort = port + 17;
     const retryHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(retryPort),
@@ -1978,11 +2004,11 @@ if (
     retryController.child.kill('SIGKILL');
     retryHost.send('exit');
     console.log('ok  replacing a pairing code aborts stale host proof verification');
-  }
+  },
 
   // A second controller submission supersedes an older POST immediately and
   // can use the still-live host code itself.
-  {
+  async () => {
     const retryPort = port + 18;
     const retryHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(retryPort),
@@ -2001,12 +2027,12 @@ if (
     assert.equal(retried.secondResult.ok, true, retried.secondResult.error);
     retryHost.send('exit');
     console.log('ok  retrying pairing aborts the superseded controller proof request');
-  }
+  },
 
   // The same ownership rule applies on the far side of the durable write. If
   // the channel closes while rename is pending, the just-written credential
   // must be removed again before the operation releases the persistence queue.
-  {
+  async () => {
     const saveRacePort = port + 8;
     const saveRaceHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(saveRacePort),
@@ -2024,7 +2050,7 @@ if (
     if (saveRaceController.child.exitCode === null) {
       await new Promise((resolve) => saveRaceController.child.once('exit', resolve));
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 40));
     saveRaceHost.send('release-pairing-save');
     const afterSaveClose = await saveRaceHost.waitFor('hostPairingSaveReleased');
     assert.equal(afterSaveClose.state.host.devices.length, 0, 'closed pairing must roll back host authorization');
@@ -2032,7 +2058,8 @@ if (
     assert.equal(afterSaveClose.state.host.pairing?.code, saveRaceReady.code, 'the unused code should remain active');
     saveRaceHost.send('exit');
     console.log('ok  pairing disconnect during persistence rolls back durably');
-  }
+  },
+  ]);
 
   const host = spawnRole('host', {
     ORION_REMOTE_TEST_LARGE_THREAD: '1',
@@ -2567,21 +2594,31 @@ if (
     );
     host.send('pair-again');
     const fresh = await host.waitFor('ready');
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const socket = net.connect(port, '127.0.0.1');
-      await new Promise((resolve) => socket.on('connect', resolve));
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
-      const eph = createEphemeralKeyPair();
-      channel.send({
-        t: 'hello',
-        v: REMOTE_PROTOCOL_VERSION,
-        mode: 'pair',
-        pub: eph.publicDer.toString('base64'),
-        nonce: crypto.randomBytes(16).toString('base64'),
-      });
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      socket.destroy();
-    }
+    await Promise.all(
+      Array.from({ length: 8 }, async () => {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.on('error', () => {});
+        await new Promise((resolve) => socket.on('connect', resolve));
+        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        const acked = new Promise((resolve) => {
+          channel.onMessage((message) => {
+            if (message.t === 'helloAck') resolve();
+          });
+          channel.onClose(() => resolve());
+          setTimeout(resolve, 1000);
+        });
+        const eph = createEphemeralKeyPair();
+        channel.send({
+          t: 'hello',
+          v: REMOTE_PROTOCOL_VERSION,
+          mode: 'pair',
+          pub: eph.publicDer.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        await acked;
+        socket.destroy();
+      })
+    );
     host.send('state');
     const { state: after } = await host.waitFor('state');
     assert.ok(after.host.pairing, 'anonymous probes must not destroy the pairing code');
@@ -2601,30 +2638,59 @@ if (
     // — that is the case the attempt cap must not charge them for.
     host.send('cancel-pairing');
     await host.waitFor('pairingCancelled');
-    const parked = [];
-    for (let index = 0; index < 5; index += 1) {
-      const socket = net.connect(port, '127.0.0.1');
-      socket.on('error', () => {});
-      await new Promise((resolve) => socket.on('connect', resolve));
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
-      const eph = createEphemeralKeyPair();
-      channel.send({
-        t: 'hello',
-        v: REMOTE_PROTOCOL_VERSION,
-        mode: 'pair',
-        pub: eph.publicDer.toString('base64'),
-        nonce: crypto.randomBytes(16).toString('base64'),
-      });
-      parked.push(channel);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const parked = await Promise.all(
+      Array.from({ length: 5 }, async () => {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.on('error', () => {});
+        await new Promise((resolve) => socket.on('connect', resolve));
+        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        let resolveAck;
+        let resolveClosed;
+        const closed = new Promise((resolve) => {
+          resolveClosed = resolve;
+        });
+        const acked = new Promise((resolve) => {
+          resolveAck = resolve;
+        });
+        const ackTimer = setTimeout(resolveAck, 1000);
+        let closeTimer = null;
+        channel.onMessage((message) => {
+          if (message.t === 'helloAck') {
+            clearTimeout(ackTimer);
+            resolveAck();
+          }
+        });
+        channel.onClose(() => {
+          clearTimeout(ackTimer);
+          clearTimeout(closeTimer);
+          resolveAck();
+          resolveClosed();
+        });
+        const eph = createEphemeralKeyPair();
+        channel.send({
+          t: 'hello',
+          v: REMOTE_PROTOCOL_VERSION,
+          mode: 'pair',
+          pub: eph.publicDer.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        await acked;
+        return {
+          channel,
+          waitClosed: () => {
+            closeTimer = setTimeout(resolveClosed, 1000);
+            return closed;
+          },
+        };
+      })
+    );
 
     host.send('pair-again');
     const minted = await host.waitFor('ready');
-    for (const channel of parked) {
+    for (const { channel } of parked) {
       channel.send({ t: 'confirm', mac: crypto.randomBytes(32).toString('base64') });
     }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await Promise.all(parked.map(({ waitClosed }) => waitClosed()));
 
     host.send('state');
     const { state: survived } = await host.waitFor('state');
@@ -2641,30 +2707,59 @@ if (
       '../src/main/remote-crypto.js'
     );
     // A code is live now (previous block). Hello against it, then regenerate.
-    const stale = [];
-    for (let index = 0; index < 5; index += 1) {
-      const socket = net.connect(port, '127.0.0.1');
-      socket.on('error', () => {});
-      await new Promise((resolve) => socket.on('connect', resolve));
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
-      const eph = createEphemeralKeyPair();
-      channel.send({
-        t: 'hello',
-        v: REMOTE_PROTOCOL_VERSION,
-        mode: 'pair',
-        pub: eph.publicDer.toString('base64'),
-        nonce: crypto.randomBytes(16).toString('base64'),
-      });
-      stale.push(channel);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const stale = await Promise.all(
+      Array.from({ length: 5 }, async () => {
+        const socket = net.connect(port, '127.0.0.1');
+        socket.on('error', () => {});
+        await new Promise((resolve) => socket.on('connect', resolve));
+        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        let resolveAck;
+        let resolveClosed;
+        const closed = new Promise((resolve) => {
+          resolveClosed = resolve;
+        });
+        const acked = new Promise((resolve) => {
+          resolveAck = resolve;
+        });
+        const ackTimer = setTimeout(resolveAck, 1000);
+        let closeTimer = null;
+        channel.onMessage((message) => {
+          if (message.t === 'helloAck') {
+            clearTimeout(ackTimer);
+            resolveAck();
+          }
+        });
+        channel.onClose(() => {
+          clearTimeout(ackTimer);
+          clearTimeout(closeTimer);
+          resolveAck();
+          resolveClosed();
+        });
+        const eph = createEphemeralKeyPair();
+        channel.send({
+          t: 'hello',
+          v: REMOTE_PROTOCOL_VERSION,
+          mode: 'pair',
+          pub: eph.publicDer.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        await acked;
+        return {
+          channel,
+          waitClosed: () => {
+            closeTimer = setTimeout(resolveClosed, 1000);
+            return closed;
+          },
+        };
+      })
+    );
 
     host.send('pair-again');
     const replacement = await host.waitFor('ready');
-    for (const channel of stale) {
+    for (const { channel } of stale) {
       channel.send({ t: 'confirm', mac: crypto.randomBytes(32).toString('base64') });
     }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await Promise.all(stale.map(({ waitClosed }) => waitClosed()));
 
     host.send('state');
     const { state: kept } = await host.waitFor('state');
@@ -2701,6 +2796,10 @@ if (
       socket.on('error', () => {});
       await new Promise((resolve) => socket.on('connect', resolve));
       const channel = new SecureChannel(socket, { maxFrame: 4096 });
+      const closed = new Promise((resolve) => {
+        channel.onClose(() => resolve());
+        setTimeout(resolve, 1000);
+      });
       const eph = createEphemeralKeyPair();
       const helloRaw = channel.send({
         t: 'hello',
@@ -2726,9 +2825,8 @@ if (
         isClient: true,
       });
       channel.send({ t: 'confirm', mac: confirmationMac(keys.macKey, 'client', transcript).toString('base64') });
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await closed;
     }
-    await new Promise((resolve) => setTimeout(resolve, 300));
     guessHost.send('state');
     const { state: burned } = await guessHost.waitFor('state');
     assert.equal(burned.host.pairing, null, 'repeated wrong guesses at the live code must retire it');
@@ -2742,9 +2840,16 @@ if (
   {
     const net = await import('node:net');
     const sockets = [];
+    const closedAll = [];
     for (let index = 0; index < 40; index += 1) {
       const socket = net.connect(port, '127.0.0.1');
       socket.on('error', () => {});
+      closedAll.push(
+        new Promise((resolve) => {
+          socket.on('close', resolve);
+          setTimeout(resolve, 250);
+        })
+      );
       sockets.push(
         new Promise((resolve) => {
           socket.on('connect', () => {
@@ -2762,7 +2867,7 @@ if (
       );
     }
     await Promise.all(sockets);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await Promise.all(closedAll);
     host.send('state');
     const { state: stillUp } = await host.waitFor('state');
     assert.equal(stillUp.host.listening, true, 'host must survive an anonymous flood');
