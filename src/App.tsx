@@ -80,6 +80,16 @@ import {
   type ThreadTranscript,
   type TurnTokenStats,
 } from './store';
+import {
+  isLegacySubagentReportText,
+  legacySubagentReportActivity,
+  SUBAGENT_REPORT_ACTIVITY_PREFIX,
+  subagentReportActivities,
+  subagentReportsMessage,
+  toSubagentReportRef,
+  type BackgroundSubagentReport,
+  type InitialAgentActivity,
+} from './subagent-reports.js';
 import type {
   OrionMcpEntry,
   RemoteCommandRequest,
@@ -1285,10 +1295,56 @@ const App: React.FC = () => {
         applyClaimedSettings?: () => void,
         extraContext?: string,
         fromAgent?: boolean,
-        botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null
+        botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
+        turnOptions?: {
+          omitUserMessage?: boolean;
+          continuation?: boolean;
+          initialActivities?: InitialAgentActivity[];
+          initialStatusText?: string;
+          subagentReports?: BackgroundSubagentReport[];
+          shouldCancel?: () => boolean;
+        }
       ) => Promise<ThreadTurnStartResult>)
     | null
   >(null);
+  const handleContinueRetryableErrorRef = useRef<
+    (threadId: string, messageId: string, mode: 'continue' | 'retry') => Promise<{ ok: boolean; error?: string }>
+  >(async () => ({ ok: false, error: 'Retry handler is not ready.' }));
+  // Full untruncated subagent reports per continuation run message id so
+  // clicking Retry on a failed report-delivery turn resends the exact report
+  // silently (fallback after restart re-reads each childThreadId's transcript).
+  const subagentReportPromptsByMessageIdRef = useRef(new Map<string, BackgroundSubagentReport[]>());
+  // Background subagent report delivery state (main/background-subagents.js):
+  // uncollected reports stay in main until acknowledged after startup, never
+  // stored in thread.queuedMessages (so they never flash as user bubbles or
+  // dump into the composer on Stop, and survive renderer reloads).
+  const subagentReportThreadsRef = useRef(new Set<string>());
+  const takingSubagentReportsRef = useRef(new Set<string>());
+  const subagentReportRetryAfterRef = useRef(new Map<string, number>());
+  const subagentReportGenerationRef = useRef(new Map<string, number>());
+  // Child threads currently awaiting loadThreadMessages to report their final
+  // result back to main (`childThreadId -> spawnId`). Stop/Delete removes the
+  // entry so a late transcript load never reports `ok: true` after cancellation.
+  const reportingSubagentSpawnsRef = useRef(new Map<string, string>());
+  const clearPendingSubagentReports = useCallback(
+    (threadIds: Iterable<string>, { discardInMain = true }: { discardInMain?: boolean } = {}) => {
+      const ids: string[] = [];
+      for (const threadId of threadIds) {
+        if (!threadId) continue;
+        ids.push(threadId);
+        subagentReportGenerationRef.current.set(
+          threadId,
+          (subagentReportGenerationRef.current.get(threadId) ?? 0) + 1
+        );
+        subagentReportThreadsRef.current.delete(threadId);
+        subagentReportRetryAfterRef.current.delete(threadId);
+      }
+      if (discardInMain && ids.length > 0) {
+        void window.orion?.discardSubagentReports?.(ids);
+      }
+    },
+    []
+  );
   // In-flight snapshot refreshes, keyed by `${threadId} ${taskId}`.
   const linkedTaskRefreshesRef = useRef(new Map<string, Promise<void>>());
   // Shared unlink requests prevent the picker and composer chip from issuing
@@ -2902,6 +2958,9 @@ const App: React.FC = () => {
       }
       const runIds: string[] = [];
       const spawnIds: string[] = [];
+      // Invalidate any pending background subagent report delivery synchronously
+      // BEFORE awaiting runtime teardown so no report turn can race past Delete.
+      clearPendingSubagentReports(removedThreads.map((thread) => thread.id));
       for (const thread of removedThreads) {
         const runId = activeRunsByThread[thread.id];
         if (runId) {
@@ -2910,6 +2969,11 @@ const App: React.FC = () => {
           clearActiveRun(runId);
         }
         if (thread.spawnId) spawnIds.push(thread.spawnId);
+        const reportingSpawnId = reportingSubagentSpawnsRef.current.get(thread.id);
+        if (reportingSpawnId) {
+          reportingSubagentSpawnsRef.current.delete(thread.id);
+          if (!spawnIds.includes(reportingSpawnId)) spawnIds.push(reportingSpawnId);
+        }
       }
 
       await Promise.all(runIds.map((runId) => window.orion?.stopAgentTurn?.(runId, { terminateBackground: true })));
@@ -2926,7 +2990,10 @@ const App: React.FC = () => {
       }
       // Delete children first so no orphan can briefly surface as a top-level
       // thread while the persisted store updates.
-      for (const thread of [...removedThreads].reverse()) deleteThread(thread.id);
+      for (const thread of [...removedThreads].reverse()) {
+        deleteThread(thread.id);
+        subagentReportGenerationRef.current.delete(thread.id);
+      }
 
       // Optional thread-delete sync with local Antigravity storage (`agy conversations clean`).
       // NEVER silently inherit host settings for unprompted/paired deletions: only clean
@@ -6484,9 +6551,26 @@ const App: React.FC = () => {
       fromAgent?: boolean,
       // Null for bot-dispatched turns (reported by durangoDispatch); omitted for
       // local person turns; explicit for Ship button / remote / external turns.
-      botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null
+      botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
+      // Silent continuation turn options (e.g. uncollected background subagent
+      // reports delivered in the continuation run's work log without adding a
+      // user message bubble to the main chat transcript).
+      turnOptions?: {
+        omitUserMessage?: boolean;
+        continuation?: boolean;
+        initialActivities?: InitialAgentActivity[];
+        initialStatusText?: string;
+        subagentReports?: BackgroundSubagentReport[];
+        shouldCancel?: () => boolean;
+      }
     ): Promise<ThreadTurnStartResult> => {
+      const omitUserMessage = turnOptions?.omitUserMessage === true;
+      const isContinuation = turnOptions?.continuation === true || continuationTurnsRef.current.has(threadId);
+      const initialActivities = turnOptions?.initialActivities;
+      const isCancelled = () => turnOptions?.shouldCancel?.() === true;
+      if (isCancelled()) return { ok: false, error: 'Cancelled.' };
       await refreshLinkedTasksBeforeDispatch(threadId);
+      if (isCancelled()) return { ok: false, error: 'Cancelled.' };
       if (claimStart && !(await claimRemoteThreadStart(() => claimStart(threadId), applyClaimedSettings))) {
         return { ok: false, error: 'The remote command expired before the turn started.' };
       }
@@ -6509,6 +6593,7 @@ const App: React.FC = () => {
       // could not be resumed from inside the workspace afterwards.
       const workspaceSetup = await ensureThreadDurangoWorkspace(threadId, promptText);
       if (!workspaceSetup.ok) return { ok: false, error: workspaceSetup.error };
+      if (isCancelled()) return { ok: false, error: 'Cancelled.' };
       state = useOrionStore.getState();
       const threadAfterWorkspace = state.threads.find((candidate) => candidate.id === threadId);
       if (!threadAfterWorkspace) return { ok: false, error: 'Thread no longer exists' };
@@ -6597,12 +6682,14 @@ const App: React.FC = () => {
         return { ok: false, error: 'Agent runtime is unavailable' };
       }
 
-      const mentionedThreads = promptText
-        ? parseThreadMentions(promptText, state.threads, threadId)
-        : [];
+      const mentionedThreads =
+        !omitUserMessage && promptText
+          ? parseThreadMentions(promptText, state.threads, threadId)
+          : [];
       // @chat mentions of Durango Chat conversations: ids/titles/links only;
       // the agent reads them with read_chat (same bridge as read_thread).
-      const mentionedChats = promptText ? parseChatMentions(promptText, knownDurangoChats()) : [];
+      const mentionedChats =
+        !omitUserMessage && promptText ? parseChatMentions(promptText, knownDurangoChats()) : [];
       if (mentionedThreads.length > 0 || mentionedChats.length > 0) {
         let supportsThreadReader = false;
         try {
@@ -6647,6 +6734,7 @@ const App: React.FC = () => {
         !thread.agentSessionIds?.[model.providerId]
       ) {
         durangoMemoryBlock = await fetchDurangoProfileMemoryBlock();
+        if (isCancelled()) return { ok: false, error: 'Cancelled.' };
         state = useOrionStore.getState();
         const refreshedThread = state.threads.find((candidate) => candidate.id === threadId);
         if (!refreshedThread) return { ok: false, error: 'Thread no longer exists' };
@@ -6658,7 +6746,9 @@ const App: React.FC = () => {
       // become the agent context (later turns resume the same session, so the
       // agent already has them). Derive this after asynchronous preflight so
       // newly linked tasks are neither omitted nor overwritten.
-      const tasksToInject = (thread.linkedTasks ?? []).filter((task) => !task.injected);
+      const tasksToInject = omitUserMessage
+        ? []
+        : (thread.linkedTasks ?? []).filter((task) => !task.injected);
       if (!promptText && attachments.length === 0 && tasksToInject.length === 0) {
         return { ok: false, error: 'Type a message first' };
       }
@@ -6669,6 +6759,7 @@ const App: React.FC = () => {
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
       // at the very start of the prompt, so added context goes after them.
       const preserveSlashCommandStart =
+        !omitUserMessage &&
         (model.providerId === 'claude' || model.providerId === 'antigravity') &&
         promptText.trimStart().startsWith('/');
       const addAgentContext = (context: string | null) => {
@@ -6701,14 +6792,14 @@ const App: React.FC = () => {
       // @-model mentions in the user's original text: tell the agent which
       // models were referenced so it can delegate to them. Works on any
       // thread, not just Orion ones.
-      const mentionedModels = promptText ? parseModelMentions(promptText, agentModels) : [];
+      const mentionedModels = !omitUserMessage && promptText ? parseModelMentions(promptText, agentModels) : [];
       if (mentionedModels.length > 0) {
         addAgentContext(buildModelMentionsContext(mentionedModels));
       }
       // @nickname mentions of Orion MCP servers attach them to the thread:
       // they load for this turn and every later one until detached from the
       // composer, even while switched off in Settings.
-      const mentionedMcps = promptText ? parseMcpMentions(promptText, orionMcpsRef.current) : [];
+      const mentionedMcps = !omitUserMessage && promptText ? parseMcpMentions(promptText, orionMcpsRef.current) : [];
       const mcpServerIds =
         mentionedMcps.length > 0
           ? mergeMcpAttachments(thread.mcpServerIds, mentionedMcps, orionMcpsRef.current)
@@ -6770,7 +6861,7 @@ const App: React.FC = () => {
       }
 
       // Auto-generate a relevant thread title from the first user message (like Codex / T3 Code)
-      if (thread.summary.messageCount === 0 && isDefaultTitle(thread.title)) {
+      if (!omitUserMessage && thread.summary.messageCount === 0 && isDefaultTitle(thread.title)) {
         const titleSeed = userContent || tasksToInject[0]?.title || '';
         const initialTitle = deriveTitle(titleSeed);
         const expectedTitle = isPlausibleTitle(initialTitle) ? initialTitle : thread.title;
@@ -6803,42 +6894,61 @@ const App: React.FC = () => {
         }
       }
 
-      pinThreadToBottom(threadId);
+      if (isCancelled()) return { ok: false, error: 'Cancelled.' };
+      if (!omitUserMessage) pinThreadToBottom(threadId);
       // The composer already shows this turn's prompt and run (pendingTurns):
       // they become these messages, with the same ids and start time.
-      const shownTurn = pendingTurns.take(threadId);
-      addMessageToThread(threadId, {
-        ...(shownTurn ? { id: shownTurn.userMessage.id } : {}),
-        role: 'user',
-        content: userContent,
-        attachments: turnAttachments,
-        ...(tasksToInject.length > 0
-          ? {
-              linkedTasks: tasksToInject.map((task) => ({
-                id: task.id,
-                title: task.title,
-                description: task.description,
-              })),
-            }
-          : {}),
-      });
+      // Silent continuation turns (e.g. uncollected background subagent
+      // reports) omit the user message bubble so the report lives in the
+      // continuation run's work log instead of polluting the main chat area.
+      const shownTurn = omitUserMessage ? undefined : pendingTurns.take(threadId);
+      if (!omitUserMessage) {
+        addMessageToThread(threadId, {
+          ...(shownTurn ? { id: shownTurn.userMessage.id } : {}),
+          role: 'user',
+          content: userContent,
+          attachments: turnAttachments,
+          ...(tasksToInject.length > 0
+            ? {
+                linkedTasks: tasksToInject.map((task) => ({
+                  id: task.id,
+                  title: task.title,
+                  description: task.description,
+                })),
+              }
+            : {}),
+        });
+      }
       updateThread(threadId, { status: 'running' });
       pushLinkedTaskStatus(threadId, 'running');
-      stampBotThreadTurn(threadId, promptText, botTurnTrigger);
+      stampBotThreadTurn(threadId, promptText, isContinuation ? null : botTurnTrigger);
 
+      const subagentReportRefs = turnOptions?.subagentReports?.length
+        ? turnOptions.subagentReports.map(toSubagentReportRef)
+        : undefined;
       const messageId = addMessageToThread(threadId, {
         ...(shownTurn ? { id: shownTurn.runMessage.id } : {}),
         role: 'agent',
         content: '',
         kind: 'agent-run',
         status: 'running',
-        statusText: "I'm working on this now.",
+        statusText: turnOptions?.initialStatusText ?? "I'm working on this now.",
         startedAt: shownTurn?.runMessage.startedAt ?? new Date().toISOString(),
         activities: [],
         modelId: model.id,
-        // A queued answer to the agent's own request (continuationTurnsRef).
-        ...(continuationTurnsRef.current.has(threadId) ? { continuation: true } : {}),
+        // A queued answer to the agent's own request or a background subagent report.
+        ...(isContinuation ? { continuation: true } : {}),
+        ...(subagentReportRefs ? { subagentReports: subagentReportRefs } : {}),
       });
+      if (turnOptions?.subagentReports?.length) {
+        const prompts = subagentReportPromptsByMessageIdRef.current;
+        prompts.set(messageId, turnOptions.subagentReports);
+        while (prompts.size > 64) {
+          const oldest = prompts.keys().next().value;
+          if (oldest === undefined) break;
+          prompts.delete(oldest);
+        }
+      }
       const runId = crypto.randomUUID();
       const runMeta: ActiveRunTracking = {
         threadId,
@@ -6853,11 +6963,13 @@ const App: React.FC = () => {
       activeRunMetaRef.current.set(runId, runMeta);
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
 
-      const startup = window.orion.runAgentTurn({
-        runId,
-        threadId,
-        outputMessageId: messageId,
-        projectPath: workingDir,
+      const startup = window.orion
+        .runAgentTurn({
+          runId,
+          threadId,
+          outputMessageId: messageId,
+          ...(initialActivities?.length ? { initialActivities } : {}),
+          projectPath: workingDir,
         // The thread's project (project_notes reads its notes by it, wherever the run's folder is).
         projectId: project.id,
         prompt: agentPrompt,
@@ -6935,7 +7047,11 @@ const App: React.FC = () => {
         ...(orchestration ? { orchestration } : {}),
         // A turn an agent sent in a thread it created reports to that agent.
         ...(turnReportsToAgent(thread, fromAgent) ? { spawnedSubagent: true } : {}),
-      });
+      })
+        .catch((error): { ok: false; error: string } => ({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }));
       void startup.then((result) => {
         if (result.ok && resumeContext) {
           const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
@@ -6964,6 +7080,7 @@ const App: React.FC = () => {
             completedAt: new Date().toISOString(),
             statusText: 'The agent failed to start.',
             error: result.error,
+            ...(subagentReportRefs ? { retryable: true, resumeWith: 'retry' as const } : {}),
           });
           updateThread(threadId, { status: 'error' });
         }
@@ -7003,11 +7120,22 @@ const App: React.FC = () => {
       // An agent sent this turn (machine_run_agent from another machine);
       // it counts as the agent's only in a thread that agent created.
       fromAgent?: boolean,
-      botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null
+      botTurnTrigger?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null,
+      turnOptions?: {
+        omitUserMessage?: boolean;
+        continuation?: boolean;
+        initialActivities?: InitialAgentActivity[];
+        initialStatusText?: string;
+        subagentReports?: BackgroundSubagentReport[];
+        shouldCancel?: () => boolean;
+      }
     ): Promise<ThreadTurnStartResult> => {
       // A thread on another machine starts its turns there, whichever path
       // (retry, follow-up, composer) asked for one.
       if (findThread(useOrionStore.getState().threads, threadId)?.remote) {
+        if (turnOptions?.omitUserMessage) {
+          return { ok: false, error: 'Background subagent reports only run on the thread host.' };
+        }
         const remoteStart = await startRemoteTurnRef.current(threadId, promptText, attachments);
         return remoteStart.ok ? { ok: true, startup: Promise.resolve({ ok: true }) } : { ok: false, error: remoteStart.error };
       }
@@ -7019,12 +7147,14 @@ const App: React.FC = () => {
           // started from elsewhere may not be open) and keep it loaded.
           const release = holdThreadTranscript(threadId);
           try {
+            if (turnOptions?.shouldCancel?.()) return { ok: false as const, error: 'Cancelled.' };
             if (
               !(await loadThreadMessages(threadId)) &&
               findThread(useOrionStore.getState().threads, threadId)
             ) {
               return { ok: false as const, error: TRANSCRIPT_UNAVAILABLE_ERROR };
             }
+            if (turnOptions?.shouldCancel?.()) return { ok: false as const, error: 'Cancelled.' };
             return await startTurnForThreadUnlocked(
               threadId,
               promptText,
@@ -7033,7 +7163,8 @@ const App: React.FC = () => {
               applyClaimedSettings,
               extraContext,
               fromAgent,
-              botTurnTrigger
+              botTurnTrigger,
+              turnOptions
             );
           } finally {
             release();
@@ -7052,34 +7183,159 @@ const App: React.FC = () => {
   }, [startTurnForThread]);
 
   const handleContinueRetryableError = useCallback(
-    async (threadId: string, messageId: string, mode: 'continue' | 'retry') => {
+    async (
+      threadId: string,
+      messageId: string,
+      mode: 'continue' | 'retry'
+    ): Promise<{ ok: boolean; error?: string }> => {
       const state = useOrionStore.getState();
       const thread = state.threads.find((candidate) => candidate.id === threadId);
-      if (!thread || thread.status === 'running' || activeRunsByThreadRef.current[threadId]) return;
-      updateThreadMessage(threadId, messageId, { retryable: undefined, resumeWith: undefined });
-      let promptText = 'Continue.';
-      let attachments: FileAttachment[] = [];
-      if (mode === 'retry') {
-        const transcript = loadedMessages(threadId) ?? [];
-        const failedIndex = transcript.findIndex((candidate) => candidate.id === messageId);
-        const searchEnd = failedIndex === -1 ? transcript.length - 1 : failedIndex - 1;
-        for (let index = searchEnd; index >= 0; index -= 1) {
-          const candidate = transcript[index];
-          if (candidate?.role === 'user' && (candidate.content.trim() || (candidate.attachments?.length ?? 0) > 0)) {
-            promptText = candidate.content;
-            attachments = candidate.attachments ?? [];
-            break;
-          }
+      if (!thread) return { ok: false, error: 'Thread no longer exists.' };
+      if (thread.status === 'running' || activeRunsByThreadRef.current[threadId]) {
+        return { ok: false, error: 'This thread is already running.' };
+      }
+      // For a thread hosted on a paired machine, ask the host directly so it
+      // clears its own retryable flag and recovers the full report payload
+      // silently without adding a user prompt bubble.
+      if (thread.remote?.threadId && window.orion?.remoteRetryTurn) {
+        updateThreadMessage(threadId, messageId, { retryable: undefined, resumeWith: undefined });
+        const remoteResult = await window.orion.remoteRetryTurn({
+          machineId: thread.remote.machineId,
+          threadId: thread.remote.threadId,
+          messageId,
+          mode,
+        });
+        if (remoteResult?.ok) {
+          remoteThreadSyncRef.current?.refreshSoon(threadId);
+          return { ok: true };
+        }
+        if (!remoteResult?.unsupported) {
+          updateThreadMessage(threadId, messageId, { retryable: true, resumeWith: mode });
+          const error = remoteResult?.error ?? 'Could not retry on the remote machine.';
+          toast.error(error);
+          return { ok: false, error };
+        }
+        // Older host without retryTurn: fall through for ordinary user turns,
+        // but never dump a subagent report as a user prompt bubble.
+        const failedRemote = (loadedMessages(threadId) ?? []).find((candidate) => candidate.id === messageId);
+        if (failedRemote?.subagentReports?.length) {
+          updateThreadMessage(threadId, messageId, { retryable: true, resumeWith: mode });
+          const error = `${thread.remote.machineName} needs a newer Durango Code to retry background subagent reports remotely.`;
+          toast.error(error);
+          return { ok: false, error };
         }
       }
-      const result = await startTurnForThread(threadId, promptText, attachments);
-      if (!result.ok) {
-        updateThreadMessage(threadId, messageId, { retryable: true, resumeWith: mode });
-        if ('error' in result && result.error) toast.error(result.error);
+      const transcript = loadedMessages(threadId) ?? [];
+      const failedIndex = transcript.findIndex((candidate) => candidate.id === messageId);
+      if (failedIndex === -1) {
+        return { ok: false, error: 'The failed message no longer exists.' };
       }
+      updateThreadMessage(threadId, messageId, { retryable: undefined, resumeWith: undefined });
+      const failedMessage = transcript[failedIndex];
+      const reportRefs = failedMessage?.subagentReports;
+      let promptText = 'Continue.';
+      let attachments: FileAttachment[] = [];
+      let retryTurnOptions:
+        | {
+            omitUserMessage?: boolean;
+            continuation?: boolean;
+            initialActivities?: InitialAgentActivity[];
+            initialStatusText?: string;
+            subagentReports?: BackgroundSubagentReport[];
+          }
+        | undefined;
+      if (mode === 'retry') {
+        if (reportRefs?.length) {
+          // Recover full untruncated reports: in-memory cache first, then each
+          // child subthread's persisted transcript on disk (sliced to the
+          // snapshot length captured when the subagent finished), falling back
+          // to the keyed activity output only if the child thread was deleted.
+          const cachedReports = subagentReportPromptsByMessageIdRef.current.get(messageId);
+          let recovered: BackgroundSubagentReport[];
+          if (cachedReports?.length) {
+            recovered = cachedReports;
+          } else {
+            recovered = await Promise.all(
+              reportRefs.map(async (ref): Promise<BackgroundSubagentReport> => {
+                const activityOutput = failedMessage?.activities?.find(
+                  (activity) => activity.key === `${SUBAGENT_REPORT_ACTIVITY_PREFIX}${ref.spawnId}`
+                )?.output;
+                if (ref.childThreadId) {
+                  const rawChildMessages = await loadThreadMessages(ref.childThreadId);
+                  if (rawChildMessages) {
+                    const childMessages =
+                      typeof ref.childMessageCount === 'number' && ref.childMessageCount >= 0
+                        ? rawChildMessages.slice(0, ref.childMessageCount)
+                        : rawChildMessages;
+                    const lastAgent = [...childMessages]
+                      .reverse()
+                      .find((message) => message.role === 'agent' && (message.content.trim() || message.error));
+                    const output = subagentReportText(childMessages);
+                    const result = ref.ok
+                      ? output || '(subagent returned no output)'
+                      : `Subagent failed: ${lastAgent?.error || output || 'The subagent run failed.'}`;
+                    return { ...ref, result };
+                  }
+                }
+                return {
+                  ...ref,
+                  result: activityOutput || (ref.ok ? '(subagent returned no output)' : 'Subagent failed: unknown error'),
+                };
+              })
+            );
+          }
+          promptText = subagentReportsMessage(recovered);
+          retryTurnOptions = {
+            omitUserMessage: true,
+            continuation: true,
+            initialActivities: subagentReportActivities(recovered),
+            initialStatusText:
+              recovered.length === 1
+                ? 'Continuing with subagent report.'
+                : `Continuing with ${recovered.length} subagent reports.`,
+            subagentReports: recovered,
+          };
+        } else {
+          const searchEnd = failedIndex === -1 ? transcript.length - 1 : failedIndex - 1;
+          for (let index = searchEnd; index >= 0; index -= 1) {
+            const candidate = transcript[index];
+            if (candidate?.role === 'user' && (candidate.content.trim() || (candidate.attachments?.length ?? 0) > 0)) {
+              promptText = candidate.content;
+              attachments = candidate.attachments ?? [];
+              break;
+            }
+          }
+        }
+      } else if (reportRefs?.length) {
+        // Continuing a subagent-report turn after partial output still belongs
+        // to the active continuation chain.
+        retryTurnOptions = { continuation: true };
+      }
+      const result = await startTurnForThread(
+        threadId,
+        promptText,
+        attachments,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        retryTurnOptions?.continuation ? null : undefined,
+        retryTurnOptions
+      );
+      if (result.ok === false) {
+        updateThreadMessage(threadId, messageId, { retryable: true, resumeWith: mode });
+        const error = ('error' in result && result.error) || 'Could not retry the turn.';
+        toast.error(error);
+        return { ok: false, error };
+      }
+      return { ok: true };
     },
     [startTurnForThread, updateThreadMessage]
   );
+
+  useEffect(() => {
+    handleContinueRetryableErrorRef.current = handleContinueRetryableError;
+  }, [handleContinueRetryableError]);
 
   const handleSendMcpAppMessage = useCallback(
     async (threadId: string, text: string): Promise<{ ok: boolean; error?: string }> => {
@@ -7389,6 +7645,7 @@ const App: React.FC = () => {
       // Invalidate async steering preparation before releasing any run owner;
       // otherwise a late fallback can enqueue a fresh turn after this stop.
       cancelPendingSteers(threadIds);
+      clearPendingSubagentReports(threadIds);
       // Untrack and mark every run in the subtree stopped BEFORE the IPC
       // calls: interrupted result events can otherwise race in and mark them
       // Finished.
@@ -7415,6 +7672,11 @@ const App: React.FC = () => {
         if (stoppedThread.spawnId) {
           updateThread(stoppedThread.id, { spawnId: undefined });
           pendingSpawnIds.push(stoppedThread.spawnId);
+        }
+        const reportingSpawnId = reportingSubagentSpawnsRef.current.get(stoppedThread.id);
+        if (reportingSpawnId) {
+          reportingSubagentSpawnsRef.current.delete(stoppedThread.id);
+          if (!pendingSpawnIds.includes(reportingSpawnId)) pendingSpawnIds.push(reportingSpawnId);
         }
       }
       flushChunkBuffers();
@@ -7444,6 +7706,7 @@ const App: React.FC = () => {
       disposeThreadRuntime,
       markUntrackedRunStopped,
       cancelPendingSteers,
+      clearPendingSubagentReports,
     ]
   );
 
@@ -7475,8 +7738,13 @@ const App: React.FC = () => {
       if (thread.status !== 'done' && thread.status !== 'error') continue;
       updateThread(thread.id, { spawnId: undefined });
       const status = thread.status;
+      reportingSubagentSpawnsRef.current.set(thread.id, spawnId);
       // A run that just ended has its transcript loaded; load it otherwise.
       void loadThreadMessages(thread.id).then((messages) => {
+        // Stop/Delete removed this entry while the transcript was loading:
+        // that path already sent `stopped: true`, so never send a late report.
+        if (reportingSubagentSpawnsRef.current.get(thread.id) !== spawnId) return;
+        reportingSubagentSpawnsRef.current.delete(thread.id);
         if (!messages) {
           // Never report an unreadable transcript as a finished run with no
           // output: the driver would act on a result that doesn't exist.
@@ -7494,6 +7762,7 @@ const App: React.FC = () => {
         void window.orion?.reportSubagentResult?.({
           spawnId,
           ok: status === 'done',
+          childMessageCount: messages.length,
           result:
             status === 'done'
               ? output || '(no output)'
@@ -8042,11 +8311,40 @@ const App: React.FC = () => {
         window.setTimeout(() => setQueueRetryTick((tick) => tick + 1), QUEUE_RETRY_DELAY_MS);
         toast.error(`Could not send the queued message in "${current.title}": ${error}`);
       };
+      const isLegacySubagentReport =
+        next.continuation === true && !thread.remote && isLegacySubagentReportText(next.text);
       if (next.continuation) continuationTurnsRef.current.add(thread.id);
-      void startTurnForThread(thread.id, next.text, next.attachments ?? [])
+      void startTurnForThread(
+        thread.id,
+        next.text,
+        next.attachments ?? [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        isLegacySubagentReport ? null : undefined,
+        isLegacySubagentReport
+          ? {
+              omitUserMessage: true,
+              continuation: true,
+              initialActivities: [legacySubagentReportActivity(next.id, next.text)],
+              initialStatusText: 'Continuing with subagent report.',
+              subagentReports: [
+                {
+                  spawnId: `legacy-${next.id}`,
+                  childThreadId: '',
+                  title: 'Background subagent',
+                  model: '',
+                  ok: true,
+                  result: next.text,
+                },
+              ],
+            }
+          : undefined
+      )
         .then(
           (result) => {
-            if (!result.ok) putBack(result.error ?? 'the agent turn could not start');
+            if (result.ok === false) putBack(('error' in result && result.error) || 'the agent turn could not start');
           },
           (error) => putBack(error instanceof Error ? error.message : String(error))
         )
@@ -8056,33 +8354,151 @@ const App: React.FC = () => {
 
   // Background subagent reports the driver never collected with
   // wait_subagents (main/background-subagents.js) wake it once its turn has
-  // ended: they go out as a queued message, which the effect above sends.
-  const subagentReportThreadsRef = useRef(new Set<string>());
+  // ended: they stay in main until acknowledged after turn startup (surviving
+  // renderer reloads) and start a silent continuation turn with each report
+  // recorded inside the run's work log instead of as a user prompt bubble.
   const [subagentReportsTick, setSubagentReportsTick] = useState(0);
   useEffect(() => {
-    if (!window.orion?.onSubagentReportsReady) return undefined;
-    return window.orion.onSubagentReportsReady(({ threadId }) => {
+    let active = true;
+    const unsubscribe = window.orion?.onSubagentReportsReady?.(({ threadId }) => {
       subagentReportThreadsRef.current.add(threadId);
       setSubagentReportsTick((tick) => tick + 1);
     });
+    // Pick up any finished uncollected reports already waiting in main (e.g.
+    // after a renderer reload while a user turn or retry backoff was active).
+    void window.orion?.listSubagentReportThreads?.().then((result) => {
+      if (!active || !Array.isArray(result?.threadIds) || result.threadIds.length === 0) return;
+      for (const threadId of result.threadIds) subagentReportThreadsRef.current.add(threadId);
+      setSubagentReportsTick((tick) => tick + 1);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
   useEffect(() => {
+    // Wait until the persisted thread list has hydrated so recovered thread ids
+    // from listSubagentReportThreads() are never pruned against an empty store.
+    if (!storeHydrated) return;
     for (const threadId of [...subagentReportThreadsRef.current]) {
       const thread = findThread(threads, threadId);
-      if (!thread) {
+      if (!thread || thread.remote) {
         subagentReportThreadsRef.current.delete(threadId);
+        subagentReportRetryAfterRef.current.delete(threadId);
         continue;
       }
-      if (thread.status === 'running' || activeRunsByThread[threadId] || pendingTurnStartsRef.current.has(threadId)) {
+      if (takingSubagentReportsRef.current.has(threadId)) continue;
+      if (
+        thread.status === 'running' ||
+        activeRunsByThread[threadId] ||
+        pendingTurnStartsRef.current.has(threadId) ||
+        pendingRemoteSteersRef.current.has(threadId) ||
+        (thread.queuedMessages?.length ?? 0) > 0
+      ) {
         continue;
       }
-      subagentReportThreadsRef.current.delete(threadId);
-      void window.orion?.takeSubagentReports?.(threadId).then((result) => {
-        if (!result?.text || !findThread(useOrionStore.getState().threads, threadId)) return;
-        queueMessageToThread(threadId, { text: result.text, continuation: true });
-      });
+      if ((subagentReportRetryAfterRef.current.get(threadId) ?? 0) > Date.now()) continue;
+      subagentReportRetryAfterRef.current.delete(threadId);
+      const generation = subagentReportGenerationRef.current.get(threadId) ?? 0;
+      const isCancelled = () => (subagentReportGenerationRef.current.get(threadId) ?? 0) !== generation;
+      takingSubagentReportsRef.current.add(threadId);
+
+      void (async () => {
+        const scheduleBackoff = (error: string) => {
+          if (isCancelled()) return;
+          const current = findThread(useOrionStore.getState().threads, threadId);
+          if (!current || current.remote) return;
+          subagentReportThreadsRef.current.add(threadId);
+          subagentReportRetryAfterRef.current.set(threadId, Date.now() + QUEUE_RETRY_DELAY_MS);
+          window.setTimeout(() => setSubagentReportsTick((tick) => tick + 1), QUEUE_RETRY_DELAY_MS);
+          toast.error(`Could not deliver subagent report in "${current.title}": ${error}`);
+        };
+        try {
+          // Non-destructive read: entries stay in main until acknowledged
+          // after provider startup settles (or discarded on Stop/Delete).
+          const peeked = await window.orion?.peekSubagentReports?.(threadId);
+          const reports = Array.isArray(peeked?.reports) ? peeked.reports : [];
+          if (isCancelled()) return;
+          if (reports.length === 0) {
+            subagentReportThreadsRef.current.delete(threadId);
+            return;
+          }
+          const liveThread = findThread(useOrionStore.getState().threads, threadId);
+          if (!liveThread || liveThread.remote) {
+            subagentReportThreadsRef.current.delete(threadId);
+            return;
+          }
+          if (
+            liveThread.status === 'running' ||
+            activeRunsByThreadRef.current[threadId] ||
+            pendingTurnStartsRef.current.has(threadId) ||
+            pendingRemoteSteersRef.current.has(threadId) ||
+            (liveThread.queuedMessages?.length ?? 0) > 0
+          ) {
+            return;
+          }
+          const prompt = subagentReportsMessage(reports);
+          const activities = subagentReportActivities(reports);
+          const start = await startTurnForThread(
+            threadId,
+            prompt,
+            [],
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            null,
+            {
+              omitUserMessage: true,
+              continuation: true,
+              initialActivities: activities,
+              initialStatusText:
+                reports.length === 1
+                  ? 'Continuing with subagent report.'
+                  : `Continuing with ${reports.length} subagent reports.`,
+              subagentReports: reports,
+              shouldCancel: isCancelled,
+            }
+          );
+          if (isCancelled()) return;
+          if (start.ok === false) {
+            scheduleBackoff(('error' in start && start.error) || 'the agent turn could not start');
+            return;
+          }
+          // Wait for Electron startup to settle before acknowledging: if
+          // startup failed, flush the persisted transcript first so the
+          // retryable error message (and its subagentReports metadata) is
+          // durable on disk before main drops the pending report.
+          const startupResult = await start.startup;
+          if (isCancelled()) return;
+          if (!startupResult?.ok) {
+            const saved = await flushOrionThreadsSave();
+            if (!saved) {
+              scheduleBackoff('could not save the failed delivery before acknowledging');
+              return;
+            }
+          }
+          await window.orion?.ackSubagentReports?.({
+            threadId,
+            spawnIds: reports.map((entry) => entry.spawnId),
+          });
+          // Re-check main in case another subagent finished during startup.
+          const remaining = await window.orion?.peekSubagentReports?.(threadId);
+          if (!Array.isArray(remaining?.reports) || remaining.reports.length === 0) {
+            subagentReportThreadsRef.current.delete(threadId);
+          }
+        } catch (error) {
+          scheduleBackoff(error instanceof Error ? error.message : String(error));
+        } finally {
+          takingSubagentReportsRef.current.delete(threadId);
+          const backingOff = (subagentReportRetryAfterRef.current.get(threadId) ?? 0) > Date.now();
+          if (!backingOff && subagentReportThreadsRef.current.has(threadId)) {
+            setSubagentReportsTick((tick) => tick + 1);
+          }
+        }
+      })();
     }
-  }, [threads, activeRunsByThread, queueMessageToThread, subagentReportsTick]);
+  }, [storeHydrated, threads, activeRunsByThread, startTurnForThread, subagentReportsTick]);
 
   // Goal pause/clear is an intentional cancellation, so detach the live run
   // before stopping its app-server. Otherwise the SIGTERM tail can race back
@@ -9727,7 +10143,14 @@ const App: React.FC = () => {
       const runId = runsByThread.get(candidate.id);
       if (runId) runsToStop.push({ threadId: candidate.id, runId });
     }
-    if (runsToStop.length === 0) return false;
+    const hadPendingSubagentDelivery = [...threadIds].some(
+      (id) => subagentReportThreadsRef.current.has(id) || takingSubagentReportsRef.current.has(id)
+    );
+    // Invalidate pending/in-flight subagent report deliveries BEFORE the
+    // runsToStop early return: a report turn still awaiting transcript load or
+    // workspace setup has no runId yet and must still be cancelled by Stop.
+    clearPendingSubagentReports(threadIds);
+    if (runsToStop.length === 0) return hadPendingSubagentDelivery;
 
     // Stop cancellation is synchronous with the user's action. Any steering
     // refresh/save/IPC completion carrying an older generation must now exit
@@ -9743,8 +10166,11 @@ const App: React.FC = () => {
       updateThread(rootThread.id, { queuedMessages: [] });
     }
     if (restoreRootQueueToComposer && queued.length > 0) {
-      composerDraft.setText((current) => [...queued.map((q) => q.text), current].filter(Boolean).join('\n\n'));
-      composerDraft.setAttachments((current) => [...queued.flatMap((q) => q.attachments ?? []), ...current]);
+      const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
+      if (restorable.length > 0) {
+        composerDraft.setText((current) => [...restorable.map((q) => q.text), current].filter(Boolean).join('\n\n'));
+        composerDraft.setAttachments((current) => [...restorable.flatMap((q) => q.attachments ?? []), ...current]);
+      }
     }
     const pendingSpawnIds: string[] = [];
 
@@ -9756,6 +10182,11 @@ const App: React.FC = () => {
       if (stoppedThread.spawnId) {
         updateThread(stoppedThread.id, { spawnId: undefined });
         pendingSpawnIds.push(stoppedThread.spawnId);
+      }
+      const reportingSpawnId = reportingSubagentSpawnsRef.current.get(stoppedThread.id);
+      if (reportingSpawnId) {
+        reportingSubagentSpawnsRef.current.delete(stoppedThread.id);
+        if (!pendingSpawnIds.includes(reportingSpawnId)) pendingSpawnIds.push(reportingSpawnId);
       }
     }
 
@@ -10420,6 +10851,32 @@ const App: React.FC = () => {
           ...(before.workspacePath ? { workspacePath: before.workspacePath } : {}),
         });
         return { ok: true, projectId };
+      }
+      if (command.kind === 'retryTurn') {
+        const threadId = command.threadId ?? '';
+        const messageId = command.messageId ?? '';
+        const mode = command.mode === 'retry' ? 'retry' : command.mode === 'continue' ? 'continue' : null;
+        if (!threadId || !messageId || !mode) {
+          return { ok: false, error: 'Invalid retry request.' };
+        }
+        if (!state.threads.some((candidate) => candidate.id === threadId)) {
+          return { ok: false, error: 'Thread not found on this machine.' };
+        }
+        if (!(await claimRemoteSideEffect(canPrepare, claimStart))) {
+          return { ok: false, error: 'The remote Retry command expired or was cancelled.' };
+        }
+        const release = holdThreadTranscript(threadId);
+        try {
+          if (
+            !(await loadThreadMessages(threadId)) &&
+            findThread(useOrionStore.getState().threads, threadId)
+          ) {
+            return { ok: false, error: TRANSCRIPT_UNAVAILABLE_ERROR };
+          }
+          return await handleContinueRetryableErrorRef.current(threadId, messageId, mode);
+        } finally {
+          release();
+        }
       }
       if (command.kind === 'stopTurn') {
         const threadId = command.threadId ?? '';

@@ -293,7 +293,10 @@ contextBridge.exposeInMainWorld('orion', {
   // Orchestration (Orion pseudo-model subagent spawns)
   reportSubagentResult: (payload) => ipcRenderer.invoke('orchestration:subagentResult', payload),
   reportSubagentStarted: (payload) => ipcRenderer.invoke('orchestration:subagentStarted', payload),
-  takeSubagentReports: (threadId) => ipcRenderer.invoke('orchestration:takeSubagentReports', threadId),
+  peekSubagentReports: (threadId) => ipcRenderer.invoke('orchestration:peekSubagentReports', threadId),
+  ackSubagentReports: (payload) => ipcRenderer.invoke('orchestration:ackSubagentReports', payload),
+  listSubagentReportThreads: () => ipcRenderer.invoke('orchestration:listSubagentReportThreads'),
+  discardSubagentReports: (threadIds) => ipcRenderer.invoke('orchestration:discardSubagentReports', threadIds),
   onSubagentReportsReady: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('orchestration:subagentReportsReady', listener);
@@ -457,6 +460,7 @@ contextBridge.exposeInMainWorld('orion', {
   remoteRunTurn: (input) => ipcRenderer.invoke('remote:runTurn', input),
   remoteCheckoutSource: (input) => ipcRenderer.invoke('remote:checkoutSource', input),
   remoteStopTurn: (input) => ipcRenderer.invoke('remote:stopTurn', input),
+  remoteRetryTurn: (input) => ipcRenderer.invoke('remote:retryTurn', input),
   remoteSteerTurn: (input) => ipcRenderer.invoke('remote:steerTurn', input),
   remoteResolveProject: (input) => ipcRenderer.invoke('remote:resolveProject', input),
   remoteListThreads: (input) => ipcRenderer.invoke('remote:listThreads', input),

@@ -108,13 +108,30 @@ export const handleSubagentResult = (payload) => {
     ok: payload?.ok === true,
     stopped: payload?.stopped === true,
     result: payload ? subagentOutcomeText(payload) : '',
+    childMessageCount: payload?.childMessageCount,
   });
   return { ok: recorded };
 };
 
-// A driver thread whose turn ended takes the reports nobody collected.
+// A driver thread whose turn ended reads the reports nobody collected.
 export const takeSubagentReports = (threadId) =>
   typeof threadId === 'string' && threadId ? backgroundSubagents.take(threadId) : [];
+
+export const peekSubagentReports = (threadId) =>
+  typeof threadId === 'string' && threadId ? backgroundSubagents.peek(threadId) : [];
+
+export const ackSubagentReports = (threadId, spawnIds) => {
+  if (typeof threadId === 'string' && threadId) backgroundSubagents.ack(threadId, spawnIds);
+};
+
+export const listSubagentReportThreads = () => backgroundSubagents.readyDrivers();
+
+// Drops already-finished uncollected reports for stopped/deleted driver threads.
+export const discardSubagentReports = (threadIds) => {
+  for (const threadId of threadIds ?? []) {
+    if (typeof threadId === 'string' && threadId) backgroundSubagents.discard(threadId);
+  }
+};
 
 // Orchestration: stop_subagent calls waiting on the renderer to halt the
 // subthread and report back via the orchestration:subagentStopResult invoke.

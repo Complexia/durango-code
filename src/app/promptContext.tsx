@@ -9,6 +9,7 @@ import {
   type ThreadDurangoWorkspace,
 } from '../store';
 import { type AgentModel } from '../agentCatalog';
+import { formatSubagentReportContext } from '../subagent-reports.js';
 import { getThreadActivityTime } from './time';
 
 export const linkedTaskFromBoardTask = (task: OrionBoardTask): LinkedBoardTask => ({
@@ -161,18 +162,18 @@ export const buildReviewThreadContext = (thread: Pick<Thread, 'linkedTasks'>, me
 // first within the limit, the way T3 Code replays an Antigravity thread.
 export const EDITED_THREAD_CONTEXT_MAX_CHARS = 80_000;
 export const buildEditedThreadContext = (messages: Message[], reason: 'edited' | 'session-broken' = 'edited') => {
-  const entries = messages
-    .filter(
-      (message) =>
-        (message.role === 'user' || message.role === 'agent') && message.content.trim().length > 0
-    )
-    .map((message) => {
-      const role = message.role === 'user' ? 'User' : 'Assistant';
-      const attachments = (message.attachments ?? [])
-        .map((attachment) => `${attachment.name}: ${attachment.path}`)
-        .join('\n');
-      return `${role}:\n${message.content.trim()}${attachments ? `\n\nAttachments:\n${attachments}` : ''}`;
-    });
+  const entries = messages.flatMap((message) => {
+    if (message.role !== 'user' && message.role !== 'agent') return [];
+    const role = message.role === 'user' ? 'User' : 'Assistant';
+    const reportContext = message.role === 'agent' ? formatSubagentReportContext(message.activities) : '';
+    const trimmed = message.content.trim();
+    if (!trimmed && !reportContext) return [];
+    const attachments = (message.attachments ?? [])
+      .map((attachment) => `${attachment.name}: ${attachment.path}`)
+      .join('\n');
+    const body = [reportContext, trimmed].filter(Boolean).join('\n\n');
+    return [`${role}:\n${body}${attachments ? `\n\nAttachments:\n${attachments}` : ''}`];
+  });
   if (entries.length === 0) return '';
   const selected: string[] = [];
   let selectedChars = 0;

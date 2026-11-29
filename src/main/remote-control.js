@@ -3025,6 +3025,29 @@ const handleHostRequest = async (session, message) => {
         respond(result);
         return;
       }
+      case 'retryTurn': {
+        const threadId = String(message?.threadId ?? '').slice(0, 128);
+        const messageId = String(message?.messageId ?? '').slice(0, 128);
+        const mode = message?.mode === 'retry' ? 'retry' : message?.mode === 'continue' ? 'continue' : null;
+        if (!threadId || !messageId || !mode) {
+          respond({ ok: false, error: 'Invalid retry request.' });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'retryTurn',
+            threadId,
+            messageId,
+            mode,
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(deps?.requestTimeoutMs) ? Math.max(1, deps.requestTimeoutMs) : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
       case 'threadState': {
         // Settle, snooze or pin (or undo one) on a controller's mirror of a
         // thread here: this machine's sidebar files it the same way.
@@ -5109,6 +5132,40 @@ export const stopRemoteTurn = async ({ machineId, threadId } = {}) => {
       { extendOnClaim: true }
     );
     return response.ok ? { ok: true } : { ok: false, error: response.error ?? 'Stop failed.' };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+export const retryRemoteTurn = async ({ machineId, threadId, messageId, mode } = {}) => {
+  const validMode = mode === 'retry' ? 'retry' : mode === 'continue' ? 'continue' : null;
+  if (!validMode || !threadId || !messageId) {
+    return { ok: false, error: 'Invalid retry request.' };
+  }
+  try {
+    const response = await clientRequest(
+      String(machineId ?? ''),
+      {
+        t: 'retryTurn',
+        threadId: String(threadId ?? ''),
+        messageId: String(messageId ?? ''),
+        mode: validMode,
+      },
+      (Number.isFinite(deps?.requestTimeoutMs) ? Math.max(1, deps.requestTimeoutMs) : REQUEST_TIMEOUT_MS) +
+        (Number.isFinite(deps?.clientResponseGraceMs)
+          ? Math.max(0, deps.clientResponseGraceMs)
+          : CLIENT_RESPONSE_GRACE_MS),
+      { extendOnClaim: true }
+    );
+    if (!response.ok) {
+      const unsupported = response.error === 'Unsupported request.';
+      return {
+        ok: false,
+        ...(unsupported ? { unsupported: true } : {}),
+        error: unsupportedMessage(response, 'retry failed turns on the host') ?? response.error ?? 'Retry failed.',
+      };
+    }
+    return { ok: true };
   } catch (error) {
     return clientErrorResult(error);
   }

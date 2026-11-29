@@ -6,8 +6,25 @@
 // or start the same work again. For those providers spawn_subagent returns as
 // soon as the subthread has started, the report waits here, and the agent
 // collects it with wait_subagents, whose every call returns well inside the
-// limit. A report the agent never collected wakes its thread as a new message
-// once that thread's turn has ended.
+// limit. A report the agent never collected resumes its thread automatically
+// once that thread's turn has ended, recorded inside the continuation run's
+// work log rather than as a user prompt in the main chat area.
+
+import {
+  describeSubagentReport as describe,
+  subagentReportBlock as reportBlock,
+  subagentReportsMessage,
+  subagentReportActivity,
+  subagentReportActivities,
+  SUBAGENT_REPORT_ACTIVITY_PREFIX,
+} from '../subagent-reports.js';
+
+export {
+  subagentReportsMessage,
+  subagentReportActivity,
+  subagentReportActivities,
+  SUBAGENT_REPORT_ACTIVITY_PREFIX,
+};
 
 export const BACKGROUND_SUBAGENT_PROVIDERS = new Set(['antigravity']);
 export const spawnsSubagentsInBackground = (providerId) => BACKGROUND_SUBAGENT_PROVIDERS.has(providerId);
@@ -19,17 +36,12 @@ export const waitSubagentsTimeoutMs = (seconds) =>
     ? Math.min(Math.round(seconds * 1000), WAIT_SUBAGENTS_MAX_MS)
     : WAIT_SUBAGENTS_MAX_MS;
 
-const describe = (entry) => `"${entry.title}"${entry.model ? ` (${entry.model})` : ''}`;
-
 export const subagentStartedText = (entry) =>
   `Started subagent ${describe(entry)} in the background (subthread ${entry.childThreadId}). ` +
   'It keeps running after this call returns. Do not spawn it again. ' +
   'Call wait_subagents to collect its report: each call waits up to 2.5 minutes, so call it again while it says ' +
   'a subagent is still running. Start every subagent you need first, then wait for them together. ' +
-  'If your turn ends before a report is collected, it arrives later as a new message in this thread.';
-
-const reportBlock = (entry) =>
-  `### ${describe(entry)}${entry.stopped ? ' — stopped' : entry.ok ? '' : ' — failed'}\n\n${entry.result}`;
+  'If your turn ends before a report is collected, your thread automatically resumes with it.';
 
 export const waitSubagentsText = ({ finished, running }) => {
   if (finished.length === 0 && running.length === 0) {
@@ -48,20 +60,23 @@ export const waitSubagentsText = ({ finished, running }) => {
   return parts.join('\n\n');
 };
 
-export const subagentReportsMessage = (entries) =>
-  `Your background subagent${entries.length === 1 ? ' has' : 's have'} finished. ` +
-  `Report${entries.length === 1 ? '' : 's'}:\n\n${entries.map(reportBlock).join('\n\n')}`;
-
 /**
  * `onUncollected(entry)` hears of a report that finished while nobody was
  * waiting for it (not for stopped subagents: whoever stopped them knows).
  */
 export const createBackgroundSubagents = ({ onUncollected } = {}) => {
   const entries = new Map(); // spawnId -> entry
-  const listeners = new Set();
+  const listeners = new Set(); // { driverThreadId, check }
 
   const forDriver = (driverThreadId) =>
     [...entries.values()].filter((entry) => entry.driverThreadId === driverThreadId);
+
+  const hasWaiter = (driverThreadId) => {
+    for (const listener of listeners) {
+      if (listener.driverThreadId === driverThreadId) return true;
+    }
+    return false;
+  };
 
   const collect = (list) => {
     for (const entry of list) entries.delete(entry.spawnId);
@@ -83,18 +98,34 @@ export const createBackgroundSubagents = ({ onUncollected } = {}) => {
         ok: false,
         stopped: false,
         result: '',
+        childMessageCount: undefined,
       });
       return entries.get(spawnId);
     },
 
     /** Records a report. Returns false for a spawn this registry doesn't hold. */
-    finish(spawnId, { ok, stopped = false, result }) {
+    finish(spawnId, { ok, stopped = false, result, childMessageCount }) {
       const entry = entries.get(spawnId);
       if (!entry || entry.finished) return false;
-      Object.assign(entry, { finished: true, ok: ok === true, stopped: stopped === true, result: String(result ?? '') });
+      Object.assign(entry, {
+        finished: true,
+        ok: ok === true,
+        stopped: stopped === true,
+        result: String(result ?? ''),
+        ...(typeof childMessageCount === 'number' && Number.isInteger(childMessageCount) && childMessageCount >= 0
+          ? { childMessageCount }
+          : {}),
+      });
       // A waiting wait_subagents collects synchronously here.
-      for (const listener of [...listeners]) listener();
-      if (entries.has(spawnId) && !entry.stopped) onUncollected?.(entry);
+      for (const listener of [...listeners]) listener.check();
+      // Stopped subagents are never delivered uncollected: drop them right
+      // away unless an active wait_subagents for this driver is still waiting
+      // on sibling subagents (that waiter will collect and report it).
+      if (entry.stopped) {
+        if (!hasWaiter(entry.driverThreadId)) entries.delete(spawnId);
+        return true;
+      }
+      if (entries.has(spawnId)) onUncollected?.(entry);
       return true;
     },
 
@@ -106,20 +137,27 @@ export const createBackgroundSubagents = ({ onUncollected } = {}) => {
       return new Promise((resolve) => {
         let timer = null;
         // An aborted wait (the driver's run ended) collects nothing: its
-        // answer has no reader, so the reports stay for take().
+        // answer has no reader, so non-stopped reports stay for peek/take,
+        // while stopped entries are dropped if no other waiter remains.
         const settle = (aborted = false) => {
-          listeners.delete(check);
+          listeners.delete(listener);
           if (timer) clearTimeout(timer);
           signal?.removeEventListener?.('abort', onAbort);
           const mine = forDriver(driverThreadId);
+          if (aborted && !hasWaiter(driverThreadId)) {
+            collect(mine.filter((entry) => entry.finished && entry.stopped));
+          }
           resolve({
             finished: aborted ? [] : collect(mine.filter((entry) => entry.finished)),
             running: mine.filter((entry) => !entry.finished),
           });
         };
         const onAbort = () => settle(true);
-        const check = () => {
-          if (forDriver(driverThreadId).every((entry) => entry.finished)) settle();
+        const listener = {
+          driverThreadId,
+          check: () => {
+            if (forDriver(driverThreadId).every((entry) => entry.finished)) settle();
+          },
         };
         if (signal?.aborted) {
           settle(true);
@@ -129,7 +167,7 @@ export const createBackgroundSubagents = ({ onUncollected } = {}) => {
           settle();
           return;
         }
-        listeners.add(check);
+        listeners.add(listener);
         timer = setTimeout(() => settle(), Math.max(0, timeoutMs));
         signal?.addEventListener?.('abort', onAbort, { once: true });
       });
@@ -139,6 +177,34 @@ export const createBackgroundSubagents = ({ onUncollected } = {}) => {
     take(driverThreadId) {
       const done = collect(forDriver(driverThreadId).filter((entry) => entry.finished));
       return done.filter((entry) => !entry.stopped);
+    },
+
+    /** Non-destructive read of finished uncollected reports for a driver (stays in main until acked). */
+    peek(driverThreadId) {
+      return forDriver(driverThreadId).filter((entry) => entry.finished && !entry.stopped);
+    },
+
+    /** Acknowledges delivered reports by spawnId after the provider accepts the turn. */
+    ack(driverThreadId, spawnIds) {
+      const ids = new Set(Array.isArray(spawnIds) ? spawnIds : []);
+      if (ids.size === 0) return;
+      for (const entry of forDriver(driverThreadId)) {
+        if (entry.finished && ids.has(entry.spawnId)) entries.delete(entry.spawnId);
+      }
+    },
+
+    /** Driver thread ids with finished uncollected reports (lets a reloaded renderer recover them). */
+    readyDrivers() {
+      const drivers = new Set();
+      for (const entry of entries.values()) {
+        if (entry.finished && !entry.stopped && entry.driverThreadId) drivers.add(entry.driverThreadId);
+      }
+      return [...drivers];
+    },
+
+    /** Drops already-finished uncollected reports for a driver (e.g. when the user stops or deletes the thread). */
+    discard(driverThreadId) {
+      collect(forDriver(driverThreadId).filter((entry) => entry.finished));
     },
   };
 };

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
+import { isSubagentReportActivity } from '../subagent-reports.js';
 import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
@@ -463,7 +464,7 @@ const isCommandActivity = (activity: AgentActivity) =>
 export const activityAction = (activity: AgentActivity): ActivityAction => {
   if (activity.type === 'thought') return 'thought';
   if (isCommandActivity(activity)) return 'command';
-  if (activity.title.startsWith('Background task')) return 'update';
+  if (activity.title.startsWith('Background task') || isSubagentReportActivity(activity)) return 'update';
   const name = toolNameOf(activity);
   if (activity.kind === 'edit' || /^(Edit|MultiEdit|Write|NotebookEdit|apply_patch)$/.test(name) || activity.title.startsWith('File changes')) {
     return 'edit';

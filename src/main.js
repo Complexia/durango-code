@@ -98,8 +98,30 @@ import { createReasoningStream } from './main/reasoning-stream.js';
 import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiStatsFromSessionDisk, watchKimiSubagentSpawns } from './main/kimi-driver.js';
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
-import { subagentReportsMessage } from './main/background-subagents.js';
-import { callMcpToolFromBridgeSession, closeMcpBridge, registerBotToolsBridge, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, listMcpToolsFromBridgeSession, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, pendingSubagentStops, takeSubagentReports, providerSupportsRunPlugin, providerSupportsThreadReader, readMcpResourceFromBridgeSession, registerMcpBridgeForRun, startLegacyMcpCleanup, writeMuseMcpConfigRoot } from './main/mcp-bridge.js';
+import { sanitizeInitialActivities } from './subagent-reports.js';
+import {
+  ackSubagentReports,
+  callMcpToolFromBridgeSession,
+  closeMcpBridge,
+  discardSubagentReports,
+  registerBotToolsBridge,
+  handleSubagentResult,
+  handleSubagentStarted,
+  legacyMcpCleanupPromise,
+  listMcpToolsFromBridgeSession,
+  listSubagentReportThreads,
+  openCodeMcpConfigContent,
+  orionAcpHttpMcpServers,
+  orionAcpMcpServers,
+  peekSubagentReports,
+  pendingSubagentStops,
+  providerSupportsRunPlugin,
+  providerSupportsThreadReader,
+  readMcpResourceFromBridgeSession,
+  registerMcpBridgeForRun,
+  startLegacyMcpCleanup,
+  writeMuseMcpConfigRoot,
+} from './main/mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from './main/thread-reader-routing.js';
 import { DurangoError, accountKeyOf, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createBoardTasks, durangoTasksEnabled } from './main/board-tasks.js';
@@ -178,7 +200,14 @@ import {
   revokeMcpAppToolApproval,
 } from './main/mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from './main/session-fork.js';
-import { addAgentEventListener, emitAgentEvent, sendToAllWindows } from './main/events.js';
+import {
+  addAgentEventListener,
+  clearRunInitialActivities,
+  emitAgentEvent,
+  flushRunInitialActivities,
+  registerRunInitialActivities,
+  sendToAllWindows,
+} from './main/events.js';
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
 import {
   canUndoTheme,
@@ -257,6 +286,7 @@ import {
   followRemoteThreads,
   shutdownRemoteControl,
   startRemotePairing,
+  retryRemoteTurn,
   stopRemoteTurn,
   steerRemoteTurn,
   waitForRemoteControlPersistence,
@@ -2607,6 +2637,7 @@ ipcMain.handle('remote:fetchThread', afterRemoteControlInit((_event, input) => f
 ipcMain.handle('remote:runTurn', afterRemoteControlInit((_event, input) => runRemoteTurn(input)));
 ipcMain.handle('remote:checkoutSource', afterRemoteControlInit((_event, input) => checkoutRemoteSource(input)));
 ipcMain.handle('remote:stopTurn', afterRemoteControlInit((_event, input) => stopRemoteTurn(input)));
+ipcMain.handle('remote:retryTurn', afterRemoteControlInit((_event, input) => retryRemoteTurn(input)));
 ipcMain.handle('remote:steerTurn', afterRemoteControlInit((_event, input) => steerRemoteTurn(input)));
 ipcMain.handle('remote:resolveProject', afterRemoteControlInit((_event, input) => resolveRemoteProject(input)));
 ipcMain.handle('remote:listThreads', afterRemoteControlInit((_event, input) => listRemoteThreads(input)));
@@ -7738,11 +7769,37 @@ ipcMain.handle('orchestration:subagentResult', (_event, payload) => handleSubage
 // call returns now (background-subagents.js).
 ipcMain.handle('orchestration:subagentStarted', (_event, payload) => handleSubagentStarted(payload));
 
-// A driver thread whose turn ended takes the background subagent reports it
-// never collected, to receive them as a new message.
-ipcMain.handle('orchestration:takeSubagentReports', (_event, threadId) => {
-  const entries = takeSubagentReports(threadId);
-  return entries.length > 0 ? { text: subagentReportsMessage(entries) } : { text: '' };
+// A driver thread whose turn ended reads the background subagent reports it
+// never collected, keeping them in main until delivery is acknowledged.
+// Redact persisted metadata fields (title/model) before handing them to the
+// renderer so known secrets never land in Message.subagentReports.
+const serializeSubagentReports = (entries) =>
+  entries.map(({ spawnId, childThreadId, title, model, ok, result, childMessageCount }) => ({
+    spawnId,
+    childThreadId,
+    title: redactSecrets(title),
+    model: redactSecrets(model),
+    ok,
+    result,
+    ...(typeof childMessageCount === 'number' ? { childMessageCount } : {}),
+  }));
+
+ipcMain.handle('orchestration:peekSubagentReports', (_event, threadId) => ({
+  reports: serializeSubagentReports(peekSubagentReports(threadId)),
+}));
+
+ipcMain.handle('orchestration:ackSubagentReports', (_event, payload) => {
+  ackSubagentReports(payload?.threadId, payload?.spawnIds);
+  return { ok: true };
+});
+
+ipcMain.handle('orchestration:listSubagentReportThreads', () => ({
+  threadIds: listSubagentReportThreads(),
+}));
+
+ipcMain.handle('orchestration:discardSubagentReports', (_event, threadIds) => {
+  discardSubagentReports(Array.isArray(threadIds) ? threadIds : [threadIds]);
+  return { ok: true };
 });
 
 // The renderer reports a subagent stop's outcome here, unblocking the
@@ -7775,6 +7832,11 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
   });
   // Paired controllers stream the run's events into their copy of this message.
   noteAgentRunOutputMessage(runId, input?.outputMessageId, input?.threadId);
+  const initialActivities = sanitizeInitialActivities(input?.initialActivities);
+  if (initialActivities.length > 0 && typeof input?.threadId === 'string' && input.threadId) {
+    registerRunInitialActivities(runId, input.threadId, initialActivities);
+  }
+  let turnStarted = false;
   try {
     if (!input?.threadId || !input?.projectPath || !input?.prompt || !input?.modelId) {
       return { ok: false, error: 'Missing threadId, projectPath, prompt, or modelId.' };
@@ -7856,6 +7918,10 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       input.aside || input.codexReview
         ? []
         : await accountConnectors.forRun({ taken: orionMcps.servers.map((server) => server.name) });
+    if (startupController.signal.aborted) {
+      const aborted = startingAgentRuns.get(runId);
+      return aborted?.abortError ? { ok: false, error: aborted.abortError } : { ok: true, runId };
+    }
     if (orionMcps.needsSignIn.length > 0) {
       emitAgentEvent(event.sender, {
         runId,
@@ -7892,7 +7958,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     // turn boundaries. `/btw` asides must not touch the thread's live
     // session, so they keep the one-shot forked-CLI path below.
     if (model.providerId === 'claude' && !input.aside) {
-      return await runClaudeSdkTurn({
+      const claudeResult = await runClaudeSdkTurn({
         sender: event.sender,
         input: {
           ...input,
@@ -7905,6 +7971,8 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
         runId,
         initialSnapshot: orchestrationSnapshot,
       });
+      if (claudeResult?.ok) turnStarted = true;
+      return claudeResult;
     }
 
     const beforeSnapshot =
@@ -9222,11 +9290,19 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       throw error;
     }
 
+    turnStarted = true;
     return { ok: true, runId };
   } catch (error) {
     console.error('agent:runTurn error', error);
     return { ok: false, error: error?.message ?? String(error) };
   } finally {
+    if (!turnStarted) {
+      if (!startupController.signal.aborted && !appShutdownRequested) {
+        flushRunInitialActivities(event.sender, runId);
+      } else {
+        clearRunInitialActivities(runId);
+      }
+    }
     startingAgentRuns.delete(runId);
   }
 });
