@@ -32,6 +32,10 @@ cd "$(durango-code ws path fix-sidebar-dots)"
 - Do all of the task's work inside the workspace, including installs, dev
   servers and tests. If your shell starts in the base checkout on later turns,
   `cd` back into the workspace (or use its paths) before running anything.
+- If `durango-code ws new --help` lists `--no-copy-env`, new workspaces copy
+  local env files such as `.env.local` and `.dev.vars` by default. Pass that
+  flag to skip the copy. If env files are missing from your workspace, use
+  `durango-code env files pull` to restore them from the vault.
 - Ports: use the workspace's block (`$PORT`, `$DURANGO_PORT_<TARGET>` in
   `.durango/ws.env`), never a hard-coded port.
 - To continue an existing open change (yours from an earlier thread, or another

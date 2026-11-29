@@ -1,4 +1,5 @@
 import { app } from 'electron';
+import { cliRuntimePrelude } from '../../scripts/linux-cli-launcher.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -67,26 +68,10 @@ const wrapperPath = () => path.join(bundledCliBinDir(), 'durango-code.mjs');
 // children and restores it only for the CLI's own re-launch of this binary
 // (the local train, train.ts ensureLocalTrain).
 const wrapperSource = (entry) => `// Written by Durango Code: runs the durango-code CLI bundled with the app.
-import { createRequire, syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const require = createRequire(import.meta.url);
-const childProcess = require('node:child_process');
-delete process.env.ELECTRON_RUN_AS_NODE;
-const spawn = childProcess.spawn;
-childProcess.spawn = function (command, args, options) {
-  if (command === process.execPath) {
-    const hasArgs = Array.isArray(args);
-    const spawnOptions = (hasArgs ? options : args) ?? {};
-    const env = { ...(spawnOptions.env ?? process.env), ELECTRON_RUN_AS_NODE: '1' };
-    return hasArgs
-      ? spawn.call(this, command, args, { ...spawnOptions, env })
-      : spawn.call(this, command, { ...spawnOptions, env });
-  }
-  return spawn.apply(this, arguments);
-};
-syncBuiltinESMExports();
+${cliRuntimePrelude}
 
 // Run by the app binary started as the CLI (runBundledCliInForeground), which
 // waits in spawnSync and cannot forward signals: if it is killed, stop too

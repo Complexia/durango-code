@@ -8,6 +8,12 @@ base checkout under `~/.durango/ws/<repo>/<name>`, copy-on-write clones of its
 `.durango/ws.env`. Agents and the app drive the same CLI, so a workspace the app
 made and one an agent made are interchangeable.
 
+`ws new` also copies local env files such as `.env.local`, `.dev.vars`, and
+files listed in `[workspace] env_files` in `durango.toml`. It skips symlinks
+and writes each copy with mode `0600`. Use `ws new <name> --no-copy-env` to
+skip copying for one workspace, or set `copy_env = false` under `[workspace]`
+to disable it by default for the repository.
+
 Workspaces replace Rifts (copy-on-write clones), which were removed, as were
 the Epics that owned them. Any `.rifts/` directories they created stay on disk
 untouched.
@@ -134,18 +140,15 @@ app's own workspace features always run the bundled copy. A small wrapper keeps
 `ELECTRON_RUN_AS_NODE` away from the processes the CLI starts (dev servers,
 `ws run` commands), except the CLI's own background train.
 
-On Linux the `.deb` and `.pacman` packages install the app itself as
-`/usr/bin/durango-code` (they always name the `/usr/bin` link after the package),
-which comes before `<userData>/bin` on `PATH`. So the app binary doubles as the
-CLI: started with a CLI command word (after any leading options, as in
-`--json ws list`) or `--version` / `--help` (`src/main/cli-argv.js`), it writes
-the launchers, runs the bundled CLI in the foreground and exits with its code,
-before any window or single-instance lock exists
-(`src/main/run-cli-from-argv.js`). Any other launch (no arguments, an `orion://`
-URL, Chromium switches) starts the app as usual. Before this, such calls found
-the running instance and quit silently with exit 0. The app process waits in
-`spawnSync` and cannot forward signals, so the wrapper stops the CLI when that
-process dies. A dev build run this way uses its own profile's `bin`.
+On Linux, `/usr/bin/durango-code` points to
+`/usr/lib/durango-code/durango-code-launcher` in the Debian and Arch packages.
+For CLI calls such as `--json ws list` or `--version`, the launcher uses `exec`
+to run `resources/cli-launcher.mjs` with `ELECTRON_RUN_AS_NODE=1`. This skips
+Electron's GUI startup and delivers terminal signals directly to the CLI.
+For desktop launches, including an `orion://` callback, the launcher uses
+`exec` to start the Electron binary with the original arguments.
+`src/main/run-cli-from-argv.js` still handles development launches such as
+`electron . ws list` and direct calls to `/usr/lib/durango-code/durango-code`.
 
 Agents need a signed-in CLI to open and land changes. When the CLI has no
 credential, the app signs it in with the Durango account (Settings → Workspaces

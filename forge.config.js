@@ -25,6 +25,7 @@ const packagerTmpdir = path.join(
 // Linux needs a lowercase, space-free executable for /usr/bin and the
 // .desktop entry. macOS and Windows keep the "Durango Code" executable.
 const linuxExecutableName = 'durango-code';
+const linuxLauncherName = 'durango-code-launcher';
 const isLinuxBuild = process.platform === 'linux';
 const isMacBuild = process.platform === 'darwin';
 // SnapShot's capture helper (native/snapshot-helper), compiled by the
@@ -78,6 +79,11 @@ module.exports = {
       if (platform !== 'darwin' || !isMacBuild) return;
       const { buildSnapshotHelper } = await import('./scripts/build-snapshot-helper.mjs');
       buildSnapshotHelper();
+    },
+    postPackage: async (_forgeConfig, { outputPaths, platform }) => {
+      if (platform !== 'linux') return;
+      const { installLinuxCliLauncher } = await import('./scripts/linux-cli-launcher.mjs');
+      for (const outputPath of outputPaths) installLinuxCliLauncher(outputPath);
     },
     // The Vite plugin packages only the `.vite` bundle (everything else is
     // ignored), so runtime externals must be copied into the app manually.
@@ -213,7 +219,7 @@ module.exports = {
       config: {
         options: {
           name: linuxExecutableName,
-          bin: linuxExecutableName,
+          bin: linuxLauncherName,
           productName: 'Durango Code',
           genericName: 'Agentic IDE',
           homepage: 'https://durango.sh/code',

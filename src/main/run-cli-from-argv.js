@@ -1,9 +1,6 @@
-// Side-effect module: main.js imports this right after pin-app-identity.js (so
-// userData, where the CLI launchers live, is already pinned) and before any
-// window, single-instance lock or helper process exists. When the app binary
-// was started as the `durango-code` CLI (cli-argv.js: /usr/bin/durango-code on
-// Linux is the app), run the bundled CLI in this terminal and exit with its
-// code; the rest of the app never starts.
+// Direct Electron launches (including `electron .` in development) still
+// need CLI routing. main.js loads this after pinning userData and before
+// taking the single-instance lock or starting any windows or helpers.
 import { app } from 'electron';
 import path from 'node:path';
 import { devUserDataPath } from './app-identity.js';

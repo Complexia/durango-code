@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -7,41 +8,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { cliArgsFromArgv } from '../src/main/cli-argv.js';
-
-// The app binary started as the `durango-code` CLI (/usr/bin/durango-code on
-// Linux is the app): cli-argv.js decides, run-cli-from-argv.js runs the
-// bundled CLI in the foreground and exits with its code.
-
-// --- Which launches are CLI calls -------------------------------------------------
+import { CLI_COMMANDS, CLI_FLAGS, cliArgsFromArgv } from '../src/main/cli-argv.js';
+import {
+  installLinuxCliLauncher, LINUX_CLI_BOOTSTRAP_RELATIVE, LINUX_LAUNCHER_NAME,
+  renderLinuxCliBootstrap, renderLinuxLauncherScript,
+} from './linux-cli-launcher.mjs';
 
 const exe = '/usr/lib/durango-code/durango-code';
-assert.deepEqual(cliArgsFromArgv([exe, 'ws', 'new', 'rich-messages']), ['ws', 'new', 'rich-messages']);
-assert.deepEqual(cliArgsFromArgv([exe, 'change', 'create', '--title', 'x']), ['change', 'create', '--title', 'x']);
-assert.deepEqual(cliArgsFromArgv([exe, 'land', '--all']), ['land', '--all']);
-assert.deepEqual(cliArgsFromArgv([exe, 'git-credential', 'get']), ['git-credential', 'get']);
-for (const flag of ['--version', '-v', '--help', '-h']) assert.deepEqual(cliArgsFromArgv([exe, flag]), [flag]);
-// Development: `electron . ws list`.
+const cliCases = [
+  ...Array.from(CLI_COMMANDS, (cmd) => [cmd]),
+  ...['sl', 'smartlog', 'log', 'show', 'history', 'blame', 'revert', 'commit'].map((cmd) => ['--json', cmd]),
+  ...['--version', '-v', '--help', '-h'].map((flag) => [flag]),
+  ['ws', 'new', 'rich-messages'], ['change', 'create', '--title', 'x'],
+  ['land', '--all'], ['git-credential', 'get'], ['--json', 'ws', 'list'],
+  ['--path', '/repo', 'status'], ['--path=/repo', 'status'], ['--json', '--version'],
+  ['--help', '--path', '/repo'], ['--path', '', '-v'], ['--', 'status'],
+  ['ws', 'run', '--', '', 'two words', "quote's", '$HOME', '*', 'two\nlines'],
+];
+const guiCases = [
+  [], ['.'], ['orion://auth/callback?code=abc'], ['--no-sandbox'],
+  ['--password-store=gnome-libsecret'], ['/home/me/project'],
+  ['--password-store=gnome-libsecret', 'orion://auth/callback?code=abc'],
+  ['--no-sandbox', '/home/me/project'], ['orion://auth/callback', 'ws'], ['wsx'],
+  ['--version', 'project'], ['--help', ''], ['--path=/repo', 'project', 'status'],
+  ['--path', '/repo', 'project', '--version'], [''],
+];
+for (const args of cliCases) assert.deepEqual(cliArgsFromArgv([exe, ...args]), args);
+for (const args of guiCases) assert.equal(cliArgsFromArgv([exe, ...args]), null);
 assert.deepEqual(cliArgsFromArgv(['electron', '.', 'ws', 'list'], { defaultApp: true }), ['ws', 'list']);
-
-// Ordinary app launches stay app launches.
-assert.equal(cliArgsFromArgv([exe]), null);
-assert.equal(cliArgsFromArgv([exe, 'orion://auth/callback?code=abc']), null);
-assert.equal(cliArgsFromArgv([exe, '--no-sandbox']), null);
-assert.equal(cliArgsFromArgv([exe, '--password-store=gnome-libsecret']), null);
-assert.equal(cliArgsFromArgv([exe, '/home/me/project']), null);
 assert.equal(cliArgsFromArgv(['electron', '.'], { defaultApp: true }), null);
-// Options before the command, with or without a value.
-assert.deepEqual(cliArgsFromArgv([exe, '--json', 'ws', 'list']), ['--json', 'ws', 'list']);
-assert.deepEqual(cliArgsFromArgv([exe, '--path', '/repo', 'status']), ['--path', '/repo', 'status']);
-assert.deepEqual(cliArgsFromArgv([exe, '--path=/repo', 'status']), ['--path=/repo', 'status']);
-assert.deepEqual(cliArgsFromArgv([exe, '--json', '--version']), ['--json', '--version']);
-// A plain positional before any command word is an app launch.
-assert.equal(cliArgsFromArgv([exe, '--password-store=gnome-libsecret', 'orion://auth/callback?code=abc']), null);
-assert.equal(cliArgsFromArgv([exe, '--no-sandbox', '/home/me/project']), null);
-assert.equal(cliArgsFromArgv([exe, 'orion://auth/callback', 'ws']), null);
-// Not a CLI command word.
-assert.equal(cliArgsFromArgv([exe, 'wsx']), null);
 
 // --- End to end, in Electron -------------------------------------------------------
 
@@ -71,6 +66,8 @@ app.exit(0);
 try {
   await build({ entryPoints: [path.join(testRoot, 'entry.mjs')], outfile: fixture, bundle: true, platform: 'node', format: 'esm', packages: 'external' });
   const electron = createRequire(import.meta.url)('electron');
+  await fs.mkdir(path.join(testRoot, 'home'));
+  if (process.platform === 'linux') await testLinuxLauncher(electron);
   const run = (args) => {
     const result = spawnSync(electron, [fixture, ...args], {
       encoding: 'utf8',
@@ -88,7 +85,6 @@ try {
     if (result.error) throw result.error;
     return result;
   };
-  await fs.mkdir(path.join(testRoot, 'home'));
 
   const version = run(['--version']);
   assert.equal(version.status, 0, version.stderr);
@@ -163,3 +159,114 @@ try {
 }
 
 console.log('test-cli-from-argv: ok');
+
+async function testLinuxLauncher(electron) {
+  const prefix = path.join(testRoot, "package with space's");
+  const appDir = path.join(prefix, 'lib', 'durango-code');
+  const binDir = path.join(prefix, 'bin');
+  const launcher = path.join(binDir, 'durango-code');
+  const binary = path.join(appDir, 'durango-code');
+  const script = path.join(appDir, LINUX_LAUNCHER_NAME);
+  const bootstrap = path.join(appDir, LINUX_CLI_BOOTSTRAP_RELATIVE);
+  const bundledPackage = path.join(appDir, 'resources', 'app.asar.unpacked', 'node_modules', 'durango-code');
+  const env = {
+    ...process.env,
+    HOME: path.join(testRoot, 'home'),
+    PATH: `${binDir}:${process.env.PATH}`,
+    ORION_BUNDLED_CLI_DIR: '',
+    DURANGO_CODE_TOKEN: '',
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const run = (command, args, extraEnv = {}) => execFileSync(command, args, {
+    cwd: prefix, env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 30_000,
+  });
+
+  installLinuxCliLauncher(appDir);
+  assert.equal((await fs.stat(script)).mode & 0o777, 0o755);
+  assert.equal((await fs.stat(bootstrap)).mode & 0o777, 0o644);
+  assert.equal(await fs.readFile(script, 'utf8'), renderLinuxLauncherScript({
+    commands: CLI_COMMANDS, flags: CLI_FLAGS, executableName: 'durango-code', bootstrapRelative: LINUX_CLI_BOOTSTRAP_RELATIVE,
+  }));
+  assert.equal(await fs.readFile(bootstrap, 'utf8'), renderLinuxCliBootstrap());
+  await fs.mkdir(binDir);
+  await fs.symlink(path.relative(binDir, script), launcher);
+  await fs.writeFile(binary, `#!/bin/sh
+printf '%s\\0' "\${ELECTRON_RUN_AS_NODE-unset}"
+for arg do printf '%s\\0' "$arg"; done
+`, { mode: 0o755 });
+
+  const recorded = (args, extraEnv) => run(launcher, args, extraEnv).split('\0').slice(0, -1);
+  assert.deepEqual(recorded(['--version']), ['unset', '--version'], 'missing CLI uses Electron fallback');
+  assert.deepEqual(
+    recorded(['--version'], { ORION_BUNDLED_CLI_DIR: path.join(testRoot, 'unbuilt-cli') }),
+    ['unset', '--version'],
+    'stale ORION_BUNDLED_CLI_DIR without dist/index.js falls back to Electron',
+  );
+  await fs.mkdir(path.dirname(bundledPackage), { recursive: true });
+  await fs.symlink(cliDir, bundledPackage);
+  for (const args of [...cliCases, ...guiCases]) {
+    const cliArgs = cliArgsFromArgv([exe, ...args]);
+    assert.deepEqual(recorded(args), cliArgs ? ['1', bootstrap, ...cliArgs] : ['unset', ...args], JSON.stringify(args));
+  }
+  for (const args of guiCases) {
+    assert.deepEqual(recorded(args, { ELECTRON_RUN_AS_NODE: '1' }), ['unset', ...args], JSON.stringify(args));
+  }
+  await fs.unlink(bootstrap);
+  assert.deepEqual(recorded(['--version'], { ORION_BUNDLED_CLI_DIR: cliDir }), ['unset', '--version'], 'missing bootstrap');
+  installLinuxCliLauncher(appDir);
+
+  await fs.unlink(binary);
+  await fs.symlink(electron, binary);
+  assert.equal(run('durango-code', ['--version']).trim(), cliVersion);
+  const list = JSON.parse(run('./bin/durango-code', ['--json', 'ws', 'list']));
+  assert.ok(Array.isArray(list.workspaces));
+
+  // A CLI probe reports the public argv[1], the real PID, and what child
+  // processes see. Use an override to also exercise packages outside the asar.
+  const probe = path.join(testRoot, 'probe');
+  await fs.mkdir(path.join(probe, 'dist'), { recursive: true });
+  await fs.writeFile(path.join(probe, 'package.json'), '{"type":"module"}');
+  await fs.writeFile(path.join(probe, 'dist', 'index.js'), `
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+async function output(command, args, options) {
+  const child = spawn(command, args, options);
+  const done = once(child, 'close');
+  let text = '';
+  for await (const chunk of child.stdout) text += chunk;
+  const [status] = await done;
+  if (status !== 0) throw new Error(command + ' exited ' + status);
+  return text.trim();
+}
+console.log(JSON.stringify({
+  pid: process.pid, argv: process.argv.slice(1),
+  nodeMode: process.env.ELECTRON_RUN_AS_NODE,
+  invokedPath: process.env.DURANGO_CODE_INVOKED_PATH, invokedAs: process.env.DURANGO_CODE_INVOKED_AS,
+  noUpdate: process.env.DURANGO_CODE_NO_UPDATE_CHECK,
+  shell: await output('/bin/sh', ['-c', 'echo "\${ELECTRON_RUN_AS_NODE-unset}"']),
+  electron: await output(process.execPath, ['-p', 'process.env.ELECTRON_RUN_AS_NODE + process.env.PROBE'], { env: { PROBE: '-child' } }),
+}));
+setInterval(() => {}, 1000);
+`);
+  const args = ['ws', 'serve', 'some workspace'];
+  const child = spawn('./bin/durango-code', args, {
+    cwd: prefix, env: { ...env, ORION_BUNDLED_CLI_DIR: probe }, stdio: ['ignore', 'pipe', 'inherit'],
+    timeout: 30_000, killSignal: 'SIGKILL',
+  });
+  const exited = once(child, 'exit');
+  try {
+    let output = '';
+    for await (const chunk of child.stdout) {
+      output += chunk;
+      if (output.includes('\n')) break;
+    }
+    assert.deepEqual(JSON.parse(output), {
+      pid: child.pid, argv: [launcher, ...args], noUpdate: '1', shell: 'unset', electron: '1-child',
+    });
+    child.kill('SIGTERM');
+    assert.deepEqual(await exited, [null, 'SIGTERM']);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  }
+}

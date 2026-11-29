@@ -1,12 +1,5 @@
-// Whether this launch of the app binary is really a `durango-code` CLI call.
-//
-// The Linux packages install the app itself as /usr/bin/durango-code (the
-// .deb/.pacman put /usr/bin/<package name> there, and the package is
-// `durango-code`). That name wins on PATH over the bundled CLI launchers in
-// <userData>/bin, so `durango-code ws new …` from an agent or a terminal
-// started the desktop app, which found the running instance and quit: exit 0,
-// no output, nothing done. run-cli-from-argv.js hands such calls to the
-// bundled CLI instead.
+// Shared CLI routing rules for the packaged Linux launcher and direct launches
+// of the Electron binary (run-cli-from-argv.js).
 //
 // The command is the first CLI command word, after any leading options (the
 // CLI parses options anywhere: `durango-code --json ws list`). An option may
@@ -20,6 +13,7 @@
 export const CLI_COMMANDS = new Set([
   'activity',
   'approve',
+  'blame',
   'bucket',
   'build',
   'change',
@@ -27,6 +21,7 @@ export const CLI_COMMANDS = new Set([
   'clone',
   'collaborator',
   'collaborators',
+  'commit',
   'configure',
   'deploy',
   'deploys',
@@ -34,8 +29,10 @@ export const CLI_COMMANDS = new Set([
   'env',
   'environment',
   'git-credential',
+  'history',
   'land',
   'list',
+  'log',
   'login',
   'logout',
   'logs',
@@ -50,11 +47,15 @@ export const CLI_COMMANDS = new Set([
   'repo',
   'repos',
   'resources',
+  'revert',
   'run',
   'secret',
   'secrets',
   'service',
   'setup-git',
+  'show',
+  'sl',
+  'smartlog',
   'source',
   'status',
   'train',
@@ -63,7 +64,7 @@ export const CLI_COMMANDS = new Set([
   'ws',
 ]);
 
-const CLI_FLAGS = new Set(['--version', '-v', '--help', '-h']);
+export const CLI_FLAGS = new Set(['--version', '-v', '--help', '-h']);
 
 /**
  * The CLI arguments when `argv` (process.argv) is a CLI call, else null.
