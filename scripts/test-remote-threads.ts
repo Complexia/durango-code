@@ -150,6 +150,56 @@ console.log('ok  refreshes wait for a just-started turn and keep this machine’
   // A thread not yet started there sends everything.
   const fresh = { ...mirror, remote: { machineId: 'm', machineName: 'omarchy' } } as unknown as Thread;
   assert.equal(remoteTurnSettingsToSend(fresh, 'claude').accessMode, 'full-access');
+
+  // Host baseline omitted effort initially (e.g. default effort never reported);
+  // local user picks effort -> tracked in localEditedSettings -> subsequent host
+  // sync reporting a different effort must NOT clobber the local pick, and the
+  // next turn transmits the local pick until the host acknowledges it.
+  const emptyBaselineMirror = {
+    ...thread,
+    modelId: 'antigravity:gemini-3-flash',
+    antigravityReasoningEffort: 'high',
+    remote: {
+      machineId: 'm',
+      machineName: 'omarchy',
+      threadId: 'h2',
+      hostSettings: { modelId: 'antigravity:gemini-3-flash', accessMode: 'full-access' },
+      localEditedSettings: ['antigravityReasoningEffort'],
+    },
+  } as unknown as Thread;
+  const hostReportsMedium = adoptRemoteSettings(emptyBaselineMirror, {
+    modelId: 'antigravity:gemini-3-flash',
+    accessMode: 'full-access',
+    antigravityReasoningEffort: 'medium',
+  });
+  assert.deepEqual(
+    hostReportsMedium.patch,
+    {},
+    'host sync must not overwrite a local effort pick when initial host baseline omitted effort'
+  );
+  assert.deepEqual(hostReportsMedium.localEditedSettings, ['antigravityReasoningEffort']);
+  assert.deepEqual(
+    remoteTurnSettingsToSend(
+      {
+        ...emptyBaselineMirror,
+        remote: {
+          ...emptyBaselineMirror.remote!,
+          hostSettings: hostReportsMedium.hostSettings,
+          localEditedSettings: hostReportsMedium.localEditedSettings,
+        },
+      } as Thread,
+      'antigravity'
+    ),
+    { reasoningEffort: 'high' }
+  );
+  // Once the host acknowledges the same effort value, localEditedSettings clears.
+  const hostAcknowledges = adoptRemoteSettings(emptyBaselineMirror, {
+    modelId: 'antigravity:gemini-3-flash',
+    accessMode: 'full-access',
+    antigravityReasoningEffort: 'high',
+  });
+  assert.deepEqual(hostAcknowledges.patch, {});
+  assert.deepEqual(hostAcknowledges.localEditedSettings, []);
   console.log('ok  that machine’s settings win unless changed here; turns send only changes');
 }
 

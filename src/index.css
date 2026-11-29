@@ -4961,7 +4961,8 @@ body {
   color: var(--text-muted);
 }
 
-.tasks-float-card.failed .tasks-float-state.ended {
+.tasks-float-card.failed .tasks-float-state.ended,
+.tasks-float-state.ended.failed {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--danger);
 }

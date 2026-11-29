@@ -68,6 +68,7 @@ import {
   extractClaudeReasoningFromJsonEvent,
   extractClaudeTextFromJsonEvent,
   extractSessionIdFromJsonEvent,
+  normalizePlanStepStatus,
   stringifySummary,
   summarizePlanProgress,
 } from './stream-adapters.js';
@@ -1136,6 +1137,17 @@ export const claudeMessageOpensTurn = (message) =>
 // surface, matching the Claude Code TUI.
 export const CLAUDE_TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TodoWrite']);
 export const CLAUDE_TASK_STATUSES = new Set(['pending', 'in_progress', 'completed', 'skipped', 'failed']);
+const CLAUDE_TASK_STATUS_ALIASES = new Set([
+  'pending',
+  'in_progress',
+  'inprogress',
+  'active',
+  'completed',
+  'done',
+  'skipped',
+  'failed',
+  'error',
+]);
 
 // Returns true when the session's task list changed.
 export const processClaudeTaskMessage = (session, message) => {
@@ -1154,7 +1166,7 @@ export const processClaudeTaskMessage = (session, message) => {
             `todo:${index}`,
             {
               subject: String(todo?.content ?? ''),
-              status: CLAUDE_TASK_STATUSES.has(todo?.status) ? todo.status : 'pending',
+              status: normalizePlanStepStatus(todo?.status, todo?.completed === true),
             },
           ])
         );
@@ -1188,15 +1200,18 @@ export const processClaudeTaskMessage = (session, message) => {
       } else if (pending.name === 'TaskUpdate') {
         const taskId = pending.input.taskId != null ? String(pending.input.taskId) : null;
         if (!taskId) continue;
-        const status = String(structured?.statusChange?.to ?? pending.input.status ?? '');
+        const rawStatus = structured?.statusChange?.to ?? pending.input.status;
+        const statusText = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
         const task = session.tasks.get(taskId) ?? { subject: `Task #${taskId}`, status: 'pending' };
         if (typeof pending.input.subject === 'string' && pending.input.subject.trim()) {
           task.subject = pending.input.subject.trim();
         }
-        if (status === 'deleted' || status === 'cancelled') {
+        if (statusText === 'deleted' || statusText === 'cancelled') {
           session.tasks.delete(taskId);
         } else {
-          if (CLAUDE_TASK_STATUSES.has(status)) task.status = status;
+          if (statusText && CLAUDE_TASK_STATUS_ALIASES.has(statusText)) {
+            task.status = normalizePlanStepStatus(statusText);
+          }
           session.tasks.set(taskId, task);
         }
         changed = true;

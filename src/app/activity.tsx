@@ -301,9 +301,7 @@ export const FloatingTasksCard: React.FC<{
   const entries = activity.plan ?? [];
   const summary = summarizePlanEntries(entries);
   const activeEntry = entries.find((entry) => entry.status === 'in_progress');
-  const failedEntry = !activeEntry ? entries.find((entry) => entry.status === 'failed') : undefined;
-  const collapsedEntry = activeEntry ?? (!runRunning ? failedEntry : undefined);
-  const cardFailed = runStatus === 'error' || (!runRunning && summary.failed > 0);
+  const failedEntry = entries.find((entry) => entry.status === 'failed');
   // A finished-but-incomplete plan is the interesting case: say the run ended
   // and keep pointing at the task it never got past. When all steps resolved
   // as completed/skipped with no failures, treat the checklist as done rather
@@ -314,6 +312,14 @@ export const FloatingTasksCard: React.FC<{
         ? 'Failed'
         : endedRunLabel(runStatus)
       : null;
+  // When the run failed on a plan step, point the collapsed caption at the
+  // explicitly failed step instead of an unrelated in-progress entry.
+  const collapsedEntry =
+    !runRunning && failedEntry && endedLabel === 'Failed'
+      ? failedEntry
+      : activeEntry ?? (!runRunning || summary.allSettled ? failedEntry : undefined);
+  const cardFailed =
+    runStatus === 'error' || (summary.failed > 0 && (!runRunning || summary.allSettled));
 
   return (
     <div
@@ -348,6 +354,8 @@ export const FloatingTasksCard: React.FC<{
             <span className="tasks-float-state done">
               <Check size={12} />
             </span>
+          ) : summary.allSettled && summary.failed > 0 ? (
+            <span className="tasks-float-state ended failed">Failed</span>
           ) : runRunning ? (
             <span className="agent-plan-spinner" aria-hidden="true" />
           ) : (

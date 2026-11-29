@@ -227,25 +227,36 @@ export const summarizePlanProgress = (plan) => {
 // pending/in-progress/completed/skipped/failed statuses. When the stream only
 // has booleans, the first unfinished step is the best available active-step signal.
 export const codexPlanActivity = (items) => {
-  const plan = (Array.isArray(items) ? items : [])
-    .map((item) => ({
-      content: String(item?.text ?? item?.step ?? item?.content ?? '').trim(),
-      status: normalizePlanStepStatus(item?.status, item?.completed === true),
-    }))
-    .filter((item) => item.content);
-  if (plan.length === 0) return null;
+  const rawItems = (Array.isArray(items) ? items : []).filter((item) =>
+    Boolean(String(item?.text ?? item?.step ?? item?.content ?? '').trim())
+  );
+  if (rawItems.length === 0) return null;
 
-  if (!plan.some((item) => item.status === 'in_progress')) {
+  const hasExplicitStatus = rawItems.some(
+    (item) => typeof item?.status === 'string' && item.status.trim().length > 0
+  );
+  const plan = rawItems.map((item) => ({
+    content: String(item?.text ?? item?.step ?? item?.content ?? '').trim(),
+    status: normalizePlanStepStatus(item?.status, item?.completed === true),
+  }));
+
+  // Only infer an active step when the input carries boolean-only `{ text, completed }`
+  // entries (`codex exec --json`). Rollout/app-server lists with explicit statuses
+  // (e.g. `pending` or `failed`) retain their exact reported statuses.
+  if (!hasExplicitStatus && !plan.some((item) => item.status === 'in_progress')) {
     const firstPending = plan.find((item) => item.status === 'pending');
     if (firstPending) firstPending.status = 'in_progress';
   }
 
   const { allSettled, failed, summaryText } = summarizePlanProgress(plan);
+  const active = plan.find((item) => item.status === 'in_progress');
   return {
     key: 'plan',
     type: 'plan',
     kind: 'plan',
-    title: `Plan - ${summaryText} done`,
+    title: active
+      ? `Tasks (${summaryText}) - ${stringifySummary(active.content, 60)}`
+      : `Tasks (${summaryText})`,
     status: allSettled ? (failed > 0 ? 'error' : 'done') : 'running',
     plan,
   };

@@ -243,13 +243,24 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       // lacks falls back there), unless changed here since.
       const adopted = adoptRemoteSettings(current, remoteSettingsOf(host));
       const settingsPatch: Partial<typeof current> = { ...adopted.patch };
+      const nextLocalEdits =
+        adopted.localEditedSettings.length > 0 ? adopted.localEditedSettings : undefined;
       const hostTitle = typeof host.title === 'string' && host.title ? host.title : current.remote.hostTitle;
       if (
         JSON.stringify(adopted.hostSettings) !== JSON.stringify(current.remote.hostSettings ?? {}) ||
+        JSON.stringify(nextLocalEdits ?? []) !== JSON.stringify(current.remote.localEditedSettings ?? []) ||
+        Object.keys(adopted.patch).length > 0 ||
         hostTitle !== current.remote.hostTitle
       ) {
         const latestRemote = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.remote;
-        if (latestRemote) settingsPatch.remote = { ...latestRemote, hostSettings: adopted.hostSettings, hostTitle };
+        if (latestRemote) {
+          settingsPatch.remote = {
+            ...latestRemote,
+            hostSettings: adopted.hostSettings,
+            localEditedSettings: nextLocalEdits,
+            hostTitle,
+          };
+        }
       }
       // A provider-native subagent there (listed under its parent's mirror):
       // its type, prompt and report, which the listing leaves out.

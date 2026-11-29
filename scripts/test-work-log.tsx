@@ -351,7 +351,7 @@ const failedCardHtml = renderToStaticMarkup(
 assert.match(failedCardHtml, /tasks-float-card ended failed/);
 assert.match(failedCardHtml, /tasks-float-count failed">1 failed</);
 assert.match(failedCardHtml, /tasks-float-count skipped">1 skipped</);
-assert.match(failedCardHtml, /tasks-float-state ended">Failed</);
+assert.match(failedCardHtml, /tasks-float-state ended failed">Failed</);
 
 // Collapsed finished card with a failed step surfaces that failed step.
 const collapsedFailedHtml = renderToStaticMarkup(
@@ -367,6 +367,57 @@ const collapsedFailedHtml = renderToStaticMarkup(
   />
 );
 assert.match(collapsedFailedHtml, /tasks-float-current ended failed[\s\S]*Failed[\s\S]*Run smoke tests/);
+
+// Collapsed finished card with BOTH a failed step AND an in_progress step points
+// the Failed caption at the explicitly failed step, not the in_progress entry.
+const failedAndInProgressEntries: AgentPlanEntry[] = [
+  { content: 'Build app', status: 'completed' },
+  { content: 'Lint pass', status: 'in_progress' },
+  { content: 'Run smoke tests', status: 'failed' },
+];
+const collapsedFailedPriorityHtml = renderToStaticMarkup(
+  <FloatingTasksCard
+    activity={{ ...mixedPlanActivity, plan: failedAndInProgressEntries }}
+    runStatus="done"
+    runRunning={false}
+    position={null}
+    onMove={noop}
+    collapsed
+    onToggleCollapsed={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(
+  collapsedFailedPriorityHtml,
+  /tasks-float-current ended failed[\s\S]*Failed[\s\S]*Run smoke tests/,
+  'collapsed failed plan caption points to the failed step instead of an in_progress step'
+);
+assert.doesNotMatch(collapsedFailedPriorityHtml, /Lint pass/);
+
+// Once every step is settled (completed/skipped/failed), the checklist stops
+// spinning even if the outer run is still finishing its final response.
+const allSettledFailedLiveHtml = renderToStaticMarkup(
+  <FloatingTasksCard
+    activity={{ ...mixedPlanActivity, plan: failedDoneEntries }}
+    runStatus="running"
+    runRunning
+    position={null}
+    onMove={noop}
+    collapsed={false}
+    onToggleCollapsed={noop}
+    onDismiss={noop}
+  />
+);
+assert.doesNotMatch(
+  allSettledFailedLiveHtml,
+  /agent-plan-spinner/,
+  'settled plan with failed step stops spinning while the run wraps up'
+);
+assert.match(
+  allSettledFailedLiveHtml,
+  /tasks-float-state ended failed">Failed</,
+  'settled plan with failed step shows Failed pill instead of spinner'
+);
 
 // Store completeInProgressPlanEntries preserves skipped & failed entries while finishing in_progress.
 {

@@ -211,10 +211,14 @@ import {
 } from './app/chat';
 import { InlineRenameInput } from './app/fileTree';
 import {
+  activeCodexGoalRunId,
   claudeOneMillionOnlyModelSlugs,
   getEffectiveClaudeContextWindow,
   MID_TURN_PICKER_HINT,
   resolveActiveRunModelId,
+  resolveActiveRunSteerSupport,
+  validateBtwSessionContext,
+  type ActiveRunTracking,
 } from './app/modelPrefs';
 import { resolveOrionMainDriverModel } from './app/orionDriver';
 import {
@@ -1092,7 +1096,17 @@ const App: React.FC = () => {
   }, [activeRunsByThread]);
   const activeRunId = selectedThreadId ? (activeRunsByThread[selectedThreadId] ?? null) : null;
   const isSending = Boolean(activeRunId);
+  // Per-run metadata retained for the full lifetime of an active run id
+  // (including Claude background-wait after runOutputMessages drops the
+  // foreground bubble) until clearActiveRun releases the run.
+  const activeRunMetaRef = useRef(new Map<string, ActiveRunTracking>());
+  // Pinned active-run model/steer state for remote mirrors while running,
+  // independent of mutable hostSettings or next-turn picks.
+  const remoteActiveRunsRef = useRef(
+    new Map<string, Pick<ActiveRunTracking, 'modelId' | 'dispatchModelId' | 'steerSupported'>>()
+  );
   const clearActiveRun = useCallback((runId: string) => {
+    activeRunMetaRef.current.delete(runId);
     setActiveRunsByThread((current) => {
       const next: Record<string, string> = {};
       let changed = false;
@@ -1143,10 +1157,6 @@ const App: React.FC = () => {
   const closeProjectPicker = useCallback(() => setProjectPickerOpen(false), []);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const [creatingBranch, setCreatingBranch] = useState(false);
-
-  useEffect(() => {
-    if (isSending) setAccessModeOpen(false);
-  }, [isSending]);
 
   useEffect(() => {
     if (!branchPickerOpen) setCreatingBranch(false);
@@ -5048,6 +5058,18 @@ const App: React.FC = () => {
             messageId,
             modelId: backgroundModelId,
           });
+          const previousRunId = activeRunsByThreadRef.current[event.threadId];
+          const previousMeta = previousRunId ? activeRunMetaRef.current.get(previousRunId) : undefined;
+          const dispatchModelId = previousMeta?.dispatchModelId ?? thread.modelId;
+          const isOrionBg = isOrionModelId(dispatchModelId);
+          activeRunMetaRef.current.set(event.runId, {
+            threadId: event.threadId,
+            modelId: backgroundModelId ?? previousMeta?.modelId,
+            dispatchModelId,
+            steerSupported:
+              previousMeta?.steerSupported ??
+              (!isOrionBg && providerFollowUpSupport.claude?.steer === true),
+          });
           setActiveRunsByThread((current) => ({
             ...current,
             [event.threadId]: event.runId,
@@ -5220,7 +5242,7 @@ const App: React.FC = () => {
           loadedMessages(tracked.threadId)?.find((message) => message.id === tracked.messageId)?.content.slice(-1200) ?? '';
         const looksLoggedOut = isProviderAuthErrorText(event.error) || isProviderAuthErrorText(contentTail);
         const activeRunModelId = resolveActiveRunModelId({
-          trackedRunModelId: tracked.modelId,
+          trackedRunModelId: activeRunMetaRef.current.get(event.runId)?.modelId ?? tracked.modelId,
           threadModelId: errorThread?.modelId,
         });
         const rawAuthProviderId = looksLoggedOut ? (event.providerId ?? activeRunModelId?.split(':')[0]) : undefined;
@@ -6315,6 +6337,7 @@ const App: React.FC = () => {
       thread = threadAfterWorkspace;
       const workingDir = threadWorkingDir(thread, project);
       let model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+      const dispatchModelId = thread.modelId ?? defaultAgentModelId;
       if (!model) return { ok: false, error: 'Select an agent model first' };
 
       // Orion pseudo-model: resolve the configured main driver EARLY and
@@ -6627,7 +6650,17 @@ const App: React.FC = () => {
         ...(continuationTurnsRef.current.has(threadId) ? { continuation: true } : {}),
       });
       const runId = crypto.randomUUID();
+      const runMeta: ActiveRunTracking = {
+        threadId,
+        modelId: model.id,
+        dispatchModelId,
+        steerSupported:
+          !orchestration &&
+          !isOrionModelId(dispatchModelId) &&
+          providerFollowUpSupport[model.providerId]?.steer === true,
+      };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
+      activeRunMetaRef.current.set(runId, runMeta);
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
 
       const startup = window.orion.runAgentTurn({
@@ -6720,6 +6753,8 @@ const App: React.FC = () => {
               messageId,
               modelId: model.id,
             });
+            activeRunMetaRef.current.delete(runId);
+            activeRunMetaRef.current.set(result.runId, runMeta);
             setActiveRunsByThread((current) =>
               current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
             );
@@ -7041,9 +7076,22 @@ const App: React.FC = () => {
         runsByThread.set(tracked.threadId, runId);
       }
       const models = agentModelsRef.current;
+      const activeModelIdOf = (thread: Thread) => {
+        const runId = runsByThread.get(thread.id);
+        const tracked = runId
+          ? activeRunMetaRef.current.get(runId)?.modelId ?? runOutputMessages.current.get(runId)?.modelId
+          : undefined;
+        return (
+          resolveActiveRunModelId({
+            trackedRunModelId: tracked,
+            threadModelId: thread.modelId,
+          }) ?? thread.modelId
+        );
+      };
       const describe = (thread: Thread) => {
-        const model = models.find((m) => m.id === thread.modelId);
-        return `"${thread.title}" (${model?.slug ?? thread.modelId})`;
+        const activeModelId = activeModelIdOf(thread);
+        const model = models.find((m) => m.id === activeModelId);
+        return `"${thread.title}" (${model?.slug ?? activeModelId})`;
       };
 
       // Native subagent mirrors have no independent runtime to stop; the provider CLI owns that subagent.
@@ -7065,8 +7113,9 @@ const App: React.FC = () => {
       let targets = running;
       if (wantedModel) {
         targets = targets.filter((thread) => {
-          const model = models.find((m) => m.id === thread.modelId);
-          return [thread.modelId, model?.slug, model?.label]
+          const activeModelId = activeModelIdOf(thread);
+          const model = models.find((m) => m.id === activeModelId);
+          return [activeModelId, model?.slug, model?.label]
             .filter((value): value is string => Boolean(value))
             .some((value) => value.toLowerCase().includes(wantedModel));
         });
@@ -7253,6 +7302,7 @@ const App: React.FC = () => {
       }
       const workingDir = threadWorkingDir(thread, project);
       let model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+      const dispatchModelId = thread.modelId ?? defaultAgentModelId;
       // Orion threads run on their configured main-driver model. Resolve the
       // pseudo-model here just as startTurnForThread does so a Claude-backed
       // orchestrator can fork its live Claude session for /btw.
@@ -7289,6 +7339,27 @@ const App: React.FC = () => {
           ok: false,
           error: 'Wait for Claude to start this thread before using /btw.',
         };
+      }
+      const activeRunId = activeRunsByThreadRef.current[threadId];
+      const activeTracked = activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined;
+      const latestRunMessage = loadedMessages(threadId)
+        ? [...(loadedMessages(threadId) ?? [])]
+            .reverse()
+            .find((message) => message.role === 'agent' && message.kind === 'agent-run')
+        : undefined;
+      const sessionCheck = validateBtwSessionContext({
+        hasActiveRun: Boolean(activeRunId),
+        activeRunModelId: activeRunId
+          ? resolveActiveRunModelId({
+              trackedRunModelId: activeTracked?.modelId ?? runOutputMessages.current.get(activeRunId)?.modelId,
+              threadModelId: thread.modelId,
+            })
+          : undefined,
+        latestRunModelId: latestRunMessage?.modelId,
+        findModel: (id) => findAgentModel(agentModels, id),
+      });
+      if (!sessionCheck.ok) {
+        return sessionCheck;
       }
       const prompt =
         'The user has a quick aside question about this session (asked via /btw). ' +
@@ -7428,7 +7499,15 @@ const App: React.FC = () => {
         modelId: model.id,
       });
       const runId = crypto.randomUUID();
+      const goalRunMeta: ActiveRunTracking = {
+        threadId,
+        modelId: model.id,
+        dispatchModelId: model.id,
+        steerSupported: providerFollowUpSupport[model.providerId]?.steer === true,
+        isCodexGoal: true,
+      };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
+      activeRunMetaRef.current.set(runId, goalRunMeta);
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
       pinThreadToBottom(threadId);
 
@@ -7466,6 +7545,8 @@ const App: React.FC = () => {
                 messageId,
                 modelId: model.id,
               });
+              activeRunMetaRef.current.delete(runId);
+              activeRunMetaRef.current.set(result.runId, goalRunMeta);
               setActiveRunsByThread((current) =>
                 current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
               );
@@ -7593,7 +7674,14 @@ const App: React.FC = () => {
         modelId: model.id,
       });
       const runId = crypto.randomUUID();
+      const reviewRunMeta: ActiveRunTracking = {
+        threadId,
+        modelId: model.id,
+        dispatchModelId: model.id,
+        steerSupported: providerFollowUpSupport[model.providerId]?.steer === true,
+      };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
+      activeRunMetaRef.current.set(runId, reviewRunMeta);
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
       pinThreadToBottom(threadId);
 
@@ -7629,6 +7717,8 @@ const App: React.FC = () => {
                 messageId,
                 modelId: model.id,
               });
+              activeRunMetaRef.current.delete(runId);
+              activeRunMetaRef.current.set(result.runId, reviewRunMeta);
               setActiveRunsByThread((current) =>
                 current[threadId] === runId ? { ...current, [threadId]: result.runId! } : current
               );
@@ -7803,18 +7893,26 @@ const App: React.FC = () => {
     if (!selectedThreadId || !selectedThread) return;
     const state = useOrionStore.getState();
     const model = findAgentModel(agentModels, selectedThread.modelId ?? defaultAgentModelId);
-    if (model?.providerId !== 'codex') {
+    const goal = selectedThread.goal;
+    const sessionId = selectedThread.agentSessionIds?.codex;
+    const currentActiveRunId = activeRunsByThreadRef.current[selectedThreadId] ?? activeRunsByThread[selectedThreadId];
+    const currentActiveMeta = currentActiveRunId
+      ? activeRunMetaRef.current.get(currentActiveRunId)
+      : undefined;
+    const liveGoalRunId = activeCodexGoalRunId(currentActiveRunId, currentActiveMeta);
+    const sub = rest.toLowerCase();
+    const isManageExisting =
+      (!rest || sub === 'status' || sub === 'pause' || sub === 'clear') &&
+      (Boolean(goal) || Boolean(liveGoalRunId));
+    if (model?.providerId !== 'codex' && !isManageExisting) {
       toast.error('/goal is only available on Codex agents');
       return;
     }
-    const goal = selectedThread.goal;
-    const sessionId = selectedThread.agentSessionIds?.codex;
     const project = findProjectById(state, selectedThread.projectId);
     const workingDir = project ? threadWorkingDir(selectedThread, project) : null;
     const finishInput = () => {
       composerDraft.setText('');
     };
-    const sub = rest.toLowerCase();
 
     if (!rest || sub === 'status') {
       if (!goal && !sessionId) {
@@ -7849,10 +7947,9 @@ const App: React.FC = () => {
         toast.error('No active goal to pause.');
         return;
       }
-      const activeRun = activeRunsByThread[selectedThreadId];
-      if (activeRun) {
+      if (liveGoalRunId) {
         // Stopping the goal run pauses the goal (main records it in codex).
-        void stopTrackedGoalRun(activeRun, 'Goal paused.').then((stopped) => {
+        void stopTrackedGoalRun(liveGoalRunId, 'Goal paused.').then((stopped) => {
           if (!stopped) {
             toast.error('Could not stop the live goal run.');
             return;
@@ -7917,9 +8014,8 @@ const App: React.FC = () => {
           updateThread(selectedThreadId, { goal: null });
         }
       };
-      const activeRun = activeRunsByThread[selectedThreadId];
-      if (activeRun) {
-        void stopTrackedGoalRun(activeRun, 'Goal stopped.').then((stopped) => {
+      if (liveGoalRunId) {
+        void stopTrackedGoalRun(liveGoalRunId, 'Goal stopped.').then((stopped) => {
           if (!stopped) {
             toast.error('Could not stop the live goal run.');
             return;
@@ -8277,6 +8373,23 @@ const App: React.FC = () => {
         const hostThreadId = result.threadId ?? fresh.remote.threadId;
         // This machine's copies of the files it sent, for showing the mirror.
         const sentPaths = Object.fromEntries((result.attachments ?? []).map((item) => [item.hostPath, item.localPath]));
+        const sentSettings = remoteSettingsOf(thread);
+        const remainingLocalEdits = (fresh.remote.localEditedSettings ?? []).filter(
+          (field) => fresh[field] !== sentSettings[field]
+        );
+        if (stopNow) {
+          remoteActiveRunsRef.current.delete(threadId);
+        } else {
+          remoteActiveRunsRef.current.set(threadId, {
+            modelId: thread.modelId,
+            dispatchModelId: thread.modelId,
+            steerSupported: Boolean(
+              agentModel &&
+                !isOrionModelId(thread.modelId) &&
+                providerFollowUpSupport[agentModel.providerId]?.steer === true
+            ),
+          });
+        }
         updateThread(threadId, {
           status: stopNow ? 'idle' : 'running',
           remote: {
@@ -8284,7 +8397,8 @@ const App: React.FC = () => {
             threadId: hostThreadId,
             projectId: hostProjectId ?? fresh.remote.projectId,
             // What the turn set there.
-            hostSettings: { ...fresh.remote.hostSettings, ...remoteSettingsOf(thread) },
+            hostSettings: { ...fresh.remote.hostSettings, ...sentSettings },
+            localEditedSettings: remainingLocalEdits.length > 0 ? remainingLocalEdits : undefined,
             ...(Object.keys(sentPaths).length > 0
               ? { attachmentPaths: { ...fresh.remote.attachmentPaths, ...sentPaths } }
               : {}),
@@ -8372,6 +8486,39 @@ const App: React.FC = () => {
     // Sending to a snoozed thread wakes it at once, rather than when the run
     // it starts ends (or right away for a follow-up queued mid-run).
     if (selectedThread.snoozedAt) unsnoozeThread(selectedThreadId);
+
+    // `/model` — open the model picker locally instead of sending or queueing
+    // anything (works on both local and remote threads, including mid-turn;
+    // terminal threads keep Claude Code CLI's own `/model` command).
+    if (!isTerminalThread && /^\/model$/i.test(promptText)) {
+      composerDraft.setText('');
+      const providerId = selectedAgentModel?.providerId;
+      if (providerId) setActiveProviderTab(providerId);
+      setModelPickerOpen(true);
+      return;
+    }
+
+    // `/btw <question>` — side question, handled before the remote-thread and
+    // mid-run queue branches so it is never queued as an ordinary prompt.
+    const btwMatch = !isTerminalThread ? promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i) : null;
+    if (btwMatch) {
+      if (selectedThread.remote) {
+        toast.error('/btw is only available on local Claude threads for now.');
+        return;
+      }
+      const question = btwMatch[1]?.trim();
+      if (!question) {
+        toast.error('Ask something after /btw, e.g. “/btw why did you pick zustand?”');
+        return;
+      }
+      const result = askBtwQuestion(selectedThreadId, question);
+      if (!result.ok) {
+        toast.error(result.error);
+        return;
+      }
+      composerDraft.setText('');
+      return;
+    }
 
     // The thread runs on another machine: the turn starts there.
     if (selectedThread.remote) {
@@ -8521,7 +8668,21 @@ const App: React.FC = () => {
     // Antigravity runs /goal natively: the text goes to agy as typed, and the
     // turn lasts until agy reports the goal done (or the user stops it).
     const goalMatch = promptText.match(/^\/goal(?:\s+([\s\S]+))?$/i);
-    if (goalMatch && !selectedThreadClaudeBacked && selectedAgentModel?.providerId !== 'antigravity') {
+    const goalSub = (goalMatch?.[1]?.trim() ?? '').toLowerCase();
+    const activeGoalRun = activeCodexGoalRunId(
+      activeRunsByThreadRef.current[selectedThreadId],
+      activeRunsByThreadRef.current[selectedThreadId]
+        ? activeRunMetaRef.current.get(activeRunsByThreadRef.current[selectedThreadId])
+        : undefined
+    );
+    const manageExistingGoal =
+      Boolean(goalMatch) &&
+      (Boolean(selectedThread.goal) || Boolean(activeGoalRun)) &&
+      (!goalSub || goalSub === 'status' || goalSub === 'pause' || goalSub === 'clear');
+    if (
+      goalMatch &&
+      (manageExistingGoal || (!selectedThreadClaudeBacked && selectedAgentModel?.providerId !== 'antigravity'))
+    ) {
       void handleGoalCommand(promptText, goalMatch[1]?.trim() ?? '');
       return;
     }
@@ -8534,24 +8695,6 @@ const App: React.FC = () => {
     const reviewCommand = parseCodexReviewCommand(promptText);
     if (reviewCommand && !selectedThreadClaudeBacked) {
       handleReviewCommand(promptText);
-      return;
-    }
-
-    // `/btw <question>` — side question, handled before the mid-run queue
-    // branch because asking while the agent works is exactly its use case.
-    const btwMatch = promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i);
-    if (btwMatch) {
-      const question = btwMatch[1]?.trim();
-      if (!question) {
-        toast.error('Ask something after /btw, e.g. “/btw why did you pick zustand?”');
-        return;
-      }
-      const result = askBtwQuestion(selectedThreadId, question);
-      if (!result.ok) {
-        toast.error(result.error);
-        return;
-      }
-      composerDraft.setText('');
       return;
     }
 
@@ -8582,16 +8725,6 @@ const App: React.FC = () => {
         role: 'system',
         content: 'Context cleared — the next message starts a fresh Claude session.',
       });
-      return;
-    }
-
-    // `/model` — open the model picker instead of sending anything. Allowed
-    // mid-turn: the new pick applies to the next turn or /btw.
-    if (/^\/model$/i.test(promptText)) {
-      composerDraft.setText('');
-      const providerId = selectedAgentModel?.providerId;
-      if (providerId) setActiveProviderTab(providerId);
-      setModelPickerOpen(true);
       return;
     }
 
@@ -8709,24 +8842,79 @@ const App: React.FC = () => {
   // Optional chain: 'orion' has no follow-up-support entry (steering an
   // orchestrated thread would bypass the driver resolution), so treat it as
   // unsupported instead of crashing mid-run.
+  // Keep remoteActiveRunsRef pinned to each running remote mirror's initial
+  // active model/steer state so mid-turn edits to thread.modelId or mutable
+  // hostSettings never shift steering capability mid-run.
+  useEffect(() => {
+    const runningRemoteIds = new Set<string>();
+    const transcripts = useOrionStore.getState().transcripts;
+    for (const thread of threads) {
+      if (!thread.remote || thread.status !== 'running') continue;
+      runningRemoteIds.add(thread.id);
+      if (remoteActiveRunsRef.current.has(thread.id)) continue;
+      const messages = transcripts[thread.id]?.messages;
+      const runningMsgModelId = messages
+        ? [...messages]
+            .reverse()
+            .find((message) => message.role === 'agent' && message.kind === 'agent-run' && message.status === 'running')
+            ?.modelId
+        : undefined;
+      const dispatchModelId = thread.remote.hostSettings?.modelId ?? thread.modelId ?? defaultAgentModelId;
+      const modelId = runningMsgModelId ?? dispatchModelId;
+      const model = findAgentModel(agentModels, modelId);
+      remoteActiveRunsRef.current.set(thread.id, {
+        modelId,
+        dispatchModelId,
+        steerSupported: Boolean(
+          model && !isOrionModelId(dispatchModelId) && providerFollowUpSupport[model.providerId]?.steer === true
+        ),
+      });
+    }
+    for (const id of [...remoteActiveRunsRef.current.keys()]) {
+      if (!runningRemoteIds.has(id)) remoteActiveRunsRef.current.delete(id);
+    }
+  }, [agentModels, threads]);
+
+  const runningAgentMessageModelId = (threadId: string) => {
+    const messages = loadedMessages(threadId);
+    if (!messages?.length) return undefined;
+    return [...messages]
+      .reverse()
+      .find((message) => message.role === 'agent' && message.kind === 'agent-run' && message.status === 'running')
+      ?.modelId;
+  };
+
   const selectedRemoteRunning = Boolean(selectedThread?.remote) && selectedThread?.status === 'running';
   // A thread on another machine is busy while its run goes on there: the
   // composer queues follow-ups and its Stop button stops that run.
   const composerIsSending = isSending || selectedRemoteRunning;
-  const activeRunModel = (() => {
-    if (!selectedThread) return undefined;
-    const activeModelId = resolveActiveRunModelId({
-      trackedRunModelId: activeRunId ? runOutputMessages.current.get(activeRunId)?.modelId : undefined,
-      remoteHostModelId: selectedThread.remote?.hostSettings?.modelId,
-      remoteRunning: selectedRemoteRunning,
-      threadModelId: selectedThread.modelId ?? defaultAgentModelId,
-    });
-    return findAgentModel(agentModels, activeModelId ?? defaultAgentModelId);
-  })();
+  const selectedTerminalRunning = isTerminalThread && selectedThread?.status === 'running';
+  const accessModeLocked = composerIsSending || isNativeSubagentThread;
+  useEffect(() => {
+    if (accessModeLocked) {
+      setAccessModeOpen(false);
+      setComposerMenuSection((section) => (section === 'access' ? null : section));
+    }
+    if (isNativeSubagentThread || selectedTerminalRunning) {
+      setModelPickerOpen(false);
+    }
+    if (isNativeSubagentThread) {
+      setCodexSettingsOpen(false);
+      setComposerMenuSection((section) => (section === 'agent' ? null : section));
+    }
+  }, [accessModeLocked, isNativeSubagentThread, selectedTerminalRunning]);
   const steerSupported =
     composerIsSending &&
-    !!activeRunModel &&
-    providerFollowUpSupport[activeRunModel.providerId]?.steer === true;
+    Boolean(selectedThread) &&
+    resolveActiveRunSteerSupport({
+      trackedRun: activeRunId ? activeRunMetaRef.current.get(activeRunId) : undefined,
+      remoteActive: selectedThread ? remoteActiveRunsRef.current.get(selectedThread.id) : undefined,
+      runningMessageModelId: selectedThread ? runningAgentMessageModelId(selectedThread.id) : undefined,
+      remoteHostModelId: selectedThread?.remote?.hostSettings?.modelId,
+      remoteRunning: selectedRemoteRunning,
+      threadModelId: selectedThread?.modelId ?? defaultAgentModelId,
+      findModel: (id) => findAgentModel(agentModels, id),
+    });
   const steerReady =
     steerSupported &&
     (selectedRemoteRunning
@@ -8736,20 +8924,23 @@ const App: React.FC = () => {
   const steerTargetForThread = (threadId: string) => {
     const runId = activeRunsByThreadRef.current[threadId];
     const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+    const tracked = runId ? activeRunMetaRef.current.get(runId) : undefined;
+    const canSteer =
+      Boolean(runId) &&
+      Boolean(thread) &&
+      resolveActiveRunSteerSupport({
+        trackedRun: tracked,
+        threadModelId: thread?.modelId ?? defaultAgentModelId,
+        findModel: (id) => findAgentModel(agentModels, id),
+      });
     const activeModelId = runId
       ? resolveActiveRunModelId({
-          trackedRunModelId: runOutputMessages.current.get(runId)?.modelId,
+          trackedRunModelId: tracked?.modelId ?? runOutputMessages.current.get(runId)?.modelId,
           threadModelId: thread?.modelId ?? defaultAgentModelId,
         })
       : undefined;
     const agentModel = activeModelId ? findAgentModel(agentModels, activeModelId) : undefined;
-    if (
-      !runId ||
-      !thread ||
-      !agentModel ||
-      providerFollowUpSupport[agentModel.providerId]?.steer !== true ||
-      !window.orion?.steerAgentTurn
-    ) {
+    if (!runId || !thread || !agentModel || !canSteer || !window.orion?.steerAgentTurn) {
       return null;
     }
     return { runId, agentModel };
@@ -8760,13 +8951,15 @@ const App: React.FC = () => {
     const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
     const remote = thread?.remote;
     if (!thread || !remote?.threadId || thread.status !== 'running' || !window.orion?.remoteSteerTurn) return null;
-    const activeModelId = resolveActiveRunModelId({
+    const canSteer = resolveActiveRunSteerSupport({
+      remoteActive: remoteActiveRunsRef.current.get(threadId),
+      runningMessageModelId: runningAgentMessageModelId(threadId),
       remoteHostModelId: remote.hostSettings?.modelId,
       remoteRunning: true,
       threadModelId: thread.modelId ?? defaultAgentModelId,
+      findModel: (id) => findAgentModel(agentModels, id),
     });
-    const agentModel = findAgentModel(agentModels, activeModelId ?? defaultAgentModelId);
-    if (!agentModel || providerFollowUpSupport[agentModel.providerId]?.steer !== true) return null;
+    if (!canSteer) return null;
     return { machineId: remote.machineId, machineName: remote.machineName, threadId: remote.threadId };
   };
   const canSteerNow = () =>
@@ -10928,15 +11121,17 @@ const App: React.FC = () => {
       const paneRunId = activeRunsByThread[threadId];
       const paneRemoteRunning = Boolean(thread.remote) && thread.status === 'running';
       const paneSending = Boolean(paneRunId) || paneRemoteRunning;
-      const paneRunModelId = resolveActiveRunModelId({
-        trackedRunModelId: paneRunId ? runOutputMessages.current.get(paneRunId)?.modelId : undefined,
-        remoteHostModelId: thread.remote?.hostSettings?.modelId,
-        remoteRunning: paneRemoteRunning,
-        threadModelId: thread.modelId ?? defaultAgentModelId,
-      });
-      const paneRunModel = findAgentModel(agentModels, paneRunModelId ?? defaultAgentModelId);
       const paneSteerSupported =
-        paneSending && !!paneRunModel && providerFollowUpSupport[paneRunModel.providerId]?.steer === true;
+        paneSending &&
+        resolveActiveRunSteerSupport({
+          trackedRun: paneRunId ? activeRunMetaRef.current.get(paneRunId) : undefined,
+          remoteActive: remoteActiveRunsRef.current.get(threadId),
+          runningMessageModelId: runningAgentMessageModelId(threadId),
+          remoteHostModelId: thread.remote?.hostSettings?.modelId,
+          remoteRunning: paneRemoteRunning,
+          threadModelId: thread.modelId ?? defaultAgentModelId,
+          findModel: (id) => findAgentModel(agentModels, id),
+        });
       const focused = threadId === selectedThreadId;
       return [
         {
@@ -11148,9 +11343,30 @@ const App: React.FC = () => {
     };
   }, [composerMenuOpen]);
 
+  const updateSelectedThreadAgentSetting = (
+    patch: Partial<
+      Pick<
+        Thread,
+        | 'openCodeReasoningEffort'
+        | 'museReasoningEffort'
+        | 'antigravityReasoningEffort'
+        | 'grokReasoningEffort'
+        | 'claudeReasoningEffort'
+        | 'claudeContextWindow'
+        | 'codexReasoningEffort'
+        | 'codexServiceTier'
+      >
+    >
+  ) => {
+    if (!selectedThread || isNativeSubagentThread) return;
+    const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
+    if (!fresh || fresh.subagent) return;
+    updateThread(selectedThread.id, patch);
+  };
+
   // Popover bodies, lifted out of their chips so the overflow menu can show the
   // same options inline instead of duplicating them.
-  const agentSettingsOptionsBody = selectedThread && shouldShowAgentSettings ? (
+  const agentSettingsOptionsBody = selectedThread && shouldShowAgentSettings && !isNativeSubagentThread ? (
     selectedAgentModel?.providerId === 'opencode' ? (
       <div className="codex-settings-section">
         <div className="codex-settings-heading">Variant</div>
@@ -11161,8 +11377,9 @@ const App: React.FC = () => {
               <button
                 key={option.value}
                 className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                disabled={isNativeSubagentThread}
                 onClick={() =>
-                  updateThread(selectedThread.id, {
+                  updateSelectedThreadAgentSetting({
                     openCodeReasoningEffort: option.value,
                   })
                 }
@@ -11184,8 +11401,9 @@ const App: React.FC = () => {
               <button
                 key={option.value}
                 className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                disabled={isNativeSubagentThread}
                 onClick={() =>
-                  updateThread(selectedThread.id, {
+                  updateSelectedThreadAgentSetting({
                     museReasoningEffort: option.value as MuseReasoningEffort,
                   })
                 }
@@ -11210,8 +11428,9 @@ const App: React.FC = () => {
               <button
                 key={option.value}
                 className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                disabled={isNativeSubagentThread}
                 onClick={() =>
-                  updateThread(selectedThread.id, {
+                  updateSelectedThreadAgentSetting({
                     antigravityReasoningEffort: option.value as AntigravityReasoningEffort,
                   })
                 }
@@ -11236,8 +11455,9 @@ const App: React.FC = () => {
               <button
                 key={option.value}
                 className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                disabled={isNativeSubagentThread}
                 onClick={() =>
-                  updateThread(selectedThread.id, {
+                  updateSelectedThreadAgentSetting({
                     grokReasoningEffort: option.value as GrokReasoningEffort,
                   })
                 }
@@ -11267,8 +11487,9 @@ const App: React.FC = () => {
                 <button
                   key={option.value}
                   className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
                   onClick={() =>
-                    updateThread(selectedThread.id, {
+                    updateSelectedThreadAgentSetting({
                       claudeReasoningEffort: option.value as ClaudeReasoningEffort,
                     })
                   }
@@ -11293,19 +11514,19 @@ const App: React.FC = () => {
               const selected = effectiveClaudeContextWindow === option.value;
               const oneMillionOnly =
                 !!selectedAgentModel && claudeOneMillionOnlyModelSlugs.has(selectedAgentModel.slug);
-              const disabled = oneMillionOnly && option.value === '200k';
+              const disabled = isNativeSubagentThread || (oneMillionOnly && option.value === '200k');
               return (
                 <button
                   key={option.value}
                   className={`codex-settings-row ${selected ? 'selected' : ''}`}
                   onClick={() =>
-                    updateThread(selectedThread.id, {
+                    updateSelectedThreadAgentSetting({
                       claudeContextWindow: option.value as ClaudeContextWindow,
                     })
                   }
                   disabled={disabled}
                   title={
-                    disabled && selectedAgentModel
+                    oneMillionOnly && option.value === '200k' && selectedAgentModel
                       ? `${selectedAgentModel.label} uses 1M context unless limited by Claude configuration or your provider`
                       : undefined
                   }
@@ -11334,8 +11555,9 @@ const App: React.FC = () => {
                 <button
                   key={option.value}
                   className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
                   onClick={() =>
-                    updateThread(selectedThread.id, {
+                    updateSelectedThreadAgentSetting({
                       codexReasoningEffort: option.value as CodexReasoningEffort,
                     })
                   }
@@ -11365,8 +11587,9 @@ const App: React.FC = () => {
                 <button
                   key={option.value}
                   className={`codex-settings-row ${selected ? 'selected' : ''}`}
+                  disabled={isNativeSubagentThread}
                   onClick={() =>
-                    updateThread(selectedThread.id, {
+                    updateSelectedThreadAgentSetting({
                       codexServiceTier: option.value as CodexServiceTier,
                     })
                   }
@@ -11418,7 +11641,18 @@ const App: React.FC = () => {
             key={option.value}
             type="button"
             className={`codex-settings-row ${selected ? 'selected' : ''}`}
+            disabled={accessModeLocked}
             onClick={() => {
+              if (accessModeLocked) return;
+              const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
+              if (
+                !fresh ||
+                fresh.subagent ||
+                Boolean(activeRunsByThreadRef.current[fresh.id]) ||
+                (Boolean(fresh.remote) && fresh.status === 'running')
+              ) {
+                return;
+              }
               updateThread(selectedThread.id, { accessMode: option.value });
               setAccessModeOpen(false);
               setComposerMenuSection(null);
@@ -11616,11 +11850,12 @@ const App: React.FC = () => {
     () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
     [gitState?.branches]
   );
-  // Whether /btw can run: Claude, directly or as an Orion main driver.
+  // Whether /btw can run: local Claude, directly or as an Orion main driver.
   const btwAvailable =
-    selectedAgentModel?.providerId === 'claude' ||
-    (isOrionModelId(selectedThread?.modelId ?? '') &&
-      findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId === 'claude');
+    !selectedThread?.remote &&
+    (selectedAgentModel?.providerId === 'claude' ||
+      (isOrionModelId(selectedThread?.modelId ?? '') &&
+        findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId === 'claude'));
 
   const composerNode = selectedThread ? (
     <div className="chat-input-area">
@@ -11790,14 +12025,21 @@ const App: React.FC = () => {
             <button
               className="model-trigger"
               onClick={() => {
+                if (isNativeSubagentThread || selectedTerminalRunning) return;
                 if (!modelPickerOpen) {
                   const providerId = selectedAgentModel?.providerId;
                   if (providerId) setActiveProviderTab(providerId);
                 }
                 setModelPickerOpen(!modelPickerOpen);
               }}
-              disabled={isNativeSubagentThread}
-              title={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
+              disabled={isNativeSubagentThread || selectedTerminalRunning}
+              title={
+                selectedTerminalRunning
+                  ? 'Wait for the running Claude Code terminal turn to finish before switching models'
+                  : composerIsSending
+                    ? MID_TURN_PICKER_HINT
+                    : undefined
+              }
             >
               {selectedAgentModel &&
                 (() => {
@@ -11813,7 +12055,7 @@ const App: React.FC = () => {
               />
             </button>
 
-            {modelPickerOpen && (
+            {modelPickerOpen && !isNativeSubagentThread && !selectedTerminalRunning && (
               <ModelPickerPopover
                 providers={agentProviders}
                 models={visibleAgentModels}
@@ -11824,8 +12066,20 @@ const App: React.FC = () => {
                 selectedModelId={selectedAgentModel?.id ?? selectedThread.modelId}
                 hint={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
                 onSelect={async (model) => {
+                  if (isNativeSubagentThread) return;
+                  const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
+                  if (!fresh || fresh.subagent) return;
                   if (
-                    selectedThread.modelId === claudeCodeCliModelId &&
+                    fresh.modelId === claudeCodeCliModelId &&
+                    model.id !== claudeCodeCliModelId &&
+                    fresh.status === 'running'
+                  ) {
+                    toast.error('Wait for the running Claude Code terminal turn to finish before switching models.');
+                    setModelPickerOpen(false);
+                    return;
+                  }
+                  if (
+                    fresh.modelId === claudeCodeCliModelId &&
                     model.id !== claudeCodeCliModelId
                   ) {
                     try {
@@ -11836,7 +12090,7 @@ const App: React.FC = () => {
                   }
                   updateThread(selectedThread.id, {
                     modelId: model.id,
-                    ...(selectedThread.modelId === claudeCodeCliModelId &&
+                    ...(fresh.modelId === claudeCodeCliModelId &&
                     model.id !== claudeCodeCliModelId
                       ? { status: 'idle' as const }
                       : {}),
@@ -11861,7 +12115,17 @@ const App: React.FC = () => {
                         selectedThread.modelId === claudeCodeCliModelId ? ' selected' : ''
                       }`}
                       onClick={() => {
-                        if (selectedThread.modelId !== claudeCodeCliModelId) {
+                        if (isNativeSubagentThread || composerIsSending) return;
+                        const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
+                        if (
+                          !fresh ||
+                          fresh.subagent ||
+                          Boolean(activeRunsByThreadRef.current[fresh.id]) ||
+                          (Boolean(fresh.remote) && fresh.status === 'running')
+                        ) {
+                          return;
+                        }
+                        if (fresh.modelId !== claudeCodeCliModelId) {
                           updateThread(selectedThread.id, {
                             modelId: claudeCodeCliModelId,
                           });
@@ -11869,7 +12133,7 @@ const App: React.FC = () => {
                         setModelPickerOpen(false);
                         setModelSearch('');
                       }}
-                      disabled={claudeCodeCliModel.available === false || composerIsSending}
+                      disabled={claudeCodeCliModel.available === false || composerIsSending || isNativeSubagentThread}
                       title={
                         composerIsSending
                           ? 'Stop the current turn before switching to Claude Code CLI'
@@ -11951,7 +12215,7 @@ const App: React.FC = () => {
                             }`}
                           />
                         </button>
-                        {composerMenuSection === 'agent' && (
+                        {composerMenuSection === 'agent' && !isNativeSubagentThread && (
                           <div className="composer-menu-panel">{agentSettingsOptions}</div>
                         )}
                       </div>
@@ -11966,7 +12230,7 @@ const App: React.FC = () => {
                             section === 'access' ? null : 'access'
                           )
                         }
-                        disabled={isSending}
+                        disabled={accessModeLocked}
                       >
                         <Shield size={14} />
                         <span className="composer-menu-row-label">Access</span>
@@ -11978,7 +12242,7 @@ const App: React.FC = () => {
                           }`}
                         />
                       </button>
-                      {composerMenuSection === 'access' && (
+                      {composerMenuSection === 'access' && !accessModeLocked && (
                         <div className="composer-menu-panel">{accessModeList}</div>
                       )}
                     </div>
@@ -12069,7 +12333,7 @@ const App: React.FC = () => {
                     />
                   </button>
 
-                  {codexSettingsOpen && (
+                  {codexSettingsOpen && !isNativeSubagentThread && (
                     <div className="codex-settings-popover">{agentSettingsOptions}</div>
                   )}
                 </div>
@@ -12080,7 +12344,7 @@ const App: React.FC = () => {
                   type="button"
                   className="access-select"
                   onClick={() => setAccessModeOpen((open) => !open)}
-                  disabled={isSending}
+                  disabled={accessModeLocked}
                   title="Access level"
                 >
                   <Shield size={15} />
@@ -12091,7 +12355,7 @@ const App: React.FC = () => {
                   />
                 </button>
 
-                {accessModeOpen && !isSending && (
+                {accessModeOpen && !accessModeLocked && (
                   <div className="access-mode-popover">{accessModeList}</div>
                 )}
               </div>

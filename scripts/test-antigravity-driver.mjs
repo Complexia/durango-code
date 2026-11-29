@@ -1553,6 +1553,112 @@ const runTurn = ({ cwd, accessMode, promptText, resumeSessionId = null, answer =
     driver.start();
   });
 
+await check('plan normalization: Claude aliases/delete/subject-only & Codex rollout explicit statuses + Tasks title', async () => {
+  const { codexPlanActivity, normalizePlanStepStatus } = await import('../src/main/stream-adapters.js');
+  const { claudeTaskPlanActivity, processClaudeTaskMessage } = await import('../src/main/claude-driver.js');
+
+  assert.equal(normalizePlanStepStatus('done'), 'completed');
+  assert.equal(normalizePlanStepStatus('error'), 'failed');
+  assert.equal(normalizePlanStepStatus('inProgress'), 'in_progress');
+  assert.equal(normalizePlanStepStatus('skipped'), 'skipped');
+
+  // Codex boolean-only list still infers in_progress on the first unfinished step.
+  const boolPlan = codexPlanActivity([
+    { text: 'Step 1', completed: true },
+    { text: 'Step 2', completed: false },
+    { text: 'Step 3', completed: false },
+  ]);
+  assert.deepEqual(
+    boolPlan.plan.map((e) => e.status),
+    ['completed', 'in_progress', 'pending'],
+    'boolean-only codex plan promotes first unfinished step to in_progress'
+  );
+  assert.equal(boolPlan.title, 'Tasks (1/3) - Step 2');
+
+  // Codex explicit statuses (e.g. failed + pending) must NOT promote pending to in_progress.
+  const explicitPlan = codexPlanActivity([
+    { step: 'Build', status: 'completed' },
+    { step: 'Test', status: 'failed' },
+    { step: 'Release', status: 'pending' },
+  ]);
+  assert.deepEqual(
+    explicitPlan.plan.map((e) => e.status),
+    ['completed', 'failed', 'pending'],
+    'explicit codex statuses are preserved without promoting pending to in_progress'
+  );
+  assert.equal(explicitPlan.title, 'Tasks (1/3 · 1 failed)');
+  assert.equal(explicitPlan.status, 'running');
+
+  // Claude TodoWrite & TaskUpdate alias normalization, deletion, and subject-only preservation.
+  const session = {
+    tasks: new Map(),
+    taskToolUseIds: new Set(),
+    pendingTaskToolUses: new Map(),
+  };
+  processClaudeTaskMessage(session, {
+    message: {
+      content: [
+        {
+          type: 'tool_use',
+          id: 'tw1',
+          name: 'TodoWrite',
+          input: {
+            todos: [
+              { content: 'A', status: 'done' },
+              { content: 'B', status: 'skipped' },
+              { content: 'C', status: 'error' },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.deepEqual(
+    claudeTaskPlanActivity(session).plan,
+    [
+      { content: 'A', status: 'completed' },
+      { content: 'B', status: 'skipped' },
+      { content: 'C', status: 'failed' },
+    ],
+    'Claude TodoWrite normalizes done/skipped/error aliases'
+  );
+
+  // TaskCreate -> TaskUpdate (subject-only preserves status) -> TaskUpdate (alias) -> TaskUpdate (deleted).
+  session.tasks.clear();
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_use', id: 'tc1', name: 'TaskCreate', input: { subject: 'Initial' } }] },
+  });
+  processClaudeTaskMessage(session, {
+    tool_use_result: { task: { id: '42' } },
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tc1', content: 'Task #42 created' }] },
+  });
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_use', id: 'tu1', name: 'TaskUpdate', input: { taskId: '42', status: 'done' } }] },
+  });
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] },
+  });
+  assert.equal(session.tasks.get('42')?.status, 'completed', 'TaskUpdate normalizes done -> completed');
+
+  // Subject-only update must keep existing status ('completed').
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_use', id: 'tu2', name: 'TaskUpdate', input: { taskId: '42', subject: 'Renamed' } }] },
+  });
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'ok' }] },
+  });
+  assert.deepEqual(session.tasks.get('42'), { subject: 'Renamed', status: 'completed' });
+
+  // Deletion via cancelled still deletes the task.
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_use', id: 'tu3', name: 'TaskUpdate', input: { taskId: '42', status: 'cancelled' } }] },
+  });
+  processClaudeTaskMessage(session, {
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tu3', content: 'ok' }] },
+  });
+  assert.equal(session.tasks.has('42'), false, 'TaskUpdate cancelled still deletes task');
+});
+
 if (process.env.AGY_LIVE === '1') {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-driver-')));
   const workspace = path.join(root, 'ws');
