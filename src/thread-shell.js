@@ -1,3 +1,5 @@
+import { isSubagentReportActivity } from './subagent-reports.js';
+
 // Thread shells and transcripts, shared by the renderer store and main's
 // thread storage (plain JS so both, and the node test scripts, can import it).
 //
@@ -269,6 +271,9 @@ export const messageSearchText = (message) => {
     if (typeof activity?.title === 'string') parts.push(activity.title);
     if (typeof activity?.detail === 'string' && activity.detail.length <= ACTIVITY_DETAIL_INDEX_LIMIT) {
       parts.push(activity.detail);
+    }
+    if (isSubagentReportActivity(activity) && typeof activity?.output === 'string') {
+      parts.push(activity.output);
     }
   }
   for (const file of Array.isArray(message?.changedFiles) ? message.changedFiles : []) {

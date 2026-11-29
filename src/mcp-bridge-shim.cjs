@@ -107,7 +107,7 @@ const stopSubagentTool = {
 const waitSubagentsTool = {
   name: 'wait_subagents',
   description:
-    'Wait for the subagents this thread started with spawn_subagent and collect their final reports. Returns when all of them have finished or after timeout_seconds (at most 150), with every report that arrived and the subagents still running; call it again while any are still running. Each report is returned once. If your turn ends first, uncollected reports arrive later as a new message in this thread.',
+    'Wait for the subagents this thread started with spawn_subagent and collect their final reports. Returns when all of them have finished or after timeout_seconds (at most 150), with every report that arrived and the subagents still running; call it again while any are still running. Each report is returned once. If your turn ends first, your thread automatically resumes with any uncollected reports.',
   // Only waits; see spawn_subagent above for why the hint matters.
   annotations: { readOnlyHint: true },
   inputSchema: {

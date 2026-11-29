@@ -2356,7 +2356,14 @@ try {
       '/review must set status running before stampBotThreadTurn'
     );
     assert.match(appSource, /for \(const text of request\.texts\) queueMessageToThread\(thread\.id, \{ text, continuation: true \}\);/);
-    assert.match(appSource, /queueMessageToThread\(threadId, \{ text: result\.text, continuation: true \}\);/);
+    const subagentBlock = appSource.slice(
+      appSource.indexOf('onSubagentReportsReady?.('),
+      appSource.indexOf('const stopTrackedGoalRun')
+    );
+    assert.ok(subagentBlock.length > 0, 'located subagent report delivery block');
+    assert.match(subagentBlock, /omitUserMessage:\s*true/);
+    assert.match(subagentBlock, /continuation:\s*true/);
+    assert.doesNotMatch(subagentBlock, /queueMessageToThread/);
 
     const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8');
     assert.match(mainSource, /failure\.status !== 429 &&/);

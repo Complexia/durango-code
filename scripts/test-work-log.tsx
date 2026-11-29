@@ -13,9 +13,11 @@ import {
   summarizePlanEntries,
 } from '../src/app/activity';
 import { ChatMessage } from '../src/app/chat';
+import { buildEditedThreadContext } from '../src/app/promptContext';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
 import { useOrionStore, type AgentActivity, type AgentPlanEntry, type Message } from '../src/store';
-import { summarizeThreadMessages } from '../src/thread-shell.js';
+import { subagentReportActivity } from '../src/subagent-reports.js';
+import { messageSearchText, summarizeThreadMessages } from '../src/thread-shell.js';
 
 const step = (id: string, fields: Partial<AgentActivity>): AgentActivity => ({
   id,
@@ -32,6 +34,26 @@ const read2 = step('r2', { title: 'Tool - Read', detail: 'src/store.ts' });
 const edit = step('e1', { title: 'Tool - Edit', detail: 'src/app/chat.tsx', diff: { path: 'src/app/chat.tsx', additions: 4, deletions: 2 } });
 const mcp = step('m1', { title: 'Tool - mcp__orion__read_thread', detail: '{"thread_id":"x"}' });
 const notice = step('n1', { title: 'Background task completed', detail: 'desktop release' });
+const subagentReport = step(
+  'sr1',
+  subagentReportActivity({
+    spawnId: 'sp-1',
+    title: 'Workspace Quick Wins Orchestrator',
+    model: 'Gemini 4 Neon',
+    ok: true,
+    result: 'All workstreams done.',
+  })
+);
+const subagentFailed = step(
+  'sr2',
+  subagentReportActivity({
+    spawnId: 'sp-2',
+    title: 'Review',
+    model: 'gpt-6.2-astra',
+    ok: false,
+    result: 'Timed out.',
+  })
+);
 
 // --- Labels: one line saying what the step did ---------------------------------------------
 assert.deepEqual(activityLabel(command), { text: 'git status --short', code: true });
@@ -41,6 +63,29 @@ assert.equal(activityLabel(edit).text, 'Edited src/app/chat.tsx');
 assert.equal(activityLabel(mcp).text, 'Read thread · orion', 'MCP calls read as their tool, without the JSON input');
 assert.equal(activityLabel(notice).text, 'Background task completed · desktop release');
 assert.equal(activityAction(notice), 'update');
+assert.equal(activityLabel(subagentReport).text, 'Subagent report · Workspace Quick Wins Orchestrator (Gemini 4 Neon)');
+assert.equal(activityAction(subagentReport), 'update');
+assert.equal(activityLabel(subagentFailed).text, 'Subagent failed · Review (gpt-6.2-astra)');
+assert.equal(activityAction(subagentFailed), 'update');
+assert.equal(summarizeActivities([subagentReport]), 'Received 1 update');
+assert.equal(summarizeActivities([subagentReport, subagentFailed]), 'Received 2 updates');
+const reportRun: Message = {
+  id: 'run-subagent-report',
+  role: 'agent',
+  kind: 'agent-run',
+  status: 'error',
+  continuation: true,
+  ts: '2026-10-28T05:05:00.000Z',
+  content: '',
+  activities: [subagentReport],
+};
+assert.ok(
+  messageSearchText(reportRun).includes('all workstreams done'),
+  'transcript search indexes subagent report output'
+);
+const brokenContext = buildEditedThreadContext([reportRun], 'session-broken');
+assert.match(brokenContext, /Workspace Quick Wins Orchestrator/);
+assert.match(brokenContext, /All workstreams done\./);
 // ACP drivers (Antigravity, Kimi, Grok) emit `kind` + `"Edit file - <path>"` instead of `"Tool - Edit"`.
 assert.equal(
   activityLabel(

@@ -748,6 +748,7 @@ export type RemoteCommandRequest = {
     kind:
       | 'runTurn'
       | 'stopTurn'
+      | 'retryTurn'
       | 'steerTurn'
       | 'addProject'
       | 'answerQuestion'
@@ -758,6 +759,9 @@ export type RemoteCommandRequest = {
       | 'configureThread'
       | 'branchThread'
       | 'deleteThread';
+    /** retryTurn: failed agent-run message id and recovery mode on the host. */
+    messageId?: string;
+    mode?: 'continue' | 'retry';
     /** threadState: settle, snooze or pin the thread (null = undo); absent keys stay. */
     sidebarState?: import('./store').ThreadSidebarState;
     /** renameThread: new title for the thread. */
@@ -1996,6 +2000,8 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         /** The transcript message the run writes to (forwarded to remote controllers). */
         outputMessageId?: string;
+        /** Work-log entries emitted at turn start (e.g. uncollected background subagent reports). */
+        initialActivities?: import('./subagent-reports.js').InitialAgentActivity[];
         projectPath: string;
         /** The thread's Durango Code project (its working directory may be a workspace outside it). */
         projectId?: string;
@@ -2277,13 +2283,24 @@ type OrionCodexBrowserIntegrationStatus = {
         projectPath: string;
         action: 'pause' | 'clear' | 'get';
       }) => Promise<{ ok: boolean; goal?: import('./store').ThreadGoal | null; error?: string }>;
-      reportSubagentResult(payload: { spawnId: string; ok: boolean; result: string }): Promise<void>;
+      reportSubagentResult(payload: {
+        spawnId: string;
+        ok: boolean;
+        stopped?: boolean;
+        result: string;
+        childMessageCount?: number;
+      }): Promise<void>;
       onSubagentSpawnRequest(callback: (request: SubagentSpawnRequest) => void): () => void;
       // Background spawns (main/background-subagents.js): the subthread
       // started, so the driver's spawn_subagent call can return.
       reportSubagentStarted?(payload: { spawnId: string; childThreadId: string; title: string; model: string }): Promise<{ ok: boolean }>;
-      // Reports a driver thread never collected, as the text of a message to it ('' when none).
-      takeSubagentReports?(threadId: string): Promise<{ text: string }>;
+      // Reports a driver thread never collected, kept in main until acknowledged after turn startup.
+      peekSubagentReports?(threadId: string): Promise<{
+        reports: import('./subagent-reports.js').BackgroundSubagentReport[];
+      }>;
+      ackSubagentReports?(payload: { threadId: string; spawnIds: string[] }): Promise<{ ok: boolean }>;
+      listSubagentReportThreads?(): Promise<{ threadIds: string[] }>;
+      discardSubagentReports?(threadIds: string[]): Promise<{ ok: boolean }>;
       onSubagentReportsReady?(callback: (payload: { threadId: string }) => void): () => void;
       reportSubagentStopResult(payload: { stopId: string; ok: boolean; result: string }): Promise<void>;
       onSubagentStopRequest(callback: (request: SubagentStopRequest) => void): () => void;
@@ -2703,6 +2720,12 @@ type OrionCodexBrowserIntegrationStatus = {
         machineId: string;
         threadId: string;
       }) => Promise<{ ok: boolean; error?: string }>;
+      remoteRetryTurn?: (input: {
+        machineId: string;
+        threadId: string;
+        messageId: string;
+        mode: 'continue' | 'retry';
+      }) => Promise<{ ok: boolean; unsupported?: boolean; error?: string }>;
       /** Message into a host thread's running turn; ok = it is in the turn. */
       remoteSteerTurn?: (input: {
         machineId: string;

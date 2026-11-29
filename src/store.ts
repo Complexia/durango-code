@@ -590,6 +590,12 @@ export type Message = {
    * request), or the rest of a run a steer split in two.
    */
   continuation?: boolean;
+  /**
+   * Compact metadata for uncollected background subagent reports delivered to
+   * this silent continuation run, so retries can recover the full child
+   * transcript from the host without storing a duplicate user prompt bubble.
+   */
+  subagentReports?: import('./subagent-reports.js').SubagentReportRef[];
   /** Orion-authored prompt shown when a completed Claude turn is held open only by local shell tasks. */
   claudeBackgroundIntervention?: {
     runId: string;
