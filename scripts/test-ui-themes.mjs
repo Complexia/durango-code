@@ -58,8 +58,8 @@ const test = async (name, fn) => {
 
 // --- format ------------------------------------------------------------------
 
-await test('stock token values match index.css :root', async () => {
-  const css = await fs.readFile(path.join(here, '../src/index.css'), 'utf8');
+await test('stock token values match styles/tokens.css :root', async () => {
+  const css = await fs.readFile(path.join(here, '../src/styles/tokens.css'), 'utf8');
   const root = css.slice(css.indexOf(':root {'), css.indexOf('}', css.indexOf(':root {')));
   for (const [name, { stock }] of Object.entries(THEME_TOKENS)) {
     const match = root.match(new RegExp(`--${name}:\\s*([^;]+);`));

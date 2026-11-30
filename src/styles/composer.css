@@ -1,0 +1,1410 @@
+.chat-input-area {
+  padding: 12px 32px 18px;
+  background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--bg-raised) 90%, transparent));
+  position: relative;
+  flex-shrink: 0;
+  z-index: 2;
+}
+
+.composer-shell {
+  position: relative; /* anchors the @-mention popover above the composer */
+  max-width: var(--chat-column-width);
+  margin: 0 auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-md);
+  transition: border-color var(--transition-base), box-shadow var(--transition-base);
+  overflow: visible;
+}
+
+.composer-shell:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
+}
+
+/* Dragging a sidebar thread over the composer links it as an @thread mention;
+   dropping anywhere else in the main view opens a split pane instead. */
+.composer-shell.thread-drop-target {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
+}
+
+.composer-shell.thread-drop-target::after {
+  content: 'Drop to link thread';
+  position: absolute;
+  top: -14px;
+  left: 50%;
+  transform: translate(-50%, -100%);
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  border-radius: var(--radius-lg);
+  background: rgb(26 26 30 / 94%);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 10px 0;
+}
+
+.composer-attachment {
+  position: relative;
+  overflow: hidden;
+  width: 184px;
+  height: 58px;
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 24px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.composer-attachment img,
+.composer-attachment video {
+  width: 48px;
+  height: 48px;
+  border-radius: calc(var(--radius-md) - 3px);
+  object-fit: cover;
+  background: rgb(0 0 0 / 18%);
+}
+
+.composer-attachment .attachment-file-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: calc(var(--radius-md) - 3px);
+}
+
+.attachment-file-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 16%, transparent), rgb(255 255 255 / 5%));
+  color: var(--accent);
+}
+
+.attachment-file-thumb > span {
+  max-width: 90%;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-attachment-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.composer-attachment-name,
+.composer-attachment-size {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-attachment-name {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.composer-attachment-size {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+/* A file on its way to the machine the thread runs on (remoteUploads.tsx). */
+.remote-upload-status {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.remote-upload-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-upload-done .remote-upload-text {
+  color: var(--text-secondary);
+}
+
+.remote-upload-failed .remote-upload-text {
+  color: var(--danger, #f87171);
+}
+
+.remote-upload-retry {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+}
+
+.remote-upload-retry:hover {
+  background: rgb(255 255 255 / 8%);
+  color: var(--text-primary);
+}
+
+.remote-upload-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgb(255 255 255 / 8%);
+}
+
+.remote-upload-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
+
+.remote-upload-message {
+  padding: 5px 7px 0;
+}
+
+.remote-firewall-notice {
+  margin-top: 6px;
+  color: var(--text-secondary);
+}
+
+.remote-firewall-notice code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 8%);
+  color: var(--text-primary);
+  font-size: 11px;
+  user-select: all;
+}
+
+.composer-attachment-remove {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.composer-attachment-remove:hover:not(:disabled) {
+  background: rgb(255 255 255 / 8%);
+  color: var(--text-primary);
+}
+
+.bot-composer {
+  max-width: none;
+}
+
+.bot-composer.is-dragging {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
+}
+
+.chat-input {
+  display: block;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  color: var(--text-primary);
+  padding: 14px 10px 8px 18px;
+  font-size: 14px;
+  line-height: 1.5;
+  outline: none;
+  resize: none;
+  font-family: inherit;
+
+  /* Auto-grows via JS to fit content; cap keeps the whole composer
+     (textarea + controls + padding) within ~2/3 of the viewport. */
+  max-height: calc(66vh - 90px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.chat-input::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.chat-input::-webkit-scrollbar-track,
+.chat-input::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.chat-input::-webkit-scrollbar-track {
+  margin: 12px 0 4px;
+}
+
+.chat-input::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  background-clip: content-box;
+  border: 3px solid transparent;
+  border-radius: 9999px;
+  min-height: 28px;
+}
+
+.composer-shell:hover .chat-input::-webkit-scrollbar-thumb,
+.chat-input:hover::-webkit-scrollbar-thumb,
+.chat-input.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-primary) 26%, transparent);
+}
+
+.chat-input::-webkit-scrollbar-thumb:hover,
+.chat-input::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in srgb, var(--text-primary) 44%, transparent);
+  background-clip: content-box;
+}
+
+.chat-input::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 10px;
+}
+
+.model-picker-anchor {
+  position: relative;
+  min-width: 0;
+}
+
+.model-trigger,
+.codex-settings-trigger,
+.access-select,
+.attachment-trigger,
+.send-button {
+  height: 34px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: var(--radius-md);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.model-trigger {
+  max-width: 260px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.model-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-trigger-chevron {
+  transition: transform var(--transition-base);
+  opacity: 0.6;
+}
+
+.model-trigger-chevron.open {
+  transform: rotate(180deg);
+}
+
+.model-trigger:hover,
+.codex-settings-trigger:hover,
+.access-select:hover,
+.attachment-trigger:hover:not(:disabled),
+.send-button:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.model-trigger:disabled,
+.codex-settings-trigger:disabled,
+.access-select:disabled,
+.attachment-trigger:disabled,
+.send-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.model-picker-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: min(680px, calc(100vw - 340px));
+  min-width: 520px;
+  height: 430px;
+  display: grid;
+  grid-template-columns: 68px 1fr;
+  grid-template-rows: minmax(0, 1fr);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  z-index: 100;
+  animation: popover-in 220ms var(--ease-out) both;
+}
+
+/* Settings mounts sit near the top of a scrolling pane and are right-aligned,
+   so the picker unfolds downward from the trigger's right edge. */
+.model-picker-popover.below {
+  top: calc(100% + 8px);
+  bottom: auto;
+  right: 0;
+  left: auto;
+  width: min(620px, calc(100vw - 420px));
+  min-width: 420px;
+  height: min(430px, calc(100vh - 260px));
+  animation-name: popover-in-below;
+}
+
+/* Not enough room under the trigger — unfold upward instead. */
+.model-picker-popover.below.flip-up {
+  top: auto;
+  bottom: calc(100% + 8px);
+  animation-name: popover-in;
+}
+
+/* Settings rows are a fraction of the composer's height, so the picker there
+   drops to a denser rail, search strip, and row. */
+.model-picker-popover.compact {
+  width: min(400px, calc(100vw - 460px));
+  min-width: 300px;
+  height: min(320px, calc(100vh - 260px));
+  grid-template-columns: 46px 1fr;
+}
+
+.model-picker-popover.compact .model-provider-rail {
+  gap: 3px;
+  padding: 7px 5px;
+}
+
+.model-picker-popover.compact .provider-rail-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+}
+
+.model-picker-popover.compact .provider-rail-button svg {
+  width: 15px;
+  height: 15px;
+}
+
+.model-picker-popover.compact .model-search {
+  flex-basis: 44px;
+  height: 44px;
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.model-picker-popover.compact .model-search svg {
+  width: 13px;
+  height: 13px;
+}
+
+.model-picker-popover.compact .model-search input {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12.5px;
+}
+
+.model-picker-popover.compact .model-list {
+  padding: 5px;
+}
+
+.model-picker-popover.compact .model-row {
+  min-height: 40px;
+  grid-template-columns: 20px minmax(0, 1fr) auto auto;
+  gap: 8px;
+  padding: 5px 9px;
+}
+
+.model-picker-popover.compact .model-row svg {
+  width: 14px;
+  height: 14px;
+}
+
+.model-picker-popover.compact .model-row-text {
+  gap: 0;
+}
+
+.model-picker-popover.compact .model-row-label {
+  font-size: 12.5px;
+}
+
+.model-picker-popover.compact .model-row-provider {
+  font-size: 10.5px;
+}
+
+.model-picker-popover.compact .model-row-info-btn {
+  width: 22px;
+  height: 22px;
+  margin-right: 5px;
+}
+
+.model-picker-popover.compact .model-row-info-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes popover-in-below {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.model-provider-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-height: 0;
+  overflow: hidden;
+  padding: 10px 8px;
+  border-right: 1px solid #343438;
+  background: #19191a;
+}
+
+.provider-rail-button {
+  width: 42px;
+  height: 42px;
+  border: 0;
+  border-radius: 8px;
+  color: #9e9e9e;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.provider-rail-button svg,
+.model-trigger svg,
+.model-row svg {
+  flex-shrink: 0;
+}
+
+.grok-brand-icon {
+  color: unset;
+}
+
+.provider-rail-button:hover {
+  color: #fff;
+  background: #2b2b2e;
+}
+
+.provider-rail-button.active {
+  color: #fff;
+  background: #0f0f10;
+  box-shadow: inset -2px 0 0 #3b82f6;
+}
+
+.model-picker-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.model-picker-hint {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Claude tab: floating Claude Code CLI entry — glass pill, top-right so the
+   model rows stay unobstructed. Sits over the search strip only. */
+.model-cli-overlay {
+  position: absolute;
+  top: 11px;
+  right: 12px;
+  z-index: 3;
+  height: 34px;
+  max-width: calc(100% - 48px);
+  padding: 0 12px 0 11px;
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #f3f0ff;
+  background:
+    linear-gradient(135deg, rgb(139 124 246 / 28%) 0%, color-mix(in srgb, var(--accent) 18%, transparent) 55%, rgb(20 20 24 / 72%) 100%);
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  box-shadow:
+    0 1px 0 rgb(255 255 255 / 10%) inset,
+    0 8px 22px rgb(0 0 0 / 32%),
+    0 0 0 1px rgb(139 124 246 / 12%);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    transform 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out),
+    background 180ms var(--ease-out),
+    color 180ms var(--ease-out);
+  animation: model-cli-overlay-in 260ms var(--ease-out) both;
+}
+
+.model-cli-overlay-glow {
+  position: absolute;
+  inset: -40% -20%;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse at 20% 40%, rgb(167 139 250 / 38%) 0%, transparent 55%),
+    radial-gradient(ellipse at 85% 60%, color-mix(in srgb, var(--accent) 28%, transparent) 0%, transparent 50%);
+  opacity: 0.85;
+  pointer-events: none;
+  transition: opacity 220ms var(--ease-out), transform 320ms var(--ease-out);
+}
+
+.model-cli-overlay svg {
+  flex-shrink: 0;
+  color: #d8d0ff;
+  filter: drop-shadow(0 0 6px rgb(167 139 250 / 45%));
+  transition: color 180ms var(--ease-out), filter 180ms var(--ease-out);
+}
+
+.model-cli-overlay-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-cli-overlay:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: rgb(196 181 253 / 42%);
+  color: #fff;
+  box-shadow:
+    0 1px 0 rgb(255 255 255 / 14%) inset,
+    0 12px 28px rgb(0 0 0 / 38%),
+    0 0 0 1px rgb(139 124 246 / 28%),
+    0 0 24px rgb(139 124 246 / 22%);
+}
+
+.model-cli-overlay:hover:not(:disabled) .model-cli-overlay-glow {
+  opacity: 1;
+  transform: scale(1.06);
+}
+
+.model-cli-overlay:hover:not(:disabled) svg {
+  color: #efe9ff;
+  filter: drop-shadow(0 0 8px rgb(196 181 253 / 65%));
+}
+
+.model-cli-overlay:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
+}
+
+.model-cli-overlay.selected {
+  border-color: rgb(167 139 250 / 55%);
+  color: var(--on-accent);
+  background:
+    linear-gradient(135deg, rgb(139 124 246 / 42%) 0%, color-mix(in srgb, var(--accent) 28%, transparent) 55%, rgb(24 24 30 / 78%) 100%);
+  box-shadow:
+    0 1px 0 rgb(255 255 255 / 14%) inset,
+    0 10px 26px rgb(0 0 0 / 36%),
+    0 0 0 1px rgb(139 124 246 / 32%),
+    0 0 20px rgb(139 124 246 / 24%);
+}
+
+.model-cli-overlay.selected svg {
+  color: #fff;
+  filter: drop-shadow(0 0 8px rgb(196 181 253 / 70%));
+}
+
+.model-cli-overlay:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow:
+    0 1px 0 rgb(255 255 255 / 6%) inset,
+    0 4px 12px rgb(0 0 0 / 22%);
+}
+
+@keyframes model-cli-overlay-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.model-search {
+  flex: 0 0 58px;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #343438;
+}
+
+/* Leave room for the floating CLI pill on the Claude tab. */
+.model-picker-panel.has-cli-overlay .model-search {
+  padding-right: 168px;
+}
+
+.model-search input {
+  width: 100%;
+  height: 36px;
+  border: 1px solid #2f4f9f;
+  outline: none;
+  border-radius: 8px;
+  background: #171718;
+  color: #e4e4e4;
+  padding: 0 12px;
+  font-size: 15px;
+}
+
+.model-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px;
+}
+
+.model-row {
+  width: 100%;
+  min-height: 64px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-row:hover,
+.model-row.selected {
+  background: var(--bg-hover);
+}
+
+.model-row:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.model-row-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.model-row-item:hover,
+.model-row-item.selected,
+.model-row-item.highlighted {
+  background: var(--bg-hover);
+}
+
+.model-row-item.highlighted {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
+
+.model-provider-group-header {
+  padding: 6px 10px 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.model-provider-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 6%);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.model-row-item .model-row-select {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+
+.model-row-item .model-row-select:hover,
+.model-row-item .model-row-select.selected {
+  background: transparent;
+}
+
+.model-row-info-btn {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.model-row-item:hover .model-row-info-btn,
+.model-row-item.selected .model-row-info-btn {
+  opacity: 0.92;
+}
+
+.model-row-info-btn:hover,
+.model-row-info-btn:focus-visible,
+.model-row-info-btn.is-active {
+  opacity: 1;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+.model-row-info-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.model-info-tooltip {
+  position: fixed;
+  z-index: 1200;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 20px));
+  max-height: min(240px, calc(100vh - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
+  animation: model-info-tooltip-in 120ms var(--ease-out) both;
+}
+
+.model-info-tooltip-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.model-info-tooltip-desc {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@keyframes model-info-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.model-row-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.model-row-label {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-row-provider {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.model-shortcut {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 12px;
+}
+
+.model-empty {
+  padding: 18px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* Composer @-mention dropdown — same surface tokens as the model picker. */
+.mention-popover {
+  position: absolute;
+  box-sizing: border-box;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 8px);
+  max-height: 320px; /* ComposerPopover overrides this with the space that fits */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  z-index: 100;
+  animation: popover-in 220ms var(--ease-out) both;
+}
+
+/* Flipped below the composer when there isn't room above it. */
+.mention-popover.below {
+  top: calc(100% + 8px);
+  bottom: auto;
+  animation-name: popover-in-below;
+}
+
+@keyframes popover-in-below {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mention-row {
+  width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #d8d8d8;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mention-row svg {
+  flex-shrink: 0;
+}
+
+.mention-row:hover,
+.mention-row.selected {
+  background: #2a2a2b;
+}
+
+.mention-row-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f1f1f1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-row-slug {
+  font-size: 12px;
+  color: #838383;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Durango chat rows: keep the chat title readable next to its long snippet. */
+.mention-row.chat-mention-row {
+  grid-template-columns: 24px fit-content(55%) minmax(0, 1fr);
+}
+
+/* Slash-command menu: argument hint rendered dimmed after the command name. */
+.slash-row-hint {
+  opacity: 0.55;
+  font-weight: 400;
+}
+
+/* Command descriptions are longer than model slugs — give them more room.
+   Cap the name+hint column so a long argument hint (e.g. codex /review)
+   ellipsizes instead of crushing the description out of the row. */
+.slash-popover .mention-row {
+  grid-template-columns: 24px fit-content(55%) minmax(0, 1fr);
+}
+
+.slash-popover .mention-row-slug {
+  text-align: right;
+}
+
+.codex-settings-anchor {
+  position: relative;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.codex-settings-trigger {
+  padding: 0 12px;
+  background: #242426;
+  color: #d7d7d9;
+  border-color: #2f2f34;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.control-dot {
+  color: #77777d;
+  margin: 0 -2px;
+}
+
+.codex-settings-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: 286px;
+  padding: 18px 18px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-lg);
+  z-index: 110;
+  animation: popover-in 220ms var(--ease-out) both;
+}
+
+.codex-settings-hint {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.composer-menu-panel .codex-settings-hint {
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.codex-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.codex-settings-heading {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.codex-settings-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.codex-settings-row {
+  width: 100%;
+  min-height: 34px;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #f0f0f2;
+  text-align: left;
+  font-size: 15px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.codex-settings-row:hover {
+  background: #2a2a2d;
+}
+
+.codex-settings-row-description {
+  display: block;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.codex-settings-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.codex-settings-row:disabled:hover {
+  background: transparent;
+}
+
+.settings-check {
+  width: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #f0f0f2;
+}
+
+.codex-settings-divider {
+  height: 1px;
+  margin: 14px 0 16px;
+  background: var(--border-default);
+}
+
+.access-mode-anchor {
+  position: relative;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.access-select {
+  padding: 0 8px 0 10px;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.access-select span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-mode-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  min-width: 180px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-lg);
+  z-index: 110;
+  animation: popover-in 220ms var(--ease-out) both;
+}
+
+/* Composer overflow menu. Below the width the chips need, everything except
+   the model picker folds in here, so a narrow pane gets one icon instead of a
+   row of half-squashed dropdowns. The full-width composer never sees this. */
+.composer-controls.compact,
+.thread-pane.split .composer-controls.compact {
+  flex-wrap: nowrap;
+}
+
+/* The model name is what gives when the row is tight — the trigger ellipsises
+   it. The anchor keeps its overflow visible: it is the popover's containing
+   block, and clipping there would cut the panel off at the trigger's width. */
+.composer-controls.compact .model-picker-anchor {
+  flex: 0 1 auto;
+}
+
+.composer-controls.compact .model-trigger {
+  max-width: 100%;
+}
+
+.composer-menu-anchor {
+  position: relative;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.composer-menu-trigger {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  overflow: visible;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.composer-menu-trigger:hover,
+.composer-menu-trigger.open {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer-menu {
+  position: fixed;
+  width: min(300px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 24px));
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-lg);
+  z-index: 110;
+  animation: popover-in 220ms var(--ease-out) both;
+}
+
+.composer-menu-group + .composer-menu-group {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.composer-menu-row {
+  width: 100%;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-menu-row:hover:not(:disabled) {
+  background: var(--bg-elevated);
+}
+
+.composer-menu-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-menu-row > svg:first-child {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.composer-menu-row-label {
+  flex-shrink: 0;
+}
+
+.composer-menu-row-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+/* Each group's options open inside the sheet: a pane this narrow has nowhere
+   to put a second floating layer. */
+.composer-menu-panel {
+  padding: 2px 8px 12px;
+}
+
+.composer-menu-panel .codex-settings-heading {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* A lone section repeats the row that opened it (Grok has reasoning only). */
+.composer-menu-panel .codex-settings-section:only-child .codex-settings-heading {
+  display: none;
+}
+
+.composer-menu-panel .codex-settings-row {
+  min-height: 30px;
+  grid-template-columns: 22px minmax(0, 1fr);
+  font-size: 13px;
+}
+
+.composer-menu-panel .settings-check {
+  width: 18px;
+}
+
+.composer-menu-panel .settings-check svg {
+  width: 14px;
+  height: 14px;
+}
+
+.composer-menu-panel .codex-settings-divider {
+  margin: 10px 0 12px;
+}
+
+/* The task picker floats everywhere else; in here it is just another panel. */
+.composer-menu-panel.embedded-picker {
+  padding: 0 0 4px;
+}
+
+.composer-menu-panel .task-picker-popover {
+  position: static;
+  width: auto;
+  max-height: 320px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  animation: none;
+}
+
+.send-button {
+  width: 36px;
+  justify-content: center;
+  background: linear-gradient(135deg, var(--accent-strong), var(--accent-deep));
+  border-color: transparent;
+  color: var(--on-accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.composer-file-input {
+  display: none;
+}
+
+.attachment-trigger {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.send-button:hover:not(:disabled) {
+  background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-deep) 35%, transparent);
+  transform: translateY(-1px);
+}
+
+.send-button.stop {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--danger);
+}
+
+.send-button.stop:hover:not(:disabled) {
+  background: rgb(248 113 113 / 12%);
+  border-color: rgb(248 113 113 / 30%);
+  box-shadow: none;
+  transform: none;
+}
+
+.send-button.steer {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: #fbbf24;
+}
+
+.send-button.steer:hover:not(:disabled) {
+  background: rgb(251 191 36 / 12%);
+  border-color: rgb(251 191 36 / 30%);
+  box-shadow: none;
+  transform: none;
+}
+
+.send-button:active:not(:disabled) {
+  transform: translateY(0) scale(0.96);
+}

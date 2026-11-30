@@ -1,0 +1,894 @@
+/* App shell */
+.app-shellbar {
+  height: var(--shell-height);
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  flex-shrink: 0;
+  background: var(--shell-bg);
+  -webkit-app-region: drag;
+}
+
+.shell-sidebar-chrome,
+.shell-main-chrome {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.shell-sidebar-chrome {
+  border-right: 1px solid var(--border-default);
+  padding: 0 12px 0 116px;
+}
+
+.shell-brand {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: #f0f0f1;
+  white-space: nowrap;
+}
+
+.shell-brand-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.shell-brand-logo {
+  flex-shrink: 0;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.shell-brand-name {
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: 0;
+}
+
+.shell-main-chrome {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 18px 0 30px;
+}
+
+.shell-title-group {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-primary);
+}
+
+.shell-title {
+  min-width: 0;
+  color: #f4f4f5;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0;
+}
+
+/* Sidebar v3 on a bot: the bot's header (avatar, name, status) sits in the
+   shell bar where the "Bots" title was. The bar stays a window drag region;
+   only the header's buttons opt out. */
+.shell-bot-slot {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, 48vw);
+}
+
+.shell-thread-title-menu {
+  max-width: min(260px, 26vw);
+  -webkit-app-region: no-drag;
+}
+
+.shell-title-divider {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.shell-subtitle {
+  max-width: 260px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Codex goal (/goal) chip — persistent per-thread objective in the shell bar. */
+.goal-chip-wrap {
+  position: relative;
+  min-width: 0;
+  flex-shrink: 1;
+  -webkit-app-region: no-drag;
+}
+
+.goal-chip {
+  height: 24px;
+  max-width: min(340px, 30vw);
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.12);
+  color: #c4b5fd;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.goal-chip:hover {
+  background: rgba(139, 92, 246, 0.2);
+}
+
+.goal-chip.status-paused,
+.goal-chip.status-usageLimited,
+.goal-chip.status-budgetLimited {
+  border-color: rgba(250, 204, 21, 0.35);
+  background: rgba(250, 204, 21, 0.1);
+  color: #fde68a;
+}
+
+.goal-chip.status-blocked {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fca5a5;
+}
+
+.goal-chip.status-complete {
+  border-color: rgba(74, 222, 128, 0.35);
+  background: rgba(74, 222, 128, 0.1);
+  color: #86efac;
+}
+
+.goal-chip-status {
+  flex-shrink: 0;
+  text-transform: uppercase;
+  font-size: 9.5px;
+  letter-spacing: 0.4px;
+  opacity: 0.85;
+}
+
+.goal-chip-objective {
+  min-width: 0;
+  font-weight: 550;
+}
+
+.goal-chip-usage {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.shell-project-control,
+.shell-branch-control {
+  position: relative;
+  min-width: 0;
+  -webkit-app-region: no-drag;
+}
+
+.shell-project-trigger,
+.shell-branch-trigger {
+  height: 30px;
+  max-width: 190px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.shell-project-trigger:hover:not(:disabled),
+.shell-branch-trigger:hover:not(:disabled),
+.shell-project-trigger[aria-expanded="true"],
+.shell-branch-trigger[aria-expanded="true"] {
+  background: rgb(255 255 255 / 6%);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.shell-project-trigger:disabled,
+.shell-branch-trigger:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.shell-branch-trigger {
+  max-width: 180px;
+}
+
+.shell-project-picker,
+.shell-branch-picker {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 80;
+  width: 260px;
+  max-height: min(420px, calc(100vh - 86px));
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-lg);
+  animation: popover-in 160ms var(--ease-out) both;
+}
+
+.shell-branch-picker {
+  width: 280px;
+}
+
+.project-picker-divider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--border-subtle);
+}
+
+.project-picker-item.danger:hover {
+  background: rgb(248 113 113 / 12%);
+  color: var(--danger);
+}
+
+.branch-picker-item {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.branch-picker-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.branch-picker-item.selected {
+  color: var(--text-primary);
+}
+
+.branch-picker-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.branch-picker-note,
+.branch-picker-empty {
+  padding: 8px 9px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.shell-status-dot {
+  margin-left: 2px;
+}
+
+.shell-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.shell-openwith-control {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+.shell-openwith-trigger {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.shell-openwith-trigger:hover,
+.shell-openwith-trigger[aria-expanded="true"] {
+  background: rgb(255 255 255 / 6%);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.shell-openwith-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 80;
+  width: 200px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-lg);
+  animation: popover-in 160ms var(--ease-out) both;
+}
+
+.openwith-item {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.openwith-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.openwith-item-icon {
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.shell-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: rgb(0 0 0 / 12%);
+  -webkit-app-region: no-drag;
+}
+
+.shell-mode-tab {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.shell-mode-tab:hover {
+  color: var(--text-secondary);
+  background: rgb(255 255 255 / 4%);
+}
+
+.shell-mode-tab.active {
+  color: var(--text-primary);
+  background: rgb(255 255 255 / 8%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 4%);
+}
+
+/* The Agents sidebar's header on both tabs (SidebarModeHeader.tsx): the
+   Projects entry, then the Threads | Bots switch, styled like the shell bar's
+   Agents | Code switch. Theme tokens (not fixed whites) so light themes work,
+   and the same font and sizes on both tabs so nothing moves on a switch. */
+.sidebar-mode-header {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 10px 4px;
+  font-family: var(--font-ui);
+}
+
+.sidebar-projects-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.sidebar-projects-row:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.sidebar-projects-row.active {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+
+.sidebar-projects-row-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.sidebar-projects-row-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.sidebar-projects-row-count {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+}
+
+.sidebar-mode-tab {
+  position: relative;
+  height: 28px;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.sidebar-mode-tab:hover {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.sidebar-mode-tab.active {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.sidebar-mode-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The Bots tab's badge while Threads is open (botsTabBadge.ts): unread
+   replies as a count, else a dot for working (pulsing) or needs you. */
+.sidebar-mode-tab-badge-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.sidebar-mode-tab-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #0ea5e9;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-mode-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.sidebar-mode-tab-dot.working {
+  background: #38bdf8;
+}
+
+.sidebar-mode-tab-dot.needs-you {
+  background: #fbbf24;
+}
+
+.provider-update-banner {
+  position: absolute;
+  top: calc(var(--shell-height) + 8px);
+  right: 18px;
+  z-index: 75;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-raised) 92%, transparent);
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(12px);
+  -webkit-app-region: no-drag;
+  animation: provider-update-in 180ms var(--ease-out) both;
+}
+
+.provider-update-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 240px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+
+.provider-update-copy:hover {
+  color: var(--text-primary);
+}
+
+.provider-update-copy svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.provider-update-copy span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.provider-update-button {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: #dbe7ff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.provider-update-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: #f1f6ff;
+}
+
+.provider-update-button:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.spinning {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes provider-update-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.settings-empty-panel {
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  padding: 32px;
+  text-align: center;
+}
+
+.settings-panel-title {
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.settings-muted {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.provider-status-chip {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.provider-status-chip.authenticated {
+  border-color: rgb(52 211 153 / 22%);
+  background: rgb(52 211 153 / 10%);
+  color: #a7f3d0;
+}
+
+.provider-status-chip.unauthenticated {
+  border-color: rgb(244 162 97 / 26%);
+  background: rgb(244 162 97 / 10%);
+  color: #f7c59f;
+}
+
+/* An MCP server only one provider (Claude Code, Codex) loads by itself. */
+.provider-status-chip.limited {
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: #b3cdff;
+}
+
+.provider-toggle {
+  position: relative;
+  width: 40px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.provider-toggle input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.provider-toggle span {
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  border: 1px solid var(--border-default);
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.provider-toggle span::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transition: transform var(--transition-fast), background var(--transition-fast);
+}
+
+.provider-toggle input:checked + span {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+}
+
+.provider-toggle input:checked + span::after {
+  transform: translateX(16px);
+  background: #dbe7ff;
+}
+
+.provider-toggle:has(input:disabled) {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.provider-auth-button {
+  height: 30px;
+  min-width: 116px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: rgb(255 255 255 / 4%);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.provider-auth-button:hover:not(:disabled) {
+  background: rgb(255 255 255 / 8%);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.provider-auth-button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.provider-auth-button.compact {
+  height: 26px;
+  min-width: auto;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.account-row {
+  min-height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.account-card-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.account-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  object-fit: cover;
+  border: 1px solid var(--border-default);
+  background: rgb(255 255 255 / 5%);
+}
+
+.account-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.account-card-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.account-card-title {
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.account-card-subtitle {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.account-email-toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  filter: blur(4px);
+  user-select: none;
+  transition: filter 120ms ease;
+}
+
+.account-email-toggle.revealed {
+  filter: none;
+  user-select: text;
+}
+
+.account-email-toggle:focus-visible {
+  outline: 1px solid var(--text-muted);
+  outline-offset: 2px;
+}
+
+.account-status-chip {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid rgb(244 162 97 / 26%);
+  border-radius: 999px;
+  background: rgb(244 162 97 / 10%);
+  color: #f7c59f;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.account-status-chip.signed-in {
+  border-color: rgb(52 211 153 / 22%);
+  background: rgb(52 211 153 / 10%);
+  color: #a7f3d0;
+}
+
+.account-primary-button {
+  min-width: 92px;
+}

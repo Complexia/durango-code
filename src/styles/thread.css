@@ -1,0 +1,2242 @@
+/* Main panel area */
+.panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-base);
+}
+
+.agents-panel {
+  position: relative; /* anchors the drag-a-thread-here hint */
+  background:
+    radial-gradient(ellipse 80% 50% at 50% -20%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%),
+    radial-gradient(ellipse 60% 40% at 100% 100%, rgb(139 124 246 / 5%), transparent 50%),
+    var(--bg-base);
+}
+
+/* Split view: up to six thread panes share the main view. One pane is the
+   plain thread view of old — no chrome, no grid gutters — so the unsplit case
+   looks untouched. */
+.thread-panes-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.thread-panes {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-auto-rows: 1fr;
+}
+
+.split-pane-resizer {
+  position: absolute;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  outline: none;
+}
+
+.split-pane-resizer.vertical {
+  top: 8px;
+  bottom: 8px;
+  width: 8px;
+  cursor: col-resize;
+}
+
+.split-pane-resizer.horizontal {
+  left: 8px;
+  right: 8px;
+  height: 8px;
+  cursor: row-resize;
+}
+
+.split-pane-resizer::after {
+  content: '';
+  border-radius: 999px;
+  background: transparent;
+  transition: background var(--transition-fast);
+}
+
+.split-pane-resizer.vertical::after {
+  width: 3px;
+  height: 36px;
+}
+
+.split-pane-resizer.horizontal::after {
+  height: 3px;
+  width: 36px;
+}
+
+.split-pane-resizer:hover::after,
+.split-pane-resizer:focus-visible::after,
+.split-pane-resizer.dragging::after {
+  background: color-mix(in srgb, var(--accent) 75%, transparent);
+}
+
+.thread-panes:not(.count-1) {
+  gap: 8px;
+  padding: 8px;
+}
+
+.thread-panes.count-1 {
+  grid-template-columns: 1fr;
+}
+
+.thread-panes.count-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.thread-panes.count-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.thread-panes.count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.thread-panes.count-6 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* Five panes fill a 3-over-2 layout instead of leaving a hole in the second
+   row: a six-column base lets the top row take two columns each and the
+   bottom row three. */
+.thread-panes.count-5 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.thread-panes.count-5 > .thread-pane:nth-child(-n + 3) {
+  grid-column: span 2;
+}
+
+.thread-panes.count-5 > .thread-pane:nth-child(n + 4) {
+  grid-column: span 3;
+}
+
+.thread-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.thread-pane.split {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
+  transition: border-color var(--transition-base), box-shadow var(--transition-base);
+}
+
+/* The focused pane owns the composer and the keyboard; the ring says which
+   thread a keystroke will reach. */
+.thread-pane.split.focused {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.thread-pane.split.needs-attention:not(.focused) {
+  border-color: rgb(251 191 36 / 38%);
+}
+
+.thread-pane-attention-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(251 191 36 / 14%);
+  color: #fcd34d;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.pane-attention-area {
+  flex-shrink: 0;
+  padding: 8px 32px 12px;
+  position: relative;
+  z-index: 2;
+}
+
+.pane-attention-area.with-composer {
+  padding-bottom: 0;
+}
+
+.pane-attention-area:empty {
+  display: none;
+}
+
+.thread-pane.split .pane-attention-area {
+  padding: 8px 12px 10px;
+}
+
+.thread-pane.split .pane-attention-area.with-composer {
+  padding-bottom: 0;
+}
+
+.thread-pane-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgb(26 26 30 / 60%);
+}
+
+.thread-pane-header > .thread-working-dot,
+.thread-pane-header > .thread-finished-dot,
+.thread-pane-header > .thread-import-badge {
+  position: static;
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.thread-pane-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-pane.focused .thread-pane-title {
+  color: var(--text-primary);
+}
+
+.thread-pane-project {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 40%;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.thread-pane-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm, 6px);
+  color: var(--text-muted);
+  transition: color var(--transition-base), background var(--transition-base);
+}
+
+.thread-pane-close:hover {
+  color: var(--text-primary);
+  background: rgb(255 255 255 / 8%);
+}
+
+/* A pane is a fraction of the width the thread view was designed for, so the
+   chrome that assumes room has to give. None of this touches the unsplit view. */
+.thread-pane.split .chat-scroll {
+  /* Long tool paths and the run pill would otherwise put a horizontal
+     scrollbar under every pane; the elements below shrink instead. Code blocks
+     keep their own overflow. */
+  overflow-x: hidden;
+}
+
+.thread-pane.split .chat-container {
+  padding: 16px 12px 10px;
+  gap: 12px;
+}
+
+.thread-pane.split .message {
+  max-width: 92%;
+}
+
+.thread-pane.split .chat-input-area {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 1;
+  min-height: 0;
+  max-height: min(66%, calc(100% - 56px));
+  padding: 8px 12px 12px;
+}
+
+.thread-pane.split .agent-switcher-wrap {
+  flex-shrink: 0;
+  position: relative;
+}
+
+/* The open subagent list overlays the transcript instead of sitting in the
+   input column, so a long family can never squeeze the composer out of a
+   short pane. Height is capped inline (measured against the pane top) and
+   the list scrolls past the cap. */
+.thread-pane.split .agent-switcher {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 3;
+  max-height: 320px;
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
+}
+
+/* Below the input area's stacking context, so the subagent overlay growing
+   up into the transcript passes over the floating Tasks card. */
+.thread-pane.split .tasks-float-card {
+  z-index: 1;
+}
+
+.thread-pane.split .composer-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  /* The input area is a flex column, where the shell's auto side margins
+     would shrink it to fit its content; fill the pane like the block-layout
+     unsplit composer does (max-width still caps oversized panes). */
+  width: 100%;
+}
+
+.thread-pane.split .chat-input {
+  flex: 1 1 auto;
+  max-height: none;
+}
+
+.thread-pane.split .composer-controls {
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+/* Dragging a sidebar thread over the main view. */
+.agents-panel.thread-drop-active::after {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: var(--radius-lg);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.thread-drop-hint {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  border-radius: var(--radius-lg);
+  background: rgb(26 26 30 / 94%);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-size: 12px;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.thread-drop-hint.full {
+  border-color: var(--border-default);
+  color: var(--text-muted);
+}
+
+/* Saved views: splits the user can return to. Rows reuse .thread-item so the
+   section sits in the sidebar's existing rhythm. */
+.saved-views-list {
+  margin-top: 2px;
+}
+
+.saved-view-item {
+  cursor: pointer;
+}
+
+/* Not drag sources — a saved view is a destination, not a pane. */
+.saved-view-item:active {
+  cursor: pointer;
+}
+
+.saved-view-icon {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.saved-view-item.selected .saved-view-icon {
+  color: var(--accent);
+}
+
+.saved-view-item .sidebar-section-count {
+  flex-shrink: 0;
+}
+
+.saved-view-remove {
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--bg-elevated, rgb(32 32 38));
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    opacity var(--transition-fast),
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.saved-view-item:hover .saved-view-remove,
+.saved-view-remove:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.saved-view-remove:hover {
+  color: var(--danger);
+  background: rgb(248 113 113 / 10%);
+}
+
+.panel-header {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  font-weight: 500;
+  background: rgb(26 26 30 / 72%);
+  backdrop-filter: blur(12px);
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.agents-panel-header {
+  background: color-mix(in srgb, var(--bg-raised) 80%, transparent);
+}
+
+.panel-header-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.panel-header-subtitle {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.panel-content {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Agent chat */
+.chat-scroll {
+  flex: 1;
+  overflow-y: auto;
+  scroll-behavior: smooth;
+}
+
+.chat-container {
+  min-height: 100%;
+  padding: 24px 32px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: var(--chat-column-width);
+  margin: 0 auto;
+  width: 100%;
+}
+
+.message {
+  position: relative;
+  max-width: 78%;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  font-size: 14px;
+  line-height: 1.55;
+  animation: message-in 320ms var(--ease-out) both;
+}
+
+.message:not(.running) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+.message-copy-btn {
+  position: absolute;
+  bottom: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.message:hover .message-copy-btn,
+.message-copy-btn:focus-visible,
+.message-copy-btn.copied {
+  opacity: 1;
+}
+
+.message-copy-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+
+.message-copy-btn.copied {
+  color: #22c55e;
+}
+
+.message.user .message-copy-btn {
+  left: -34px;
+}
+
+.message.user .message-edit-btn {
+  left: -64px;
+}
+
+.message.agent .message-copy-btn {
+  right: -34px;
+}
+
+/* Durango bots (Sidebar v3): the same Copy button as threads, on hover. */
+.bot-msg {
+  position: relative;
+}
+
+.bot-msg:hover .message-copy-btn {
+  opacity: 1;
+}
+
+.bot-msg.user .message-copy-btn {
+  left: -34px;
+}
+
+.bot-msg-actions {
+  display: flex;
+  gap: 4px;
+  height: 26px;
+  margin-top: 2px;
+  margin-bottom: -12px;
+}
+
+.bot-msg-actions .message-copy-btn {
+  position: static;
+}
+
+/* Reply sits beside Copy: left of the person's bubble, after Copy under a reply. */
+.bot-msg.user .bot-reply-btn {
+  left: -64px;
+}
+
+/* Task reports, routine runs, other bots: Reply to the right of the card. */
+.bot-msg.inbox .bot-reply-btn {
+  top: 4px;
+  bottom: auto;
+  right: -34px;
+}
+
+.bot-msg:hover .bot-reply-btn,
+.bot-reply-btn:focus-visible {
+  opacity: 1;
+}
+
+/* A reply quote clicked: the message it answers flashes once. */
+.bot-row-flash > * {
+  animation: bot-row-flash 1.4s ease-out;
+  border-radius: 14px;
+}
+
+@keyframes bot-row-flash {
+  0%,
+  35% {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45);
+    background-color: rgba(56, 189, 248, 0.07);
+  }
+  100% {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0);
+    background-color: rgba(56, 189, 248, 0);
+  }
+}
+
+/* "Sending…" only appears if sending takes a moment. */
+.bot-sending {
+  opacity: 0;
+  animation: bot-sending-in 200ms ease-out 1s forwards;
+}
+
+@keyframes bot-sending-in {
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.message.user {
+  align-self: flex-end;
+  background: linear-gradient(135deg, var(--accent-strong) 0%, var(--accent-deep) 100%);
+  color: var(--on-accent);
+  border-bottom-right-radius: 4px;
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent-deep) 22%, transparent);
+}
+
+/* A follow-up waiting for the current run to finish: same bubble, but visibly
+   pending — muted fill, dashed edge — with its queue/steer controls inline. */
+.message.user.queued {
+  background: linear-gradient(135deg, rgb(59 122 237 / 45%), color-mix(in srgb, var(--accent-deep) 45%, transparent));
+  border: 1px dashed rgb(125 165 255 / 60%);
+  box-shadow: none;
+}
+
+/* A message steered into a live run (AgentRunGroup in chat.tsx): it rises
+   from the composer into the run, which keeps going under the same header. */
+.message.user.steered {
+  animation: steer-in 420ms var(--ease-out) both;
+}
+
+/* That machine's copy of a steer already shown from here (a remote thread):
+   it takes the place of the one on screen without rising in again. */
+.message.user.steered.steer-adopted {
+  animation: none;
+}
+
+@keyframes steer-in {
+  from {
+    opacity: 0;
+    transform: translateY(28px) scale(0.97);
+    transform-origin: bottom right;
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* A folded run's earlier part with nothing left to show but the header. */
+.message.agent-run.agent-run-part-empty {
+  padding-bottom: 0;
+}
+
+/* Under a steered message while the run is live: sent, then seen. */
+.steer-receipt {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  animation: steer-receipt-in 260ms var(--ease-out) both;
+}
+
+.steer-receipt.seen {
+  color: var(--success);
+}
+
+.steer-receipt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: steer-receipt-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes steer-receipt-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes steer-receipt-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message.user.steered,
+  .steer-receipt,
+  .steer-receipt-dot {
+    animation: none;
+  }
+}
+
+.queued-message-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.queued-message-badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid rgb(255 255 255 / 28%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 12%);
+  color: rgb(255 255 255 / 85%);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.queued-message-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgb(255 255 255 / 25%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.queued-message-action:hover:not(:disabled) {
+  background: rgb(255 255 255 / 22%);
+  border-color: rgb(255 255 255 / 42%);
+}
+
+.queued-message-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.queued-message-action.steer {
+  color: #ffe9a8;
+}
+
+.queued-message-action.remove {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+  margin-left: auto;
+}
+
+/* A /btw aside: a side Q&A answered by a fork of the thread's session. Styled
+   as a detached card — dashed edge, no bubble colors — so it reads as margin
+   notes next to the conversation rather than part of it. */
+/* Long threads mount only their latest messages; this loads the page before
+   them (scrolling near the top does the same). */
+.chat-window-earlier {
+  align-self: center;
+  padding: 4px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.chat-window-earlier:hover {
+  color: var(--text-secondary);
+  border-color: var(--border-default);
+}
+
+/* Marks where the mounted messages start; takes no room in the column. */
+.chat-window-top {
+  display: contents;
+}
+
+.btw-aside {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 12px 16px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  font-size: 13.5px;
+  line-height: 1.55;
+  animation: message-in 320ms var(--ease-out) both;
+}
+
+.btw-aside-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.btw-aside-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.btw-aside-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.btw-aside-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  margin-left: auto;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.btw-aside-dismiss:hover {
+  background: var(--border-default);
+  color: var(--text-primary);
+}
+
+.btw-aside-question {
+  margin-bottom: 8px;
+  color: var(--text-primary);
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.btw-aside-answer {
+  color: var(--text-secondary);
+}
+
+.composer-btw-hint {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 12px 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.composer-btw-hint > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.message-attachments {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.message-attachment {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: rgb(0 0 0 / 18%);
+  border: 1px solid rgb(255 255 255 / 14%);
+}
+
+.message-attachment img,
+.message-attachment video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: rgb(0 0 0 / 20%);
+}
+
+.message-attachment > span:last-child {
+  display: block;
+  padding: 5px 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: rgb(255 255 255 / 78%);
+}
+
+.message-attachment .attachment-file-thumb {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+}
+
+.message.agent {
+  align-self: flex-start;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-bottom-left-radius: 4px;
+}
+
+.message.agent-run {
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 8px 0 16px;
+  color: var(--text-primary);
+  animation: none;
+}
+
+/* Over themed scene/image backdrops, give assistant runs and bot replies a
+   quiet translucent reading veil (zero backdrop-filter cost) so body prose,
+   lists and subtle inline code stay crisp over bright or busy areas of the
+   wallpaper. Uses --bg-raised directly (already translucent at surfaceOpacity)
+   so opacity is never compounded. Wrapped in :where() so custom theme CSS on
+   .message.agent wins. */
+:where(html.has-theme-backdrop) .message.agent-run:where(:not(:empty)) {
+  padding: 16px 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+}
+
+:where(html.has-theme-backdrop) .message.agent-run.agent-run-part-empty:where(:not(:empty)) {
+  padding: 10px 16px;
+}
+
+:where(html.has-theme-backdrop .thread-pane.split) .message.agent-run:where(:not(:empty)) {
+  padding: 12px 14px;
+}
+
+:where(html.has-theme-backdrop) .message.agent-run .message-copy-btn {
+  right: 10px;
+  bottom: 10px;
+}
+
+:where(html.has-theme-backdrop) .bot-msg.agent {
+  padding: 12px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+}
+
+:where(html.has-theme-backdrop) .bot-msg.agent .bot-msg-actions {
+  margin-bottom: -4px;
+}
+
+.message.system {
+  align-self: center;
+  max-width: 85%;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border-default);
+  font-size: 12px;
+  text-align: center;
+}
+
+.message.system.claude-background-shells {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: stretch;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+  animation: none;
+}
+
+.claude-background-shells svg {
+  flex-shrink: 0;
+}
+
+.claude-background-shells-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.claude-background-shells-label code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.claude-background-shells-error {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+
+.claude-background-shells-stop {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.claude-background-shells-stop:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.claude-background-shells-stop:disabled {
+  cursor: progress;
+  opacity: 0.65;
+}
+
+/* Welcome hero */
+.agents-welcome {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 40px 24px 24px;
+  animation: welcome-in 500ms var(--ease-out) both;
+}
+
+@keyframes welcome-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.agents-welcome-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, var(--accent-soft), rgb(139 124 246 / 12%));
+  border: 1px solid var(--border-default);
+  color: var(--accent);
+  margin-bottom: 20px;
+  box-shadow: 0 8px 32px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.agents-welcome h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0;
+  color: var(--text-primary);
+  max-width: min(640px, 100%);
+  line-height: 1.25;
+}
+
+.agents-welcome h2 strong {
+  font-weight: 800;
+  color: #ffffff;
+}
+
+/* Welcome-screen entry point for importing Claude Code / Codex history. */
+.session-import {
+  width: min(520px, 100%);
+  margin-bottom: 36px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-lg);
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.session-import.expanded {
+  width: min(640px, 100%);
+  background: var(--bg-raised);
+  border-color: var(--border-default);
+}
+
+.session-import-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.session-import-trigger:hover:not(:disabled) {
+  background: rgb(255 255 255 / 3.5%);
+}
+
+.session-import-trigger:disabled {
+  cursor: default;
+}
+
+.session-import-logos {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.session-import-logo {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.session-import-logo.claude {
+  color: #d97757;
+}
+
+.session-import-logo.codex {
+  color: var(--text-primary);
+  margin-left: -12px;
+  box-shadow: -3px 0 0 var(--bg-base);
+}
+
+.session-import-logo.antigravity {
+  color: var(--usage-antigravity, #4285f4);
+  margin-left: -12px;
+  box-shadow: -3px 0 0 var(--bg-base);
+}
+
+.session-import-dots {
+  color: var(--text-muted);
+}
+
+.session-import-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.session-import-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.session-import-subtitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.session-import-panel {
+  padding: 4px 16px 14px;
+  text-align: left;
+}
+
+.session-import-summary {
+  margin: 12px 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.session-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.session-import-actions .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+  transform: none;
+  box-shadow: none;
+}
+
+.agent-status-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+}
+
+.agent-status-line.running {
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 6%, transparent), rgb(139 124 246 / 4%));
+}
+
+.agent-status-line.running > span:not(.working-dots) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-status-elapsed {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.working-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 28px;
+  color: var(--accent);
+}
+
+.working-dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.35;
+  animation: working-pulse 1.1s infinite ease-in-out;
+}
+
+.working-dots span:nth-child(2) {
+  animation-delay: 0.14s;
+}
+
+.working-dots span:nth-child(3) {
+  animation-delay: 0.28s;
+}
+
+@keyframes working-pulse {
+  0%, 80%, 100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+.agent-tool-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 14px;
+  color: var(--text-secondary);
+  transition: background var(--transition-fast);
+}
+
+.agent-tool-row:hover {
+  background: rgb(255 255 255 / 2.5%);
+}
+
+.agent-tool-row.running .agent-tool-icon {
+  color: var(--accent);
+}
+
+.agent-tool-row.done .agent-tool-icon {
+  color: var(--success);
+}
+
+.agent-tool-row.error .agent-tool-icon {
+  color: var(--danger);
+}
+
+.agent-tool-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 1px;
+}
+
+.agent-tool-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-tool-title {
+  color: #cfcfcf;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.agent-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.agent-tool-chip .diff-add {
+  color: var(--success);
+}
+
+.agent-tool-chip .diff-delete {
+  color: var(--danger);
+}
+
+.agent-tool-chip.exit {
+  color: var(--danger);
+  border-color: rgb(248 113 113 / 35%);
+}
+
+.agent-tool-chip.waiting {
+  color: var(--warning);
+  border-color: rgb(244 162 97 / 40%);
+  animation: working-pulse 1.4s infinite ease-in-out;
+}
+
+.agent-tool-row.waiting .agent-tool-icon {
+  color: var(--warning);
+}
+
+/* Expanded tool step: what the tool was called with, and what it returned. */
+.agent-tool-io {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agent-tool-io-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.agent-tool-io-header .agent-tool-io-label {
+  margin-top: 0;
+}
+
+.agent-tool-io-label {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.agent-tool-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.agent-tool-copy-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.agent-tool-copy-btn.copied {
+  color: var(--success);
+}
+
+.agent-tool-file-bar {
+  display: flex;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.agent-tool-open-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: rgb(255 255 255 / 3%);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.agent-tool-open-file-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.agent-tool-open-file-hint {
+  flex-shrink: 0;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+/* Live terminal output — a short tail while the command runs, full text when
+   the row is expanded. */
+.agent-tool-output {
+  margin: 4px 0 2px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgb(0 0 0 / 25%);
+  color: #9a9a9a;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+  user-select: text;
+  cursor: text;
+}
+
+.agent-tool-output.input {
+  color: #b0b0b0;
+  background: rgb(255 255 255 / 3%);
+  max-height: 260px;
+}
+
+.agent-tool-sources {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+
+.agent-tool-sources a {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: rgb(255 255 255 / 3%);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  text-decoration: none;
+  transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.agent-tool-sources a:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+/* Live task checklist (agent plan updates). */
+.agent-tool-row.plan {
+  cursor: default;
+}
+
+.agent-plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.agent-plan-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.agent-plan-entry.completed .agent-plan-content {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: rgb(255 255 255 / 25%);
+}
+
+.agent-plan-entry.skipped .agent-plan-marker {
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+.agent-plan-entry.skipped .agent-plan-content {
+  color: var(--text-muted);
+  opacity: 0.78;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
+
+.agent-plan-entry.failed .agent-plan-marker {
+  color: var(--danger);
+}
+
+.agent-plan-entry.failed .agent-plan-content {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
+.agent-plan-entry.in_progress .agent-plan-content {
+  color: var(--text-primary);
+}
+
+/* The task the agent was on when the run ended: still highlighted so it marks
+   how far things got, but visibly parked rather than in flight. */
+.agent-plan-entry.halted .agent-plan-content {
+  color: var(--text-secondary);
+}
+
+.agent-plan-halted-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.agent-plan-marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+  transform: translateY(1px);
+  color: var(--success);
+}
+
+.agent-plan-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1.5px solid var(--text-muted);
+}
+
+.agent-plan-spinner {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--accent);
+  border-top-color: transparent;
+  animation: plan-spin 0.9s linear infinite;
+}
+
+/* Solid muted ring: the task is where the run stopped. Deliberately not the
+   spinner's broken ring — a gray "spinner" reads as still running. */
+.agent-plan-halted {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--text-muted);
+  background: var(--text-muted);
+  opacity: 0.6;
+}
+
+@keyframes plan-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Floating Tasks card pinned over the chat area (drag its header to move).
+   Hosted by .chat-scroll-wrap so it overlays messages but never the composer. */
+.chat-scroll-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-container.sidebar-collapsed .main-content .sidebar {
+  display: none;
+}
+
+.transcript-find-bar {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: min(320px, calc(100% - 28px));
+  height: 34px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-elevated) 95%, var(--bg-base));
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(12px);
+}
+
+.transcript-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.transcript-find-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.transcript-find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.transcript-outline-anchor {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  z-index: 25;
+}
+
+.transcript-outline-anchor.below-find {
+  top: 52px;
+}
+
+.transcript-outline-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  transition: color var(--transition-fast), border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.transcript-outline-trigger:hover,
+.transcript-outline-trigger.open {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-base));
+}
+
+.transcript-outline-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(300px, 72vw);
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-elevated) 96%, var(--bg-base));
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(12px);
+  overflow: hidden;
+}
+
+.transcript-outline-header {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.transcript-outline-list {
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.transcript-outline-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.transcript-outline-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.transcript-outline-num {
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 6%);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-transcript-match='hit'] {
+  outline: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+[data-transcript-match='active'] {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+.chat-scroll-wrap > .chat-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Live run status docked to the bottom of the chat area (a flex child of
+   .chat-scroll-wrap, below the scroll area and above the composer) so the
+   current step is always visible without scrolling up. */
+/* Agents switcher (Claude Code-style): a strip above the composer listing
+   the family — main plus every subagent it spawned — with live status.
+   Identical on every thread in the family; only the active row changes.
+   Centered to the same max-width column as the transcript and composer. */
+.agent-switcher-wrap {
+  max-width: var(--chat-column-width);
+  width: 100%;
+  margin: 0 auto 8px;
+}
+
+.agent-switcher-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 2px 4px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  line-height: 1.2;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.agent-switcher-label:hover {
+  color: var(--text-secondary);
+}
+
+.agent-switcher-label svg {
+  flex-shrink: 0;
+  transition: transform var(--transition-fast);
+  transform: rotate(-90deg);
+}
+
+.agent-switcher-label svg.open {
+  transform: rotate(0deg);
+}
+
+.agent-switcher {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.agent-switcher.expanded {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.agent-switcher-row {
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.agent-switcher-row:hover {
+  background: rgb(255 255 255 / 4%);
+  color: var(--text-primary);
+}
+
+.agent-switcher-row.active {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.agent-switcher-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  margin: 2px 6px 1px;
+  padding: 3px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.agent-switcher-toggle:hover {
+  background: rgb(255 255 255 / 4%);
+  color: var(--text-primary);
+}
+
+.agent-switcher-toggle svg {
+  transition: transform var(--transition-fast);
+}
+
+.agent-switcher-toggle svg.open {
+  transform: rotate(90deg);
+}
+
+.agent-switcher-row.main .agent-switcher-name {
+  font-weight: 600;
+}
+
+.agent-switcher-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-secondary);
+  background: transparent;
+}
+
+.agent-switcher-dot.status-running {
+  position: relative;
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+/* The pulsing glow is its own ring animated with transform + opacity, which
+   the compositor runs off the main thread. Animating box-shadow instead
+   repainted the dot on the main thread every frame (60 style recalcs and
+   paints a second while any subagent family was running). */
+.agent-switcher-dot.status-running::after {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 50%;
+  background: var(--accent-glow);
+  opacity: 0;
+  animation: agent-switcher-pulse 1.4s ease-in-out infinite;
+  pointer-events: none;
+  /* Behind the dot (the row isolates it), so only the part outside the dot
+     shows, as the shadow did. */
+  z-index: -1;
+}
+
+.agent-switcher-dot.status-done {
+  border-color: var(--success);
+}
+
+.agent-switcher-dot.status-error {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+@keyframes agent-switcher-pulse {
+  /* Starts a little inside the dot: the ring is its own layer and can land
+     half a pixel off the dot, which showed as a sliver at rest. */
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(0.8);
+  }
+
+  /* 7px dot + 4px of ring each side: the old 4px box-shadow spread. */
+  50% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-switcher-dot.status-running::after {
+    animation: none;
+  }
+}
+
+.agent-switcher-name {
+  flex-shrink: 0;
+  color: inherit;
+  font-weight: 500;
+}
+
+.agent-switcher-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.agent-switcher-row.active .agent-switcher-title {
+  color: var(--text-primary);
+}
+
+.agent-switcher-meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@keyframes pinned-status-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tasks-float-card {
+  position: absolute;
+  top: 14px;
+  right: 18px;
+  z-index: 30;
+  width: 320px;
+  max-width: calc(100% - 32px);
+  background: color-mix(in srgb, var(--bg-elevated) 94%, transparent);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tasks-float-card.dragging {
+  cursor: grabbing;
+  user-select: none;
+  box-shadow: var(--shadow-lg), 0 0 0 3px var(--accent-soft);
+}
+
+.tasks-float-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 7px 12px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.tasks-float-card.dragging .tasks-float-header {
+  cursor: grabbing;
+}
+
+.tasks-float-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.tasks-float-progress {
+  color: var(--text-muted);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.tasks-float-count {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--text-muted);
+}
+
+.tasks-float-count.failed {
+  color: var(--danger);
+}
+
+.tasks-float-state.done {
+  display: inline-flex;
+  align-items: center;
+  color: var(--success);
+}
+
+/* Run is over with tasks unfinished — "Stopped"/"Failed"/"Ended". */
+.tasks-float-state.ended {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.tasks-float-card.failed .tasks-float-state.ended,
+.tasks-float-state.ended.failed {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger);
+}
+
+.tasks-float-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tasks-float-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.tasks-float-actions button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tasks-float-actions button svg {
+  transition: transform var(--transition-base);
+}
+
+.tasks-float-card.collapsed .tasks-float-actions button:first-child svg {
+  transform: rotate(-90deg);
+}
+
+.tasks-float-meter {
+  flex-shrink: 0;
+  height: 2px;
+  background: var(--border-subtle);
+}
+
+.tasks-float-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width var(--transition-base) ease;
+}
+
+.tasks-float-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 8px 12px 10px;
+  max-height: 38vh;
+  overflow-y: auto;
+}
+
+.tasks-float-body .agent-plan-list {
+  margin-top: 0;
+  gap: 5px;
+}
+
+/* The card header already says the run stopped, so the per-row tag would only
+   repeat it — and steal width from the task text. The frozen marker stays. */
+.tasks-float-body .agent-plan-halted-tag {
+  display: none;
+}
+
+.tasks-float-current {
+  display: flex;
+  flex-shrink: 0;
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 12px 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.tasks-float-current-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tasks-float-current.ended .tasks-float-current-text {
+  color: var(--text-secondary);
+}
+
+.tasks-float-current.failed .tasks-float-current-text {
+  color: color-mix(in srgb, var(--danger) 85%, var(--text-primary));
+}
+
+.tasks-float-current-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.tasks-float-current-label.failed {
+  color: var(--danger);
+}
+
+.tasks-float-card.ended .tasks-float-meter-fill {
+  background: var(--text-muted);
+}
+
+.tasks-float-card.failed .tasks-float-meter-fill {
+  background: var(--danger);
+}
+
+.agent-error {
+  margin-top: 12px;
+  color: #ff9b9b;
+  border-left: 2px solid #f85149;
+  padding-left: 10px;
+  font-size: 12px;
+}
+
+/* Logged-out provider prompt: message + Authenticate button on one row. */
+.agent-error.agent-auth-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}

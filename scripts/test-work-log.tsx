@@ -639,7 +639,13 @@ assert.match(
 
 if (process.env.WORK_LOG_PREVIEW) {
   const { readFile, writeFile } = await import('node:fs/promises');
-  const css = await readFile(new URL('../src/index.css', import.meta.url), 'utf8');
+  const indexCss = await readFile(new URL('../src/index.css', import.meta.url), 'utf8');
+  const importedCss = await Promise.all(
+    [...indexCss.matchAll(/@import\s+['"]([^'"]+)['"]\s*;/g)].map(([, rel]) =>
+      readFile(new URL(rel, new URL('../src/index.css', import.meta.url)), 'utf8')
+    )
+  );
+  const css = importedCss.length > 0 ? importedCss.join('\n') : indexCss;
   const { AgentActivityCard } = await import('../src/app/activity');
   const longTurn = renderToStaticMarkup(
     <div className="message agent agent-run done">
