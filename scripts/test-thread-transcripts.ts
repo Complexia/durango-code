@@ -391,4 +391,32 @@ assert.ok(await flushOrionThreadsSave());
 assert.ok(saves.at(-1)!.deletes.includes('interrupted'));
 assert.equal(disk.has('interrupted'), false);
 
+// --- Queued message reducers update only the targeted thread slot in O(1) via threadIndexById.
+{
+  const beforeThreads = store().threads;
+  const target = beforeThreads.find((t) => t.id === 'quit-mid-load');
+  const untouched = beforeThreads.find((t) => t.id !== 'quit-mid-load');
+  assert.ok(target && untouched, 'need two threads to verify untouched reference stability');
+  const qid = store().queueMessageToThread(target.id, { content: 'follow up', createdAt: new Date().toISOString() });
+  const afterQueue = store().threads;
+  assert.strictEqual(
+    afterQueue.find((t) => t.id === untouched.id),
+    untouched,
+    'queueMessageToThread preserves unrelated thread references'
+  );
+  assert.deepEqual(
+    afterQueue.find((t) => t.id === target.id)?.queuedMessages?.map((m) => m.id),
+    [qid]
+  );
+  store().removeQueuedThreadMessage(target.id, 'non-existent');
+  assert.strictEqual(store().threads, afterQueue, 'removing a missing queued message is a no-op');
+  store().removeQueuedThreadMessage(target.id, qid);
+  assert.deepEqual(store().threads.find((t) => t.id === target.id)?.queuedMessages, []);
+  assert.strictEqual(
+    store().threads.find((t) => t.id === untouched.id),
+    untouched,
+    'removeQueuedThreadMessage preserves unrelated thread references'
+  );
+}
+
 console.log('Thread shell hydration, lazy transcripts, eviction and save safety checks passed.');

@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
 import { CodeEditorPane, type CodeEditorPaneHandle } from './CodeEditorPane';
-import { isPreviewFilePath } from './codeFiles';
+import { isPreviewFilePath, selectOpenFilePaths, selectOpenFileShellSignatures } from './codeFiles';
 import { guardDirtyFilesClose } from './dirtyFileGuard';
 import { type FileTreeItem, FileTreeNode } from './fileTree';
 import { formatShortcut, hasOpenModalOrPopover, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
@@ -68,12 +68,8 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
       closeAllFiles: state.closeAllFiles,
     }))
   );
-  const openFileShellSignatures = useOrionStore(
-    useShallow((state) => state.openFiles.map((file) => `${file.path}\u0000${file.isDirty ? '1' : '0'}`))
-  );
-  const openFilePaths = useOrionStore(
-    useShallow((state) => state.openFiles.map((file) => file.path))
-  );
+  const openFileShellSignatures = useOrionStore(useShallow(selectOpenFileShellSignatures));
+  const openFilePaths = useOrionStore(useShallow(selectOpenFilePaths));
   const openFiles = React.useMemo(() => useOrionStore.getState().openFiles, [openFileShellSignatures]);
   const selectedProject =
     findProjectById({ projects, noProject }, selectedProjectId) ??

@@ -85,8 +85,36 @@ export type ProjectPickerModalProps = {
   onClose: () => void;
 };
 
-export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
+export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = (props) => {
+  // Stay mounted through the exit animation after `open` turns false, but avoid
+  // mounting the inner search/browse hooks and memos while closed.
+  const [mounted, setMounted] = useState(props.open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (props.open) {
+      setMounted(true);
+      setClosing(false);
+      return undefined;
+    }
+    if (!mounted) return undefined;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+      setClosing(false);
+    }, EXIT_MS);
+    return () => window.clearTimeout(timer);
+    // Only reacts to opening and closing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.open]);
+
+  if (!mounted) return null;
+  return <ProjectPickerModalContent {...props} closing={closing} />;
+};
+
+const ProjectPickerModalContent: React.FC<ProjectPickerModalProps & { closing: boolean }> = ({
   open,
+  closing,
   initialView = 'projects',
   projects,
   selectedProjectId,
@@ -96,13 +124,13 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
   onRemoveProject,
   onClose,
 }) => {
-  // Stay mounted through the exit animation after `open` turns false.
-  const [mounted, setMounted] = useState(open);
-  const [closing, setClosing] = useState(false);
-  const [view, setView] = useState<ProjectPickerView>(initialView);
+  const projectsOnly = !onSelect;
+  const [view, setView] = useState<ProjectPickerView>(() =>
+    initialView === 'add-project' || projectsOnly ? 'add-project' : 'projects'
+  );
   // The projects view's query is kept while browsing so Back restores it.
   const [projectQuery, setProjectQuery] = useState('');
-  const [browseQuery, setBrowseQuery] = useState('~/');
+  const [browseQuery, setBrowseQuery] = useState(() => initialBrowseQuery(projects, homeDirCache));
   const [activeIndex, setActiveIndex] = useState(0);
   const [listing, setListing] = useState<BrowseListing | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
@@ -111,7 +139,6 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
   // Hover only moves the highlight once the pointer really moves, so a list
   // that scrolls or re-renders under a resting cursor keeps the keyboard's row.
   const pointerMovedRef = useRef(false);
-  const projectsOnly = !onSelect;
   const browsing = view === 'add-project';
   const query = browsing ? browseQuery : projectQuery;
 
@@ -125,24 +152,13 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
   );
 
   useEffect(() => {
-    if (open) {
-      setMounted(true);
-      setClosing(false);
-      setProjectQuery('');
-      setAddError(null);
-      pointerMovedRef.current = false;
-      if (initialView === 'add-project' || projectsOnly) startBrowsing();
-      else setView('projects');
-      return undefined;
-    }
-    if (!mounted) return undefined;
-    setClosing(true);
-    const timer = window.setTimeout(() => {
-      setMounted(false);
-      setClosing(false);
-    }, EXIT_MS);
-    return () => window.clearTimeout(timer);
-    // Only reacts to opening and closing.
+    if (!open) return;
+    setProjectQuery('');
+    setAddError(null);
+    pointerMovedRef.current = false;
+    if (initialView === 'add-project' || projectsOnly) startBrowsing();
+    else setView('projects');
+    // Only reacts to re-opening while still mounted during exit animation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -176,7 +192,7 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
   const leaf = browsing ? browseLeafPart(browseQuery) : '';
 
   useEffect(() => {
-    if (!mounted || !browsing || !directoryPart) return undefined;
+    if (!browsing || !directoryPart) return undefined;
     let cancelled = false;
     const browse = window.orion?.browseDirectories;
     if (!browse) return undefined;
@@ -192,7 +208,7 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [browsing, directoryPart, mounted]);
+  }, [browsing, directoryPart]);
 
   // The listing can lag the query by one directory while the IPC is in flight.
   const listingCurrent = !!listing && listing.requestedPath === directoryPart;
@@ -387,8 +403,6 @@ export const ProjectPickerModal: React.FC<ProjectPickerModalProps> = ({
     if (isBrowseQuery(value)) startBrowsing(value === '~' ? '~/' : value);
     else setProjectQuery(value);
   };
-
-  if (!mounted) return null;
 
   const rowClass = (active: boolean) =>
     `flex w-full items-center gap-3 rounded-lg px-3 py-[7px] text-left outline-none ${
@@ -664,3 +678,5 @@ const Kbd: React.FC<{ children: React.ReactNode }> = ({ children }) => (
     {children}
   </kbd>
 );
+
+export default ProjectPickerModal;

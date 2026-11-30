@@ -587,6 +587,10 @@ export const MarkdownContent: React.FC<{ content: string; pathPreviews?: boolean
 // How large the live (re-parsed every render) tail of a streaming message may
 // grow before its stable prefix is frozen into a memoized segment.
 const STREAMING_FREEZE_THRESHOLD = 3000;
+// After a failed cut scan (e.g. a long list or unclosed block with no safe
+// split point), wait until at least this many more characters arrive before
+// re-scanning the tail.
+const STREAMING_RETRY_STEP = 512;
 
 // A boundary where `text` can be split into two independently rendered
 // markdown documents without changing what they render: after a blank line,
@@ -599,16 +603,21 @@ const findStreamingCut = (text: string): number => {
   const lines = text.split('\n');
   let inFence = false;
   let fenceChar = '';
+  let fenceLen = 0;
   let offset = 0;
   let cut = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fence) {
-      if (!inFence) {
+    const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    if (!inFence) {
+      const opener = line.match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+      if (opener && !(opener[1][0] === '`' && opener[2].includes('`'))) {
         inFence = true;
-        fenceChar = fence[1][0];
-      } else if (fence[1][0] === fenceChar) {
+        fenceChar = opener[1][0];
+        fenceLen = opener[1].length;
+      }
+    } else {
+      const closer = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (closer && closer[1][0] === fenceChar && closer[1].length >= fenceLen) {
         inFence = false;
       }
     }
@@ -620,18 +629,139 @@ const findStreamingCut = (text: string): number => {
         const opener = lines[next];
         const continuesPriorBlock = /^(\s{4,}|\s*([-*+]\s|\d{1,9}[.)]\s|>|\|))/.test(opener);
         if (!continuesPriorBlock) {
-          let start = offset + line.length + 1;
+          let start = offset + lines[i].length + 1;
           for (let j = i + 1; j < next; j += 1) start += lines[j].length + 1;
           cut = start;
         }
       }
     }
-    offset += line.length + 1;
+    offset += lines[i].length + 1;
   }
   return cut;
 };
 
-type FrozenMarkdown = { segments: string[]; joined: string };
+type OpenTrailingFence = {
+  /** Offset of the opening fence line within `tail`. */
+  fenceStart: number;
+  /** Offset where the code body starts within `tail` (past the opening line's newline). */
+  codeStart: number;
+  fenceChar: '`' | '~';
+  fenceLen: number;
+  language: string;
+  /** Length of `tail` the last time we confirmed the fence was still open. */
+  checkedLen: number;
+};
+
+const isFenceClosingLine = (line: string, fenceChar: '`' | '~', fenceLen: number): boolean => {
+  const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+  const match = clean.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  return Boolean(match && match[1][0] === fenceChar && match[1].length >= fenceLen);
+};
+
+/**
+ * Checks whether `tail` ends inside a top-level (column-0) unclosed fenced
+ * code block. Only matches fences starting at offset 0 or after a blank line
+ * so nested fences in lists/blockquotes still go through ReactMarkdown.
+ */
+const detectOpenTrailingFence = (tail: string): OpenTrailingFence | null => {
+  if (!tail.includes('```') && !tail.includes('~~~')) return null;
+  // Normalize lone CRs only when scanning offsets by walking raw line endings.
+  let inFence = false;
+  let fenceChar: '`' | '~' = '`';
+  let fenceLen = 0;
+  let fenceStart = -1;
+  let codeStart = -1;
+  let fenceInfo = '';
+  let fenceIndent = 0;
+  let prevLineBlank = true;
+  let pos = 0;
+  const len = tail.length;
+
+  while (pos < len) {
+    let lineEnd = pos;
+    while (lineEnd < len && tail.charCodeAt(lineEnd) !== 10 && tail.charCodeAt(lineEnd) !== 13) {
+      lineEnd += 1;
+    }
+    const line = tail.slice(pos, lineEnd);
+    let nextPos = lineEnd;
+    if (nextPos < len) {
+      if (tail.charCodeAt(nextPos) === 13 && tail.charCodeAt(nextPos + 1) === 10) nextPos += 2;
+      else nextPos += 1;
+    }
+
+    if (!inFence) {
+      const opener = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+      if (opener && !(opener[2][0] === '`' && opener[3].includes('`'))) {
+        inFence = true;
+        fenceIndent = opener[1].length;
+        fenceChar = opener[2][0] as '`' | '~';
+        fenceLen = opener[2].length;
+        fenceStart = pos;
+        codeStart = nextPos;
+        fenceInfo = opener[3];
+      } else {
+        prevLineBlank = line.trim().length === 0;
+      }
+    } else if (isFenceClosingLine(line, fenceChar, fenceLen)) {
+      inFence = false;
+      prevLineBlank = false;
+    }
+    pos = nextPos;
+  }
+
+  if (!inFence || fenceIndent !== 0) return null;
+  if (fenceStart > 0 && !prevLineBlank) return null;
+  // Wait until at least the opening fence line has ended so a partial fence header isn't split mid-word.
+  if (codeStart <= fenceStart || codeStart > len) return null;
+  const infoWord = fenceInfo.trim().split(/\s+/, 1)[0] ?? '';
+  const language = fenceLanguage(infoWord ? `language-${infoWord}` : '');
+  return {
+    fenceStart,
+    codeStart,
+    fenceChar,
+    fenceLen,
+    language,
+    checkedLen: len,
+  };
+};
+
+/** Checks only the newly appended lines of `tail` to see if an open trailing fence has closed. */
+const openFenceClosedByAppend = (tail: string, fence: OpenTrailingFence): boolean => {
+  if (tail.length <= fence.checkedLen) return false;
+  let scanFrom = fence.checkedLen;
+  while (
+    scanFrom > fence.codeStart &&
+    tail.charCodeAt(scanFrom - 1) !== 10 &&
+    tail.charCodeAt(scanFrom - 1) !== 13
+  ) {
+    scanFrom -= 1;
+  }
+  let pos = scanFrom;
+  const len = tail.length;
+  while (pos < len) {
+    let lineEnd = pos;
+    while (lineEnd < len && tail.charCodeAt(lineEnd) !== 10 && tail.charCodeAt(lineEnd) !== 13) {
+      lineEnd += 1;
+    }
+    if (isFenceClosingLine(tail.slice(pos, lineEnd), fence.fenceChar, fence.fenceLen)) {
+      return true;
+    }
+    if (lineEnd < len) {
+      if (tail.charCodeAt(lineEnd) === 13 && tail.charCodeAt(lineEnd + 1) === 10) pos = lineEnd + 2;
+      else pos = lineEnd + 1;
+    } else {
+      pos = len;
+    }
+  }
+  return false;
+};
+
+type FrozenMarkdown = {
+  segments: string[];
+  joined: string;
+  lastFailedTailLen: number;
+  openFence: OpenTrailingFence | null;
+};
 
 /**
  * Markdown for content that is still being appended to. Re-rendering a plain
@@ -639,42 +769,96 @@ type FrozenMarkdown = { segments: string[]; joined: string };
  * O(transcript²) churn that grinds long turns and balloons the renderer's
  * native memory (the cause of the runaway-memory crashes on long threads).
  * This wrapper freezes the already-streamed prefix into memoized segments at
- * safe block boundaries, so each update re-parses only a small live tail.
- * `refLinks` as on MarkdownContent (agents' messages).
+ * safe block boundaries, and isolates open trailing fenced code blocks so each
+ * update re-parses only a small live tail. `refLinks` as on MarkdownContent.
  */
 export const StreamingMarkdownContent: React.FC<{ content: string; refLinks?: boolean }> = React.memo(({ content, refLinks = false }) => {
-  const frozenRef = useRef<FrozenMarkdown>({ segments: [], joined: '' });
+  const frozenRef = useRef<FrozenMarkdown>({
+    segments: [],
+    joined: '',
+    lastFailedTailLen: 0,
+    openFence: null,
+  });
   let frozen = frozenRef.current;
   // Anything but a pure append (a different message's text after a key reuse,
   // a segment re-split by a new activity anchor) invalidates the frozen
   // prefix: start over from the new text.
   if (frozen.joined && !content.startsWith(frozen.joined)) {
-    frozen = { segments: [], joined: '' };
+    frozen = { segments: [], joined: '', lastFailedTailLen: 0, openFence: null };
     frozenRef.current = frozen;
   }
   let tail = content.slice(frozen.joined.length);
-  if (tail.length > STREAMING_FREEZE_THRESHOLD) {
+
+  // Fast path while streaming inside an already-detected open trailing code
+  // fence: check only the newly appended bytes for a closing fence instead of
+  // re-scanning the entire tail or re-running ReactMarkdown over prose + code.
+  let openFence = frozen.openFence;
+  if (openFence) {
+    if (tail.length < openFence.checkedLen || openFenceClosedByAppend(tail, openFence)) {
+      openFence = null;
+      frozen.openFence = null;
+      frozen.lastFailedTailLen = 0;
+    } else {
+      openFence.checkedLen = tail.length;
+    }
+  }
+
+  if (
+    !openFence &&
+    tail.length > STREAMING_FREEZE_THRESHOLD &&
+    tail.length - frozen.lastFailedTailLen >= STREAMING_RETRY_STEP
+  ) {
     const cut = findStreamingCut(tail);
     if (cut > 0) {
       frozen = {
         segments: [...frozen.segments, tail.slice(0, cut)],
         joined: frozen.joined + tail.slice(0, cut),
+        lastFailedTailLen: 0,
+        openFence: null,
       };
       frozenRef.current = frozen;
       tail = content.slice(frozen.joined.length);
+    } else {
+      frozen.lastFailedTailLen = tail.length;
     }
   }
+
+  if (!openFence) {
+    openFence = detectOpenTrailingFence(tail);
+    frozen.openFence = openFence;
+  }
+
   // One container for every segment: the blocks are siblings exactly as if the
   // text had been parsed whole, so a heading that opens a segment keeps its top
   // margin (`.markdown-content > :first-child` would zero it in a container of
   // its own) and margins between segments collapse as usual.
   if (!frozen.segments.length && !tail.trim()) return null;
+
+  let tailNode: React.ReactNode = null;
+  if (openFence) {
+    const prefix = openFence.fenceStart > 0 ? tail.slice(0, openFence.fenceStart) : '';
+    const rawCode = tail.slice(openFence.codeStart);
+    const normalizedCode = rawCode.includes('\r') ? rawCode.replace(/\r\n?/g, '\n') : rawCode;
+    tailNode = (
+      <>
+        {prefix.trim() ? <MarkdownBlocks content={prefix} refLinks={refLinks} /> : null}
+        {openFence.language === 'mermaid' ? (
+          <MermaidBlock code={normalizedCode} closed={false} />
+        ) : (
+          <CodeBlock code={normalizedCode} language={openFence.language} final={false} />
+        )}
+      </>
+    );
+  } else if (tail.trim()) {
+    tailNode = <MarkdownBlocks content={tail} refLinks={refLinks} />;
+  }
+
   const blocks = (
     <>
       {frozen.segments.map((segment, index) => (
         <MarkdownBlocks key={index} content={segment} refLinks={refLinks} />
       ))}
-      {tail.trim() ? <MarkdownBlocks content={tail} refLinks={refLinks} /> : null}
+      {tailNode}
     </>
   );
   return <div className="markdown-content">{refLinks ? <BotRefsContext.Provider value>{blocks}</BotRefsContext.Provider> : blocks}</div>;

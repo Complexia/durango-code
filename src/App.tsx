@@ -164,11 +164,10 @@ import { removeBootSkeleton } from './app/bootSkeleton';
 
 // Reuses public/icon.png emitted next to index.html (avoids a duplicate PNG in app.asar).
 const orionIconUrl = './icon.png';
-import { CodeWorkspace } from './app/CodeWorkspace';
 import { SavedViewsSection, THREAD_DRAG_MIME } from './app/SavedViewsSection';
 import { SidebarV2, type SidebarV2Actions } from './app/SidebarV2';
 import ThemeSlot from './app/themes/ThemeSlot';
-import { ProjectPickerModal, type ProjectPickerView } from './app/ProjectPickerModal';
+import type { ProjectPickerView } from './app/ProjectPickerModal';
 import {
   compareSidebarV2Recent,
   countSidebarThreadsStatus,
@@ -187,7 +186,6 @@ import {
 import { UserActionCards } from './app/UserActions';
 import { SplitPanesGrid, ThreadPane } from './app/ThreadPane';
 import { PaneErrorBoundary } from './app/PaneErrorBoundary';
-import { BrowserPanel } from './app/BrowserPanel';
 import { tabsForThread, useBrowserTabs, useCloseTabsOfFinishedThreads, useThreadParents, type BrowserTab } from './app/useBrowserTabs';
 import { DeviceCard } from './app/DeviceCard';
 import { ImageLightbox } from './app/imageLightbox';
@@ -204,6 +202,7 @@ import { createComposerDraftController } from './app/composerDraft';
 import { ModelPickerPopover } from './app/ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
 import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activity';
+import { ActivityStreamBuffer, type ActivityInput } from './app/activityBuffer';
 import {
   activeThreadReasoningEffort,
   claimRemoteSideEffect,
@@ -293,7 +292,7 @@ import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
 import { confirmDeleteThreadDialog } from './app/deleteThreadDialog';
-import { syncAntigravityThreadLatestTurns } from './app/SessionImport';
+import { syncAntigravityThreadLatestTurns } from './app/sessionSync';
 import {
   collectAntigravityCleanupTargets,
   getLocalAntigravitySessionId,
@@ -305,8 +304,12 @@ import { hasAntigravityScopeOverrides } from './app/antigravityOverrides';
 import { addPromptContext, parseCodexReviewCommand } from './app/slashCommands';
 import type { SlashCommandInfo } from './types';
 import { withThreadStartReservation } from './app/turnStart';
-import { buildMcpMentionsContext, mergeMcpAttachments, parseMcpMentions } from './app/orionMcps';
-import { ORION_MCPS_CHANGED_EVENT } from './app/McpsSettings';
+import {
+  ORION_MCPS_CHANGED_EVENT,
+  buildMcpMentionsContext,
+  mergeMcpAttachments,
+  parseMcpMentions,
+} from './app/orionMcps';
 import { getThreadActivityTime } from './app/time';
 import { sortProjectsByLatestThreadStart } from './app/projectOrder';
 import {
@@ -336,6 +339,11 @@ import type {
 // counterpart, node-pty, is likewise only import()ed on first terminal:ensure.)
 const TerminalView = React.lazy(() => import('./TerminalView'));
 const SettingsPage = React.lazy(() => import('./app/SettingsPage'));
+const CodeWorkspace = React.lazy(() =>
+  import('./app/CodeWorkspace').then((module) => ({ default: module.CodeWorkspace }))
+);
+const BrowserPanel = React.lazy(() => import('./app/BrowserPanel'));
+const ProjectPickerModal = React.lazy(() => import('./app/ProjectPickerModal'));
 // The sidebar's Bots tab: loaded the first time it opens (or when the pointer
 // reaches its tab), so the Threads tab costs nothing extra.
 const BotsWorkspace = React.lazy(() => loadBotsWorkspace().then((module) => ({ default: module.BotsWorkspace })));
@@ -3823,8 +3831,9 @@ const App: React.FC = () => {
   // and on every change. The signature keeps unrelated project edits (icons,
   // ordering) from re-registering the machine.
   const durangoSettingsForMain = useOrionStore((state) => state.durangoSettings);
-  const dispatchProjectsSignature = useOrionStore((state) =>
-    JSON.stringify(state.projects.map((project) => [project.id, project.name, project.path]))
+  const dispatchProjectsSignature = useMemo(
+    () => JSON.stringify(projects.map((project) => [project.id, project.name, project.path])),
+    [projects]
   );
   useEffect(() => {
     if (!storeHydrated || !window.orion?.durangoConfigure) return;
@@ -4680,11 +4689,13 @@ const App: React.FC = () => {
     };
   }, []);
 
-  // Streamed chunks can arrive many times per second; buffer them briefly so
-  // each token doesn't trigger a full store update (and a store persist).
+  // Streamed chunks and incremental activity deltas can arrive many times per
+  // second; buffer them briefly so each token doesn't trigger a full store
+  // update (and a store persist).
   const chunkBuffers = useRef(
     new Map<string, { threadId: string; messageId: string; text: string; baseLen: number }>()
   );
+  const activityBuffer = useRef(new ActivityStreamBuffer());
   const chunkFlushTimer = useRef<number | null>(null);
 
   // Every flush re-renders the transcript, and rendering a message touches its
@@ -5079,11 +5090,7 @@ const App: React.FC = () => {
     void refreshLinkedTasksBeforeDispatch(threadId);
   }, [selectedThread?.id, pendingLinkedTaskKey, refreshLinkedTasksBeforeDispatch]);
 
-  const flushChunkBuffers = useCallback(() => {
-    if (chunkFlushTimer.current !== null) {
-      window.clearTimeout(chunkFlushTimer.current);
-      chunkFlushTimer.current = null;
-    }
+  const flushTextChunkBuffers = useCallback(() => {
     if (chunkBuffers.current.size === 0) return;
     const buffered = Array.from(chunkBuffers.current.values());
     chunkBuffers.current.clear();
@@ -5091,6 +5098,49 @@ const App: React.FC = () => {
       if (text) appendToThreadMessage(threadId, messageId, text);
     }
   }, [appendToThreadMessage]);
+
+  const flushActivityBuffers = useCallback(() => {
+    const entries = activityBuffer.current.drainAll();
+    for (const { threadId, messageId, activity } of entries) {
+      addActivityToThreadMessage(threadId, messageId, activity);
+    }
+  }, [addActivityToThreadMessage]);
+
+  const flushChunkBuffers = useCallback(() => {
+    if (chunkFlushTimer.current !== null) {
+      window.clearTimeout(chunkFlushTimer.current);
+      chunkFlushTimer.current = null;
+    }
+    flushTextChunkBuffers();
+    flushActivityBuffers();
+  }, [flushActivityBuffers, flushTextChunkBuffers]);
+
+  const enqueueBufferedActivity = useCallback(
+    (threadId: string, messageId: string, activity: ActivityInput) => {
+      // Flush buffered text first so the activity anchors after the text
+      // that streamed before it (contentOffset), not before it.
+      if (chunkBuffers.current.size > 0) {
+        flushTextChunkBuffers();
+      }
+      const hasExistingKey = Boolean(
+        activity.key &&
+          loadedMessages(threadId)
+            ?.find((message) => message.id === messageId)
+            ?.activities?.some((existing) => existing.key === activity.key)
+      );
+      const immediate = activityBuffer.current.push(threadId, messageId, activity, hasExistingKey);
+      if (immediate) {
+        for (const entry of immediate) {
+          addActivityToThreadMessage(entry.threadId, entry.messageId, entry.activity);
+        }
+        return;
+      }
+      if (chunkFlushTimer.current === null) {
+        chunkFlushTimer.current = window.setTimeout(flushChunkBuffers, 60);
+      }
+    },
+    [addActivityToThreadMessage, flushChunkBuffers, flushTextChunkBuffers]
+  );
 
   // Threads running on another machine: that machine's agent makes the
   // suggestion and forwards it with the run's other events (to controllers
@@ -5360,6 +5410,13 @@ const App: React.FC = () => {
         unboundNativeSubagents.current.delete(key);
 
         if (event.type === 'subagent-chunk' && event.chunk) {
+          // Flush any pending activities for this subagent message so their
+          // contentOffset anchors before the incoming text.
+          if (activityBuffer.current.hasPendingForMessage(target.threadId, target.messageId)) {
+            for (const entry of activityBuffer.current.drainMessage(target.threadId, target.messageId)) {
+              addActivityToThreadMessage(entry.threadId, entry.messageId, entry.activity);
+            }
+          }
           // Same buffered flush as main-run chunks: subagent transcripts tail
           // per-line and a mounted child transcript pays the same O(content)
           // render cost per update as the main one.
@@ -5384,7 +5441,7 @@ const App: React.FC = () => {
             );
           }
         } else if (event.type === 'subagent-activity' && event.activity) {
-          addActivityToThreadMessage(target.threadId, target.messageId, event.activity);
+          enqueueBufferedActivity(target.threadId, target.messageId, event.activity);
         } else if (info) {
           const fresh = useOrionStore.getState();
           const childThread = fresh.threads.find((t) => t.id === target.threadId);
@@ -5446,6 +5503,7 @@ const App: React.FC = () => {
             );
           }
           if (info.status && info.status !== 'running') {
+            flushChunkBuffers();
             const failed = info.status === 'error';
             const stopped = info.status === 'stopped';
             updateThreadMessage(target.threadId, target.messageId, {
@@ -5542,10 +5600,7 @@ const App: React.FC = () => {
       }
 
       if (event.type === 'activity' && event.activity) {
-        // Flush buffered text first so the activity anchors after the text
-        // that streamed before it (contentOffset), not before it.
-        flushChunkBuffers();
-        addActivityToThreadMessage(tracked.threadId, tracked.messageId, event.activity);
+        enqueueBufferedActivity(tracked.threadId, tracked.messageId, event.activity);
         if (event.activity.status === 'done' || event.activity.exitCode !== undefined) {
           // A keyed update may carry only the result; the command is on the row.
           const { key } = event.activity;
@@ -5595,6 +5650,13 @@ const App: React.FC = () => {
       }
 
       if (event.type === 'chunk' && event.chunk) {
+        // Flush any pending activities for this message so their contentOffset
+        // anchors before the incoming text.
+        if (activityBuffer.current.hasPendingForMessage(tracked.threadId, tracked.messageId)) {
+          for (const entry of activityBuffer.current.drainMessage(tracked.threadId, tracked.messageId)) {
+            addActivityToThreadMessage(entry.threadId, entry.messageId, entry.activity);
+          }
+        }
         let buffer = chunkBuffers.current.get(event.runId);
         if (buffer) {
           buffer.text += event.chunk;
@@ -5790,6 +5852,7 @@ const App: React.FC = () => {
     appendToThreadMessage,
     appendToBtwExchange,
     clearActiveRun,
+    enqueueBufferedActivity,
     flushChunkBuffers,
     notifyThreadFinished,
     pushLinkedTaskStatus,
@@ -12011,7 +12074,7 @@ const App: React.FC = () => {
   };
   const hasThread = (threadId: string) => useOrionStore.getState().threads.some((thread) => thread.id === threadId);
 
-  const settingsPageModel: SettingsPageProps = {
+  const settingsPageModel: SettingsPageProps | null = settingsOpen ? {
     handleCustomizeWithAgent,
     handleOpenThreadFromSettings,
     hasThread,
@@ -12100,7 +12163,7 @@ const App: React.FC = () => {
     handleAuthenticateProvider,
     formatCheckedTime,
     formatBytes,
-  };
+  } : null;
 
 
   // Keep the memoized sidebar detached from composer typing. These wrappers
@@ -12454,15 +12517,25 @@ const App: React.FC = () => {
       }
     };
 
+    let rafId = 0;
+    const scheduleFit = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        fit();
+      });
+    };
+
     fit();
-    const observer = new ResizeObserver(fit);
+    const observer = new ResizeObserver(scheduleFit);
     observer.observe(anchor);
-    window.addEventListener('resize', fit);
-    window.addEventListener('scroll', fit, true);
+    window.addEventListener('resize', scheduleFit, { passive: true });
+    window.addEventListener('scroll', scheduleFit, { capture: true, passive: true });
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       observer.disconnect();
-      window.removeEventListener('resize', fit);
-      window.removeEventListener('scroll', fit, true);
+      window.removeEventListener('resize', scheduleFit);
+      window.removeEventListener('scroll', scheduleFit, true);
     };
   }, [composerMenuOpen]);
 
@@ -13054,7 +13127,10 @@ const App: React.FC = () => {
       (isOrionModelId(selectedThread?.modelId ?? '') &&
         findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId === 'claude'));
 
-  const composerNode = selectedThread ? (
+  const agentsThreadPanelVisible =
+    !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
+
+  const composerNode = agentsThreadPanelVisible && selectedThread ? (
     <div className="chat-input-area">
       <AgentFamilySwitcher
         currentThread={selectedThread}
@@ -13596,8 +13672,9 @@ const App: React.FC = () => {
   ) : null;
 
   // The thread view: the Agents tab's main panel, and Sidebar v3's when a
-  // thread is open there.
-  const agentsThreadPanel = (
+  // thread is open there. Kept null while hidden so neither its subtree nor
+  // BotsWorkspace's React.memo churns when viewing Settings, Code, or a bot.
+  const agentsThreadPanel = agentsThreadPanelVisible ? (
         <div
           className={`panel agents-panel${threadDropActive ? ' thread-drop-active' : ''}`}
           onDragOver={handleThreadDragOver}
@@ -13645,9 +13722,9 @@ const App: React.FC = () => {
                     focused={pane.focused}
                     split={threadPanes.length > 1}
                     needsAttention={attentionThreadIds.has(pane.thread.id)}
-                    onFocus={() => selectThread(pane.thread.id)}
-                    onClose={() => closeThreadPane(pane.thread.id)}
-                    onMaximize={threadPanes.length > 1 ? () => maximizeThreadPane(pane.thread.id) : undefined}
+                    onFocus={selectThread}
+                    onClose={closeThreadPane}
+                    onMaximize={threadPanes.length > 1 ? maximizeThreadPane : undefined}
                     statusDot={renderThreadStatusDot(pane.thread)}
                   >
                     <DeviceCard threadId={pane.thread.id} />
@@ -13762,7 +13839,19 @@ const App: React.FC = () => {
             </SplitPanesGrid>
           )}
         </div>
-  );
+  ) : null;
+
+  const projectPickerActive = projectPickerOpen && !repositoryOperationBusy;
+  const [projectPickerMounted, setProjectPickerMounted] = useState(false);
+  useEffect(() => {
+    if (projectPickerActive) {
+      setProjectPickerMounted(true);
+      return undefined;
+    }
+    if (!projectPickerMounted) return undefined;
+    const timer = window.setTimeout(() => setProjectPickerMounted(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [projectPickerActive, projectPickerMounted]);
 
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((collapsed) => !collapsed);
@@ -13945,26 +14034,30 @@ const App: React.FC = () => {
         onToggleBotsThreads={handleToggleBotsThreads}
         onToggleSplitView={handleToggleSplitView}
       />
-      <ProjectPickerModal
-        open={projectPickerOpen && !repositoryOperationBusy}
-        initialView={projectPickerView}
-        projects={sortedProjects}
-        selectedProjectId={activeThreadProject?.id ?? null}
-        onSelect={projectPickerView === 'projects' ? handleChangeSelectedThreadProject : undefined}
-        onAddProjectPath={(path) => void handleAddProject({ path })}
-        onAddProjectWithDialog={() => void handleAddProject()}
-        onRemoveProject={(project) => {
-          void confirmDialog({
-            title: `Remove "${project.name}"?`,
-            description: 'This removes the project and its threads from Durango Code. Files on disk are not affected.',
-            confirmLabel: 'Remove',
-            tone: 'danger',
-          }).then((confirmed) => {
-            if (confirmed) void removeProjectWithRuntimes(project.id);
-          });
-        }}
-        onClose={closeProjectPicker}
-      />
+      {projectPickerMounted && (
+        <React.Suspense fallback={null}>
+          <ProjectPickerModal
+            open={projectPickerActive}
+            initialView={projectPickerView}
+            projects={sortedProjects}
+            selectedProjectId={activeThreadProject?.id ?? null}
+            onSelect={projectPickerView === 'projects' ? handleChangeSelectedThreadProject : undefined}
+            onAddProjectPath={(path) => void handleAddProject({ path })}
+            onAddProjectWithDialog={() => void handleAddProject()}
+            onRemoveProject={(project) => {
+              void confirmDialog({
+                title: `Remove "${project.name}"?`,
+                description: 'This removes the project and its threads from Durango Code. Files on disk are not affected.',
+                confirmLabel: 'Remove',
+                tone: 'danger',
+              }).then((confirmed) => {
+                if (confirmed) void removeProjectWithRuntimes(project.id);
+              });
+            }}
+            onClose={closeProjectPicker}
+          />
+        </React.Suspense>
+      )}
       <ImageLightbox />
       <ConfirmDialogHost />
       {draggingFiles && rootFileDropLabel && (
@@ -14418,7 +14511,7 @@ const App: React.FC = () => {
         />
       )}
 
-      {settingsOpen && (
+      {settingsOpen && settingsPageModel && (
         <PaneErrorBoundary name="Settings" resetKey={settingsTab}>
           <React.Suspense fallback={<div className="settings-page" />}>
             <SettingsPage {...settingsPageModel} />
@@ -14485,30 +14578,41 @@ const App: React.FC = () => {
 
           {/* Built-in browser stays mounted across Threads <-> Bots switches while on the Agents tab. */}
           {activeTab === 'agents' && browserVisible && (
-            <BrowserPanel
-              tabs={browserPanelTabs}
-              selectedTabId={browserActiveTabId}
-              onSelectTab={setBrowserSelectedTabId}
-              focusedThreadId={selectedThreadId}
-              focusedProjectPath={activeWorkingDir}
-              ownerLabel={browserOwnerLabel}
-              expanded={browserExpanded}
-              onExpand={expandBrowser}
-              onCollapse={collapseBrowser}
-              minimized={browserMinimized}
-              onMinimizedChange={setBrowserMinimized}
-              onClose={closeBrowser}
-            />
+            <React.Suspense fallback={null}>
+              <BrowserPanel
+                tabs={browserPanelTabs}
+                selectedTabId={browserActiveTabId}
+                onSelectTab={setBrowserSelectedTabId}
+                focusedThreadId={selectedThreadId}
+                focusedProjectPath={activeWorkingDir}
+                ownerLabel={browserOwnerLabel}
+                expanded={browserExpanded}
+                onExpand={expandBrowser}
+                onCollapse={collapseBrowser}
+                minimized={browserMinimized}
+                onMinimizedChange={setBrowserMinimized}
+                onClose={closeBrowser}
+              />
+            </React.Suspense>
           )}
 
           {/* ========== CODE TAB ========== */}
           {activeTab === 'code' && (
             <PaneErrorBoundary name="Code">
-              <CodeWorkspace
-                runningAgentCount={runningAgentCount}
-                turnRefreshTick={treeTurnRefreshTick}
-                sidebarFooterProps={sidebarFooterProps}
-              />
+              <React.Suspense
+                fallback={
+                  <>
+                    <div className="sidebar code-sidebar" />
+                    <div className="panel" />
+                  </>
+                }
+              >
+                <CodeWorkspace
+                  runningAgentCount={runningAgentCount}
+                  turnRefreshTick={treeTurnRefreshTick}
+                  sidebarFooterProps={sidebarFooterProps}
+                />
+              </React.Suspense>
             </PaneErrorBoundary>
           )}
         </div>

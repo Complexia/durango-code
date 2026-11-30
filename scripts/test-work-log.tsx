@@ -6,12 +6,15 @@ import {
   activityAction,
   activityLabel,
   AgentPlanChecklist,
+  buildAgentRunSegments,
   FloatingTasksCard,
   liveThoughtPreview,
   partitionLiveActivities,
+  sameActivityItems,
   summarizeActivities,
   summarizePlanEntries,
 } from '../src/app/activity';
+import { ActivityStreamBuffer } from '../src/app/activityBuffer';
 import { ChatMessage } from '../src/app/chat';
 import { buildEditedThreadContext } from '../src/app/promptContext';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
@@ -554,6 +557,84 @@ assert.match(
   assert.equal(failedPlan?.status, 'error');
   assert.equal(failedPlan?.title, 'Tasks (1/3 · 1 failed · 1 skipped)');
   useOrionStore.setState({ threads: prevThreads, transcripts: prevTranscripts });
+}
+
+// --- ActivityStreamBuffer coalescing & immediate-flush guarantees ------------
+{
+  const buf = new ActivityStreamBuffer();
+
+  // Streaming thought detailDelta coalesces into one buffered entry.
+  assert.equal(
+    buf.push('t1', 'm1', { key: 'th-1', type: 'thought', title: 'Thinking', detailDelta: 'Hello ', status: 'running' }, false),
+    null
+  );
+  assert.equal(
+    buf.push('t1', 'm1', { key: 'th-1', type: 'thought', title: 'Thinking', detailDelta: 'world', status: 'running' }, false),
+    null
+  );
+  assert.equal(buf.size, 1);
+
+  // Terminal `done` merges into the buffered entry and flushes synchronously in one entry.
+  const flushed = buf.push('t1', 'm1', { key: 'th-1', type: 'thought', title: 'Thinking', status: 'done' }, false);
+  assert.ok(flushed && flushed.length === 1);
+  assert.equal(flushed[0].activity.detailDelta, 'Hello world');
+  assert.equal(flushed[0].activity.status, 'done');
+  assert.equal(buf.size, 0);
+
+  // Brand-new non-delta tool call flushes immediately so new steps appear right away.
+  const newStep = buf.push('t1', 'm1', { key: 'cmd-1', type: 'command', title: 'Command - ls', status: 'running' }, false);
+  assert.ok(newStep && newStep.length === 1);
+  assert.equal(newStep[0].activity.key, 'cmd-1');
+
+  // Subsequent keyed incremental output updates for an existing step coalesce.
+  assert.equal(
+    buf.push('t1', 'm1', { key: 'cmd-1', type: 'command', title: 'Command - ls', output: 'a\n', status: 'running' }, true),
+    null
+  );
+  assert.equal(
+    buf.push('t1', 'm1', { key: 'cmd-1', type: 'command', title: 'Command - ls', output: 'a\nb\n', status: 'running' }, true),
+    null
+  );
+
+  // Permission `waiting` or `visual` flushes pending entries for that message first.
+  const waitFlush = buf.push('t1', 'm1', { key: 'cmd-2', type: 'command', title: 'Command - rm', status: 'waiting' }, false);
+  assert.ok(waitFlush && waitFlush.length === 2);
+  assert.equal(waitFlush[0].activity.key, 'cmd-1');
+  assert.equal(waitFlush[0].activity.output, 'a\nb\n');
+  assert.equal(waitFlush[1].activity.key, 'cmd-2');
+  assert.equal(waitFlush[1].activity.status, 'waiting');
+
+  // Unkeyed activities always flush immediately.
+  const unkeyed = buf.push('t1', 'm1', { type: 'tool', title: 'Tool - Read', detail: 'a.ts', status: 'running' }, false);
+  assert.ok(unkeyed && unkeyed.length === 1);
+
+  // drainAll drains buffered entries across messages cleanly.
+  assert.equal(buf.push('t2', 'm2', { key: 'th-2', type: 'thought', title: 'Thinking', detailDelta: 'abc', status: 'running' }, false), null);
+  const drained = buf.drainAll();
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].threadId, 't2');
+  assert.equal(drained[0].activity.detailDelta, 'abc');
+  assert.equal(buf.size, 0);
+}
+
+// --- buildAgentRunSegments preserves unchanged activity-segment references ---
+{
+  const a1 = step('a1', { contentOffset: 5 });
+  const a2 = step('a2', { contentOffset: 5 });
+  const a3 = step('a3', { contentOffset: 12 });
+  const first = buildAgentRunSegments('Intro middle', [a1, a2]);
+  const second = buildAgentRunSegments('Intro middle and more text', [a1, a2, a3], [], first);
+  assert.equal(first[0].kind, 'text');
+  assert.equal(first[0].kind === 'text' ? first[0].startOffset : -1, 0);
+  assert.equal(first[1].kind, 'activities');
+  assert.equal(second[1].kind, 'activities');
+  assert.strictEqual(
+    first[1].kind === 'activities' ? first[1].activities : null,
+    second[1].kind === 'activities' ? second[1].activities : null,
+    'unchanged earlier activity segment keeps exact array identity'
+  );
+  assert.ok(sameActivityItems([a1, a2], [a1, a2]));
+  assert.ok(!sameActivityItems([a1, a2], [a1, a3]));
 }
 
 if (process.env.WORK_LOG_PREVIEW) {

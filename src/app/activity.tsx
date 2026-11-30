@@ -2,7 +2,8 @@ import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, use
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, Code2, Copy, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 import { isSubagentReportActivity } from '../subagent-reports.js';
-import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
+import type { McpAppSendMessageResult } from './McpAppVisual';
+import { LazyMcpAppVisual } from './LazyMcpAppVisual';
 import { PaneErrorBoundary } from './PaneErrorBoundary';
 
 /** Provided by ChatTranscript so clickable file paths in tool/diff blocks open in Code. */
@@ -631,7 +632,9 @@ export const summarizeActivities = (activities: AgentActivity[]) => {
   const groups = new Map<ActivityAction, AgentActivity[]>();
   for (const activity of steps) {
     const action = activityAction(activity);
-    groups.set(action, [...(groups.get(action) ?? []), activity]);
+    const members = groups.get(action);
+    if (members) members.push(activity);
+    else groups.set(action, [activity]);
   }
   const ranked = [...groups].map(([action, members], index) => ({ action, members, index }));
   const selected = [...ranked]
@@ -934,7 +937,7 @@ const AgentActivityRow: React.FC<{
   if (activity.mcpApp) {
     return (
       <PaneErrorBoundary name="MCP App" resetKey={activity.id} compact>
-        <McpAppVisual
+        <LazyMcpAppVisual
           mcpApp={activity.mcpApp}
           rawInput={activity.input}
           rawOutput={activity.output}
@@ -1030,129 +1033,142 @@ const useToggleSet = () => {
   return [open, toggle] as const;
 };
 
-const ActivityGroup: React.FC<{
+export const sameActivityItems = (
+  a: readonly AgentActivity[],
+  b: readonly AgentActivity[]
+): boolean => a === b || (a.length === b.length && a.every((item, index) => item === b[index]));
+
+type ActivityGroupProps = {
   activities: AgentActivity[];
   runRunning: boolean;
   live: boolean;
-}> = ({ activities, runRunning, live }) => {
-  const [openRows, toggleRow] = useToggleSet();
-  const [expanded, setExpanded] = useState(false);
-  const [thoughtExpanded, setThoughtExpanded] = useState(false);
-  const toggleLiveThought = useCallback(() => setThoughtExpanded((value) => !value), []);
-  const rows = (
-    <div className="work-group-rows">
-      {activities.map((activity) => (
-        <AgentActivityRow
-          key={activity.id}
-          activity={activity}
-          runRunning={runRunning}
-          live={live && (activity.status === 'running' || activity.status === 'waiting')}
-          open={openRows.has(activity.id)}
-          onToggle={toggleRow}
-        />
-      ))}
-    </div>
-  );
+};
 
-  // Live: older steps collapse into one summary row, the latest few real
-  // actions stay visible beneath it so long tool-only runs show concrete
-  // progress, and an active streaming thought renders its live peek at the
-  // bottom (expandable on its own without opening the full history).
-  if (live) {
-    if (expanded) {
+const ActivityGroup = React.memo(
+  function ActivityGroup({ activities, runRunning, live }: ActivityGroupProps) {
+    const [openRows, toggleRow] = useToggleSet();
+    const [expanded, setExpanded] = useState(false);
+    const [thoughtExpanded, setThoughtExpanded] = useState(false);
+    const toggleLiveThought = useCallback(() => setThoughtExpanded((value) => !value), []);
+    const renderRows = () => (
+      <div className="work-group-rows">
+        {activities.map((activity) => (
+          <AgentActivityRow
+            key={activity.id}
+            activity={activity}
+            runRunning={runRunning}
+            live={live && (activity.status === 'running' || activity.status === 'waiting')}
+            open={openRows.has(activity.id)}
+            onToggle={toggleRow}
+          />
+        ))}
+      </div>
+    );
+
+    // Live: older steps collapse into one summary row, the latest few real
+    // actions stay visible beneath it so long tool-only runs show concrete
+    // progress, and an active streaming thought renders its live peek at the
+    // bottom (expandable on its own without opening the full history).
+    if (live) {
+      if (expanded) {
+        return (
+          <div className="work-group">
+            <WorkGroupSummary
+              label={summarizeActivities(activities)}
+              action={groupAction(activities)}
+              failed={activities.some(activityFailed)}
+              expanded
+              onToggle={() => setExpanded(false)}
+            />
+            {renderRows()}
+          </div>
+        );
+      }
+      const { older, hasOlderSteps, recentTools, activeThought } = partitionLiveActivities(activities);
+      const showOlder = hasOlderSteps || (recentTools.length === 0 && !activeThought && older.length > 0);
+      return (
+        <>
+          {showOlder && older.length === 1 && (
+            <div className="work-group">
+              <AgentActivityRow
+                activity={older[0]}
+                runRunning={runRunning}
+                open={openRows.has(older[0].id)}
+                onToggle={toggleRow}
+              />
+            </div>
+          )}
+          {showOlder && older.length > 1 && (
+            <div className="work-group">
+              <WorkGroupSummary
+                label={summarizeActivities(older)}
+                action={groupAction(older)}
+                failed={older.some(activityFailed)}
+                expanded={false}
+                onToggle={() => setExpanded(true)}
+              />
+            </div>
+          )}
+          {recentTools.length > 0 && (
+            <div className="work-group live">
+              {recentTools.map((activity) => (
+                <AgentActivityRow
+                  key={activity.id}
+                  activity={activity}
+                  runRunning={runRunning}
+                  live={activity.status === 'running' || activity.status === 'waiting'}
+                  open={openRows.has(activity.id)}
+                  onToggle={toggleRow}
+                />
+              ))}
+            </div>
+          )}
+          {activeThought && (
+            <div className="work-group live">
+              <AgentActivityRow
+                activity={activeThought}
+                runRunning={runRunning}
+                live
+                open={thoughtExpanded}
+                onToggle={toggleLiveThought}
+              />
+            </div>
+          )}
+        </>
+      );
+    }
+
+    if (activities.length === 1) {
       return (
         <div className="work-group">
-          <WorkGroupSummary
-            label={summarizeActivities(activities)}
-            action={groupAction(activities)}
-            failed={activities.some(activityFailed)}
-            expanded
-            onToggle={() => setExpanded(false)}
+          <AgentActivityRow
+            activity={activities[0]}
+            runRunning={runRunning}
+            open={openRows.has(activities[0].id)}
+            onToggle={toggleRow}
           />
-          {rows}
         </div>
       );
     }
-    const { older, hasOlderSteps, recentTools, activeThought } = partitionLiveActivities(activities);
-    const showOlder = hasOlderSteps || (recentTools.length === 0 && !activeThought && older.length > 0);
-    return (
-      <>
-        {showOlder && older.length === 1 && (
-          <div className="work-group">
-            <AgentActivityRow
-              activity={older[0]}
-              runRunning={runRunning}
-              open={openRows.has(older[0].id)}
-              onToggle={toggleRow}
-            />
-          </div>
-        )}
-        {showOlder && older.length > 1 && (
-          <div className="work-group">
-            <WorkGroupSummary
-              label={summarizeActivities(older)}
-              action={groupAction(older)}
-              failed={older.some(activityFailed)}
-              expanded={false}
-              onToggle={() => setExpanded(true)}
-            />
-          </div>
-        )}
-        {recentTools.length > 0 && (
-          <div className="work-group live">
-            {recentTools.map((activity) => (
-              <AgentActivityRow
-                key={activity.id}
-                activity={activity}
-                runRunning={runRunning}
-                live={activity.status === 'running' || activity.status === 'waiting'}
-                open={openRows.has(activity.id)}
-                onToggle={toggleRow}
-              />
-            ))}
-          </div>
-        )}
-        {activeThought && (
-          <div className="work-group live">
-            <AgentActivityRow
-              activity={activeThought}
-              runRunning={runRunning}
-              live
-              open={thoughtExpanded}
-              onToggle={toggleLiveThought}
-            />
-          </div>
-        )}
-      </>
-    );
-  }
 
-  if (activities.length === 1) {
     return (
       <div className="work-group">
-        <AgentActivityRow
-          activity={activities[0]}
-          runRunning={runRunning}
-          open={openRows.has(activities[0].id)}
-          onToggle={toggleRow}
+        <WorkGroupSummary
+          label={summarizeActivities(activities)}
+          action={groupAction(activities)}
+          failed={activities.some(activityFailed)}
+          expanded={expanded}
+          onToggle={() => setExpanded((value) => !value)}
         />
+        {expanded && renderRows()}
       </div>
     );
-  }
-
-  return (
-    <div className="work-group">
-      <WorkGroupSummary
-        label={summarizeActivities(activities)}
-        action={groupAction(activities)}
-        failed={activities.some(activityFailed)}
-        expanded={expanded}
-        onToggle={() => setExpanded((value) => !value)}
-      />
-      {expanded && rows}
-    </div>
-  );
-};
+  },
+  (previous, next) =>
+    previous.runRunning === next.runRunning &&
+    previous.live === next.live &&
+    sameActivityItems(previous.activities, next.activities)
+);
 
 const WorkGroupSummary: React.FC<{
   label: string;
@@ -1171,10 +1187,7 @@ const WorkGroupSummary: React.FC<{
   </button>
 );
 
-// A stretch of steps between two pieces of text, in T3 Code's work-log form:
-// one summary line ("Ran 3 commands and read 2 files ›") once it is done, the
-// current step alone while it runs. Plans and errors stay visible on their own.
-export const AgentActivityCard: React.FC<{
+export type AgentActivityCardProps = {
   activities: AgentActivity[];
   runStatus?: Message['status'];
   runRunning?: boolean;
@@ -1183,35 +1196,56 @@ export const AgentActivityCard: React.FC<{
   /** The agent is between steps: end the stretch with the Thinking line. */
   thinking?: boolean;
   onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
-}> = ({ activities, runStatus, runRunning = runStatus === 'running', live = false, thinking = false, onSendMcpAppMessage }) => {
-  const [openRows, toggleRow] = useToggleSet();
-  if (activities.length === 0) return null;
-  const chunks = chunkActivities(activities);
-  return (
-    <div className="agent-steps">
-      {chunks.map((chunk, index) =>
-        chunk.kind === 'standalone' ? (
-          <AgentActivityRow
-            key={chunk.activity.id}
-            activity={chunk.activity}
-            runRunning={runRunning}
-            open={openRows.has(chunk.activity.id)}
-            onToggle={toggleRow}
-            onSendMcpAppMessage={onSendMcpAppMessage}
-          />
-        ) : (
-          <ActivityGroup
-            key={chunk.activities[0].id}
-            activities={chunk.activities}
-            runRunning={runRunning}
-            live={live && index === chunks.length - 1}
-          />
-        )
-      )}
-      {thinking && <ThinkingRow />}
-    </div>
-  );
 };
+
+// A stretch of steps between two pieces of text, in T3 Code's work-log form:
+// one summary line ("Ran 3 commands and read 2 files ›") once it is done, the
+// current step alone while it runs. Plans and errors stay visible on their own.
+export const AgentActivityCard = React.memo(
+  function AgentActivityCard({
+    activities,
+    runStatus,
+    runRunning = runStatus === 'running',
+    live = false,
+    thinking = false,
+    onSendMcpAppMessage,
+  }: AgentActivityCardProps) {
+    const [openRows, toggleRow] = useToggleSet();
+    if (activities.length === 0) return null;
+    const chunks = chunkActivities(activities);
+    return (
+      <div className="agent-steps">
+        {chunks.map((chunk, index) =>
+          chunk.kind === 'standalone' ? (
+            <AgentActivityRow
+              key={chunk.activity.id}
+              activity={chunk.activity}
+              runRunning={runRunning}
+              open={openRows.has(chunk.activity.id)}
+              onToggle={toggleRow}
+              onSendMcpAppMessage={onSendMcpAppMessage}
+            />
+          ) : (
+            <ActivityGroup
+              key={chunk.activities[0].id}
+              activities={chunk.activities}
+              runRunning={runRunning}
+              live={live && index === chunks.length - 1}
+            />
+          )
+        )}
+        {thinking && <ThinkingRow />}
+      </div>
+    );
+  },
+  (previous, next) =>
+    previous.runStatus === next.runStatus &&
+    previous.runRunning === next.runRunning &&
+    previous.live === next.live &&
+    previous.thinking === next.thinking &&
+    previous.onSendMcpAppMessage === next.onSendMcpAppMessage &&
+    sameActivityItems(previous.activities, next.activities)
+);
 
 /** "Thinking" in the live step's place, so a starting step replaces it in place. */
 export const ThinkingRow: React.FC = () => (
@@ -1230,7 +1264,7 @@ export const ThinkingRow: React.FC = () => (
 // recorded before contentOffset existed (older messages) anchor at 0, which
 // reproduces the previous steps-then-text layout.
 export type AgentRunSegment =
-  | { kind: 'text'; text: string }
+  | { kind: 'text'; text: string; startOffset: number }
   | { kind: 'activities'; activities: AgentActivity[] }
   | { kind: 'visual'; activity: AgentActivity & { visual: AgentVisual } }
   | { kind: 'mcp-app'; activity: AgentActivity & { mcpApp: McpAppDescriptor } }
@@ -1240,7 +1274,8 @@ export type AgentRunSegment =
 export const buildAgentRunSegments = (
   content: string,
   activities: AgentActivity[],
-  btwExchanges: BtwExchange[] = []
+  btwExchanges: BtwExchange[] = [],
+  previousSegments?: readonly AgentRunSegment[]
 ): AgentRunSegment[] => {
   const segments: AgentRunSegment[] = [];
   let cursor = 0;
@@ -1265,7 +1300,7 @@ export const buildAgentRunSegments = (
   for (const marker of markers) {
     const offset = Math.max(cursor, Math.min(marker.offset, content.length));
     if (offset > cursor) {
-      segments.push({ kind: 'text', text: content.slice(cursor, offset) });
+      segments.push({ kind: 'text', text: content.slice(cursor, offset), startOffset: cursor });
       cursor = offset;
     }
     if (marker.kind === 'btw') {
@@ -1299,7 +1334,26 @@ export const buildAgentRunSegments = (
   }
 
   if (cursor < content.length) {
-    segments.push({ kind: 'text', text: content.slice(cursor) });
+    segments.push({ kind: 'text', text: content.slice(cursor), startOffset: cursor });
+  }
+
+  if (previousSegments?.length) {
+    const prevActivitiesByFirstId = new Map<string, AgentActivity[]>();
+    for (const prev of previousSegments) {
+      if (prev.kind === 'activities' && prev.activities.length > 0) {
+        prevActivitiesByFirstId.set(prev.activities[0].id, prev.activities);
+      }
+    }
+    if (prevActivitiesByFirstId.size > 0) {
+      for (const segment of segments) {
+        if (segment.kind === 'activities' && segment.activities.length > 0) {
+          const prevList = prevActivitiesByFirstId.get(segment.activities[0].id);
+          if (prevList && sameActivityItems(prevList, segment.activities)) {
+            segment.activities = prevList;
+          }
+        }
+      }
+    }
   }
 
   return segments;

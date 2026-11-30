@@ -15,9 +15,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { useOrionStore } from '../store';
 import { botFaceDataUrl, botFaceSeed } from './botFace';
 import { botShipRequestText, newBotMessageId, type DesktopBot, type ThreadStarter } from './bots';
-import type { RemoteShipTarget, ShipEligibility, ThreadChangeInfo, ThreadPipelineStage } from './commandCenter';
+import { liveTranscriptPreview, type EnrichedThread, type RemoteShipTarget, type ShipEligibility, type ThreadChangeInfo, type ThreadPipelineStage } from './commandCenter';
+import { formatWorkedDuration } from './threadLists';
 import { ProjectBadge, ProjectMonogram } from './ProjectBadge';
 import { ProjectIcon } from './ProjectIcon';
 
@@ -885,3 +887,36 @@ export function CommandDropdown<T extends string>({
     </div>
   );
 }
+
+/**
+ * Isolated leaf component for an enriched thread's preview line. Static rows
+ * render `item.preview` with zero timers; actively working rows tick locally
+ * every 4s (while the window is visible) so elapsed duration and live step
+ * text stay fresh without re-rendering BotsWorkspace or recomputing fleet memos.
+ */
+export const EnrichedThreadPreview: React.FC<{ item: EnrichedThread }> = React.memo(function EnrichedThreadPreview({
+  item,
+}) {
+  const isWorking = item.stage === 'working';
+  const workingSince = isWorking ? item.thread.summary.workingSince : null;
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!isWorking) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) setTick((value) => value + 1);
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [isWorking]);
+
+  if (!isWorking || tick === 0) return <>{item.preview}</>;
+  const elapsed =
+    workingSince !== null && Number.isFinite(workingSince)
+      ? formatWorkedDuration(Math.max(0, Date.now() - workingSince))
+      : null;
+  const transcript = useOrionStore.getState().transcripts[item.thread.id];
+  const liveActivity = liveTranscriptPreview(transcript, 'working');
+  if (liveActivity) return <>{elapsed ? `Working ${elapsed} · ${liveActivity}` : liveActivity}</>;
+  if (item.change?.landing) return <>{`Landing ${item.change.changeId}…`}</>;
+  return <>{elapsed ? `Working for ${elapsed}` : 'Working…'}</>;
+});

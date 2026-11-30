@@ -2,6 +2,8 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { useOrionStore } from '../../store';
 import {
+  DEFAULT_SURFACE_OPACITY,
+  THEME_TOKENS,
   effectiveBackdrop,
   isValueName,
   themeToCss,
@@ -310,15 +312,13 @@ const useWindowWidth = (enabled: boolean) => {
   return width;
 };
 
-const useStaticFrost = (theme: UiTheme | null, animate: boolean) => {
+const useStaticFrost = (theme: UiTheme | null) => {
   // The picture on screen: a backdrop variant the theme's values pick, if any.
   const values = useThemeValues(theme?.id);
   const backdrop = useMemo(() => (theme?.backdrop ? effectiveBackdrop(theme.backdrop, values) : null), [theme?.backdrop, values]);
   const panelBlur = theme?.panelBlur ?? 0;
   const wanted = Boolean(
     theme &&
-      animate &&
-      theme.overlay?.html &&
       backdrop?.type === 'image' &&
       backdrop.asset &&
       // contain leaves bands the copy cannot line up with.
@@ -364,15 +364,38 @@ const tintLayer = (value: string) => {
   return typeof CSS !== 'undefined' && CSS.supports('background-image', layer) ? layer : null;
 };
 
+const seeThroughToken = (value: string, opacity: number) => {
+  const percent = Math.round(Math.min(1, Math.max(0, opacity)) * 1000) / 10;
+  return percent >= 100 ? value : `color-mix(in srgb, ${value} ${percent}%, transparent)`;
+};
+
+/**
+ * Mirrors `themeToCss`'s token derivation for the three frosted panel tints
+ * without forcing a synchronous `getComputedStyle(document.documentElement)`
+ * style recalculation.
+ */
+const resolveFrostPanelTints = (theme: UiTheme) => {
+  const hasBackdrop = Boolean(theme.backdrop);
+  const opacity = theme.surfaceOpacity ?? (hasBackdrop ? DEFAULT_SURFACE_OPACITY : 1);
+  const bgRaisedRaw = theme.tokens['bg-raised'] ?? THEME_TOKENS['bg-raised'].stock;
+  const settingsRaw = theme.tokens['settings-sidebar-bg'] ?? THEME_TOKENS['settings-sidebar-bg'].stock;
+  const raised = opacity < 1 ? seeThroughToken(bgRaisedRaw, opacity) : bgRaisedRaw;
+  const settings = opacity < 1 ? seeThroughToken(settingsRaw, opacity) : settingsRaw;
+  const shell =
+    theme.tokens['shell-bg'] ??
+    (opacity < 1 ? seeThroughToken(bgRaisedRaw, opacity) : THEME_TOKENS['shell-bg'].stock);
+  return { raised, shell, settings };
+};
+
 /**
  * CSS variables the html.theme-static-frost rules in index.css paint panels
  * with, or null when a panel tint cannot become a layer (keep the live blur).
  */
-const frostCss = (url: string, backdrop: ThemeBackdrop | null) => {
-  const style = getComputedStyle(document.documentElement);
-  const raised = tintLayer(style.getPropertyValue('--bg-raised'));
-  const shell = tintLayer(style.getPropertyValue('--shell-bg'));
-  const settings = tintLayer(style.getPropertyValue('--settings-sidebar-bg'));
+const frostCss = (theme: UiTheme, url: string, backdrop: ThemeBackdrop | null) => {
+  const tints = resolveFrostPanelTints(theme);
+  const raised = tintLayer(tints.raised);
+  const shell = tintLayer(tints.shell);
+  const settings = tintLayer(tints.settings);
   if (!raised || !shell || !settings) return null;
   const position = backdrop?.position ?? 'center';
   if (typeof CSS !== 'undefined' && !CSS.supports('background-position', position)) return null;
@@ -386,7 +409,7 @@ const frostCss = (url: string, backdrop: ThemeBackdrop | null) => {
 }`;
 };
 
-const ThemeLayer: React.FC = () => {
+const ThemeLayer: React.FC = React.memo(function ThemeLayer() {
   const theme = useActiveTheme();
   const snapshot = useThemeState((state) => state.snapshot);
   const animateSetting = useThemeState((state) => state.animate);
@@ -405,7 +428,7 @@ const ThemeLayer: React.FC = () => {
     return window.orion?.themes?.onCelebrate?.(() => previewThemeCelebration());
   }, []);
 
-  const frostLayer = useStaticFrost(theme, animate);
+  const frostLayer = useStaticFrost(theme);
   const frostAsset = frostLayer?.asset ?? null;
   const frostBackdrop = frostLayer?.backdrop ?? null;
 
@@ -427,11 +450,10 @@ const ThemeLayer: React.FC = () => {
         // Last in <head>, so it wins over the app's own rules of equal weight.
         document.head.appendChild(style);
       }
+      frost = theme && frostAsset ? frostCss(theme, themeAssetUrl(snapshot, theme, frostAsset), frostBackdrop) : null;
       // textContent, never innerHTML: the theme's CSS cannot become markup.
-      style.textContent = css;
-      // After the tokens are in, so the tints read the theme's values.
-      frost = theme && frostAsset ? frostCss(themeAssetUrl(snapshot, theme, frostAsset), frostBackdrop) : null;
-      if (frost) style.textContent = `${css}\n\n${frost}`;
+      // Write once with frost variables appended to avoid double style invalidation.
+      style.textContent = frost ? `${css}\n\n${frost}` : css;
     }
     root.classList.toggle('durango-themed', Boolean(theme));
     root.classList.toggle('has-theme-backdrop', Boolean(theme?.backdrop));
@@ -478,6 +500,6 @@ const ThemeLayer: React.FC = () => {
       ) : null}
     </>
   );
-};
+});
 
 export default ThemeLayer;

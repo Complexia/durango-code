@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { NO_PROJECT_ID, type Project, type Thread, type ThreadTranscript } from '../src/store';
 import { formatOutcomePreview, summarizeThreadMessages } from '../src/thread-shell.js';
 import type { DurangoWorkspaceStatus } from '../src/types';
-import type { DesktopBot } from '../src/app/bots';
+import {
+  sameBotThreadRequests,
+  sameDesktopBot,
+  sameDesktopBotLiveList,
+  type DesktopBot,
+} from '../src/app/bots';
+import { selectOpenFilePaths, selectOpenFileShellSignatures } from '../src/app/codeFiles';
 import type { BotThreadRequest, SentBotAnswer } from '../src/app/botThreadRequests';
 import {
   buildCommandCenterProjects,
@@ -638,6 +644,57 @@ const deferred = <T,>() => {
   };
   const sorted = sortProjectsForCommandCenter([idleProject, { project: ccProjects[0], enrichedThreads: enriched, health }], 'attention');
   assert.equal(sorted[0].project.id, 'p-durango');
+}
+
+// --- 11. Structural bot poll diffing & openFiles selector caching ---
+{
+  const botA = makeBot({
+    id: 'b-diff',
+    name: 'Diff Bot',
+    project: { key: 'repo:durango', name: 'Durango', repoId: 'durango' },
+    replies: ['Yes', 'No'],
+    requests: [makeRequest({ id: 'r1', botId: 'b-diff', threadId: 't1', requestId: 'u1', text: 'Ship?' })],
+  });
+  const botASame = makeBot({
+    id: 'b-diff',
+    name: 'Diff Bot',
+    project: { key: 'repo:durango', name: 'Durango', repoId: 'durango' },
+    replies: ['Yes', 'No'],
+    requests: [makeRequest({ id: 'r1', botId: 'b-diff', threadId: 't1', requestId: 'u1', text: 'Ship?' })],
+  });
+  assert.equal(sameDesktopBot(botA, botASame), true);
+  assert.equal(sameDesktopBot(botA, { ...botASame, unread: 1 }), false);
+  assert.equal(sameDesktopBot(botA, { ...botASame, replies: ['Yes'] }), false);
+  assert.equal(
+    sameDesktopBot(botA, {
+      ...botASame,
+      requests: [makeRequest({ id: 'r1', botId: 'b-diff', threadId: 't1', requestId: 'u1', text: 'Changed?' })],
+    }),
+    false
+  );
+  assert.equal(sameBotThreadRequests(botA.requests, botASame.requests), true);
+
+  const liveA = [{ messageId: 'm1', place: 'main', content: 'Hi', activeTool: null, seq: 1, firstSeq: 1 }];
+  const liveASame = [{ messageId: 'm1', place: 'main', content: 'Hi', activeTool: null, seq: 1, firstSeq: 1 }];
+  assert.equal(sameDesktopBotLiveList(liveA, liveASame), true);
+  assert.equal(sameDesktopBotLiveList(liveA, [{ ...liveASame[0], content: 'Hi!' }]), false);
+
+  const openFiles = [
+    { path: '/repo/a.ts', isDirty: false },
+    { path: '/repo/b.ts', isDirty: true },
+  ];
+  const paths1 = selectOpenFilePaths({ openFiles });
+  const paths2 = selectOpenFilePaths({ openFiles });
+  assert.strictEqual(paths1, paths2, 'same openFiles identity returns cached paths array');
+  assert.deepEqual(paths1, ['/repo/a.ts', '/repo/b.ts']);
+
+  const sigs1 = selectOpenFileShellSignatures({ openFiles });
+  const sigs2 = selectOpenFileShellSignatures({ openFiles });
+  assert.strictEqual(sigs1, sigs2, 'same openFiles identity returns cached shell signatures array');
+  const nextOpenFiles = [openFiles[0], { path: '/repo/b.ts', isDirty: false }];
+  const sigs3 = selectOpenFileShellSignatures({ openFiles: nextOpenFiles });
+  assert.notStrictEqual(sigs3, sigs1);
+  assert.notDeepEqual(sigs3, sigs1);
 }
 
 console.log('command center engine: ok');

@@ -4,6 +4,10 @@ import type { OrionMcpEntry } from '../types';
 // token, the prompt context that points the agent at a mentioned server, and
 // the Settings form's parsing.
 
+// Settings and the composer's @-mention list share the connected-server list;
+// mutations in McpsSettings dispatch this event so the composer re-reads it.
+export const ORION_MCPS_CHANGED_EVENT = 'orion-mcps-changed';
+
 type MentionableMcp = Pick<OrionMcpEntry, 'id' | 'nickname' | 'enabled'>;
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

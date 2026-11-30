@@ -17,6 +17,7 @@ import {
 import {
   BotFaceMini,
   ChangeStatusPill,
+  EnrichedThreadPreview,
   PIPELINE_STAGES,
   ProjectChip,
   ShipChangeButton,
@@ -435,7 +436,7 @@ const RadarThreadCard: React.FC<{
               : 'text-[var(--text-secondary)]'
         }`}
       >
-        {item.preview}
+        <EnrichedThreadPreview item={item} />
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         {showProject && (

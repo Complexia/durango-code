@@ -23,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { findProjectById, isNoProjectId, NO_PROJECT_NAME, type Project, type Thread } from '../store';
+import { isNoProjectId, NO_PROJECT_ID, NO_PROJECT_NAME, type Project, type Thread } from '../store';
 import { agentProviders } from '../agentCatalog';
 import { InlineRenameInput } from './fileTree';
 import { ProjectBadge } from './ProjectBadge';
@@ -161,17 +161,7 @@ const HeaderIconButton: React.FC<
   </button>
 );
 
-const ViewsMenu: React.FC<{
-  views: SidebarV2ViewsSettings;
-  counts: Record<SidebarV2View, number>;
-  setViewVisible: (view: SidebarV2View, visible: boolean) => void;
-  attentionOnly: boolean;
-  onToggleAttentionOnly: () => void;
-  attentionCount: number;
-  projects: Project[];
-  projectFilterId: string | null;
-  onSelectProjectFilter: (projectId: string | null) => void;
-}> = ({
+const ViewsMenu = React.memo(function ViewsMenu({
   views,
   counts,
   setViewVisible,
@@ -181,7 +171,17 @@ const ViewsMenu: React.FC<{
   projects,
   projectFilterId,
   onSelectProjectFilter,
-}) => {
+}: {
+  views: SidebarV2ViewsSettings;
+  counts: Record<SidebarV2View, number>;
+  setViewVisible: (view: SidebarV2View, visible: boolean) => void;
+  attentionOnly: boolean;
+  onToggleAttentionOnly: () => void;
+  attentionCount: number;
+  projects: Project[];
+  projectFilterId: string | null;
+  onSelectProjectFilter: (projectId: string | null) => void;
+}) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -299,7 +299,7 @@ const ViewsMenu: React.FC<{
       )}
     </div>
   );
-};
+});
 
 type RowMenuAction = {
   key: string;
@@ -562,6 +562,8 @@ export type ThreadRowProps = {
   hoverAtPointer?: boolean;
 };
 
+const EMPTY_ROW_MENU_ACTIONS: RowMenuAction[] = [];
+
 // Also Sidebar v3's project page threads (BotsWorkspace.tsx).
 export const ThreadRow = React.memo(function ThreadRow({
   thread,
@@ -615,56 +617,59 @@ export const ThreadRow = React.memo(function ThreadRow({
   // Another machine's thread whose project isn't here: its name there.
   const projectName = isNoProject ? (thread.remote?.projectName ?? NO_PROJECT_NAME) : project.name;
 
-  const menuActions: (RowMenuAction | null)[] = [
-    !inSplit && !selected
-      ? {
-          key: 'open-in-split',
-          label: 'Open in split',
-          icon: <Columns2 size={13} />,
-          run: () => {
-            model.openThreadInSplit(thread.id);
-            model.setActiveTab('agents');
-          },
-        }
-      : null,
-    { key: 'rename', label: 'Rename', icon: <SquarePen size={13} />, run: () => onStartRename(thread.id) },
-    { key: 'branch', label: 'Branch', icon: <GitBranch size={13} />, run: () => model.branchThread(thread.id) },
-    thread.pinnedAt
-      ? { key: 'unpin', label: 'Unpin', icon: <PinOff size={13} />, run: () => model.unpinThread(thread.id) }
-      : { key: 'pin', label: 'Pin', icon: <Pin size={13} />, run: () => model.pinThread(thread.id) },
-    thread.snoozedAt
-      ? { key: 'unsnooze', label: 'Unsnooze', icon: <AlarmClock size={13} />, run: () => model.unsnoozeThread(thread.id) }
-      : { key: 'snooze', label: 'Snooze', icon: <Clock size={13} />, run: () => model.snoozeThread(thread.id) },
-    thread.settledAt
-      ? {
-          key: 'unsettle',
-          label: 'Restore',
-          icon: <ArchiveRestore size={13} />,
-          run: () => model.unsettleThread(thread.id),
-        }
-      : running
-        ? null
-        : { key: 'settle', label: 'Settle', icon: <Archive size={13} />, run: () => model.settleThread(thread.id) },
-    {
-      key: 'delete',
-      label: 'Delete',
-      icon: <Trash2 size={13} />,
-      danger: true,
-      run: () => {
-        void confirmDeleteThreadDialog(thread.id).then(
-          ({ confirmed, deleteAntigravitySession, cleanSessionIds }) => {
-            if (confirmed) {
-              void model.deleteThreadWithRuntime(thread.id, {
-                deleteAntigravitySession,
-                cleanSessionIds,
-              });
-            }
+  const actions = useMemo<RowMenuAction[]>(() => {
+    if (!menuOpen) return EMPTY_ROW_MENU_ACTIONS;
+    const menuActions: (RowMenuAction | null)[] = [
+      !inSplit && !selected
+        ? {
+            key: 'open-in-split',
+            label: 'Open in split',
+            icon: <Columns2 size={13} />,
+            run: () => {
+              model.openThreadInSplit(thread.id);
+              model.setActiveTab('agents');
+            },
           }
-        );
+        : null,
+      { key: 'rename', label: 'Rename', icon: <SquarePen size={13} />, run: () => onStartRename(thread.id) },
+      { key: 'branch', label: 'Branch', icon: <GitBranch size={13} />, run: () => model.branchThread(thread.id) },
+      thread.pinnedAt
+        ? { key: 'unpin', label: 'Unpin', icon: <PinOff size={13} />, run: () => model.unpinThread(thread.id) }
+        : { key: 'pin', label: 'Pin', icon: <Pin size={13} />, run: () => model.pinThread(thread.id) },
+      thread.snoozedAt
+        ? { key: 'unsnooze', label: 'Unsnooze', icon: <AlarmClock size={13} />, run: () => model.unsnoozeThread(thread.id) }
+        : { key: 'snooze', label: 'Snooze', icon: <Clock size={13} />, run: () => model.snoozeThread(thread.id) },
+      thread.settledAt
+        ? {
+            key: 'unsettle',
+            label: 'Restore',
+            icon: <ArchiveRestore size={13} />,
+            run: () => model.unsettleThread(thread.id),
+          }
+        : running
+          ? null
+          : { key: 'settle', label: 'Settle', icon: <Archive size={13} />, run: () => model.settleThread(thread.id) },
+      {
+        key: 'delete',
+        label: 'Delete',
+        icon: <Trash2 size={13} />,
+        danger: true,
+        run: () => {
+          void confirmDeleteThreadDialog(thread.id).then(
+            ({ confirmed, deleteAntigravitySession, cleanSessionIds }) => {
+              if (confirmed) {
+                void model.deleteThreadWithRuntime(thread.id, {
+                  deleteAntigravitySession,
+                  cleanSessionIds,
+                });
+              }
+            }
+          );
+        },
       },
-    },
-  ];
-  const actions = menuActions.filter((action): action is RowMenuAction => action !== null);
+    ];
+    return menuActions.filter((action): action is RowMenuAction => action !== null);
+  }, [inSplit, menuOpen, model, onStartRename, running, selected, thread.id, thread.pinnedAt, thread.settledAt, thread.snoozedAt]);
 
   const toneClass =
     tone === 'attention'
@@ -1067,13 +1072,22 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
   });
   const endRename = useCallback(() => setRenamingId(null), []);
 
-  const counts = {
-    pinned: threadsByView.pinned.length,
-    working: threadsByView.working.length,
-    recent: threadsByView.recent.length,
-    snoozed: threadsByView.snoozed.length,
-    settled: threadsByView.settled.length,
-  };
+  const counts = useMemo<Record<SidebarV2View, number>>(
+    () => ({
+      pinned: threadsByView.pinned.length,
+      working: threadsByView.working.length,
+      recent: threadsByView.recent.length,
+      snoozed: threadsByView.snoozed.length,
+      settled: threadsByView.settled.length,
+    }),
+    [
+      threadsByView.pinned.length,
+      threadsByView.working.length,
+      threadsByView.recent.length,
+      threadsByView.snoozed.length,
+      threadsByView.settled.length,
+    ]
+  );
   const threadStatusCounts = useMemo(
     () => countSidebarThreadsStatus(threadsByView, attentionThreadIds),
     [attentionThreadIds, threadsByView]
@@ -1107,7 +1121,15 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
         ? views.pinned && filteredThreadsByView.pinned.length > 0
         : views[view]
   );
-  const projectLookup = { projects, noProject };
+  const projectsById = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const project of projects) map.set(project.id, project);
+    if (noProject) {
+      map.set(NO_PROJECT_ID, noProject);
+      map.set(noProject.id, noProject);
+    }
+    return map;
+  }, [noProject, projects]);
 
   const handleSearchSelectThread = useCallback(
     (threadId: string) => {
@@ -1253,7 +1275,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
                       key={thread.id}
                       thread={thread}
                       view={view}
-                      project={findProjectById(projectLookup, thread.projectId)}
+                      project={projectsById.get(thread.projectId)}
                       selected={selectedThreadId === thread.id}
                       inSplit={paneThreadIds.length > 1 && paneThreadIds.includes(thread.id)}
                       needsAttention={attentionThreadIds.has(thread.id)}

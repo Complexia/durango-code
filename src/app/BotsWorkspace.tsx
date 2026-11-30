@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
+// Loaded lazily with the Bots chunk so the default Threads startup graph doesn't fetch Figtree.
+import '@fontsource-variable/figtree';
 import { toast } from 'sonner';
 import { createFocusCooldown } from './focusCooldown';
 import {
@@ -64,6 +66,8 @@ import {
   type FleetOverview,
   type ProjectWithHealth,
   type SettleLandedCandidate,
+  type SweepQueue,
+  type WorkspaceOwnership,
 } from './commandCenter';
 import { useWorkspaceStatuses, type RemoteSyncBatchResult } from './useWorkspaceStatuses';
 import { ProjectsCommandCenter } from './ProjectsCommandCenter';
@@ -123,6 +127,29 @@ type WorkspaceProps = {
   attentionThreadCount?: number;
   runningThreadCount?: number;
 };
+
+const EMPTY_BOTS: DesktopBot[] = [];
+const EMPTY_PROJECTS_WITH_HEALTH: ProjectWithHealth[] = [];
+const EMPTY_ENRICHED_ITEMS: EnrichedThread[] = [];
+const EMPTY_FLEET_OVERVIEW: FleetOverview = {
+  counts: { needs: 0, ready: 0, working: 0, done: 0, landedUnsettled: 0, botAsks: 0 },
+  itemsByStage: { needs: [], ready: [], working: [], done: [] },
+  unmirroredRequests: [],
+  landedUnsettledThreads: [],
+};
+const EMPTY_SWEEP_QUEUE: SweepQueue = {
+  totalActionable: 0,
+  needsCount: 0,
+  botAskCount: 0,
+  readyCount: 0,
+  botRequestGroups: [],
+  standaloneNeedsThreads: [],
+  botAsks: [],
+  readyToShip: [],
+  landedUnsettled: [],
+};
+const EMPTY_BOT_WORK_BY_ID: ReadonlyMap<string, BotWorkSummary> = new Map();
+const EMPTY_WORKSPACE_OWNERSHIP: ReadonlyMap<string, WorkspaceOwnership> = new Map();
 
 export const BotsWorkspace = React.memo(function BotsWorkspace({
   sidebarFooterProps,
@@ -374,28 +401,30 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     return { primaryBots: primary, standaloneBots: standalone, sidebarProjectGroups: groups };
   }, [bots, projectKeys, projectOrder, projects]);
 
+  const botRadarOpen = v3?.botRadarOpen ?? false;
+  const expandedBotThreadIds = v3?.expandedBotThreadIds ?? [];
+  const expandedBotThreadsSet = useMemo(() => new Set(expandedBotThreadIds), [expandedBotThreadIds]);
+  // Heavy command-center enrichment (transcript scans, workspace statuses,
+  // fleet/sweep queues) only runs while a view that renders it is visible.
+  // Elapsed working durations tick inside leaf EnrichedThreadPreview nodes.
+  const commandCenterVisible =
+    view === 'projects' ||
+    view === 'project' ||
+    view === 'sweep' ||
+    (view === 'bot' && botRadarOpen) ||
+    expandedBotThreadIds.length > 0;
+
   // Local workspace status polling (async non-blocking batch reader, zero subprocess spawns).
   const {
     statuses: workspaceStatuses,
     staleError: workspaceStatusError,
     refresh: refreshWorkspaces,
     refreshRemoteMany: refreshRemoteChanges,
-  } = useWorkspaceStatuses(threads, true);
+  } = useWorkspaceStatuses(threads, commandCenterVisible);
 
-  // Gentle 4s tick only while at least one thread is running, so elapsed working
-  // durations and live running activity stay crisp without subscribing to every streamed token.
-  const hasRunningThread = useMemo(
-    () => threads.some((thread) => !thread.parentThreadId && thread.status === 'running'),
-    [threads]
-  );
-  const [liveTick, setLiveTick] = useState(0);
-  useEffect(() => {
-    if (!hasRunningThread) return undefined;
-    const timer = window.setInterval(() => {
-      if (visible()) setLiveTick((tick) => tick + 1);
-    }, 4_000);
-    return () => window.clearInterval(timer);
-  }, [hasRunningThread]);
+  const handleRefreshWorkspaces = useCallback(() => {
+    void refreshWorkspaces();
+  }, [refreshWorkspaces]);
 
   // Local project path by Durango project key, so project bots use their project's icon.
   const projectPathByKey = useMemo(() => {
@@ -441,10 +470,13 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [bots, projectKeys, projects, sentAnswers, threads]
   );
 
-  const workspaceOwnership = useMemo(() => resolveWorkspaceOwnership(threads), [threads]);
+  const workspaceOwnership = useMemo<ReadonlyMap<string, WorkspaceOwnership>>(
+    () => (commandCenterVisible ? resolveWorkspaceOwnership(threads) : EMPTY_WORKSPACE_OWNERSHIP),
+    [commandCenterVisible, threads]
+  );
 
   const projectsWithHealth = useMemo<ProjectWithHealth[]>(() => {
-    void liveTick;
+    if (!commandCenterVisible) return EMPTY_PROJECTS_WITH_HEALTH;
     const transcripts = useOrionStore.getState().transcripts;
     const now = Date.now();
     const list = bots ?? [];
@@ -466,37 +498,75 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
         health: computeProjectHealth(project, enrichedThreads),
       };
     });
-  }, [attentionThreadIds, bots, liveTick, projectEntries, sentAnswers, threads, workspaceOwnership, workspaceStatuses]);
+  }, [attentionThreadIds, bots, commandCenterVisible, projectEntries, sentAnswers, threads, workspaceOwnership, workspaceStatuses]);
 
   const allEnrichedItems = useMemo<EnrichedThread[]>(
-    () => projectsWithHealth.flatMap((entry) => entry.enrichedThreads),
-    [projectsWithHealth]
+    () => (commandCenterVisible ? projectsWithHealth.flatMap((entry) => entry.enrichedThreads) : EMPTY_ENRICHED_ITEMS),
+    [commandCenterVisible, projectsWithHealth]
   );
 
   const fleetOverview = useMemo<FleetOverview>(
-    () => computeFleetOverview(projectsWithHealth, bots ?? []),
-    [bots, projectsWithHealth]
+    () => (commandCenterVisible ? computeFleetOverview(projectsWithHealth, bots ?? []) : EMPTY_FLEET_OVERVIEW),
+    [bots, commandCenterVisible, projectsWithHealth]
   );
 
   const sweepQueue = useMemo(
     () =>
-      buildSweepQueue({
-        bots: bots ?? [],
-        threads,
-        fleet: fleetOverview,
-        projectPathByKey,
-        sentAnswers,
-      }),
-    [bots, fleetOverview, projectPathByKey, sentAnswers, threads]
+      commandCenterVisible
+        ? buildSweepQueue({
+            bots: bots ?? [],
+            threads,
+            fleet: fleetOverview,
+            projectPathByKey,
+            sentAnswers,
+          })
+        : EMPTY_SWEEP_QUEUE,
+    [bots, commandCenterVisible, fleetOverview, projectPathByKey, sentAnswers, threads]
   );
 
   const botWorkById = useMemo(() => {
+    if (!commandCenterVisible) return EMPTY_BOT_WORK_BY_ID;
     const map = new Map<string, BotWorkSummary>();
     for (const bot of bots ?? []) {
       map.set(bot.id, computeBotWorkSummary({ bot, allItems: allEnrichedItems, scope: 'bot' }));
     }
     return map;
-  }, [allEnrichedItems, bots]);
+  }, [allEnrichedItems, bots, commandCenterVisible]);
+
+  // Lightweight fallback counts from thread shells only (no transcript/workspace
+  // reads) so sidebar expand chevrons, running dots, and the Inbox badge still
+  // stay live while heavy command-center enrichment is gated off.
+  const quickSidebarStats = useMemo(() => {
+    const botHasThreads = new Set<string>();
+    const botRunningCounts = new Map<string, number>();
+    const botIdByName = new Map<string, string>();
+    for (const bot of bots ?? []) {
+      botIdByName.set(bot.name.trim().toLowerCase(), bot.id);
+    }
+    for (const thread of threads) {
+      if (thread.parentThreadId || thread.settledAt || thread.snoozedAt) continue;
+      const botId =
+        thread.startedByBotId ??
+        (thread.startedByBot ? botIdByName.get(thread.startedByBot.trim().toLowerCase()) : undefined);
+      if (!botId) continue;
+      const running = thread.status === 'running';
+      const active =
+        running ||
+        thread.status === 'error' ||
+        attentionThreadIds.has(thread.id) ||
+        Boolean(thread.finishedUnseenAt) ||
+        Boolean(thread.durangoWorkspace?.changeId);
+      if (active) botHasThreads.add(botId);
+      if (running) botRunningCounts.set(botId, (botRunningCounts.get(botId) ?? 0) + 1);
+    }
+    let needsCount = 0;
+    for (const bot of bots ?? []) {
+      if (bot.needsYou) needsCount += 1;
+    }
+    return { botHasThreads, botRunningCounts, needsCount };
+  }, [attentionThreadIds, bots, threads]);
+
+  const sidebarInboxCount = commandCenterVisible ? sweepQueue.totalActionable : quickSidebarStats.needsCount;
 
   // Centralized live-revalidated bulk "Settle landed" handler used by Projects, Project, and Sweep.
   const handleSettleLanded = useCallback(
@@ -544,20 +614,17 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [projectEntries]
   );
 
-  const openBot = (botId: string) => setSidebarV3Settings({ selectedBotId: botId, view: 'bot' });
-  const openSweep = () => setSidebarV3Settings({ view: 'sweep' });
+  const openBot = useCallback((botId: string) => setSidebarV3Settings({ selectedBotId: botId, view: 'bot' }), [setSidebarV3Settings]);
+  const openSweep = useCallback(() => setSidebarV3Settings({ view: 'sweep' }), [setSidebarV3Settings]);
   const projectViewMode = v3?.projectViewMode ?? 'list';
   const setProjectViewMode = useCallback(
     (mode: 'list' | 'board') => setSidebarV3Settings({ projectViewMode: mode }),
     [setSidebarV3Settings]
   );
-  const botRadarOpen = v3?.botRadarOpen ?? false;
   const toggleBotRadar = useCallback(
     () => setSidebarV3Settings({ botRadarOpen: !(useOrionStore.getState().sidebarV3Settings?.botRadarOpen ?? false) }),
     [setSidebarV3Settings]
   );
-  const expandedBotThreadIds = v3?.expandedBotThreadIds ?? [];
-  const expandedBotThreadsSet = useMemo(() => new Set(expandedBotThreadIds), [expandedBotThreadIds]);
   const toggleBotThreads = useCallback(
     (botId: string) => {
       const current = useOrionStore.getState().sidebarV3Settings?.expandedBotThreadIds ?? [];
@@ -571,39 +638,60 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   // thread view. Esc returns to where it came from when no menu/dialog is open.
   const threadFromProjectId = v3?.threadFromProjectId ?? null;
   const threadFromView = v3?.threadFromView ?? (threadFromProjectId ? 'project' : null);
-  const openProjectThread = (threadId: string) => {
-    threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: selectedProjectId, threadFromView: 'project' });
-  };
-  const openProjectThreadIfHere = (threadId: string) => {
-    if (!threadIsHere(threadId)) return false;
-    openProjectThread(threadId);
-    return true;
-  };
-  const openCommandCenterThread = (threadId: string) => {
-    threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'projects' });
-  };
-  const openSweepThread = (threadId: string) => {
-    threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'sweep' });
-  };
-  const openSweepThreadIfHere = (threadId: string) => {
-    if (!threadIsHere(threadId)) return false;
-    openSweepThread(threadId);
-    return true;
-  };
+  const openProjectThread = useCallback(
+    (threadId: string) => {
+      threadActions.selectThread(threadId);
+      setSidebarV3Settings({ view: 'thread', threadFromProjectId: selectedProjectId, threadFromView: 'project' });
+    },
+    [selectedProjectId, setSidebarV3Settings, threadActions]
+  );
+  const openProjectThreadIfHere = useCallback(
+    (threadId: string) => {
+      if (!threadIsHere(threadId)) return false;
+      openProjectThread(threadId);
+      return true;
+    },
+    [openProjectThread]
+  );
+  const openCommandCenterThread = useCallback(
+    (threadId: string) => {
+      threadActions.selectThread(threadId);
+      setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'projects' });
+    },
+    [setSidebarV3Settings, threadActions]
+  );
+  const openSweepThread = useCallback(
+    (threadId: string) => {
+      threadActions.selectThread(threadId);
+      setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: 'sweep' });
+    },
+    [setSidebarV3Settings, threadActions]
+  );
+  const openSweepThreadIfHere = useCallback(
+    (threadId: string) => {
+      if (!threadIsHere(threadId)) return false;
+      openSweepThread(threadId);
+      return true;
+    },
+    [openSweepThread]
+  );
   // A bot reply's Open thread button: the thread in the usual thread view.
-  const openBotThread = (threadId: string) => {
-    if (!threadIsHere(threadId)) return false;
-    threadActions.selectThread(threadId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: null });
-    return true;
-  };
-  const newProjectThread = (projectId: string) => {
-    onNewThread(projectId);
-    setSidebarV3Settings({ view: 'thread', threadFromProjectId: projectId, threadFromView: 'project' });
-  };
+  const openBotThread = useCallback(
+    (threadId: string) => {
+      if (!threadIsHere(threadId)) return false;
+      threadActions.selectThread(threadId);
+      setSidebarV3Settings({ view: 'thread', threadFromProjectId: null, threadFromView: null });
+      return true;
+    },
+    [setSidebarV3Settings, threadActions]
+  );
+  const newProjectThread = useCallback(
+    (projectId: string) => {
+      onNewThread(projectId);
+      setSidebarV3Settings({ view: 'thread', threadFromProjectId: projectId, threadFromView: 'project' });
+    },
+    [onNewThread, setSidebarV3Settings]
+  );
   useEffect(() => {
     if (view !== 'thread' || !threadFromView) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -620,13 +708,23 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [view, threadFromProjectId, threadFromView, setSidebarV3Settings]);
-  const openProjects = () => setSidebarV3Settings({ view: 'projects' });
-  const openProject = (projectId: string) => setSidebarV3Settings({ view: 'project', selectedProjectId: projectId });
+  const openProjects = useCallback(() => setSidebarV3Settings({ view: 'projects' }), [setSidebarV3Settings]);
+  const openProject = useCallback(
+    (projectId: string) => setSidebarV3Settings({ view: 'project', selectedProjectId: projectId }),
+    [setSidebarV3Settings]
+  );
+  const projectEntriesRef = useRef(projectEntries);
+  projectEntriesRef.current = projectEntries;
   // From a project bot's header: its project's page.
-  const openProjectOfBot = (bot: DesktopBot) => {
-    const entry = projectEntries.find((candidate) => (bot.project?.key && candidate.key === bot.project.key) || candidate.bots.some((item) => item.id === bot.id));
-    openProject(entry?.id ?? (bot.project ? `project:${bot.project.key}` : `bot:${bot.id}`));
-  };
+  const openProjectOfBot = useCallback(
+    (bot: DesktopBot) => {
+      const entry = projectEntriesRef.current.find(
+        (candidate) => (bot.project?.key && candidate.key === bot.project.key) || candidate.bots.some((item) => item.id === bot.id)
+      );
+      openProject(entry?.id ?? (bot.project ? `project:${bot.project.key}` : `bot:${bot.id}`));
+    },
+    [openProject]
+  );
   const botAdded = useCallback(
     (bot: DesktopBot) => {
       setBots((current) => {
@@ -879,6 +977,48 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [persistReorder, sidebarProjectGroups]
   );
 
+  const sidebarProjectGroupsRef = useRef(sidebarProjectGroups);
+  sidebarProjectGroupsRef.current = sidebarProjectGroups;
+  const handleReorderProjectBotsRef = useRef(handleReorderProjectBots);
+  handleReorderProjectBotsRef.current = handleReorderProjectBots;
+
+  const handleBotRowClick = useCallback(
+    (botId: string) => {
+      if (shouldSuppressClick()) return;
+      openBot(botId);
+    },
+    [openBot, shouldSuppressClick]
+  );
+  const handleEditBot = useCallback(
+    (bot: DesktopBot, projectPath: string | null, isSoleProjectBot: boolean) => {
+      setBotModal({ mode: 'edit', bot, projectPath, isSoleProjectBot });
+    },
+    []
+  );
+  const handleStartBotDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>, bot: DesktopBot, groupKey: string, botProjectPath: string | null) => {
+      const group = sidebarProjectGroupsRef.current.find((candidate) => candidate.groupKey === groupKey);
+      if (!group || group.bots.length <= 1) return;
+      startPointerDrag(event, {
+        scope: `bots:${groupKey}`,
+        id: bot.id,
+        orderedIds: group.bots.map((item) => item.id),
+        meta: { kind: 'bot', bot, projectKey: groupKey, projectPath: botProjectPath },
+        disabled: false,
+        onCommit: (from, to) => handleReorderProjectBotsRef.current(groupKey, from, to),
+      });
+    },
+    [startPointerDrag]
+  );
+  const handleReorderBotKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>, bot: DesktopBot, groupKey: string, botIndex: number, groupLength: number) => {
+      handleReorderKeyDown(event, botIndex, groupLength, (from, to) =>
+        handleReorderProjectBotsRef.current(groupKey, from, to, { preserveFocusBotId: bot.id })
+      );
+    },
+    []
+  );
+
   const reorderShortcutHint = isMac ? 'Option+Up/Down' : 'Alt+Up/Down';
   const isProjectDragging = activeDrag?.scope === 'projects';
   const projectDropIndicatorY =
@@ -944,20 +1084,20 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] transition-colors duration-75 ${
                 view === 'sweep'
                   ? 'bg-white/[0.09] font-medium text-neutral-50 ring-1 ring-inset ring-white/[0.1]'
-                  : sweepQueue.totalActionable > 0
+                  : sidebarInboxCount > 0
                     ? 'bg-amber-400/[0.06] text-neutral-100 ring-1 ring-inset ring-amber-400/15 hover:bg-amber-400/[0.11]'
                     : 'text-neutral-400 hover:bg-white/[0.045] hover:text-neutral-200'
               }`}
             >
               <Inbox
                 size={14}
-                className={`shrink-0 ${sweepQueue.totalActionable > 0 ? 'text-amber-300' : 'text-neutral-500'}`}
+                className={`shrink-0 ${sidebarInboxCount > 0 ? 'text-amber-300' : 'text-neutral-500'}`}
                 aria-hidden
               />
               <span className="min-w-0 flex-1 truncate">Inbox</span>
-              {sweepQueue.totalActionable > 0 ? (
+              {sidebarInboxCount > 0 ? (
                 <span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-400/20 px-1.5 text-[10.5px] font-semibold tabular-nums text-amber-200">
-                  {sweepQueue.totalActionable > 99 ? '99+' : sweepQueue.totalActionable}
+                  {sidebarInboxCount > 99 ? '99+' : sidebarInboxCount}
                 </span>
               ) : (
                 <span className="text-[10.5px] text-neutral-600">Clear</span>
@@ -994,14 +1134,16 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                         bot={bot}
                         projectPath={projectPathOfBot(bot)}
                         workSummary={botWorkById.get(bot.id)}
+                        quickHasThreads={quickSidebarStats.botHasThreads.has(bot.id)}
+                        quickWorkingCount={quickSidebarStats.botRunningCounts.get(bot.id) ?? 0}
                         threadsExpanded={expandedBotThreadsSet.has(bot.id)}
-                        onToggleThreads={() => toggleBotThreads(bot.id)}
+                        onToggleThreads={toggleBotThreads}
                         onOpenThread={openBotThread}
                         title={`${bot.name}: your main bot, across all projects`}
                         active={view === 'bot' && selectedBotId === bot.id}
-                        onClick={() => openBot(bot.id)}
-                        onEdit={() => setBotModal({ mode: 'edit', bot, projectPath: projectPathOfBot(bot), isSoleProjectBot: false })}
-                        onClear={() => void handleClearBot(bot)}
+                        onClick={openBot}
+                        onEdit={handleEditBot}
+                        onClear={handleClearBot}
                       />
                     </li>
                   ))}
@@ -1011,15 +1153,17 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                         bot={bot}
                         projectPath={null}
                         workSummary={botWorkById.get(bot.id)}
+                        quickHasThreads={quickSidebarStats.botHasThreads.has(bot.id)}
+                        quickWorkingCount={quickSidebarStats.botRunningCounts.get(bot.id) ?? 0}
                         threadsExpanded={expandedBotThreadsSet.has(bot.id)}
-                        onToggleThreads={() => toggleBotThreads(bot.id)}
+                        onToggleThreads={toggleBotThreads}
                         onOpenThread={openBotThread}
                         title={bot.job ? `${bot.name} — ${bot.job.slice(0, 100)}` : bot.name}
                         active={view === 'bot' && selectedBotId === bot.id}
-                        onClick={() => openBot(bot.id)}
-                        onEdit={() => setBotModal({ mode: 'edit', bot, projectPath: null, isSoleProjectBot: false })}
-                        onClear={() => void handleClearBot(bot)}
-                        onDelete={() => void handleDeleteBot(bot)}
+                        onClick={openBot}
+                        onEdit={handleEditBot}
+                        onClear={handleClearBot}
+                        onDelete={handleDeleteBot}
                       />
                     </li>
                   ))}
@@ -1041,7 +1185,11 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                   {sidebarProjectGroups.map((group, index) => {
                     const expanded = !collapsedSet.has(group.groupKey);
                     const groupUnread = group.bots.reduce((sum, bot) => sum + bot.unread, 0);
-                    const groupWorking = group.bots.some((bot) => botIsWorking(bot) || (botWorkById.get(bot.id)?.workingCount ?? 0) > 0);
+                    const groupWorking = group.bots.some(
+                      (bot) =>
+                        botIsWorking(bot) ||
+                        (botWorkById.get(bot.id)?.workingCount ?? quickSidebarStats.botRunningCounts.get(bot.id) ?? 0) > 0
+                    );
                     const groupReady = group.bots.reduce((sum, bot) => sum + (botWorkById.get(bot.id)?.readyCount ?? 0), 0);
                     const groupNeedsYou = group.bots.some((bot) => bot.needsYou);
                     const groupCanReorder = sidebarProjectGroups.length > 1;
@@ -1196,9 +1344,13 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                                   <BotRow
                                     bot={bot}
                                     projectPath={botProjectPath}
+                                    editProjectPath={projectPathOfBot(bot)}
+                                    isSoleProjectBot={group.bots.length === 1}
                                     workSummary={botWorkById.get(bot.id)}
+                                    quickHasThreads={quickSidebarStats.botHasThreads.has(bot.id)}
+                                    quickWorkingCount={quickSidebarStats.botRunningCounts.get(bot.id) ?? 0}
                                     threadsExpanded={expandedBotThreadsSet.has(bot.id)}
-                                    onToggleThreads={() => toggleBotThreads(bot.id)}
+                                    onToggleThreads={toggleBotThreads}
                                     onOpenThread={openBotThread}
                                     title={
                                       bot.project
@@ -1210,36 +1362,16 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                                     active={view === 'bot' && selectedBotId === bot.id}
                                     sortable={botCanReorder}
                                     reorderHint={botCanReorder ? reorderShortcutHint : undefined}
-                                    onPointerDown={(event) =>
-                                      startPointerDrag(event, {
-                                        scope: botScope,
-                                        id: bot.id,
-                                        orderedIds: groupBotIds,
-                                        meta: { kind: 'bot', bot, projectKey: group.groupKey, projectPath: botProjectPath },
-                                        disabled: !botCanReorder,
-                                        onCommit: (from, to) => handleReorderProjectBots(group.groupKey, from, to),
-                                      })
-                                    }
-                                    onKeyDownReorder={(event) =>
-                                      handleReorderKeyDown(event, botIndex, group.bots.length, (from, to) =>
-                                        handleReorderProjectBots(group.groupKey, from, to, { preserveFocusBotId: bot.id })
-                                      )
-                                    }
-                                    onClick={() => {
-                                      if (shouldSuppressClick()) return;
-                                      openBot(bot.id);
-                                    }}
-                                    onEdit={() =>
-                                      setBotModal({
-                                        mode: 'edit',
-                                        bot,
-                                        projectPath: projectPathOfBot(bot),
-                                        isSoleProjectBot: group.bots.length === 1,
-                                      })
-                                    }
-                                    onMakePrimary={!bot.projectPrimary ? () => void handleMakePrimaryBot(bot) : undefined}
-                                    onClear={() => void handleClearBot(bot)}
-                                    onDelete={() => void handleDeleteBot(bot)}
+                                    dragGroupKey={group.groupKey}
+                                    dragIndex={botIndex}
+                                    dragGroupLength={group.bots.length}
+                                    onStartDrag={botCanReorder ? handleStartBotDrag : undefined}
+                                    onReorderKeyDown={botCanReorder ? handleReorderBotKeyDown : undefined}
+                                    onClick={handleBotRowClick}
+                                    onEdit={handleEditBot}
+                                    onMakePrimary={!bot.projectPrimary ? handleMakePrimaryBot : undefined}
+                                    onClear={handleClearBot}
+                                    onDelete={handleDeleteBot}
                                   />
                                 </li>
                               );
@@ -1351,10 +1483,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               key={`${account ?? ''}:${selectedBotId}:${clearedEpochs[selectedBotId] ?? 0}`}
               botId={selectedBotId}
               botHint={selectedBot}
-              allBots={bots ?? []}
+              allBots={bots ?? EMPTY_BOTS}
               allEnrichedItems={allEnrichedItems}
               fleet={fleetOverview}
-              sweepCount={sweepQueue.totalActionable}
+              sweepCount={sidebarInboxCount}
               radarOpen={botRadarOpen}
               onToggleRadar={toggleBotRadar}
               projectPath={projectPathOfBot(selectedBot)}
@@ -1372,7 +1504,7 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               onOpenBot={openBot}
               onOpenSweep={openSweep}
               onOpenThread={openBotThread}
-              onRefreshWorkspaces={() => void refreshWorkspaces()}
+              onRefreshWorkspaces={handleRefreshWorkspaces}
               requests={selectedBot?.requests}
               userActionHandlers={userActionHandlers}
             />

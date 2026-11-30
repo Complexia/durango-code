@@ -3,7 +3,7 @@ import { Code2, Eye, FileText } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { toast } from 'sonner';
 import { useOrionStore } from '../store';
-import { codeFilePreviewSrc, isPdfFilePath, isPreviewFilePath, isVideoFilePath } from './codeFiles';
+import { codeFilePreviewSrc, isPdfFilePath, isPreviewFilePath, isVideoFilePath, selectOpenFilePaths } from './codeFiles';
 import { getLanguageFromPath } from './language';
 import { MarkdownBaseDirContext, MarkdownContent } from './markdown';
 
@@ -61,9 +61,7 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
         markFileSaved: state.markFileSaved,
       }))
     );
-  const openFilePaths = useOrionStore(
-    useShallow((state) => state.openFiles.map((file) => file.path))
-  );
+  const openFilePaths = useOrionStore(useShallow(selectOpenFilePaths));
   const editorContainerRef = useRef<HTMLDivElement>(null);
   const buffersRef = useRef(new Map<string, string>());
   const dirtyPathsRef = useRef(new Set<string>());

@@ -26,6 +26,7 @@ import {
   BotFaceMini,
   ChangeStatusPill,
   CommandDropdown,
+  EnrichedThreadPreview,
   PIPELINE_STAGES,
   ProjectAvatarGlyph,
   ProjectChip,
@@ -346,7 +347,7 @@ export const ProjectsCommandCenter: React.FC<{
                                 : 'text-[var(--text-secondary)]'
                           }`}
                         >
-                          {item.preview}
+                          <EnrichedThreadPreview item={item} />
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">

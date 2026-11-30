@@ -3,13 +3,17 @@ import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Co
 import { useShallow } from 'zustand/react/shallow';
 import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type LinkedBoardTask, type Message, type Thread, useOrionStore } from '../store';
 import type { AgentModel } from '../agentCatalog';
-import { SessionImportCard } from './SessionImport';
 import { agentProviders } from '../agentCatalog';
 import { HtmlVisual } from './HtmlVisual';
-import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
+import type { McpAppSendMessageResult } from './McpAppVisual';
+import { LazyMcpAppVisual } from './LazyMcpAppVisual';
 import { PaneErrorBoundary } from './PaneErrorBoundary';
+
+const LazySessionImportCard = React.lazy(() =>
+  import('./SessionImport').then((mod) => ({ default: mod.SessionImportCard }))
+);
 import { ThemeCard } from './themes/ThemeCard';
-import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker } from './activity';
+import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker, type AgentRunSegment } from './activity';
 import { AttachmentThumb } from './attachments';
 import { RemoteUploadStatus } from './remoteUploads';
 import {
@@ -482,13 +486,19 @@ const AgentRunPart = React.memo(function AgentRunPart({
   // A long run carries hundreds of activities; sorting them into segments is
   // only redone when the run itself (or its /btw asides) changed. A steered
   // message's "Read" note shows on the message itself (SteeredMessageReceipt).
+  // Reusing unchanged `segment.activities` references keeps memoized
+  // AgentActivityCard subtrees from re-rendering while later text/steps stream.
+  const previousSegmentsRef = useRef<AgentRunSegment[]>([]);
   const segments = useMemo(() => {
     const activities = message.activities ?? [];
-    return buildAgentRunSegments(
+    const next = buildAgentRunSegments(
       message.content,
       activities.some(isSteerReadActivity) ? activities.filter((activity) => !isSteerReadActivity(activity)) : activities,
-      btwExchanges
+      btwExchanges,
+      previousSegmentsRef.current
     );
+    previousSegmentsRef.current = next;
+    return next;
   }, [message.content, message.activities, btwExchanges]);
   // A run that changes one theme several times shows its full card (with Save)
   // once, on the last change; earlier ones shrink to a line.
@@ -561,7 +571,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
         ) : segment.kind === 'mcp-app' ? (
           <React.Fragment key={segment.activity.id}>
             <PaneErrorBoundary name="MCP App" resetKey={segment.activity.id} compact>
-              <McpAppVisual
+              <LazyMcpAppVisual
                 mcpApp={segment.activity.mcpApp}
                 rawInput={segment.activity.input}
                 rawOutput={segment.activity.output}
@@ -583,7 +593,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
         ) : segment.kind === 'btw' ? (
           <React.Fragment key={`btw-${segment.exchange.id}`}>{renderBtwAside?.(segment.exchange)}</React.Fragment>
         ) : segment.text.trim() ? (
-          <StreamingMarkdownContent key={`text-${index}`} content={segment.text} refLinks />
+          <StreamingMarkdownContent key={`text-${segment.startOffset}`} content={segment.text} refLinks />
         ) : null
       )}
       {thinking && !lastSegment && <ThinkingRow />}
@@ -991,7 +1001,11 @@ export const AgentsWelcome: React.FC<{
 
   return (
     <div className="agents-welcome">
-      {agentModels && <SessionImportCard agentModels={agentModels} />}
+      {agentModels && (
+        <React.Suspense fallback={null}>
+          <LazySessionImportCard agentModels={agentModels} />
+        </React.Suspense>
+      )}
       <div className="agents-welcome-icon">
         <Sparkles size={26} />
       </div>
@@ -1695,9 +1709,27 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     if (saved) chatScrollPositionsRef.current.set(threadId, { ...saved, top: element.scrollTop });
   }, [chatPinnedRef, chatScrollPositionsRef, chatScrollRef, chatScrollTopRef, threadId, windowStart]);
 
+  const autoScrollRafRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     if (!chatPinnedRef.current) return;
-    chatEndRef.current?.scrollIntoView({ behavior: 'instant', block: 'end' });
+    if (autoScrollRafRef.current === null) {
+      autoScrollRafRef.current = requestAnimationFrame(() => {
+        autoScrollRafRef.current = null;
+        if (!chatPinnedRef.current) return;
+        const scrollEl = chatScrollRef.current;
+        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+      });
+    }
     // Pinned again by a send after reading back: let a window grown by
     // scrolling up slide (and shrink) with the conversation again.
     const { messages: all, windowStart: start, windowStartId: startId } = windowRef.current;
@@ -1705,8 +1737,8 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       setWindowStartId(null);
     }
   }, [
-    chatEndRef,
     chatPinnedRef,
+    chatScrollRef,
     isSending,
     messages,
     thread?.queuedMessages,

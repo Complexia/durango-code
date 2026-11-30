@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { AgentActivityCard, buildAgentRunSegments } from '../src/app/activity';
 import { ChatMessage } from '../src/app/chat';
 import { McpAppVisual } from '../src/app/McpAppVisual';
+import { preloadMcpAppVisual } from '../src/app/LazyMcpAppVisual';
 import {
   buildMcpAppCsp,
   buildMcpAppDocument,
@@ -1244,6 +1245,7 @@ const readActivity: AgentActivity = {
   ts: '2026-11-28T22:59:59.000Z',
   contentOffset: 10,
 };
+await preloadMcpAppVisual();
 const cardHtml = renderToStaticMarkup(
   <AgentActivityCard activities={[readActivity, mcpActivity]} runStatus="done" runRunning={false} />
 );

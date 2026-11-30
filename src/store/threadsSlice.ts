@@ -536,18 +536,34 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
 
   queueMessageToThread: (threadId, message) => {
     const id = crypto.randomUUID();
-    set((state) => ({
-      threads: state.threads.map((t) =>
-        t.id === threadId ? { ...t, queuedMessages: [...(t.queuedMessages ?? []), { ...message, id }] } : t
-      ),
-    }));
+    set((state) => {
+      const idx = threadIndexById(state.threads).get(threadId);
+      if (idx === undefined) return state;
+      const target = state.threads[idx];
+      return {
+        threads: replaceThreadAt(state.threads, idx, {
+          ...target,
+          queuedMessages: [...(target.queuedMessages ?? []), { ...message, id }],
+        }),
+      };
+    });
     return id;
   },
 
   removeQueuedThreadMessage: (threadId, messageId) =>
-    set((state) => ({
-      threads: state.threads.map((t) =>
-        t.id === threadId ? { ...t, queuedMessages: (t.queuedMessages ?? []).filter((m) => m.id !== messageId) } : t
-      ),
-    })),
+    set((state) => {
+      const idx = threadIndexById(state.threads).get(threadId);
+      if (idx === undefined) return state;
+      const target = state.threads[idx];
+      const existing = target.queuedMessages;
+      if (!existing?.length) return state;
+      const nextQueued = existing.filter((m) => m.id !== messageId);
+      if (nextQueued.length === existing.length) return state;
+      return {
+        threads: replaceThreadAt(state.threads, idx, {
+          ...target,
+          queuedMessages: nextQueued,
+        }),
+      };
+    }),
 });

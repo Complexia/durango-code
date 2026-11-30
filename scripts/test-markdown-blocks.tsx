@@ -75,9 +75,15 @@ const diagram = html(['```mermaid', 'flowchart LR', '  A --> B', '```'].join('\n
 assert.match(diagram, /class="code-block markdown-diagram-frame"/);
 assert.match(diagram, /class="markdown-diagram"/);
 
-// Streaming content renders the same blocks.
+// Streaming content renders the same blocks (including open trailing code fences and transition to closed).
 const streaming = renderToStaticMarkup(<StreamingMarkdownContent content={'Intro\n\n```py\nprint(1)\n'} />);
+assert.match(streaming, /<p>Intro<\/p>/);
 assert.match(streaming, /class="code-block-header" data-label="py"/);
+assert.match(streaming, /print\(1\)/);
+const streamingClosed = renderToStaticMarkup(<StreamingMarkdownContent content={'Intro\n\n```py\nprint(1)\n```\n\nDone.'} />);
+assert.match(streamingClosed, /<p>Intro<\/p>/);
+assert.match(streamingClosed, /class="code-block-header" data-label="py"/);
+assert.match(streamingClosed, /<p>Done\.<\/p>/);
 
 // Diagrams draw only complete lines while streaming.
 assert.equal(streamingDiagramSource('flowchart LR\n  A --> B\n  B --> C'), 'flowchart LR\n  A --> B\n');

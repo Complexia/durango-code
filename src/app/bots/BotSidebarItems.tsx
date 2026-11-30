@@ -285,28 +285,14 @@ export const BotNeedsYouLabel: React.FC<{ compact?: boolean }> = ({ compact = fa
 );
 
 /** A compact one-line sidebar row: icon, name, hover menu, compact live work pills, and optional expandable nested threads preview. */
-export const BotRow: React.FC<{
-  bot: DesktopBot;
-  projectPath?: string | null;
-  workSummary?: BotWorkSummary;
-  threadsExpanded?: boolean;
-  onToggleThreads?: () => void;
-  onOpenThread?: (threadId: string) => boolean;
-  title: string;
-  active: boolean;
-  sortable?: boolean;
-  reorderHint?: string;
-  onPointerDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
-  onKeyDownReorder?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
-  onClick: () => void;
-  onEdit: () => void;
-  onMakePrimary?: () => void;
-  onClear: () => void;
-  onDelete?: () => void;
-}> = ({
+export const BotRow = React.memo(function BotRow({
   bot,
   projectPath,
+  editProjectPath,
+  isSoleProjectBot = false,
   workSummary,
+  quickHasThreads = false,
+  quickWorkingCount = 0,
   threadsExpanded = false,
   onToggleThreads,
   onOpenThread,
@@ -314,43 +300,95 @@ export const BotRow: React.FC<{
   active,
   sortable = false,
   reorderHint,
-  onPointerDown,
-  onKeyDownReorder,
+  dragGroupKey,
+  dragIndex,
+  dragGroupLength,
+  onStartDrag,
+  onReorderKeyDown,
   onClick,
   onEdit,
   onMakePrimary,
   onClear,
   onDelete,
-}) => {
+}: {
+  bot: DesktopBot;
+  projectPath?: string | null;
+  editProjectPath?: string | null;
+  isSoleProjectBot?: boolean;
+  workSummary?: BotWorkSummary;
+  quickHasThreads?: boolean;
+  quickWorkingCount?: number;
+  threadsExpanded?: boolean;
+  onToggleThreads?: (botId: string) => void;
+  onOpenThread?: (threadId: string) => boolean;
+  title: string;
+  active: boolean;
+  sortable?: boolean;
+  reorderHint?: string;
+  dragGroupKey?: string;
+  dragIndex?: number;
+  dragGroupLength?: number;
+  onStartDrag?: (
+    event: React.PointerEvent<HTMLDivElement>,
+    bot: DesktopBot,
+    groupKey: string,
+    projectPath: string | null
+  ) => void;
+  onReorderKeyDown?: (
+    event: React.KeyboardEvent<HTMLDivElement>,
+    bot: DesktopBot,
+    groupKey: string,
+    index: number,
+    groupLength: number
+  ) => void;
+  onClick: (botId: string) => void;
+  onEdit: (bot: DesktopBot, projectPath: string | null, isSoleProjectBot: boolean) => void;
+  onMakePrimary?: (bot: DesktopBot) => void;
+  onClear: (bot: DesktopBot) => void;
+  onDelete?: (bot: DesktopBot) => void;
+}) {
   const [menuOpen, setMenuOpen] = useState(false);
   const working = botIsWorking(bot);
   const activeThreads = workSummary?.activeThreads ?? [];
-  const hasThreads = activeThreads.length > 0;
+  const hasThreads = activeThreads.length > 0 || quickHasThreads;
   const readyCount = workSummary?.readyCount ?? 0;
-  const runningThreadCount = workSummary?.workingCount ?? 0;
-  const actions: BotMenuAction[] = [
-    { key: 'edit', label: 'Edit', icon: <SquarePen size={13} />, run: onEdit },
-    ...(onMakePrimary ? [{ key: 'make-primary', label: 'Make primary', icon: <Crown size={13} />, run: onMakePrimary }] : []),
-    { key: 'clear', label: 'Clear', icon: <Eraser size={13} />, run: onClear },
-    ...(onDelete ? [{ key: 'delete', label: 'Delete', icon: <Trash2 size={13} />, danger: true, run: onDelete }] : []),
-  ];
+  const runningThreadCount = workSummary ? workSummary.workingCount : quickWorkingCount;
+  const actions: BotMenuAction[] = menuOpen
+    ? [
+        {
+          key: 'edit',
+          label: 'Edit',
+          icon: <SquarePen size={13} />,
+          run: () => onEdit(bot, editProjectPath !== undefined ? editProjectPath : (projectPath ?? null), isSoleProjectBot),
+        },
+        ...(onMakePrimary
+          ? [{ key: 'make-primary', label: 'Make primary', icon: <Crown size={13} />, run: () => void onMakePrimary(bot) }]
+          : []),
+        { key: 'clear', label: 'Clear', icon: <Eraser size={13} />, run: () => void onClear(bot) },
+        ...(onDelete ? [{ key: 'delete', label: 'Delete', icon: <Trash2 size={13} />, danger: true, run: () => void onDelete(bot) }] : []),
+      ]
+    : [];
   return (
     <div>
       <div
         role="button"
         tabIndex={0}
         data-bot-row-id={bot.id}
-        onClick={onClick}
-        onPointerDown={sortable && !menuOpen ? onPointerDown : undefined}
+        onClick={() => onClick(bot.id)}
+        onPointerDown={
+          sortable && !menuOpen && onStartDrag && dragGroupKey
+            ? (event) => onStartDrag(event, bot, dragGroupKey, projectPath ?? null)
+            : undefined
+        }
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
-          if (sortable && onKeyDownReorder) {
-            onKeyDownReorder(event);
+          if (sortable && onReorderKeyDown && dragGroupKey && dragIndex !== undefined && dragGroupLength !== undefined) {
+            onReorderKeyDown(event, bot, dragGroupKey, dragIndex, dragGroupLength);
             if (event.defaultPrevented) return;
           }
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            onClick();
+            onClick(bot.id);
           }
         }}
         title={title}
@@ -421,7 +459,7 @@ export const BotRow: React.FC<{
             title={`${activeThreads.length} active thread${activeThreads.length === 1 ? '' : 's'}`}
             onClick={(event) => {
               event.stopPropagation();
-              onToggleThreads();
+              onToggleThreads(bot.id);
             }}
             className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-500 transition-colors hover:bg-white/[0.08] hover:text-neutral-200 ${
               threadsExpanded ? 'text-neutral-300' : 'opacity-65 group-hover:opacity-100'
@@ -466,4 +504,4 @@ export const BotRow: React.FC<{
       )}
     </div>
   );
-};
+});

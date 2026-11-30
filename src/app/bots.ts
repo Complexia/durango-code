@@ -588,3 +588,132 @@ export const noticeRequestIdFromMessageId = (messageId: string): { kind: 'action
   if (key.startsWith('input:')) return { kind: 'input', id: key.slice('input:'.length) };
   return null;
 };
+
+const sameRequestResolution = (
+  a: DesktopBotRequestResolution | null | undefined,
+  b: DesktopBotRequestResolution | null | undefined
+): boolean =>
+  a === b ||
+  (Boolean(a) &&
+    Boolean(b) &&
+    a!.op === b!.op &&
+    a!.by === b!.by &&
+    a!.byName === b!.byName &&
+    a!.machineName === b!.machineName &&
+    a!.at === b!.at);
+
+/** Lightweight structural equality for bot thread requests (replaces JSON.stringify poll diffing). */
+export const sameBotThreadRequests = (
+  a: readonly import('./botThreadRequests').BotThreadRequest[] | undefined,
+  b: readonly import('./botThreadRequests').BotThreadRequest[] | undefined
+): boolean => {
+  if (a === b) return true;
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const x = listA[i];
+    const y = listB[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.botId !== y.botId ||
+      x.machineId !== y.machineId ||
+      x.machineName !== y.machineName ||
+      x.threadId !== y.threadId ||
+      x.actionThreadId !== y.actionThreadId ||
+      x.subagentTitle !== y.subagentTitle ||
+      x.threadTitle !== y.threadTitle ||
+      x.projectName !== y.projectName ||
+      x.requestId !== y.requestId ||
+      x.kind !== y.kind ||
+      x.text !== y.text ||
+      x.url !== y.url ||
+      x.secretLabel !== y.secretLabel ||
+      x.secretPlaceholder !== y.secretPlaceholder ||
+      x.secretKey !== y.secretKey ||
+      x.requestedAt !== y.requestedAt ||
+      x.status !== y.status ||
+      x.answeredAt !== y.answeredAt ||
+      x.answer !== y.answer ||
+      x.error !== y.error ||
+      x.errorAt !== y.errorAt ||
+      !sameRequestResolution(x.resolved, y.resolved)
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/** Lightweight structural equality for `DesktopBot` snapshots during polling. */
+export const sameDesktopBot = (a: DesktopBot, b: DesktopBot): boolean => {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.emoji !== b.emoji ||
+    a.role !== b.role ||
+    a.projectPrimary !== b.projectPrimary ||
+    a.sortOrder !== b.sortOrder ||
+    a.job !== b.job ||
+    a.model !== b.model ||
+    a.reasoningEffort !== b.reasoningEffort ||
+    a.threadId !== b.threadId ||
+    a.status !== b.status ||
+    a.paused !== b.paused ||
+    a.lastActivityAt !== b.lastActivityAt ||
+    a.lastPreview !== b.lastPreview ||
+    a.unread !== b.unread ||
+    a.needsYou !== b.needsYou ||
+    a.asked !== b.asked ||
+    a.createdAt !== b.createdAt
+  ) {
+    return false;
+  }
+  if (a.project !== b.project) {
+    if (
+      !a.project ||
+      !b.project ||
+      a.project.key !== b.project.key ||
+      a.project.name !== b.project.name ||
+      a.project.repoId !== b.project.repoId
+    ) {
+      return false;
+    }
+  }
+  if (a.replies !== b.replies) {
+    if (a.replies.length !== b.replies.length) return false;
+    for (let i = 0; i < a.replies.length; i += 1) {
+      if (a.replies[i].messageId !== b.replies[i].messageId || a.replies[i].place !== b.replies[i].place) {
+        return false;
+      }
+    }
+  }
+  return sameBotThreadRequests(a.requests, b.requests);
+};
+
+/** Lightweight structural equality for live streaming bot replies during polling. */
+export const sameDesktopBotLiveList = (
+  a: readonly DesktopBotLive[],
+  b: readonly DesktopBotLive[]
+): boolean => {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.messageId !== y.messageId ||
+      x.place !== y.place ||
+      x.content !== y.content ||
+      x.activeTool !== y.activeTool ||
+      x.seq !== y.seq ||
+      x.firstSeq !== y.firstSeq
+    ) {
+      return false;
+    }
+  }
+  return true;
+};

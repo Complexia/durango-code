@@ -34,7 +34,7 @@ import {
 } from 'lucide-react';
 import { useOrionStore } from '../../store';
 import { formatShortTime } from '../time';
-import { MarkdownContent } from '../markdown';
+import { MarkdownContent, StreamingMarkdownContent } from '../markdown';
 import { CopyMessageButton } from '../chat';
 import { handleLightboxImageClick } from '../imageLightbox';
 import { localMediaSrc } from '../attachments';
@@ -77,6 +77,9 @@ import {
   relativeBotTime,
   requestResolutionActor,
   requestResolutionLabel,
+  sameBotThreadRequests,
+  sameDesktopBot,
+  sameDesktopBotLiveList,
   taskReportActions,
   taskReportBody,
   type BotAttachmentFile,
@@ -127,7 +130,7 @@ import {
 } from './botCaches';
 import { BotAvatar } from './BotSidebarItems';
 
-export const BotPane: React.FC<{
+type BotPaneProps = {
   botId: string;
   /** Latest profile fields from the sidebar list so edits show in the header at once. */
   botHint?: Pick<DesktopBot, 'name' | 'emoji' | 'job' | 'projectPrimary'> | null;
@@ -163,7 +166,9 @@ export const BotPane: React.FC<{
   /** What the threads it started wait on the person for (Durango's list). */
   requests?: BotThreadRequest[];
   userActionHandlers?: UserActionHandlers;
-}> = ({
+};
+
+export const BotPane = React.memo(function BotPane({
   botId,
   botHint,
   allBots,
@@ -190,7 +195,7 @@ export const BotPane: React.FC<{
   onRefreshWorkspaces,
   requests,
   userActionHandlers,
-}) => {
+}: BotPaneProps) {
   // `thread.messages`: every message loaded so far (the newest page, older
   // pages scrolled back to, and what polls brought), in seq order; unchanged
   // messages keep their objects so their rows don't redraw (botThreadWindow.ts).
@@ -308,8 +313,9 @@ export const BotPane: React.FC<{
         const resolvedRequests = result.resolvedRequests ?? [];
         const same =
           messages === current.messages &&
-          JSON.stringify([current.bot, current.live, current.resolvedRequests ?? []]) ===
-            JSON.stringify([result.bot, live, resolvedRequests]);
+          sameDesktopBot(current.bot, result.bot) &&
+          sameDesktopBotLiveList(current.live, live) &&
+          sameBotThreadRequests(current.resolvedRequests, resolvedRequests);
         return same
           ? current
           : {
@@ -778,7 +784,7 @@ export const BotPane: React.FC<{
   const starting = !bot.paused && live.length === 0 && (working || pending.some((message) => message.sent));
   const liveRow = (reply: DesktopBotLive) => (
     <AssistantRow key={`live-${reply.messageId}`} bot={bot} projectPath={projectPath}>
-      {reply.content ? <MarkdownContent content={reply.content} refLinks /> : null}
+      {reply.content ? <StreamingMarkdownContent content={reply.content} refLinks /> : null}
       <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-neutral-500">
         <Loader2 size={11} className="animate-spin" />
         {reply.activeTool ? `Using ${reply.activeTool}` : reply.content ? 'Writing…' : 'Thinking…'}
@@ -1029,7 +1035,7 @@ export const BotPane: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 
 /** Reply: quote this message in the composer (next to Copy, on hover). */

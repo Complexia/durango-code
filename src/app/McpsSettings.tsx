@@ -2,12 +2,9 @@ import React from 'react';
 import { ExternalLink, Globe, LogIn, Plus, RefreshCw, Share2, TerminalSquare, Trash2 } from 'lucide-react';
 import { useOrionStore } from '../store';
 import type { AccountConnectorsListResult, OrionMcpEntry, ProviderMcpEntry, ProviderMcpSource, ProviderMcpsListResult } from '../types';
-import { parseKeyValueLines, splitCommandLine, suggestMcpNickname } from './orionMcps';
+import { ORION_MCPS_CHANGED_EVENT, parseKeyValueLines, splitCommandLine, suggestMcpNickname } from './orionMcps';
 import { confirmDialog } from './ConfirmDialog';
 
-// Settings and the composer's @-mention list share the connected-server list;
-// mutations here tell the composer to re-read it.
-export const ORION_MCPS_CHANGED_EVENT = 'orion-mcps-changed';
 const notifyOrionMcpsChanged = () => window.dispatchEvent(new Event(ORION_MCPS_CHANGED_EVENT));
 
 const transportLabel = (transport: string) => {

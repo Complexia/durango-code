@@ -31,6 +31,7 @@ import {
 import {
   BotFaceMini,
   ChangeStatusPill,
+  EnrichedThreadPreview,
   PIPELINE_STAGES,
   ShipChangeButton,
   StarterBadge,
@@ -536,7 +537,7 @@ export const ProjectDeliveryTabs: React.FC<{
                                         : 'text-[var(--text-secondary)]'
                                   }`}
                                 >
-                                  {item.preview}
+                                  <EnrichedThreadPreview item={item} />
                                 </p>
 
                                 {item.change && (
@@ -716,7 +717,7 @@ export const ProjectDeliveryTabs: React.FC<{
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                        <span className="truncate">{item.preview}</span>
+                        <span className="truncate"><EnrichedThreadPreview item={item} /></span>
                         {change.checkedTargets.length > 0 && (
                           <span className="shrink-0 text-[11px] text-emerald-600 dark:text-emerald-300/85">
                             · checks passed ({change.checkedTargets.join(', ')})

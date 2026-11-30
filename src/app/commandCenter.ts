@@ -431,7 +431,7 @@ const plainTextSnippet = (raw: string | null | undefined, max = 160): string | n
   return formatted ?? null;
 };
 
-const liveTranscriptPreview = (transcript: ThreadTranscript | undefined, stage: ThreadPipelineStage): string | null => {
+export const liveTranscriptPreview = (transcript: ThreadTranscript | undefined, stage: ThreadPipelineStage): string | null => {
   if (!transcript?.messages?.length) return null;
   if (stage === 'working') {
     for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {

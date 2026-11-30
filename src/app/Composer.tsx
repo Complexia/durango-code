@@ -196,7 +196,7 @@ export type ComposerProps = {
   onDismissPromptSuggestion: (threadId: string) => void;
 };
 
-export const Composer = ({
+export const Composer = React.memo(function Composer({
   controller,
   threadId,
   agentModels,
@@ -233,7 +233,7 @@ export const Composer = ({
   onThreadDragOver,
   promptSuggestion,
   onDismissPromptSuggestion,
-}: ComposerProps) => {
+}: ComposerProps) {
   const draft = useComposerDraft(controller);
   const chatInput = draft.text;
   const chatAttachments = draft.attachments;
@@ -1649,4 +1649,4 @@ export const Composer = ({
       </div>
     </div>
   );
-};
+});
