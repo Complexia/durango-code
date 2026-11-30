@@ -112,8 +112,13 @@ durango-code projection sync [<prefix>|--all] --json
 Workspaces live in `~/.durango/ws/<repo>/<name>` (`DURANGO_WS_ROOT`), get a
 port block and `.durango/ws.env`, and clone dependencies copy-on-write from the
 base checkout. Changes are built from the working tree relative to its base
-commit, so there is nothing to commit first. `main` is production: finish a
-task with `change create` (an open change) and `land` only when the user asks.
+commit, so there is nothing to commit first. Finish a task with `change create`:
+when `[approval].auto_land` is enabled in `durango.toml`, eligible changes
+auto-land to `main` automatically (don't pass `--no-auto-land` unless the user
+asked to keep changes open); otherwise run `land` when the user asks. Production
+deploys follow each target's `deploy_gate` (`"none"`, `"green"`, or `"manual"`);
+promote manual targets (`deploys promote`) or ship prod hotfixes (`deploys
+hotfix`) only when the user asks.
 `deploys [--watch]` shows each target's live commit and the recent deploys
 from main for repositories that merge on the server (`[train] runner =
 "server"`); `--watch` follows them until nothing runs or waits.

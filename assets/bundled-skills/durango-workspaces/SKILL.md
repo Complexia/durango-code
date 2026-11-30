@@ -1,6 +1,6 @@
 ---
 name: durango-workspaces
-description: Work safely in a repository that has a durango.toml at its root (Durango Source), where several agents work at once. Use before you edit files, install dependencies, run dev servers or tests that write, or commit in such a repository; when you finish a coding task there (open a change for review); when the user asks to land, ship or deploy a change; or to pick up an existing open change. Not needed to answer questions, read code, or look things up.
+description: Work safely in a repository that has a durango.toml at its root (Durango Source), where several agents work at once. Use before you edit files, install dependencies, run dev servers or tests that write, or commit in such a repository; when you finish a coding task there (open/auto-land a change); when the user asks to land, promote, or deploy a change; or to pick up an existing open change. Not needed to answer questions, read code, or look things up.
 ---
 
 # Durango workspaces
@@ -61,10 +61,9 @@ cd "$(durango-code ws path fix-sidebar-dots)"
   `durango-code env files pull` restores the repository's local env files
   (`.env.local`, `.dev.vars`) from the vault if they are missing.
 
-## Finish: open a change, don't land it
+## Finish: open a change (and respect `auto_land`)
 
-An open change is like an open pull request: the user reviews it and you amend
-it as often as needed.
+Finish a coding task by opening a change with `durango-code change create`:
 
 ```bash
 durango-code change create --title "Fix sidebar dots" --description-file /tmp/fix-sidebar-dots.md
@@ -74,6 +73,20 @@ durango-code change amend --description-file /tmp/fix-sidebar-dots.md   # rewrit
 
 - `change create` runs the repository's fast checks for the targets you touched
   and refuses without a description.
+- **Respect `[approval].auto_land` in `durango.toml`:**
+  - When a repository enables `auto_land` (`"non_deploying"`, `"normal"`, or
+    `"all"`), `change create` automatically lands eligible changes to `main`.
+    Do **not** pass `--no-auto-land` or tell subagents `"Do NOT land"` unless
+    the user explicitly asked to keep changes open for review.
+  - If you need an internal review/fix loop (e.g. a code-review subagent)
+    before merging, either run the review before `change create`, or pass
+    `--no-auto-land` during the review/fix pass and let the change land once
+    the fixes are applied — don't leave reviewed changes parked open unless the
+    user asked.
+  - Sensitive changes wait for a passed `review` check (or user approval), and
+    one-way-door changes always stay open for explicit user approval.
+  - When `auto_land` is `"off"` (or unset), opening the change ends the task —
+    don't run `durango-code land` unless the user asks.
 - Write the description like a pull request's, in Markdown: what changes and
   why (the ask, or the bug and its cause), how it works (approach, key files),
   how you verified it (tests, typecheck, what you saw running it), and anything
@@ -91,23 +104,29 @@ durango-code change amend --description-file /tmp/fix-sidebar-dots.md   # rewrit
 - Large tasks can land as a stack of small changes: `durango-code commit -m "…"`
   makes a local commit backed up on the server as a draft, `durango-code sl`
   shows the stack, and `change create --stack` opens one change per commit.
-- Report the change URL exactly as the CLI prints it. Opening the change ends
-  the task: don't land, deploy, or touch production unless the user asks.
+- Report the change URL exactly as the CLI prints it (and whether it merged or
+  remains open awaiting approval/review).
 
-## Land only when the user says so
+## Landing and production deploys
 
-"Land it", "ship it", "finish this and land it": then run `durango-code land`
-for what they asked.
+When a change stayed open (e.g. `auto_land = "off"`, sensitive/one-way-door, or
+held for review) and the user says "land it" / "ship it", run `durango-code land`
+for what they asked:
 
 - `land` waits until the change is merged (exit 0) or sent back to open (exit 1,
   with the reason). Exit 3 is a conflict: the workspace was rebased onto the new
-  `main`; resolve the listed files and run `land` again.
-- Landing then deploys the affected targets in the background;
-  `durango-code deploys --watch` follows them and exits once nothing is
-  deploying. Deploys can take many minutes (container images upload from this
-  machine), so run `deploys --watch` (or the `deploys retry` you are waiting on)
-  as a background command and wait for it to exit; never wait in the foreground
-  or poll a deploy log in a foreground loop. Report the outcome.
+  `main`; resolve the listed files and run `land` again (or pass `--auto-rebase`).
+- **Production deploys follow each target's `deploy_gate` in `durango.toml`:**
+  - `"none"`: landing deploys affected targets in the background.
+  - `"green"`: post-merge `verify` advances `last_green`, which then deploys
+    automatically.
+  - `"manual"`: landing merges and verifies in the background, while production
+    waits until the user asks to promote (`durango-code deploys promote`) or
+    ship a prod hotfix (`durango-code deploys hotfix`). Never promote, hotfix,
+    or trigger manual releases unless the user asks.
+  - `durango-code deploys --changes` shows landed changes ahead of live prod;
+    `durango-code deploys --watch` follows active deploys in the background
+    (never poll a deploy log in a foreground loop).
 - In a Durango Build app (cloned with `durango-code build clone`), landing
   publishes the app: Durango Source merges the change and deploys the app
   itself, and `land` waits for that deploy and prints the live URL, or the
