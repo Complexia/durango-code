@@ -3,6 +3,7 @@ import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDas
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 import { isSubagentReportActivity } from '../subagent-reports.js';
 import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
+import { PaneErrorBoundary } from './PaneErrorBoundary';
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
   if (!startedAt) return '';
@@ -369,10 +370,12 @@ export const FloatingTasksCard: React.FC<{
             type="button"
             onClick={onToggleCollapsed}
             title={collapsed ? 'Expand tasks' : 'Collapse tasks'}
+            aria-label={collapsed ? 'Expand tasks' : 'Collapse tasks'}
+            aria-expanded={!collapsed}
           >
             <ChevronDown size={13} />
           </button>
-          <button type="button" onClick={onDismiss} title="Hide tasks card">
+          <button type="button" onClick={onDismiss} title="Hide tasks card" aria-label="Hide tasks card">
             <X size={13} />
           </button>
         </span>
@@ -811,13 +814,15 @@ const AgentActivityRow: React.FC<{
 
   if (activity.mcpApp) {
     return (
-      <McpAppVisual
-        mcpApp={activity.mcpApp}
-        rawInput={activity.input}
-        rawOutput={activity.output}
-        status={status}
-        onSendMessage={onSendMcpAppMessage}
-      />
+      <PaneErrorBoundary name="MCP App" resetKey={activity.id} compact>
+        <McpAppVisual
+          mcpApp={activity.mcpApp}
+          rawInput={activity.input}
+          rawOutput={activity.output}
+          status={status}
+          onSendMessage={onSendMcpAppMessage}
+        />
+      </PaneErrorBoundary>
     );
   }
 

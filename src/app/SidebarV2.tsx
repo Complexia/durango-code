@@ -9,6 +9,7 @@ import {
   CircleCheck,
   CircleDashed,
   Clock,
+  Columns2,
   MessageCircleQuestion,
   MonitorSmartphone,
   Ellipsis,
@@ -20,6 +21,7 @@ import {
   Search,
   SquarePen,
   Trash2,
+  X,
 } from 'lucide-react';
 import { findProjectById, isNoProjectId, NO_PROJECT_NAME, type Project, type Thread } from '../store';
 import { agentProviders } from '../agentCatalog';
@@ -30,7 +32,16 @@ import { SidebarSearchPanel, warmSearchIndex } from './threadSearch';
 import { formatShortTime, getThreadActivityTime } from './time';
 import { useSidebarResize } from './useSidebarResize';
 import { THREAD_DRAG_MIME } from './SavedViewsSection';
-import { formatWorkedDuration, threadSidebarTone, threadWorkedMs, type SidebarV2Lists, type SidebarV2View, type SidebarV2ViewsSettings } from './threadLists';
+import {
+  countSidebarThreadsStatus,
+  filterSidebarThreads,
+  formatWorkedDuration,
+  threadSidebarTone,
+  threadWorkedMs,
+  type SidebarV2Lists,
+  type SidebarV2View,
+  type SidebarV2ViewsSettings,
+} from './threadLists';
 import ThemeSlot from './themes/ThemeSlot';
 import { AGENTS_SIDEBAR_STORAGE_KEY, SidebarModeHeader } from './SidebarModeHeader';
 import { confirmDeleteThreadDialog } from './deleteThreadDialog';
@@ -71,6 +82,7 @@ const VIEW_MENU_HINTS: Partial<Record<SidebarV2View, string>> = {
 /** Row actions. App passes one stable object so memoized rows skip re-renders. */
 export type SidebarV2Actions = {
   selectThread: (id: string | null) => void;
+  openThreadInSplit: (id: string) => void;
   setActiveTab: (tab: 'agents' | 'code') => void;
   updateThread: (id: string, updates: Partial<Thread>) => void;
   branchThread: (sourceThreadId: string) => Promise<string | null>;
@@ -153,26 +165,50 @@ const ViewsMenu: React.FC<{
   views: SidebarV2ViewsSettings;
   counts: Record<SidebarV2View, number>;
   setViewVisible: (view: SidebarV2View, visible: boolean) => void;
-}> = ({ views, counts, setViewVisible }) => {
+  attentionOnly: boolean;
+  onToggleAttentionOnly: () => void;
+  attentionCount: number;
+  projects: Project[];
+  projectFilterId: string | null;
+  onSelectProjectFilter: (projectId: string | null) => void;
+}> = ({
+  views,
+  counts,
+  setViewVisible,
+  attentionOnly,
+  onToggleAttentionOnly,
+  attentionCount,
+  projects,
+  projectFilterId,
+  onSelectProjectFilter,
+}) => {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, ref, close);
+  const hasFilter = attentionOnly || projectFilterId !== null;
   return (
     <div className="relative" ref={ref}>
       <HeaderIconButton
-        label="Show threads"
-        active={open}
+        label={hasFilter ? 'Show & filter threads (filtered)' : 'Show & filter threads'}
+        active={open || hasFilter}
         aria-haspopup="menu"
         aria-expanded={open}
+        className="relative"
         onClick={() => setOpen((value) => !value)}
       >
         <History size={15} />
+        {hasFilter && (
+          <span
+            className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+            aria-hidden
+          />
+        )}
       </HeaderIconButton>
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-[calc(100%+6px)] z-50 w-[200px] animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
+          className="absolute right-0 top-[calc(100%+6px)] z-50 max-h-[min(70vh,420px)] w-[224px] overflow-y-auto animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
         >
           <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium text-neutral-500">Show in sidebar</div>
           {TOGGLEABLE_VIEWS.map((view) => (
@@ -197,6 +233,68 @@ const ViewsMenu: React.FC<{
               <span className="text-[12px] tabular-nums text-neutral-500">{counts[view]}</span>
             </button>
           ))}
+
+          <div className="my-1 border-t border-white/[0.08]" role="separator" />
+          <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium text-neutral-500">Filter</div>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={attentionOnly}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-neutral-200 transition-colors duration-75 hover:bg-white/[0.07]"
+            onClick={onToggleAttentionOnly}
+          >
+            <span
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors duration-100 ${
+                attentionOnly ? 'border-amber-400 bg-amber-400 text-neutral-950' : 'border-white/20'
+              }`}
+            >
+              {attentionOnly && <Check size={11} strokeWidth={3} />}
+            </span>
+            <span className="flex flex-1 items-center gap-1.5">
+              <span>Needs attention</span>
+              {attentionCount > 0 && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden />}
+            </span>
+            <span className="text-[12px] tabular-nums text-neutral-500">{attentionCount}</span>
+          </button>
+
+          {projects.length > 0 && (
+            <>
+              <div className="my-1 border-t border-white/[0.08]" role="separator" />
+              <div className="px-2.5 pb-1 pt-1 text-[11px] font-medium text-neutral-500">Project</div>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={projectFilterId === null}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-neutral-200 transition-colors duration-75 hover:bg-white/[0.07]"
+                onClick={() => onSelectProjectFilter(null)}
+              >
+                <span className="flex-1 truncate">All projects</span>
+                {projectFilterId === null && <Check size={13} className="shrink-0 text-[var(--accent)]" />}
+              </button>
+              {projects.map((project) => {
+                const active = projectFilterId === project.id;
+                const noProj = isNoProjectId(project.id);
+                return (
+                  <button
+                    key={project.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-neutral-200 transition-colors duration-75 hover:bg-white/[0.07]"
+                    onClick={() => onSelectProjectFilter(active ? null : project.id)}
+                  >
+                    {noProj ? (
+                      <span className="h-[14px] w-[14px] shrink-0 rounded-[4px] border border-dashed border-neutral-500" aria-hidden />
+                    ) : (
+                      <ProjectBadge project={project} size={14} />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">{noProj ? NO_PROJECT_NAME : project.name}</span>
+                    {active && <Check size={13} className="shrink-0 text-[var(--accent)]" />}
+                  </button>
+                );
+              })}
+            </>
+          )}
         </div>
       )}
     </div>
@@ -211,25 +309,92 @@ type RowMenuAction = {
   run: () => void;
 };
 
-const ThreadRowMenu: React.FC<{ actions: RowMenuAction[]; label: string; onOpenChange: (open: boolean) => void }> = ({
-  actions,
-  label,
-  onOpenChange,
-}) => {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const setMenuOpen = useCallback(
-    (value: boolean) => {
-      setOpen(value);
-      onOpenChange(value);
-    },
-    [onOpenChange]
-  );
-  const close = useCallback(() => setMenuOpen(false), [setMenuOpen]);
-  useDismiss(open, ref, close);
+const ROW_MENU_WIDTH = 186;
+const ROW_MENU_MARGIN = 8;
+
+const ThreadRowMenu: React.FC<{
+  actions: RowMenuAction[];
+  label: string;
+  open: boolean;
+  contextPoint: { x: number; y: number } | null;
+  onOpenChange: (open: boolean) => void;
+}> = ({ actions, label, open, contextPoint, onOpenChange }) => {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      close();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null;
+      if (menuRef.current && target && menuRef.current.contains(target)) return;
+      close();
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [close, open]);
+
+  // Portal to body and measure so menus near the bottom of .sidebar-content
+  // flip upward instead of clipping.
+  useLayoutEffect(() => {
+    if (!open) {
+      setPosition(null);
+      return;
+    }
+    const menu = menuRef.current;
+    const width = menu?.offsetWidth || ROW_MENU_WIDTH;
+    const height = menu?.offsetHeight || actions.length * 32 + 10;
+    const maxLeft = Math.max(ROW_MENU_MARGIN, window.innerWidth - width - ROW_MENU_MARGIN);
+    const maxTop = Math.max(ROW_MENU_MARGIN, window.innerHeight - height - ROW_MENU_MARGIN);
+
+    if (contextPoint) {
+      const preferBelow = contextPoint.y + height + ROW_MENU_MARGIN <= window.innerHeight;
+      const top = preferBelow
+        ? contextPoint.y
+        : Math.max(ROW_MENU_MARGIN, Math.min(contextPoint.y - height, maxTop));
+      const preferRight = contextPoint.x + width + ROW_MENU_MARGIN <= window.innerWidth;
+      const left = preferRight
+        ? contextPoint.x
+        : Math.max(ROW_MENU_MARGIN, Math.min(contextPoint.x - width, maxLeft));
+      setPosition({ left, top });
+      return;
+    }
+
+    const anchor = triggerRef.current?.getBoundingClientRect();
+    if (!anchor) return;
+    const gap = 4;
+    const overflowsBottom = anchor.bottom + gap + height > window.innerHeight - ROW_MENU_MARGIN;
+    const fitsAbove = anchor.top - gap - height >= ROW_MENU_MARGIN;
+    const top =
+      overflowsBottom && fitsAbove
+        ? anchor.top - gap - height
+        : Math.max(ROW_MENU_MARGIN, Math.min(anchor.bottom + gap, maxTop));
+    const left = Math.max(ROW_MENU_MARGIN, Math.min(anchor.right - width, maxLeft));
+    setPosition({ left, top });
+  }, [actions.length, contextPoint, open]);
+
   return (
-    <div className="relative" ref={ref}>
+    <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
         title="Thread options"
         aria-label={`Options for ${label}`}
@@ -238,36 +403,40 @@ const ThreadRowMenu: React.FC<{ actions: RowMenuAction[]; label: string; onOpenC
         className="inline-flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:bg-white/[0.08] hover:text-neutral-100"
         onClick={(event) => {
           event.stopPropagation();
-          setMenuOpen(!open);
+          onOpenChange(!open);
         }}
       >
         <Ellipsis size={14} />
       </button>
-      {open && (
-        <div
-          role="menu"
-          className="absolute right-0 top-[calc(100%+4px)] z-50 w-[180px] animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
-        >
-          {actions.map((action) => (
-            <button
-              key={action.key}
-              type="button"
-              role="menuitem"
-              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-75 hover:bg-white/[0.07] ${
-                action.danger ? 'text-red-300 hover:bg-red-500/10' : 'text-neutral-200'
-              }`}
-              onClick={(event) => {
-                event.stopPropagation();
-                setMenuOpen(false);
-                action.run();
-              }}
-            >
-              <span className="flex w-3.5 justify-center text-neutral-400">{action.icon}</span>
-              {action.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={position ?? { left: -9999, top: -9999, visibility: 'hidden' }}
+            className="fixed z-[1060] w-[186px] animate-[sidebar-menu-in_120ms_cubic-bezier(0.22,1,0.36,1)] rounded-xl border border-white/10 bg-[rgb(24_24_27_/_0.98)] p-1 shadow-[0_16px_48px_rgb(0_0_0_/_0.5)] backdrop-blur-md"
+          >
+            {actions.map((action) => (
+              <button
+                key={action.key}
+                type="button"
+                role="menuitem"
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors duration-75 hover:bg-white/[0.07] ${
+                  action.danger ? 'text-red-300 hover:bg-red-500/10' : 'text-neutral-200'
+                }`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenChange(false);
+                  action.run();
+                }}
+              >
+                <span className="flex w-3.5 justify-center text-neutral-400">{action.icon}</span>
+                {action.label}
+              </button>
+            ))}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
@@ -408,7 +577,12 @@ export const ThreadRow = React.memo(function ThreadRow({
   hoverAtPointer = false,
 }: ThreadRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuContextPoint, setMenuContextPoint] = useState<{ x: number; y: number } | null>(null);
   const [hoverAnchor, setHoverAnchor] = useState<DOMRect | null>(null);
+  const handleMenuOpenChange = useCallback((open: boolean) => {
+    setMenuOpen(open);
+    if (!open) setMenuContextPoint(null);
+  }, []);
   const rowRef = useRef<HTMLDivElement>(null);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
   // The card's anchor: the row, or a point just off the pointer.
@@ -425,8 +599,9 @@ export const ThreadRow = React.memo(function ThreadRow({
   useEffect(() => clearHoverTimer, []);
 
   const tone = threadSidebarTone(thread, needsAttention);
-  // A running thread keeps its Working label on hover and focus, and can't be
-  // settled until its run ends (snoozing it is fine: it wakes when it ends).
+  // Running threads can't be settled until their run ends (snoozing is fine:
+  // it wakes when the run ends). Their status label swaps cleanly with hover
+  // quick actions so narrow sidebars never collide.
   const running = thread.status === 'running';
   // As in T3: the row's number is how long the thread's agents have worked.
   const workedMs = useMemo(() => threadWorkedMs(thread), [thread]);
@@ -441,6 +616,17 @@ export const ThreadRow = React.memo(function ThreadRow({
   const projectName = isNoProject ? (thread.remote?.projectName ?? NO_PROJECT_NAME) : project.name;
 
   const menuActions: (RowMenuAction | null)[] = [
+    !inSplit && !selected
+      ? {
+          key: 'open-in-split',
+          label: 'Open in split',
+          icon: <Columns2 size={13} />,
+          run: () => {
+            model.openThreadInSplit(thread.id);
+            model.setActiveTab('agents');
+          },
+        }
+      : null,
     { key: 'rename', label: 'Rename', icon: <SquarePen size={13} />, run: () => onStartRename(thread.id) },
     { key: 'branch', label: 'Branch', icon: <GitBranch size={13} />, run: () => model.branchThread(thread.id) },
     thread.pinnedAt
@@ -566,16 +752,33 @@ export const ThreadRow = React.memo(function ThreadRow({
         clearHoverTimer();
         setHoverAnchor(null);
       }}
-      onClick={() => {
+      onClick={(event) => {
         if (renaming) return;
-        model.selectThread(thread.id);
+        if (event.metaKey || event.ctrlKey) {
+          model.openThreadInSplit(thread.id);
+        } else {
+          model.selectThread(thread.id);
+        }
         model.setActiveTab('agents');
+      }}
+      onContextMenu={(event) => {
+        if (renaming) return;
+        event.preventDefault();
+        event.stopPropagation();
+        clearHoverTimer();
+        setHoverAnchor(null);
+        setMenuContextPoint({ x: event.clientX, y: event.clientY });
+        setMenuOpen(true);
       }}
       onKeyDown={(event) => {
         if (renaming || event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
-          model.selectThread(thread.id);
+          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+            model.openThreadInSplit(thread.id);
+          } else {
+            model.selectThread(thread.id);
+          }
           model.setActiveTab('agents');
         }
       }}
@@ -596,7 +799,7 @@ export const ThreadRow = React.memo(function ThreadRow({
         <span className="min-w-0 flex-1 truncate text-[12px] text-neutral-500">{projectName}</span>
         <span
           className={`flex shrink-0 items-center gap-1 ${
-            running ? '' : menuOpen ? 'hidden' : 'group-hover:hidden group-focus-within:hidden'
+            menuOpen ? 'hidden' : 'group-hover:hidden group-focus-within:hidden'
           }`}
         >
           {thread.pinnedAt && view !== 'pinned' && <Pin size={11} className="text-neutral-500" aria-label="Pinned" />}
@@ -615,7 +818,13 @@ export const ThreadRow = React.memo(function ThreadRow({
           onClick={(event) => event.stopPropagation()}
         >
           {quickActions}
-          <ThreadRowMenu actions={actions} label={thread.title} onOpenChange={setMenuOpen} />
+          <ThreadRowMenu
+            actions={actions}
+            label={thread.title}
+            open={menuOpen}
+            contextPoint={menuContextPoint}
+            onOpenChange={handleMenuOpenChange}
+          />
         </span>
       </div>
       <div className="mt-[3px] flex min-w-0 items-center gap-1.5">
@@ -821,7 +1030,7 @@ const ThreadStatusLabel: React.FC<{ thread: Thread; tone: ReturnType<typeof thre
 };
 
 export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
-  const { selectThread, setActiveTab } = model.actions;
+  const { selectThread, openThreadInSplit, setActiveTab } = model.actions;
   const {
     actions,
     projects,
@@ -847,6 +1056,8 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     label: 'Agents sidebar',
   });
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  const [projectFilterId, setProjectFilterId] = useState<string | null>(null);
   const [limits, setLimits] = useState<Record<SidebarV2View, number>>({
     pinned: PAGE_SIZE,
     working: PAGE_SIZE,
@@ -863,12 +1074,38 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     snoozed: threadsByView.snoozed.length,
     settled: threadsByView.settled.length,
   };
+  const threadStatusCounts = useMemo(
+    () => countSidebarThreadsStatus(threadsByView, attentionThreadIds),
+    [attentionThreadIds, threadsByView]
+  );
   // Search labels No project threads too.
   const searchProjects = useMemo(() => (noProject ? [...projects, noProject] : projects), [noProject, projects]);
+  const effectiveProjectFilterId =
+    projectFilterId && searchProjects.some((project) => project.id === projectFilterId) ? projectFilterId : null;
+  const activeFilterProject = effectiveProjectFilterId
+    ? searchProjects.find((project) => project.id === effectiveProjectFilterId) ?? null
+    : null;
+  const hasFilter = attentionOnly || effectiveProjectFilterId !== null;
+  const filteredThreadsByView = useMemo<SidebarV2Lists>(() => {
+    if (!hasFilter) return threadsByView;
+    const filter = { attentionOnly, projectId: effectiveProjectFilterId };
+    return {
+      pinned: filterSidebarThreads(threadsByView.pinned, filter, attentionThreadIds),
+      working: filterSidebarThreads(threadsByView.working, filter, attentionThreadIds),
+      recent: filterSidebarThreads(threadsByView.recent, filter, attentionThreadIds),
+      snoozed: filterSidebarThreads(threadsByView.snoozed, filter, attentionThreadIds),
+      settled: filterSidebarThreads(threadsByView.settled, filter, attentionThreadIds),
+    };
+  }, [attentionOnly, attentionThreadIds, effectiveProjectFilterId, hasFilter, threadsByView]);
+
   // Recent always shows. An empty Pinned group is hidden; Working, Snoozed and Settled were
   // turned on deliberately, so they say they're empty instead.
   const shownViews = VIEW_ORDER.filter((view) =>
-    view === 'recent' ? true : view === 'pinned' ? views.pinned && threadsByView.pinned.length > 0 : views[view]
+    view === 'recent'
+      ? true
+      : view === 'pinned'
+        ? views.pinned && filteredThreadsByView.pinned.length > 0
+        : views[view]
   );
   const projectLookup = { projects, noProject };
 
@@ -879,6 +1116,14 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
       setThreadSearchOpen(false);
     },
     [selectThread, setActiveTab, setThreadSearchOpen]
+  );
+  const handleSearchOpenThreadInSplit = useCallback(
+    (threadId: string) => {
+      openThreadInSplit(threadId);
+      setActiveTab('agents');
+      setThreadSearchOpen(false);
+    },
+    [openThreadInSplit, setActiveTab, setThreadSearchOpen]
   );
   const handleSearchSelectProject = useCallback(
     (projectId: string) => {
@@ -891,7 +1136,10 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
 
   return (
     <div className="sidebar agents-sidebar" ref={sidebarRef}>
-      <SidebarModeHeader />
+      <SidebarModeHeader
+        attentionThreadCount={threadStatusCounts.attentionCount}
+        runningThreadCount={threadStatusCounts.runningCount}
+      />
       {/* The header row anchors the search results. */}
       <div className="sidebar-top-row relative flex items-center gap-1 px-2.5 pb-2 pt-1" ref={threadSearchRef}>
         <button
@@ -914,6 +1162,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
             <SidebarSearchPanel
               projects={searchProjects}
               onSelectThread={handleSearchSelectThread}
+              onOpenThreadInSplit={handleSearchOpenThreadInSplit}
               onSelectProject={handleSearchSelectProject}
             />
           </SearchPopover>
@@ -936,14 +1185,53 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
         >
           <FolderPlus size={15} />
         </HeaderIconButton>
-        <ViewsMenu views={views} counts={counts} setViewVisible={setViewVisible} />
+        <ViewsMenu
+          views={views}
+          counts={counts}
+          setViewVisible={setViewVisible}
+          attentionOnly={attentionOnly}
+          onToggleAttentionOnly={() => setAttentionOnly((value) => !value)}
+          attentionCount={threadStatusCounts.attentionCount}
+          projects={searchProjects}
+          projectFilterId={effectiveProjectFilterId}
+          onSelectProjectFilter={setProjectFilterId}
+        />
         <ThemeSlot name="sidebar-top" />
       </div>
+
+      {hasFilter && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2" role="region" aria-label="Active thread filters">
+          {attentionOnly && (
+            <button
+              type="button"
+              onClick={() => setAttentionOnly(false)}
+              className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/20"
+              aria-label="Clear Needs attention filter"
+            >
+              <span>Needs attention</span>
+              <X size={11} aria-hidden />
+            </button>
+          )}
+          {activeFilterProject && (
+            <button
+              type="button"
+              onClick={() => setProjectFilterId(null)}
+              className="inline-flex max-w-full items-center gap-1 rounded-full border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-neutral-200 hover:bg-white/[0.12]"
+              aria-label={`Clear project filter: ${isNoProjectId(activeFilterProject.id) ? NO_PROJECT_NAME : activeFilterProject.name}`}
+            >
+              <span className="truncate">
+                {isNoProjectId(activeFilterProject.id) ? NO_PROJECT_NAME : activeFilterProject.name}
+              </span>
+              <X size={11} className="shrink-0" aria-hidden />
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="sidebar-content agents-sidebar-content !pt-0">
         {extraSections}
         {shownViews.map((view) => {
-          const threads = threadsByView[view];
+          const threads = filteredThreadsByView[view];
           const limit = limits[view];
           const showHeader = shownViews.length > 1 || view !== 'recent';
           return (
@@ -956,7 +1244,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
               )}
               {threads.length === 0 ? (
                 <div className="px-4 py-1.5 text-[12.5px] text-neutral-600">
-                  {VIEW_EMPTY_LABELS[view]}
+                  {hasFilter ? 'No matching threads' : VIEW_EMPTY_LABELS[view]}
                 </div>
               ) : (
                 <div className="flex flex-col gap-px">

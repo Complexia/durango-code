@@ -16,6 +16,8 @@ Object.assign(globalThis, {
 const { useOrionStore, defaultSidebarV2Settings, sidebarTabFromPersisted } = await import('../src/store');
 const {
   compareSidebarV2Recent,
+  countSidebarThreadsStatus,
+  filterSidebarThreads,
   formatWorkedDuration,
   mergeAttentionSince,
   pendingUserActions,
@@ -26,6 +28,7 @@ const {
   threadsAwaitingUserAction,
   workStartedAt,
 } = await import('../src/app/threadLists');
+const { adjustSplitRatios } = await import('../src/app/ThreadPane');
 const { projectMonogram } = await import('../src/app/ProjectBadge');
 const {
   SIDEBAR_MAX_WIDTH,
@@ -381,5 +384,59 @@ assert.equal(
   380,
   'the Code explorer must leave a usable editor area in a narrow window'
 );
+
+// Sidebar filtering (Needs attention + Project filter) & symmetric status badge counts.
+{
+  const p1 = 'proj-alpha';
+  const p2 = 'proj-beta';
+  const tAttention = make('t-att', { projectId: p1, pinnedAt: '2026-10-28T01:00:00.000Z' });
+  const tRunning = make('t-run', { projectId: p2, status: 'running' });
+  const tFailed = make('t-err', { projectId: p2, status: 'error', finishedUnseenAt: '2026-10-28T02:00:00.000Z' });
+  const tIdle = make('t-idle', { projectId: p1 });
+  const attMap = new Map<string, number>([['t-att', 100]]);
+  const all = [tAttention, tRunning, tFailed, tIdle];
+
+  assert.deepEqual(
+    filterSidebarThreads(all, { attentionOnly: true }, attMap).map((t) => t.id),
+    ['t-att', 't-err'],
+    'Needs attention filter includes pending-input and unseen failed threads'
+  );
+  assert.deepEqual(
+    filterSidebarThreads(all, { projectId: p2 }, attMap).map((t) => t.id),
+    ['t-run', 't-err'],
+    'Project filter scopes threads to the chosen project'
+  );
+  assert.deepEqual(
+    filterSidebarThreads(all, { attentionOnly: true, projectId: p2 }, attMap).map((t) => t.id),
+    ['t-err'],
+    'Combined Needs attention + Project filter intersects both criteria'
+  );
+
+  const lists = sidebarV2ThreadLists(all, () => false, compareSidebarV2Recent(attMap));
+  const statusCounts = countSidebarThreadsStatus(lists, attMap);
+  assert.equal(statusCounts.attentionCount, 2, 'pinned + recent attention thread is deduplicated');
+  assert.equal(statusCounts.runningCount, 1, 'running count matches active working threads');
+}
+
+// Maximize split pane collapses multi-pane split down to the chosen thread.
+{
+  const splitA = store().createThread(projectId, 'Split A');
+  const splitB = store().createThread(projectId, 'Split B', { select: false });
+  store().openThreadInSplit(splitB);
+  assert.deepEqual(store().paneThreadIds, [splitA, splitB]);
+  store().maximizeThreadPane(splitB);
+  assert.deepEqual(store().paneThreadIds, [splitB]);
+  assert.equal(store().selectedThreadId, splitB);
+}
+
+// Split pane drag-resize ratio clamping preserves pair sum and respects minRatio.
+{
+  const moved = adjustSplitRatios([0.5, 0.5], 0, 0.15);
+  assert.ok(Math.abs(moved[0] - 0.65) < 1e-9);
+  assert.ok(Math.abs(moved[1] - 0.35) < 1e-9);
+  const clamped = adjustSplitRatios([0.5, 0.5], 0, 0.9, 0.18);
+  assert.ok(Math.abs(clamped[0] - 0.82) < 1e-9);
+  assert.ok(Math.abs(clamped[1] - 0.18) < 1e-9);
+}
 
 console.log('sidebar v2 tests passed');

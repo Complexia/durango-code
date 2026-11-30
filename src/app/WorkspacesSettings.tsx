@@ -1,7 +1,5 @@
 import React from 'react';
 import {
-  Check,
-  ChevronDown,
   Database,
   FileDiff,
   FolderOpen,
@@ -28,6 +26,7 @@ import type {
 import { confirmDialog } from './ConfirmDialog';
 import { normalizeWorkspacePath, threadDurangoWorkspaces } from './durangoWorkspace';
 import { pendingTurns } from './pendingTurns';
+import { SelectMenu } from './SelectMenu';
 
 const STALE_THRESHOLD_MS = 3 * 24 * 60 * 60 * 1000;
 
@@ -131,8 +130,6 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
   const [hydratingSizes, setHydratingSizes] = React.useState(false);
   const [listError, setListError] = React.useState<string | null>(null);
   const [repoFilter, setRepoFilter] = React.useState<string>('all');
-  const [repoDropdownOpen, setRepoDropdownOpen] = React.useState(false);
-  const repoDropdownRef = React.useRef<HTMLDivElement | null>(null);
   const [searchQuery, setSearchQuery] = React.useState<string>('');
   const [busyWorkspaceAction, setBusyWorkspaceAction] = React.useState<
     Record<string, 'server' | 'sync' | 'remove'>
@@ -290,24 +287,6 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
     setCli(status ?? null);
     await Promise.all([refreshActiveWorkspaces(), refreshDebris(), refreshCaches()]);
   }, [refreshActiveWorkspaces, refreshDebris, refreshCaches]);
-
-  React.useEffect(() => {
-    if (!repoDropdownOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (repoDropdownRef.current && !repoDropdownRef.current.contains(event.target as Node)) {
-        setRepoDropdownOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setRepoDropdownOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [repoDropdownOpen]);
 
   React.useEffect(() => {
     void refresh();
@@ -895,61 +874,17 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
               />
             </div>
             {repoNames.length > 1 && (
-              <div ref={repoDropdownRef} className="relative">
-                <button
-                  type="button"
-                  aria-haspopup="listbox"
-                  aria-expanded={repoDropdownOpen}
-                  aria-label="Filter workspaces by repository"
-                  onClick={() => setRepoDropdownOpen((open) => !open)}
-                  className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  <span>
-                    {repoFilter === 'all' ? `All repos (${activeWorkspaces.length})` : repoFilter}
-                  </span>
-                  <ChevronDown
-                    size={13}
-                    className={`text-[var(--text-muted)] transition-transform ${repoDropdownOpen ? 'rotate-180' : ''}`}
-                  />
-                </button>
-                {repoDropdownOpen && (
-                  <div
-                    role="listbox"
-                    aria-label="Filter workspaces by repository"
-                    className="absolute right-0 z-30 mt-1 min-w-[180px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated,var(--bg-secondary))] p-1 shadow-lg"
-                  >
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={repoFilter === 'all'}
-                      onClick={() => {
-                        setRepoFilter('all');
-                        setRepoDropdownOpen(false);
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <span>All repos ({activeWorkspaces.length})</span>
-                      {repoFilter === 'all' && <Check size={13} className="text-[var(--accent)]" />}
-                    </button>
-                    {repoNames.map((repoName) => (
-                      <button
-                        key={repoName}
-                        type="button"
-                        role="option"
-                        aria-selected={repoFilter === repoName}
-                        onClick={() => {
-                          setRepoFilter(repoName);
-                          setRepoDropdownOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="truncate">{repoName}</span>
-                        {repoFilter === repoName && <Check size={13} className="text-[var(--accent)]" />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <SelectMenu
+                compact
+                align="right"
+                label="Filter workspaces by repository"
+                value={repoFilter}
+                options={[
+                  { value: 'all', label: `All repos (${activeWorkspaces.length})` },
+                  ...repoNames.map((repoName) => ({ value: repoName, label: repoName })),
+                ]}
+                onChange={setRepoFilter}
+              />
             )}
           </div>
         )}

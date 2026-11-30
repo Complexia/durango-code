@@ -1,8 +1,45 @@
-import React from 'react';
-import { X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Maximize2, MessageCircleQuestion, X } from 'lucide-react';
 import type { Project, Thread } from '../store';
 import { ProjectIcon } from './ProjectIcon';
 import ThemeSlot from './themes/ThemeSlot';
+
+const SPLIT_GAP_PX = 8;
+const SPLIT_PADDING_PX = 8;
+const MIN_SPLIT_RATIO = 0.18;
+
+/**
+ * Pure helper for dragging divider `index` between `ratios[index]` and
+ * `ratios[index + 1]`, preserving their combined share while keeping both
+ * panes at or above `minRatio`.
+ */
+export const adjustSplitRatios = (
+  ratios: readonly number[],
+  index: number,
+  delta: number,
+  minRatio = MIN_SPLIT_RATIO
+): number[] => {
+  if (index < 0 || index + 1 >= ratios.length) return [...ratios];
+  const pairTotal = ratios[index] + ratios[index + 1];
+  const effectiveMin = Math.min(minRatio, pairTotal / 2);
+  const nextLeft = Math.max(effectiveMin, Math.min(pairTotal - effectiveMin, ratios[index] + delta));
+  const nextRight = pairTotal - nextLeft;
+  const next = [...ratios];
+  next[index] = nextLeft;
+  next[index + 1] = nextRight;
+  return next;
+};
+
+const equalRatios = (count: number) => Array.from({ length: count }, () => 1 / count);
+
+const splitGridShape = (paneCount: number): { cols: number; rows: number } => {
+  if (paneCount <= 1) return { cols: 1, rows: 1 };
+  if (paneCount === 2) return { cols: 2, rows: 1 };
+  if (paneCount === 3) return { cols: 3, rows: 1 };
+  if (paneCount === 4) return { cols: 2, rows: 2 };
+  if (paneCount === 5) return { cols: 0, rows: 2 }; // 3-over-2 grid; horizontal row resize only
+  return { cols: 3, rows: 2 };
+};
 
 export type ThreadPaneProps = {
   thread: Thread;
@@ -15,29 +52,35 @@ export type ThreadPaneProps = {
    * unsplit thread view always has.
    */
   split: boolean;
+  /** True when the thread (or a subagent) has a pending question, approval, or action. */
+  needsAttention?: boolean;
   onFocus: () => void;
   onClose: () => void;
+  onMaximize?: () => void;
   statusDot?: React.ReactNode;
   children: React.ReactNode;
 };
 
 /**
  * One thread in the split view: chrome around a transcript (or terminal) plus
- * the composer, which only the focused pane renders. Focus follows pointer and
- * keyboard focus into the pane, so replying to a background agent is one step.
+ * attention cards and the composer, which only the focused pane renders. Focus
+ * follows pointer and keyboard focus into the pane, so replying to a background
+ * agent is one step.
  */
 export const ThreadPane: React.FC<ThreadPaneProps> = ({
   thread,
   project,
   focused,
   split,
+  needsAttention = false,
   onFocus,
   onClose,
+  onMaximize,
   statusDot,
   children,
 }) => (
   <section
-    className={`thread-pane${focused ? ' focused' : ''}${split ? ' split' : ''}`}
+    className={`thread-pane${focused ? ' focused' : ''}${split ? ' split' : ''}${needsAttention ? ' needs-attention' : ''}`}
     // Capture: the press must claim focus before the click reaches a button
     // inside an unfocused pane, so that button acts on its own thread. Closing
     // is the exception: focusing a pane immediately before removing it changes
@@ -70,6 +113,15 @@ export const ThreadPane: React.FC<ThreadPaneProps> = ({
         <span className="thread-pane-title" title={thread.title}>
           {thread.title}
         </span>
+        {needsAttention && (
+          <span
+            className="thread-pane-attention-badge"
+            title="This thread needs your input"
+          >
+            <MessageCircleQuestion size={11} aria-hidden />
+            Needs you
+          </span>
+        )}
         {project && (
           <span className="thread-pane-project" title={project.path}>
             <ProjectIcon projectPath={project.path} size={12} />
@@ -77,6 +129,20 @@ export const ThreadPane: React.FC<ThreadPaneProps> = ({
           </span>
         )}
         <ThemeSlot name="thread-header" />
+        {onMaximize && (
+          <button
+            type="button"
+            className="thread-pane-close thread-pane-maximize"
+            onClick={(event) => {
+              event.stopPropagation();
+              onMaximize();
+            }}
+            title="Maximize pane — close other panes"
+            aria-label={`Maximize ${thread.title}`}
+          >
+            <Maximize2 size={12} />
+          </button>
+        )}
         <button
           type="button"
           className="thread-pane-close"
@@ -95,3 +161,171 @@ export const ThreadPane: React.FC<ThreadPaneProps> = ({
     <div className="panel-content">{children}</div>
   </section>
 );
+
+/**
+ * Split-pane grid with draggable resize handles in the gutters between columns
+ * (and rows for 2-row grids). Double-clicking any handle resets to equal sizes.
+ */
+export const SplitPanesGrid: React.FC<{ paneCount: number; children: React.ReactNode }> = ({
+  paneCount,
+  children,
+}) => {
+  const { cols, rows } = splitGridShape(paneCount);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const [colRatios, setColRatios] = useState<number[] | null>(null);
+  const [rowRatios, setRowRatios] = useState<number[] | null>(null);
+  const [draggingHandle, setDraggingHandle] = useState<string | null>(null);
+
+  // Reset custom proportions when the grid shape changes.
+  useEffect(() => {
+    setColRatios(null);
+    setRowRatios(null);
+  }, [cols, rows]);
+
+  const activeColRatios = cols > 1 ? (colRatios && colRatios.length === cols ? colRatios : equalRatios(cols)) : null;
+  const activeRowRatios = rows > 1 ? (rowRatios && rowRatios.length === rows ? rowRatios : equalRatios(rows)) : null;
+
+  const startDrag = useCallback(
+    (axis: 'col' | 'row', index: number, event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      const grid = gridRef.current;
+      if (!grid) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = grid.getBoundingClientRect();
+      const startPos = axis === 'col' ? event.clientX : event.clientY;
+      const count = axis === 'col' ? cols : rows;
+      const totalSpan =
+        (axis === 'col' ? rect.width : rect.height) - SPLIT_PADDING_PX * 2 - SPLIT_GAP_PX * (count - 1);
+      if (totalSpan <= 0) return;
+
+      const startRatios = axis === 'col' ? (activeColRatios ?? equalRatios(cols)) : (activeRowRatios ?? equalRatios(rows));
+      const handleId = `${axis}-${index}`;
+      setDraggingHandle(handleId);
+      document.body.style.cursor = axis === 'col' ? 'col-resize' : 'row-resize';
+      document.body.style.userSelect = 'none';
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const delta = ((axis === 'col' ? moveEvent.clientX : moveEvent.clientY) - startPos) / totalSpan;
+        const next = adjustSplitRatios(startRatios, index, delta);
+        if (axis === 'col') setColRatios(next);
+        else setRowRatios(next);
+      };
+      const onPointerUp = () => {
+        setDraggingHandle(null);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+      };
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [activeColRatios, activeRowRatios, cols, rows]
+  );
+
+  const nudgeRatio = useCallback(
+    (axis: 'col' | 'row', index: number, delta: number) => {
+      if (axis === 'col' && activeColRatios) {
+        setColRatios(adjustSplitRatios(activeColRatios, index, delta));
+      } else if (axis === 'row' && activeRowRatios) {
+        setRowRatios(adjustSplitRatios(activeRowRatios, index, delta));
+      }
+    },
+    [activeColRatios, activeRowRatios]
+  );
+
+  const gridStyle: React.CSSProperties = {};
+  if (colRatios && colRatios.length === cols && cols > 1) {
+    gridStyle.gridTemplateColumns = colRatios.map((ratio) => `minmax(0, ${ratio}fr)`).join(' ');
+  }
+  if (rowRatios && rowRatios.length === rows && rows > 1) {
+    gridStyle.gridTemplateRows = rowRatios.map((ratio) => `minmax(0, ${ratio}fr)`).join(' ');
+  }
+
+  if (paneCount <= 1) {
+    return <div className={`thread-panes count-${paneCount}`}>{children}</div>;
+  }
+
+  return (
+    <div className="thread-panes-wrap">
+      <div ref={gridRef} className={`thread-panes count-${paneCount}`} style={gridStyle}>
+        {children}
+      </div>
+      {activeColRatios &&
+        activeColRatios.slice(0, -1).map((_, index) => {
+          const cum = activeColRatios.slice(0, index + 1).reduce((sum, value) => sum + value, 0);
+          const totalGaps = (cols - 1) * SPLIT_GAP_PX;
+          const left = `calc(${SPLIT_PADDING_PX}px + (100% - ${SPLIT_PADDING_PX * 2 + totalGaps}px) * ${cum} + ${index * SPLIT_GAP_PX}px)`;
+          const handleId = `col-${index}`;
+          return (
+            <div
+              key={handleId}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={`Resize split columns ${index + 1} and ${index + 2}`}
+              aria-valuenow={Math.round(activeColRatios[index] * 100)}
+              aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+              aria-valuemax={Math.round((1 - MIN_SPLIT_RATIO) * 100)}
+              tabIndex={0}
+              className={`split-pane-resizer vertical${draggingHandle === handleId ? ' dragging' : ''}`}
+              style={{ left }}
+              title="Drag to resize panes (double-click to reset)"
+              onPointerDown={(event) => startDrag('col', index, event)}
+              onDoubleClick={() => setColRatios(null)}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowLeft') {
+                  event.preventDefault();
+                  nudgeRatio('col', index, -0.04);
+                } else if (event.key === 'ArrowRight') {
+                  event.preventDefault();
+                  nudgeRatio('col', index, 0.04);
+                } else if (event.key === 'Home' || event.key === '0') {
+                  event.preventDefault();
+                  setColRatios(null);
+                }
+              }}
+            />
+          );
+        })}
+      {activeRowRatios &&
+        activeRowRatios.slice(0, -1).map((_, index) => {
+          const cum = activeRowRatios.slice(0, index + 1).reduce((sum, value) => sum + value, 0);
+          const totalGaps = (rows - 1) * SPLIT_GAP_PX;
+          const top = `calc(${SPLIT_PADDING_PX}px + (100% - ${SPLIT_PADDING_PX * 2 + totalGaps}px) * ${cum} + ${index * SPLIT_GAP_PX}px)`;
+          const handleId = `row-${index}`;
+          return (
+            <div
+              key={handleId}
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label={`Resize split rows ${index + 1} and ${index + 2}`}
+              aria-valuenow={Math.round(activeRowRatios[index] * 100)}
+              aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+              aria-valuemax={Math.round((1 - MIN_SPLIT_RATIO) * 100)}
+              tabIndex={0}
+              className={`split-pane-resizer horizontal${draggingHandle === handleId ? ' dragging' : ''}`}
+              style={{ top }}
+              title="Drag to resize rows (double-click to reset)"
+              onPointerDown={(event) => startDrag('row', index, event)}
+              onDoubleClick={() => setRowRatios(null)}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  nudgeRatio('row', index, -0.04);
+                } else if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  nudgeRatio('row', index, 0.04);
+                } else if (event.key === 'Home' || event.key === '0') {
+                  event.preventDefault();
+                  setRowRatios(null);
+                }
+              }}
+            />
+          );
+        })}
+    </div>
+  );
+};

@@ -1052,6 +1052,7 @@ export const Composer = ({
                 className="composer-attachment-remove"
                 onClick={() => removeChatAttachment(attachment.id)}
                 title="Remove attachment"
+                aria-label={`Remove ${attachment.name}`}
               >
                 <X size={13} />
               </button>
@@ -1393,14 +1394,17 @@ export const Composer = ({
             {hasDraftContent && (
               <>
                 <button
+                  type="button"
                   className="send-button"
                   onClick={() => onSend()}
                   title="Queue — sends when the current run finishes (⏎)"
+                  aria-label="Queue message"
                 >
                   <ListPlus size={15} />
                 </button>
                 {steerSupported && (
                   <button
+                    type="button"
                     className="send-button steer"
                     onClick={() => onSteer()}
                     disabled={!steerReady}
@@ -1409,22 +1413,31 @@ export const Composer = ({
                         ? 'Steer — the agent picks this up mid-run without losing its work (⌘⏎)'
                         : 'Steer is unavailable — the message will queue instead'
                     }
+                    aria-label="Steer agent"
                   >
                     <Zap size={14} />
                   </button>
                 )}
               </>
             )}
-            <button className="send-button stop" onClick={() => onStop()} title="Stop agent">
+            <button
+              type="button"
+              className="send-button stop"
+              onClick={() => onStop()}
+              title="Stop agent"
+              aria-label="Stop agent"
+            >
               <Square size={14} fill="currentColor" />
             </button>
           </>
         ) : (
           <button
+            type="button"
             className="send-button"
             onClick={() => onSend()}
             disabled={starting || (!hasDraftContent && !hasPendingLinkedTasks) || !modelAvailable}
             title={starting ? 'Starting the agent…' : 'Send'}
+            aria-label={starting ? 'Starting agent' : 'Send message'}
           >
             <ArrowUp size={16} strokeWidth={2.5} />
           </button>

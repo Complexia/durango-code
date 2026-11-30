@@ -7,6 +7,7 @@ import { SessionImportCard } from './SessionImport';
 import { agentProviders } from '../agentCatalog';
 import { HtmlVisual } from './HtmlVisual';
 import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
+import { PaneErrorBoundary } from './PaneErrorBoundary';
 import { ThemeCard } from './themes/ThemeCard';
 import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, ThinkingRow, useRunTicker } from './activity';
 import { AttachmentThumb } from './attachments';
@@ -70,11 +71,12 @@ export const AgentFamilySwitcher: React.FC<{
   currentThread: Thread;
   threads: Thread[];
   onSelect: (threadId: string) => void;
+  onOpenInSplit?: (threadId: string) => void;
   /** True when the composer lives in a split pane. Panes are short on room,
       so the strip starts collapsed and the open list overlays the transcript
       (positioned by the pane CSS) rather than taking composer space. */
   split?: boolean;
-}> = ({ currentThread, threads, onSelect, split = false }) => {
+}> = ({ currentThread, threads, onSelect, onOpenInSplit, split = false }) => {
   const [expandedRootId, setExpandedRootId] = useState<string | null>(null);
   // Whole strip open/closed. Closing it also resets the "show N more" truncation.
   // null = untouched by the user: open in the full view, closed in a split pane.
@@ -193,8 +195,14 @@ export const AgentFamilySwitcher: React.FC<{
         type="button"
         className={`agent-switcher-row${active ? ' active' : ''}${isMain ? ' main' : ''}`}
         style={depth > 1 ? { paddingLeft: 10 + depth * 14 } : undefined}
-        onClick={() => onSelect(thread.id)}
-        title={detail}
+        onClick={(event) => {
+          if ((event.metaKey || event.ctrlKey) && onOpenInSplit) {
+            onOpenInSplit(thread.id);
+          } else {
+            onSelect(thread.id);
+          }
+        }}
+        title={onOpenInSplit ? `${detail} (⌘/Ctrl-click to open in split)` : detail}
       >
         <span className={`agent-switcher-dot status-${thread.status}`} aria-hidden="true" />
         <span className="agent-switcher-name">{name}</span>
@@ -543,13 +551,15 @@ const AgentRunPart = React.memo(function AgentRunPart({
           </React.Fragment>
         ) : segment.kind === 'mcp-app' ? (
           <React.Fragment key={segment.activity.id}>
-            <McpAppVisual
-              mcpApp={segment.activity.mcpApp}
-              rawInput={segment.activity.input}
-              rawOutput={segment.activity.output}
-              status={segment.activity.status}
-              onSendMessage={onSendMcpAppMessage}
-            />
+            <PaneErrorBoundary name="MCP App" resetKey={segment.activity.id} compact>
+              <McpAppVisual
+                mcpApp={segment.activity.mcpApp}
+                rawInput={segment.activity.input}
+                rawOutput={segment.activity.output}
+                status={segment.activity.status}
+                onSendMessage={onSendMcpAppMessage}
+              />
+            </PaneErrorBoundary>
             {thinking && index === visibleSegments.length - 1 && <ThinkingRow />}
           </React.Fragment>
         ) : segment.kind === 'theme' ? (
@@ -1611,7 +1621,25 @@ export const ChatTranscript = React.memo(function ChatTranscript({
 
   if (!thread) {
     // The transcript loads when the pane opens (store.ts); usually a moment.
-    return shell ? <div className="chat-scroll-wrap chat-transcript-loading" aria-busy="true" /> : null;
+    return shell ? (
+      <div
+        className="chat-scroll-wrap chat-transcript-loading"
+        role="status"
+        aria-busy="true"
+        aria-label="Loading conversation"
+      >
+        <div className="chat-scroll">
+          <div className="chat-container">
+            <div className="chat-remote-loading" aria-hidden="true">
+              <span className="chat-remote-loading-bubble" />
+              <span className="chat-remote-loading-line" />
+              <span className="chat-remote-loading-line" />
+              <span className="chat-remote-loading-line short" />
+            </div>
+          </div>
+        </div>
+      </div>
+    ) : null;
   }
 
   return (

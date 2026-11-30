@@ -11,6 +11,7 @@ import {
   AppErrorBoundary,
   formatErrorDetails,
 } from '../src/app/AppErrorBoundary';
+import { PaneErrorBoundary, PaneErrorFallback } from '../src/app/PaneErrorBoundary';
 import { writeFileAtomic, writeFileAtomicSync } from '../src/main/atomic-write.js';
 import { installProcessErrorHandlers } from '../src/main/process-error-handlers.js';
 
@@ -380,6 +381,86 @@ import { installProcessErrorHandlers } from '../src/main/process-error-handlers.
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+}
+
+// 5. PaneErrorBoundary & PaneErrorFallback
+{
+  const okHtml = renderToStaticMarkup(
+    <PaneErrorBoundary name="Conversation">
+      <div data-testid="pane-ok">healthy pane</div>
+    </PaneErrorBoundary>
+  );
+  assert.match(okHtml, /data-testid="pane-ok"/);
+  assert.match(okHtml, /healthy pane/);
+
+  const fullFallbackHtml = renderToStaticMarkup(
+    <PaneErrorFallback
+      name="Settings"
+      error={new Error('Settings render failed')}
+      onRetry={() => {}}
+    />
+  );
+  assert.match(fullFallbackHtml, /role="alert"/);
+  assert.match(fullFallbackHtml, /data-testid="pane-error-boundary"/);
+  assert.match(fullFallbackHtml, /data-pane-name="Settings"/);
+  assert.match(fullFallbackHtml, /Settings ran into a rendering error/);
+  assert.match(fullFallbackHtml, /Settings render failed/);
+  assert.match(fullFallbackHtml, /data-testid="pane-error-retry"/);
+
+  const compactFallbackHtml = renderToStaticMarkup(
+    <PaneErrorFallback
+      name="MCP App"
+      error="Widget crashed"
+      compact
+      onRetry={() => {}}
+    />
+  );
+  assert.match(compactFallbackHtml, /role="alert"/);
+  assert.match(compactFallbackHtml, /MCP App couldn&#x27;t render\./);
+  assert.match(compactFallbackHtml, /Widget crashed/);
+  assert.match(compactFallbackHtml, /data-testid="pane-error-retry"/);
+
+  // Lifecycle: error -> retry, and automatic reset when resetKey changes.
+  let retried = 0;
+  let caught: Error | null = null;
+  const paneBoundary = new PaneErrorBoundary({
+    name: 'Conversation',
+    resetKey: 'thread-1',
+    onRetry: () => {
+      retried += 1;
+    },
+    onError: (error) => {
+      caught = error;
+    },
+    children: <span>ok</span>,
+  });
+  paneBoundary.setState = ((partial: Record<string, unknown>) => {
+    paneBoundary.state = { ...paneBoundary.state, ...partial };
+  }) as typeof paneBoundary.setState;
+
+  const boom = new Error('Transcript boom');
+  paneBoundary.state = { ...paneBoundary.state, ...PaneErrorBoundary.getDerivedStateFromError(boom) };
+  assert.equal(paneBoundary.state.hasError, true);
+  assert.equal(paneBoundary.state.error, boom);
+
+  const origErr = console.error;
+  console.error = () => {};
+  try {
+    paneBoundary.componentDidCatch(boom, { componentStack: '\n    at ChatTranscript' });
+  } finally {
+    console.error = origErr;
+  }
+  assert.equal(caught, boom);
+
+  paneBoundary.handleRetry();
+  assert.equal(paneBoundary.state.hasError, false);
+  assert.equal(retried, 1);
+
+  // Switching thread (resetKey) clears error state automatically.
+  paneBoundary.state = { hasError: true, error: boom };
+  paneBoundary.props = { ...paneBoundary.props, resetKey: 'thread-2' };
+  paneBoundary.componentDidUpdate({ ...paneBoundary.props, resetKey: 'thread-1' });
+  assert.equal(paneBoundary.state.hasError, false);
 }
 
 console.log('crash protection tests passed');

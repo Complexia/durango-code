@@ -490,6 +490,7 @@ export const warmSearchIndex = () => {
 export type SidebarSearchPanelProps = {
   projects: Project[];
   onSelectThread: (threadId: string) => void;
+  onOpenThreadInSplit?: (threadId: string) => void;
   onSelectProject: (projectId: string) => void;
 };
 
@@ -502,6 +503,7 @@ export type SidebarSearchPanelProps = {
 export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
   projects,
   onSelectThread,
+  onOpenThreadInSplit,
   onSelectProject,
 }: SidebarSearchPanelProps) {
   const [query, setQuery] = useState('');
@@ -601,9 +603,10 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
       ?.scrollIntoView({ block: 'nearest' });
   }, [activeIndex]);
 
-  const activate = (result: SearchResult | undefined) => {
+  const activate = (result: SearchResult | undefined, options?: { split?: boolean }) => {
     if (!result) return;
     if (result.kind === 'project') onSelectProject(result.project.id);
+    else if (options?.split && onOpenThreadInSplit) onOpenThreadInSplit(result.entry.thread.id);
     else onSelectThread(result.entry.thread.id);
   };
 
@@ -617,7 +620,7 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
       setActiveIndex((index) => Math.max(index - 1, 0));
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      activate(results[activeIndex]);
+      activate(results[activeIndex], { split: event.metaKey || event.ctrlKey });
     }
   };
 
@@ -649,7 +652,8 @@ export const SidebarSearchPanel = React.memo(function SidebarSearchPanel({
             onMouseMove: () => {
               if (!active) setActiveIndex(index);
             },
-            onClick: () => activate(result),
+            onClick: (event: React.MouseEvent<HTMLButtonElement>) =>
+              activate(result, { split: event.metaKey || event.ctrlKey }),
           };
 
           if (result.kind === 'project') {

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CircleDashed,
@@ -14,6 +14,7 @@ import {
   SendHorizontal,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { FileAttachment } from '../store';
 import { AttachmentThumb, formatAttachmentSize, saveFilesAsAttachments } from './attachments';
 import { MarkdownContent } from './markdown';
@@ -104,7 +105,6 @@ const SecretRequestCard = ({
       <div className="mt-2 flex items-center gap-1.5">
         <div className="relative min-w-0 flex-1">
           <input
-            autoFocus={!source}
             type={revealed ? 'text' : 'password'}
             value={value}
             disabled={busy || Boolean(unavailable)}
@@ -233,12 +233,77 @@ export const UserActionCards = React.memo(function UserActionCards({
   // Saves in flight; Send waits for them so a pasted screenshot isn't lost.
   const [saving, setSaving] = useState(0);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [pendingDismissKeys, setPendingDismissKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingDismissTimersRef = useRef(
+    new Map<string, { timer: number; threadId: string; actionId: string }>()
+  );
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Which reply a save belongs to: files saved after the reply was sent,
   // closed or moved to another action are dropped.
   const replyingToRef = useRef(replyingTo);
   replyingToRef.current = replyingTo;
-  const total = actions.length + extraCount;
+
+  // Flush any pending dismiss timers on unmount so dismissing right before
+  // switching threads or closing a pane still completes.
+  useEffect(
+    () => () => {
+      for (const entry of pendingDismissTimersRef.current.values()) {
+        window.clearTimeout(entry.timer);
+        onDismissRef.current(entry.threadId, entry.actionId);
+      }
+      pendingDismissTimersRef.current.clear();
+    },
+    []
+  );
+
+  const visibleActions =
+    pendingDismissKeys.size === 0
+      ? actions
+      : actions.filter((action) => !pendingDismissKeys.has(`${action.threadId}:${action.id}`));
+
+  const scheduleDismissWithUndo = (action: PendingUserAction) => {
+    const key = `${action.threadId}:${action.id}`;
+    if (pendingDismissTimersRef.current.has(key)) return;
+    setPendingDismissKeys((current) => {
+      const next = new Set(current);
+      next.add(key);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      pendingDismissTimersRef.current.delete(key);
+      setPendingDismissKeys((current) => {
+        if (!current.has(key)) return current;
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+      onDismissRef.current(action.threadId, action.id);
+    }, 5000);
+    pendingDismissTimersRef.current.set(key, { timer, threadId: action.threadId, actionId: action.id });
+    toast('Dismissed without telling the agent', {
+      duration: 5000,
+      action: {
+        label: 'Undo',
+        onClick: () => {
+          const entry = pendingDismissTimersRef.current.get(key);
+          if (entry) {
+            window.clearTimeout(entry.timer);
+            pendingDismissTimersRef.current.delete(key);
+          }
+          setPendingDismissKeys((current) => {
+            if (!current.has(key)) return current;
+            const next = new Set(current);
+            next.delete(key);
+            return next;
+          });
+        },
+      },
+    });
+  };
+
+  const total = visibleActions.length + extraCount;
   if (total === 0) return null;
   const openReply = (key: string | null) => {
     setReplyingTo(key);
@@ -273,7 +338,7 @@ export const UserActionCards = React.memo(function UserActionCards({
         <Hand size={13} className="shrink-0" />
         {total === 1 ? 'Needs you' : `Needs you · ${total}`}
       </div>
-      {actions.map((action) => {
+      {visibleActions.map((action) => {
         const key = `${action.threadId}:${action.id}`;
         if (action.secret) {
           return (
@@ -386,10 +451,10 @@ export const UserActionCards = React.memo(function UserActionCards({
                 <button
                   type="button"
                   title="Dismiss without telling the agent"
-                  aria-label="Dismiss"
+                  aria-label="Dismiss without telling the agent"
                   onClick={() => {
                     if (replyingTo === key) openReply(null);
-                    onDismiss(action.threadId, action.id);
+                    scheduleDismissWithUndo(action);
                   }}
                   className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
                 >

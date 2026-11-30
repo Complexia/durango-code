@@ -1696,6 +1696,8 @@ interface OrionState {
   openThreadInSplit: (id: string) => void;
   /** Remove a pane from the split; the thread itself is untouched. */
   closeThreadPane: (id: string) => void;
+  /** Keep only this pane open and close all other split panes. */
+  maximizeThreadPane: (id: string) => void;
   /** Restore a saved split into the main view. Copies nothing. */
   openSavedView: (id: string) => void;
   /** Forget a saved view. Its threads are untouched. */
@@ -3638,6 +3640,17 @@ export const useOrionStore = create<OrionState>()(
             // view: the user has taken the split apart by hand.
             ...syncSavedView(state, next, { ejectOnCollapse: true }),
             selectedProjectId: focused?.projectId ?? state.selectedProjectId,
+          };
+        }),
+
+      maximizeThreadPane: (id) =>
+        set((state) => {
+          if (!state.paneThreadIds.includes(id) || state.paneThreadIds.length <= 1) return {};
+          const focused = state.threads.find((t) => t.id === id);
+          return {
+            ...syncSavedView(state, { selectedThreadId: id, paneThreadIds: [id] }, { ejectOnCollapse: true }),
+            selectedProjectId: focused?.projectId ?? state.selectedProjectId,
+            threads: threadsWithOpenedSeen(state, id),
           };
         }),
 

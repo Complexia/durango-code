@@ -708,17 +708,22 @@ export const ModelPickerPopover = ({
         flipped ? ' flip-up' : ''
       }${className ? ` ${className}` : ''}`}
     >
-      <div className="model-provider-rail">
+      <div className="model-provider-rail" role="tablist" aria-label="Model providers">
         {providers.map((provider) => {
           const Icon = provider.icon;
+          const active = activeProviderId === provider.id;
           return (
             <button
               key={provider.id}
-              className={`provider-rail-button relative ${activeProviderId === provider.id ? 'active' : ''}`}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-label={provider.label}
+              className={`provider-rail-button relative ${active ? 'active' : ''}`}
               onClick={() => onActiveProviderChange(provider.id)}
               title={provider.label}
             >
-              <Icon size={19} />
+              <Icon size={19} aria-hidden="true" />
               {markedProviderIds?.has(provider.id) && (
                 <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" title={markTitle} />
               )}
@@ -729,12 +734,13 @@ export const ModelPickerPopover = ({
       <div className={`model-picker-panel${overlay ? ' has-cli-overlay' : ''}`}>
         {overlay}
         <div className="model-search">
-          <Search size={16} />
+          <Search size={16} aria-hidden="true" />
           <input
             autoFocus
             value={search}
             onChange={(event) => onSearchChange(event.target.value)}
             placeholder={searchPlaceholder}
+            aria-label={searchPlaceholder}
           />
         </div>
         {hint && (

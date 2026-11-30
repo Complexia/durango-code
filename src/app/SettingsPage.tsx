@@ -2,9 +2,11 @@ import React from 'react';
 import {
   ChartColumn,
   Cast,
+  Check,
   ChevronDown,
   Cloud,
   Columns2,
+  Copy,
   FlaskConical,
   FolderGit2,
   LogIn,
@@ -15,6 +17,7 @@ import {
   Plug,
   RefreshCw,
   Rocket,
+  Search,
   Server,
   Smartphone,
   Settings,
@@ -23,6 +26,7 @@ import {
   SquareArrowOutUpRight,
   UserRound,
   Workflow,
+  X,
 } from 'lucide-react';
 import {
   defaultDurangoSettings,
@@ -99,6 +103,231 @@ import type { AntigravityConversationsListResult } from '../types';
 const CODEX_BROWSER_EXTENSION_URL =
   'https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg';
 const TELEMETRY_DOCS_URL = 'https://durango.sh/telemetry';
+
+type ProviderInstallGuidance = {
+  command?: string;
+  docsUrl: string;
+  docsLabel?: string;
+};
+
+const PROVIDER_INSTALL_GUIDANCE: Partial<Record<AgentProviderId, ProviderInstallGuidance>> = {
+  claude: {
+    command: 'npm install -g @anthropic-ai/claude-code',
+    docsUrl: 'https://docs.anthropic.com/en/docs/claude-code',
+    docsLabel: 'Install docs',
+  },
+  codex: {
+    command: 'npm install -g @openai/codex',
+    docsUrl: 'https://github.com/openai/codex',
+    docsLabel: 'Install docs',
+  },
+  grok: {
+    command: 'curl -fsSL https://x.ai/cli/install.sh | bash',
+    docsUrl: 'https://docs.x.ai',
+    docsLabel: 'Install docs',
+  },
+  opencode: {
+    command: 'npm install -g opencode-ai',
+    docsUrl: 'https://opencode.ai/docs',
+    docsLabel: 'Install docs',
+  },
+  cursor: {
+    command: 'curl https://cursor.com/install -fsS | bash',
+    docsUrl: 'https://docs.cursor.com/cli',
+    docsLabel: 'Install docs',
+  },
+  kimi: {
+    command: 'npm install -g @moonshot-ai/kimi-code',
+    docsUrl: 'https://code.kimi.com',
+    docsLabel: 'Install docs',
+  },
+  antigravity: {
+    docsUrl: 'https://antigravity.google',
+    docsLabel: 'Get Antigravity CLI',
+  },
+  muse: {
+    docsUrl: 'https://meta.ai',
+    docsLabel: 'Muse docs',
+  },
+  fx: {
+    docsUrl: 'https://fx.sh',
+    docsLabel: 'fx docs',
+  },
+};
+
+type SettingsNavTabMeta = {
+  id: SettingsTab;
+  label: string;
+  Icon: typeof Palette;
+  keywords: string[];
+};
+
+type SettingsNavSection = {
+  title: string;
+  tabs: SettingsNavTabMeta[];
+};
+
+const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
+  {
+    title: 'App',
+    tabs: [
+      {
+        id: 'general',
+        label: 'General',
+        Icon: Settings,
+        keywords: [
+          'notifications',
+          'sound',
+          'text generation',
+          'titles',
+          'commit messages',
+          'updates',
+          'about',
+          'version',
+          'release notes',
+          'whats new',
+          'theme',
+        ],
+      },
+      {
+        id: 'cosmetics',
+        label: 'Themes',
+        Icon: Palette,
+        keywords: ['appearance', 'theme', 'colors', 'backdrop', 'text size', 'ui scale', 'zoom', 'font', 'custom'],
+      },
+      {
+        id: 'split-view',
+        label: 'Split View',
+        Icon: Columns2,
+        keywords: ['panes', 'auto-save', 'saved views', 'multi-agent', 'columns'],
+      },
+      {
+        id: 'usage',
+        label: 'Usage',
+        Icon: ChartColumn,
+        keywords: ['tokens', 'cost', 'limits', 'spend', 'storage', 'antigravity'],
+      },
+    ],
+  },
+  {
+    title: 'Agents & Models',
+    tabs: [
+      {
+        id: 'providers',
+        label: 'Providers',
+        Icon: Plug,
+        keywords: [
+          'claude',
+          'codex',
+          'grok',
+          'opencode',
+          'cursor',
+          'kimi',
+          'antigravity',
+          'fx',
+          'muse',
+          'cli',
+          'authenticate',
+          'install',
+          'updates',
+          'models',
+        ],
+      },
+      {
+        id: 'orchestration',
+        label: 'Orchestration',
+        Icon: Workflow,
+        keywords: ['subagents', 'roles', 'main driver', 'instructions', 'system prompt', 'delegation'],
+      },
+      {
+        id: 'skills',
+        label: 'Skills & MCPs',
+        Icon: Sparkles,
+        keywords: ['skills', 'mcp', 'servers', 'tools', 'connectors', 'slash commands'],
+      },
+      {
+        id: 'computer-use',
+        label: 'Computer Use',
+        Icon: MousePointerClick,
+        keywords: ['permissions', 'accessibility', 'screen recording', 'automation', 'browser use', 'chrome', 'snapshot'],
+      },
+    ],
+  },
+  {
+    title: 'Account & Cloud',
+    tabs: [
+      {
+        id: 'account',
+        label: 'Account',
+        Icon: UserRound,
+        keywords: ['sign in', 'sign out', 'profile', 'email', 'session', 'login'],
+      },
+      {
+        id: 'cloud-sync',
+        label: 'Durango',
+        Icon: Cloud,
+        keywords: ['sync', 'share', 'memory', 'bots', 'dispatch', 'deploy watcher', 'telemetry', 'cloud'],
+      },
+      {
+        id: 'deployments',
+        label: 'Deployments',
+        Icon: Rocket,
+        keywords: ['deploy', 'publish', 'cloud app', 'release', 'preview'],
+      },
+      {
+        id: 'remote-control',
+        label: 'Remote Control',
+        Icon: Cast,
+        keywords: ['remote', 'machines', 'relay', 'pairing', 'phone', 'web'],
+      },
+    ],
+  },
+  {
+    title: 'Workspace & System',
+    tabs: [
+      {
+        id: 'workspaces',
+        label: 'Workspaces',
+        Icon: FolderGit2,
+        keywords: ['durango workspaces', 'worktree', 'seeds', 'binary cache', 'prune', 'stale', 'cli'],
+      },
+      {
+        id: 'dev-servers',
+        label: 'Dev Servers',
+        Icon: Server,
+        keywords: ['ports', 'servers', 'preview', 'local', 'processes'],
+      },
+      {
+        id: 'devices',
+        label: 'Devices',
+        Icon: Smartphone,
+        keywords: ['ios', 'android', 'simulator', 'emulator', 'mobile', 'xcode'],
+      },
+      {
+        id: 'experimental',
+        label: 'Experimental',
+        Icon: FlaskConical,
+        keywords: ['labs', 'beta', 'flags'],
+      },
+    ],
+  },
+];
+
+export const filterSettingsNavSections = (query: string) => {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return SETTINGS_NAV_SECTIONS;
+  return SETTINGS_NAV_SECTIONS.map((section) => ({
+    ...section,
+    tabs: section.tabs.filter((tab) => {
+      const haystack = `${section.title} ${tab.label} ${tab.keywords.join(' ')}`.toLowerCase();
+      return tokens.every((token) => haystack.includes(token));
+    }),
+  })).filter((section) => section.tabs.length > 0);
+};
 
 // Settings remains controlled by App because its asynchronous account and
 // update operations are shared with the shell. Keeping that integration in a
@@ -322,6 +551,28 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     'permissions'
   );
   const [skillsAndMcpsSubtab, setSkillsAndMcpsSubtab] = React.useState<'skills' | 'mcps'>('skills');
+  const [settingsSearch, setSettingsSearch] = React.useState('');
+  const [copiedInstallProviderId, setCopiedInstallProviderId] = React.useState<string | null>(null);
+  const copyInstallTimerRef = React.useRef<number | null>(null);
+  React.useEffect(
+    () => () => {
+      if (copyInstallTimerRef.current !== null) window.clearTimeout(copyInstallTimerRef.current);
+    },
+    []
+  );
+  const filteredNavSections = React.useMemo(
+    () => filterSettingsNavSections(settingsSearch),
+    [settingsSearch]
+  );
+  const copyProviderInstallCommand = React.useCallback((providerId: string, command: string) => {
+    void navigator.clipboard?.writeText(command);
+    setCopiedInstallProviderId(providerId);
+    if (copyInstallTimerRef.current !== null) window.clearTimeout(copyInstallTimerRef.current);
+    copyInstallTimerRef.current = window.setTimeout(() => {
+      copyInstallTimerRef.current = null;
+      setCopiedInstallProviderId((current) => (current === providerId ? null : current));
+    }, 1800);
+  }, []);
   // "New" on the Themes tab until the user has opened it once (this computer).
   const [themesNew, setThemesNew] = React.useState(() => {
     try {
@@ -541,70 +792,75 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           <Settings size={16} />
           <span>Settings</span>
         </div>
+        <div className="settings-sidebar-search">
+          <Search size={13} className="settings-sidebar-search-icon" aria-hidden="true" />
+          <input
+            type="text"
+            value={settingsSearch}
+            onChange={(event) => setSettingsSearch(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && settingsSearch) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSettingsSearch('');
+              }
+            }}
+            placeholder="Search settings…"
+            aria-label="Search settings"
+            className="settings-sidebar-search-input"
+          />
+          {settingsSearch && (
+            <button
+              type="button"
+              className="settings-sidebar-search-clear"
+              onClick={() => setSettingsSearch('')}
+              aria-label="Clear settings search"
+              title="Clear search"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
         <div className="settings-nav">
-          {[
-            { id: 'account', label: 'Account', Icon: UserRound },
-            { id: 'cloud-sync', label: 'Durango', Icon: Cloud },
-            { id: 'deployments', label: 'Deployments', Icon: Rocket },
-            { id: 'remote-control', label: 'Remote Control', Icon: Cast },
-            { id: 'general', label: 'General', Icon: Settings },
-            { id: 'providers', label: 'Providers', Icon: Plug },
-            { id: 'orchestration', label: 'Orchestration', Icon: Workflow },
-            { id: 'skills', label: 'Skills & MCPs', Icon: Sparkles },
-            { id: 'split-view', label: 'Split View', Icon: Columns2 },
-            {
-              id: 'computer-use',
-              label: 'Computer Use',
-              Icon: MousePointerClick,
-            },
-            { id: 'devices', label: 'Devices', Icon: Smartphone },
-            { id: 'dev-servers', label: 'Dev Servers', Icon: Server },
-            { id: 'workspaces', label: 'Workspaces', Icon: FolderGit2 },
-            { id: 'cosmetics', label: 'Themes', Icon: Palette, isNew: themesNew },
-            {
-              id: 'usage',
-              label: 'Usage',
-              Icon: ChartColumn,
-              alertTitle: antigravityStorageThresholdEval?.exceeded
-                ? `Antigravity storage (${antigravityStorageThresholdEval.totalLabel}) exceeds your ${antigravityStorageThresholdEval.thresholdLabel} threshold`
-                : undefined,
-            },
-            { id: 'experimental', label: 'Experimental', Icon: FlaskConical },
-          ].map(
-            ({
-              id,
-              label,
-              Icon,
-              isNew,
-              alertTitle,
-            }: {
-              id: string;
-              label: string;
-              Icon: typeof Palette;
-              isNew?: boolean;
-              alertTitle?: string;
-            }) => (
-              <button
-                key={id}
-                type="button"
-                className={`settings-nav-item ${settingsTab === id ? 'active' : ''}`}
-                onClick={() => setSettingsTab(id as SettingsTab)}
-                title={alertTitle}
-              >
-                <Icon size={15} />
-                <span>{label}</span>
-                {isNew ? (
-                  <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-1.5 py-px text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--accent)]">
-                    New
-                  </span>
-                ) : alertTitle ? (
-                  <span
-                    className="ml-auto h-2 w-2 rounded-full bg-amber-400"
-                    aria-label={alertTitle}
-                  />
-                ) : null}
-              </button>
-            )
+          {filteredNavSections.length === 0 ? (
+            <div className="px-2.5 py-3 text-[12px] text-[var(--text-muted)]">
+              No settings match &ldquo;{settingsSearch.trim()}&rdquo;
+            </div>
+          ) : (
+            filteredNavSections.map((section) => (
+              <div key={section.title} className="settings-nav-section">
+                <div className="settings-nav-section-label">{section.title}</div>
+                {section.tabs.map(({ id, label, Icon }) => {
+                  const isNew = id === 'cosmetics' && themesNew;
+                  const alertTitle =
+                    id === 'usage' && antigravityStorageThresholdEval?.exceeded
+                      ? `Antigravity storage (${antigravityStorageThresholdEval.totalLabel}) exceeds your ${antigravityStorageThresholdEval.thresholdLabel} threshold`
+                      : undefined;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`settings-nav-item ${settingsTab === id ? 'active' : ''}`}
+                      onClick={() => setSettingsTab(id)}
+                      title={alertTitle}
+                    >
+                      <Icon size={15} />
+                      <span>{label}</span>
+                      {isNew ? (
+                        <span className="ml-auto rounded-full bg-[var(--accent-soft)] px-1.5 py-px text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--accent)]">
+                          New
+                        </span>
+                      ) : alertTitle ? (
+                        <span
+                          className="ml-auto h-2 w-2 rounded-full bg-amber-400"
+                          aria-label={alertTitle}
+                        />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
         <div className="settings-sidebar-footer">
@@ -868,70 +1124,19 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
               <div className="settings-group">
                 <div className="setting-row">
                   <div className="setting-label">
-                    <div className="setting-label-title">Theme</div>
-                    <div className="setting-label-desc">Choose how Durango Code looks across the app. Coming soon.</div>
-                  </div>
-                  <select className="setting-select" defaultValue="system" disabled>
-                    <option value="system">System</option>
-                    <option value="dark">Dark</option>
-                    <option value="light">Light</option>
-                  </select>
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Time format</div>
+                    <div className="setting-label-title">Theme &amp; text size</div>
                     <div className="setting-label-desc">
-                      System default follows your browser or OS clock preference. Coming soon.
+                      Customize colors, backdrops, community themes, and window text scale in Themes.
                     </div>
                   </div>
-                  <select className="setting-select" defaultValue="system" disabled>
-                    <option value="system">System default</option>
-                    <option value="12h">12-hour</option>
-                    <option value="24h">24-hour</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="settings-group-label">Content</div>
-              <div className="settings-group">
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Word wrap</div>
-                    <div className="setting-label-desc">
-                      Wrap long lines in code blocks, tables, diffs, and file previews by default. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Word wrap">
-                    <input type="checkbox" defaultChecked disabled />
-                    <span />
-                  </label>
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Hide whitespace changes</div>
-                    <div className="setting-label-desc">
-                      Set whether the diff panel ignores whitespace-only edits by default. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Hide whitespace">
-                    <input type="checkbox" defaultChecked disabled />
-                    <span />
-                  </label>
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Assistant output</div>
-                    <div className="setting-label-desc">
-                      Show token-by-token output while a response is in progress. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Assistant output">
-                    <input type="checkbox" disabled />
-                    <span />
-                  </label>
+                  <button
+                    type="button"
+                    className="provider-auth-button"
+                    onClick={() => setSettingsTab('cosmetics')}
+                  >
+                    <Palette size={13} />
+                    Open Themes
+                  </button>
                 </div>
               </div>
 
@@ -971,64 +1176,6 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </div>
               </div>
 
-              <div className="settings-group-label">Threads</div>
-              <div className="settings-group">
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">New threads</div>
-                    <div className="setting-label-desc">
-                      Pick the default workspace mode for newly created draft threads. Coming soon.
-                    </div>
-                  </div>
-                  <select className="setting-select" defaultValue="local" disabled>
-                    <option value="local">Local</option>
-                    <option value="remote">Remote</option>
-                  </select>
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Archive confirmation</div>
-                    <div className="setting-label-desc">
-                      Require a second click on the inline archive action before a thread is archived. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Archive confirmation">
-                    <input type="checkbox" disabled />
-                    <span />
-                  </label>
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Delete confirmation</div>
-                    <div className="setting-label-desc">
-                      Ask before deleting a thread and its chat history. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Delete confirmation">
-                    <input type="checkbox" defaultChecked disabled />
-                    <span />
-                  </label>
-                </div>
-              </div>
-
-              <div className="settings-group-label">Providers</div>
-              <div className="settings-group">
-                <div className="setting-row">
-                  <div className="setting-label">
-                    <div className="setting-label-title">Provider update checks</div>
-                    <div className="setting-label-desc">
-                      Check installed provider CLIs for newer available versions. Coming soon.
-                    </div>
-                  </div>
-                  <label className="provider-toggle" title="Provider update checks">
-                    <input type="checkbox" defaultChecked disabled />
-                    <span />
-                  </label>
-                </div>
-              </div>
-
               <div className="settings-group-label">Text generation</div>
               <div className="settings-group settings-group-overflowing">
                 <div className="setting-row">
@@ -1043,6 +1190,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   <div className="flex shrink-0 items-center gap-2">
                     <div className="model-picker-anchor" ref={utilityModelPickerRef}>
                       <button
+                        type="button"
                         className="model-trigger"
                         onClick={() => {
                           setUtilityModelPickerOpen((open) => {
@@ -1319,6 +1467,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   const optionDefs = providerOptionDefs[provider.id] ?? [];
                   const optionsExpanded = !!expandedProviderOptions[provider.id];
                   const optionValues = providerSettings[provider.id as ProviderId]?.options ?? {};
+                  const installGuidance = PROVIDER_INSTALL_GUIDANCE[provider.id];
+                  const showInstallGuidance = providerEnabled && status?.installed === false && Boolean(installGuidance);
                   const antigravityPlanTier =
                     provider.id === 'antigravity' && providerEnabled && status?.installed !== false && status?.auth?.authenticated !== false
                       ? (antigravityInfo?.planTier ?? status?.planTier ?? null)
@@ -1345,20 +1495,28 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                 </span>
                               )}
                             </div>
-                            <div
-                              className="provider-subtitle"
-                              onClick={() => {
-                                if (hasEmailInSubtitle) {
+                            {hasEmailInSubtitle ? (
+                              <button
+                                type="button"
+                                className="provider-subtitle provider-subtitle-btn"
+                                onClick={() => {
                                   setRevealedProviderEmails((prev) => ({
                                     ...prev,
                                     [provider.id]: !prev[provider.id],
                                   }));
+                                }}
+                                title={revealed ? 'Click to hide email' : 'Click to reveal email'}
+                                aria-label={
+                                  revealed
+                                    ? `Hide ${provider.label} account email`
+                                    : `Reveal ${provider.label} account email`
                                 }
-                              }}
-                              title={hasEmailInSubtitle && !revealed ? 'Click to reveal email' : undefined}
-                            >
-                              {displaySubtitle}
-                            </div>
+                              >
+                                {displaySubtitle}
+                              </button>
+                            ) : (
+                              <div className="provider-subtitle">{displaySubtitle}</div>
+                            )}
                           </div>
                         </div>
 
@@ -1367,6 +1525,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                             type="button"
                             className={`provider-menu-btn ${optionsExpanded ? 'open' : ''}`}
                             title={optionsExpanded ? 'Hide options' : 'Provider options'}
+                            aria-label={optionsExpanded ? `Hide ${provider.label} options` : `${provider.label} options`}
+                            aria-expanded={optionsExpanded}
                             onClick={() => {
                               setExpandedProviderOptions((prev) => ({
                                 ...prev,
@@ -1413,6 +1573,53 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                           </label>
                         </div>
                       </div>
+
+                      {showInstallGuidance && installGuidance && (
+                        <div className="provider-install-bar">
+                          {installGuidance.command ? (
+                            <div className="provider-install-cmd-wrap">
+                              <code className="provider-install-cmd">{installGuidance.command}</code>
+                              <button
+                                type="button"
+                                className="provider-install-copy"
+                                onClick={() => copyProviderInstallCommand(provider.id, installGuidance.command!)}
+                                title={
+                                  copiedInstallProviderId === provider.id
+                                    ? 'Copied install command'
+                                    : 'Copy install command'
+                                }
+                                aria-label={`Copy ${provider.label} install command`}
+                              >
+                                {copiedInstallProviderId === provider.id ? <Check size={12} /> : <Copy size={12} />}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[11.5px] text-[var(--text-muted)]">
+                              Install the {provider.label} CLI and ensure it is on your PATH.
+                            </span>
+                          )}
+                          <div className="provider-install-actions">
+                            <button
+                              type="button"
+                              className="provider-auth-button compact"
+                              onClick={() => void window.orion?.openExternalUrl?.(installGuidance.docsUrl)}
+                            >
+                              <SquareArrowOutUpRight size={12} />
+                              {installGuidance.docsLabel ?? 'Docs'}
+                            </button>
+                            <button
+                              type="button"
+                              className="provider-auth-button compact"
+                              disabled={providerUpdatesChecking || providerUpdatesRunning}
+                              onClick={() => void refreshProviderUpdates()}
+                              title={`Re-check whether ${provider.label} is installed`}
+                            >
+                              <RefreshCw size={12} className={providerUpdatesChecking ? 'spinning' : ''} />
+                              Re-check
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {optionsExpanded && optionDefs.length > 0 && (
                         <div className="provider-options">

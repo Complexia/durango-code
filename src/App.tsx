@@ -156,6 +156,7 @@ import ThemeSlot from './app/themes/ThemeSlot';
 import { ProjectPickerModal, type ProjectPickerView } from './app/ProjectPickerModal';
 import {
   compareSidebarV2Recent,
+  countSidebarThreadsStatus,
   mergeAttentionSince,
   pendingUserActions,
   sidebarRootThread,
@@ -166,9 +167,11 @@ import {
   threadsAwaitingUserAction,
   useStableIdList,
   useThreadsNeedingInput,
+  type PendingUserAction,
 } from './app/threadLists';
 import { UserActionCards } from './app/UserActions';
-import { ThreadPane } from './app/ThreadPane';
+import { SplitPanesGrid, ThreadPane } from './app/ThreadPane';
+import { PaneErrorBoundary } from './app/PaneErrorBoundary';
 import { BrowserPanel } from './app/BrowserPanel';
 import { tabsForThread, useBrowserTabs, useCloseTabsOfFinishedThreads, useThreadParents, type BrowserTab } from './app/useBrowserTabs';
 import { DeviceCard } from './app/DeviceCard';
@@ -1022,6 +1025,7 @@ const App: React.FC = () => {
     paneThreadIds,
     openThreadInSplit,
     closeThreadPane,
+    maximizeThreadPane,
     savedViews,
     activeSavedViewId,
     openSavedView,
@@ -1088,6 +1092,7 @@ const App: React.FC = () => {
       paneThreadIds: state.paneThreadIds,
       openThreadInSplit: state.openThreadInSplit,
       closeThreadPane: state.closeThreadPane,
+      maximizeThreadPane: state.maximizeThreadPane,
       savedViews: state.savedViews,
       activeSavedViewId: state.activeSavedViewId,
       openSavedView: state.openSavedView,
@@ -1558,22 +1563,33 @@ const App: React.FC = () => {
 
   const selectedThread = threads.find((t) => t.id === selectedThreadId);
   const selectedThreadContext = threadViewContext(selectedThread);
-  // Pinned above the composer (its own and its subagents'). Keyed by content
+  // Per-pane pending user actions & subagent question sources, keyed by content
   // so streaming output doesn't re-render the cards every token.
-  const selectedThreadUserActionsNow = selectedThreadId ? pendingUserActions(threads, selectedThreadId) : [];
-  const selectedThreadUserActionsKey = JSON.stringify(selectedThreadUserActionsNow);
-  const selectedThreadUserActions = useMemo(
-    () => selectedThreadUserActionsNow,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedThreadUserActionsKey]
+  const paneUserActionsCacheRef = useRef(new Map<string, { key: string; value: PendingUserAction[] }>());
+  const stablePaneUserActions = useCallback(
+    (threadId: string): PendingUserAction[] => {
+      const next = pendingUserActions(threads, threadId);
+      const key = JSON.stringify(next);
+      const cached = paneUserActionsCacheRef.current.get(threadId);
+      if (cached && cached.key === key) return cached.value;
+      paneUserActionsCacheRef.current.set(threadId, { key, value: next });
+      return next;
+    },
+    [threads]
   );
-  // Its running subagents' questions show above its composer too.
-  const selectedThreadQuestionSubagentsNow = selectedThreadId ? subagentQuestionSources(threads, selectedThreadId) : [];
-  const selectedThreadQuestionSubagentsKey = JSON.stringify(selectedThreadQuestionSubagentsNow);
-  const selectedThreadQuestionSubagents = useMemo(
-    () => selectedThreadQuestionSubagentsNow,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedThreadQuestionSubagentsKey]
+  const paneQuestionSubagentsCacheRef = useRef(
+    new Map<string, { key: string; value: ReturnType<typeof subagentQuestionSources> }>()
+  );
+  const stablePaneQuestionSubagents = useCallback(
+    (threadId: string) => {
+      const next = subagentQuestionSources(threads, threadId);
+      const key = JSON.stringify(next);
+      const cached = paneQuestionSubagentsCacheRef.current.get(threadId);
+      if (cached && cached.key === key) return cached.value;
+      paneQuestionSubagentsCacheRef.current.set(threadId, { key, value: next });
+      return next;
+    },
+    [threads]
   );
   // A thread on another machine by its id there (names the subagent there
   // that asked a question).
@@ -2681,6 +2697,10 @@ const App: React.FC = () => {
         compareSidebarV2Recent(attentionThreadIds)
       ),
     [attentionThreadIds, childThreadIds, sidebarV2Settled, threads, typedDraftThreadIds]
+  );
+  const sidebarThreadStatusCounts = useMemo(
+    () => countSidebarThreadsStatus(sidebarV2Lists, attentionThreadIds),
+    [attentionThreadIds, sidebarV2Lists]
   );
   const setSidebarV2ViewVisible = useCallback(
     (view: keyof SidebarV2Settings['views'], visible: boolean) =>
@@ -11952,6 +11972,7 @@ const App: React.FC = () => {
   const sidebarV2Actions = useMemo<SidebarV2Actions>(
     () => ({
       selectThread,
+      openThreadInSplit,
       setActiveTab,
       updateThread,
       branchThread: branchThreadWithFeedback,
@@ -11969,6 +11990,7 @@ const App: React.FC = () => {
     [
       branchThreadWithFeedback,
       deleteThreadWithRuntime,
+      openThreadInSplit,
       pinThread,
       readAheadRemoteThread,
       selectThread,
@@ -12055,6 +12077,8 @@ const App: React.FC = () => {
           // Retargeting an empty thread's project runs through the composer's
           // handler, which only ever addresses the focused thread.
           canChangeProject: focused && canChangeSelectedThreadProject,
+          userActions: stablePaneUserActions(threadId),
+          questionSubagents: stablePaneQuestionSubagents(threadId),
         },
       ];
     });
@@ -12065,6 +12089,8 @@ const App: React.FC = () => {
     paneThreadIds,
     selectedThreadId,
     stableMediaBaseDirs,
+    stablePaneQuestionSubagents,
+    stablePaneUserActions,
     threadViewContext,
     threads,
   ]);
@@ -12835,35 +12861,11 @@ const App: React.FC = () => {
 
   const composerNode = selectedThread ? (
     <div className="chat-input-area">
-      <UserActionCards
-        actions={selectedThreadUserActions}
-        currentThreadId={selectedThread.id}
-        onDone={onUserActionDone}
-        onReply={onUserActionReply}
-        onDismiss={onUserActionDismiss}
-        onWatch={onUserActionWatch}
-        onSecretAnswer={onSecretAnswer}
-      />
-      <CodexQuestions
-        threadId={selectedThread.id}
-        onAsyncAnswer={answerAsyncQuestion}
-        explainApproval={explainApproval}
-        subagents={selectedThreadQuestionSubagents}
-        remoteTitle={remoteThreadTitle}
-        remote={
-          selectedThread.remote?.threadId
-            ? {
-                machineId: selectedThread.remote.machineId,
-                machineName: selectedThread.remote.machineName,
-                threadId: selectedThread.remote.threadId,
-              }
-            : undefined
-        }
-      />
       <AgentFamilySwitcher
         currentThread={selectedThread}
         threads={threads}
         onSelect={selectThread}
+        onOpenInSplit={openThreadInSplit}
         split={threadPanes.length > 1}
       />
       {composerGitBar}
@@ -12934,6 +12936,7 @@ const App: React.FC = () => {
                         className="composer-task-action done"
                         onClick={() => markLinkedTaskDone(selectedThread.id, linkedTask.id)}
                         title="Mark the task as done in Durango Tasks"
+                        aria-label={`Mark ${linkedTask.title} as done`}
                       >
                         <CircleCheck size={13} />
                       </button>
@@ -12943,6 +12946,7 @@ const App: React.FC = () => {
                       className="composer-task-action"
                       onClick={() => unlinkTaskFromThread(selectedThread.id, linkedTask.id)}
                       title="Unlink task"
+                      aria-label={`Unlink ${linkedTask.title}`}
                     >
                       <X size={12} />
                     </button>
@@ -12976,6 +12980,7 @@ const App: React.FC = () => {
                         })
                       }
                       title="Stop loading this MCP in this thread"
+                      aria-label={`Remove @${server.nickname} MCP from thread`}
                     >
                       <X size={11} />
                     </button>
@@ -12999,6 +13004,7 @@ const App: React.FC = () => {
         <>
           <div className="model-picker-anchor" ref={modelPickerRef}>
             <button
+              type="button"
               className="model-trigger"
               onClick={() => {
                 if (isNativeSubagentThread || selectedTerminalRunning) return;
@@ -13268,6 +13274,7 @@ const App: React.FC = () => {
               {shouldShowAgentSettings && (
                 <div className="codex-settings-anchor" ref={codexSettingsRef}>
                   <button
+                    type="button"
                     className="codex-settings-trigger"
                     onClick={() => setCodexSettingsOpen((open) => !open)}
                     disabled={isNativeSubagentThread}
@@ -13339,6 +13346,7 @@ const App: React.FC = () => {
               {!isTerminalThread && (
                 <div className="task-picker-anchor" ref={taskPickerRef}>
                   <button
+                    type="button"
                     className={`model-trigger task-link-trigger ${linkedTaskIds.length > 0 ? 'linked' : ''}`}
                     onClick={() => setTaskPickerOpen((open) => !open)}
                     title={linkedTasksLabel}
@@ -13426,7 +13434,7 @@ const App: React.FC = () => {
               </div>
             )
           ) : (
-            <div className={`thread-panes count-${threadPanes.length}`}>
+            <SplitPanesGrid paneCount={threadPanes.length}>
               {threadPanes.map((pane) => {
                 const tasksCardState = tasksCardStates[pane.thread.id] ?? {
                   position: null,
@@ -13440,8 +13448,10 @@ const App: React.FC = () => {
                     project={pane.project}
                     focused={pane.focused}
                     split={threadPanes.length > 1}
+                    needsAttention={attentionThreadIds.has(pane.thread.id)}
                     onFocus={() => selectThread(pane.thread.id)}
                     onClose={() => closeThreadPane(pane.thread.id)}
+                    onMaximize={threadPanes.length > 1 ? () => maximizeThreadPane(pane.thread.id) : undefined}
                     statusDot={renderThreadStatusDot(pane.thread)}
                   >
                     <DeviceCard threadId={pane.thread.id} />
@@ -13482,46 +13492,75 @@ const App: React.FC = () => {
                         </React.Suspense>
                       )
                     ) : (
-                      <ChatTranscript
+                      <PaneErrorBoundary name="Conversation" resetKey={pane.thread.id}>
+                        <ChatTranscript
+                          threadId={pane.thread.id}
+                          projectName={pane.project?.name}
+                          canChangeProject={pane.canChangeProject}
+                          onOpenProjectPicker={openProjectPicker}
+                          agentModels={agentModels}
+                          mediaBaseDirs={pane.mediaBaseDirs}
+                          isSending={pane.isSending}
+                          remoteMachineUnreachable={
+                            pane.thread.remote
+                              ? remoteMachineUnreachableReason(pane.thread.remote.machineId)
+                              : undefined
+                          }
+                          steerSupported={pane.steerSupported}
+                          steerReady={pane.steerReady}
+                          authenticatingProviderId={authenticatingProviderId}
+                          {...paneChatRefs(pane.thread.id)}
+                          chatScrollPositionsRef={chatScrollPositionsRef}
+                          tasksCardPosition={tasksCardState.position}
+                          tasksCardCollapsed={tasksCardState.collapsed}
+                          tasksCardDismissedFor={tasksCardState.dismissedFor}
+                          onMoveTasksCard={moveTasksCard}
+                          onToggleTasksCard={toggleTasksCard}
+                          onDismissTasksCard={dismissTasksCard}
+                          onMarkTaskDone={markLinkedTaskDone}
+                          onUnlinkTask={unlinkTaskFromThread}
+                          onDismissBtwExchange={dismissBtwExchange}
+                          onAuthenticateProvider={handleAuthenticateProvider}
+                          onContinueRetryableError={handleContinueRetryableError}
+                          onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
+                          onSteerQueuedMessage={steerQueuedMessage}
+                          onEditMessage={beginEditMessage}
+                          onSendMcpAppMessage={handleSendMcpAppMessage}
+                        />
+                      </PaneErrorBoundary>
+                    )}
+                    <div className={`pane-attention-area${pane.focused ? ' with-composer' : ''}`}>
+                      <UserActionCards
+                        actions={pane.userActions}
+                        currentThreadId={pane.thread.id}
+                        onDone={onUserActionDone}
+                        onReply={onUserActionReply}
+                        onDismiss={onUserActionDismiss}
+                        onWatch={onUserActionWatch}
+                        onSecretAnswer={onSecretAnswer}
+                      />
+                      <CodexQuestions
                         threadId={pane.thread.id}
-                        projectName={pane.project?.name}
-                        canChangeProject={pane.canChangeProject}
-                        onOpenProjectPicker={openProjectPicker}
-                        agentModels={agentModels}
-                        mediaBaseDirs={pane.mediaBaseDirs}
-                        isSending={pane.isSending}
-                        remoteMachineUnreachable={
-                          pane.thread.remote
-                            ? remoteMachineUnreachableReason(pane.thread.remote.machineId)
+                        onAsyncAnswer={answerAsyncQuestion}
+                        explainApproval={explainApproval}
+                        subagents={pane.questionSubagents}
+                        remoteTitle={remoteThreadTitle}
+                        remote={
+                          pane.thread.remote?.threadId
+                            ? {
+                                machineId: pane.thread.remote.machineId,
+                                machineName: pane.thread.remote.machineName,
+                                threadId: pane.thread.remote.threadId,
+                              }
                             : undefined
                         }
-                        steerSupported={pane.steerSupported}
-                        steerReady={pane.steerReady}
-                        authenticatingProviderId={authenticatingProviderId}
-                        {...paneChatRefs(pane.thread.id)}
-                        chatScrollPositionsRef={chatScrollPositionsRef}
-                        tasksCardPosition={tasksCardState.position}
-                        tasksCardCollapsed={tasksCardState.collapsed}
-                        tasksCardDismissedFor={tasksCardState.dismissedFor}
-                        onMoveTasksCard={moveTasksCard}
-                        onToggleTasksCard={toggleTasksCard}
-                        onDismissTasksCard={dismissTasksCard}
-                        onMarkTaskDone={markLinkedTaskDone}
-                        onUnlinkTask={unlinkTaskFromThread}
-                        onDismissBtwExchange={dismissBtwExchange}
-                        onAuthenticateProvider={handleAuthenticateProvider}
-                        onContinueRetryableError={handleContinueRetryableError}
-                        onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
-                        onSteerQueuedMessage={steerQueuedMessage}
-                        onEditMessage={beginEditMessage}
-                        onSendMcpAppMessage={handleSendMcpAppMessage}
                       />
-                    )}
+                    </div>
                     {pane.focused ? composerNode : null}
                   </ThreadPane>
                 );
               })}
-            </div>
+            </SplitPanesGrid>
           )}
         </div>
   );
@@ -13975,9 +14014,11 @@ const App: React.FC = () => {
       )}
 
       {settingsOpen && (
-        <React.Suspense fallback={<div className="settings-page" />}>
-          <SettingsPage {...settingsPageModel} />
-        </React.Suspense>
+        <PaneErrorBoundary name="Settings" resetKey={settingsTab}>
+          <React.Suspense fallback={<div className="settings-page" />}>
+            <SettingsPage {...settingsPageModel} />
+          </React.Suspense>
+        </PaneErrorBoundary>
       )}
 
       {!settingsOpen && (
@@ -13985,17 +14026,29 @@ const App: React.FC = () => {
           {/* ========== AGENTS TAB ========== */}
           {/* The sidebar's Bots tab: bots, the projects window, and a bot's conversation. */}
           {activeTab === 'agents' && botsTabOpen && (
-            <React.Suspense fallback={<BotsTabLoading sidebarFooterProps={sidebarFooterProps} />}>
-              <BotsWorkspace
-                sidebarFooterProps={sidebarFooterProps}
-                threadPanel={agentsThreadPanel}
-                onNewThread={stableAgentsSidebarActions.handleCreateThread}
-                threadActions={sidebarV2Actions}
-                attentionThreadIds={attentionThreadIds}
-                paneThreadIds={paneThreadIds}
-                userActionHandlers={botUserActionHandlers}
-              />
-            </React.Suspense>
+            <PaneErrorBoundary name="Bots">
+              <React.Suspense
+                fallback={
+                  <BotsTabLoading
+                    sidebarFooterProps={sidebarFooterProps}
+                    attentionThreadCount={sidebarThreadStatusCounts.attentionCount}
+                    runningThreadCount={sidebarThreadStatusCounts.runningCount}
+                  />
+                }
+              >
+                <BotsWorkspace
+                  sidebarFooterProps={sidebarFooterProps}
+                  threadPanel={agentsThreadPanel}
+                  onNewThread={stableAgentsSidebarActions.handleCreateThread}
+                  threadActions={sidebarV2Actions}
+                  attentionThreadIds={attentionThreadIds}
+                  paneThreadIds={paneThreadIds}
+                  userActionHandlers={botUserActionHandlers}
+                  attentionThreadCount={sidebarThreadStatusCounts.attentionCount}
+                  runningThreadCount={sidebarThreadStatusCounts.runningCount}
+                />
+              </React.Suspense>
+            </PaneErrorBoundary>
           )}
           {/* The Threads tab: the flat thread list and the thread view. */}
           {activeTab === 'agents' && !botsTabOpen && (
@@ -14022,33 +14075,36 @@ const App: React.FC = () => {
 
               {/* Main Panel: Thread view (also the Bots tab's when a thread is open there) */}
               {agentsThreadPanel}
-
-              {browserVisible && (
-                <BrowserPanel
-                  tabs={browserPanelTabs}
-                  selectedTabId={browserActiveTabId}
-                  onSelectTab={setBrowserSelectedTabId}
-                  focusedThreadId={selectedThreadId}
-                  focusedProjectPath={activeWorkingDir}
-                  ownerLabel={browserOwnerLabel}
-                  expanded={browserExpanded}
-                  onExpand={expandBrowser}
-                  onCollapse={collapseBrowser}
-                  minimized={browserMinimized}
-                  onMinimizedChange={setBrowserMinimized}
-                  onClose={closeBrowser}
-                />
-              )}
             </>
+          )}
+
+          {/* Built-in browser stays mounted across Threads <-> Bots switches while on the Agents tab. */}
+          {activeTab === 'agents' && browserVisible && (
+            <BrowserPanel
+              tabs={browserPanelTabs}
+              selectedTabId={browserActiveTabId}
+              onSelectTab={setBrowserSelectedTabId}
+              focusedThreadId={selectedThreadId}
+              focusedProjectPath={activeWorkingDir}
+              ownerLabel={browserOwnerLabel}
+              expanded={browserExpanded}
+              onExpand={expandBrowser}
+              onCollapse={collapseBrowser}
+              minimized={browserMinimized}
+              onMinimizedChange={setBrowserMinimized}
+              onClose={closeBrowser}
+            />
           )}
 
           {/* ========== CODE TAB ========== */}
           {activeTab === 'code' && (
-            <CodeWorkspace
-              runningAgentCount={runningAgentCount}
-              turnRefreshTick={treeTurnRefreshTick}
-              sidebarFooterProps={sidebarFooterProps}
-            />
+            <PaneErrorBoundary name="Code">
+              <CodeWorkspace
+                runningAgentCount={runningAgentCount}
+                turnRefreshTick={treeTurnRefreshTick}
+                sidebarFooterProps={sidebarFooterProps}
+              />
+            </PaneErrorBoundary>
           )}
         </div>
       )}

@@ -313,6 +313,49 @@ export const subagentReportText = (messages: Pick<Message, 'role' | 'content'>[]
 export const turnReportsToAgent = (thread: Pick<Thread, 'spawnId' | 'spawnedBy'>, fromAgent?: boolean): boolean =>
   Boolean(thread.spawnId) || (fromAgent === true && Boolean(thread.spawnedBy));
 
+export type SidebarThreadFilter = {
+  attentionOnly?: boolean;
+  projectId?: string | null;
+};
+
+/**
+ * Filter a sidebar thread list by optional "Needs attention" and project criteria.
+ */
+export const filterSidebarThreads = (
+  threads: readonly Thread[],
+  filter: SidebarThreadFilter,
+  attentionThreadIds: ReadonlyMap<string, number>
+): Thread[] => {
+  const { attentionOnly = false, projectId = null } = filter;
+  if (!attentionOnly && !projectId) return threads as Thread[];
+  return threads.filter((thread) => {
+    if (projectId && thread.projectId !== projectId) return false;
+    if (attentionOnly && threadSidebarTone(thread, attentionThreadIds.has(thread.id)) !== 'attention') return false;
+    return true;
+  });
+};
+
+/**
+ * Counts unique non-settled sidebar threads that need user attention or are
+ * actively running, powering the symmetric Threads tab badge in SidebarModeHeader.
+ */
+export const countSidebarThreadsStatus = (
+  lists: SidebarV2Lists,
+  attentionThreadIds: ReadonlyMap<string, number>
+): { attentionCount: number; runningCount: number } => {
+  const attentionIds = new Set<string>();
+  const activeThreads = [...lists.recent, ...lists.pinned, ...lists.working, ...lists.snoozed];
+  for (const thread of activeThreads) {
+    if (threadSidebarTone(thread, attentionThreadIds.has(thread.id)) === 'attention') {
+      attentionIds.add(thread.id);
+    }
+  }
+  return {
+    attentionCount: attentionIds.size,
+    runningCount: lists.working.length,
+  };
+};
+
 /** Stable Set identity for an id list, so memoized consumers don't churn. */
 export const useStableIdList = (ids: string[]) => {
   const key = ids.join('\u0000');

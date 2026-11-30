@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Folder, FolderOpen, X } from 'lucide-react';
+import { Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
@@ -314,10 +314,17 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         <div className="sidebar-header">
           <span>Explorer</span>
           <div className="flex gap-1">
-            <button onClick={handleOpenFolderForCode} className="btn secondary small" title="Open folder">
-              <FolderOpen size={13} />
+            <button
+              type="button"
+              onClick={handleOpenFolderForCode}
+              className="btn secondary small"
+              title="Open folder"
+              aria-label="Open folder"
+            >
+              <FolderOpen size={13} aria-hidden="true" />
             </button>
             <button
+              type="button"
               onClick={() => {
                 if (selectedProject) {
                   setWorkspacePath(selectedProject.path);
@@ -329,17 +336,20 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
               }}
               className="btn secondary small"
               title="Use selected project as workspace"
+              aria-label="Use selected project as workspace"
             >
-              <Folder size={13} />
+              <Folder size={13} aria-hidden="true" />
             </button>
             <button
+              type="button"
               onClick={() => {
                 refreshTree();
               }}
               className="btn secondary small"
-              title="Refresh"
+              title="Refresh explorer"
+              aria-label="Refresh explorer"
             >
-              ↻
+              <RefreshCw size={13} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -349,7 +359,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
             <div className="empty-state p-6">
               <Folder size={32} />
               <div className="mt-1">No folder open</div>
-              <button onClick={handleOpenFolderForCode} className="btn mt-3">
+              <button type="button" onClick={handleOpenFolderForCode} className="btn mt-3">
                 Open Folder
               </button>
               {projects.length > 0 && (

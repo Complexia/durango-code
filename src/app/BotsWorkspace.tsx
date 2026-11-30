@@ -311,6 +311,9 @@ type WorkspaceProps = {
   threadActions: SidebarV2Actions;
   attentionThreadIds: ReadonlyMap<string, number>;
   paneThreadIds: string[];
+  /** Counts for the symmetric Threads tab badge in SidebarModeHeader. */
+  attentionThreadCount?: number;
+  runningThreadCount?: number;
 };
 
 /** A row of the projects window: alias to CommandCenterProject. */
@@ -392,6 +395,8 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   threadActions,
   attentionThreadIds,
   userActionHandlers,
+  attentionThreadCount = 0,
+  runningThreadCount = 0,
 }: WorkspaceProps) {
   const v3 = useOrionStore((state) => state.sidebarV3Settings);
   const selectedBotId = v3?.selectedBotId ?? null;
@@ -1153,7 +1158,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     <>
       <div className="sidebar agents-sidebar bots-font" ref={sidebarRef}>
         {/* Projects and the Threads | Bots switch: the same header as the Threads tab's. */}
-        <SidebarModeHeader />
+        <SidebarModeHeader
+          attentionThreadCount={attentionThreadCount}
+          runningThreadCount={runningThreadCount}
+        />
         <div className="h-2 shrink-0" aria-hidden />
         {mode === 'local' && (
           <div className="px-3.5 pb-2 text-[11px] leading-snug text-neutral-500">

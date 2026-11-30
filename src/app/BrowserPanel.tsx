@@ -430,7 +430,7 @@ export const BrowserPanel = ({
                 <button
                   type="button"
                   aria-label={`Close ${candidate.title || 'tab'}`}
-                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-0 hover:bg-white/10 group-hover:opacity-100"
+                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-0 hover:bg-white/10 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                   onClick={(event) => {
                     event.stopPropagation();
                     void api?.close(candidate.id);

@@ -25,8 +25,20 @@ const TABS: Record<SidebarTab, { label: string; Icon: typeof Bot }> = {
   bots: { label: 'Bots', Icon: Bot },
 };
 
-/** `transient`: the copy shown while the Bots view loads; it takes focus but leaves the handoff for the real one. */
-export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transient = false }: { transient?: boolean }) {
+export type SidebarModeHeaderProps = {
+  /** The copy shown while the Bots view loads; it takes focus but leaves the handoff for the real one. */
+  transient?: boolean;
+  /** Number of active threads needing user input/attention (shown on Threads tab while viewing Bots/Projects). */
+  attentionThreadCount?: number;
+  /** Number of currently running threads (shown on Threads tab while viewing Bots/Projects). */
+  runningThreadCount?: number;
+};
+
+export const SidebarModeHeader = React.memo(function SidebarModeHeader({
+  transient = false,
+  attentionThreadCount = 0,
+  runningThreadCount = 0,
+}: SidebarModeHeaderProps) {
   const tab = useOrionStore((state) => state.sidebarTab);
   const setSidebarTab = useOrionStore((state) => state.setSidebarTab);
   const projectCount = useOrionStore((state) => state.projects.length);
@@ -73,8 +85,8 @@ export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transie
     select(target, true);
   };
 
-  const showBadge = tab !== 'bots' && (badge.unread > 0 || badge.working || badge.needsYou);
-  const badgeLabel =
+  const showBotsBadge = tab !== 'bots' && (badge.unread > 0 || badge.working || badge.needsYou);
+  const botsBadgeLabel =
     badge.unread > 0
       ? `${badge.unread} unread`
       : badge.needsYou
@@ -82,6 +94,14 @@ export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transie
         : badge.working
           ? 'a bot is working'
           : '';
+
+  const showThreadsBadge = tab !== 'threads' && (attentionThreadCount > 0 || runningThreadCount > 0);
+  const threadsBadgeLabel =
+    attentionThreadCount > 0
+      ? `${attentionThreadCount} ${attentionThreadCount === 1 ? 'thread needs' : 'threads need'} you`
+      : runningThreadCount > 0
+        ? `${runningThreadCount} ${runningThreadCount === 1 ? 'thread' : 'threads'} working`
+        : '';
 
   return (
     <div className="sidebar-mode-header">
@@ -100,6 +120,12 @@ export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transie
         {SIDEBAR_TABS.map((id) => {
           const { label, Icon } = TABS[id];
           const selected = tab === id;
+          const ariaLabel =
+            id === 'bots' && showBotsBadge
+              ? `${label}, ${botsBadgeLabel}`
+              : id === 'threads' && showThreadsBadge
+                ? `${label}, ${threadsBadgeLabel}`
+                : undefined;
           return (
             <button
               key={id}
@@ -111,14 +137,28 @@ export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transie
               id={`sidebar-tab-${id}`}
               aria-selected={selected}
               tabIndex={selected ? 0 : -1}
-              aria-label={id === 'bots' && showBadge ? `${label}, ${badgeLabel}` : undefined}
+              aria-label={ariaLabel}
+              title={
+                id === 'threads' && showThreadsBadge
+                  ? threadsBadgeLabel
+                  : id === 'bots' && showBotsBadge
+                    ? botsBadgeLabel
+                    : undefined
+              }
               className={`sidebar-mode-tab ${selected ? 'active' : ''}`}
               onClick={() => select(id)}
               onPointerEnter={id === 'bots' ? () => void loadBotsWorkspace() : undefined}
             >
               <Icon size={14} aria-hidden />
               <span>{label}</span>
-              {id === 'bots' && showBadge && (
+              {id === 'threads' && showThreadsBadge && (
+                <span className="sidebar-mode-tab-badge-slot" aria-hidden>
+                  <span
+                    className={`sidebar-mode-tab-dot ${attentionThreadCount > 0 ? 'needs-you' : 'working animate-pulse'}`}
+                  />
+                </span>
+              )}
+              {id === 'bots' && showBotsBadge && (
                 <span className="sidebar-mode-tab-badge-slot" aria-hidden>
                   {badge.unread > 0 ? (
                     <span className="sidebar-mode-tab-count">{badge.unread > 99 ? '99+' : badge.unread}</span>
@@ -139,12 +179,20 @@ export const SidebarModeHeader = React.memo(function SidebarModeHeader({ transie
  * The Bots tab while its code loads (the first open, if the pointer never
  * reached its tab first): the same sidebar frame and header, so nothing moves.
  */
-export const BotsTabLoading: React.FC<{ sidebarFooterProps: SidebarFooterProps }> = ({ sidebarFooterProps }) => {
+export const BotsTabLoading: React.FC<{
+  sidebarFooterProps: SidebarFooterProps;
+  attentionThreadCount?: number;
+  runningThreadCount?: number;
+}> = ({ sidebarFooterProps, attentionThreadCount = 0, runningThreadCount = 0 }) => {
   const { sidebarRef, resizeHandle } = useSidebarResize({ storageKey: AGENTS_SIDEBAR_STORAGE_KEY, label: 'Agents sidebar' });
   return (
     <>
       <div className="sidebar agents-sidebar" ref={sidebarRef}>
-        <SidebarModeHeader transient />
+        <SidebarModeHeader
+          transient
+          attentionThreadCount={attentionThreadCount}
+          runningThreadCount={runningThreadCount}
+        />
         <div className="sidebar-content agents-sidebar-content" />
         <SidebarFooter {...sidebarFooterProps} />
         {resizeHandle}

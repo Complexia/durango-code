@@ -81,6 +81,7 @@ export const SidebarFooter = React.memo(function SidebarFooter({
         className={`sidebar-account-button ${accountState.authenticated ? 'signed-in' : ''}`}
         onClick={accountState.authenticated ? onOpenAccount : onStartAccountAuth}
         title={accountState.authenticated ? accountName : 'Sign in to your Durango account'}
+        aria-label={accountState.authenticated ? `Account: ${accountName}` : 'Sign in to your Durango account'}
         disabled={accountLoading || accountBusy}
       >
         {accountState.authenticated && accountState.user?.imageUrl ? (
@@ -88,12 +89,18 @@ export const SidebarFooter = React.memo(function SidebarFooter({
         ) : accountState.authenticated ? (
           <span>{accountInitials || 'D'}</span>
         ) : (
-          <LogIn size={16} />
+          <LogIn size={16} aria-hidden="true" />
         )}
       </button>
       <ThemeSlot name="sidebar-bottom" />
-      <button type="button" className="sidebar-settings-button" onClick={onOpenSettings} title="Settings">
-        <Settings size={16} />
+      <button
+        type="button"
+        className="sidebar-settings-button"
+        onClick={onOpenSettings}
+        title="Settings"
+        aria-label="Settings"
+      >
+        <Settings size={16} aria-hidden="true" />
       </button>
     </div>
   );
