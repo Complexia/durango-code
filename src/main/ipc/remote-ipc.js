@@ -214,11 +214,8 @@ export function registerRemoteIpc({
   ipcMain.handle('remote:pair', afterRemoteControlInit((_event, input) => pairWithRemoteHost(input)));
   ipcMain.handle('remote:removeMachine', afterRemoteControlInit((_event, input) => removeRemoteMachine(input)));
   ipcMain.handle('remote:connectMachine', afterRemoteControlInit((_event, input) => connectRemoteMachine(input)));
-  ipcMain.handle('remote:disconnectMachine', afterRemoteControlInit((_event, input) => disconnectRemoteMachine(input)));
-  ipcMain.handle('remote:fetchSnapshot', afterRemoteControlInit((_event, input) => fetchRemoteSnapshot(input)));
   ipcMain.handle('remote:fetchThread', afterRemoteControlInit((_event, input) => fetchRemoteThread(input)));
   ipcMain.handle('remote:runTurn', afterRemoteControlInit((_event, input) => runRemoteTurn(input)));
-  ipcMain.handle('remote:checkoutSource', afterRemoteControlInit((_event, input) => checkoutRemoteSource(input)));
   ipcMain.handle('remote:stopTurn', afterRemoteControlInit((_event, input) => stopRemoteTurn(input)));
   ipcMain.handle('remote:retryTurn', afterRemoteControlInit((_event, input) => retryRemoteTurn(input)));
   ipcMain.handle('remote:steerTurn', afterRemoteControlInit((_event, input) => steerRemoteTurn(input)));

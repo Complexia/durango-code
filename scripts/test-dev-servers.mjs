@@ -1,21 +1,14 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-
-const sourceUrl = new URL('../src/main/dev-servers.js', import.meta.url);
-const source = (await fs.readFile(sourceUrl, 'utf8')).replace(
-  "import { execFileAsync } from './shell-env.js';",
-  'const execFileAsync = (...args) => globalThis.__testExecFileAsync(...args);'
-);
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
-
-globalThis.__testExecFileAsync = async () => ({ stdout: '' });
-const {
+import {
   devServerUrlForPort,
   killDevServers,
   listDevServers,
   runTool,
+  setDevServersExecFile,
   uniqueSessionThreadsByCwd,
-} = await import(moduleUrl);
+} from '../src/main/dev-servers.js';
+
+setDevServersExecFile(async () => ({ stdout: '' }));
 
 assert.equal(devServerUrlForPort(3000), 'http://localhost:3000');
 assert.throws(() => devServerUrlForPort('https://example.com'), /Invalid dev server port/);
@@ -40,9 +33,9 @@ assert.deepEqual(
 );
 
 const expectedLsofExit = Object.assign(new Error('no matches'), { code: 1, stdout: '' });
-globalThis.__testExecFileAsync = async () => {
+setDevServersExecFile(async () => {
   throw expectedLsofExit;
-};
+});
 assert.equal(
   await runTool('lsof', [], { acceptedExitCodes: [1] }),
   '',
@@ -54,14 +47,14 @@ for (const failure of [
   Object.assign(new Error('timed out'), { code: null, killed: true, signal: 'SIGTERM', stdout: '' }),
   Object.assign(new Error('unexpected exit'), { code: 2, stdout: 'partial' }),
 ]) {
-  globalThis.__testExecFileAsync = async () => {
+  setDevServersExecFile(async () => {
     throw failure;
-  };
+  });
   await assert.rejects(runTool('lsof', [], { acceptedExitCodes: [1] }), (error) => error === failure);
 }
 
 const psFailure = Object.assign(new Error('ps failed'), { code: 1, stdout: '' });
-globalThis.__testExecFileAsync = async (file, args) => {
+setDevServersExecFile(async (file, args) => {
   if (file === 'lsof' && args.includes('-iTCP')) {
     return { stdout: 'p4242\ncnode\nn*:3000\n' };
   }
@@ -70,7 +63,7 @@ globalThis.__testExecFileAsync = async (file, args) => {
   }
   if (file === 'ps') throw psFailure;
   return { stdout: '' };
-};
+});
 const failedScan = await listDevServers({ roots: ['/tmp/project'] });
 assert.equal(failedScan.ok, false);
 assert.match(failedScan.error, /ps failed/);

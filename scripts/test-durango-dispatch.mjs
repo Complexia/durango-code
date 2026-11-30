@@ -59,16 +59,7 @@ import {
   userActionText,
 } from '../src/app/durangoDispatch.ts';
 import { clipMiddle, compactFileLinks } from '../src/report-clip.js';
-// stream-adapters.js as a plain Node module (its one Electron import is a seam):
-// the Claude driver builds a run's steps with it.
-const { extractActivitiesFromJsonEvent } = await import(
-  `data:text/javascript;base64,${Buffer.from(
-    (await fs.readFile(new URL('../src/main/stream-adapters.js', import.meta.url), 'utf8'))
-      .replace("import { shell } from 'electron';", 'const shell = {};')
-      .replace("import path from 'node:path';", "import path from 'node:path';")
-      .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`)
-  ).toString('base64')}`
-);
+import { extractActivitiesFromJsonEvent } from '../src/main/stream-adapters.js';
 
 const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-durango-dispatch-'));
 

@@ -42,10 +42,6 @@ export function assertReleaseSourceCommitted(rootDir) {
     'package.json': (json) => {
       delete json.version;
     },
-    'package-lock.json': (json) => {
-      delete json.version;
-      if (json.packages?.['']) delete json.packages[''].version;
-    },
   };
   const unexpected = capture(rootDir, 'git', ['status', '--porcelain', '--untracked-files=all'])
     .split('\n')

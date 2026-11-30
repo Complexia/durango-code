@@ -13,9 +13,12 @@ export default defineConfig({
       // it must stay external so it resolves from node_modules at runtime
       // instead of being bundled into the main-process bundle. Packaging
       // copies it in via the packageAfterCopy hook in forge.config.js.
+      // libheif-js (LGPL WebAssembly HEIC decoder) is also copied separately
+      // in forge.config.js and loaded at runtime via createRequire, so keep it
+      // external rather than inlining it into main.js.
       // node:sqlite is a builtin the forge vite plugin's externals list
       // predates; without this the dev build stubs it out and fails.
-      external: ['node-pty', 'node:sqlite'],
+      external: ['node-pty', 'node:sqlite', 'libheif-js', 'libheif-js/wasm-bundle'],
     },
   },
 });

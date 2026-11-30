@@ -1111,11 +1111,13 @@ export const McpAppVisual: React.FC<McpAppVisualProps> = ({
         if (outcome && outcome.ok) {
           postToApp(buildMcpAppRpcResult(active.id, outcome.result));
         } else {
+          const errorCode = outcome && !outcome.ok && 'code' in outcome ? outcome.code : undefined;
+          const errorMessage = outcome && !outcome.ok && 'error' in outcome ? outcome.error : undefined;
           postToApp(
             buildMcpAppRpcError(
               active.id,
-              (outcome && !outcome.ok && outcome.code) || -32000,
-              (outcome && !outcome.ok && outcome.error) || 'Tool call failed.'
+              errorCode || -32000,
+              errorMessage || 'Tool call failed.'
             )
           );
         }

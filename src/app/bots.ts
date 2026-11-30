@@ -4,6 +4,7 @@
 // are never blocked, and its replies may run on this machine's Claude Code.
 
 import { sortProjectBots } from './botOrder';
+import type { BotThreadRequest } from './botThreadRequests';
 
 export type DesktopBot = {
   id: string;

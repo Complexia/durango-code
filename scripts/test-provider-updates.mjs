@@ -159,15 +159,7 @@ try {
   await rm(claudeFixtureDir, { recursive: true });
 }
 
-const streamAdapterSource = (await readFile(
-  new URL('../src/main/stream-adapters.js', import.meta.url),
-  'utf8'
-))
-  .replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };')
-  .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`);
-const { isTerminalJsonEvent } = await import(
-  `data:text/javascript;base64,${Buffer.from(streamAdapterSource).toString('base64')}`
-);
+const { isTerminalJsonEvent } = await import('../src/main/stream-adapters.js');
 assert.equal(
   isTerminalJsonEvent('muse', { payload_type: 'run.terminal.completed' }),
   true,

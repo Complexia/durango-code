@@ -9,7 +9,7 @@ Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). U
 ## Architecture
 
 - **Main process:** `src/main.js` (bootstrap, auth, window/CSP, browser, lifecycle, storage) delegates domain IPC handlers to `src/main/ipc/*` (`agent-turns.js`, `bots-ipc.js`, `cloud-ipc.js`, `durango-ipc.js`, `fs-ipc.js`, `remote-ipc.js`, `workspaces-ipc.js`), PTY sessions to `src/main/terminal-manager.js`, and core logic to `src/main/*`.
-- **Preload bridge:** `src/preload.js` exposes the typed `window.orion` API via `contextBridge` (do not expose raw `ipcRenderer`).
+- **Preload bridge:** `src/preload.ts` exposes the typed `window.orion` API (`OrionBridgeApi` + `IPC_CHANNELS` in `src/shared/ipc-contracts.ts`) via `contextBridge` (do not expose raw `ipcRenderer`).
 - **Renderer:** `src/App.tsx` (top-level shell, pane layout, turn coordination) + feature components/helpers/hooks in `src/app/*` (`threadHelpers.ts`, `modelReasoning.ts`, `turnController.ts`, `hooks/*`), `src/app/bots/*`, and `src/app/themes/*`.
 - **State & shared contracts:** `src/store.ts` (Zustand store composed from `src/store/*`: `types.ts`, `defaults.ts`, `persistence.ts`, `settingsSlice.ts`, `projectsSlice.ts`, `threadsSlice.ts`, `transcriptSlice.ts`, `remoteMirrorsSlice.ts`, `uiLayoutSlice.ts`), `src/types.d.ts` (IPC & renderer types), `src/agentCatalog.ts` (built-in provider/model definitions), `src/index.css` (ordered `@import` manifest for `src/styles/*`: `tokens.css`, `shell.css`, `settings.css`, `sidebar.css`, `thread.css`, `markdown.css`, `composer.css`, `code-workspace.css`, `modals.css`, `bots.css`).
 - **Large-file hygiene:** `src/main.js` and `src/App.tsx` are multi-thousand-line hubs. Read targeted sections or jump straight to the domain modules below; put new logic in focused modules under `src/main/` or `src/app/`.
@@ -35,15 +35,13 @@ Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). U
 
 All test scripts live in `scripts/test-*.{mjs,ts,tsx}` and are orchestrated by `scripts/run-tests.mjs`:
 
-- **`bun run test:changed`** — start here; runs only test scripts mapped to your git-changed files.
+- **`bun run typecheck`** — strict TypeScript check (`tsc --noEmit` via `tsconfig.json`) across `src/` (including `src/preload.ts` against `Window.orion`).
+- **`bun run lint`** — fast `oxlint` correctness + `react/rules-of-hooks` + `no-undef` check across `src/`.
+- **`bun run test:changed`** — start here; runs only test scripts mapped to your git-changed files via the static import graph.
 - **`bun run test:unit`** — fast parallel non-Electron suite. Supports `-- --filter <substr>` and `-- --list`.
 - **`bun run test:electron`** — Electron-backed suite. Prefer `-- --filter <name>` (e.g., `bun run test:electron -- --filter mcp-http-bridge`) instead of running all when only one subsystem changed.
-- **No `tsconfig.json`:** Vite transpiles TypeScript without typechecking.
+- **Build & syntax checks:**
   - Renderer fast compile check: `bunx vite build --config vite.renderer.config.mjs`
-  - Renderer typecheck (compare against `main` to spot new errors; write flags inline — zsh does not word-split `$VAR`):
-    ```bash
-    ./node_modules/.bin/tsc --noEmit --jsx react-jsx --skipLibCheck --strict --esModuleInterop --moduleResolution bundler --module esnext --target es2022 --lib es2023,dom,dom.iterable src/App.tsx src/types.d.ts
-    ```
   - Main-process syntax check (ESM): `node --input-type=module --check < src/main.js`
 - **Match test effort to risk:** add or update tests for logic, IPC/driver behavior, or bug fixes; skip inventing new harnesses for small UI, layout, or copy tweaks.
 - **UI verification:** follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md) to launch an isolated scratch profile and drive it over CDP without touching the user's running app or data.

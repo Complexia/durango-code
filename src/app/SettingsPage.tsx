@@ -382,7 +382,7 @@ export type SettingsPageProps = {
   appUpdateState: AppUpdateState | null;
   appUpdateBusy: boolean;
   whatsNew: WhatsNewState | null;
-  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  setSettingsOpen: (open: boolean) => void;
   settingsTab: SettingsTab;
   setSettingsTab: React.Dispatch<React.SetStateAction<SettingsTab>>;
   /** Opens a skill's folder in the Code tab with its SKILL.md active. */
@@ -666,7 +666,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
         error: error instanceof Error ? error.message : 'Could not load Antigravity ACP details.',
       }));
       if (seq !== antigravityInfoSeqRef.current) return;
-      if (info.stale) {
+      if ('stale' in info && info.stale) {
         void refreshAntigravityInfo(true);
         return;
       }
@@ -675,7 +675,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
         planTier: info.planTier ?? null,
         authMethods: Array.isArray(info.authMethods) ? info.authMethods : [],
         supportsLogout: Boolean(info.supportsLogout),
-        environment: info.environment,
+        environment: 'environment' in info ? info.environment : undefined,
         error: info.ok === false ? (info.error ?? 'Could not load Antigravity ACP details.') : null,
         loading: false,
       });

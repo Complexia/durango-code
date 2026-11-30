@@ -6,7 +6,7 @@ export type RootFileDropContext = {
   settingsOpen: boolean;
   activeTab: 'agents' | 'code';
   botsTabOpen: boolean;
-  sidebarV3View: 'bot' | 'thread' | 'projects' | 'project';
+  sidebarV3View: 'bot' | 'thread' | 'projects' | 'project' | 'sweep';
   hasModalOpen: boolean;
   canAttachToThread: boolean;
   hasBotDropHandler: boolean;
@@ -91,7 +91,11 @@ export const resolveRootFileDropTarget = (context: RootFileDropContext): RootFil
     if (context.sidebarV3View === 'thread') {
       return context.canAttachToThread ? 'thread' : 'none';
     }
-    if (context.sidebarV3View === 'projects' || context.sidebarV3View === 'project') {
+    if (
+      context.sidebarV3View === 'projects' ||
+      context.sidebarV3View === 'project' ||
+      context.sidebarV3View === 'sweep'
+    ) {
       return 'none';
     }
     return context.hasBotDropHandler ? 'bot' : 'none';

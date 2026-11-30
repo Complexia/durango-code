@@ -132,7 +132,14 @@ export const SUBAGENT_REASONING_EMIT_MS = 200;
 // onMeta (optional) observes every subagent lifecycle upsert. Providers whose
 // stream says nothing about their own spawns use it to mirror each subagent as
 // a step on the parent run, the way claude's Task tool_use row does.
-export const createSubagentTracker = ({ providerId, threadId, getSender, getRunId, onMeta }) => {
+export const createSubagentTracker = ({
+  providerId,
+  threadId,
+  getSender,
+  getRunId,
+  onMeta,
+  emitEvent = emitAgentEvent,
+}) => {
   const subagents = new Map();
 
   const emit = (event) => {
@@ -142,7 +149,7 @@ export const createSubagentTracker = ({ providerId, threadId, getSender, getRunI
     // threads intentionally retain `orion:orchestrator` while the configured
     // provider owns the turn. Stamp the tracker provider onto every lifecycle,
     // transcript, and activity event so they all bind to the same child.
-    emitAgentEvent(sender, { runId: getRunId(), threadId, ...event, providerId });
+    emitEvent(sender, { runId: getRunId(), threadId, ...event, providerId });
   };
 
   const notifyMeta = (meta) => {

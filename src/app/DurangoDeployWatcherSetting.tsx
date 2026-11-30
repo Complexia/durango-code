@@ -1,5 +1,6 @@
 import React from 'react';
 import { defaultDurangoDeployWatcherSettings, defaultDurangoSettings, useOrionStore } from '../store';
+import type { DurangoDeployWatcherState } from '../types';
 
 // Settings → Durango: "Deploy changes landed elsewhere" (main:
 // src/main/durango-deploy-watcher.js). Off by default: deploys run on this Mac

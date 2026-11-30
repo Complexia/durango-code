@@ -24,17 +24,19 @@ try {
   git(work, 'config', 'user.name', 'Test');
   git(work, 'remote', 'add', 'origin', remote);
   writeJson(path.join(work, 'package.json'), { name: 'orion', version: '1.0.0', dependencies: { a: '1' } });
-  writeJson(path.join(work, 'package-lock.json'), { name: 'orion', version: '1.0.0', packages: { '': { version: '1.0.0' } } });
+  fs.writeFileSync(path.join(work, 'bun.lock'), '{\n  "lockfileVersion": 1\n}\n');
   git(work, 'add', '.');
   git(work, 'commit', '-q', '-m', 'init');
 
   // A clean tree, and one where only the version was bumped, may release.
   assertReleaseSourceCommitted(work);
   writeJson(path.join(work, 'package.json'), { name: 'orion', version: '1.0.1', dependencies: { a: '1' } });
-  writeJson(path.join(work, 'package-lock.json'), { name: 'orion', version: '1.0.1', packages: { '': { version: '1.0.1' } } });
   assertReleaseSourceCommitted(work);
 
-  // Anything else would ship on macOS only.
+  // Anything else (including lockfile edits) would ship on macOS only.
+  fs.writeFileSync(path.join(work, 'bun.lock'), '{\n  "lockfileVersion": 1,\n  "extra": true\n}\n');
+  assert.throws(() => assertReleaseSourceCommitted(work), /M bun\.lock/);
+  fs.writeFileSync(path.join(work, 'bun.lock'), '{\n  "lockfileVersion": 1\n}\n');
   writeJson(path.join(work, 'package.json'), { name: 'orion', version: '1.0.1', dependencies: { a: '2' } });
   assert.throws(() => assertReleaseSourceCommitted(work), /M package\.json/);
   writeJson(path.join(work, 'package.json'), { name: 'orion', version: '1.0.1', dependencies: { a: '1' } });

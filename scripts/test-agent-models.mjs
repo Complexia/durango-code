@@ -310,20 +310,12 @@ assert.deepEqual(
   'verbose discovery should use OpenCode names and variant keys and sort like its model picker'
 );
 
-const streamAdapterSource = (await readFile(
-  new URL('../src/main/stream-adapters.js', import.meta.url),
-  'utf8'
-))
-  .replace("import { shell } from 'electron';", 'const shell = { openExternal: async () => {} };')
-  .replace("from './mcp-apps.js'", `from '${new URL('../src/main/mcp-apps.js', import.meta.url).href}'`);
 const {
   extractCursorTextFromJsonEvent,
   extractOpenCodeActivitiesFromJsonEvent,
   extractOpenCodeTextFromJsonEvent,
   extractSessionIdFromJsonEvent,
-} = await import(
-  `data:text/javascript;base64,${Buffer.from(streamAdapterSource).toString('base64')}`
-);
+} = await import('../src/main/stream-adapters.js');
 const cursorContext = { textSeen: false };
 let cursorText = '';
 for (const event of [

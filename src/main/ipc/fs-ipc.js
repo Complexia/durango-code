@@ -1163,7 +1163,6 @@ export function registerFsIpc({
 
 
   ipcMain.handle('path:basename', (_e, p) => path.basename(p));
-  ipcMain.handle('path:dirname', (_e, p) => path.dirname(p));
   ipcMain.handle('path:join', (_e, ...parts) => path.join(...parts));
 
 

@@ -33,8 +33,6 @@ export const deviceStatus = async () => {
 };
 
 export const registerDeviceIpc = (ipcMain) => {
-  ipcMain.handle('devices:getSettings', () => readDeviceSettings());
-
   ipcMain.handle('devices:setSettings', async (_event, patch) => {
     const before = await readDeviceSettings();
     const settings = await writeDeviceSettings(patch ?? {});

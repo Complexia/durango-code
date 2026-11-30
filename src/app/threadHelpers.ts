@@ -292,7 +292,7 @@ export const syncAgentWorkspace = async (threadId: string, messageId: string, tu
   }
 
   const discovered: ThreadDurangoWorkspace[] = [];
-  if (projectPath && window.orion?.findDurangoWorkspace && activeCreatedNames.length > 0) {
+  if (projectPath && typeof window.orion?.findDurangoWorkspace === 'function' && activeCreatedNames.length > 0) {
     const existingNames = new Set(threadDurangoWorkspaces(thread).map((ws) => ws.name));
     const toLookup = activeCreatedNames.filter((name) => !existingNames.has(name));
     const foundList = await Promise.all(

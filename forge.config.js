@@ -34,11 +34,10 @@ const snapshotHelperBinary = path.join(__dirname, 'native', 'snapshot-helper', '
 
 module.exports = {
   packagerConfig: {
-    // node-pty's spawn-helper is a plain executable (no .node extension), so
-    // the auto-unpack-natives plugin alone won't unpack it — unpack the whole
-    // module. The bundled durango-code CLI runs in a separate Electron-as-Node
-    // process, so it lives on disk too. The plugin merges its own '**/*.node'
-    // pattern into this.
+    // Unpack native/external runtime modules outside app.asar: node-pty ships
+    // both a .node addon and a spawn-helper binary, the bundled durango-code
+    // CLI runs in a separate Electron-as-Node process, and the Claude Agent
+    // SDK platform packages contain native executables.
     asar: { unpack: '**/node_modules/{node-pty,durango-code,@anthropic-ai/claude-agent-sdk-*}/**' },
     icon: path.join(__dirname, 'assets', 'icon'),
     tmpdir: packagerTmpdir,
@@ -245,7 +244,7 @@ module.exports = {
             target: 'main',
           },
           {
-            entry: 'src/preload.js',
+            entry: 'src/preload.ts',
             config: 'vite.preload.config.mjs',
             target: 'preload',
           },

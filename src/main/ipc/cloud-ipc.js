@@ -691,28 +691,6 @@ export function registerCloudIpc({
     }
   });
 
-  ipcMain.handle('cloud:push', async (_event, projectPath) => {
-    try {
-      if (!projectPath) return { ok: false, error: 'Missing project path.' };
-      const session = await readRepositorySession();
-      if (!session?.token) {
-        return { ok: false, error: 'Sign in to your Durango account first.', needsAuth: true };
-      }
-      const gitRoot = await getGitRoot(projectPath);
-      const link = await getCloudRepoLink(gitRoot);
-      if (!link) return { ok: false, error: 'This repository is not linked to Durango Cloud yet.' };
-
-      return await pushRepo({
-        gitRoot,
-        repoId: link.repoId,
-        baseUrl: getDurangoWebUrl(),
-        token: session.token,
-      });
-    } catch (error) {
-      return { ok: false, error: cloudErrorMessage(error) };
-    }
-  });
-
   ipcMain.handle('cloud:pull', async (_event, projectPath) => {
     try {
       if (!projectPath) return { ok: false, error: 'Missing project path.' };
@@ -924,20 +902,6 @@ export function registerCloudIpc({
       if (!safeUrl || !safeUrl.startsWith('https://')) return { ok: false, error: 'Only https URLs can be opened.' };
       await shell.openExternal(safeUrl);
       return { ok: true, app };
-    } catch (error) {
-      return { ok: false, error: cloudErrorMessage(error) };
-    }
-  });
-
-
-  ipcMain.handle('cloud:openInBrowser', async (_event, projectPath) => {
-    try {
-      if (!projectPath) return { ok: false, error: 'Missing project path.' };
-      const gitRoot = await getGitRoot(projectPath);
-      const link = await getCloudRepoLink(gitRoot);
-      if (!link) return { ok: false, error: 'This repository is not linked to Durango Cloud yet.' };
-      await openExternalWebUrl(cloudRepoWebUrl(link.repoId), (target) => shell.openExternal(target));
-      return { ok: true };
     } catch (error) {
       return { ok: false, error: cloudErrorMessage(error) };
     }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, ExternalLink, LogIn, RefreshCw, Search, SquareKanban } from 'lucide-react';
+import type { OrionBoardColumn, OrionBoardTask } from '../types';
 
 export const TaskPickerPopover = ({
   linkedTaskIds,

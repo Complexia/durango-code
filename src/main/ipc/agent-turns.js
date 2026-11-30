@@ -1559,7 +1559,7 @@ export function registerAgentTurnIpc({
             stdoutSeen = true;
             // Never leak raw agent protocol JSON (e.g. {"type":"thought",...}) into the chat transcript
             const looksLikeProtocol =
-              /^\s*[\{\[]/.test(trimmed) &&
+              /^\s*[{[]/.test(trimmed) &&
               (/"type"\s*:/i.test(trimmed) ||
                 /"data"\s*:/i.test(trimmed) ||
                 /"thought"/i.test(trimmed) ||
@@ -1950,12 +1950,6 @@ export function registerAgentTurnIpc({
     if (options?.terminateBackground) await shutdown;
     return true;
   });
-
-  // True while a run's terminal event is still being prepared (the run itself
-  // is already forgotten). Terminal events are sent before this flips back to
-  // false, and IPC preserves ordering — so once this returns false, either the
-  // renderer has already received the outcome or none is coming.
-  ipcMain.handle('agent:isRunFinalizing', (_event, runId) => finalizingAgentRuns.has(runId));
 
   ipcMain.handle('agent:codexGoal', async (_event, input) => {
     const threadId = typeof input?.threadId === 'string' ? input.threadId : '';

@@ -26,38 +26,182 @@ const IGNORED_CHANGED_BASENAMES = new Set([
   'bun.lock',
   'bun.lockb',
   'tsconfig.json',
+  '.oxlintrc.json',
   '.gitignore',
 ]);
 
-// Generic basenames that appear in prose/comments everywhere; for these we require
-// a relative path or explicit filename-with-extension match rather than bare stem matching.
-const GENERIC_STEMS = new Set([
-  'index',
-  'main',
-  'app',
-  'store',
-  'types',
-  'utils',
-  'util',
-  'preload',
-  'renderer',
-  'styles',
-  'style',
-  'config',
-  'constants',
-  'helpers',
-  'helper',
-  'client',
-  'server',
-  'common',
-  'shared',
-  'state',
-  'model',
-  'models',
-  'test',
-  'tests',
-  'run-tests',
-]);
+// Extensions probed when resolving local import/require specifiers.
+const RESOLVE_EXTENSIONS = [
+  '',
+  '.ts',
+  '.tsx',
+  '.d.ts',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '.json',
+  '/index.ts',
+  '/index.tsx',
+  '/index.js',
+  '/index.mjs',
+  '/index.cjs',
+];
+
+const GRAPH_IGNORED_DIRS = new Set(['node_modules', '.vite', 'out', 'dist', '.git', 'tmp', 'native']);
+
+function indexWorkspaceFiles() {
+  const files = new Set();
+  const stack = [CODE_DIR];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!GRAPH_IGNORED_DIRS.has(entry.name)) stack.push(path.join(dir, entry.name));
+      } else if (entry.isFile()) {
+        const rel = path.relative(CODE_DIR, path.join(dir, entry.name)).replace(/\\/g, '/');
+        files.add(rel);
+      }
+    }
+  }
+  return files;
+}
+
+function createImportGraph() {
+  const fileIndex = indexWorkspaceFiles();
+  // relPath -> { imports: Set<string>, reads: Set<string> }
+  const edgeCache = new Map();
+
+  const resolveLocal = (fromRel, spec) => {
+    if (!spec || !spec.startsWith('.')) return [];
+    const fromDir = path.posix.dirname(fromRel);
+    const base = path.posix.normalize(path.posix.join(fromDir, spec));
+    if (base.startsWith('..')) return [];
+
+    const matches = [];
+    for (const ext of RESOLVE_EXTENSIONS) {
+      const candidate = base + ext;
+      if (fileIndex.has(candidate)) matches.push(candidate);
+    }
+
+    // TypeScript ESM allows importing `.js`/`.mjs`/`.cjs` that resolve to `.ts`/`.tsx`/`.d.ts`
+    // (or pairing a `.js` file with a sibling `.d.ts` declaration file).
+    const jsExtMatch = /\.(?:m?js|cjs)$/.exec(base);
+    if (jsExtMatch) {
+      const stem = base.slice(0, -jsExtMatch[0].length);
+      for (const ext of ['.ts', '.tsx', '.d.ts']) {
+        const candidate = stem + ext;
+        if (fileIndex.has(candidate)) matches.push(candidate);
+      }
+    } else if (!/\.[a-z0-9]+$/i.test(base) && fileIndex.has(`${base}.js`) && fileIndex.has(`${base}.d.ts`)) {
+      matches.push(`${base}.d.ts`);
+    }
+
+    return [...new Set(matches)];
+  };
+
+  const scanFile = (relPath) => {
+    const cached = edgeCache.get(relPath);
+    if (cached) return cached;
+
+    const result = { imports: new Set(), reads: new Set() };
+    edgeCache.set(relPath, result);
+
+    if (!/\.(?:[cm]?js|tsx?|jsx?|d\.ts)$/.test(relPath)) return result;
+
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(CODE_DIR, relPath), 'utf8');
+    } catch {
+      return result;
+    }
+
+    // Linear-time patterns for static imports, re-exports, dynamic import(), and require().
+    const importPatterns = [
+      /\bfrom\s*['"](\.[^"'\r\n]+)['"]/g,
+      /^[ \t]*import\s*['"](\.[^"'\r\n]+)['"]/gm,
+      /\bimport\(\s*['"](\.[^"'\r\n]+)['"]\s*\)/g,
+      /\brequire\(\s*['"](\.[^"'\r\n]+)['"]\s*\)/g,
+    ];
+    for (const re of importPatterns) {
+      for (const match of text.matchAll(re)) {
+        for (const target of resolveLocal(relPath, match[1])) {
+          result.imports.add(target);
+        }
+      }
+    }
+
+    // Direct file references read as text/assets (e.g., `new URL('../src/main.js', import.meta.url)`
+    // or `path.join(rootDir, 'src', 'preload.ts')`). Tracked as leaf dependencies so source-reading
+    // tests re-run when that file changes without falsely pulling in all of its transitive imports.
+    const urlPattern = /new\s+URL\(\s*['"](\.[^"'\r\n]+)['"]\s*,\s*import\.meta\.url\s*\)/g;
+    for (const match of text.matchAll(urlPattern)) {
+      for (const target of resolveLocal(relPath, match[1])) {
+        result.reads.add(target);
+      }
+    }
+
+    if (relPath.startsWith('scripts/')) {
+      const pathJoinPattern = /path\.join\(([^)\r\n]+)\)/g;
+      for (const match of text.matchAll(pathJoinPattern)) {
+        const parts = [...match[1].matchAll(/['"]([^"']+)['"]/g)].map((m) => m[1]);
+        if (parts.length === 0) continue;
+        const first = parts[0];
+        if (
+          first === 'src' ||
+          first === 'scripts' ||
+          first === 'assets' ||
+          first === 'packaging' ||
+          first.endsWith('.js') ||
+          first.endsWith('.cjs') ||
+          first.endsWith('.mjs') ||
+          first.endsWith('.ts') ||
+          first.endsWith('.tsx') ||
+          first.endsWith('.html')
+        ) {
+          for (const target of resolveLocal('package.json', `./${parts.join('/')}`)) {
+            result.reads.add(target);
+          }
+        }
+      }
+    }
+
+    return result;
+  };
+
+  const getTestDependencies = (scriptFiles) => {
+    const deps = new Set();
+    const stack = [];
+    for (const sf of scriptFiles) {
+      deps.add(sf);
+      if (sf !== 'scripts/run-electron-test.mjs') stack.push(sf);
+    }
+
+    while (stack.length > 0) {
+      const current = stack.pop();
+      const { imports, reads } = scanFile(current);
+      for (const target of reads) {
+        deps.add(target);
+      }
+      for (const target of imports) {
+        if (!deps.has(target)) {
+          deps.add(target);
+          stack.push(target);
+        }
+      }
+    }
+
+    return deps;
+  };
+
+  return { getTestDependencies };
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -65,6 +209,7 @@ function parseArgs(argv) {
     electron: false,
     all: false,
     changed: false,
+    changedFilesOverride: null,
     list: false,
     filter: null,
     concurrency: null,
@@ -82,6 +227,12 @@ function parseArgs(argv) {
       opts.all = true;
     } else if (arg === '--changed') {
       opts.changed = true;
+    } else if (arg === '--files') {
+      const raw = argv[++i] ?? '';
+      opts.changedFilesOverride = [...(opts.changedFilesOverride ?? []), ...raw.split(',').filter(Boolean)];
+    } else if (arg.startsWith('--files=')) {
+      const raw = arg.slice('--files='.length);
+      opts.changedFilesOverride = [...(opts.changedFilesOverride ?? []), ...raw.split(',').filter(Boolean)];
     } else if (arg === '--list') {
       opts.list = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -129,6 +280,7 @@ function printUsage() {
       '  --electron          Run Electron tests',
       '  --all               Run both unit and Electron tests',
       '  --changed           Run only tests matching git-changed files',
+      '  --files <a,b,...>   Override changed files list (used with --changed)',
       '  --filter <substr>   Run only test scripts whose name contains <substr>',
       '  --concurrency <N>   Max parallel workers (default: min(8, CPUs) for unit, 2 for electron)',
       '  --timeout <sec>     Per-script timeout in seconds (default: 120 unit, 240 electron)',
@@ -219,135 +371,46 @@ function getChangedFiles() {
   return [...files].sort();
 }
 
-function escapeRegExp(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function toKebabCase(str) {
-  return str
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/[_\s.]+/g, '-')
-    .toLowerCase();
-}
+// Fallback test mapping for top-level UI/config hubs that are mounted lazily
+// or read by the app shell rather than imported directly by unit tests.
+const HUB_FALLBACK_TESTS = new Map([
+  ['src/app/SettingsPage.tsx', ['test:workspace-sync-consent', 'test:model-info-tooltips', 'test:renderer-security']],
+  ['src/app/BotsWorkspace.tsx', ['test:command-center', 'test:bot-ask-card', 'test:bot-drafts', 'test:bot-order']],
+]);
 
 function buildChangedMatcher(changedFiles) {
-  const directFiles = new Set();
-  const matchSpecs = [];
+  const relevantFiles = new Set();
 
   for (const rawFile of changedFiles) {
     const relPath = rawFile.replace(/\\/g, '/').replace(/^\.\//, '');
-    directFiles.add(relPath);
-
     const base = path.posix.basename(relPath);
     const ext = path.posix.extname(base).toLowerCase();
 
     if (IGNORED_CHANGED_BASENAMES.has(base)) continue;
     if (ext === '.md' || ext === '.txt' || ext === '.lock') continue;
 
-    const noExt = ext ? relPath.slice(0, -ext.length) : relPath;
-    let stem = ext ? base.slice(0, -ext.length) : base;
-    let effectiveNoExt = noExt;
+    relevantFiles.add(relPath);
+  }
 
-    if (stem === 'index') {
-      const parent = path.posix.dirname(noExt);
-      if (parent && parent !== '.') {
-        effectiveNoExt = parent;
-        stem = path.posix.basename(parent);
-      }
+  if (relevantFiles.size === 0) {
+    return () => false;
+  }
+
+  const graph = createImportGraph();
+  const fallbackNames = new Set();
+  for (const file of relevantFiles) {
+    const names = HUB_FALLBACK_TESTS.get(file);
+    if (names) {
+      for (const name of names) fallbackNames.add(name);
     }
-
-    const kebabStem = toKebabCase(stem);
-    const isGeneric = stem.length < 4 || GENERIC_STEMS.has(stem.toLowerCase()) || GENERIC_STEMS.has(kebabStem);
-
-    // Path-based regexes match relative imports like '../src/app/ConfirmDialog' or './release-git.mjs'.
-    const pathCandidates = new Set([effectiveNoExt]);
-    if (effectiveNoExt.startsWith('src/')) {
-      pathCandidates.add(effectiveNoExt.slice('src/'.length));
-    } else if (effectiveNoExt.startsWith('scripts/')) {
-      pathCandidates.add(effectiveNoExt.slice('scripts/'.length));
-    }
-
-    const pathRegexes = [...pathCandidates]
-      .filter((p) => p.length >= 4 && !GENERIC_STEMS.has(p.toLowerCase()))
-      .map(
-        (p) =>
-          new RegExp(
-            `(?:^|[/'"\`\\s.\\\\])${escapeRegExp(p)}(?:\\.(?:m?js|cjs|tsx?|jsx?|css|json))?(?=['"\`\\s?#),;]|$)`,
-            'i'
-          )
-      );
-
-    // Explicit filename with extension (catches `path.join(root, 'src', 'store.ts')`).
-    const exactFileRegex =
-      base.length >= 4 && ext
-        ? new RegExp(`(?:^|[/'"\`\\s\\\\])${escapeRegExp(base)}(?=['"\`\\s?#),;]|$)`)
-        : null;
-
-    // Bare stem match for non-generic module names (catches `path.join(..., 'agent-models')` or identifiers).
-    const stemRegex = !isGeneric
-      ? new RegExp(
-          `(?:^|[/'"\`\\s.\\\\])${escapeRegExp(stem)}(?:\\.(?:m?js|cjs|tsx?|jsx?|css|json))?(?=['"\`\\s?#),;]|$)`
-        )
-      : null;
-
-    const nameRegex =
-      !isGeneric && kebabStem.length >= 4
-        ? new RegExp(`(?:^|-)${escapeRegExp(kebabStem)}(?:-|$)`)
-        : null;
-
-    matchSpecs.push({
-      relPath,
-      kebabStem,
-      isGeneric,
-      pathRegexes,
-      exactFileRegex,
-      stemRegex,
-      nameRegex,
-    });
   }
 
   return function matchesEntry(entry) {
-    // 1. Directly edited test script (or runner script referenced in package.json command).
-    for (const sf of entry.scriptFiles) {
-      if (directFiles.has(sf)) return true;
-    }
+    if (fallbackNames.has(entry.name)) return true;
 
-    if (matchSpecs.length === 0) return false;
-
-    const scriptKey = entry.name.slice('test:'.length).toLowerCase();
-
-    // 2. Script name match against changed file stems.
-    for (const spec of matchSpecs) {
-      if (spec.nameRegex && spec.nameRegex.test(scriptKey)) {
-        return true;
-      }
-      if (
-        !spec.isGeneric &&
-        scriptKey.length >= 5 &&
-        new RegExp(`(?:^|-)${escapeRegExp(scriptKey)}(?:-|$)`).test(spec.kebabStem)
-      ) {
-        return true;
-      }
-    }
-
-    // 3. Test script source imports/references the changed file path or stem.
-    let sourceText = '';
-    for (const sf of entry.scriptFiles) {
-      if (sf === 'scripts/run-electron-test.mjs') continue;
-      const abs = path.join(CODE_DIR, sf);
-      try {
-        sourceText += '\n' + fs.readFileSync(abs, 'utf8');
-      } catch {
-        // Ignore unreadable/missing script file.
-      }
-    }
-
-    if (!sourceText) return false;
-
-    for (const spec of matchSpecs) {
-      if (spec.pathRegexes.some((re) => re.test(sourceText))) return true;
-      if (spec.exactFileRegex && spec.exactFileRegex.test(sourceText)) return true;
-      if (spec.stemRegex && spec.stemRegex.test(sourceText)) return true;
+    const deps = graph.getTestDependencies(entry.scriptFiles);
+    for (const file of relevantFiles) {
+      if (deps.has(file)) return true;
     }
 
     return false;
@@ -545,7 +608,7 @@ async function main() {
   let modeLabel;
 
   if (opts.changed) {
-    const changedFiles = getChangedFiles();
+    const changedFiles = opts.changedFilesOverride ?? getChangedFiles();
     const basePool =
       opts.unit && !opts.electron
         ? unitEntries

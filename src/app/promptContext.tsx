@@ -9,6 +9,7 @@ import {
   type ThreadDurangoWorkspace,
 } from '../store';
 import { type AgentModel } from '../agentCatalog';
+import type { OrionBoardTask } from '../types';
 import { formatSubagentReportContext } from '../subagent-reports.js';
 import { getThreadActivityTime } from './time';
 

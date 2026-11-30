@@ -2,33 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-
-// Load the tracker as a plain Node module while replacing its two
-// Electron/Vite-only imports with the small seams these regressions need.
-const sourceUrl = new URL('../src/main/subagent-trackers.js', import.meta.url);
-const source = (await fs.readFile(sourceUrl, 'utf8'))
-  .replace(
-    "import { emitAgentEvent } from './events.js';",
-    'const emitAgentEvent = globalThis.__testEmitAgentEvent;'
-  )
-  .replace(
-    "import { codexPlanActivity, extractActivitiesFromJsonEvent, formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';",
-    `const codexPlanActivity = () => null;
-const extractActivitiesFromJsonEvent = () => [];
-const formatToolInput = (value) => String(value ?? '');
-const formatToolOutput = (value) => String(value ?? '');
-const stringifySummary = (value, limit = 120) => String(value ?? '').slice(0, limit);`
-  );
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
-
-const emitted = [];
-globalThis.__testEmitAgentEvent = (_sender, event) => emitted.push(event);
-
-const {
+import {
   codexSubagentTitle,
   createSubagentTracker,
   handleCodexRolloutLine,
-} = await import(moduleUrl);
+} from '../src/main/subagent-trackers.js';
+
+const emitted = [];
 
 const createRolloutHarness = () => {
   const events = [];
@@ -342,6 +322,7 @@ const tracker = createSubagentTracker({
   getSender: () => ({ isDestroyed: () => false }),
   getRunId: () => 'run-id',
   onMeta: (meta) => stepUpdates.push(meta),
+  emitEvent: (_sender, event) => emitted.push(event),
 });
 tracker.start(
   { id: 'short-task', title: 'Short task' },

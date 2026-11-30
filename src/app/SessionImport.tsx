@@ -598,8 +598,6 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     projects,
   ]);
 
-  if (!window.orion?.scanImportableSessions) return null;
-
   const busy = phase.kind === 'scanning' || phase.kind === 'importing';
   const subtitle =
     phase.kind === 'scanning'
@@ -648,6 +646,8 @@ export const SessionImportCard: React.FC<{ agentModels: AgentModel[] }> = ({ age
     ],
     [viewModel?.availableProviders]
   );
+
+  if (!window.orion?.scanImportableSessions) return null;
 
   return (
     <div className={`session-import ${phase.kind === 'ready' ? 'expanded' : ''}`}>

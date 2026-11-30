@@ -95,7 +95,6 @@ if (triggerCiRelease) {
 if (version !== currentVersion) {
   packageJson.version = version;
   await writeJson(packagePath, packageJson);
-  await updatePackageLockVersion(version);
   console.log(`Bumped ${productName} from ${currentVersion} to ${version}`);
 } else if (args.resumeNotaryId) {
   console.log(`Resuming ${productName} ${version} notarization submission ${args.resumeNotaryId}`);
@@ -434,21 +433,6 @@ async function loadEnvFile(filePath) {
     if (process.env[key]) continue;
     process.env[key] = rawValue.replace(/^["']|["']$/g, '');
   }
-}
-
-async function updatePackageLockVersion(version) {
-  const lockPath = path.join(rootDir, 'package-lock.json');
-  let lock;
-  try {
-    lock = JSON.parse(await fs.readFile(lockPath, 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-
-  lock.version = version;
-  if (lock.packages?.['']) lock.packages[''].version = version;
-  await writeJson(lockPath, lock);
 }
 
 async function writeJson(filePath, value) {

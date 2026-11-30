@@ -2660,7 +2660,7 @@ const App: React.FC = () => {
           threadDurangoWorkspaces(candidate).map((ws) => normalizeWorkspacePath(ws.path))
         )
       );
-      const registryResults = window.orion?.listThreadDurangoWorkspaces
+      const registryResults = typeof window.orion?.listThreadDurangoWorkspaces === 'function'
         ? await Promise.all(
             removedThreads.map((thread) =>
               window.orion!.listThreadDurangoWorkspaces!({ threadId: thread.id }).catch(() => null)
@@ -3337,7 +3337,8 @@ const App: React.FC = () => {
     (threadId: string, queuedId: string) => {
       const queued = useOrionStore
         .getState()
-        .transcripts[threadId]?.queuedMessages?.find((item) => item.id === queuedId);
+        .threads.find((candidate) => candidate.id === threadId)
+        ?.queuedMessages?.find((item) => item.id === queuedId);
       if (!queued) return;
       const restoredAttachments = (queued.attachments ?? []).map((attachment) => ({ ...attachment }));
       composerDraft.updateThreadDraft(threadId, (draft) => ({
@@ -5019,7 +5020,15 @@ const App: React.FC = () => {
         return { ok: false, error: 'Claude Code CLI threads use the embedded terminal runtime.' };
       }
 
-      if (normalizedProviderSettings[model.providerId]?.enabled === false) {
+      if (model.providerId === 'orion') {
+        return {
+          ok: false,
+          error: 'Pick a main driver model in Settings → Orchestration',
+        };
+      }
+      const providerId: ProviderId = model.providerId;
+
+      if (normalizedProviderSettings[providerId]?.enabled === false) {
         return { ok: false, error: `${model.providerLabel} is disabled` };
       }
       if (model.available === false) {
@@ -5081,7 +5090,7 @@ const App: React.FC = () => {
       let durangoMemoryBlock = '';
       if (
         state.durangoSettings?.includeProfileMemory === true &&
-        !thread.agentSessionIds?.[model.providerId]
+        !thread.agentSessionIds?.[providerId]
       ) {
         durangoMemoryBlock = await fetchDurangoProfileMemoryBlock();
         if (isCancelled()) return { ok: false, error: 'Cancelled.' };
@@ -5138,7 +5147,7 @@ const App: React.FC = () => {
       // has started, so a failed start keeps it for the retry.
       const resumeContext = thread.pendingResumeContext;
       if (resumeContext) addAgentContext(resumeContext);
-      else addAgentContext(inheritedSubagentResumeContext(thread, loadedMessages(threadId) ?? [], model.providerId));
+      else addAgentContext(inheritedSubagentResumeContext(thread, loadedMessages(threadId) ?? [], providerId));
       // @-model mentions in the user's original text: tell the agent which
       // models were referenced so it can delegate to them. Works on any
       // thread, not just Orion ones.
@@ -5173,7 +5182,7 @@ const App: React.FC = () => {
       }
       addAgentContext(extraContext?.trim() ? extraContext : null);
       // A fresh session in a Durango workspace is told it is already in one.
-      if (thread.durangoWorkspace && !thread.agentSessionIds?.[model.providerId]) {
+      if (thread.durangoWorkspace && !thread.agentSessionIds?.[providerId]) {
         addAgentContext(buildDurangoWorkspaceContext(thread.durangoWorkspace));
       }
       const scopedInstructions = resolveScopedInstructions(state.orchestrationSettings, model);
@@ -5331,13 +5340,13 @@ const App: React.FC = () => {
             : thread.accessMode === 'auto'
               ? 'workspace-write'
               : (thread.accessMode ?? 'full-access'),
-        resumeSessionId: thread.agentSessionIds?.[model.providerId],
+        resumeSessionId: thread.agentSessionIds?.[providerId],
         // Branched thread's first turn per provider: fork the inherited
         // session instead of resuming the parent's in place.
         forkSession: Boolean(
-          thread.agentSessionIds?.[model.providerId] && thread.pendingForkProviders?.includes(model.providerId)
+          thread.agentSessionIds?.[providerId] && thread.pendingForkProviders?.includes(providerId)
         ),
-        providerOptions: normalizedProviderSettings[model.providerId]?.options,
+        providerOptions: normalizedProviderSettings[providerId]?.options,
         ...(model.providerId === 'antigravity' && project.antigravityOverrides
           ? { antigravityProjectOverrides: project.antigravityOverrides }
           : {}),
@@ -7124,7 +7133,7 @@ const App: React.FC = () => {
     }
     const parsed = parseCodexReviewCommand(promptText);
     if (!parsed) return;
-    if (parsed.error) {
+    if ('error' in parsed && parsed.error !== undefined) {
       toast.error(parsed.error);
       return;
     }
@@ -8073,9 +8082,11 @@ const App: React.FC = () => {
       if (tasksToInject.length > 0) {
         addAgentContext(buildLinkedTaskContext(tasksToInject, Boolean(agentPrompt)));
       }
-      addAgentContext(
-        inheritedSubagentResumeContext(thread, threadMessages, target.agentModel.providerId)
-      );
+      if (target.agentModel.providerId !== 'orion') {
+        addAgentContext(
+          inheritedSubagentResumeContext(thread, threadMessages, target.agentModel.providerId)
+        );
+      }
       const mentionedModels = promptText ? parseModelMentions(promptText, agentModels) : [];
       if (mentionedModels.length > 0) {
         addAgentContext(buildModelMentionsContext(mentionedModels));
@@ -8713,7 +8724,7 @@ const App: React.FC = () => {
           turnModelId ?? thread?.modelId ?? defaultAgentModelId
         );
         if (thread && reviewCommand && turnModel?.providerId === 'codex') {
-          if (reviewCommand.error) {
+          if ('error' in reviewCommand && reviewCommand.error !== undefined) {
             if (createdThread) useOrionStore.getState().deleteThread(threadId);
             return {
               ok: false,
@@ -10613,7 +10624,7 @@ const App: React.FC = () => {
             onChangeObserved={(observed) => {
               const live = useOrionStore.getState();
               const current = live.threads.find((t) => t.id === selectedThread.id);
-              if (!current || current.branchedFrom) return;
+              if (!current || current.branchedFromThreadId) return;
               const prev = current.lastKnownChange;
               const isTerminal =
                 observed.status === 'landed' || observed.status === 'archived' || observed.status === 'abandoned';
@@ -10622,6 +10633,7 @@ const App: React.FC = () => {
                 prev.changeId === observed.changeId &&
                 (prev.status === 'landed' || prev.status === 'archived' || prev.status === 'abandoned');
               const nextStatus = prevTerminal ? prev.status : (observed.status ?? prev?.status ?? null);
+              if (!nextStatus) return;
               if (
                 prev &&
                 prev.changeId === observed.changeId &&
@@ -11546,7 +11558,7 @@ const App: React.FC = () => {
 
   const globalShortcutHandlersRef = useRef({
     newThread: handleNewThreadGlobal,
-    toggleSettings: () => setSettingsOpen((open) => !open),
+    toggleSettings: () => setSettingsOpen(!useOrionStore.getState().settingsOpen),
     closeSettings: () => setSettingsOpen(false),
     toggleSidebar: handleToggleSidebar,
     switchToAgents: () => {
@@ -11560,7 +11572,7 @@ const App: React.FC = () => {
   });
   globalShortcutHandlersRef.current = {
     newThread: handleNewThreadGlobal,
-    toggleSettings: () => setSettingsOpen((open) => !open),
+    toggleSettings: () => setSettingsOpen(!useOrionStore.getState().settingsOpen),
     closeSettings: () => setSettingsOpen(false),
     toggleSidebar: handleToggleSidebar,
     switchToAgents: () => {
@@ -11676,7 +11688,7 @@ const App: React.FC = () => {
           setSettingsOpen(false);
           openProjectPicker();
         }}
-        onToggleSettings={() => setSettingsOpen((open) => !open)}
+        onToggleSettings={() => setSettingsOpen(!useOrionStore.getState().settingsOpen)}
         onToggleSidebar={handleToggleSidebar}
         onToggleAgentsCode={() => {
           setSettingsOpen(false);

@@ -14,7 +14,7 @@ export const isPlausibleTitle = (title: string) => {
   if (!title) return false;
   const s = title.trim();
   if (s.length < 3 || s.length > 80) return false;
-  if (/^\s*[\{\[]/.test(s)) return false;
+  if (/^\s*[{[]/.test(s)) return false;
   if (/"type"\s*:/i.test(s) || /"data"\s*:/i.test(s)) return false;
   if (/\btype["\s]*:["\s]*thought\b/i.test(s)) return false;
   // Don't let defaults or raw protocol leak in
@@ -38,7 +38,7 @@ export const deriveTitle = (prompt: string): string => {
   }
   // Basic title casing
   t = t.replace(/\b\w/g, (c) => c.toUpperCase());
-  t = t.replace(/[,:;\.\s…]+$/g, '').trim();
+  t = t.replace(/[,:;.\s…]+$/g, '').trim();
   return t || 'New thread';
 };
 
@@ -111,7 +111,8 @@ export const tryGenerateBetterTitle = async (
     const title = await window.orion.generateThreadTitle({
       threadId,
       prompt,
-      ...turn,
+      modelId: turn.modelId,
+      reasoningEffort: turn.reasoningEffort,
       projectPath,
     });
     if (title && typeof title === 'string') {

@@ -728,6 +728,7 @@ export type ThreadLastKnownChange = {
   status: 'open' | 'queued' | 'landed' | 'archived' | 'abandoned';
   url?: string | null;
   title?: string | null;
+  sourceConfirmed?: boolean;
   updatedAt: string;
 };
 

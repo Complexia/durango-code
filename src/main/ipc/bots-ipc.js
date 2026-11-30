@@ -159,25 +159,6 @@ export function registerBotsIpc({
     }
   });
 
-  ipcMain.handle('bots:rename', async (_event, input) => {
-    const botId = typeof input?.botId === 'string' ? input.botId : '';
-    const name = typeof input?.name === 'string' ? input.name : '';
-    if (!botId || !name.trim()) return { ok: false, error: 'Enter a name for the bot.' };
-    if (await localBotsMode()) {
-      try {
-        return { ok: true, bot: await localBots.rename(botId, name) };
-      } catch (error) {
-        return localBotsIpcError(error);
-      }
-    }
-    try {
-      const result = await durangoClient.renameBot(botId, name);
-      return { ok: true, name: result.name, ...(result.bot ? { bot: result.bot } : {}) };
-    } catch (error) {
-      return durangoIpcError(error);
-    }
-  });
-
   ipcMain.handle('bots:update', async (_event, input) => {
     const botId = typeof input?.botId === 'string' ? input.botId : '';
     const name = typeof input?.name === 'string' ? input.name : undefined;

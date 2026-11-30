@@ -12,13 +12,18 @@ import { execFileAsync } from './shell-env.js';
 // Anything else is matched renderer-side by cwd against project/workspace roots.
 
 const TOOL_TIMEOUT_MS = 10000;
+let execFileImpl = execFileAsync;
+
+export const setDevServersExecFile = (fn = execFileAsync) => {
+  execFileImpl = typeof fn === 'function' ? fn : execFileAsync;
+};
 
 // Some tools use a documented nonzero exit for a useful partial/empty result.
 // Only salvage those explicit exits: spawn failures, timeouts, signals, and
 // every other exit must stay visible to the caller.
-export const runTool = async (file, args, { acceptedExitCodes = [] } = {}) => {
+export const runTool = async (file, args, { acceptedExitCodes = [], execFile = execFileImpl } = {}) => {
   try {
-    const { stdout } = await execFileAsync(file, args, {
+    const { stdout } = await execFile(file, args, {
       timeout: TOOL_TIMEOUT_MS,
       maxBuffer: 1024 * 1024 * 8,
     });

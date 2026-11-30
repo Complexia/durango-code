@@ -330,7 +330,7 @@ export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
       if (line.includes(']')) flushRoots();
       continue;
     }
-    const section = /^\[([^\[\]]+)\]$/.exec(line);
+    const section = /^\[([^[\]]+)\]$/.exec(line);
     if (section) {
       const header = section[1].trim();
       const targetMatch = /^target\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))$/.exec(header);

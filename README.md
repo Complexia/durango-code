@@ -72,7 +72,7 @@ bun run deploy
 
 By default this bumps the patch version, builds macOS for the current architecture, and publishes it to R2. It also releases Windows and Linux: it tags HEAD as `v<version>` and pushes the tag, which starts [`.github/workflows/release.yml`](.github/workflows/release.yml). That workflow runs `scripts/deploy.mjs --ci` on Windows (NSIS `.exe`) and Linux (`.deb`) runners while the Mac builds, and the deploy command waits for it at the end (`gh` required to follow it).
 
-Because CI builds the tagged commit, the release refuses to start with uncommitted or untracked changes (other than the version in `package.json`/`package-lock.json`). Pass `--no-ci` to release macOS only.
+Because CI builds the tagged commit, the release refuses to start with uncommitted or untracked changes (other than the version in `package.json`). Pass `--no-ci` to release macOS only.
 
 R2 layout (see [scripts/release-manifest.mjs](scripts/release-manifest.mjs)): every build writes only its own platform's keys, so the Mac and CI builds never overwrite each other.
 

@@ -148,7 +148,7 @@ export const parseApprovalExplanation = (text) => {
     }
   }
   // A model that ignored the format still usually wrote a usable sentence.
-  if (/^[\[{]/.test(raw)) return null;
+  if (/^[[{]/.test(raw)) return null;
   const summary = raw.replace(/```[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim().slice(0, 600);
   return summary ? { summary, steps: [], risk: null } : null;
 };

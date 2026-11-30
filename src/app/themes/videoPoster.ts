@@ -36,7 +36,11 @@ const capturePoster = async (theme: UiTheme, asset: string) => {
   if (!themes?.videoForPoster || !themes.savePoster) return;
   const source = await themes.videoForPoster(theme.id, asset);
   if (!source.ok || !source.value) return;
-  const url = URL.createObjectURL(new Blob([source.value]));
+  const videoBytes =
+    source.value.buffer instanceof ArrayBuffer
+      ? new Uint8Array(source.value.buffer, source.value.byteOffset, source.value.byteLength)
+      : new Uint8Array(source.value);
+  const url = URL.createObjectURL(new Blob([videoBytes]));
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;

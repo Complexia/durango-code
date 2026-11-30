@@ -21,6 +21,7 @@ export const BotFormModal: React.FC<{
   onSaved: (bot: DesktopBot) => void;
 }> = ({ state, projectOptions, onClose, onSaved }) => {
   const editingBot = state.mode === 'edit' ? state.bot : null;
+  const editingProjectPath = state.mode === 'edit' ? state.projectPath : null;
   const isEditing = editingBot !== null;
   const isPrimary = editingBot?.role === 'primary';
   const initialProject = state.mode === 'create' ? state.project : null;
@@ -329,8 +330,8 @@ export const BotFormModal: React.FC<{
                 className="flex h-9 w-full items-center gap-2 rounded-lg bg-white/[0.025] px-3 text-[13px] text-neutral-400 ring-1 ring-white/[0.08]"
               >
                 {editingBot.project ? (
-                  state.projectPath ? (
-                    <ProjectBadge project={{ name: editingBot.project.name, path: state.projectPath }} size={15} />
+                  editingProjectPath ? (
+                    <ProjectBadge project={{ name: editingBot.project.name, path: editingProjectPath }} size={15} />
                   ) : (
                     <ProjectMonogram name={editingBot.project.name} size={15} />
                   )

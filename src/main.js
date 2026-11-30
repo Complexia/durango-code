@@ -24,7 +24,6 @@ import os from 'node:os';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import started from 'electron-squirrel-startup';
 import { getWhatsNew, markWhatsNewSeen } from './main/whats-new.js';
 import { relaunchApp } from './main/linux-relaunch.js';
 import { appUpdateDownloadedVersion, appUpdateState, checkForAppUpdate, getAppIconPath, initializeAppUpdater, installDownloadedLinuxUpdate, invalidateAppUpdateDownload, publishAppUpdateState, scheduleAppUpdateChecks, waitForAppUpdateStagedForInstall } from './main/app-updater.js';
@@ -57,7 +56,7 @@ import { clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSy
 import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, onAgentModelsChanged } from './main/models.js';
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
-import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
+import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { runShellCommand, spawnInShell, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
@@ -67,7 +66,8 @@ import { addOrionMcp, cancelOrionMcpSignIn, listOrionMcps, reconnectOrionMcp, re
 import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp } from './main/provider-mcps.js';
 import { callMcpAppTool, createMcpAppFrame, handleMcpAppFrameRequest, MCP_APP_FRAME_PROTOCOL, readMcpAppResource, revokeMcpAppFrame, revokeMcpAppToolApproval } from './main/mcp-apps.js';
-import { addAgentEventListener, sendToAllWindows } from './main/events.js';
+import { addAgentEventListener, sendToAllWindows, setEventWindowProvider } from './main/events.js';
+setEventWindowProvider(() => BrowserWindow.getAllWindows());
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
 import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
 import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
@@ -85,7 +85,7 @@ import { configureRemoteControl, fetchRemoteThread, forwardAgentEventToRemote, i
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
-import { configureWorkspaceSync, getWorkspaceSyncStatus, initWorkspaceSync, notifyAccountChanged as notifyWorkspaceSyncAccountChanged, notifyWorkspaceChanged, resumeWorkspaceSync, shutdownWorkspaceSync, suspendWorkspaceSync, workspaceSyncNow } from './main/workspace-sync.js';
+import { configureWorkspaceSync, initWorkspaceSync, notifyAccountChanged as notifyWorkspaceSyncAccountChanged, notifyWorkspaceChanged, resumeWorkspaceSync, shutdownWorkspaceSync, suspendWorkspaceSync, workspaceSyncNow } from './main/workspace-sync.js';
 import { disposeSnapShot, registerSnapShotIpc, startSnapShot } from './main/snapshot.js';
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
@@ -1004,11 +1004,6 @@ const handleDesktopAuthCallback = async (rawUrl) => {
 
   return true;
 };
-
-// Handle creating/removing shortcuts on Windows when installing/uninstalling.
-if (started) {
-  app.quit();
-}
 
 // The single-instance lock is scoped to userData, and two live instances
 // sharing one profile would clobber the store file. Give the dev build its
@@ -2209,7 +2204,6 @@ ipcMain.handle('sync:configure', (_event, value) => {
   return configureWorkspaceSync(value);
 });
 ipcMain.handle('sync:now', () => workspaceSyncNow());
-ipcMain.handle('sync:getState', () => getWorkspaceSyncStatus());
 
 // -------------------- Modularized domain IPC registrars --------------------
 const {
@@ -2739,8 +2733,6 @@ ipcMain.handle('app:relaunch', () => {
   app.exit(0);
   return true;
 });
-
-ipcMain.handle('providers:getStatus', async () => getProviderStatuses());
 
 ipcMain.handle('providers:checkUpdates', async (_event, input) => checkProviderUpdates(input));
 

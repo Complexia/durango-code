@@ -20,7 +20,6 @@ type CommunityThemePreview = {
   /** A T3 Code theme's appearances (its own first). */
   appearances?: Array<'dark' | 'light'>;
 };
-export {};
 
 type AppUpdateState = {
   status:
@@ -1344,14 +1343,14 @@ type OrionCloudPullResult = {
 };
 }
 
-type OrionBoardColumn = {
+export type OrionBoardColumn = {
   id: string;
   name: string;
   role: 'todo' | 'in_progress' | 'review' | 'done' | null;
   position: number;
 };
 
-type OrionBoardAttachment = {
+export type OrionBoardAttachment = {
   id: string;
   fileName: string;
   /** Durango Tasks also sends the display name (same value as fileName). */
@@ -1364,7 +1363,7 @@ type OrionBoardAttachment = {
   downloadError?: string;
 };
 
-type OrionBoardTask = {
+export type OrionBoardTask = {
   id: string;
   columnId: string;
   title: string;
@@ -1449,7 +1448,7 @@ type DurangoDispatchSettingsInput = {
   maxRunning: number | null;
 };
 
-type DurangoDispatchState = {
+export type DurangoDispatchState = {
   enabled: boolean;
   signedIn: boolean;
   status: 'off' | 'signed_out' | 'paused' | 'offline' | 'no_window' | 'busy' | 'listening' | 'error';
@@ -1463,7 +1462,7 @@ type DurangoDeployWatcherSettingsInput = {
   enabled: boolean;
 };
 
-type DurangoDeployWatcherState = {
+export type DurangoDeployWatcherState = {
   enabled: boolean;
   signedIn: boolean;
   status: 'off' | 'signed_out' | 'paused' | 'offline' | 'watching' | 'error';
@@ -1659,37 +1658,37 @@ type OrionCodexBrowserIntegrationStatus = {
       loadStore: () => Promise<string | null>;
       saveStore: (value: string) => Promise<boolean>;
       /** Blocking quit-time flush — see preload. */
-      saveStoreSync?: (value: string) => boolean;
+      saveStoreSync: (value: string) => boolean;
       /**
        * Every thread's shell plus the stored threads named by `ids` (the open
        * panes), as JSON text. ok:false suppresses thread persistence.
        */
-      loadThreadShells?: (input?: { ids?: string[] }) => Promise<{ ok: boolean; value?: string }>;
+      loadThreadShells: (input?: { ids?: string[] }) => Promise<{ ok: boolean; value?: string }>;
       /** Blocking quit-time read of one stored thread as JSON text (null: not stored). */
-      loadThreadSync?: (id: string) => { ok: boolean; value?: string | null };
+      loadThreadSync: (id: string) => { ok: boolean; value?: string | null };
       /** Stored transcripts by id, in bounded batches, as JSON text. */
-      loadThreadsBatch?: (input: { ids: string[]; maxBytes?: number }) => Promise<{ ok: boolean; value?: string }>;
+      loadThreadsBatch: (input: { ids: string[]; maxBytes?: number }) => Promise<{ ok: boolean; value?: string }>;
       /** Transcript match scores per query token, by thread id (threads that matched any token). */
       /**
        * Scores per thread, aligned with `tokens` (the request's tokens main
        * scored; it skips some, e.g. over-long ones). `superseded`: a newer
        * search request replaced this one before it finished.
        */
-      searchThreads?: (input: {
+      searchThreads: (input: {
         tokens: string[];
       }) => Promise<{ ok: boolean; tokens?: string[]; scores?: Record<string, number[]>; superseded?: boolean }>;
       /** Search result excerpts read from the stored transcripts, by thread id. */
-      threadSearchExcerpts?: (input: {
+      threadSearchExcerpts: (input: {
         items: Array<{ id: string; tokens: string[] }>;
       }) => Promise<{ ok: boolean; excerpts?: Record<string, string | null> }>;
       /** Loads the transcript search texts ahead of a search. */
-      warmThreadSearch?: () => Promise<boolean>;
+      warmThreadSearch: () => Promise<boolean>;
       saveThreads: (value: import('./store').ThreadsPatch) => Promise<boolean>;
       /** Blocking quit-time flush — see preload. */
-      saveThreadsSync?: (value: import('./store').ThreadsPatch) => boolean;
+      saveThreadsSync: (value: import('./store').ThreadsPatch) => boolean;
       clearStore: () => Promise<boolean>;
       /** Lists Claude Code / Codex / Antigravity sessions the user ran outside Orion. */
-      scanImportableSessions?: (input: {
+      scanImportableSessions: (input: {
         excludeSessionIds: string[];
       }) => Promise<
         | {
@@ -1701,7 +1700,7 @@ type OrionCodexBrowserIntegrationStatus = {
         | { ok: false; error: string }
       >;
       /** Converts scanned sessions to transcripts; null entries could not be read. */
-      readImportableSessions?: (input: {
+      readImportableSessions: (input: {
         sessions: Array<
           Pick<ImportableSessionSummary, 'providerId' | 'filePath'> &
             Partial<Pick<ImportableSessionSummary, 'sessionId' | 'cwd' | 'title' | 'createdAt' | 'updatedAt'>>
@@ -1711,9 +1710,9 @@ type OrionCodexBrowserIntegrationStatus = {
         | { ok: false; error: string }
       >;
       /** Zooms the whole window (Settings → Themes → Text size). */
-      setZoomFactor?: (factor: number) => void;
+      setZoomFactor: (factor: number) => void;
       /** Settings → Themes themes (src/main/ui-themes-store.js). */
-      themes?: {
+      themes: {
         list: () => Promise<ThemeIpcResult<import('./ui-themes.js').ThemeSnapshot>>;
         setActive: (id: string | null) => Promise<ThemeIpcResult<import('./ui-themes.js').ThemeSnapshot>>;
         setSaved: (id: string, saved: boolean) => Promise<ThemeIpcResult<import('./ui-themes.js').UiTheme>>;
@@ -1756,7 +1755,7 @@ type OrionCodexBrowserIntegrationStatus = {
       };
       openDirectory: () => Promise<string | null>;
       /** Lists the directories in a typed path (project picker's Add project view). */
-      browseDirectories?: (requestedPath: string) => Promise<{
+      browseDirectories: (requestedPath: string) => Promise<{
         requestedPath: string;
         homeDir: string;
         directoryPath: string;
@@ -1765,12 +1764,12 @@ type OrionCodexBrowserIntegrationStatus = {
         entries: Array<{ name: string; fullPath: string }>;
       }>;
       /** Resolves a typed folder path to an absolute one, creating it when asked. */
-      resolveProjectDirectory?: (
+      resolveProjectDirectory: (
         inputPath: string,
         options?: { create?: boolean }
       ) => Promise<{ ok: true; path: string; created: boolean } | { ok: false; error: string }>;
       /** Creates (if needed) and returns the working directory for agents run without a project. */
-      getNoProjectDir?: () => Promise<string>;
+      getNoProjectDir: () => Promise<string>;
       readDirectory: (dirPath: string) => Promise<Array<{
         name: string;
         path: string;
@@ -1779,7 +1778,7 @@ type OrionCodexBrowserIntegrationStatus = {
         gitStatusLabel: string | null;
         hasChildGitStatus: boolean;
       }>>;
-      listFiles?: (
+      listFiles: (
         rootPath: string,
         options?: { maxFiles?: number; maxDepth?: number }
       ) => Promise<Array<{ name: string; relativePath: string; fullPath: string }>>;
@@ -1896,15 +1895,15 @@ type OrionCodexBrowserIntegrationStatus = {
           error?: string;
         };
       }>;
-      durangoCliStatus?: () => Promise<DurangoCliStatus>;
-      durangoCliSignIn?: () => Promise<{
+      durangoCliStatus: () => Promise<DurangoCliStatus>;
+      durangoCliSignIn: () => Promise<{
         ok: boolean;
         signedIn: boolean;
         created?: boolean;
         needsSignIn?: boolean;
         error?: string;
       }>;
-      inspectDurangoWorkspaceProject?: (input: { projectPath: string }) => Promise<{
+      inspectDurangoWorkspaceProject: (input: { projectPath: string }) => Promise<{
         ok: boolean;
         /** The project is in the main checkout of a repository with a durango.toml. */
         eligible: boolean;
@@ -1912,7 +1911,7 @@ type OrionCodexBrowserIntegrationStatus = {
         baseRoot?: string;
         error?: string;
       }>;
-      createDurangoWorkspace?: (input: { projectPath: string; name: string; threadId?: string }) => Promise<{
+      createDurangoWorkspace: (input: { projectPath: string; name: string; threadId?: string }) => Promise<{
         ok: boolean;
         workspace?: import('./store').ThreadDurangoWorkspace;
         /** Dependency directories that could not be cloned (run `hints` to install). */
@@ -1923,12 +1922,12 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       /** A workspace an agent made itself, looked up by name in the project's repository. */
-      findDurangoWorkspace?: (input: { projectPath: string; name: string }) => Promise<{
+      findDurangoWorkspace: (input: { projectPath: string; name: string }) => Promise<{
         ok: boolean;
         workspace?: import('./store').ThreadDurangoWorkspace | null;
         error?: string;
       }>;
-      removeDurangoWorkspace?: (input: {
+      removeDurangoWorkspace: (input: {
         name: string;
         repo?: string;
         path?: string;
@@ -1939,27 +1938,27 @@ type OrionCodexBrowserIntegrationStatus = {
         expectedCreatedAt?: string;
         expectedFingerprint?: string;
       }) => Promise<{ ok: boolean; alreadyRemoved?: boolean; unlanded?: boolean; changed?: boolean; error?: string }>;
-      durangoWorkspaceStatus?: (input: {
+      durangoWorkspaceStatus: (input: {
         path: string;
         name?: string;
         repo?: string;
         /** Also ask Durango Source for the change's status and URL. */
         remote?: boolean;
       }) => Promise<DurangoWorkspaceStatus>;
-      durangoWorkspaceStatuses?: (input: {
+      durangoWorkspaceStatuses: (input: {
         workspaces: Array<{ id: string; path: string; name?: string; repo?: string }>;
       }) => Promise<{ ok: boolean; statuses: Record<string, DurangoWorkspaceStatus>; error?: string }>;
-      listDurangoWorkspaces?: (input?: {
+      listDurangoWorkspaces: (input?: {
         includeSizes?: boolean;
       }) => Promise<{ ok: boolean; workspaces: DurangoWorkspaceListItem[]; error?: string }>;
-      listThreadDurangoWorkspaces?: (input: {
+      listThreadDurangoWorkspaces: (input: {
         threadId: string;
         projectPath?: string;
       }) => Promise<{ ok: boolean; workspaces: import('./store').ThreadDurangoWorkspace[]; error?: string }>;
       /** The workspace directories in `paths` that no longer exist. */
-      missingDurangoWorkspaces?: (input: { paths: string[] }) => Promise<string[]>;
+      missingDurangoWorkspaces: (input: { paths: string[] }) => Promise<string[]>;
       /** `durango-code ws prune`: removes workspaces whose change merged or was abandoned, or that sat idle with no change. */
-      pruneDurangoWorkspaces?: (input: {
+      pruneDurangoWorkspaces: (input: {
         keep?: string[];
         only?: string[];
         dryRun?: boolean;
@@ -1978,17 +1977,17 @@ type OrionCodexBrowserIntegrationStatus = {
           }
         | { ok: false; error: string; unsupported?: boolean; removed?: undefined; kept?: undefined; failed?: undefined }
       >;
-      inspectDurangoWorkspaceDebris?: () => Promise<{
+      inspectDurangoWorkspaceDebris: () => Promise<{
         ok: boolean;
         items?: DurangoLegacyDebris[];
         error?: string;
       }>;
-      cleanDurangoWorkspaceDebris?: (input: { targetPath: string }) => Promise<{
+      cleanDurangoWorkspaceDebris: (input: { targetPath: string }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      inspectDurangoWorkspaceCaches?: (input?: { includeSizes?: boolean }) => Promise<DurangoWorkspaceCachesResult>;
-      refreshDurangoWorkspaceSeed?: (input: { repoPath: string }) => Promise<{
+      inspectDurangoWorkspaceCaches: (input?: { includeSizes?: boolean }) => Promise<DurangoWorkspaceCachesResult>;
+      refreshDurangoWorkspaceSeed: (input: { repoPath: string }) => Promise<{
         ok: boolean;
         repo?: string;
         repoName?: string;
@@ -1997,18 +1996,18 @@ type OrionCodexBrowserIntegrationStatus = {
         unsupported?: boolean;
         error?: string;
       }>;
-      cleanDurangoWorkspaceSeed?: (input: { repoPath?: string; seedDir?: string }) => Promise<{
+      cleanDurangoWorkspaceSeed: (input: { repoPath?: string; seedDir?: string }) => Promise<{
         ok: boolean;
         removed?: boolean;
         unsupported?: boolean;
         error?: string;
       }>;
-      cleanDurangoBinaryCache?: () => Promise<{
+      cleanDurangoBinaryCache: () => Promise<{
         ok: boolean;
         removed?: boolean;
         error?: string;
       }>;
-      diffDurangoWorkspace?: (input: { path: string }) => Promise<
+      diffDurangoWorkspace: (input: { path: string }) => Promise<
         | {
             ok: true;
             status: string;
@@ -2019,7 +2018,7 @@ type OrionCodexBrowserIntegrationStatus = {
           }
         | { ok: false; error: string }
       >;
-      landDurangoWorkspace?: (input: { path: string }) => Promise<{
+      landDurangoWorkspace: (input: { path: string }) => Promise<{
         ok: boolean;
         changeId?: string | null;
         url?: string | null;
@@ -2028,38 +2027,38 @@ type OrionCodexBrowserIntegrationStatus = {
         exitCode?: number;
         error?: string;
       }>;
-      syncDurangoWorkspace?: (input: {
+      syncDurangoWorkspace: (input: {
         path?: string;
         name: string;
         repo?: string;
       }) => Promise<DurangoWorkspaceSyncResult>;
-      openDurangoWorkspaceFolder?: (input: { path: string }) => Promise<{
+      openDurangoWorkspaceFolder: (input: { path: string }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      serveDurangoWorkspace?: (input: { path: string; name: string; repo?: string }) => Promise<{
+      serveDurangoWorkspace: (input: { path: string; name: string; repo?: string }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      stopDurangoWorkspaceServer?: (input: { path: string; name: string; repo?: string }) => Promise<{
+      stopDurangoWorkspaceServer: (input: { path: string; name: string; repo?: string }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      onDurangoWorkspaceServerExited?: (
+      onDurangoWorkspaceServerExited: (
         cb: (payload: { path: string; code: number; error: string | null }) => void
       ) => () => void;
-      onDurangoWorkspaceChanged?: (
+      onDurangoWorkspaceChanged: (
         cb: (payload: { reason: string }) => void
       ) => () => void;
-      listSkills?: (input?: { projectDir?: string | null }) => Promise<SkillsListResult>;
+      listSkills: (input?: { projectDir?: string | null }) => Promise<SkillsListResult>;
       /** Omit `paths` to let the user pick folders, SKILL.md files, or .zip archives. */
-      importSkills?: (input?: { paths?: string[]; scope?: SkillScope; projectDir?: string | null }) => Promise<{
+      importSkills: (input?: { paths?: string[]; scope?: SkillScope; projectDir?: string | null }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
         results: SkillImportResult[];
         error?: string;
       }>;
-      setSkillEnabled?: (input: {
+      setSkillEnabled: (input: {
         id: string;
         path?: string;
         enabled: boolean;
@@ -2068,7 +2067,7 @@ type OrionCodexBrowserIntegrationStatus = {
         scope?: SkillScope;
         projectDir?: string | null;
       }) => Promise<{ ok: boolean; error?: string }>;
-      deleteSkill?: (input: {
+      deleteSkill: (input: {
         id: string;
         path: string;
         enabled: boolean;
@@ -2082,84 +2081,84 @@ type OrionCodexBrowserIntegrationStatus = {
         removedLinks?: number;
         error?: string;
       }>;
-      revealSkill?: (input: {
+      revealSkill: (input: {
         id: string;
         path: string;
         enabled: boolean;
         scope?: SkillScope;
         projectDir?: string | null;
       }) => Promise<{ ok: boolean; error?: string }>;
-      openSkillsFolder?: (input?: { scope?: SkillScope; projectDir?: string | null }) => Promise<{
+      openSkillsFolder: (input?: { scope?: SkillScope; projectDir?: string | null }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      listMcps?: () => Promise<McpsListResult>;
-      setMcpEnabled?: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
-      listOrionMcps?: () => Promise<OrionMcpsListResult>;
-      listAccountConnectors?: () => Promise<AccountConnectorsListResult>;
+      listMcps: () => Promise<McpsListResult>;
+      setMcpEnabled: (input: { id: string; enabled: boolean }) => Promise<{ ok: boolean; error?: string }>;
+      listOrionMcps: () => Promise<OrionMcpsListResult>;
+      listAccountConnectors: () => Promise<AccountConnectorsListResult>;
       /** Signs in through the browser when the server requires OAuth, then lists its tools. */
-      addOrionMcp?: (input: AddOrionMcpInput) => Promise<{
+      addOrionMcp: (input: AddOrionMcpInput) => Promise<{
         ok: boolean;
         server?: OrionMcpEntry;
         tools?: string[];
         error?: string;
       }>;
-      updateOrionMcp?: (input: {
+      updateOrionMcp: (input: {
         id: string;
         enabled?: boolean;
         nickname?: string;
       }) => Promise<{ ok: boolean; error?: string }>;
-      removeOrionMcp?: (input: { id: string }) => Promise<{ ok: boolean; error?: string }>;
-      reconnectOrionMcp?: (input: { id: string }) => Promise<{ ok: boolean; tools?: string[]; error?: string }>;
-      cancelOrionMcpSignIn?: (input: { id?: string; operationId?: string }) => Promise<{ ok: boolean }>;
+      removeOrionMcp: (input: { id: string }) => Promise<{ ok: boolean; error?: string }>;
+      reconnectOrionMcp: (input: { id: string }) => Promise<{ ok: boolean; tools?: string[]; error?: string }>;
+      cancelOrionMcpSignIn: (input: { id?: string; operationId?: string }) => Promise<{ ok: boolean }>;
       /** `projectPaths` add each project's Claude Code `.mcp.json` servers. */
       /** `fresh: false` may reuse Codex's list from the last minute. */
-      listProviderMcps?: (input?: { projectPaths?: string[]; fresh?: boolean }) => Promise<ProviderMcpsListResult>;
+      listProviderMcps: (input?: { projectPaths?: string[]; fresh?: boolean }) => Promise<ProviderMcpsListResult>;
       /** Copies a provider-configured server into Orion (signing in through the browser if needed). */
-      shareProviderMcp?: (input: { key: string; projectPaths?: string[]; operationId?: string }) => Promise<{
+      shareProviderMcp: (input: { key: string; projectPaths?: string[]; operationId?: string }) => Promise<{
         ok: boolean;
         server?: OrionMcpEntry;
         tools?: string[];
         error?: string;
       }>;
       /** Reads a SEP-1865 `ui://` HTML resource from its owning MCP server in main. */
-      readMcpAppResource?: (input: McpAppReadResourceInput) => Promise<McpAppReadResourceResult>;
+      readMcpAppResource: (input: McpAppReadResourceInput) => Promise<McpAppReadResourceResult>;
       /** Registers an isolated `durango-mcp-app://` frame for a verified MCP App resource. */
-      createMcpAppFrame?: (input: McpAppCreateFrameInput) => Promise<McpAppCreateFrameResult>;
+      createMcpAppFrame: (input: McpAppCreateFrameInput) => Promise<McpAppCreateFrameResult>;
       /** Revokes an isolated `durango-mcp-app://` frame token on unmount/reload. */
-      revokeMcpAppFrame?: (input: { viewToken: string }) => Promise<{ ok: boolean }>;
+      revokeMcpAppFrame: (input: { viewToken: string }) => Promise<{ ok: boolean }>;
       /** Invokes a declared tool on the handle's bound MCP server (approval-gated in main). */
-      callMcpAppTool?: (input: McpAppCallToolInput) => Promise<McpAppCallToolResult>;
+      callMcpAppTool: (input: McpAppCallToolInput) => Promise<McpAppCallToolResult>;
       /** Revokes an unused single-use tool approval token when the user clicks Deny. */
-      revokeMcpAppToolApproval?: (input: { resourceHandle: string; approvalToken: string }) => Promise<{ ok: boolean }>;
+      revokeMcpAppToolApproval: (input: { resourceHandle: string; approvalToken: string }) => Promise<{ ok: boolean }>;
       /** `roots` are project/workspace directories; servers outside them (and unattributed to a thread) are excluded. */
-      listDevServers?: (input?: { roots?: string[] }) => Promise<DevServersListResult>;
+      listDevServers: (input?: { roots?: string[] }) => Promise<DevServersListResult>;
       /** Usage view report built from the agents' session logs (see src/main/usage-stats.js). */
-      usageReport?: (input: UsageReportInput) => Promise<{ ok: true; report: UsageReport } | { ok: false; error: string }>;
+      usageReport: (input: UsageReportInput) => Promise<{ ok: true; report: UsageReport } | { ok: false; error: string }>;
       /** Plan limits read live from the providers (src/main/provider-usage-limits.js). */
-      usageLiveLimits?: (input?: { force?: boolean; providers?: string[] }) => Promise<{ ok: true; limits: LiveUsageLimits } | { ok: false; error: string }>;
+      usageLiveLimits: (input?: { force?: boolean; providers?: string[] }) => Promise<{ ok: true; limits: LiveUsageLimits } | { ok: false; error: string }>;
       /** Antigravity conversation storage listing via `agy conversations list`. */
-      listAntigravityConversations?: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
+      listAntigravityConversations: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
       /** Antigravity conversation cleanup (dry-run preview or explicit delete) via `agy conversations clean`. */
-      cleanAntigravityConversations?: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
+      cleanAntigravityConversations: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
       /** Antigravity conversation compaction, undo/restore, and backup cleanup via `agy conversations compact` (`agy >= 1.5.20`). */
-      compactAntigravityConversations?: (
+      compactAntigravityConversations: (
         input: AntigravityConversationsCompactInput
       ) => Promise<AntigravityConversationsCompactResult>;
       /** Strictly scoped single-session Antigravity cleanup for thread-delete sync. */
-      deleteAntigravityThreadSession?: (
+      deleteAntigravityThreadSession: (
         input: AntigravityDeleteThreadSessionInput
       ) => Promise<AntigravityDeleteThreadSessionResult>;
-      onUsageProgress?: (callback: (progress: UsageScanProgress) => void) => () => void;
+      onUsageProgress: (callback: (progress: UsageScanProgress) => void) => () => void;
       /** Opens a validated localhost HTTP URL for a listed dev-server port. */
-      openDevServer?: (input: { port: number }) => Promise<{ ok: boolean; error?: string }>;
+      openDevServer: (input: { port: number }) => Promise<{ ok: boolean; error?: string }>;
       /** `port` re-verifies each pid still holds it, so a stale row cannot kill a recycled pid. */
-      killDevServers?: (input: { targets: Array<{ pid: number; port: number | null }> }) => Promise<{
+      killDevServers: (input: { targets: Array<{ pid: number; port: number | null }> }) => Promise<{
         ok: boolean;
         results: DevServerKillOutcome[];
         error?: string;
       }>;
-      getPathForFile?: (file: File) => string;
+      getPathForFile: (file: File) => string;
       saveAttachment: (input: {
         name: string;
         mimeType: string;
@@ -2176,7 +2175,7 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       /** @deprecated Restart compatibility for legacy renderer/main pairs. */
-      saveImageAttachment?: NonNullable<Window['orion']>['saveAttachment'];
+      saveImageAttachment: NonNullable<Window['orion']>['saveAttachment'];
       listAgentModels: (input?: { force?: boolean }) => Promise<Array<{
         id: string;
         providerId: 'grok' | 'codex' | 'claude' | 'cursor' | 'kimi' | 'antigravity' | 'fx' | 'muse' | 'opencode';
@@ -2192,44 +2191,10 @@ type OrionCodexBrowserIntegrationStatus = {
         available: boolean;
         unavailableReason?: string;
       }>>;
-      onAgentModelsChanged?: (callback: () => void) => () => void;
-      supportsThreadReader?: (providerId: string) => Promise<boolean>;
+      onAgentModelsChanged: (callback: () => void) => () => void;
+      supportsThreadReader: (providerId: string) => Promise<boolean>;
       /** read_thread's newest page of each thread, for a turn on another machine that mentions them. */
-      readThreadsForMention?: (input: { threadIds: string[] }) => Promise<Array<{ threadId: string; text: string }>>;
-      getProviderStatus: () => Promise<{
-        checkedAt: string;
-        updatesAvailable: number;
-        providers: Array<{
-          id: string;
-          label: string;
-          command: string;
-          enabled: boolean;
-          installed: boolean;
-          path?: string | null;
-          currentVersion?: string | null;
-          latestVersion?: string | null;
-          updateAvailable: boolean;
-          status: 'available' | 'current' | 'unknown' | 'missing' | 'error';
-          auth: {
-            authenticated: boolean | null;
-            status: 'authenticated' | 'unauthenticated' | 'unknown' | 'missing' | 'error';
-            label: string;
-            detail?: string;
-          };
-          planTier?: {
-            name: string;
-            id?: string | null;
-            upgradeUri?: string | null;
-          } | null;
-          authMethods?: Array<{
-            id: string;
-            name: string;
-            description?: string;
-          }>;
-          supportsLogout?: boolean;
-          error?: string;
-        }>;
-      }>;
+      readThreadsForMention: (input: { threadIds: string[] }) => Promise<Array<{ threadId: string; text: string }>>;
       checkProviderUpdates: (input?: { enabledProviderIds?: string[] }) => Promise<{
         checkedAt: string;
         updatesAvailable: number;
@@ -2339,7 +2304,7 @@ type OrionCodexBrowserIntegrationStatus = {
         noDisplay?: boolean;
         ssh?: boolean;
       }>;
-      submitProviderAuthCode?: (input: {
+      submitProviderAuthCode: (input: {
         providerId: string;
         attemptId?: string;
         code: string;
@@ -2348,14 +2313,14 @@ type OrionCodexBrowserIntegrationStatus = {
         stale?: boolean;
         error?: string;
       }>;
-      cancelProviderAuth?: (
+      cancelProviderAuth: (
         input: string | { providerId: string; attemptId?: string }
       ) => Promise<{ ok: boolean; ignored?: boolean }>;
-      logoutProvider?: (providerId: string) => Promise<{
+      logoutProvider: (providerId: string) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      getAntigravityInfo?: (input?: { force?: boolean }) => Promise<{
+      getAntigravityInfo: (input?: { force?: boolean }) => Promise<{
         ok?: boolean;
         installed: boolean;
         planTier: {
@@ -2384,7 +2349,7 @@ type OrionCodexBrowserIntegrationStatus = {
         stale?: boolean;
         error?: string;
       }>;
-      getAntigravityOrchestratorConfig?: () => Promise<{
+      getAntigravityOrchestratorConfig: () => Promise<{
         ok: boolean;
         exists?: boolean;
         path?: string;
@@ -2394,7 +2359,7 @@ type OrionCodexBrowserIntegrationStatus = {
         singleAgentFastPath: boolean;
         error?: string;
       }>;
-      setAntigravityOrchestratorConfig?: (input: {
+      setAntigravityOrchestratorConfig: (input: {
         planner?: string | null;
         executor?: string | null;
       }) => Promise<{
@@ -2407,7 +2372,7 @@ type OrionCodexBrowserIntegrationStatus = {
         singleAgentFastPath?: boolean;
         error?: string;
       }>;
-      onProviderAuthProgress?: (
+      onProviderAuthProgress: (
         callback: (event: {
           providerId: string;
           attemptId?: string;
@@ -2450,9 +2415,7 @@ type OrionCodexBrowserIntegrationStatus = {
       signOutAccount: () => Promise<OrionAccountState>;
       getCloudState: (projectPath: string) => Promise<OrionCloudState>;
       publishToCloud: (input: { projectPath: string; name?: string }) => Promise<OrionCloudPushResult>;
-      pushToCloud: (projectPath: string) => Promise<OrionCloudPushResult>;
       pullFromCloud: (projectPath: string) => Promise<OrionCloudPullResult>;
-      openCloudRepoInBrowser: (projectPath: string) => Promise<{ ok: boolean; error?: string }>;
       deployToCloud: (projectPath: string) => Promise<OrionCloudDeployResult>;
       getCloudAppState: (projectPath: string) => Promise<OrionCloudAppStateResult>;
       openCloudAppInBrowser: (
@@ -2475,31 +2438,30 @@ type OrionCodexBrowserIntegrationStatus = {
         notes?: string;
       }) => Promise<OrionTaskActionResult>;
       /** Opens Durango Tasks (durango.sh/tasks) in the browser. */
-      openBoardTasksWeb?: () => Promise<{ ok: boolean; error?: string }>;
-      getDeviceSettings?: () => Promise<DeviceSettings>;
-      setDeviceSettings?: (patch: Partial<DeviceSettings>) => Promise<DeviceSettings>;
-      getDeviceStatus?: () => Promise<DeviceStatus>;
-      installAgentDevice?: () => Promise<{ ok: boolean; error?: string; status: DeviceStatus }>;
-      listDevices?: (input?: { platform?: DevicePlatform }) => Promise<{
+      openBoardTasksWeb: () => Promise<{ ok: boolean; error?: string }>;
+      setDeviceSettings: (patch: Partial<DeviceSettings>) => Promise<DeviceSettings>;
+      getDeviceStatus: () => Promise<DeviceStatus>;
+      installAgentDevice: () => Promise<{ ok: boolean; error?: string; status: DeviceStatus }>;
+      listDevices: (input?: { platform?: DevicePlatform }) => Promise<{
         ok: boolean;
         error?: string;
         devices: DeviceInfo[];
         availability?: DeviceStatus['platforms'];
       }>;
-      getOpenDevices?: (threadId: string) => Promise<OpenDevice[]>;
-      screenshotDevice?: (input: { threadId: string; deviceId: string }) => Promise<{
+      getOpenDevices: (threadId: string) => Promise<OpenDevice[]>;
+      screenshotDevice: (input: { threadId: string; deviceId: string }) => Promise<{
         ok: boolean;
         error?: string;
         dataUrl?: string;
         takenAt?: number;
       }>;
-      showDevice?: (input: { threadId: string; deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
-      closeDevice?: (input: { threadId: string; deviceId: string; shutdown?: boolean }) => Promise<{
+      showDevice: (input: { threadId: string; deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
+      closeDevice: (input: { threadId: string; deviceId: string; shutdown?: boolean }) => Promise<{
         ok: boolean;
         error?: string;
       }>;
-      closeThreadDevices?: (threadId: string) => Promise<{ ok: boolean }>;
-      onDeviceEvent?: (callback: (event: DeviceEvent) => void) => () => void;
+      closeThreadDevices: (threadId: string) => Promise<{ ok: boolean }>;
+      onDeviceEvent: (callback: (event: DeviceEvent) => void) => () => void;
       getComputerUsePermissions: () => Promise<OrionComputerUsePermissions>;
       requestComputerUsePermission: (kind: OrionComputerUsePermissionKind) => Promise<{
         ok: boolean;
@@ -2511,14 +2473,14 @@ type OrionCodexBrowserIntegrationStatus = {
       relaunchApp: () => Promise<boolean>;
       focusWindow: () => Promise<boolean>;
       /** Whether the app window itself is focused (a built-in browser tab with focus counts). */
-      isWindowFocused?: () => Promise<boolean>;
-      onWindowFocusChange?: (callback: (focused: boolean) => void) => () => void;
+      isWindowFocused: () => Promise<boolean>;
+      onWindowFocusChange: (callback: (focused: boolean) => void) => () => void;
       getAppUpdateState: () => Promise<AppUpdateState>;
       checkForAppUpdate: (input?: { force?: boolean; background?: boolean }) => Promise<AppUpdateState>;
       downloadAppUpdate: () => Promise<AppUpdateState>;
       restartToUpdate: () => Promise<{ ok: boolean; error?: string }>;
-      getWhatsNew?: () => Promise<WhatsNewState>;
-      dismissWhatsNew?: () => Promise<{ ok: boolean }>;
+      getWhatsNew: () => Promise<WhatsNewState>;
+      dismissWhatsNew: () => Promise<{ ok: boolean }>;
       runAgentTurn: (input: {
         runId?: string;
         threadId: string;
@@ -2629,17 +2591,17 @@ type OrionCodexBrowserIntegrationStatus = {
        * typing while Claude Code works). False = no live mid-turn channel holds
        * this run — queue the message for end-of-turn dispatch instead.
        */
-      steerAgentTurn?: (
+      steerAgentTurn: (
         runId: string,
         text: string,
         attachments?: Array<{ path: string; mimeType?: string }>
       ) => Promise<boolean | { ok: false; validationError: true; error: string }>;
-      getClaudeQuestions?: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
-      answerClaudeQuestions?: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
-      getCodexQuestions?: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
-      answerCodexQuestions?: (runId: string, requestId: string | number, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered'>;
+      getClaudeQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
+      answerClaudeQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
+      getCodexQuestions: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
+      answerCodexQuestions: (runId: string, requestId: string | number, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered'>;
       /** Stop only a completed Claude turn's remaining local shell tasks and settle its runtime. */
-      discardClaudeBackgroundShellTasks?: (runId: string) => Promise<{
+      discardClaudeBackgroundShellTasks: (runId: string) => Promise<{
         ok: boolean;
         alreadySettled?: boolean;
         tasks?: string[];
@@ -2666,8 +2628,6 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => () => void;
       /** `/clear`: dispose only the thread's persistent Claude SDK session so the next turn starts fresh. */
       clearClaudeSession: (threadId: string) => Promise<boolean>;
-      /** True while a forgotten run's terminal event is still being prepared. */
-      isRunFinalizing?: (runId: string) => Promise<boolean>;
       /** Dispose any persistent agent runtime owned by a deleted thread. */
       disposeAgentThread: (threadId: string) => Promise<boolean>;
       /** Claude Code CLI embedded terminal (one PTY per thread, lives in main). */
@@ -2723,7 +2683,7 @@ type OrionCodexBrowserIntegrationStatus = {
         projectPath?: string;
       }) => Promise<string>;
       /** Plain-English explanation of a tool call waiting for approval (text-generation model). */
-      explainApproval?: (input: {
+      explainApproval: (input: {
         key: string;
         threadId: string;
         approval: import('./app/CodexQuestions').ToolApproval;
@@ -2735,9 +2695,8 @@ type OrionCodexBrowserIntegrationStatus = {
       listOpenWithApps: () => Promise<Array<{ id: string; name: string; icon: string | null }>>;
       openProjectWith: (input: { appId: string; projectPath: string }) => Promise<{ ok: boolean; error?: string }>;
       basename: (p: string) => Promise<string>;
-      dirname: (p: string) => Promise<string>;
       join: (...parts: string[]) => Promise<string>;
-      onAgentTurnEvent?: (cb: (event: {
+      onAgentTurnEvent: (cb: (event: {
         runId: string;
         threadId: string;
         type: 'started' | 'chunk' | 'activity' | 'session' | 'error' | 'done' | 'goal' | 'background-settled' | 'subagent' | 'subagent-chunk' | 'subagent-activity' | 'user-input' | 'prompt-suggestion' | 'session-broken' | 'session-title';
@@ -2844,9 +2803,9 @@ type OrionCodexBrowserIntegrationStatus = {
       onSubagentReportsReady?(callback: (payload: { threadId: string }) => void): () => void;
       reportSubagentStopResult(payload: { stopId: string; ok: boolean; result: string }): Promise<void>;
       onSubagentStopRequest(callback: (request: SubagentStopRequest) => void): () => void;
-      browser?: OrionBrowserApi;
-      onBrowserState?: (callback: (state: OrionBrowserState) => void) => () => void;
-      onUserAction?: (
+      browser: OrionBrowserApi;
+      onBrowserState: (callback: (state: OrionBrowserState) => void) => () => void;
+      onUserAction: (
         callback: (
           request:
             | {
@@ -2861,49 +2820,49 @@ type OrionCodexBrowserIntegrationStatus = {
                 secret?: import('./store').UserActionSecret;
               }
             | { type: 'resolve'; threadId: string; id?: string; source?: 'secret' }
-            | { type: 'detected' | 'watch-stopped'; threadId: string; id: string }
+            | { type: 'detected'; threadId: string; id: string }
+            | { type: 'watch-stopped'; threadId: string; id: string }
             | { type: 'undelivered'; threadId: string; texts: string[] }
         ) => void
       ) => () => void;
-      notifyAgentTurn?: (input: {
+      notifyAgentTurn: (input: {
         threadId: string;
         runId?: string;
         providerId?: string;
         text: string;
         notice?: { title: string; detail?: string };
       }) => Promise<boolean>;
-      watchUserAction?: (input: { threadId: string; id: string; check: string; cwd?: string }) => Promise<boolean>;
-      unwatchUserAction?: (input: { threadId: string; id: string }) => Promise<boolean>;
-      answerSecretRequest?: (input: {
+      watchUserAction: (input: { threadId: string; id: string; check: string; cwd?: string }) => Promise<boolean>;
+      unwatchUserAction: (input: { threadId: string; id: string }) => Promise<boolean>;
+      answerSecretRequest: (input: {
         threadId: string;
         id: string;
         answer: { type: 'save'; value: string } | { type: 'decline' };
       }) => Promise<{ ok: boolean; ended?: boolean; error?: string }>;
-      listSecretRequests?: () => Promise<{ id: string; threadId: string }[]>;
-      onFileChange?: (cb: (data: { path: string; exists: boolean; mtimeMs: number | null }) => void) => () => void;
-      onAppUpdateState?: (cb: (state: AppUpdateState) => void) => () => void;
-      onAccountChanged?: (cb: (state: OrionAccountState) => void) => () => void;
-      durangoSearchChats?: (input: {
+      listSecretRequests: () => Promise<{ id: string; threadId: string }[]>;
+      onFileChange: (cb: (data: { path: string; exists: boolean; mtimeMs: number | null }) => void) => () => void;
+      onAppUpdateState: (cb: (state: AppUpdateState) => void) => () => void;
+      onAccountChanged: (cb: (state: OrionAccountState) => void) => () => void;
+      durangoSearchChats: (input: {
         query: string;
         limit?: number;
         cursor?: string;
       }) => Promise<DurangoSearchChatsResult>;
-      durangoOpenChat?: (input: { chatId: string; url?: string | null }) => Promise<{ ok: boolean; error?: string }>;
-      getBotsMode?: () => Promise<import('./app/bots').BotsModeResult>;
-      listBots?: () => Promise<import('./app/bots').BotsListResult>;
-      setBotModel?: (input: { botId: string; model?: string; reasoningEffort?: string | null }) => Promise<import('./app/bots').SetBotModelResult>;
-      renameBot?: (input: { botId: string; name: string }) => Promise<import('./app/bots').RenameBotResult>;
-      updateBot?: (input: import('./app/bots').UpdateBotInput) => Promise<import('./app/bots').UpdateBotResult>;
-      setBotProjectPrimary?: (input: { botId: string }) => Promise<import('./app/bots').SetBotProjectPrimaryResult>;
-      reorderBots?: (input: import('./app/bots').ReorderBotsInput) => Promise<import('./app/bots').ReorderBotsResult>;
-      deleteBot?: (input: { botId: string }) => Promise<import('./app/bots').DeleteBotResult>;
-      clearBot?: (input: { botId: string }) => Promise<import('./app/bots').ClearBotResult>;
-      getBotThread?: (input: { botId: string; limit?: number; read?: boolean; beforeSeq?: number; afterSeq?: number }) => Promise<import('./app/bots').BotThreadResult>;
-      createBot?: (input: import('./app/bots').CreateBotInput) => Promise<import('./app/bots').EnsureProjectBotResult>;
-      ensureProjectBot?: (input: { projectId: string }) => Promise<import('./app/bots').EnsureProjectBotResult>;
-      createProjectBot?: (input: import('./app/bots').CreateProjectBotInput) => Promise<import('./app/bots').EnsureProjectBotResult>;
-      getBotProject?: (input: import('./app/bots').BotProjectTarget) => Promise<import('./app/bots').BotProjectResult>;
-      botProjectAction?: (
+      durangoOpenChat: (input: { chatId: string; url?: string | null }) => Promise<{ ok: boolean; error?: string }>;
+      getBotsMode: () => Promise<import('./app/bots').BotsModeResult>;
+      listBots: () => Promise<import('./app/bots').BotsListResult>;
+      setBotModel: (input: { botId: string; model?: string; reasoningEffort?: string | null }) => Promise<import('./app/bots').SetBotModelResult>;
+      updateBot: (input: import('./app/bots').UpdateBotInput) => Promise<import('./app/bots').UpdateBotResult>;
+      setBotProjectPrimary: (input: { botId: string }) => Promise<import('./app/bots').SetBotProjectPrimaryResult>;
+      reorderBots: (input: import('./app/bots').ReorderBotsInput) => Promise<import('./app/bots').ReorderBotsResult>;
+      deleteBot: (input: { botId: string }) => Promise<import('./app/bots').DeleteBotResult>;
+      clearBot: (input: { botId: string }) => Promise<import('./app/bots').ClearBotResult>;
+      getBotThread: (input: { botId: string; limit?: number; read?: boolean; beforeSeq?: number; afterSeq?: number }) => Promise<import('./app/bots').BotThreadResult>;
+      createBot: (input: import('./app/bots').CreateBotInput) => Promise<import('./app/bots').EnsureProjectBotResult>;
+      ensureProjectBot: (input: { projectId: string }) => Promise<import('./app/bots').EnsureProjectBotResult>;
+      createProjectBot: (input: import('./app/bots').CreateProjectBotInput) => Promise<import('./app/bots').EnsureProjectBotResult>;
+      getBotProject: (input: import('./app/bots').BotProjectTarget) => Promise<import('./app/bots').BotProjectResult>;
+      botProjectAction: (
         input: import('./app/bots').BotProjectTarget &
           (
             | { action: 'add_note'; content: string }
@@ -2914,7 +2873,7 @@ type OrionCodexBrowserIntegrationStatus = {
             | { action: 'open_file'; name: string; url?: string | null }
           )
       ) => Promise<{ ok: boolean; error?: string; duplicate?: boolean; added?: string[] }>;
-      sendBotMessage?: (input: {
+      sendBotMessage: (input: {
         botId: string;
         messageId: string;
         content: string;
@@ -2928,7 +2887,7 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
         code?: string;
       }>;
-      dismissBotAsk?: (input: {
+      dismissBotAsk: (input: {
         botId: string;
         messageId?: string;
         partId?: string;
@@ -2940,28 +2899,28 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
         code?: string;
       }>;
-      getBotAttachmentStatuses?: (input?: {
+      getBotAttachmentStatuses: (input?: {
         botId?: string;
       }) => Promise<{ ok: boolean; items?: import('./app/bots').BotAttachmentUploadStatus[]; error?: string }>;
-      retryBotAttachmentUpload?: (input: {
+      retryBotAttachmentUpload: (input: {
         botId: string;
         messageId: string;
         pendingId: string;
       }) => Promise<{ ok: boolean; item?: import('./app/bots').BotAttachmentUploadStatus; error?: string }>;
-      onBotAttachmentStatus?: (callback: (status: import('./app/bots').BotAttachmentUploadStatus) => void) => () => void;
-      pickBotAttachments?: () => Promise<{ ok: boolean; files?: import('./app/bots').BotAttachmentFile[]; error?: string }>;
-      saveBotAttachment?: (input: { name: string; data: string }) => Promise<{ ok: boolean; file?: import('./app/bots').BotAttachmentFile; error?: string }>;
+      onBotAttachmentStatus: (callback: (status: import('./app/bots').BotAttachmentUploadStatus) => void) => () => void;
+      pickBotAttachments: () => Promise<{ ok: boolean; files?: import('./app/bots').BotAttachmentFile[]; error?: string }>;
+      saveBotAttachment: (input: { name: string; data: string }) => Promise<{ ok: boolean; file?: import('./app/bots').BotAttachmentFile; error?: string }>;
       /** Read links (an hour) for library files in bot threads, by id (signed in). */
-      botFileLinks?: (input: { ids: string[] }) => Promise<{ ok: boolean; files?: import('./app/bots').BotFileLink[]; error?: string }>;
-      botRefs?: (input: { changes: string[]; threads: string[] }) => Promise<{ ok: boolean; error?: string } & Partial<import('./app/botRefs').BotRefs>>;
-      takeThreadOpenRequest?: () => Promise<string | null>;
-      onThreadOpenRequest?: (callback: (threadId: string) => void) => () => void;
+      botFileLinks: (input: { ids: string[] }) => Promise<{ ok: boolean; files?: import('./app/bots').BotFileLink[]; error?: string }>;
+      botRefs: (input: { changes: string[]; threads: string[] }) => Promise<{ ok: boolean; error?: string } & Partial<import('./app/botRefs').BotRefs>>;
+      takeThreadOpenRequest: () => Promise<string | null>;
+      onThreadOpenRequest: (callback: (threadId: string) => void) => () => void;
       /**
        * A bot reply's Ship button (confirm first). With `threadId`: the ship request goes to the
        * thread that made the change (`notHere` when that thread isn't on this computer).
        * Without: lands the change like the thread header's Land.
        */
-      shipBotChange?: (input: { changeId: string; threadId?: string }) => Promise<{
+      shipBotChange: (input: { changeId: string; threadId?: string }) => Promise<{
         ok: boolean;
         via?: 'thread';
         threadId?: string;
@@ -2972,14 +2931,14 @@ type OrionCodexBrowserIntegrationStatus = {
         exitCode?: number;
       }>;
       /** A bot reply's View change button. */
-      openBotChange?: (input: { changeId: string; url?: string }) => Promise<{ ok: boolean; error?: string }>;
-      durangoProfileMemory?: () => Promise<{
+      openBotChange: (input: { changeId: string; url?: string }) => Promise<{ ok: boolean; error?: string }>;
+      durangoProfileMemory: () => Promise<{
         ok: boolean;
         code?: DurangoErrorCode;
         error?: string;
         block: string;
       }>;
-      durangoConfigure?: (input: {
+      durangoConfigure: (input: {
         useDurangoTasks: boolean;
         dispatch: DurangoDispatchSettingsInput;
         deployWatcher: DurangoDeployWatcherSettingsInput;
@@ -2987,11 +2946,11 @@ type OrionCodexBrowserIntegrationStatus = {
         bots?: { enabled: boolean; accessMode: 'read-only' | 'workspace-write' | 'full-access' };
         projects: Array<{ id: string; name: string; path: string }>;
       }) => Promise<{ ok: boolean; state?: DurangoDispatchState; deployWatcherState?: DurangoDeployWatcherState }>;
-      durangoDispatchState?: () => Promise<DurangoDispatchState>;
-      durangoDeployWatcherState?: () => Promise<DurangoDeployWatcherState>;
-      durangoOpenDeployLog?: (input: { log: string }) => Promise<{ ok: boolean; error?: string }>;
-      onDurangoDeployWatcherState?: (cb: (state: DurangoDeployWatcherState) => void) => () => void;
-      durangoDispatchSettled?: (input: {
+      durangoDispatchState: () => Promise<DurangoDispatchState>;
+      durangoDeployWatcherState: () => Promise<DurangoDeployWatcherState>;
+      durangoOpenDeployLog: (input: { log: string }) => Promise<{ ok: boolean; error?: string }>;
+      onDurangoDeployWatcherState: (cb: (state: DurangoDeployWatcherState) => void) => () => void;
+      durangoDispatchSettled: (input: {
         dispatchId: string;
         threadId: string;
         /** The thread's Durango workspace: a bot task's report names the change it holds. */
@@ -3009,7 +2968,7 @@ type OrionCodexBrowserIntegrationStatus = {
        * (`input`: an approval, a question, an action) or looks stuck: tells
        * whoever started it now. One notice per `key`.
        */
-      durangoDispatchNotice?: (input: {
+      durangoDispatchNotice: (input: {
         dispatchId: string;
         threadId: string;
         kind: 'input' | 'stuck';
@@ -3022,7 +2981,7 @@ type OrionCodexBrowserIntegrationStatus = {
        * Outcome of a turn the person or the Ship button started in a bot-started
        * thread: goes back to that bot's inbox as a labelled task report.
        */
-      botThreadTurnSettled?: (input: {
+      botThreadTurnSettled: (input: {
         owner: { mode: 'local' | 'durango'; botId?: string; botName?: string; originDispatchId?: string };
         threadId: string;
         threadTitle?: string;
@@ -3043,7 +3002,7 @@ type OrionCodexBrowserIntegrationStatus = {
        * Notice while a person-, Ship-button-, or externally-started turn in a
        * bot-started thread still runs and needs the person or looks stuck.
        */
-      botThreadTurnNotice?: (input: {
+      botThreadTurnNotice: (input: {
         owner: { mode: 'local' | 'durango'; botId?: string; botName?: string; originDispatchId?: string };
         threadId: string;
         threadTitle?: string;
@@ -3057,7 +3016,7 @@ type OrionCodexBrowserIntegrationStatus = {
         detail: string;
       }) => Promise<{ ok: boolean; skipped?: boolean; stale?: boolean; retry?: boolean }>;
       /** This machine's bot-started threads' "Needs you" requests → Durango; answers given in a bot's chat come back. */
-      syncBotThreadRequests?: (
+      syncBotThreadRequests: (
         input: import('./app/botThreadRequests').BotThreadRequestSyncInput
       ) => Promise<{
         ok: boolean;
@@ -3067,14 +3026,14 @@ type OrionCodexBrowserIntegrationStatus = {
         ended?: Array<{ threadId: string; requestId: string }>;
       }>;
       /** Answers a bot-started thread's request from the bot's chat, for a thread not on this computer. */
-      answerBotThreadRequest?: (input: {
+      answerBotThreadRequest: (input: {
         requestId: string;
         op: 'done' | 'reply' | 'dismiss' | 'save' | 'decline';
         reply?: string;
         sealed?: string;
       }) => Promise<{ ok: boolean; error?: string; machineName?: string | null; online?: boolean; at?: number }>;
       /** Marks a local (signed-out) bot's "NEEDS THE PERSON" inbox notice as resolved. */
-      resolveLocalBotNotice?: (input: {
+      resolveLocalBotNotice: (input: {
         botId: string;
         threadId: string;
         requestId: string;
@@ -3084,31 +3043,30 @@ type OrionCodexBrowserIntegrationStatus = {
         byName?: string;
         at?: number;
       }) => Promise<{ ok: boolean; updated?: number; error?: string }>;
-      onDurangoDispatchState?: (cb: (state: DurangoDispatchState) => void) => () => void;
-      onDurangoFocusThread?: (cb: (payload: { threadId: string }) => void) => () => void;
-      workspaceSyncConfigure?: (
+      onDurangoDispatchState: (cb: (state: DurangoDispatchState) => void) => () => void;
+      onDurangoFocusThread: (cb: (payload: { threadId: string }) => void) => () => void;
+      workspaceSyncConfigure: (
         settings: OrionWorkspaceSyncSettings
       ) => Promise<OrionWorkspaceSyncStatus>;
-      workspaceSyncNow?: () => Promise<OrionWorkspaceSyncStatus>;
-      workspaceSyncGetState?: () => Promise<OrionWorkspaceSyncStatus>;
-      onWorkspaceSyncState?: (cb: (state: OrionWorkspaceSyncStatus) => void) => () => void;
+      workspaceSyncNow: () => Promise<OrionWorkspaceSyncStatus>;
+      onWorkspaceSyncState: (cb: (state: OrionWorkspaceSyncStatus) => void) => () => void;
       // SnapShot (Settings > Computer Use > SnapShot, macOS)
-      snapShotConfigure?: (settings: import('./store').SnapShotSettings) => Promise<OrionSnapShotState>;
-      snapShotGetState?: () => Promise<OrionSnapShotState>;
-      snapShotTakePending?: () => Promise<import('./store').FileAttachment[]>;
-      snapShotCaptureNow?: () => Promise<{ ok: boolean; count?: number; error?: string }>;
-      onSnapShotAvailable?: (cb: () => void) => () => void;
-      onSnapShotState?: (cb: (state: OrionSnapShotState) => void) => () => void;
-      onSnapShotError?: (cb: (error: { message: string; at: string }) => void) => () => void;
+      snapShotConfigure: (settings: import('./store').SnapShotSettings) => Promise<OrionSnapShotState>;
+      snapShotGetState: () => Promise<OrionSnapShotState>;
+      snapShotTakePending: () => Promise<import('./store').FileAttachment[]>;
+      snapShotCaptureNow: () => Promise<{ ok: boolean; count?: number; error?: string }>;
+      onSnapShotAvailable: (cb: () => void) => () => void;
+      onSnapShotState: (cb: (state: OrionSnapShotState) => void) => () => void;
+      onSnapShotError: (cb: (error: { message: string; at: string }) => void) => () => void;
       // Remote control (Settings > Remote Control, sidebar Machines section)
-      remoteControlGetState?: () => Promise<RemoteControlState>;
-      remoteControlConfigure?: (settings: {
+      remoteControlGetState: () => Promise<RemoteControlState>;
+      remoteControlConfigure: (settings: {
         enabled: boolean;
         allowIncoming: boolean;
         port: number;
         connectionMode: 'direct' | 'relay';
       }) => Promise<{ ok: boolean }>;
-      remoteStartPairing?: () => Promise<{
+      remoteStartPairing: () => Promise<{
         ok: boolean;
         code?: string;
         expiresAt?: string;
@@ -3117,10 +3075,10 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
         needsAuth?: boolean;
       }>;
-      remoteCancelPairing?: () => Promise<{ ok: boolean }>;
-      remoteRevokeDevice?: (input: { deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
-      remoteRelayDeregister?: () => Promise<{ ok: boolean; error?: string }>;
-      remotePair?: (input: {
+      remoteCancelPairing: () => Promise<{ ok: boolean }>;
+      remoteRevokeDevice: (input: { deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
+      remoteRelayDeregister: () => Promise<{ ok: boolean; error?: string }>;
+      remotePair: (input: {
         /** Direct mode: the host's address and port. */
         host?: string;
         port?: number;
@@ -3128,13 +3086,9 @@ type OrionCodexBrowserIntegrationStatus = {
         machineId?: string;
         code: string;
       }) => Promise<{ ok: boolean; machine?: { id: string; name: string }; error?: string; needsAuth?: boolean }>;
-      remoteRemoveMachine?: (input: { machineId: string }) => Promise<{ ok: boolean; error?: string }>;
-      remoteConnectMachine?: (input: { machineId: string }) => Promise<{ ok: boolean; error?: string }>;
-      remoteDisconnectMachine?: (input: { machineId: string }) => Promise<{ ok: boolean }>;
-      remoteFetchSnapshot?: (input: {
-        machineId: string;
-      }) => Promise<{ ok: boolean; snapshot?: RemoteSnapshot; error?: string }>;
-      remoteFetchThread?: (input: {
+      remoteRemoveMachine: (input: { machineId: string }) => Promise<{ ok: boolean; error?: string }>;
+      remoteConnectMachine: (input: { machineId: string }) => Promise<{ ok: boolean; error?: string }>;
+      remoteFetchThread: (input: {
         machineId: string;
         threadId: string;
         /** The storedVersion of the copy this machine has: an unchanged thread isn't sent again. */
@@ -3151,29 +3105,20 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       /**
-       * Ask a paired host to clone a Durango Source repository it doesn't have
-       * (and add it as a project) before a remoteRunTurn in it.
-       */
-      remoteCheckoutSource?: (input: {
-        machineId: string;
-        repoId: string;
-        name?: string;
-      }) => Promise<{ ok: boolean; projectId?: string; error?: string }>;
-      /**
        * The project on a paired machine a thread from `project` runs in: its
        * Source repository there (cloned if missing), else one of the same name.
        */
-      remoteResolveProject?: (input: {
+      remoteResolveProject: (input: {
         machineId: string;
         project: { id: string; name: string; path: string } | null;
       }) => Promise<{ ok: boolean; projectId?: string; projectName?: string; error?: string }>;
-      remoteListThreads?: (input: {
+      remoteListThreads: (input: {
         machineId: string;
       }) => Promise<{ ok: boolean; threads?: RemoteListedThread[]; error?: string }>;
       /** A local copy of one of a paired machine's attachments. */
-      remoteFetchAttachment?: (input: { machineId: string; path: string }) => Promise<{ ok: boolean; path?: string; error?: string }>;
+      remoteFetchAttachment: (input: { machineId: string; path: string }) => Promise<{ ok: boolean; path?: string; error?: string }>;
       /** Fetch a linked file on demand from a paired remote host (for opening in Code). */
-      remoteFetchLinkedFile?: (input: {
+      remoteFetchLinkedFile: (input: {
         machineId: string;
         href: string;
         threadId?: string;
@@ -3189,16 +3134,16 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       /** Start sending a prompt-box file to the machine its thread runs on. */
-      remotePrepareUpload?: (input: {
+      remotePrepareUpload: (input: {
         machineId: string;
         attachment: { id: string; name: string; path: string; mimeType?: string; size?: number };
       }) => Promise<{ ok: boolean; error?: string }>;
       /** Stop sending it (taken out of the prompt box, or the thread moved). */
-      remoteCancelUpload?: (input: { machineId: string; path: string }) => Promise<{ ok: boolean }>;
-      remoteListUploads?: () => Promise<RemoteUploadProgress[]>;
-      onRemoteUploadProgress?: (cb: (progress: RemoteUploadProgress) => void) => () => void;
+      remoteCancelUpload: (input: { machineId: string; path: string }) => Promise<{ ok: boolean }>;
+      remoteListUploads: () => Promise<RemoteUploadProgress[]>;
+      onRemoteUploadProgress: (cb: (progress: RemoteUploadProgress) => void) => () => void;
       /** The branch (and workspace) a paired machine's thread works in. */
-      remoteThreadGit?: (input: { machineId: string; threadId: string }) => Promise<{
+      remoteThreadGit: (input: { machineId: string; threadId: string }) => Promise<{
         ok: boolean;
         branch?: string | null;
         detachedHead?: string | null;
@@ -3207,13 +3152,13 @@ type OrionCodexBrowserIntegrationStatus = {
         error?: string;
       }>;
       /** The threads of that machine shown here: their live streams come through. */
-      remoteFollowThreads?: (input: { machineId: string; threadIds: string[] }) => Promise<{ ok: boolean; error?: string }>;
+      remoteFollowThreads: (input: { machineId: string; threadIds: string[] }) => Promise<{ ok: boolean; error?: string }>;
       /** The questions and approvals a paired machine's thread waits on there. */
-      remoteListQuestions?: (input: {
+      remoteListQuestions: (input: {
         machineId: string;
         threadId: string;
       }) => Promise<{ ok: boolean; questions?: import('./app/CodexQuestions').CodexQuestionRequest[]; error?: string }>;
-      remoteAnswerQuestion?: (input: {
+      remoteAnswerQuestion: (input: {
         machineId: string;
         threadId: string;
         runId: string;
@@ -3221,7 +3166,7 @@ type OrionCodexBrowserIntegrationStatus = {
         answers: Record<string, string[]>;
       }) => Promise<{ ok: boolean; error?: string }>;
       /** Done / Reply / Dismiss / Watch on an action a paired machine's thread asked for. */
-      remoteUserAction?: (input: {
+      remoteUserAction: (input: {
         machineId: string;
         threadId: string;
         actionId: string;
@@ -3233,12 +3178,12 @@ type OrionCodexBrowserIntegrationStatus = {
         secretAnswer?: { type: 'save'; value: string } | { type: 'decline' };
       }) => Promise<{ ok: boolean; error?: string }>;
       /** Settle, snooze or pin (null = undo) a host thread like its mirror here. */
-      remoteThreadState?: (input: {
+      remoteThreadState: (input: {
         machineId: string;
         threadId: string;
         state: import('./store').ThreadSidebarState;
       }) => Promise<{ ok: boolean; error?: string }>;
-      remoteRunTurn?: (input: {
+      remoteRunTurn: (input: {
         machineId: string;
         threadId?: string;
         projectId?: string;
@@ -3272,26 +3217,26 @@ type OrionCodexBrowserIntegrationStatus = {
         attachments?: Array<{ hostPath: string; localPath: string }>;
         error?: string;
       }>;
-      remoteStopTurn?: (input: {
+      remoteStopTurn: (input: {
         machineId: string;
         threadId: string;
       }) => Promise<{ ok: boolean; error?: string }>;
-      remoteRetryTurn?: (input: {
+      remoteRetryTurn: (input: {
         machineId: string;
         threadId: string;
         messageId: string;
         mode: 'continue' | 'retry';
       }) => Promise<{ ok: boolean; unsupported?: boolean; error?: string }>;
       /** Message into a host thread's running turn; ok = it is in the turn. */
-      remoteSteerTurn?: (input: {
+      remoteSteerTurn: (input: {
         machineId: string;
         threadId: string;
         prompt: string;
         attachments?: import('./store').FileAttachment[];
       }) => Promise<{ ok: boolean; error?: string }>;
-      remoteRendererReady?: () => Promise<{ ok: boolean }>;
-      remoteClaimCommand?: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
-      reportRemoteCommandResult?: (payload: {
+      remoteRendererReady: () => Promise<{ ok: boolean }>;
+      remoteClaimCommand: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
+      reportRemoteCommandResult: (payload: {
         commandId: string;
         ok: boolean;
         threadId?: string;
@@ -3309,11 +3254,13 @@ type OrionCodexBrowserIntegrationStatus = {
         answeredRequest?: string;
         error?: string;
       }) => Promise<{ ok: boolean }>;
-      onRemoteState?: (cb: (state: RemoteControlState) => void) => () => void;
-      onRemoteEvent?: (cb: (event: RemoteEvent) => void) => () => void;
+      onRemoteState: (cb: (state: RemoteControlState) => void) => () => void;
+      onRemoteEvent: (cb: (event: RemoteEvent) => void) => () => void;
       /** A run a paired controller follows ended here: save the threads now. */
-      onRemoteFlushThreads?: (cb: () => void) => () => void;
-      onRemoteCommandRequest?: (cb: (request: RemoteCommandRequest) => void) => () => void;
+      onRemoteFlushThreads: (cb: () => void) => () => void;
+      onRemoteCommandRequest: (cb: (request: RemoteCommandRequest) => void) => () => void;
     };
   }
 }
+
+export type OrionBridgeApi = Window['orion'];

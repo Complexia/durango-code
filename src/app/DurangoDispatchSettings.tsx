@@ -6,6 +6,7 @@ import {
   type DurangoDispatchSettings as DispatchSettings,
 } from '../store';
 import type { AgentModel, AgentProvider } from '../agentCatalog';
+import type { DurangoDispatchState } from '../types';
 import { SelectMenu } from './SelectMenu';
 import { accessModeOptions } from './promptContext';
 

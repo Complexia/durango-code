@@ -1,0 +1,58 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "oxc"],
+  "categories": {
+    "correctness": "error"
+  },
+  "env": {
+    "es2024": true,
+    "browser": true,
+    "node": true
+  },
+  "globals": {
+    "MAIN_WINDOW_VITE_DEV_SERVER_URL": "readonly",
+    "MAIN_WINDOW_VITE_NAME": "readonly",
+    "__DURANGO_RELEASE_NOTES__": "readonly",
+    "NodeJS": "readonly",
+    "React": "readonly",
+    "JSX": "readonly"
+  },
+  "rules": {
+    "no-undef": "error",
+    "no-unused-vars": "off",
+    "no-control-regex": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.d.ts"],
+      "rules": {
+        "no-undef": "off"
+      }
+    },
+    {
+      "files": ["src/App.tsx", "src/app/**/*.tsx", "src/app/**/*.ts"],
+      "plugins": ["react", "typescript", "oxc"],
+      "rules": {
+        "react/rules-of-hooks": "error",
+        "react/exhaustive-deps": "off",
+        "react/refs": "off",
+        "react/set-state-in-effect": "off",
+        "react/purity": "off",
+        "react/immutability": "off",
+        "react/preserve-manual-memoization": "off",
+        "react/static-components": "off",
+        "react/use-memo": "off",
+        "react/globals": "off",
+        "react/incompatible-library": "off"
+      }
+    }
+  ],
+  "ignorePatterns": [
+    "node_modules",
+    "out",
+    ".vite",
+    "dist",
+    "tmp",
+    "native"
+  ]
+}

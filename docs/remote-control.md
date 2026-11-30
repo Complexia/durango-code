@@ -355,7 +355,7 @@ up locally.
 | Shell commands for controllers (`exec`) | `src/main/remote-exec.js` |
 | Agent tools for other machines (`machine_*`) | `src/main/machine-tools.js` |
 | IPC handlers (`remote:*`), event tap, account hook | `src/main.js` |
-| Renderer API | `src/preload.js`, types in `src/types.d.ts` |
+| Renderer API | `src/preload.ts`, `src/shared/ipc-contracts.ts`, types in `src/types.d.ts` |
 | Settings tab | `src/app/RemoteControlSettings.tsx` |
 | Machine picker (above the prompt box) | `src/app/MachinePicker.tsx` |
 | Threads on another machine (send, stop, mirror, listing) | `src/App.tsx` (`startRemoteTurn`), `src/app/useRemoteThreadSync.ts`, `src/app/remoteThreads.ts`, `syncRemoteMachineThreads` in `src/store.ts` |

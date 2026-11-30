@@ -1,6 +1,22 @@
-import { BrowserWindow } from 'electron';
+import { createRequire } from 'node:module';
 import { redactSecrets } from './secret-requests.js';
 import { createAgentChunkBatcher } from './chunk-batcher.js';
+
+const require = createRequire(import.meta.url);
+let getWindowsImpl = null;
+
+export const setEventWindowProvider = (provider) => {
+  getWindowsImpl = typeof provider === 'function' ? provider : null;
+};
+
+const getAllWindows = () => {
+  if (getWindowsImpl) return getWindowsImpl();
+  try {
+    return require('electron')?.BrowserWindow?.getAllWindows?.() ?? [];
+  } catch {
+    return [];
+  }
+};
 
 // Taps on agent turn events, so main-process consumers (remote control) can
 // follow runs without a renderer in the loop. Listener errors never break the
@@ -102,7 +118,7 @@ export const sendToAllWindows = (channel, rawPayload) => {
   }
   const payload = channel === 'agent:turnEvent' ? redactSecrets(rawPayload) : rawPayload;
   let delivered = 0;
-  for (const window of BrowserWindow.getAllWindows()) {
+  for (const window of getAllWindows()) {
     if (!window.isDestroyed()) {
       window.webContents.send(channel, payload);
       delivered += 1;

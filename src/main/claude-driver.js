@@ -1664,6 +1664,7 @@ export const harvestClaudeSlashCommands = ({ sender, projectPath }) => {
     try {
       const [sdk, claudeBinary] = await Promise.all([loadClaudeSdk(), resolveClaudeBinary()]);
       const query = sdk.query({
+        // oxlint-disable-next-line require-yield -- holds the SDK session open without sending a prompt
         prompt: (async function* () {
           await new Promise(() => {});
         })(),

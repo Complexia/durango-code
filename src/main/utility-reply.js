@@ -48,7 +48,7 @@ export const utilityReplyFromOutput = (stdout, providerId) => {
       partial = '';
     } catch {
       // Not (yet) valid JSON. If it doesn't look like the start of JSON, it's plain text.
-      if (!/^\s*[\{\[]/.test(trimmed)) {
+      if (!/^\s*[{[]/.test(trimmed)) {
         responseText += rawLine + '\n';
         partial = '';
       } else {
@@ -63,7 +63,7 @@ export const utilityReplyFromOutput = (stdout, providerId) => {
       const text = adapter.text(parsed, textContext);
       if (text) addText(text);
     } catch {
-      if (!/^\s*[\{\[]/.test(partial)) responseText += partial;
+      if (!/^\s*[{[]/.test(partial)) responseText += partial;
     }
   }
   return responseText;
@@ -99,11 +99,11 @@ export const titleFromResponseText = (responseText) => {
   candidate = candidate.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
   candidate = candidate.replace(/^(title\s*[:：]\s*|here\s*(is|is a)\s*(a\s+)?(concise\s+)?title\s*[:：]?\s*|the title (is|should be)\s*[:：]?\s*)/i, '');
   candidate = candidate.replace(/\s+/g, ' ').trim();
-  candidate = candidate.split(/[\.!?]\s/)[0].trim();
+  candidate = candidate.split(/[.!?]\s/)[0].trim();
   if (candidate.length > 70) candidate = candidate.slice(0, 67).trim() + '…';
 
   // Hard guard: never accept raw protocol / JSON / thought lines as a title
-  if (!candidate || /^[\{\[]/.test(candidate) || /"type"\s*:/i.test(candidate) || /"data"\s*:/i.test(candidate) || /\btype["\s]*:["\s]*thought\b/i.test(candidate)) {
+  if (!candidate || /^[{[]/.test(candidate) || /"type"\s*:/i.test(candidate) || /"data"\s*:/i.test(candidate) || /\btype["\s]*:["\s]*thought\b/i.test(candidate)) {
     return '';
   }
   // Nor narration: the thread keeps its heuristic title instead.

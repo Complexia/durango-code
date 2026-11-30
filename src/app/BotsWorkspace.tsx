@@ -555,7 +555,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
         thread.status === 'error' ||
         attentionThreadIds.has(thread.id) ||
         Boolean(thread.finishedUnseenAt) ||
-        Boolean(thread.durangoWorkspace?.changeId);
+        Boolean(
+          thread.lastKnownChange &&
+            (thread.lastKnownChange.status === 'open' || thread.lastKnownChange.status === 'queued')
+        );
       if (active) botHasThreads.add(botId);
       if (running) botRunningCounts.set(botId, (botRunningCounts.get(botId) ?? 0) + 1);
     }

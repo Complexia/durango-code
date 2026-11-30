@@ -1,4 +1,3 @@
-import { shell } from 'electron';
 import path from 'node:path';
 import { extractMcpAppFromToolResult, parseMcpQualifiedToolName } from './mcp-apps.js';
 
