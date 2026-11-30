@@ -38,6 +38,13 @@ let holdCodeExchange = null;
 let rotateRefreshTokens = false;
 let acceptedRefreshToken = 'refresh-1';
 let customAuthorizationEndpoint = null;
+let customAsScopesSupported = undefined;
+let customAsGrantTypesSupported = undefined;
+let customResourceScopesSupported = undefined;
+let customWwwAuthenticateScope = null;
+let requireOfflineAccessForRefreshToken = false;
+let lastAuthorizeUrl = null;
+let lastRegisteredMetadata = null;
 let authorizeError = null;
 let authorizeErrorDescription = null;
 let beforeFollowAuthorizeRedirect = null;
@@ -81,7 +88,11 @@ const httpServer = http.createServer(async (req, res) => {
   // Discovery is available only at the advertised URL, with a separate issuer
   // path and token endpoint. Guessing from the MCP URL cannot refresh tokens.
   if (url.pathname === '/custom-resource-metadata') {
-    return json(res, 200, { resource: `${origin}/secure/mcp`, authorization_servers: [`${origin}/oauth-issuer`] });
+    return json(res, 200, {
+      resource: `${origin}/secure/mcp`,
+      authorization_servers: [`${origin}/oauth-issuer`],
+      ...(customResourceScopesSupported !== undefined ? { scopes_supported: customResourceScopesSupported } : {}),
+    });
   }
   if (url.pathname === '/tenant-resource-metadata') {
     return json(res, 200, { resource: `${origin}/tenant/mcp`, authorization_servers: [`${origin}/oauth-issuer`] });
@@ -93,20 +104,23 @@ const httpServer = http.createServer(async (req, res) => {
       token_endpoint: `${origin}/oauth-token`,
       registration_endpoint: `${origin}/register`,
       response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code', 'refresh_token'],
+      grant_types_supported: customAsGrantTypesSupported ?? ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
+      ...(customAsScopesSupported !== undefined ? { scopes_supported: customAsScopesSupported } : {}),
     });
   }
   if (url.pathname === '/register') {
     counters.register += 1;
     const metadata = JSON.parse(await readBody(req));
+    lastRegisteredMetadata = metadata;
     assert.equal(metadata.client_name, 'Durango Code');
     assert.equal(metadata.client_uri, 'https://durango.sh');
     assert.match(metadata.redirect_uris[0], /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
     return json(res, 201, { ...metadata, client_id: `client-${counters.register}` });
   }
   if (url.pathname === '/authorize') {
+    lastAuthorizeUrl = new URL(url.toString());
     assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
     const redirect = new URL(url.searchParams.get('redirect_uri'));
     if (authorizeError !== null || authorizeErrorDescription !== null) {
@@ -142,11 +156,13 @@ const httpServer = http.createServer(async (req, res) => {
     assert.ok(params.get('code_verifier'));
     validTokens.add('token-1');
     acceptedRefreshToken = 'refresh-1';
+    const requestedScopes = String(lastAuthorizeUrl?.searchParams.get('scope') ?? '').split(/\s+/).filter(Boolean);
+    const issueRefreshToken = !requireOfflineAccessForRefreshToken || requestedScopes.includes('offline_access');
     return json(res, 200, {
       access_token: 'token-1',
       token_type: 'Bearer',
       expires_in: 3600,
-      refresh_token: 'refresh-1',
+      ...(issueRefreshToken ? { refresh_token: 'refresh-1' } : {}),
     });
   }
   if (['/open/mcp', '/secure/mcp', '/tenant/mcp', '/api-key/mcp', '/query-key/mcp'].includes(url.pathname)) {
@@ -157,8 +173,12 @@ const httpServer = http.createServer(async (req, res) => {
     if (url.pathname === '/secure/mcp' || tenant) {
       const token = String(req.headers.authorization || '').replace(/^Bearer /, '');
       if (!validTokens.has(token)) {
+        const challengeParts = [
+          `resource_metadata="${origin}/${tenant ? 'tenant-resource-metadata' : 'custom-resource-metadata'}"`,
+          ...(!tenant && customWwwAuthenticateScope ? [`scope="${customWwwAuthenticateScope}"`] : []),
+        ];
         res.writeHead(401, {
-          'WWW-Authenticate': `Bearer resource_metadata="${origin}/${tenant ? 'tenant-resource-metadata' : 'custom-resource-metadata'}"`,
+          'WWW-Authenticate': `Bearer ${challengeParts.join(', ')}`,
         });
         return res.end();
       }
@@ -1416,6 +1436,263 @@ await server.connect(new StdioServerTransport());
     assert.match(lastCallbackResponse.body, /&lt;img src=x onerror=alert\(1\)&gt;/);
   } finally {
     authorizeError = null;
+  }
+
+  // --- OAuth offline_access scope resolution ------------------------------------
+  // Unit tests for resolveMcpOAuthScope covering AS metadata, PRM metadata,
+  // WWW-Authenticate precedence, deduplication, case sensitivity, grant_types, and malformed inputs.
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read mcp:write',
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write', 'offline_access'] },
+    }),
+    'mcp:read mcp:write offline_access',
+    'AS scopes_supported advertising offline_access preserves WWW-Authenticate scope and appends offline_access'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+    }),
+    'offline_access',
+    'AS scopes_supported advertising offline_access without WWW-Authenticate scope requests offline_access'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+      resourceMetadata: { scopes_supported: ['mcp:read', 'mcp:tools'] },
+    }),
+    'mcp:read mcp:tools offline_access',
+    'AS offline_access preserves PRM default scopes when WWW-Authenticate scope is absent'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      resourceMetadata: { scopes_supported: ['mcp:read', 'mcp:admin', 'offline_access'] },
+    }),
+    'mcp:read offline_access',
+    'PRM scopes_supported advertising offline_access appends offline_access without leaking extra PRM scopes'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      protectedResourceMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+    }),
+    'mcp:read offline_access',
+    'protectedResourceMetadata alias works identically to resourceMetadata'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      resourceMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+    }),
+    'mcp:read offline_access',
+    'PRM scopes_supported containing offline_access is preserved without duplication'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write'] },
+      resourceMetadata: { scopes_supported: ['mcp:read'] },
+    }),
+    'mcp:read',
+    'neither metadata advertising offline_access does not inject offline_access'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write'] },
+    }),
+    undefined,
+    'no WWW-Authenticate scope, no PRM scopes, and no advertised offline_access leaves scope undefined'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      resourceMetadata: { scopes_supported: ['mcp:read', 'mcp:write'] },
+    }),
+    'mcp:read mcp:write',
+    'PRM scopes_supported without offline_access preserves existing SEP-835 behavior'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: '  mcp:read\toffline_access   mcp:write  mcp:read  offline_access ',
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write', 'offline_access'] },
+    }),
+    'mcp:read offline_access mcp:write',
+    'deduplicates whitespace-separated scope tokens and preserves token order'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'Offline_Access mcp:read',
+      authorizationServerMetadata: { scopes_supported: ['Offline_Access', 'mcp:read', 'offline_access'] },
+    }),
+    'Offline_Access mcp:read offline_access',
+    'OAuth scope tokens are treated case-sensitively'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: { scopes_supported: ['OFFLINE_ACCESS', 'my_offline_access', 'offline_access_v2'] },
+    }),
+    'mcp:read',
+    'non-exact or differently cased offline_access entries do not match'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: '   \t  ',
+      authorizationServerMetadata: { scopes_supported: ['offline_access'] },
+    }),
+    'offline_access',
+    'whitespace-only WWW-Authenticate scope is treated as empty'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: {
+        scopes_supported: ['mcp:read', 'offline_access'],
+        grant_types_supported: ['authorization_code'],
+      },
+    }),
+    'mcp:read',
+    'does not inject offline_access when grant_types_supported explicitly omits refresh_token'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      fallbackScope: 'client:default',
+      authorizationServerMetadata: { scopes_supported: ['client:default', 'offline_access'] },
+    }),
+    'client:default offline_access',
+    'preserves client fallback scope when challenge and PRM scopes are absent'
+  );
+  // Malformed / non-array metadata values must never throw.
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: { scopes_supported: 'offline_access', grant_types_supported: 'authorization_code' },
+      resourceMetadata: { scopes_supported: 42 },
+    }),
+    'mcp:read',
+    'non-array scopes_supported and grant_types_supported are safely ignored'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      authorizationServerMetadata: { scopes_supported: [null, 123, {}, '', '  ', 'offline_access'] },
+      resourceMetadata: { scopes_supported: [null, 42, 'mcp:read', '  '] },
+    }),
+    'mcp:read offline_access',
+    'malformed non-string entries inside scopes_supported arrays are safely ignored'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope(),
+    undefined,
+    'calling with no arguments returns undefined'
+  );
+
+  // End-to-end OAuth flows exercising runInteractiveOAuth + non-interactive token refresh.
+  const resetOfflineAccessFixtures = () => {
+    customAsScopesSupported = undefined;
+    customAsGrantTypesSupported = undefined;
+    customResourceScopesSupported = undefined;
+    customWwwAuthenticateScope = null;
+    requireOfflineAccessForRefreshToken = false;
+    lastAuthorizeUrl = null;
+    lastRegisteredMetadata = null;
+  };
+
+  // 1. AS advertises offline_access with WWW-Authenticate scope -> authorization URL and DCR
+  //    request both scopes, server issues refresh_token, and non-interactive refresh succeeds.
+  validTokens.clear();
+  customAsScopesSupported = ['mcp:read', 'offline_access'];
+  customWwwAuthenticateScope = 'mcp:read';
+  requireOfflineAccessForRefreshToken = true;
+  let offlineAsMcp;
+  try {
+    offlineAsMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-offline-as',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(offlineAsMcp.ok, true, offlineAsMcp.error);
+    assert.equal(lastRegisteredMetadata?.scope, 'mcp:read offline_access', 'DCR carries resolved scope including offline_access');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read offline_access', 'authorization URL includes offline_access');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), 'consent', 'SDK sets prompt=consent when offline_access is requested');
+
+    const storedOffline = JSON.parse(await fs.readFile(credentialsPath, 'utf-8'));
+    const offlineCreds = JSON.parse(storedOffline.value);
+    assert.equal(offlineCreds[offlineAsMcp.server.id].oauth.tokens.refresh_token, 'refresh-1', 'server issued refresh token because offline_access was requested');
+    offlineCreds[offlineAsMcp.server.id].oauth.obtainedAt = 0;
+    await fs.writeFile(credentialsPath, JSON.stringify({ ...storedOffline, value: JSON.stringify(offlineCreds) }));
+
+    const refreshesBefore = counters.refresh;
+    const refreshedOffline = await orionMcps.resolveOrionMcpsForRun([offlineAsMcp.server.id]);
+    assert.equal(counters.refresh, refreshesBefore + 1, 'non-interactive refresh used the refresh token');
+    assert.deepEqual(refreshedOffline.needsSignIn, []);
+    assert.equal(
+      refreshedOffline.servers.find((server) => server.name === 'oauth-offline-as')?.headers.Authorization,
+      'Bearer token-refreshed'
+    );
+  } finally {
+    resetOfflineAccessFixtures();
+    if (offlineAsMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlineAsMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 2. AS advertises offline_access without WWW-Authenticate scope -> sends scope=offline_access.
+  validTokens.clear();
+  customAsScopesSupported = ['mcp:read', 'offline_access'];
+  let offlineNoChallengeMcp;
+  try {
+    offlineNoChallengeMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-offline-only',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(offlineNoChallengeMcp.ok, true, offlineNoChallengeMcp.error);
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'offline_access');
+  } finally {
+    resetOfflineAccessFixtures();
+    if (offlineNoChallengeMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlineNoChallengeMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 3. PRM advertises offline_access (AS omits scopes_supported) -> appends offline_access.
+  validTokens.clear();
+  customResourceScopesSupported = ['mcp:tools', 'offline_access'];
+  customWwwAuthenticateScope = 'mcp:tools';
+  let offlinePrmMcp;
+  try {
+    offlinePrmMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-offline-prm',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(offlinePrmMcp.ok, true, offlinePrmMcp.error);
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:tools offline_access');
+  } finally {
+    resetOfflineAccessFixtures();
+    if (offlinePrmMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlinePrmMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 4. Neither AS nor PRM advertises offline_access -> does NOT inject offline_access.
+  validTokens.clear();
+  customAsScopesSupported = ['mcp:read'];
+  customWwwAuthenticateScope = 'mcp:read';
+  let strictScopeMcp;
+  try {
+    strictScopeMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-strict-scope',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(strictScopeMcp.ok, true, strictScopeMcp.error);
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), null);
+  } finally {
+    resetOfflineAccessFixtures();
+    if (strictScopeMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: strictScopeMcp.server.id }), { ok: true });
+    }
   }
 
   console.log('Orion MCP regression checks passed.');

@@ -537,6 +537,74 @@ export const cancelOrionMcpSignIn = (id, operationId) => {
   return { ok: true };
 };
 
+const OFFLINE_ACCESS_SCOPE = 'offline_access';
+
+const parseScopeString = (value) =>
+  typeof value === 'string' ? value.trim().split(/\s+/).filter(Boolean) : [];
+
+const parseScopeArray = (value) =>
+  Array.isArray(value) ? value.flatMap((entry) => parseScopeString(entry)) : [];
+
+const dedupeScopes = (tokens) => {
+  const seen = new Set();
+  const unique = [];
+  for (const token of tokens) {
+    if (!seen.has(token)) {
+      seen.add(token);
+      unique.push(token);
+    }
+  }
+  return unique;
+};
+
+const supportsScope = (metadata, targetScope) =>
+  Array.isArray(metadata?.scopes_supported) &&
+  metadata.scopes_supported.some((entry) => typeof entry === 'string' && entry.trim() === targetScope);
+
+/**
+ * Resolve the OAuth scope to request during interactive MCP sign-in.
+ *
+ * Follows MCP SEP-835 precedence (WWW-Authenticate challenge scope ->
+ * Protected Resource Metadata `scopes_supported` -> client fallback scope),
+ * deduplicates whitespace-separated tokens while preserving order, and appends
+ * `offline_access` whenever either authorization server or protected resource
+ * metadata advertises it (and `refresh_token` is not excluded by
+ * `grant_types_supported`) so providers issue refresh tokens.
+ */
+export const resolveMcpOAuthScope = ({
+  scope,
+  authorizationServerMetadata,
+  resourceMetadata,
+  protectedResourceMetadata,
+  fallbackScope,
+} = {}) => {
+  const prm = resourceMetadata ?? protectedResourceMetadata;
+  const challengeTokens = parseScopeString(scope);
+  const prmTokens = parseScopeArray(prm?.scopes_supported);
+  const fallbackTokens = parseScopeString(fallbackScope);
+
+  const baseTokens =
+    challengeTokens.length > 0
+      ? challengeTokens
+      : prmTokens.length > 0
+        ? prmTokens
+        : fallbackTokens;
+
+  const tokens = dedupeScopes(baseTokens);
+
+  const grantTypes = authorizationServerMetadata?.grant_types_supported;
+  const refreshGrantSupported = !Array.isArray(grantTypes) || grantTypes.includes('refresh_token');
+  const advertisesOfflineAccess =
+    supportsScope(authorizationServerMetadata, OFFLINE_ACCESS_SCOPE) ||
+    supportsScope(prm, OFFLINE_ACCESS_SCOPE);
+
+  if (refreshGrantSupported && advertisesOfflineAccess && !tokens.includes(OFFLINE_ACCESS_SCOPE)) {
+    tokens.push(OFFLINE_ACCESS_SCOPE);
+  }
+
+  return tokens.length > 0 ? tokens.join(' ') : undefined;
+};
+
 const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal } = {}) => {
   signal?.throwIfAborted();
   pendingSignIns.get(server.id)?.cancel();
@@ -566,7 +634,6 @@ const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal 
       serverUrl: server.url,
       fetchFn,
       ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
-      ...(scope ? { scope } : {}),
     };
     // Stored tokens that still refresh are enough; only a REDIRECT needs the browser.
     let first;
@@ -581,6 +648,13 @@ const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal 
       if (Array.isArray(supported) && !supported.includes('refresh_token')) {
         provider.grantTypes = ['authorization_code'];
       }
+      const resolvedScope = resolveMcpOAuthScope({
+        scope,
+        authorizationServerMetadata: discovered.authorizationServerMetadata,
+        resourceMetadata: discovered.resourceMetadata,
+        fallbackScope: provider.clientMetadata.scope,
+      });
+      if (resolvedScope) options.scope = resolvedScope;
       first = await auth(provider, options);
       signal?.throwIfAborted();
     } catch (error) {
