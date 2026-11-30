@@ -24,6 +24,7 @@ try {
     retireLegacyThreadFiles,
     searchThreadBodies,
     searchThreadExcerpts,
+    sweepUnreferencedFilesNow,
     writeThreadsPatch,
     writeThreadsPatchSync,
   } = await import('../src/main/thread-storage.js');
@@ -533,6 +534,9 @@ try {
   }
   resetThreadStorageStateForTests();
   await readThreadsIndex();
+  const beforeDeferredSweep = await fs.readdir(getThreadsDirectoryPath());
+  assert.ok(beforeDeferredSweep.includes(plainOrphan), 'startup read defers unreferenced sweep off the hot path');
+  await sweepUnreferencedFilesNow();
   const afterProtectedSweep = await fs.readdir(getThreadsDirectoryPath());
   assert.ok(!afterProtectedSweep.includes(expiredCopy), 'a damaged copy older than a week goes');
   assert.ok(afterProtectedSweep.includes(recentCopy));
@@ -626,6 +630,7 @@ try {
   // 2 thread files in the background once the new files verify.
   resetThreadStorageStateForTests();
   await readThreadsIndex();
+  await sweepUnreferencedFilesNow();
   assert.equal(await retireLegacyThreadFiles(), 2);
   const names = await fs.readdir(getThreadsDirectoryPath());
   assert.ok(names.includes(brokenFile), 'its version 2 file is kept for recovery');
@@ -773,6 +778,60 @@ try {
   assert.deepEqual(migratedConcurrentB, [first], 'concurrent readers coalesce legacy v1 migration safely');
   await clearThreadsStorage();
   resetThreadStorageStateForTests();
+
+  // --- Hash-skip: unchanged shell/transcript version files are not rewritten.
+  {
+    const baseThread = {
+      ...first,
+      id: 'thread-hash-skip',
+      title: 'Original title',
+      messages: [{ role: 'user', content: 'hello world', ts: '2026-08-04T00:00:00.000Z' }],
+    };
+    await writeThreadsPatch({ version: 2, upserts: [baseThread], deletes: [] });
+    const entry1 = await entryOf(baseThread.id);
+    const shellFile1 = fileOf(`${encode(baseThread.id)}.${entry1.shellHash}.shell.json`);
+    const transcriptFile1 = transcriptPath(entry1);
+    const oldTime = new Date(Date.now() - 120_000);
+    await fs.utimes(shellFile1, oldTime, oldTime);
+    await fs.utimes(transcriptFile1, oldTime, oldTime);
+    const shellStatBefore = await fs.stat(shellFile1);
+    const transcriptStatBefore = await fs.stat(transcriptFile1);
+
+    // 1. Re-upserting identical thread skips rewriting both files.
+    await writeThreadsPatch({ version: 2, upserts: [baseThread], deletes: [] });
+    assert.equal((await fs.stat(shellFile1)).ino, shellStatBefore.ino, 'identical upsert skips rewriting shell file');
+    assert.equal((await fs.stat(shellFile1)).mtimeMs, shellStatBefore.mtimeMs);
+    assert.equal((await fs.stat(transcriptFile1)).ino, transcriptStatBefore.ino, 'identical upsert skips rewriting transcript file');
+    assert.equal((await fs.stat(transcriptFile1)).mtimeMs, transcriptStatBefore.mtimeMs);
+
+    // 2. Updating only title (shell change) skips rewriting transcript file.
+    const renamed = { ...baseThread, title: 'Renamed title' };
+    await writeThreadsPatch({ version: 2, upserts: [renamed], deletes: [] });
+    const entry2 = await entryOf(baseThread.id);
+    assert.notEqual(entry2.shellHash, entry1.shellHash);
+    assert.equal(entry2.transcriptHash, entry1.transcriptHash);
+    assert.equal((await fs.stat(transcriptFile1)).ino, transcriptStatBefore.ino, 'shell-only change skips rewriting transcript');
+    assert.equal((await fs.stat(transcriptFile1)).mtimeMs, transcriptStatBefore.mtimeMs);
+
+    // 3. Updating only messages (transcript change) skips rewriting shell file.
+    const shellFile2 = fileOf(`${encode(baseThread.id)}.${entry2.shellHash}.shell.json`);
+    await fs.utimes(shellFile2, oldTime, oldTime);
+    const shell2StatBefore = await fs.stat(shellFile2);
+    const withReply = {
+      ...renamed,
+      messages: [...renamed.messages, { role: 'agent', content: 'reply', ts: '2026-08-04T00:00:05.000Z' }],
+    };
+    await writeThreadsPatch({ version: 2, upserts: [withReply], deletes: [] });
+    const entry3 = await entryOf(baseThread.id);
+    assert.equal(entry3.shellHash, entry2.shellHash);
+    assert.notEqual(entry3.transcriptHash, entry2.transcriptHash);
+    assert.equal((await fs.stat(shellFile2)).ino, shell2StatBefore.ino, 'transcript-only change skips rewriting shell');
+    assert.equal((await fs.stat(shellFile2)).mtimeMs, shell2StatBefore.mtimeMs);
+    assert.deepEqual(await readThreadById(baseThread.id), withReply);
+
+    await clearThreadsStorage();
+    resetThreadStorageStateForTests();
+  }
 
   console.log('Thread storage migration, startup loading, and incremental persistence checks passed.');
 } finally {

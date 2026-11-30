@@ -125,19 +125,31 @@ export const inspectDeployProject = async (projectPath, { git = defaultGit, read
     return null;
   }
   if (!gitRoot) return null;
+  // Check durango.toml in gitRoot before spawning `git worktree list`:
+  // non-Durango repos and manual-only configs bail out without a second git
+  // process.
+  let config;
+  try {
+    config = await readFile(path.join(gitRoot, 'durango.toml'));
+  } catch {
+    return null;
+  }
+  let deployTargets = deployTargetsFromToml(config);
+  if (deployTargets.size === 0) return null;
   let checkout = gitRoot;
   try {
     const first = /^worktree (.+)$/m.exec(await git(gitRoot, ['worktree', 'list', '--porcelain']))?.[1];
     if (first) checkout = first;
   } catch {}
-  let config;
-  try {
-    config = await readFile(path.join(checkout, 'durango.toml'));
-  } catch {
-    return null;
+  if (checkout !== gitRoot) {
+    try {
+      config = await readFile(path.join(checkout, 'durango.toml'));
+    } catch {
+      return null;
+    }
+    deployTargets = deployTargetsFromToml(config);
+    if (deployTargets.size === 0) return null;
   }
-  const deployTargets = deployTargetsFromToml(config);
-  if (deployTargets.size === 0) return null;
   const verifyTargets = verifyTargetsFromToml(config);
   let repoId = '';
   try {
@@ -413,9 +425,16 @@ export const createDeployWatcher = ({
   /** repoId -> { repoId, name, checkout, deployTargets (local durango.toml), pending, state, error, startedAt, startSignature, startError, config, pid, log, skipUntil } */
   const repos = new Map();
 
+  let lastPublishedSignature = null;
+
   const publish = () => {
+    const state = getState();
+    const { lastCheckAt: _ignoredLastCheckAt, ...significant } = state;
+    const signature = JSON.stringify(significant);
+    if (signature === lastPublishedSignature) return;
+    lastPublishedSignature = signature;
     try {
-      onStateChange(getState());
+      onStateChange(state);
     } catch {}
   };
   const setStatus = (next, error = null) => {

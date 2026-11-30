@@ -1173,14 +1173,24 @@ export const registerMcpBridgeForRun = async ({
       ...(backgroundSubagents ? ['--background-subagents'] : []),
       ...(describeServer ? ['--instructions'] : []),
     ];
-    // The run's MCP servers stay out of the provider's config: the bridge
-    // connects them only when the agent loads them (mcp-on-demand.js).
-    const { pluginDir, tokenRoot } = await writeMcpBridgePlugin({
-      token,
-      command,
-      args,
-      userServers: [],
-    });
+    // Only Cursor and Grok load the bridge through a per-run plugin directory.
+    // Other providers take inline/CLI/ACP/HTTP config directly, so avoid
+    // writing 2 directories + 4 JSON files per run (and create tokenRoot
+    // lazily only when a provider such as Muse actually uses it).
+    let pluginDir = null;
+    let tokenRoot = path.join(app.getPath('userData'), 'mcp-runs', token);
+    let tokenRootCreated = false;
+    if (providerId === 'cursor' || providerId === 'grok') {
+      const plugin = await writeMcpBridgePlugin({
+        token,
+        command,
+        args,
+        userServers: [],
+      });
+      pluginDir = plugin.pluginDir;
+      tokenRoot = plugin.tokenRoot;
+      tokenRootCreated = true;
+    }
     const onDemandMcps = createOnDemandMcps(userServers);
     const session = {
       token,
@@ -1216,6 +1226,9 @@ export const registerMcpBridgeForRun = async ({
       args,
       pluginDir,
       tokenRoot,
+      markTokenRootCreated: () => {
+        tokenRootCreated = true;
+      },
       ...(httpBridge
         ? {
             httpUrl: httpBridge.httpUrl,
@@ -1270,7 +1283,9 @@ export const registerMcpBridgeForRun = async ({
         session.abortController.abort();
         cancelSecretRequests({ owner: session });
         void onDemandMcps.close();
-        void fs.rm(tokenRoot, { recursive: true, force: true }).catch(() => {});
+        if (tokenRootCreated) {
+          void fs.rm(tokenRoot, { recursive: true, force: true }).catch(() => {});
+        }
       },
     };
   } catch (error) {
@@ -1298,7 +1313,7 @@ export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) 
     ]);
     const token = crypto.randomUUID();
     const tokenRoot = path.join(app.getPath('userData'), 'orion-mcp-runs', token);
-    await fs.mkdir(tokenRoot, { recursive: true, mode: 0o700 });
+    let tokenRootCreated = false;
     const onDemandMcps = createOnDemandMcps(userServers);
     const session = {
       bot: { tools: Array.isArray(tools) ? tools : [], call },
@@ -1317,6 +1332,9 @@ export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) 
       args: [shimPath, '--socket', socketPath, '--token', token, '--bot-tools'],
       env: { ELECTRON_RUN_AS_NODE: '1' },
       tokenRoot,
+      markTokenRootCreated: () => {
+        tokenRootCreated = true;
+      },
       userServers: [],
       ...(httpBridge
         ? { httpUrl: httpBridge.httpUrl, httpHeaders: [{ name: 'Authorization', value: `Bearer ${token}` }] }
@@ -1327,7 +1345,9 @@ export const registerBotToolsBridge = async ({ tools, call, userServers = [] }) 
         session.httpMcpHandler = null;
         session.abortController.abort();
         void onDemandMcps.close();
-        void fs.rm(tokenRoot, { recursive: true, force: true }).catch(() => {});
+        if (tokenRootCreated) {
+          void fs.rm(tokenRoot, { recursive: true, force: true }).catch(() => {});
+        }
       },
     };
   } catch (error) {
@@ -1354,6 +1374,7 @@ export const writeMuseMcpConfigRoot = async (orionMcp, { serverName = 'orion' } 
   if (!orionMcp?.tokenRoot) return null;
   const userServers = museOrionMcpServers(orionMcp.userServers);
   try {
+    orionMcp.markTokenRootCreated?.();
     const syntheticRoot = path.join(orionMcp.tokenRoot, 'muse-xdg');
     const syntheticMuseDir = path.join(syntheticRoot, 'muse');
     await fs.mkdir(syntheticMuseDir, { recursive: true, mode: 0o700 });

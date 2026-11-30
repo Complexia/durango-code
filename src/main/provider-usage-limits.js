@@ -341,6 +341,7 @@ export const readCodexLiveLimits = async (manager, clientVersion = '0.0.0') => {
   let buffer = '';
   let nextId = 1;
   const pending = new Map();
+  const pendingTimers = new Set();
   const onData = (data) => {
     buffer += data.toString();
     let index;
@@ -351,8 +352,9 @@ export const readCodexLiveLimits = async (manager, clientVersion = '0.0.0') => {
       try {
         const message = JSON.parse(line);
         if (message.id !== undefined && !message.method && pending.has(message.id)) {
-          pending.get(message.id)(message);
+          const resolvePending = pending.get(message.id);
           pending.delete(message.id);
+          resolvePending(message);
         }
       } catch {}
     }
@@ -361,16 +363,24 @@ export const readCodexLiveLimits = async (manager, clientVersion = '0.0.0') => {
   const request = (method, params) =>
     new Promise((resolve) => {
       const id = nextId++;
-      pending.set(id, resolve);
+      const timer = setTimeout(() => {
+        pendingTimers.delete(timer);
+        if (pending.delete(id)) resolve({ error: { message: 'timeout' } });
+      }, REQUEST_TIMEOUT_MS);
+      timer.unref?.();
+      pendingTimers.add(timer);
+      const settle = (value) => {
+        clearTimeout(timer);
+        pendingTimers.delete(timer);
+        resolve(value);
+      };
+      pending.set(id, settle);
       try {
         child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       } catch {
         pending.delete(id);
-        resolve({ error: { message: 'closed' } });
+        settle({ error: { message: 'closed' } });
       }
-      setTimeout(() => {
-        if (pending.delete(id)) resolve({ error: { message: 'timeout' } });
-      }, REQUEST_TIMEOUT_MS);
     });
   try {
     const init = await request('initialize', {
@@ -384,6 +394,9 @@ export const readCodexLiveLimits = async (manager, clientVersion = '0.0.0') => {
   } catch {
     return null;
   } finally {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pendingTimers.clear();
+    pending.clear();
     child.stdout.off?.('data', onData);
     lease.release();
   }

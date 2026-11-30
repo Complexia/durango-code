@@ -78,8 +78,23 @@ const publishUploadProgress = (transfer, force = false) => {
 
 // Chunks in flight per machine, shared by every upload to it: the transports
 // close a connection whose unsent data passes MAX_PENDING_WRITE_BYTES.
-const acquireFrom = (slots, signal) => {
-  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('The upload was cancelled.'));
+const MAX_UPLOAD_SLOT_MACHINES = 128;
+
+const pruneIdleSlotMap = (map, capacity) => {
+  if (map.size <= MAX_UPLOAD_SLOT_MACHINES) return;
+  for (const [id, entry] of map) {
+    if (entry.waiters.length === 0 && entry.free >= capacity) {
+      map.delete(id);
+      if (map.size <= MAX_UPLOAD_SLOT_MACHINES) break;
+    }
+  }
+};
+
+const acquireFrom = (slots, signal, onIdle) => {
+  if (signal?.aborted) {
+    onIdle?.();
+    return Promise.reject(signal.reason ?? new Error('The upload was cancelled.'));
+  }
   if (slots.free > 0) {
     slots.free -= 1;
     return Promise.resolve();
@@ -95,6 +110,7 @@ const acquireFrom = (slots, signal) => {
       const index = slots.waiters.indexOf(waiter);
       if (index === -1) return;
       slots.waiters.splice(index, 1);
+      onIdle?.();
       reject(signal.reason ?? new Error('The upload was cancelled.'));
     };
     signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -114,11 +130,26 @@ const acquireUploadSlot = (machineId, signal) => {
   if (!slots) {
     slots = { free: UPLOAD_WINDOW_CHUNKS, waiters: [] };
     remoteState.uploadSlots.set(machineId, slots);
+    pruneIdleSlotMap(remoteState.uploadSlots, UPLOAD_WINDOW_CHUNKS);
   }
-  return acquireFrom(slots, signal);
+  return acquireFrom(slots, signal, () => {
+    if (
+      slots.waiters.length === 0 &&
+      slots.free >= UPLOAD_WINDOW_CHUNKS &&
+      remoteState.uploadSlots.get(machineId) === slots
+    ) {
+      remoteState.uploadSlots.delete(machineId);
+    }
+  });
 };
 
-const releaseUploadSlot = (machineId) => releaseTo(remoteState.uploadSlots.get(machineId), UPLOAD_WINDOW_CHUNKS);
+const releaseUploadSlot = (machineId) => {
+  const slots = remoteState.uploadSlots.get(machineId);
+  releaseTo(slots, UPLOAD_WINDOW_CHUNKS);
+  if (slots && slots.waiters.length === 0 && slots.free >= UPLOAD_WINDOW_CHUNKS) {
+    remoteState.uploadSlots.delete(machineId);
+  }
+};
 
 // Uploads to hosts without resumable uploads use 3 MiB chunks (4 MiB of
 // base64) on the thread's own session: at most two of those in flight per
@@ -130,12 +161,26 @@ const acquireLegacyUploadSlot = (machineId, signal) => {
   if (!slots) {
     slots = { free: LEGACY_UPLOAD_WINDOW_CHUNKS, waiters: [] };
     remoteState.legacyUploadSlots.set(machineId, slots);
+    pruneIdleSlotMap(remoteState.legacyUploadSlots, LEGACY_UPLOAD_WINDOW_CHUNKS);
   }
-  return acquireFrom(slots, signal);
+  return acquireFrom(slots, signal, () => {
+    if (
+      slots.waiters.length === 0 &&
+      slots.free >= LEGACY_UPLOAD_WINDOW_CHUNKS &&
+      remoteState.legacyUploadSlots.get(machineId) === slots
+    ) {
+      remoteState.legacyUploadSlots.delete(machineId);
+    }
+  });
 };
 
-const releaseLegacyUploadSlot = (machineId) =>
-  releaseTo(remoteState.legacyUploadSlots.get(machineId), LEGACY_UPLOAD_WINDOW_CHUNKS);
+const releaseLegacyUploadSlot = (machineId) => {
+  const slots = remoteState.legacyUploadSlots.get(machineId);
+  releaseTo(slots, LEGACY_UPLOAD_WINDOW_CHUNKS);
+  if (slots && slots.waiters.length === 0 && slots.free >= LEGACY_UPLOAD_WINDOW_CHUNKS) {
+    remoteState.legacyUploadSlots.delete(machineId);
+  }
+};
 
 // The transfer session closes once no upload to the machine has needed it for
 // a while.

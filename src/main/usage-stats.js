@@ -292,8 +292,10 @@ const readAntigravitySummaries = async (brainRoot, agyCache = null, scanStats = 
   if (!sqliteModule) return summaries;
   let db = null;
   try {
+    await yieldToEventLoop();
     db = new sqliteModule.DatabaseSync(dbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 100');
+    db.exec('PRAGMA query_only = ON');
+    db.exec('PRAGMA busy_timeout = 25');
     const rows = db
       .prepare('SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries')
       .all();
@@ -323,6 +325,7 @@ const readAntigravitySummaries = async (brainRoot, agyCache = null, scanStats = 
       db?.close();
     } catch {}
   }
+  await yieldToEventLoop();
   return summaries;
 };
 
@@ -823,12 +826,20 @@ const rebuildKeyIndex = (entry) => {
   });
 };
 
-export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), onProgress = null } = {}) => {
+const USAGE_STORE_IDLE_EVICT_MS = 8 * 60_000;
+
+export const createUsageStore = ({
+  cacheFile = null,
+  roots = usageLogRoots(),
+  onProgress = null,
+  idleEvictMs = USAGE_STORE_IDLE_EVICT_MS,
+} = {}) => {
   let files = new Map();
   let antigravityCache = emptyAntigravityCache();
   let loadPromise = null;
   let scanning = null;
   let lastScanAt = 0;
+  let idleEvictTimer = null;
   let progress = { done: 0, total: 0, scanning: false };
   let lastStats = {
     cacheHits: 0,
@@ -836,6 +847,33 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
     prunedFiles: 0,
     antigravitySubagentCacheHits: 0,
     antigravitySummariesCacheHit: false,
+  };
+
+  const clearIdleEvictTimer = () => {
+    if (idleEvictTimer) {
+      clearTimeout(idleEvictTimer);
+      idleEvictTimer = null;
+    }
+  };
+
+  const evict = () => {
+    clearIdleEvictTimer();
+    if (scanning || !cacheFile) return false;
+    files = new Map();
+    antigravityCache = emptyAntigravityCache();
+    loadPromise = null;
+    lastScanAt = 0;
+    return true;
+  };
+
+  const touchIdleEvict = () => {
+    clearIdleEvictTimer();
+    if (!cacheFile || !Number.isFinite(idleEvictMs) || idleEvictMs <= 0) return;
+    idleEvictTimer = setTimeout(() => {
+      idleEvictTimer = null;
+      evict();
+    }, idleEvictMs);
+    idleEvictTimer.unref?.();
   };
 
   // Deduplicate initial cache load with a single shared promise so concurrent
@@ -971,9 +1009,13 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
   };
 
   const scan = async ({ force = false } = {}) => {
+    clearIdleEvictTimer();
     await load();
     if (scanning) return scanning;
-    if (!force && Date.now() - lastScanAt < RESCAN_AFTER_MS) return false;
+    if (!force && Date.now() - lastScanAt < RESCAN_AFTER_MS) {
+      touchIdleEvict();
+      return false;
+    }
     scanning = (async () => {
       const scanStats = {
         cacheHits: 0,
@@ -1018,13 +1060,19 @@ export const createUsageStore = ({ cacheFile = null, roots = usageLogRoots(), on
       return await scanning;
     } finally {
       scanning = null;
+      touchIdleEvict();
     }
   };
 
   return {
     scan,
+    evict,
+    isLoaded: () => loadPromise !== null,
     progress: () => ({ ...progress }),
-    entries: () => files,
+    entries: () => {
+      touchIdleEvict();
+      return files;
+    },
     stats: () => ({ ...lastStats }),
   };
 };

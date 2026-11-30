@@ -72,7 +72,15 @@ export const createBrowserManager = ({
 }) => {
   const tabs = new Map(); // id -> tab
   // Agent tabs closed for sitting unused, so a later call naming one says why.
+  const MAX_IDLE_CLOSED_TAB_IDS = 500;
   const idleClosedTabIds = new Set();
+  const rememberIdleClosedTab = (id) => {
+    idleClosedTabIds.delete(id);
+    idleClosedTabIds.add(id);
+    while (idleClosedTabIds.size > MAX_IDLE_CLOSED_TAB_IDS) {
+      idleClosedTabIds.delete(idleClosedTabIds.values().next().value);
+    }
+  };
   const lastTabByOwner = new Map(); // ownerKey -> tab id
   let parents = new Map(); // thread -> parent thread (spawn_subagent children)
   let nextTabNumber = 1;
@@ -473,7 +481,7 @@ export const createBrowserManager = ({
         scheduleIdleClose(tab);
         return;
       }
-      idleClosedTabIds.add(tab.id);
+      rememberIdleClosedTab(tab.id);
       closeTab(tab);
     }, idleCloseMs);
   };

@@ -60,14 +60,22 @@ const fingerprint = async (files) => {
   return parts.join('|');
 };
 
-const nearestExistingDir = (targetPath, maxAscent = 4) => {
-  let current = path.dirname(path.resolve(targetPath));
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
+const normalizeWatchEntryName = (name) =>
+  CASE_INSENSITIVE_FS ? String(name).toLowerCase() : String(name);
+
+const nearestExistingDir = async (targetPath, maxAscent = 4) => {
+  const resolved = path.resolve(targetPath);
+  let current = path.dirname(resolved);
+  let expectedName = path.basename(resolved);
   for (let depth = 0; depth <= maxAscent; depth += 1) {
     try {
-      if (fsSync.statSync(current).isDirectory()) return current;
+      const stat = await fs.stat(current);
+      if (stat.isDirectory()) return { dir: current, expectedName };
     } catch {}
     const parent = path.dirname(current);
     if (parent === current) break;
+    expectedName = path.basename(current);
     current = parent;
   }
   return null;
@@ -93,8 +101,13 @@ export const createProviderSignInWatch = ({
   let closed = false;
   let watching = false;
   let debounceTimer = null;
+  let syncGeneration = 0;
+  let syncing = null;
+  let syncAgain = false;
   /** @type {Map<string, import('node:fs').FSWatcher>} */
   const watchers = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const watchedExpectedNames = new Map();
 
   const check = async ({ force = false } = {}) => {
     if (checking) return checking;
@@ -119,15 +132,28 @@ export const createProviderSignInWatch = ({
     return checking;
   };
 
-  const syncWatchers = () => {
+  const syncWatchersOnce = async () => {
     if (!watching || closed || typeof watchFactory !== 'function') return;
-    const desiredDirs = new Set();
+    const generation = syncGeneration;
+    const targets = [];
     for (const list of Object.values(files())) {
       for (const filePath of Array.isArray(list) ? list : []) {
-        if (typeof filePath !== 'string' || !filePath) continue;
-        const dir = nearestExistingDir(filePath);
-        if (dir) desiredDirs.add(dir);
+        if (typeof filePath === 'string' && filePath) targets.push(filePath);
       }
+    }
+    const resolvedDirs = await Promise.all(targets.map((filePath) => nearestExistingDir(filePath)));
+    if (!watching || closed || generation !== syncGeneration) return;
+
+    /** @type {Map<string, Set<string>>} */
+    const desiredDirs = new Map();
+    for (const item of resolvedDirs) {
+      if (!item) continue;
+      let names = desiredDirs.get(item.dir);
+      if (!names) {
+        names = new Set();
+        desiredDirs.set(item.dir, names);
+      }
+      names.add(normalizeWatchEntryName(item.expectedName));
     }
 
     for (const [dir, watcher] of watchers.entries()) {
@@ -136,45 +162,83 @@ export const createProviderSignInWatch = ({
           watcher.close?.();
         } catch {}
         watchers.delete(dir);
+        watchedExpectedNames.delete(dir);
       }
     }
 
-    for (const dir of desiredDirs) {
+    for (const [dir, expectedNames] of desiredDirs.entries()) {
+      watchedExpectedNames.set(dir, expectedNames);
       if (watchers.has(dir)) continue;
       try {
-        const watcher = watchFactory(dir, { persistent: false }, () => {
+        const watcher = watchFactory(dir, { persistent: false }, (_eventType, filename) => {
           if (closed) return;
+          if (filename !== null && filename !== undefined) {
+            const rawName =
+              typeof filename === 'string'
+                ? filename
+                : Buffer.isBuffer(filename)
+                  ? filename.toString('utf8')
+                  : '';
+            if (rawName) {
+              const firstSegment = normalizeWatchEntryName(rawName.split(/[\\/]/)[0]);
+              const allowed = watchedExpectedNames.get(dir);
+              if (allowed && !allowed.has(firstSegment)) return;
+            }
+          }
           if (debounceTimer) clearTimeout(debounceTimer);
           debounceTimer = setTimeout(() => {
             debounceTimer = null;
             if (closed) return;
-            syncWatchers();
+            void syncWatchers();
             void check({ force: true });
           }, Math.max(0, debounceMs));
           debounceTimer.unref?.();
         });
         watcher.on?.('error', () => {
-          if (watchers.get(dir) === watcher) watchers.delete(dir);
+          if (watchers.get(dir) === watcher) {
+            watchers.delete(dir);
+            watchedExpectedNames.delete(dir);
+          }
           try {
             watcher.close?.();
           } catch {}
         });
         watchers.set(dir, watcher);
       } catch {
+        watchedExpectedNames.delete(dir);
         // Missing dir, unsupported FS, or EMFILE: fall back silently to focus-time check().
       }
     }
   };
 
+  const syncWatchers = () => {
+    if (!watching || closed || typeof watchFactory !== 'function') return Promise.resolve();
+    if (syncing) {
+      syncAgain = true;
+      return syncing;
+    }
+    syncing = (async () => {
+      do {
+        syncAgain = false;
+        await syncWatchersOnce();
+      } while (syncAgain && watching && !closed);
+    })().finally(() => {
+      syncing = null;
+    });
+    return syncing;
+  };
+
   const start = () => {
-    if (closed) return;
+    if (closed) return Promise.resolve();
     watching = true;
-    syncWatchers();
+    return syncWatchers();
   };
 
   const close = () => {
     closed = true;
     watching = false;
+    syncGeneration += 1;
+    syncAgain = false;
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -185,6 +249,7 @@ export const createProviderSignInWatch = ({
       } catch {}
     }
     watchers.clear();
+    watchedExpectedNames.clear();
   };
 
   return { check, start, close, watchedDirCount: () => watchers.size };

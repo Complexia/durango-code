@@ -787,8 +787,18 @@ await server.connect(new StdioServerTransport());
     assert.ok(registration, 'bridge registered');
     try {
       assert.deepEqual(registration.userServers, [], 'provider intakes get only the bridge');
-      const pluginJson = JSON.parse(await fs.readFile(path.join(registration.pluginDir, '.mcp.json'), 'utf8'));
-      assert.deepEqual(Object.keys(pluginJson.mcpServers), ['orion'], 'the run plugin carries no user servers');
+      assert.equal(registration.pluginDir, null, 'non-plugin providers skip writing per-run plugin files');
+      const cursorRegistration = await registerMcpBridgeForRun({
+        getSender: () => null, threadId: 'on-demand-cursor', runId: 'on-demand-cursor', projectPath: testRoot,
+        providerId: 'cursor', accessMode: 'full-access', userServers: run.servers,
+      });
+      assert.ok(cursorRegistration?.pluginDir, 'cursor registration writes a run plugin directory');
+      try {
+        const pluginJson = JSON.parse(await fs.readFile(path.join(cursorRegistration.pluginDir, '.mcp.json'), 'utf8'));
+        assert.deepEqual(Object.keys(pluginJson.mcpServers), ['orion'], 'the run plugin carries no user servers');
+      } finally {
+        cursorRegistration.release();
+      }
       const ask = (tool, args = {}) => new Promise((resolve, reject) => {
         const socket = net.connect(registration.socketPath);
         let buffer = '';

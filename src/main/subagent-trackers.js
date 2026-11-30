@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { emitAgentEvent } from './events.js';
 import { codexPlanActivity, extractActivitiesFromJsonEvent, formatToolInput, formatToolOutput, stringifySummary } from './stream-adapters.js';
 
@@ -26,17 +27,40 @@ import { codexPlanActivity, extractActivitiesFromJsonEvent, formatToolInput, for
 
 export const SUBAGENT_TAIL_POLL_MS = 300;
 export const SUBAGENT_FILE_WAIT_MS = 30000;
+export const SUBAGENT_TAIL_CHUNK_BYTES = 2 * 1024 * 1024;
 
 // Poll-tail a JSONL file: wait for it to exist (resolveFile), then stream
-// appended lines. fs.watch is unreliable across the tmp/home dirs involved,
-// and a 300ms poll is imperceptible next to model latency.
-export const createJsonlTailer = ({ resolveFile, onLine }) => {
+// appended lines in bounded chunks. fs.watch is unreliable across the tmp/home
+// dirs involved, and a 300ms poll is imperceptible next to model latency.
+export const createJsonlTailer = ({ resolveFile, onLine, chunkBytes = SUBAGENT_TAIL_CHUNK_BYTES }) => {
+  const maxChunkBytes = Math.max(1024, Math.floor(Number(chunkBytes) || SUBAGENT_TAIL_CHUNK_BYTES));
   let stopped = false;
   let filePath = null;
   let offset = 0;
   let carry = '';
   let waitedMs = 0;
   let polling = false;
+  const decoder = new StringDecoder('utf8');
+
+  const consumeText = (chunkText) => {
+    if (!chunkText) return;
+    const text = `${carry}${chunkText}`;
+    const lines = text.split(/\r?\n/);
+    carry = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      try {
+        onLine(parsed);
+      } catch {}
+    }
+  };
 
   const poll = async () => {
     if (stopped || polling) return;
@@ -63,25 +87,13 @@ export const createJsonlTailer = ({ resolveFile, onLine }) => {
       try {
         const { size } = await handle.stat();
         if (size <= offset) return;
-        const length = size - offset;
-        const buffer = Buffer.alloc(length);
-        await handle.read(buffer, 0, length, offset);
-        offset = size;
-        const text = `${carry}${buffer.toString('utf8')}`;
-        const lines = text.split(/\r?\n/);
-        carry = lines.pop() ?? '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          let parsed;
-          try {
-            parsed = JSON.parse(trimmed);
-          } catch {
-            continue;
-          }
-          try {
-            onLine(parsed);
-          } catch {}
+        const buffer = Buffer.allocUnsafe(Math.min(size - offset, maxChunkBytes));
+        while (!stopped && offset < size) {
+          const length = Math.min(size - offset, buffer.length);
+          const { bytesRead } = await handle.read(buffer, 0, length, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+          consumeText(decoder.write(buffer.subarray(0, bytesRead)));
         }
       } finally {
         await handle.close();
@@ -103,6 +115,13 @@ export const createJsonlTailer = ({ resolveFile, onLine }) => {
     // before the provider announced the subagent finished.
     finish: async () => {
       await poll();
+      const tail = `${carry}${decoder.end()}`.trim();
+      carry = '';
+      if (tail) {
+        try {
+          onLine(JSON.parse(tail));
+        } catch {}
+      }
       stop();
     },
   };

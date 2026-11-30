@@ -66,6 +66,8 @@ let status = {
 let syncTimer = null;
 let codePollTimer = null;
 let syncInFlight = null;
+let suspended = false;
+let dirtyWhileSuspended = false;
 let activeCodeSyncController = null;
 let lastErrorFromCodeSync = false;
 let syncQueuedOptions = null;
@@ -1156,6 +1158,10 @@ const scheduleSync = (delayMs = SYNC_DEBOUNCE_MS, options) => {
   if (options) {
     scheduledSyncOptions = { ...(scheduledSyncOptions ?? {}), ...options };
   }
+  if (suspended) {
+    dirtyWhileSuspended = true;
+    return;
+  }
   const now = Date.now();
   if (syncTimer) clearTimeout(syncTimer);
   else scheduledSyncFirstRequestedAt = now;
@@ -1175,7 +1181,7 @@ const scheduleSync = (delayMs = SYNC_DEBOUNCE_MS, options) => {
 };
 
 const startCodePoll = () => {
-  if (codePollTimer) return;
+  if (codePollTimer || suspended) return;
   codePollTimer = setInterval(() => {
     // The full pass cheaply skips repos whose complete branch-ref state is unchanged.
     void runSync();
@@ -1268,7 +1274,34 @@ export const notifyAccountChanged = () => {
   scheduleSync(1_000);
 };
 
+export const suspendWorkspaceSync = () => {
+  if (suspended) return;
+  suspended = true;
+  if (syncTimer || syncInFlight || syncQueuedOptions || scheduledSyncOptions) {
+    dirtyWhileSuspended = true;
+  }
+  invalidateActiveSync();
+  stopTimers();
+  if (status.syncing) setStatus({ syncing: false });
+};
+
+export const resumeWorkspaceSync = () => {
+  if (!suspended) return;
+  suspended = false;
+  if (!settings.enabled) {
+    dirtyWhileSuspended = false;
+    return;
+  }
+  if (settings.syncCode) startCodePoll();
+  if (dirtyWhileSuspended || settings.syncCode) {
+    dirtyWhileSuspended = false;
+    scheduleSync(5_000);
+  }
+};
+
 export const shutdownWorkspaceSync = () => {
+  suspended = false;
+  dirtyWhileSuspended = false;
   invalidateActiveSync();
   stopTimers();
 };

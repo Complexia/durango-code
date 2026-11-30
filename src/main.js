@@ -28,9 +28,7 @@ import {
   existsSync,
   mkdirSync,
   renameSync,
-  unwatchFile,
   watch as watchFsPath,
-  watchFile,
   writeFileSync,
 } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -316,7 +314,9 @@ import {
   initWorkspaceSync,
   notifyAccountChanged as notifyWorkspaceSyncAccountChanged,
   notifyWorkspaceChanged,
+  resumeWorkspaceSync,
   shutdownWorkspaceSync,
+  suspendWorkspaceSync,
   workspaceSyncNow,
 } from './main/workspace-sync.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from './main/subagent-trackers.js';
@@ -589,18 +589,24 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+const MAX_CORRUPT_STORE_RECOVERY_ATTEMPTS = 50;
+let persistedStoreStateCache = null; // { path: string, state: object | null } | null
+
 const sanitizeStoreValue = (value) => {
+  if (typeof value !== 'string') return null;
   try {
-    JSON.parse(value);
-    return value;
+    const parsed = JSON.parse(value);
+    return { raw: value, parsed };
   } catch {}
 
-  for (let index = value.length - 1; index >= 0; index -= 1) {
+  let attempts = 0;
+  for (let index = value.length - 1; index >= 0 && attempts < MAX_CORRUPT_STORE_RECOVERY_ATTEMPTS; index -= 1) {
     if (value[index] !== '}') continue;
+    attempts += 1;
     const candidate = value.slice(0, index + 1);
     try {
-      JSON.parse(candidate);
-      return candidate;
+      const parsed = JSON.parse(candidate);
+      return { raw: candidate, parsed };
     } catch {}
   }
 
@@ -608,12 +614,20 @@ const sanitizeStoreValue = (value) => {
 };
 
 // The persisted store is the main process's only view of renderer state, and
-// the one that survives a crash.
+// the one that survives a crash. Parsed state is cached in memory and
+// invalidated on storage:save / storage:saveSync / storage:clear so startup
+// and background readers do not re-read and re-parse orion-store.json.
 const readPersistedStoreState = async () => {
+  const storagePath = getStorageFilePath();
+  if (persistedStoreStateCache && persistedStoreStateCache.path === storagePath) {
+    return persistedStoreStateCache.state;
+  }
   try {
-    const value = sanitizeStoreValue(await fs.readFile(getStorageFilePath(), 'utf-8'));
-    if (!value) return null;
-    return JSON.parse(value)?.state ?? null;
+    const sanitized = sanitizeStoreValue(await fs.readFile(storagePath, 'utf-8'));
+    if (!sanitized) return null;
+    const state = sanitized.parsed?.state ?? null;
+    persistedStoreStateCache = { path: storagePath, state };
+    return state;
   } catch {
     return null;
   }
@@ -798,12 +812,14 @@ const readAccountSession = async () => {
     const parsed = JSON.parse(raw);
     const token = decryptAccountToken(parsed.token);
     if (!token || !parsed.user) return null;
-    return {
+    const session = {
       token,
       user: parsed.user,
       expiresAt: parsed.expiresAt ?? null,
       createdAt: parsed.createdAt ?? null,
     };
+    inMemoryAccountSession = session;
+    return session;
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error('account:load error', error);
@@ -1402,7 +1418,7 @@ const createWindow = () => {
         }
       : {};
 
-  const appIcon = nativeImage.createFromPath(getAppIconPath());
+  const appIcon = getCachedAppIcon();
 
   // Create the browser window.
   const mainWindow = new BrowserWindow({
@@ -1511,6 +1527,11 @@ const createWindow = () => {
 // Tabs are WebContentsViews owned here (main/browser/manager.js); the
 // renderer's browser panel positions the visible one, agents drive them
 // through the browser_* tools (main/browser-tools.js).
+let cachedAppIcon = null;
+const getCachedAppIcon = () => {
+  cachedAppIcon ??= nativeImage.createFromPath(getAppIconPath());
+  return cachedAppIcon;
+};
 let browserMainWindow = null;
 let browserManager = null;
 const getBrowserManagerInstance = () => {
@@ -1569,74 +1590,24 @@ let unsubscribeAntigravityPlanTier = null;
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(async () => {
+  // Reinforce the internal app name (helps in some dev launch scenarios). It
+  // must stay "Orion": see ./main/app-identity.js.
+  app.setName(INTERNAL_APP_NAME);
   // Settings → Themes themes (ui-themes-store.js): agents' theme
   // tools and the renderer share this one store.
   configureThemeStore({
     dir: path.join(app.getPath('userData'), 'themes'),
     send: (snapshot) => sendToAllWindows('themes:changed', snapshot),
   });
-  bundledSkillsReady = ensureBundledSkills()
-    .then((result) => {
-      if (result?.installed?.length || result?.mirrored) {
-        return refreshAntigravityAfterSkillChange();
-      }
-      return undefined;
-    })
-    .catch((error) => console.error('Could not install bundled agent skills', error));
-  // Secret files (request_secret) expire after 24 hours: swept now (left
-  // over from earlier runs) and hourly while the app runs.
-  startSecretFileSweeps();
-  // Reinforce the internal app name (helps in some dev launch scenarios). It
-  // must stay "Orion": see ./main/app-identity.js.
-  app.setName(INTERNAL_APP_NAME);
-
-  // Start maintenance immediately, but never hold the first window behind
-  // shell startup or filesystem cleanup. Provider and MCP operations await
-  // only the prerequisite they actually need.
-  startShellPathSync();
-  startLegacyMcpCleanup();
-  setTimeout(() => {
-    void sweepOrphanAntigravityTempSessions().catch(() => {});
-  }, 4000).unref?.();
-  void initDevices().catch((error) => console.error('Device setup failed:', error));
-  void installBundledCli();
-  void installDurangoGitCredentials();
-  startDurangoWorkspaceWatch((payload) => sendToAllWindows('durangoWorkspace:changed', payload));
-
-  // Seed the model catalog from the last discovery so the first picker render
-  // and first turn never wait on provider CLIs, then revalidate it in the
-  // background; windows refetch whenever a refresh changes the list.
   setAntigravityClientVersion(app.getVersion?.());
   onAgentModelsChanged(() => sendToAllWindows('agent:modelsChanged'));
-  void configureAgentModelsCache(path.join(app.getPath('userData'), 'agent-models-cache.json')).then(() =>
-    getAgentModels().catch(() => {})
-  );
-  // A sign-in changed in a terminal (another account, or signed out) shows up
-  // when the user comes back to the window or edits a watched auth/config file:
-  // refresh that provider's models, plan tier and status as if it had signed in here.
-  providerSignInWatch = createProviderSignInWatch({
-    onChange: (providerIds) => {
-      if (providerIds.includes('antigravity')) {
-        clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
-        clearDiscoveredProviderModels('antigravity');
-        void antigravitySessionManager.disposeAll();
-      }
-      invalidateAgentModelsCache();
-      clearProviderUsageLimitsCache(providerIds);
-      getAgentModels({ fresh: true }).catch(() => {});
-      for (const providerId of providerIds) sendToAllWindows('providers:authenticated', { providerId });
-    },
+  // Register lazy browser manager factory so the browser subsystem initializes
+  // on first IPC/tool use instead of blocking startup.
+  setBrowserManager(() => getBrowserManagerInstance(), {
+    screenshotsDirectory: browserScreenshotsDirectory(),
   });
-  void providerSignInWatch.check();
-  providerSignInWatch.start();
-  app.on('browser-window-focus', () => {
-    void providerSignInWatch?.check();
-  });
-
-  // Workspace sync (opt-in, off by default).
-  // Seed the engine from the persisted store so an enabled sync resumes after
-  // restart without waiting for the renderer to hydrate; the renderer re-pushes
-  // the settings over sync:configure on hydration and every change.
+  // Register lightweight sync deps before the window opens so renderer
+  // hydration IPC (`sync:configure`) never races initialization.
   initWorkspaceSync({
     getWebUrl: () => getDurangoWebUrl(),
     readSession: () => readAccountSession(),
@@ -1652,164 +1623,15 @@ app.whenReady().then(async () => {
     },
     broadcast: (channel, payload) => sendToAllWindows(channel, payload),
   });
-  void readPersistedStoreState().then((state) => {
-    // Same consent reconciliation as the renderer store (both sharing and code
-    // sync are opt-in and off by default since consent v2). Skip if the
-    // renderer already pushed live settings via sync:configure.
-    if (workspaceSyncConfigureSeq === 0 && state?.workspaceSyncSettings) {
-      configureWorkspaceSync(migrateWorkspaceSyncSettings(state.workspaceSyncSettings));
-    }
-  });
 
-  // Remote control (opt-in): lets paired Orion instances on the same account
-  // view and drive this one. Same seeding strategy as workspace sync. Its
-  // startup reconcile refreshes the account over the network, so the window
-  // opens without it; the remote IPC handlers and the account publish below
-  // wait for it instead.
-  remoteAntigravityHealthCollector = createAntigravityHealthCollector({
-    getStorageThresholdBytes: async () => {
-      const state = await readPersistedStoreState().catch(() => null);
-      return state?.providerSettings?.antigravity?.options?.antigravityStorageThresholdBytes ?? null;
-    },
-    onUpdate: (snapshot) => notifyRemoteAntigravityHealthChanged(snapshot),
-  });
-  unsubscribeAntigravityPlanTier?.();
-  unsubscribeAntigravityPlanTier = onCachedAntigravityPlanTierChanged(() => {
-    remoteAntigravityHealthCollector?.notifyPlanTierChanged?.();
-  });
+  const startupThemeLink = process.argv.find((arg) => themeInstallLinkSlug(arg, appProtocol));
+  if (startupThemeLink) pendingThemeInstall = themeInstallLinkSlug(startupThemeLink, appProtocol);
+  const startupThreadLink = process.argv.find((arg) => arg.startsWith(`${appProtocol}://thread/`));
+  if (startupThreadLink) threadOpenLinks.handle(startupThreadLink);
 
-  remoteControlReady = initRemoteControl({
-    readSession: () => readAccountSession(),
-    readStoreState: () => readPersistedStoreState(),
-    readThreadsIndex,
-    readThreadById,
-    // Cached-list entry point (same path as agent:listModels without `force`),
-    // so a remote `models` request never triggers a CLI re-probe by itself.
-    listAgentModels: () => listAgentModelsWithAvailability(),
-    getAntigravityHealth: (opts) => remoteAntigravityHealthCollector.getCachedSnapshot(opts),
-    broadcast: (channel, payload) => sendToAllWindows(channel, payload),
-    dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
-    // A run a controller follows ended: the renderer saves its threads now
-    // (controllers read the finished turn from the saved file).
-    flushRendererThreads: () => sendToAllWindows('remote:flushThreads', null),
-    // Paired machines may ask this one to clone a Source repository it lacks.
-    ...(sourceCheckoutAvailable() ? { checkoutSourceProject: (input) => checkoutSourceProject(input) } : {}),
-    createRemotePairingProof,
-    verifyRemotePairingProof,
-    registerRelayDevice,
-    deregisterRelayDevice,
-    listRelayDevices,
-    mintRelayTicket,
-    projectRepoIds,
-    getAttachmentDirectoryPath,
-    getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
-    threadGitState: (threadId) => remoteThreadGitState(threadId),
-    listAgentQuestions: (threadId) => listAgentQuestions(threadId),
-    hasPendingQuestions: (threadId) => listAgentQuestions(threadId).length > 0,
-    getAppVersion: () => app.getVersion(),
-  }).catch((error) => console.error('Could not start remote control', error));
-  // read_thread reads threads of other machines from them.
-  void remoteControlReady.then(() => setThreadReaderRemoteFetch(fetchRemoteThread));
-  // Agents reach the user's other machines through it (machine-tools.js).
-  configureMachineTools({
-    ready: remoteControlReady,
-    resolveCallerProject: ({ machineId, projectPath }) => resolveCallerProjectOnMachine({ machineId, projectPath }),
-  });
-  addAgentEventListener((event) => forwardAgentEventToRemote(event));
-  // Durango Chat dispatch (off by default). Seed from the persisted store so
-  // an enabled worker resumes before the renderer hydrates; the renderer
-  // re-pushes settings and projects over durango:configure on every change.
-  // The deploy watcher (off by default) is seeded and gated the same way.
-  powerMonitor.on('suspend', () => {
-    dispatchWorker.suspend();
-    botReplyWorker.suspend();
-    // Connections die over sleep, and timers stop: no warm process outlives it.
-    botWarmProcesses.closeAll('the computer went to sleep');
-    deployWatcher.suspend();
-  });
-  powerMonitor.on('resume', () => {
-    dispatchWorker.resume();
-    botReplyWorker.resume();
-    deployWatcher.resume();
-  });
-  void Promise.all([readPersistedStoreState(), isDispatchSignedIn()])
-    .then(async ([state, signedIn]) => {
-      if (dispatchConfigureSeq === 0 && state?.durangoSettings) {
-        await configureDurango({
-          useDurangoTasks: state.durangoSettings.useDurangoTasks,
-          dispatch: state.durangoSettings.dispatch,
-          deployWatcher: state.durangoSettings.deployWatcher,
-          projects: state.projects,
-        });
-      }
-      dispatchWorker.accountChanged(signedIn);
-      botReplyWorker.accountChanged(signedIn);
-      localBots.setActive(!signedIn);
-      // A sync that failed last time is retried at start.
-      if (signedIn) void syncLocalBotsToDurango();
-      deployWatcher.accountChanged(signedIn && !durangoMock);
-    })
-    .catch((error) => console.error('Could not start Durango Chat dispatch', error));
-  void remoteControlReady
-    .then(() => readPersistedStoreState())
-    .then((state) =>
-      state?.remoteControlSettings
-        ? configureRemoteControl({
-            ...state.remoteControlSettings,
-            // Mirror the store's hydration lift (src/store.ts persist merge):
-            // the UI has no separate allow-incoming toggle anymore, and this
-            // startup path reads the raw persisted JSON before the renderer
-            // has hydrated and reconfigured.
-            allowIncoming:
-              state.remoteControlSettings.enabled === true ||
-              state.remoteControlSettings.allowIncoming === true,
-          })
-        : undefined
-    )
-    .catch((error) => {
-      console.error('Could not restore remote control settings', error);
-    });
-
-  if (process.platform === 'darwin') {
-    app.setAboutPanelOptions({
-      applicationName: PRODUCT_DISPLAY_NAME,
-      applicationVersion: app.getVersion(),
-      copyright: '© Complexia',
-    });
-    // Electron's default menu labels its app-menu items from app.getName(),
-    // which stays the internal "Orion" (see ./main/app-identity.js). Mirror
-    // the default menu with explicit customer-facing labels instead.
-    Menu.setApplicationMenu(
-      Menu.buildFromTemplate([
-        {
-          label: PRODUCT_DISPLAY_NAME,
-          submenu: [
-            { role: 'about', label: `About ${PRODUCT_DISPLAY_NAME}` },
-            { type: 'separator' },
-            {
-              label: 'Use Stock Theme',
-              accelerator: 'CmdOrCtrl+Alt+Shift+0',
-              click: () => void setActiveTheme(null).catch(() => {}),
-            },
-            { type: 'separator' },
-            { role: 'services' },
-            { type: 'separator' },
-            { role: 'hide', label: `Hide ${PRODUCT_DISPLAY_NAME}` },
-            { role: 'hideOthers' },
-            { role: 'unhide' },
-            { type: 'separator' },
-            { role: 'quit', label: `Quit ${PRODUCT_DISPLAY_NAME}` },
-          ],
-        },
-        { role: 'fileMenu' },
-        { role: 'editMenu' },
-        { role: 'viewMenu' },
-        { role: 'windowMenu' },
-        { role: 'help', submenu: [] },
-      ])
-    );
-  }
-
+  // Register custom protocols first, then open the main window immediately so
+  // first paint never waits on background maintenance, CLI/device setup, or
+  // store/account I/O.
   protocol.handle(SOURCE_ATTACHMENT_PROTOCOL, sourceAttachments.handle);
   protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
 
@@ -1895,30 +1717,123 @@ app.whenReady().then(async () => {
     }
   });
 
-  createWindow();
-  void startSnapShot().catch((error) => console.error('Could not start SnapShot', error));
-  getBrowserManagerInstance();
-  await remoteControlReady;
+  // Expose deferred promises immediately so any IPC handler invoked while the
+  // window is loading awaits the real background initialization.
+  let triggerDeferredInit = null;
+  const deferredInitStarted = new Promise((resolve) => {
+    triggerDeferredInit = resolve;
+  });
 
-  const startupThemeLink = process.argv.find((arg) => themeInstallLinkSlug(arg, appProtocol));
-  if (startupThemeLink) pendingThemeInstall = themeInstallLinkSlug(startupThemeLink, appProtocol);
-  const startupThreadLink = process.argv.find((arg) => arg.startsWith(`${appProtocol}://thread/`));
-  if (startupThreadLink) threadOpenLinks.handle(startupThreadLink);
-  const startupAuthUrl = process.argv.find((arg) => isDesktopAuthCallbackUrl(arg));
-  if (startupAuthUrl) {
-    void handleDesktopAuthCallback(startupAuthUrl);
-  } else {
-    void publishAccountState(await readAccountSession());
-  }
+  bundledSkillsReady = deferredInitStarted.then(() =>
+    ensureBundledSkills()
+      .then((result) => {
+        if (result?.installed?.length || result?.mirrored) {
+          return refreshAntigravityAfterSkillChange();
+        }
+        return undefined;
+      })
+      .catch((error) => console.error('Could not install bundled agent skills', error))
+  );
+
+  remoteControlReady = deferredInitStarted.then(() => {
+    remoteAntigravityHealthCollector = createAntigravityHealthCollector({
+      getStorageThresholdBytes: async () => {
+        const state = await readPersistedStoreState().catch(() => null);
+        return state?.providerSettings?.antigravity?.options?.antigravityStorageThresholdBytes ?? null;
+      },
+      onUpdate: (snapshot) => notifyRemoteAntigravityHealthChanged(snapshot),
+    });
+    unsubscribeAntigravityPlanTier?.();
+    unsubscribeAntigravityPlanTier = onCachedAntigravityPlanTierChanged(() => {
+      remoteAntigravityHealthCollector?.notifyPlanTierChanged?.();
+    });
+
+    return initRemoteControl({
+      readSession: () => readAccountSession(),
+      readStoreState: () => readPersistedStoreState(),
+      readThreadsIndex,
+      readThreadById,
+      // Cached-list entry point (same path as agent:listModels without `force`),
+      // so a remote `models` request never triggers a CLI re-probe by itself.
+      listAgentModels: () => listAgentModelsWithAvailability(),
+      getAntigravityHealth: (opts) => remoteAntigravityHealthCollector.getCachedSnapshot(opts),
+      broadcast: (channel, payload) => sendToAllWindows(channel, payload),
+      dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
+      // A run a controller follows ended: the renderer saves its threads now
+      // (controllers read the finished turn from the saved file).
+      flushRendererThreads: () => sendToAllWindows('remote:flushThreads', null),
+      // Paired machines may ask this one to clone a Source repository it lacks.
+      ...(sourceCheckoutAvailable() ? { checkoutSourceProject: (input) => checkoutSourceProject(input) } : {}),
+      createRemotePairingProof,
+      verifyRemotePairingProof,
+      registerRelayDevice,
+      deregisterRelayDevice,
+      listRelayDevices,
+      mintRelayTicket,
+      projectRepoIds,
+      getAttachmentDirectoryPath,
+      getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
+      threadGitState: (threadId) => remoteThreadGitState(threadId),
+      listAgentQuestions: (threadId) => listAgentQuestions(threadId),
+      hasPendingQuestions: (threadId) => listAgentQuestions(threadId).length > 0,
+      getAppVersion: () => app.getVersion(),
+    }).catch((error) => console.error('Could not start remote control', error));
+  });
+  // read_thread reads threads of other machines from them.
+  void remoteControlReady.then(() => setThreadReaderRemoteFetch(fetchRemoteThread));
+  // Agents reach the user's other machines through it (machine-tools.js).
+  configureMachineTools({
+    ready: remoteControlReady,
+    resolveCallerProject: ({ machineId, projectPath }) => resolveCallerProjectOnMachine({ machineId, projectPath }),
+  });
+  addAgentEventListener((event) => forwardAgentEventToRemote(event));
+
+  // Open the window as early as possible right after protocol registration.
+  createWindow();
 
   if (process.platform === 'darwin') {
-    const dockIcon = nativeImage.createFromPath(getAppIconPath());
+    app.setAboutPanelOptions({
+      applicationName: PRODUCT_DISPLAY_NAME,
+      applicationVersion: app.getVersion(),
+      copyright: '© Complexia',
+    });
+    // Electron's default menu labels its app-menu items from app.getName(),
+    // which stays the internal "Orion" (see ./main/app-identity.js). Mirror
+    // the default menu with explicit customer-facing labels instead.
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        {
+          label: PRODUCT_DISPLAY_NAME,
+          submenu: [
+            { role: 'about', label: `About ${PRODUCT_DISPLAY_NAME}` },
+            { type: 'separator' },
+            {
+              label: 'Use Stock Theme',
+              accelerator: 'CmdOrCtrl+Alt+Shift+0',
+              click: () => void setActiveTheme(null).catch(() => {}),
+            },
+            { type: 'separator' },
+            { role: 'services' },
+            { type: 'separator' },
+            { role: 'hide', label: `Hide ${PRODUCT_DISPLAY_NAME}` },
+            { role: 'hideOthers' },
+            { role: 'unhide' },
+            { type: 'separator' },
+            { role: 'quit', label: `Quit ${PRODUCT_DISPLAY_NAME}` },
+          ],
+        },
+        { role: 'fileMenu' },
+        { role: 'editMenu' },
+        { role: 'viewMenu' },
+        { role: 'windowMenu' },
+        { role: 'help', submenu: [] },
+      ])
+    );
+    const dockIcon = getCachedAppIcon();
     if (!dockIcon.isEmpty()) {
       app.dock.setIcon(dockIcon);
     }
   }
-
-  scheduleAppUpdateChecks();
 
   // On OS X it's common to re-create a window in the app when the
   // dock icon is clicked and there are no other windows open.
@@ -1938,6 +1853,131 @@ app.whenReady().then(async () => {
           if (BrowserWindow.getAllWindows().length === 0) createWindow();
         });
     }
+  });
+
+  // Stagger non-critical background initialization off the first-window tick.
+  setImmediate(() => {
+    triggerDeferredInit?.();
+
+    // Secret files (request_secret) expire after 24 hours: swept now (left
+    // over from earlier runs) and hourly while the app runs.
+    startSecretFileSweeps();
+    startShellPathSync();
+    startLegacyMcpCleanup();
+    setTimeout(() => {
+      void sweepOrphanAntigravityTempSessions().catch(() => {});
+    }, 4000).unref?.();
+    void initDevices().catch((error) => console.error('Device setup failed:', error));
+    void installBundledCli();
+    void installDurangoGitCredentials();
+    startDurangoWorkspaceWatch((payload) => sendToAllWindows('durangoWorkspace:changed', payload));
+
+    // Seed the model catalog from the last discovery so the first picker render
+    // and first turn never wait on provider CLIs, then revalidate it in the
+    // background; windows refetch whenever a refresh changes the list.
+    void configureAgentModelsCache(path.join(app.getPath('userData'), 'agent-models-cache.json')).then(() =>
+      getAgentModels().catch(() => {})
+    );
+
+    // A sign-in changed in a terminal (another account, or signed out) shows up
+    // when the user comes back to the window or edits a watched auth/config file:
+    // refresh that provider's models, plan tier and status as if it had signed in here.
+    providerSignInWatch = createProviderSignInWatch({
+      onChange: (providerIds) => {
+        if (providerIds.includes('antigravity')) {
+          clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
+          clearDiscoveredProviderModels('antigravity');
+          void antigravitySessionManager.disposeAll();
+        }
+        invalidateAgentModelsCache();
+        clearProviderUsageLimitsCache(providerIds);
+        getAgentModels({ fresh: true }).catch(() => {});
+        for (const providerId of providerIds) sendToAllWindows('providers:authenticated', { providerId });
+      },
+    });
+    void providerSignInWatch.check();
+    void providerSignInWatch.start();
+    app.on('browser-window-focus', () => {
+      void providerSignInWatch?.check();
+    });
+
+    // Pause background watchers and poll timers during system sleep.
+    powerMonitor.on('suspend', () => {
+      dispatchWorker.suspend();
+      botReplyWorker.suspend();
+      // Connections die over sleep, and timers stop: no warm process outlives it.
+      botWarmProcesses.closeAll('the computer went to sleep');
+      deployWatcher.suspend();
+      suspendWorkspaceSync();
+      setOpenFileWatchersSuspended(true);
+    });
+    powerMonitor.on('resume', () => {
+      dispatchWorker.resume();
+      botReplyWorker.resume();
+      deployWatcher.resume();
+      resumeWorkspaceSync();
+      setOpenFileWatchersSuspended(false);
+    });
+
+    // Seed workspace sync, Durango dispatch, and deploy watcher from the
+    // cached persisted store state (single disk read shared across consumers).
+    void Promise.all([readPersistedStoreState(), isDispatchSignedIn()])
+      .then(async ([state, signedIn]) => {
+        // Same consent reconciliation as the renderer store (both sharing and code
+        // sync are opt-in and off by default since consent v2). Skip if the
+        // renderer already pushed live settings via sync:configure.
+        if (workspaceSyncConfigureSeq === 0 && state?.workspaceSyncSettings) {
+          configureWorkspaceSync(migrateWorkspaceSyncSettings(state.workspaceSyncSettings));
+        }
+        if (dispatchConfigureSeq === 0 && state?.durangoSettings) {
+          await configureDurango({
+            useDurangoTasks: state.durangoSettings.useDurangoTasks,
+            dispatch: state.durangoSettings.dispatch,
+            deployWatcher: state.durangoSettings.deployWatcher,
+            projects: state.projects,
+          });
+        }
+        dispatchWorker.accountChanged(signedIn);
+        botReplyWorker.accountChanged(signedIn);
+        localBots.setActive(!signedIn);
+        // A sync that failed last time is retried at start.
+        if (signedIn) void syncLocalBotsToDurango();
+        deployWatcher.accountChanged(signedIn && !durangoMock);
+      })
+      .catch((error) => console.error('Could not start Durango Chat dispatch', error));
+
+    void remoteControlReady
+      .then(() => readPersistedStoreState())
+      .then((state) =>
+        state?.remoteControlSettings
+          ? configureRemoteControl({
+              ...state.remoteControlSettings,
+              // Mirror the store's hydration lift (src/store.ts persist merge):
+              // the UI has no separate allow-incoming toggle anymore, and this
+              // startup path reads the raw persisted JSON before the renderer
+              // has hydrated and reconfigured.
+              allowIncoming:
+                state.remoteControlSettings.enabled === true ||
+                state.remoteControlSettings.allowIncoming === true,
+            })
+          : undefined
+      )
+      .catch((error) => {
+        console.error('Could not restore remote control settings', error);
+      });
+
+    void startSnapShot().catch((error) => console.error('Could not start SnapShot', error));
+
+    void remoteControlReady.then(async () => {
+      const startupAuthUrl = process.argv.find((arg) => isDesktopAuthCallbackUrl(arg));
+      if (startupAuthUrl) {
+        void handleDesktopAuthCallback(startupAuthUrl);
+      } else {
+        void publishAccountState(await readAccountSession());
+      }
+    });
+
+    scheduleAppUpdateChecks();
   });
 }).catch((error) => {
   console.error('Fatal error during app startup:', error);
@@ -2323,6 +2363,9 @@ const writeStoreSnapshotAtomically = async (storagePath, data, seq) => {
   await writeFileAtomic(storagePath, data, { encoding: 'utf-8', durable: true });
   if (seq >= storageCommittedSeq) {
     storageCommittedSeq = seq;
+    if (storageSyncSnapshot && storageSyncSnapshot.seq <= storageCommittedSeq && storageCommittedSeq === storageWriteSeq) {
+      storageSyncSnapshot = null;
+    }
     return;
   }
   // A sync flush committed a newer snapshot while our rename was in flight and
@@ -2334,6 +2377,9 @@ const writeStoreSnapshotAtomically = async (storagePath, data, seq) => {
     await writeFileAtomic(storagePath, snapshot.value, { encoding: 'utf-8', durable: true });
     installedSeq = snapshot.seq;
   }
+  if (storageSyncSnapshot && storageSyncSnapshot.seq <= installedSeq && installedSeq === storageWriteSeq) {
+    storageSyncSnapshot = null;
+  }
 };
 
 ipcMain.handle('storage:load', async () => {
@@ -2342,7 +2388,11 @@ ipcMain.handle('storage:load', async () => {
     const readCommittedSeq = storageCommittedSeq;
     const storagePath = getStorageFilePath();
     const value = await fs.readFile(storagePath, 'utf-8');
-    const sanitized = sanitizeStoreValue(value);
+    const result = sanitizeStoreValue(value);
+    const sanitized = result?.raw ?? null;
+    if (result) {
+      persistedStoreStateCache = { path: storagePath, state: result.parsed?.state ?? null };
+    }
     if (
       sanitized &&
       sanitized !== value &&
@@ -2375,12 +2425,22 @@ ipcMain.handle('storage:save', async (_event, value) => {
   // Chain on the settled queue (.catch first): a failed write must not leave
   // the queue permanently rejected, or every later save would skip its write
   // callback and fail with the stale error even after storage recovers.
+  persistedStoreStateCache = null;
   const seq = ++storageWriteSeq;
   const save = storageSaveQueue.catch(() => {}).then(async () => {
-    if (seq <= storageCommittedSeq) return; // superseded by the sync flush
+    if (seq <= storageCommittedSeq || seq < storageWriteSeq) {
+      if (storageSyncSnapshot && storageSyncSnapshot.seq <= storageCommittedSeq && storageCommittedSeq === storageWriteSeq) {
+        storageSyncSnapshot = null;
+      }
+      return; // superseded by a newer save or sync flush
+    }
     const storagePath = getStorageFilePath();
-    const sanitized = sanitizeStoreValue(value) ?? value;
+    const result = sanitizeStoreValue(value);
+    const sanitized = result?.raw ?? value;
     await writeStoreSnapshotAtomically(storagePath, sanitized, seq);
+    if (seq === storageWriteSeq) {
+      persistedStoreStateCache = result ? { path: storagePath, state: result.parsed?.state ?? null } : null;
+    }
   });
   storageSaveQueue = save;
 
@@ -2391,6 +2451,7 @@ ipcMain.handle('storage:save', async (_event, value) => {
     notifyRemoteWorkspaceChanged();
     return true;
   } catch (error) {
+    persistedStoreStateCache = null;
     console.error('storage:save error', error);
     return false;
   }
@@ -2504,13 +2565,25 @@ ipcMain.handle('sync:getState', () => getWorkspaceSyncStatus());
 // Durango Source repository ids of projects (git config), cached: a remote
 // snapshot or thread list asks for them every few seconds.
 const REPO_ID_CACHE_MS = 5 * 60_000;
+const MAX_REPO_ID_CACHE_ENTRIES = 256;
 const repoIdCache = new Map(); // path → { repoId, at }
 const repoIdForPath = async (projectPath) => {
   if (!projectPath) return null;
+  const now = Date.now();
   const cached = repoIdCache.get(projectPath);
-  if (cached && Date.now() - cached.at < REPO_ID_CACHE_MS) return cached.repoId;
+  if (cached && now - cached.at < REPO_ID_CACHE_MS) return cached.repoId;
   const repoId = (await getCloudRepoLink(projectPath).catch(() => null))?.repoId ?? null;
+  repoIdCache.delete(projectPath);
   repoIdCache.set(projectPath, { repoId, at: Date.now() });
+  if (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+    const pruneNow = Date.now();
+    for (const [key, entry] of repoIdCache) {
+      if (pruneNow - entry.at >= REPO_ID_CACHE_MS) repoIdCache.delete(key);
+    }
+    while (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+      repoIdCache.delete(repoIdCache.keys().next().value);
+    }
+  }
   return repoId;
 };
 const projectRepoIds = async (projects) => {
@@ -2727,10 +2800,18 @@ ipcMain.handle('storage:saveThreads', async (_event, value) => {
   // Same settled-queue chaining as storage:save above.
   const seq = ++threadsWriteSeq;
   const save = threadsSaveQueue.catch(() => {}).then(async () => {
-    if (seq <= threadsCommittedSeq) return; // superseded by the sync flush
+    if (seq <= threadsCommittedSeq) {
+      if (threadsSyncSnapshot && threadsSyncSnapshot.seq <= threadsCommittedSeq && threadsCommittedSeq === threadsWriteSeq) {
+        threadsSyncSnapshot = null;
+      }
+      return; // superseded by the sync flush
+    }
     await writeThreadsPatch(value);
     if (seq >= threadsCommittedSeq) {
       threadsCommittedSeq = seq;
+      if (threadsSyncSnapshot && threadsSyncSnapshot.seq <= threadsCommittedSeq && threadsCommittedSeq === threadsWriteSeq) {
+        threadsSyncSnapshot = null;
+      }
       return;
     }
     // The quit-time sync flush committed a newer patch while our manifest
@@ -2738,6 +2819,9 @@ ipcMain.handle('storage:saveThreads', async (_event, value) => {
     const snapshot = threadsSyncSnapshot;
     if (snapshot && snapshot.seq > seq) {
       await writeThreadsPatch(snapshot.patch);
+      if (threadsSyncSnapshot === snapshot && snapshot.seq === threadsWriteSeq) {
+        threadsSyncSnapshot = null;
+      }
     }
   });
   threadsSaveQueue = save;
@@ -2764,9 +2848,15 @@ ipcMain.on('storage:saveThreadsSync', (event, value) => {
     const seq = ++threadsWriteSeq;
     writeThreadsPatchSync(value);
     threadsCommittedSeq = seq;
-    // Retained so an in-flight async manifest commit can detect the
-    // supersession and reinstall this patch.
+    // Retained only while an in-flight async manifest commit could race it;
+    // cleared once the prior queue settles.
     threadsSyncSnapshot = { seq, patch: value };
+    const priorQueue = threadsSaveQueue;
+    void priorQueue.catch(() => {}).then(() => {
+      if (threadsSyncSnapshot?.seq === seq && threadsSaveQueue === priorQueue) {
+        threadsSyncSnapshot = null;
+      }
+    });
     event.returnValue = true;
   } catch (error) {
     console.error('storage:saveThreadsSync error', error);
@@ -2780,12 +2870,21 @@ ipcMain.on('storage:saveSync', (event, value) => {
   try {
     const seq = ++storageWriteSeq;
     const storagePath = getStorageFilePath();
-    const sanitized = sanitizeStoreValue(value) ?? value;
+    const result = sanitizeStoreValue(value);
+    const sanitized = result?.raw ?? value;
     writeFileAtomicSync(storagePath, sanitized, { encoding: 'utf-8', durable: true });
     storageCommittedSeq = seq;
+    persistedStoreStateCache = result ? { path: storagePath, state: result.parsed?.state ?? null } : null;
     storageSyncSnapshot = { seq, value: sanitized };
+    const priorQueue = storageSaveQueue;
+    void priorQueue.catch(() => {}).then(() => {
+      if (storageSyncSnapshot?.seq === seq && storageSaveQueue === priorQueue) {
+        storageSyncSnapshot = null;
+      }
+    });
     event.returnValue = true;
   } catch (error) {
+    persistedStoreStateCache = null;
     console.error('storage:saveSync error', error);
     event.returnValue = false;
   }
@@ -2796,11 +2895,13 @@ ipcMain.handle('storage:clear', async () => {
   // recreate either file after this handler reports success. Threads also
   // take a sequence number because the unload-time synchronous flush can
   // jump the async queue.
+  persistedStoreStateCache = null;
   const threadsSeq = ++threadsWriteSeq;
   const storageSeq = ++storageWriteSeq;
   const clearStorage = storageSaveQueue.catch(() => {}).then(async () => {
     if (storageSeq <= storageCommittedSeq) return;
     await fs.rm(getStorageFilePath(), { force: true });
+    persistedStoreStateCache = null;
     storageCommittedSeq = Math.max(storageCommittedSeq, storageSeq);
     if (storageSyncSnapshot && storageSyncSnapshot.seq < storageSeq) storageSyncSnapshot = null;
   });
@@ -2976,17 +3077,190 @@ ipcMain.handle('fs:readFileResult', async (_event, filePath) => {
   }
 });
 
-// Poll the small set of open files rather than an entire workspace.
-// fs.watchFile survives the atomic-save replacements used by editors and
-// agents, where a watcher attached to the old inode can silently go stale.
+// Watch the small set of open files by attaching native `fs.watch` to their
+// unique parent directories (filtering by basename and stat-checking only the
+// affected file so atomic editor/agent rename-saves work reliably without
+// polling every file every 350ms). Only directories where `fs.watch` fails
+// fall back to slower async `fs.stat` polling, which slows when hidden and
+// pauses on system suspend.
 const openFileWatchersByRenderer = new Map();
+const OPEN_FILE_EVENT_DEBOUNCE_MS = 40;
+const OPEN_FILE_FALLBACK_VISIBLE_MS = 2_000;
+const OPEN_FILE_FALLBACK_HIDDEN_MS = 10_000;
+const OPEN_FILE_CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
+let openFileWatchersSuspended = false;
+
+const normalizeWatchedBasename = (name) =>
+  OPEN_FILE_CASE_INSENSITIVE ? String(name).toLowerCase() : String(name);
+
+const readWatchedFileStat = async (filePath) => {
+  try {
+    const stat = await fs.stat(filePath);
+    return { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+  } catch {
+    return { exists: false, mtimeMs: null, size: 0, ino: 0 };
+  }
+};
+
+const watchedStatEqual = (a, b) =>
+  Boolean(a) &&
+  Boolean(b) &&
+  a.exists === b.exists &&
+  a.mtimeMs === b.mtimeMs &&
+  a.size === b.size &&
+  a.ino === b.ino;
+
+const isRendererWindowVisible = (webContents) => {
+  if (!webContents || webContents.isDestroyed()) return false;
+  const win = BrowserWindow.fromWebContents(webContents);
+  if (!win || win.isDestroyed()) return false;
+  return win.isVisible() && !win.isMinimized();
+};
+
+const scheduleFallbackPollForRecord = (record) => {
+  if (record.fallbackTimer) {
+    clearTimeout(record.fallbackTimer);
+    record.fallbackTimer = null;
+  }
+  if (record.disposed || openFileWatchersSuspended || record.fallbackFiles.size === 0) return;
+  const delay = isRendererWindowVisible(record.webContents)
+    ? OPEN_FILE_FALLBACK_VISIBLE_MS
+    : OPEN_FILE_FALLBACK_HIDDEN_MS;
+  record.fallbackTimer = setTimeout(() => {
+    record.fallbackTimer = null;
+    if (record.disposed || openFileWatchersSuspended || record.fallbackFiles.size === 0) return;
+    void (async () => {
+      for (const filePath of [...record.fallbackFiles]) {
+        if (record.disposed || openFileWatchersSuspended) return;
+        await checkWatchedFile(record, filePath);
+      }
+      scheduleFallbackPollForRecord(record);
+    })();
+  }, delay);
+  record.fallbackTimer.unref?.();
+};
+
+const setOpenFileWatchersSuspended = (suspended) => {
+  if (openFileWatchersSuspended === suspended) return;
+  openFileWatchersSuspended = suspended;
+  for (const record of openFileWatchersByRenderer.values()) {
+    scheduleFallbackPollForRecord(record);
+  }
+};
+
+const checkWatchedFile = async (record, filePath) => {
+  const entry = record.files.get(filePath);
+  if (!entry || record.disposed || record.webContents.isDestroyed()) return;
+  if (entry.checking) {
+    entry.recheck = true;
+    return;
+  }
+  entry.checking = true;
+  try {
+    do {
+      entry.recheck = false;
+      const next = await readWatchedFileStat(filePath);
+      if (record.disposed || record.files.get(filePath) !== entry || record.webContents.isDestroyed()) return;
+      const previous = entry.stat;
+      entry.stat = next;
+      if (previous && !watchedStatEqual(previous, next)) {
+        record.webContents.send('fs:fileChanged', {
+          path: filePath,
+          exists: next.exists,
+          mtimeMs: next.exists ? next.mtimeMs : null,
+        });
+      }
+    } while (entry.recheck);
+  } finally {
+    entry.checking = false;
+  }
+};
+
+const scheduleWatchedFileCheck = (record, filePath) => {
+  const entry = record.files.get(filePath);
+  if (!entry || record.disposed) return;
+  if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+  entry.debounceTimer = setTimeout(() => {
+    entry.debounceTimer = null;
+    void checkWatchedFile(record, filePath);
+  }, OPEN_FILE_EVENT_DEBOUNCE_MS);
+  entry.debounceTimer.unref?.();
+};
+
+const demoteWatchedDirToFallback = (record, dirPath) => {
+  const dirEntry = record.dirWatchers.get(dirPath);
+  if (!dirEntry) return;
+  if (dirEntry.watcher) {
+    try {
+      dirEntry.watcher.close();
+    } catch {}
+    dirEntry.watcher = null;
+  }
+  dirEntry.failed = true;
+  for (const paths of dirEntry.files.values()) {
+    for (const filePath of paths) {
+      record.fallbackFiles.add(filePath);
+    }
+  }
+  scheduleFallbackPollForRecord(record);
+};
+
+const ensureWatchedDir = (record, dirPath) => {
+  let dirEntry = record.dirWatchers.get(dirPath);
+  if (dirEntry) return dirEntry;
+  dirEntry = { watcher: null, files: new Map(), failed: false };
+  record.dirWatchers.set(dirPath, dirEntry);
+  try {
+    const watcher = watchFsPath(dirPath, { persistent: false }, (_eventType, filename) => {
+      if (record.disposed || record.dirWatchers.get(dirPath) !== dirEntry) return;
+      if (filename === null || filename === undefined) {
+        for (const paths of dirEntry.files.values()) {
+          for (const filePath of paths) scheduleWatchedFileCheck(record, filePath);
+        }
+        return;
+      }
+      const rawName = typeof filename === 'string' ? filename : Buffer.isBuffer(filename) ? filename.toString('utf8') : '';
+      if (!rawName) return;
+      const base = normalizeWatchedBasename(rawName.split(/[\\/]/)[0]);
+      const matched = dirEntry.files.get(base);
+      if (!matched) return;
+      for (const filePath of matched) {
+        scheduleWatchedFileCheck(record, filePath);
+      }
+    });
+    watcher.on?.('error', () => {
+      if (record.dirWatchers.get(dirPath) === dirEntry) {
+        demoteWatchedDirToFallback(record, dirPath);
+      }
+    });
+    dirEntry.watcher = watcher;
+  } catch {
+    dirEntry.failed = true;
+  }
+  return dirEntry;
+};
 
 const disposeOpenFileWatchers = (webContentsId) => {
   const record = openFileWatchersByRenderer.get(webContentsId);
   if (!record) return;
-  for (const [filePath, listener] of record.listeners) {
-    unwatchFile(filePath, listener);
+  record.disposed = true;
+  if (record.fallbackTimer) {
+    clearTimeout(record.fallbackTimer);
+    record.fallbackTimer = null;
   }
+  for (const entry of record.files.values()) {
+    if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+  }
+  record.files.clear();
+  record.fallbackFiles.clear();
+  for (const dirEntry of record.dirWatchers.values()) {
+    if (dirEntry.watcher) {
+      try {
+        dirEntry.watcher.close();
+      } catch {}
+    }
+  }
+  record.dirWatchers.clear();
   record.webContents.removeListener('did-start-navigation', record.disposeOnNavigation);
   record.webContents.removeListener('render-process-gone', record.dispose);
   record.webContents.removeListener('destroyed', record.dispose);
@@ -3006,7 +3280,16 @@ ipcMain.handle('fs:setWatchedFiles', (event, requestedPaths) => {
       // invalidates the renderer subscription.
       if (isMainFrame && !isInPlace) dispose();
     };
-    record = { webContents, listeners: new Map(), dispose, disposeOnNavigation };
+    record = {
+      webContents,
+      disposed: false,
+      files: new Map(),
+      dirWatchers: new Map(),
+      fallbackFiles: new Set(),
+      fallbackTimer: null,
+      dispose,
+      disposeOnNavigation,
+    };
     openFileWatchersByRenderer.set(webContents.id, record);
     webContents.on('did-start-navigation', disposeOnNavigation);
     webContents.once('render-process-gone', dispose);
@@ -3020,35 +3303,59 @@ ipcMain.handle('fs:setWatchedFiles', (event, requestedPaths) => {
       .map((filePath) => path.resolve(filePath))
   );
 
-  for (const [filePath, listener] of record.listeners) {
+  for (const [filePath, entry] of [...record.files.entries()]) {
     if (nextPaths.has(filePath)) continue;
-    unwatchFile(filePath, listener);
-    record.listeners.delete(filePath);
+    if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+    record.files.delete(filePath);
+    record.fallbackFiles.delete(filePath);
+    const dirEntry = record.dirWatchers.get(entry.dir);
+    if (dirEntry) {
+      const bucket = dirEntry.files.get(entry.baseKey);
+      if (bucket) {
+        bucket.delete(filePath);
+        if (bucket.size === 0) dirEntry.files.delete(entry.baseKey);
+      }
+      if (dirEntry.files.size === 0) {
+        if (dirEntry.watcher) {
+          try {
+            dirEntry.watcher.close();
+          } catch {}
+        }
+        record.dirWatchers.delete(entry.dir);
+      }
+    }
   }
 
   for (const filePath of nextPaths) {
-    if (record.listeners.has(filePath)) continue;
-    const listener = (current, previous) => {
-      const exists = current.nlink > 0;
-      if (
-        exists === (previous.nlink > 0) &&
-        current.mtimeMs === previous.mtimeMs &&
-        current.size === previous.size &&
-        current.ino === previous.ino
-      ) {
-        return;
-      }
-      if (webContents.isDestroyed()) return;
-      webContents.send('fs:fileChanged', {
-        path: filePath,
-        exists,
-        mtimeMs: exists ? current.mtimeMs : null,
-      });
+    if (record.files.has(filePath)) continue;
+    const dir = path.dirname(filePath);
+    const baseKey = normalizeWatchedBasename(path.basename(filePath));
+    const entry = {
+      dir,
+      baseKey,
+      stat: null,
+      debounceTimer: null,
+      checking: false,
+      recheck: false,
     };
-    record.listeners.set(filePath, listener);
-    watchFile(filePath, { persistent: false, interval: 350 }, listener);
+    record.files.set(filePath, entry);
+    const dirEntry = ensureWatchedDir(record, dir);
+    let bucket = dirEntry.files.get(baseKey);
+    if (!bucket) {
+      bucket = new Set();
+      dirEntry.files.set(baseKey, bucket);
+    }
+    bucket.add(filePath);
+    if (dirEntry.failed) {
+      record.fallbackFiles.add(filePath);
+    }
+    void readWatchedFileStat(filePath).then((initialStat) => {
+      if (record.disposed || record.files.get(filePath) !== entry) return;
+      if (!entry.stat) entry.stat = initialStat;
+    });
   }
 
+  scheduleFallbackPollForRecord(record);
   return true;
 });
 
@@ -8579,7 +8886,18 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
           stdio: [useAcp || useCodexAppServer ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         });
 
+    const MAX_AGENT_STDERR_CHARS = 64 * 1024;
     let stderr = '';
+    const appendStderr = (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      if (!text) return;
+      if (text.length >= MAX_AGENT_STDERR_CHARS) {
+        stderr = text.slice(-MAX_AGENT_STDERR_CHARS);
+      } else {
+        const combined = stderr + text;
+        stderr = combined.length > MAX_AGENT_STDERR_CHARS ? combined.slice(-MAX_AGENT_STDERR_CHARS) : combined;
+      }
+    };
     let stdoutSeen = false;
     let fatalError = null;
     let fatalMeta = null;
@@ -9362,7 +9680,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
           acpDriver?.handleMessage(parsed);
         },
         onStderr: (chunk) => {
-          stderr += chunk;
+          appendStderr(chunk);
         },
         onClose: (exitCode) => {
           activeAgentRuns.delete(runId);
@@ -9418,7 +9736,7 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     });
 
     child.stderr.on('data', (data) => {
-      stderr += data.toString();
+      appendStderr(data.toString());
     });
 
     child.on('error', (error) => {
@@ -9935,22 +10253,114 @@ ipcMain.handle('agent:disposeThread', (_event, threadId) =>
 // newer than the snapshot's (invoke replies and pushed events aren't strictly
 // ordered, so the per-session seq disambiguates).
 
-const terminalSessions = new Map(); // threadId -> { pty, scrollback, seq, exited, exitCode, accessMode, projectPath, claudeSessionId }
+const terminalSessions = new Map(); // threadId -> { pty, scrollbackChunks, scrollbackLength, pendingDataChunks, pendingDataChars, dataFlushTimer, seq, exited, exitCode, ... }
 const terminatingTerminalSessions = new Map(); // threadId -> Set<session>
 // Explicit teardown (model switch/thread deletion) can race an async
-// terminal:ensure before it has installed a session. Epochs let teardown
-// invalidate those pending starts so they cannot spawn an invisible PTY.
+// terminal:ensure before it has installed a session. Monotonic epochs let
+// teardown invalidate pending starts while cleanly deleting map entries on
+// disposal without risking epoch reuse.
 const terminalSessionEpochs = new Map();
+let nextTerminalSessionEpoch = 0;
 const TERMINAL_SCROLLBACK_LIMIT = 400_000; // chars kept for reattach replay
+const TERMINAL_DATA_FLUSH_MS = 16;
+const TERMINAL_DATA_MAX_BUFFERED_CHARS = 64 * 1024;
+const TERMINAL_SESSION_WATCHER_PREFIX_BYTES = 64 * 1024;
+const TERMINAL_SESSION_WATCHER_TTL_MS = 10 * 60 * 1000;
+const TERMINAL_KILL_ESCALATION_MS = 2_000;
+const TERMINAL_EXITED_SCROLLBACK_TTL_MS = 60_000;
+
+const appendTerminalScrollback = (session, data) => {
+  if (!data) return;
+  if (data.length >= TERMINAL_SCROLLBACK_LIMIT) {
+    session.scrollbackChunks = [data.slice(-TERMINAL_SCROLLBACK_LIMIT)];
+    session.scrollbackLength = session.scrollbackChunks[0].length;
+    return;
+  }
+  session.scrollbackChunks.push(data);
+  session.scrollbackLength += data.length;
+  while (session.scrollbackLength > TERMINAL_SCROLLBACK_LIMIT && session.scrollbackChunks.length > 0) {
+    const excess = session.scrollbackLength - TERMINAL_SCROLLBACK_LIMIT;
+    const head = session.scrollbackChunks[0];
+    if (head.length <= excess) {
+      session.scrollbackChunks.shift();
+      session.scrollbackLength -= head.length;
+    } else {
+      session.scrollbackChunks[0] = head.slice(excess);
+      session.scrollbackLength -= excess;
+    }
+  }
+};
+
+const readTerminalScrollback = (session) => {
+  if (session.scrollbackChunks.length === 0) return '';
+  if (session.scrollbackChunks.length === 1) return session.scrollbackChunks[0];
+  const joined = session.scrollbackChunks.join('');
+  session.scrollbackChunks = [joined];
+  session.scrollbackLength = joined.length;
+  return joined;
+};
+
+const clearTerminalScrollback = (session) => {
+  session.scrollbackChunks = [];
+  session.scrollbackLength = 0;
+};
+
+const flushPendingTerminalData = (threadId, session) => {
+  if (session.dataFlushTimer) {
+    clearTimeout(session.dataFlushTimer);
+    session.dataFlushTimer = null;
+  }
+  if (session.pendingDataChunks.length === 0) return;
+  const data =
+    session.pendingDataChunks.length === 1
+      ? session.pendingDataChunks[0]
+      : session.pendingDataChunks.join('');
+  session.pendingDataChunks = [];
+  session.pendingDataChars = 0;
+  if (terminalSessions.get(threadId) !== session) return;
+  session.seq += 1;
+  sendToAllWindows('terminal:data', { threadId, data, seq: session.seq });
+};
+
+const queueTerminalData = (threadId, session, data) => {
+  if (!data) return;
+  session.pendingDataChunks.push(data);
+  session.pendingDataChars += data.length;
+  if (session.pendingDataChars >= TERMINAL_DATA_MAX_BUFFERED_CHARS) {
+    flushPendingTerminalData(threadId, session);
+    return;
+  }
+  if (!session.dataFlushTimer) {
+    session.dataFlushTimer = setTimeout(() => {
+      session.dataFlushTimer = null;
+      flushPendingTerminalData(threadId, session);
+    }, TERMINAL_DATA_FLUSH_MS);
+    session.dataFlushTimer.unref?.();
+  }
+};
 
 const invalidateTerminalSession = (threadId) => {
-  terminalSessionEpochs.set(threadId, (terminalSessionEpochs.get(threadId) ?? 0) + 1);
+  terminalSessionEpochs.delete(threadId);
 };
 
 const disposeTerminalSession = (threadId) => {
   const session = terminalSessions.get(threadId);
   if (!session) return false;
   terminalSessions.delete(threadId);
+  if (terminalSessionEpochs.get(threadId) === session.epoch) {
+    terminalSessionEpochs.delete(threadId);
+  }
+  if (session.dataFlushTimer) {
+    clearTimeout(session.dataFlushTimer);
+    session.dataFlushTimer = null;
+  }
+  session.pendingDataChunks = [];
+  session.pendingDataChars = 0;
+  if (session.exitedScrollbackTimer) {
+    clearTimeout(session.exitedScrollbackTimer);
+    session.exitedScrollbackTimer = null;
+  }
+  clearTerminalScrollback(session);
   if (!session.exited) {
     let terminating = terminatingTerminalSessions.get(threadId);
     if (!terminating) {
@@ -9959,10 +10369,30 @@ const disposeTerminalSession = (threadId) => {
     }
     terminating.add(session);
   }
-  if (session.sessionWatcher) clearInterval(session.sessionWatcher);
+  if (session.sessionWatcher) {
+    clearInterval(session.sessionWatcher);
+    session.sessionWatcher = null;
+  }
   disposeTerminalHookSignals(session);
   try {
-    if (!session.exited) session.pty.kill();
+    if (!session.exited) {
+      session.pty.kill();
+      if (!session.killEscalationTimer) {
+        session.killEscalationTimer = setTimeout(() => {
+          session.killEscalationTimer = null;
+          if (session.exited) return;
+          try {
+            session.pty.kill('SIGKILL');
+          } catch {}
+          if (process.platform !== 'win32' && Number.isInteger(session.pty?.pid) && session.pty.pid > 0) {
+            try {
+              process.kill(session.pty.pid, 'SIGKILL');
+            } catch {}
+          }
+        }, TERMINAL_KILL_ESCALATION_MS);
+        session.killEscalationTimer.unref?.();
+      }
+    }
   } catch {
     // already gone
   }
@@ -10102,19 +10532,41 @@ const trackTerminalPromptInput = (session, rawData) => {
 // late), so a candidate only counts when it contains a prompt this terminal
 // actually submitted. Markers come from both the GUI composer and raw xterm
 // input, avoiding an unsafe "newest transcript wins" guess.
+const readFilePrefixUtf8 = async (filePath, maxBytes) => {
+  let handle = null;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const buffer = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+    return bytesRead > 0 ? buffer.toString('utf-8', 0, bytesRead) : '';
+  } catch {
+    return '';
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+};
+
 const startTerminalSessionWatcher = (threadId, session, projectPath) => {
   const spawnedAt = Date.now();
   const projectDirPromise = claudeProjectDirFor(projectPath);
+  let scanning = false;
+  const stopWatcher = () => {
+    if (session.sessionWatcher) {
+      clearInterval(session.sessionWatcher);
+      session.sessionWatcher = null;
+    }
+  };
   session.sessionWatcher = setInterval(() => {
+    if (scanning) return;
+    if (session.exited || session.claudeSessionId || Date.now() - spawnedAt > TERMINAL_SESSION_WATCHER_TTL_MS) {
+      stopWatcher();
+      return;
+    }
+    // Never guess from the newest project transcript. Multiple Orion and
+    // external Claude processes can write this directory concurrently.
+    if (session.sentPrompts.length === 0) return;
+    scanning = true;
     void (async () => {
-      if (session.exited || session.claudeSessionId) {
-        clearInterval(session.sessionWatcher);
-        session.sessionWatcher = null;
-        return;
-      }
-      // Never guess from the newest project transcript. Multiple Orion and
-      // external Claude processes can write this directory concurrently.
-      if (session.sentPrompts.length === 0) return;
       try {
         const dir = await projectDirPromise;
         const entries = await fs.readdir(dir).catch(() => []);
@@ -10127,21 +10579,28 @@ const startTerminalSessionWatcher = (threadId, session, projectPath) => {
         }
         candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
         for (const candidate of candidates) {
-          const content = await fs
-            .readFile(path.join(dir, `${candidate.id}.jsonl`), 'utf-8')
-            .catch(() => '');
+          if (session.exited || session.claudeSessionId) {
+            stopWatcher();
+            break;
+          }
+          const content = await readFilePrefixUtf8(
+            path.join(dir, `${candidate.id}.jsonl`),
+            TERMINAL_SESSION_WATCHER_PREFIX_BYTES
+          );
           if (!session.sentPrompts.some((marker) => content.includes(marker))) continue;
           session.claudeSessionId = candidate.id;
           sendToAllWindows('terminal:session', { threadId, sessionId: candidate.id });
-          clearInterval(session.sessionWatcher);
-          session.sessionWatcher = null;
+          stopWatcher();
           break;
         }
       } catch {
         // transient fs error; retry next tick
+      } finally {
+        scanning = false;
       }
     })();
   }, 2500);
+  session.sessionWatcher.unref?.();
 };
 
 // The PTY stays alive between turns, so process exit says nothing about turn
@@ -10229,9 +10688,7 @@ const disposeTerminalHookSignals = (session) => {
 };
 
 const disposeAllTerminalSessions = () => {
-  for (const threadId of terminalSessionEpochs.keys()) {
-    invalidateTerminalSession(threadId);
-  }
+  terminalSessionEpochs.clear();
   for (const threadId of [...terminalSessions.keys()]) {
     disposeTerminalSession(threadId);
   }
@@ -10240,6 +10697,8 @@ const disposeAllTerminalSessions = () => {
 // Spawn (or reattach to) the thread's claude TUI. Composer-sent prompts let
 // the watcher discover the CLI's persisted session id for restart/resume.
 ipcMain.handle('terminal:ensure', async (_event, input) => {
+  let hookFiles = null;
+  let hookFilesOwnedBySession = false;
   try {
     if (appShutdownRequested) {
       return { ok: false, error: appShutdownError() };
@@ -10257,7 +10716,7 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
     }
     // A newer ensure supersedes any older pending start for the same thread
     // (for example, when access mode changes while node-pty is still loading).
-    const ensureEpoch = (terminalSessionEpochs.get(threadId) ?? 0) + 1;
+    const ensureEpoch = ++nextTerminalSessionEpoch;
     terminalSessionEpochs.set(threadId, ensureEpoch);
 
     let session = terminalSessions.get(threadId);
@@ -10272,6 +10731,7 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       session = null;
     }
     if (session) {
+      flushPendingTerminalData(threadId, session);
       if (!session.exited) {
         sendToAllWindows('terminal:activity', { threadId, kind: 'started' });
       }
@@ -10279,7 +10739,7 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
         ok: true,
         reattached: true,
         claudeSessionId: session.claudeSessionId,
-        snapshot: session.scrollback,
+        snapshot: readTerminalScrollback(session),
         seq: session.seq,
         ...(session.exited
           ? { exited: true, exitCode: session.exitCode ?? null }
@@ -10341,7 +10801,7 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       }
     }
 
-    const hookFiles = await createTerminalHookFiles(threadId, ensureEpoch).catch((error) => {
+    hookFiles = await createTerminalHookFiles(threadId, ensureEpoch).catch((error) => {
       // Turn-lifecycle signals are an enhancement; a temp-dir failure should
       // not block the terminal itself.
       console.warn('terminal hook settings unavailable', error);
@@ -10370,7 +10830,14 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
     });
     session = {
       pty: ptyProcess,
-      scrollback: '',
+      epoch: ensureEpoch,
+      scrollbackChunks: [],
+      scrollbackLength: 0,
+      pendingDataChunks: [],
+      pendingDataChars: 0,
+      dataFlushTimer: null,
+      killEscalationTimer: null,
+      exitedScrollbackTimer: null,
       seq: 0,
       exited: false,
       exitCode: null,
@@ -10391,6 +10858,7 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       exitPromise,
       resolveExit,
     };
+    hookFilesOwnedBySession = true;
     terminalSessions.set(threadId, session);
     startTerminalSessionWatcher(threadId, session, projectPath);
     if (session.signalPath) startTerminalSignalWatcher(threadId, session);
@@ -10401,11 +10869,22 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       // final callbacks drain. Never let the superseded process write into
       // the replacement terminal's renderer stream.
       if (terminalSessions.get(threadId) !== session) return;
-      session.seq += 1;
-      session.scrollback = (session.scrollback + data).slice(-TERMINAL_SCROLLBACK_LIMIT);
-      sendToAllWindows('terminal:data', { threadId, data, seq: session.seq });
+      appendTerminalScrollback(session, data);
+      queueTerminalData(threadId, session, data);
     });
     ptyProcess.onExit(({ exitCode }) => {
+      if (session.killEscalationTimer) {
+        clearTimeout(session.killEscalationTimer);
+        session.killEscalationTimer = null;
+      }
+      if (terminalSessions.get(threadId) === session) {
+        flushPendingTerminalData(threadId, session);
+      } else if (session.dataFlushTimer) {
+        clearTimeout(session.dataFlushTimer);
+        session.dataFlushTimer = null;
+        session.pendingDataChunks = [];
+        session.pendingDataChars = 0;
+      }
       session.exited = true;
       session.exitCode = exitCode ?? null;
       session.resolveExit?.();
@@ -10417,13 +10896,23 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       // disposeTerminalSession removes the old session before killing it. If
       // another PTY now owns this thread id, its view must not receive the
       // old process's delayed exit event.
-      if (terminalSessions.get(threadId) !== session) return;
+      if (terminalSessions.get(threadId) !== session) {
+        clearTerminalScrollback(session);
+        return;
+      }
       if (session.sessionWatcher) {
         clearInterval(session.sessionWatcher);
         session.sessionWatcher = null;
       }
       // Exit is itself the terminal status signal; hook signals are moot now.
       disposeTerminalHookSignals(session);
+      // Evict exited PTY scrollback after a short grace window so finished
+      // sessions do not retain up to 400KB indefinitely in main-process memory.
+      session.exitedScrollbackTimer = setTimeout(() => {
+        session.exitedScrollbackTimer = null;
+        clearTerminalScrollback(session);
+      }, TERMINAL_EXITED_SCROLLBACK_TTL_MS);
+      session.exitedScrollbackTimer.unref?.();
       sendToAllWindows('terminal:exit', { threadId, exitCode: exitCode ?? null });
     });
 
@@ -10431,12 +10920,17 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       ok: true,
       reattached: false,
       claudeSessionId,
-      snapshot: session.scrollback,
+      snapshot: readTerminalScrollback(session),
       seq: session.seq,
     };
   } catch (error) {
     console.error('terminal:ensure error', error);
     return { ok: false, error: error?.message ?? String(error) };
+  } finally {
+    if (hookFiles && !hookFilesOwnedBySession) {
+      if (hookFiles.signalPath) void fs.unlink(hookFiles.signalPath).catch(() => {});
+      if (hookFiles.settingsPath) void fs.unlink(hookFiles.settingsPath).catch(() => {});
+    }
   }
 });
 

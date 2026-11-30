@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { emitAgentEvent } from './events.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
-import { captureGitChangeSnapshot, summarizeChangedFiles } from './git-utils.js';
+import { captureGitChangeSnapshot, summarizeChangedFilesWithSnapshot } from './git-utils.js';
 import { requestSubagentSpawn, requestSubagentStop } from './mcp-bridge.js';
 import { READ_THREAD_DEFAULT_LIMIT, READ_THREAD_MAX_LIMIT, readThreadForAgent } from './thread-reader.js';
 import {
@@ -1518,12 +1518,18 @@ export const finalizeClaudeTurnInner = async (session, resultMessage, turn) => {
   finishClaudeTurnReasoning(session, turn);
   let changedFiles = [];
   try {
-    changedFiles = await summarizeChangedFiles(session.projectPath, turn.snapshot, {
-      toolWrittenPaths: turn.toolWrittenPaths,
-    });
-    // Refresh the baseline so a later harness-initiated turn attributes the
-    // files that background agents change while the thread sits idle.
-    session.lastTurnEndSnapshot = await captureGitChangeSnapshot(session.projectPath);
+    const { summaries, afterSnapshot } = await summarizeChangedFilesWithSnapshot(
+      session.projectPath,
+      turn.snapshot,
+      {
+        toolWrittenPaths: turn.toolWrittenPaths,
+      }
+    );
+    changedFiles = summaries;
+    // Reuse the post-turn snapshot captured during summarization so a later
+    // harness-initiated turn attributes files changed while the thread sits idle
+    // without rescanning and rehashing the working tree a second time.
+    session.lastTurnEndSnapshot = afterSnapshot;
   } catch {}
   const stats = claudeStatsFromResult(resultMessage);
   // Error results (auth failure, max turns, execution error) must not read

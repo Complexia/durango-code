@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron';
 import { redactSecrets } from './secret-requests.js';
+import { createAgentChunkBatcher } from './chunk-batcher.js';
 
 // Taps on agent turn events, so main-process consumers (remote control) can
 // follow runs without a renderer in the loop. Listener errors never break the
@@ -58,25 +59,47 @@ const notifyAgentEventListeners = (event) => {
 
 const PRE_FLUSH_EVENT_TYPES = new Set(['done', 'error']);
 
-// Secret values the user saved through request_secret (secret-requests.js)
-// are scrubbed here, before any event reaches the renderer (which saves the
-// thread) or remote control.
-export const emitAgentEvent = (webContents, rawEvent) => {
-  const runId = typeof rawEvent?.runId === 'string' ? rawEvent.runId : null;
-  if (runId && PRE_FLUSH_EVENT_TYPES.has(rawEvent?.type) && pendingRunInitialActivities.has(runId)) {
-    flushRunInitialActivities(webContents, runId);
-  }
+const deliverAgentEvent = (webContents, rawEvent) => {
   const event = redactSecrets(rawEvent);
-  if (!webContents.isDestroyed()) {
+  if (webContents && !webContents.isDestroyed()) {
     webContents.send('agent:turnEvent', event);
   }
   notifyAgentEventListeners(event);
-  if (runId && event?.type === 'started' && pendingRunInitialActivities.has(runId)) {
+};
+
+const agentChunkBatcher = createAgentChunkBatcher({
+  deliver: deliverAgentEvent,
+});
+
+export const flushPendingAgentChunks = (runId) => {
+  if (typeof runId === 'string' && runId) {
+    agentChunkBatcher.flushRun(runId);
+  } else {
+    agentChunkBatcher.flushAll();
+  }
+};
+
+// Secret values the user saved through request_secret (secret-requests.js)
+// are scrubbed here, before any event reaches the renderer (which saves the
+// thread) or remote control. Adjacent text chunks (`chunk` / `subagent-chunk`)
+// coalesce on a ~20ms timer and flush immediately before any non-chunk event
+// so event ordering is strictly preserved.
+export const emitAgentEvent = (webContents, rawEvent) => {
+  const runId = typeof rawEvent?.runId === 'string' ? rawEvent.runId : null;
+  if (runId && PRE_FLUSH_EVENT_TYPES.has(rawEvent?.type) && pendingRunInitialActivities.has(runId)) {
+    agentChunkBatcher.flushRun(runId);
+    flushRunInitialActivities(webContents, runId);
+  }
+  agentChunkBatcher.push(webContents, rawEvent);
+  if (runId && rawEvent?.type === 'started' && pendingRunInitialActivities.has(runId)) {
     flushRunInitialActivities(webContents, runId);
   }
 };
 
 export const sendToAllWindows = (channel, rawPayload) => {
+  if (channel === 'agent:turnEvent' && typeof rawPayload?.runId === 'string' && rawPayload.runId) {
+    agentChunkBatcher.flushRun(rawPayload.runId);
+  }
   const payload = channel === 'agent:turnEvent' ? redactSecrets(rawPayload) : rawPayload;
   let delivered = 0;
   for (const window of BrowserWindow.getAllWindows()) {

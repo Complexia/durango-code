@@ -897,10 +897,25 @@ const findIndexedWorkspace = (index, { path: workspacePath, canonicalPath, name,
 };
 
 const REPO_ID_TTL_MS = 60_000;
+const MAX_REPO_ID_CACHE_ENTRIES = 256;
 const repoIdCache = new Map(); // canonical dir -> { repoId: string | null, at: number }
 const repoWebUrlCache = new Map(); // `${origin}\0${repoId}` -> string (base repo web URL without trailing slash)
 const dirSizeCache = new Map(); // canonicalPath -> { mtimeMs: number, bytes: number | null, at: number }
 const inFlightDirSizes = new Map(); // canonicalPath -> Promise<number | null>
+
+const setBoundedRepoIdCache = (cacheKey, repoId) => {
+  const now = Date.now();
+  repoIdCache.delete(cacheKey);
+  repoIdCache.set(cacheKey, { repoId, at: now });
+  if (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+    for (const [key, entry] of repoIdCache) {
+      if (now - entry.at >= REPO_ID_TTL_MS) repoIdCache.delete(key);
+    }
+    while (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+      repoIdCache.delete(repoIdCache.keys().next().value);
+    }
+  }
+};
 const DIR_SIZE_TTL_MS = 30_000;
 const DIR_SIZE_CONCURRENCY = 4;
 let activeDirSizeScans = 0;
@@ -1000,11 +1015,11 @@ const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false
     try {
       const value = await git(cacheKey, ['config', '--get', 'orion.cloudrepoid']);
       if (value) {
-        repoIdCache.set(cacheKey, { repoId: value, at: Date.now() });
+        setBoundedRepoIdCache(cacheKey, value);
         return value;
       }
     } catch {}
-    repoIdCache.set(cacheKey, { repoId: null, at: Date.now() });
+    setBoundedRepoIdCache(cacheKey, null);
   }
   return null;
 };

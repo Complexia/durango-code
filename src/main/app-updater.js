@@ -74,6 +74,7 @@ export const waitForAppUpdateStagedForInstall = (timeoutMs = APP_UPDATE_STAGE_TI
       appUpdateStagedWaiters.delete(waiter);
       resolve(false);
     }, timeoutMs);
+    timer.unref?.();
     appUpdateStagedWaiters.add(waiter);
   });
 };
@@ -378,6 +379,7 @@ export const scheduleAppUpdateRetry = () => {
     // Forced so the retry cannot be deduplicated against the failed check.
     void checkForAppUpdate({ force: true, background: true }).catch(() => {});
   }, delay);
+  appUpdateRetryTimer.unref?.();
 };
 
 // A background check failed. Restore the last visible result — a known
@@ -449,8 +451,10 @@ export const runScheduledAppUpdateCheck = () => {
 export const scheduleAppUpdateChecks = () => {
   if (!app.isPackaged) return;
 
-  setTimeout(runScheduledAppUpdateCheck, 10000);
+  const initialTimer = setTimeout(runScheduledAppUpdateCheck, 10000);
+  initialTimer.unref?.();
 
   if (appUpdateCheckTimer) clearInterval(appUpdateCheckTimer);
   appUpdateCheckTimer = setInterval(runScheduledAppUpdateCheck, 2 * 60 * 60 * 1000);
+  appUpdateCheckTimer.unref?.();
 };

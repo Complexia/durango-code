@@ -674,7 +674,7 @@ exit 0
 
     // Baseline check with missing dirs must not throw and must not fire onChange.
     assert.deepEqual(await watcher.check(), []);
-    watcher.start();
+    await watcher.start();
     assert.ok(watcher.watchedDirCount() >= 1, 'should safely fall back to watching existing ancestor directory');
 
     // Creating a missing directory and writing settings.json should be detected.

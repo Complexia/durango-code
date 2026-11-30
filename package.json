@@ -25,6 +25,7 @@
     "test:app-identity": "node --no-warnings scripts/test-app-identity.mjs",
     "test:cli-from-argv": "node --no-warnings scripts/test-cli-from-argv.mjs",
     "test:dev-servers": "node scripts/test-dev-servers.mjs",
+    "test:main-perf": "node --no-warnings scripts/test-main-perf.mjs",
     "test:usage-stats": "node --no-warnings scripts/test-usage-stats.mjs",
     "test:antigravity-driver": "node scripts/run-electron-test.mjs scripts/test-antigravity-driver.mjs",
     "test:antigravity-session-files": "node --no-warnings scripts/test-antigravity-session-files.mjs",

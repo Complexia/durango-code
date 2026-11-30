@@ -345,12 +345,24 @@ export const signInHint = (signedInBrowser) =>
 // ---- Dispatch ---------------------------------------------------------------------
 
 let manager = null;
+let managerFactory = null;
 let screenshotDirectory = null;
 export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
-  manager = value;
+  if (typeof value === 'function') {
+    manager = null;
+    managerFactory = value;
+  } else {
+    manager = value;
+    managerFactory = null;
+  }
   screenshotDirectory = screenshotsDirectory ?? null;
 };
-export const getBrowserManager = () => manager;
+export const getBrowserManager = () => {
+  if (!manager && managerFactory) {
+    manager = managerFactory();
+  }
+  return manager;
+};
 
 const fail = (text) => ({ ok: false, text });
 
@@ -433,7 +445,7 @@ const runBrowserToolUnscrubbed = async (
   { threadId, agentId = null, projectPath = null, accessMode = 'full-access', signedInBrowser = null } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
-  if (!manager) return fail('The built-in browser is not available in this Durango Code window.');
+  if (!getBrowserManager()) return fail('The built-in browser is not available in this Durango Code window.');
   if (!threadId) return fail('This agent run has no Durango Code thread, so it cannot use the built-in browser.');
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   const caller = { threadId, agentId: agentId || null, projectPath, accessMode };

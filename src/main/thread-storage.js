@@ -260,6 +260,17 @@ const shardKeyOf = (id) => {
 // Each manifest's shards: key → { hash, entries }, for the next write to
 // reuse unchanged shards.
 const manifestShards = new WeakMap();
+// Each manifest's O(1) id → entry lookup index.
+const manifestEntryIndex = new WeakMap();
+const entriesById = (manifest) => {
+  if (!manifest) return new Map();
+  let index = manifestEntryIndex.get(manifest);
+  if (!index) {
+    index = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+    manifestEntryIndex.set(manifest, index);
+  }
+  return index;
+};
 // Parsed shard files by hash (they never change), for the shards still in use.
 let shardCache = new Map();
 
@@ -279,6 +290,7 @@ const assembleManifest = (root, shardsByKey) => {
   });
   const manifest = validateEntries({ version: MANIFEST_VERSION, revision: root.revision ?? 0, entries });
   manifestShards.set(manifest, shardsByKey);
+  manifestEntryIndex.set(manifest, byId);
   shardCache = new Map([...shardsByKey.values()].map((shard) => [shard.hash, shard.entries]));
   return manifest;
 };
@@ -408,6 +420,11 @@ const assembleRootRawSync = (raw, directory) => {
 };
 
 // The previous root, assembled (the sweep keeps what it names).
+const readPreviousManifest = async (directory) => {
+  const manifest = await assembleRootRaw(await fs.readFile(previousManifestPath(directory), 'utf8'), directory);
+  if (manifest.version !== MANIFEST_VERSION) throw new Error('Invalid previous Orion threads manifest.');
+  return manifest;
+};
 const readPreviousManifestSync = (directory) => {
   const manifest = assembleRootRawSync(readFileSync(previousManifestPath(directory), 'utf8'), directory);
   if (manifest.version !== MANIFEST_VERSION) throw new Error('Invalid previous Orion threads manifest.');
@@ -721,26 +738,44 @@ const writeManifestSync = (
 // Writing one thread's files. The caller commits the returned entry to the
 // manifest; nothing before that changes what readers see.
 
-// Version files are named by their content hash and always written whole
-// (atomically), so writing one again also repairs a damaged copy.
-const writeVersionFile = (filePath, raw, suffix) => writeAtomic(filePath, raw, suffix);
-const writeVersionFileSync = (filePath, raw, suffix) => writeAtomicSync(filePath, raw, suffix);
+// Version files whose on-disk bytes were observed to be corrupt/missing while
+// referenced by the active manifest; a subsequent save with the same hash
+// rewrites and repairs them instead of skipping.
+const damagedVersionFiles = new Set();
+
+// Version files are named by their content hash and written atomically.
+const writeVersionFile = async (filePath, raw, suffix) => {
+  await writeAtomic(filePath, raw, suffix);
+  damagedVersionFiles.delete(path.basename(filePath));
+};
+const writeVersionFileSync = (filePath, raw, suffix) => {
+  writeAtomicSync(filePath, raw, suffix);
+  damagedVersionFiles.delete(path.basename(filePath));
+};
 
 // The files of a whole thread (shell and transcript), and its entry.
-const splitThread = (thread, directory) => {
+// When `previous` is provided, skip rewriting a version file whose content
+// hash already matches the committed version (unless it was flagged damaged).
+const splitThread = (thread, directory, previous = null) => {
   const shell = threadShellOf(thread);
   const transcript = transcriptOfThread(thread);
   const shellFile = serializedShell(shell);
   const transcriptFile = serializedTranscript(transcript);
+  const shellName = shellFileName(shell.id, shellFile.hash);
+  const transcriptName = transcriptFileName(shell.id, transcriptFile.hash);
+  const files = [];
+  if (!previous || previous.shellHash !== shellFile.hash || damagedVersionFiles.has(shellName)) {
+    files.push({ path: inDirectory(shellName, directory), raw: shellFile.raw, suffix: 'shell.tmp' });
+  }
+  if (!previous || previous.transcriptHash !== transcriptFile.hash || damagedVersionFiles.has(transcriptName)) {
+    files.push({
+      path: inDirectory(transcriptName, directory),
+      raw: transcriptFile.raw,
+      suffix: 'transcript.tmp',
+    });
+  }
   return {
-    files: [
-      { path: inDirectory(shellFileName(shell.id, shellFile.hash), directory), raw: shellFile.raw, suffix: 'shell.tmp' },
-      {
-        path: inDirectory(transcriptFileName(shell.id, transcriptFile.hash), directory),
-        raw: transcriptFile.raw,
-        suffix: 'transcript.tmp',
-      },
-    ],
+    files,
     transcript,
     entry: entryFor({
       shell,
@@ -765,9 +800,11 @@ const shellOnlyEntry = (shell, previous, storedShell, directory) => {
     }
   }
   const shellFile = serializedShell(next);
-  const files = [
-    { path: inDirectory(shellFileName(next.id, shellFile.hash), directory), raw: shellFile.raw, suffix: 'shell.tmp' },
-  ];
+  const shellName = shellFileName(next.id, shellFile.hash);
+  const files = [];
+  if (!previous || previous.shellHash !== shellFile.hash || damagedVersionFiles.has(shellName)) {
+    files.push({ path: inDirectory(shellName, directory), raw: shellFile.raw, suffix: 'shell.tmp' });
+  }
   if (!previous) {
     // Never stored: it starts with an empty transcript.
     const transcriptFile = serializedTranscript({ messages: [] });
@@ -820,27 +857,43 @@ const unreadableError = (entry) =>
 
 const readShellFileOf = async (entry) => {
   if (!entry.shellHash) throw unreadableError(entry);
-  return checkedRaw(entry.shellHash, entry.id, await fs.readFile(inDirectory(shellFileName(entry.id, entry.shellHash)), 'utf8'));
+  const name = shellFileName(entry.id, entry.shellHash);
+  try {
+    return checkedRaw(entry.shellHash, entry.id, await fs.readFile(inDirectory(name), 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') damagedVersionFiles.add(name);
+    throw error;
+  }
 };
 const readTranscriptFileOf = async (entry) => {
   if (!entry.transcriptHash) throw unreadableError(entry);
-  return checkedRaw(
-    entry.transcriptHash,
-    entry.id,
-    await fs.readFile(inDirectory(transcriptFileName(entry.id, entry.transcriptHash)), 'utf8')
-  );
+  const name = transcriptFileName(entry.id, entry.transcriptHash);
+  try {
+    return checkedRaw(entry.transcriptHash, entry.id, await fs.readFile(inDirectory(name), 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') damagedVersionFiles.add(name);
+    throw error;
+  }
 };
 const readShellFileOfSync = (entry) => {
   if (!entry.shellHash) throw unreadableError(entry);
-  return checkedRaw(entry.shellHash, entry.id, readFileSync(inDirectory(shellFileName(entry.id, entry.shellHash)), 'utf8'));
+  const name = shellFileName(entry.id, entry.shellHash);
+  try {
+    return checkedRaw(entry.shellHash, entry.id, readFileSync(inDirectory(name), 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') damagedVersionFiles.add(name);
+    throw error;
+  }
 };
 const readTranscriptFileOfSync = (entry) => {
   if (!entry.transcriptHash) throw unreadableError(entry);
-  return checkedRaw(
-    entry.transcriptHash,
-    entry.id,
-    readFileSync(inDirectory(transcriptFileName(entry.id, entry.transcriptHash)), 'utf8')
-  );
+  const name = transcriptFileName(entry.id, entry.transcriptHash);
+  try {
+    return checkedRaw(entry.transcriptHash, entry.id, readFileSync(inDirectory(name), 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') damagedVersionFiles.add(name);
+    throw error;
+  }
 };
 
 // A thread still at the version the migration wrote has its version 2 file
@@ -892,7 +945,7 @@ const isDamage = async (entry, error) => {
   if (error?.unreadable) return false;
   if (error?.code !== 'ENOENT') return true;
   const current = await ensureManifest().catch(() => null);
-  return current?.entries.find((candidate) => candidate.id === entry.id)?.hash === entry.hash;
+  return entriesById(current).get(entry.id)?.hash === entry.hash;
 };
 const recovering = (readFile, part) => async (entry) => {
   try {
@@ -928,7 +981,7 @@ const withCurrentEntry = async (entry, read) => {
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
     const current = await ensureManifest();
-    const replacement = current?.entries.find((candidate) => candidate.id === entry.id);
+    const replacement = entriesById(current).get(entry.id);
     if (!replacement || replacement.hash === entry.hash) throw error;
     return read(replacement);
   }
@@ -1201,13 +1254,16 @@ const migrateLegacySync = () => {
   }
 };
 
-// Once per process, before anything is written: remove files no manifest
-// entry names — version 2 thread files and their search files after the
+// Once per process, deferred off the startup hot path: remove files no
+// manifest entry names — version 2 thread files and their search files after
 // migration, files an interrupted migration or save left behind, versions
-// whose cleanup didn't run. Synchronous, so no save can commit in between
-// and have its fresh files taken for leftovers. Temporary files of writes in
-// flight are left alone.
+// whose cleanup didn't run. Runs asynchronously with `fs.promises` inside
+// `serialized()` so it never blocks startup and never races a patch write.
+// Temporary files of writes in flight are left alone.
 let swept = false;
+let sweepScheduled = false;
+let sweepTimer = null;
+const UNREFERENCED_SWEEP_DELAY_MS = 15_000;
 const THREAD_FILE =
   /^(?:[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:shell\.json|transcript\.json|search|json|json\.search)|manifest\.[0-9a-f]{2}\.[0-9a-f]{64}\.json)$/;
 // Files this young may belong to a save that has written them but not yet
@@ -1220,39 +1276,36 @@ const LEGACY_THREAD_FILE = /^[A-Za-z0-9_-]+\.[0-9a-f]{64}\.(?:json|json\.search)
 const TEMP_FILE = /\.\d+\.(?:[0-9a-f]+\.)?[a-z.-]*tmp$/;
 // The files a manifest names, for the sweep: the current one's and the
 // previous root's (still the fallback).
-const keptFiles = (manifest) => {
+const keptFilesAsync = async (manifest, directory) => {
   const keep = new Set([MANIFEST_FILE, PREVIOUS_MANIFEST_FILE, ...liveFiles(manifest)]);
   try {
-    for (const name of liveFiles(readPreviousManifestSync(getThreadsDirectoryPath()))) keep.add(name);
+    for (const name of liveFiles(await readPreviousManifest(directory))) keep.add(name);
   } catch {}
   return keep;
 };
 
 const LEGACY_SEARCH_FILE = /^[A-Za-z0-9_-]+\.[0-9a-f]{64}\.json\.search$/;
 
-const sweepUnreferencedFiles = (readManifest) => {
-  if (swept || readManifest.version !== MANIFEST_VERSION) return;
-  swept = true;
-  // The manifest passed in may predate a save that committed since it was
-  // read: decide against the one committed now.
-  let manifest = readManifest;
+const runUnreferencedSweepAsync = async () => {
+  if (swept) return;
+  let manifest;
   try {
-    const current = readManifestFileSync();
-    if (current?.version !== MANIFEST_VERSION) return;
-    manifest = current;
+    manifest = await readManifestFile();
   } catch {
     return;
   }
+  if (!manifest || manifest.version !== MANIFEST_VERSION) return;
+  swept = true;
   const directory = getThreadsDirectoryPath();
   const sweepStartedAt = Date.now();
-  const keep = keptFiles(manifest);
+  const keep = await keptFilesAsync(manifest, directory);
   // Damaged roots kept for recovery by hand (for a week): every file of the
   // threads one names is kept with it; one that can't be read keeps all.
   const protectedIds = new Set();
   let protectAll = false;
   let names;
   try {
-    names = readdirSync(directory);
+    names = await fs.readdir(directory);
   } catch {
     return;
   }
@@ -1260,11 +1313,11 @@ const sweepUnreferencedFiles = (readManifest) => {
     const damaged = DAMAGED_MANIFEST_FILE.exec(name);
     if (!damaged) continue;
     if (sweepStartedAt - Number(damaged[1]) > DAMAGED_KEEP_MS) {
-      rmSync(path.join(directory, name), { force: true });
+      await fs.rm(path.join(directory, name), { force: true }).catch(() => {});
       continue;
     }
     try {
-      const order = JSON.parse(readFileSync(path.join(directory, name), 'utf8'))?.order;
+      const order = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'))?.order;
       if (!Array.isArray(order)) throw new Error('No order.');
       for (const id of order) if (typeof id === 'string') protectedIds.add(encodeId(id));
     } catch {
@@ -1289,11 +1342,33 @@ const sweepUnreferencedFiles = (readManifest) => {
     try {
       const filePath = path.join(directory, name);
       // Files this young may belong to a write still in flight.
-      if (!LEGACY_SEARCH_FILE.test(name) && sweepStartedAt - statSync(filePath).mtimeMs < SWEEP_MIN_AGE_MS) continue;
-      rmSync(filePath, { force: true });
+      if (!LEGACY_SEARCH_FILE.test(name) && sweepStartedAt - (await fs.stat(filePath)).mtimeMs < SWEEP_MIN_AGE_MS) {
+        continue;
+      }
+      await fs.unlink(filePath).catch(() => {});
     } catch {}
   }
   if (legacyThreadFiles > 0 && !migratedThisLaunch) scheduleLegacyRetirement();
+};
+
+const scheduleUnreferencedSweep = (readManifest) => {
+  if (swept || sweepScheduled || readManifest?.version !== MANIFEST_VERSION) return;
+  sweepScheduled = true;
+  sweepTimer = setTimeout(() => {
+    sweepTimer = null;
+    void serialized(() => runUnreferencedSweepAsync());
+  }, UNREFERENCED_SWEEP_DELAY_MS);
+  sweepTimer.unref?.();
+};
+
+/** Runs the deferred unreferenced-file sweep immediately (for tests / explicit cleanup). */
+export const sweepUnreferencedFilesNow = () => {
+  if (sweepTimer) {
+    clearTimeout(sweepTimer);
+    sweepTimer = null;
+  }
+  sweepScheduled = true;
+  return serialized(() => runUnreferencedSweepAsync());
 };
 
 // ---------------------------------------------------------------------------
@@ -1341,7 +1416,7 @@ export const retireLegacyThreadFiles = async () => {
   let retired = 0;
   await mapConcurrent(names, LEGACY_RETIRE_CONCURRENCY, async (name) => {
     const { id, hash } = legacyFileParts(name);
-    const current = (await ensureManifest())?.entries.find((entry) => entry.id === id);
+    const current = entriesById(await ensureManifest()).get(id);
     if (current?.unreadableFile === name) return;
     if (previousPointers.has(name) && current?.legacyHash !== hash) return;
     // The current entry still takes its transcript (and, until its first
@@ -1410,7 +1485,7 @@ const ensureManifest = async ({ create = false } = {}) => {
   }
   if (manifest?.version === LEGACY_MANIFEST_VERSION) manifest = await migrateFromV2(manifest);
   if (manifest) {
-    sweepUnreferencedFiles(manifest);
+    scheduleUnreferencedSweep(manifest);
     return manifest;
   }
   // A threads directory without its commit-point manifest is an interrupted
@@ -1431,7 +1506,7 @@ const ensureManifest = async ({ create = false } = {}) => {
     }
     if (manifest) {
       if (manifest.version === LEGACY_MANIFEST_VERSION) manifest = await migrateFromV2(manifest);
-      sweepUnreferencedFiles(manifest);
+      scheduleUnreferencedSweep(manifest);
       return manifest;
     }
     if (existsSync(getThreadsFilePath()) && removeEmptyDisposableThreadsDirSync(directory)) {
@@ -1460,7 +1535,7 @@ const ensureManifestSync = ({ create = false } = {}) => {
   }
   if (manifest?.version === LEGACY_MANIFEST_VERSION) manifest = migrateFromV2Sync(manifest);
   if (manifest) {
-    sweepUnreferencedFiles(manifest);
+    scheduleUnreferencedSweep(manifest);
     return manifest;
   }
   const directory = getThreadsDirectoryPath();
@@ -1468,7 +1543,7 @@ const ensureManifestSync = ({ create = false } = {}) => {
     if (initializingStorage) return create ? emptyManifest() : null;
     if (hasRecoverableManifestState(directory)) {
       manifest = recoverManifestSync(directory, new Error('manifest.json is missing'));
-      sweepUnreferencedFiles(manifest);
+      scheduleUnreferencedSweep(manifest);
       return manifest;
     }
     if (existsSync(getThreadsFilePath()) && removeEmptyDisposableThreadsDirSync(directory)) {
@@ -1522,7 +1597,7 @@ const normalizePatch = (patch) => {
 };
 
 const nextManifest = (manifest, normalized, metadata) => {
-  const byId = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+  const byId = new Map(entriesById(manifest));
   for (const id of normalized.deletes) byId.delete(id);
   for (const entry of metadata) byId.set(entry.id, entry);
   const ordered = [];
@@ -1537,7 +1612,9 @@ const nextManifest = (manifest, normalized, metadata) => {
   for (const [id, entry] of byId) {
     if (!included.has(id)) ordered.push(entry);
   }
-  return { version: MANIFEST_VERSION, revision: (manifest.revision ?? 0) + 1, entries: ordered };
+  const updated = { version: MANIFEST_VERSION, revision: (manifest.revision ?? 0) + 1, entries: ordered };
+  manifestEntryIndex.set(updated, byId);
+  return updated;
 };
 
 // The files a manifest entry names.
@@ -1560,30 +1637,102 @@ const serialized = (task) => {
   return run;
 };
 
-// Files of versions the new manifest no longer names, removed a moment later
-// (a reader may still be on the previous manifest; it retries on ENOENT).
-// Checked against the newest manifest and removed in one synchronous step.
+// Full-corpus file set (used only by the one-time background sweep).
 const liveFiles = (manifest) => new Set([...manifest.entries.flatMap(entryFiles), ...manifestFileNames(manifest)]);
+
+// Incremental diff of files retired when `previous` is replaced by `updated`
+// for the given `touchedIds`: O(|touchedIds| + MANIFEST_SHARDS) instead of
+// scanning every thread in the manifest.
+const computeRetiredCandidates = (previous, updated, touchedIds) => {
+  const candidates = [];
+  const prevIndex = entriesById(previous);
+  const nextIndex = entriesById(updated);
+  for (const id of touchedIds) {
+    const oldEntry = prevIndex.get(id);
+    if (!oldEntry) continue;
+    const newEntry = nextIndex.get(id);
+    if (oldEntry.shellHash && oldEntry.shellHash !== newEntry?.shellHash) {
+      candidates.push({
+        kind: 'shell',
+        id,
+        hash: oldEntry.shellHash,
+        name: shellFileName(id, oldEntry.shellHash),
+      });
+    }
+    if (oldEntry.transcriptHash && oldEntry.transcriptHash !== newEntry?.transcriptHash) {
+      candidates.push({
+        kind: 'transcript',
+        id,
+        hash: oldEntry.transcriptHash,
+        name: transcriptFileName(id, oldEntry.transcriptHash),
+      });
+      candidates.push({
+        kind: 'transcript',
+        id,
+        hash: oldEntry.transcriptHash,
+        name: searchFileName(id, oldEntry.transcriptHash),
+      });
+    }
+    if (oldEntry.unreadableFile && oldEntry.unreadableFile !== newEntry?.unreadableFile) {
+      candidates.push({
+        kind: 'unreadable',
+        id,
+        file: oldEntry.unreadableFile,
+        name: oldEntry.unreadableFile,
+      });
+    }
+  }
+  const prevShards = manifestShards.get(previous);
+  const nextShards = manifestShards.get(updated);
+  if (prevShards) {
+    for (const [key, oldShard] of prevShards) {
+      if (nextShards?.get(key)?.hash !== oldShard.hash) {
+        candidates.push({
+          kind: 'shard',
+          key,
+          hash: oldShard.hash,
+          name: shardFileName(key, oldShard.hash),
+        });
+      }
+    }
+  }
+  return candidates;
+};
+
+const isCandidateLiveIn = (candidate, manifest) => {
+  if (!manifest) return false;
+  if (candidate.kind === 'shard') {
+    return manifestShards.get(manifest)?.get(candidate.key)?.hash === candidate.hash;
+  }
+  const entry = entriesById(manifest).get(candidate.id);
+  if (!entry) return false;
+  if (candidate.kind === 'shell') return entry.shellHash === candidate.hash;
+  if (candidate.kind === 'transcript') return entry.transcriptHash === candidate.hash;
+  if (candidate.kind === 'unreadable') return entry.unreadableFile === candidate.file;
+  return false;
+};
+
 // The manifest each commit replaced: the previous root names it, so its
-// files stay until the commit after next.
-let retainedPrevious = null;
-const scheduleVersionCleanup = (previous, updated) => {
+// retired files stay until the commit after next.
+let retainedPrevious = null; // { manifest, candidates }
+const scheduleVersionCleanup = (previous, updated, touchedIds) => {
   const older = retainedPrevious;
-  retainedPrevious = previous;
-  if (!older) return;
-  const live = new Set([...liveFiles(previous), ...liveFiles(updated)]);
-  const retired = [...liveFiles(older)].filter((name) => !live.has(name));
+  const nextCandidates = computeRetiredCandidates(previous, updated, touchedIds);
+  retainedPrevious = { manifest: previous, candidates: nextCandidates };
+  if (!older || older.candidates.length === 0) return;
+  const retired = older.candidates.filter(
+    (candidate) => !isCandidateLiveIn(candidate, previous) && !isCandidateLiveIn(candidate, updated)
+  );
   if (retired.length === 0) return;
   const timer = setTimeout(() => {
-    void serialized(() => {
+    void serialized(async () => {
       try {
-        const latest = ensureManifestSync();
-        const stillLive = new Set([
-          ...(latest ? liveFiles(latest) : []),
-          ...(retainedPrevious ? liveFiles(retainedPrevious) : []),
-        ]);
-        for (const name of retired) {
-          if (!stillLive.has(name)) rmSync(inDirectory(name), { force: true });
+        const latest = await ensureManifest();
+        const prevManifest = retainedPrevious?.manifest ?? null;
+        for (const candidate of retired) {
+          if (!isCandidateLiveIn(candidate, latest) && !isCandidateLiveIn(candidate, prevManifest)) {
+            await fs.unlink(inDirectory(candidate.name)).catch(() => {});
+          }
         }
       } catch {}
     });
@@ -1619,11 +1768,17 @@ const keepRootAsPrevious = () => {
     } catch {}
   }
 };
-const commitManifestSync = (updated, previous) => {
+const touchedIdsOf = (normalized) => {
+  const ids = new Set(normalized.deletes);
+  for (const thread of normalized.upserts) ids.add(thread.id);
+  for (const shell of normalized.shells) ids.add(shell.id);
+  return ids;
+};
+const commitManifestSync = (updated, previous, touchedIds) => {
   if (manifestShards.get(previous) && previous.version === MANIFEST_VERSION) keepRootAsPrevious();
   writeManifestSync(updated, previous);
   initializingStorage = false;
-  scheduleVersionCleanup(previous, updated);
+  scheduleVersionCleanup(previous, updated, touchedIds);
 };
 
 // Whether `manifest` is still the committed one (a synchronous save — quit,
@@ -1639,9 +1794,9 @@ const isCommittedManifest = (manifest) => {
 
 // The files and entry for each thread in a patch, one thread at a time.
 async function* patchWrites(normalized, manifest) {
-  const byId = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+  const byId = entriesById(manifest);
   const directory = getThreadsDirectoryPath();
-  for (const thread of normalized.upserts) yield splitThread(thread, directory);
+  for (const thread of normalized.upserts) yield splitThread(thread, directory, byId.get(thread.id) ?? null);
   for (const shell of normalized.shells) {
     const previous = byId.get(shell.id);
     let storedShell = null;
@@ -1657,9 +1812,9 @@ async function* patchWrites(normalized, manifest) {
 }
 
 function* patchWritesSync(normalized, manifest) {
-  const byId = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+  const byId = entriesById(manifest);
   const directory = getThreadsDirectoryPath();
-  for (const thread of normalized.upserts) yield splitThread(thread, directory);
+  for (const thread of normalized.upserts) yield splitThread(thread, directory, byId.get(thread.id) ?? null);
   for (const shell of normalized.shells) {
     const previous = byId.get(shell.id);
     let storedShell = null;
@@ -1685,9 +1840,9 @@ const REBASE_ATTEMPTS = 5;
 // (the newer commit already carries in-flight threads). The rest applies.
 // The order goes too: the newer commit's order is the newer one.
 const rebasePatch = (normalized, base, current) => {
-  const baseIds = new Map(base.entries.map((entry) => [entry.id, entry.hash]));
-  const currentIds = new Map(current.entries.map((entry) => [entry.id, entry.hash]));
-  const unchanged = (id) => (baseIds.get(id) ?? null) === (currentIds.get(id) ?? null);
+  const baseIndex = entriesById(base);
+  const currentIndex = entriesById(current);
+  const unchanged = (id) => (baseIndex.get(id)?.hash ?? null) === (currentIndex.get(id)?.hash ?? null);
   return {
     upserts: normalized.upserts.filter((thread) => unchanged(thread.id)),
     shells: normalized.shells.filter((shell) => unchanged(shell.id)),
@@ -1715,7 +1870,7 @@ const writeThreadsPatchNow = async (patch) => {
       continue;
     }
     const updated = nextManifest(manifest, normalized, metadata);
-    commitManifestSync(updated, manifest);
+    commitManifestSync(updated, manifest, touchedIdsOf(normalized));
     return updated;
   }
 };
@@ -1729,7 +1884,7 @@ export const writeThreadsPatchSync = (patch) => {
     metadata.push(write.entry);
   }
   const updated = nextManifest(manifest, normalized, metadata);
-  commitManifestSync(updated, manifest);
+  commitManifestSync(updated, manifest, touchedIdsOf(normalized));
   return updated;
 };
 
@@ -1740,7 +1895,7 @@ export const readThreadsIndex = async () => (await ensureManifest()) ?? emptyMan
 
 export const readThreadById = async (id) => {
   const manifest = await ensureManifest();
-  const entry = manifest?.entries.find((candidate) => candidate.id === id);
+  const entry = entriesById(manifest).get(id);
   if (!entry) return null;
   return readEntry(entry);
 };
@@ -1750,7 +1905,7 @@ export const readThreadById = async (id) => {
 // transcript load. Null when the thread isn't stored.
 export const readThreadRawSync = (id) => {
   const manifest = ensureManifestSync();
-  const entry = manifest?.entries.find((candidate) => candidate.id === id);
+  const entry = entriesById(manifest).get(id);
   if (!entry) return null;
   return joinThreadRaw(readShellRawOfSync(entry), readTranscriptRawOfSync(entry));
 };
@@ -1769,7 +1924,7 @@ export const syncVersionOf = (entry) => entry.syncHash ?? entry.hash;
 export const readThreadsForSync = async (ids) => {
   const manifest = await ensureManifest();
   if (!manifest) return [];
-  const available = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+  const available = entriesById(manifest);
   const results = [];
   for (const id of ids) {
     let entry = available.get(id);
@@ -1780,7 +1935,7 @@ export const readThreadsForSync = async (ids) => {
         raw = await readThreadRawOf(entry);
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error;
-        const current = (await ensureManifest())?.entries.find((candidate) => candidate.id === id);
+        const current = entriesById(await ensureManifest()).get(id);
         if (!current || current.hash === entry.hash) throw error;
         entry = current;
         raw = await readThreadRawOf(entry);
@@ -1796,7 +1951,7 @@ export const readThreadsForSync = async (ids) => {
 export const readThreadsByIds = async (ids) => {
   const manifest = await ensureManifest();
   if (!manifest) return [];
-  const available = new Map(manifest.entries.map((entry) => [entry.id, entry]));
+  const available = entriesById(manifest);
   const threads = [];
   for (const id of ids) {
     const entry = available.get(id);
@@ -1851,7 +2006,7 @@ export const readThreadsBatch = async ({ ids = [], maxBytes = MAX_BATCH_BYTES } 
   const budget =
     Math.min(Math.max(requestedBytes, PAGE_ENVELOPE_BYTES * 2), MAX_BATCH_BYTES) - PAGE_ENVELOPE_BYTES;
   const manifest = await ensureManifest();
-  const byId = new Map((manifest?.entries ?? []).map((entry) => [entry.id, entry]));
+  const byId = entriesById(manifest);
   const wanted = [];
   const positions = [];
   ids.forEach((id, index) => {
@@ -2022,7 +2177,7 @@ export const searchThreadBodies = async ({ tokens = [] } = {}) => {
 /** The excerpt each listed thread shows in search results (transcriptExcerpt), by id. */
 export const searchThreadExcerpts = async ({ items = [] } = {}) => {
   const manifest = await ensureManifest();
-  const byId = new Map((manifest?.entries ?? []).map((entry) => [entry.id, entry]));
+  const byId = entriesById(manifest);
   const list = (Array.isArray(items) ? items : []).slice(0, MAX_EXCERPT_ITEMS);
   const excerpts = {};
   await mapConcurrent(list, READ_CONCURRENCY, async (item) => {
@@ -2050,6 +2205,14 @@ export const clearThreadsStorage = async () => {
   initializingStorage = false;
   manifestCache = null;
   shardCache = new Map();
+  retainedPrevious = null;
+  damagedVersionFiles.clear();
+  if (sweepTimer) {
+    clearTimeout(sweepTimer);
+    sweepTimer = null;
+  }
+  sweepScheduled = false;
+  swept = false;
   clearSearchTexts();
   await Promise.all([
     fs.rm(getThreadsDirectoryPath(), { recursive: true, force: true }),
@@ -2064,8 +2227,12 @@ export const resetThreadStorageStateForTests = () => {
   migratedThisLaunch = false;
   reportedDamage = false;
   retainedPrevious = null;
+  damagedVersionFiles.clear();
   if (legacyRetirement) clearTimeout(legacyRetirement);
   legacyRetirement = null;
+  if (sweepTimer) clearTimeout(sweepTimer);
+  sweepTimer = null;
+  sweepScheduled = false;
   manifestCache = null;
   shardCache = new Map();
   swept = false;

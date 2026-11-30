@@ -63,33 +63,100 @@ export const readGitStatusEntries = async (gitRoot) => {
   return parseGitStatusOutput(stdout, gitRoot);
 };
 
-export const getFileSignature = async (filePath) => {
+export const GIT_FILE_READ_CONCURRENCY = 16;
+export const GIT_MAX_HASH_FILE_BYTES = 2 * 1024 * 1024;
+const GIT_BINARY_SNIFF_BYTES = 8192;
+const GIT_KNOWN_BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.icns', '.bmp', '.heic', '.heif', '.avif', '.tiff', '.tif',
+  '.mp4', '.mov', '.avi', '.mkv', '.webm', '.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac',
+  '.pdf', '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar', '.zst', '.dmg', '.pkg', '.deb', '.rpm', '.AppImage',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.wasm', '.node', '.exe', '.dll', '.so', '.dylib', '.o', '.a', '.pyc', '.class', '.jar',
+  '.sqlite', '.sqlite3', '.db', '.db-wal', '.db-shm', '.bin', '.dat', '.pak', '.asar',
+]);
+
+const isKnownBinaryPath = (filePath) =>
+  GIT_KNOWN_BINARY_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+
+const isBinaryBuffer = (buffer) => {
+  const limit = Math.min(buffer.length, GIT_BINARY_SNIFF_BYTES);
+  return buffer.subarray(0, limit).includes(0);
+};
+
+const countLinesInBuffer = (buffer) => {
+  if (buffer.length === 0) return 0;
+  let lines = 0;
+  for (let i = 0; i < buffer.length; i += 1) {
+    const byte = buffer[i];
+    if (byte === 0x0a) {
+      lines += 1;
+    } else if (byte === 0x0d) {
+      lines += 1;
+      if (i + 1 < buffer.length && buffer[i + 1] === 0x0a) i += 1;
+    }
+  }
+  const last = buffer[buffer.length - 1];
+  return last === 0x0a || last === 0x0d ? lines : lines + 1;
+};
+
+const mapConcurrent = async (items, limit, worker) => {
+  const results = new Array(items.length);
+  let next = 0;
+  const runWorker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  return results;
+};
+
+const inspectFileForSnapshot = async (
+  filePath,
+  { needLineCount = false, maxHashBytes = GIT_MAX_HASH_FILE_BYTES } = {}
+) => {
   try {
     const stat = await fs.stat(filePath);
     if (stat.isDirectory()) {
-      return `dir:${stat.mtimeMs}`;
+      return { signature: `dir:${stat.mtimeMs}`, lineCount: 0 };
+    }
+    if (stat.size > maxHashBytes || isKnownBinaryPath(filePath)) {
+      return { signature: `stat:${stat.size}:${stat.mtimeMs}`, lineCount: 0 };
     }
 
     const content = await fs.readFile(filePath);
+    if (isBinaryBuffer(content)) {
+      return { signature: `stat:${stat.size}:${stat.mtimeMs}`, lineCount: 0 };
+    }
     const hash = crypto.createHash('sha1').update(content).digest('hex');
-    return `file:${stat.size}:${hash}`;
+    return {
+      signature: `file:${stat.size}:${hash}`,
+      lineCount: needLineCount ? countLinesInBuffer(content) : null,
+    };
   } catch (error) {
-    if (error?.code === 'ENOENT') return 'missing';
-    return 'unknown';
+    if (error?.code === 'ENOENT') return { signature: 'missing', lineCount: 0 };
+    return { signature: 'unknown', lineCount: 0 };
   }
 };
 
-export const captureGitChangeSnapshot = async (dirPath) => {
+export const getFileSignature = async (filePath, { maxHashBytes = GIT_MAX_HASH_FILE_BYTES } = {}) =>
+  (await inspectFileForSnapshot(filePath, { maxHashBytes })).signature;
+
+export const captureGitChangeSnapshot = async (
+  dirPath,
+  { maxHashBytes = GIT_MAX_HASH_FILE_BYTES, concurrency = GIT_FILE_READ_CONCURRENCY } = {}
+) => {
   try {
     const gitRoot = await getGitRoot(dirPath);
     const entries = await readGitStatusEntries(gitRoot);
     const signatures = new Map();
 
-    await Promise.all(
-      entries.map(async (entry) => {
-        signatures.set(entry.relativePath, await getFileSignature(entry.fullPath));
-      })
-    );
+    await mapConcurrent(entries, concurrency, async (entry) => {
+      const { signature } = await inspectFileForSnapshot(entry.fullPath, { maxHashBytes });
+      signatures.set(entry.relativePath, signature);
+    });
 
     return { gitRoot, signatures };
   } catch {
@@ -106,12 +173,15 @@ export const hasGitHead = async (gitRoot) => {
   }
 };
 
-export const getLineCount = async (filePath) => {
+export const getLineCount = async (filePath, { maxHashBytes = GIT_MAX_HASH_FILE_BYTES } = {}) => {
   try {
-    const content = await fs.readFile(filePath, 'utf-8');
-    if (content.length === 0) return 0;
-    const lines = content.split(/\r\n|\r|\n/).length;
-    return /\r\n$|\r$|\n$/.test(content) ? lines - 1 : lines;
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxHashBytes || isKnownBinaryPath(filePath)) {
+      return 0;
+    }
+    const content = await fs.readFile(filePath);
+    if (isBinaryBuffer(content)) return 0;
+    return countLinesInBuffer(content);
   } catch {
     return 0;
   }
@@ -152,7 +222,11 @@ export const readNumstatMap = async (gitRoot) => {
 // wrote the file themselves (`toolWrittenPaths`).
 const attributedSignatures = new Map();
 
-export const summarizeChangedFiles = async (dirPath, beforeSnapshot, { toolWrittenPaths } = {}) => {
+export const summarizeChangedFilesWithSnapshot = async (
+  dirPath,
+  beforeSnapshot,
+  { toolWrittenPaths, maxHashBytes = GIT_MAX_HASH_FILE_BYTES, concurrency = GIT_FILE_READ_CONCURRENCY } = {}
+) => {
   try {
     const gitRoot = beforeSnapshot?.gitRoot ?? (await getGitRoot(dirPath));
     const [entries, numstat] = await Promise.all([readGitStatusEntries(gitRoot), readNumstatMap(gitRoot)]);
@@ -170,10 +244,19 @@ export const summarizeChangedFiles = async (dirPath, beforeSnapshot, { toolWritt
         } catch {}
       }
     }
+
+    const inspected = await mapConcurrent(entries, concurrency, async (entry) => {
+      const needLineCount =
+        !numstat.has(entry.relativePath) && (entry.kind === 'added' || entry.kind === 'untracked');
+      const info = await inspectFileForSnapshot(entry.fullPath, { needLineCount, maxHashBytes });
+      return { entry, ...info };
+    });
+
+    const afterSignatures = new Map();
     const summaries = [];
 
-    for (const entry of entries) {
-      const signature = await getFileSignature(entry.fullPath);
+    for (const { entry, signature, lineCount } of inspected) {
+      afterSignatures.set(entry.relativePath, signature);
       const priorClaim = claimed?.get(entry.relativePath);
       if (beforeSnapshot?.signatures.get(entry.relativePath) === signature) {
         if (priorClaim !== undefined) nextClaimed.set(entry.relativePath, priorClaim);
@@ -190,7 +273,7 @@ export const summarizeChangedFiles = async (dirPath, beforeSnapshot, { toolWritt
       let counts = numstat.get(entry.relativePath);
       if (!counts && (entry.kind === 'added' || entry.kind === 'untracked')) {
         counts = {
-          additions: await getLineCount(entry.fullPath),
+          additions: lineCount ?? 0,
           deletions: 0,
         };
       }
@@ -205,11 +288,17 @@ export const summarizeChangedFiles = async (dirPath, beforeSnapshot, { toolWritt
 
     attributedSignatures.set(gitRoot, nextClaimed);
     summaries.sort((a, b) => a.path.localeCompare(b.path));
-    return summaries;
+    return {
+      summaries,
+      afterSnapshot: { gitRoot, signatures: afterSignatures },
+    };
   } catch {
-    return [];
+    return { summaries: [], afterSnapshot: null };
   }
 };
+
+export const summarizeChangedFiles = async (dirPath, beforeSnapshot, options = {}) =>
+  (await summarizeChangedFilesWithSnapshot(dirPath, beforeSnapshot, options)).summaries;
 
 export const gitStatusLabels = {
   added: 'A',

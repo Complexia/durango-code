@@ -123,6 +123,14 @@ const pendingSecretRequests = new Map(); // id -> { threadId, owner, resolve, ti
 // Every value saved this run, for scrubbing: file path or ref -> { value, expiresAt }.
 const savedSecretValues = new Map();
 const secretRefs = new Map(); // ref -> { value, threadId, expiresAt }
+// Cached longest-first redaction forms for `savedSecretValues`; rebuilt only
+// on mutation or once the earliest entry expires.
+let cachedRedactionValues = null;
+let cachedRedactionExpiresAt = Number.POSITIVE_INFINITY;
+const invalidateRedactionCache = () => {
+  cachedRedactionValues = null;
+  cachedRedactionExpiresAt = Number.POSITIVE_INFINITY;
+};
 
 const sendToRenderer = (getSender, payload) => {
   const sender = getSender?.();
@@ -158,12 +166,17 @@ const ensureSecretsDir = async () => {
 
 /** Deletes saved secret files older than SECRET_FILE_TTL_MS; never throws. */
 export const sweepExpiredSecretFiles = async (now = Date.now()) => {
+  let deletedSaved = false;
   for (const [key, entry] of savedSecretValues) {
-    if (entry.expiresAt <= now) savedSecretValues.delete(key);
+    if (entry.expiresAt <= now) {
+      savedSecretValues.delete(key);
+      deletedSaved = true;
+    }
   }
   for (const [ref, entry] of secretRefs) {
     if (entry.expiresAt <= now) secretRefs.delete(ref);
   }
+  if (deletedSaved) invalidateRedactionCache();
   let names;
   try {
     names = await fs.readdir(secretsDir);
@@ -178,7 +191,7 @@ export const sweepExpiredSecretFiles = async (now = Date.now()) => {
       const stat = await fs.stat(file);
       if (now - stat.mtimeMs < SECRET_FILE_TTL_MS) continue;
       await fs.rm(file, { force: true });
-      savedSecretValues.delete(file);
+      if (savedSecretValues.delete(file)) invalidateRedactionCache();
       removed += 1;
     } catch {}
   }
@@ -201,6 +214,7 @@ export const saveSecretFile = async (value) => {
   const file = path.join(secretsDir, crypto.randomBytes(16).toString('hex'));
   await fs.writeFile(file, value, { mode: 0o600, flag: 'wx' });
   savedSecretValues.set(file, { value, expiresAt: Date.now() + SECRET_FILE_TTL_MS });
+  invalidateRedactionCache();
   void sweepExpiredSecretFiles();
   return file;
 };
@@ -211,6 +225,7 @@ export const saveSecretRef = (value, threadId) => {
   const expiresAt = Date.now() + SECRET_FILE_TTL_MS;
   secretRefs.set(ref, { value, threadId, expiresAt });
   savedSecretValues.set(ref, { value, expiresAt });
+  invalidateRedactionCache();
   return ref;
 };
 
@@ -220,10 +235,10 @@ const saveSecret = async (value, delivery, threadId) =>
 const forgetSecret = async ({ file, ref }) => {
   if (ref) {
     secretRefs.delete(ref);
-    savedSecretValues.delete(ref);
+    if (savedSecretValues.delete(ref)) invalidateRedactionCache();
   }
   if (file) {
-    savedSecretValues.delete(file);
+    if (savedSecretValues.delete(file)) invalidateRedactionCache();
     await fs.rm(file, { force: true }).catch(() => {});
   }
 };
@@ -410,13 +425,16 @@ const mapStringsDeep = (input, map, depth = 0, options = {}) => {
   if (!input || typeof input !== 'object') return input;
   if (depth > 12) return failClosed ? SECRET_REDACTED : input;
   if (Array.isArray(input)) {
-    let changed = false;
-    const out = input.map((item) => {
+    let out = null;
+    for (let i = 0; i < input.length; i += 1) {
+      const item = input[i];
       const next = mapStringsDeep(item, map, depth + 1, options);
-      if (next !== item) changed = true;
-      return next;
-    });
-    return changed ? out : input;
+      if (next !== item && out === null) {
+        out = input.slice(0, i);
+      }
+      if (out !== null) out.push(next);
+    }
+    return out ?? input;
   }
   // Leave buffers, dates and class instances alone unless failClosed.
   const proto = Object.getPrototypeOf(input);
@@ -424,20 +442,23 @@ const mapStringsDeep = (input, map, depth = 0, options = {}) => {
     if (!failClosed) return input;
     return input instanceof Date ? input : SECRET_REDACTED;
   }
-  let changed = false;
-  const entries = Object.entries(input);
-  const mapped = entries.map(([key, item]) => {
+  let out = null;
+  for (const key in input) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
+    const item = input[key];
     const nextKey = scrubKeys ? map(key) : key;
     const nextItem = mapStringsDeep(item, map, depth + 1, options);
-    if (nextKey !== key || nextItem !== item) changed = true;
-    return [nextKey, nextItem];
-  });
-  if (!changed) return input;
-  const out = {};
-  for (const [nextKey, nextItem] of mapped) {
-    out[nextKey] = nextItem;
+    if ((nextKey !== key || nextItem !== item) && out === null) {
+      out = {};
+      for (const priorKey in input) {
+        if (!Object.prototype.hasOwnProperty.call(input, priorKey)) continue;
+        if (priorKey === key) break;
+        out[priorKey] = input[priorKey];
+      }
+    }
+    if (out !== null) out[nextKey] = nextItem;
   }
-  return out;
+  return out ?? input;
 };
 
 /** Whether any string in `input` contains a secret ref. */
@@ -502,6 +523,30 @@ const valueForms = (value) => {
   return escaped === value ? [value] : [value, escaped];
 };
 
+const EMPTY_REDACTION_VALUES = Object.freeze([]);
+
+const getSavedRedactionValues = (now) => {
+  if (cachedRedactionValues !== null && now < cachedRedactionExpiresAt) {
+    return cachedRedactionValues;
+  }
+  const forms = new Set();
+  let earliestExpiry = Number.POSITIVE_INFINITY;
+  for (const [key, entry] of savedSecretValues) {
+    if (entry.expiresAt <= now) {
+      savedSecretValues.delete(key);
+    } else {
+      if (entry.expiresAt < earliestExpiry) earliestExpiry = entry.expiresAt;
+      if (entry.value.length >= SECRET_REDACT_MIN_CHARS) {
+        for (const form of valueForms(entry.value)) forms.add(form);
+      }
+    }
+  }
+  // Longest first, so a value containing another is replaced whole.
+  cachedRedactionValues = forms.size > 0 ? [...forms].sort((a, b) => b.length - a.length) : EMPTY_REDACTION_VALUES;
+  cachedRedactionExpiresAt = earliestExpiry;
+  return cachedRedactionValues;
+};
+
 /**
  * `payload` with every saved secret value replaced by SECRET_REDACTED, raw or
  * JSON-escaped; the same object when nothing matched (and at no cost while
@@ -510,18 +555,17 @@ const valueForms = (value) => {
  */
 export const redactSecrets = (payload, { alsoValues = [] } = {}) => {
   if (savedSecretValues.size === 0 && alsoValues.length === 0) return payload;
-  const now = Date.now();
-  const forms = new Set();
-  for (const [key, entry] of savedSecretValues) {
-    if (entry.expiresAt <= now) savedSecretValues.delete(key);
-    else if (entry.value.length >= SECRET_REDACT_MIN_CHARS) for (const form of valueForms(entry.value)) forms.add(form);
+  const baseValues = savedSecretValues.size > 0 ? getSavedRedactionValues(Date.now()) : EMPTY_REDACTION_VALUES;
+  let values = baseValues;
+  if (alsoValues.length > 0) {
+    const forms = new Set(baseValues);
+    for (const value of alsoValues) {
+      if (typeof value === 'string' && value) for (const form of valueForms(value)) forms.add(form);
+    }
+    if (forms.size === 0) return payload;
+    values = [...forms].sort((a, b) => b.length - a.length);
   }
-  for (const value of alsoValues) {
-    if (typeof value === 'string' && value) for (const form of valueForms(value)) forms.add(form);
-  }
-  if (forms.size === 0) return payload;
-  // Longest first, so a value containing another is replaced whole.
-  const values = [...forms].sort((a, b) => b.length - a.length);
+  if (values.length === 0) return payload;
   return mapStringsDeep(payload, (text) => redactString(text, values), 0, {
     scrubKeys: true,
     failClosed: true,
