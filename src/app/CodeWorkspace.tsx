@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FileText, Folder, FolderOpen, RefreshCw, Search, X } from 'lucide-react';
+import { FileText, Folder, FolderOpen, Monitor, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
 import { CodeEditorPane, type CodeEditorPaneHandle } from './CodeEditorPane';
-import { isPreviewFilePath, selectOpenFilePaths, selectOpenFileShellSignatures } from './codeFiles';
+import {
+  isPreviewFilePath,
+  selectOpenFilePaths,
+  selectOpenFileShellSignatures,
+  selectWatchedLocalFilePaths,
+} from './codeFiles';
 import { guardDirtyFilesClose } from './dirtyFileGuard';
 import { type FileTreeItem, FileTreeNode } from './fileTree';
 import { formatShortcut, hasOpenModalOrPopover, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
@@ -70,6 +75,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   );
   const openFileShellSignatures = useOrionStore(useShallow(selectOpenFileShellSignatures));
   const openFilePaths = useOrionStore(useShallow(selectOpenFilePaths));
+  const watchedLocalFilePaths = useOrionStore(useShallow(selectWatchedLocalFilePaths));
   const openFiles = React.useMemo(() => useOrionStore.getState().openFiles, [openFileShellSignatures]);
   const selectedProject =
     findProjectById({ projects, noProject }, selectedProjectId) ??
@@ -130,13 +136,13 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
 
   useEffect(() => {
     if (!window.orion?.setWatchedFiles) return;
-    void window.orion.setWatchedFiles(openFilePaths);
-  }, [openFilePaths]);
+    void window.orion.setWatchedFiles(watchedLocalFilePaths);
+  }, [watchedLocalFilePaths]);
 
   const refreshOpenFilePathFromDisk = useCallback(
     (filePath: string) => {
       const openFile = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
-      if (!openFile) {
+      if (!openFile || openFile.remote) {
         pendingDiskRefreshPathsRef.current.delete(filePath);
         return;
       }
@@ -620,7 +626,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
               return (
                 <div
                   key={file.path}
-                  className={`editor-tab ${isActive ? 'active' : ''}`}
+                  className={`editor-tab ${isActive ? 'active' : ''} ${file.remote ? 'remote' : ''}`}
                 >
                   <button
                     type="button"
@@ -628,9 +634,15 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
                     role="tab"
                     tabIndex={0}
                     aria-selected={isActive}
-                    title={file.path}
+                    title={file.remote ? `${file.remote.machineName}: ${file.remote.hostPath}` : file.path}
                     onClick={() => setActiveFile(file.path)}
                   >
+                    {file.remote && (
+                      <span className="editor-tab-remote-badge" title={`From ${file.remote.machineName}`}>
+                        <Monitor size={10} aria-hidden="true" />
+                        <span>{file.remote.machineName}</span>
+                      </span>
+                    )}
                     <span className="truncate">{fileName}</span>
                     {file.isDirty && <span className="text-[#f4a261]">●</span>}
                   </button>

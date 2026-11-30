@@ -7267,6 +7267,24 @@ html.theme-light .setting-row .release-notes-list {
   flex-shrink: 0;
 }
 
+.editor-tab.remote {
+  max-width: 260px;
+}
+
+.editor-tab-remote-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 8%);
+  color: var(--text-secondary, #b5b5bb);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
 .editor-tab-select {
   display: flex;
   align-items: center;
@@ -7307,8 +7325,92 @@ html.theme-light .setting-row .release-notes-list {
 
 .editor-container {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   overflow: hidden;
   position: relative;
+}
+
+.editor-content {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.editor-remote-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--bg-elevated, #252526) 88%, transparent);
+  border-bottom: 1px solid var(--border-subtle, #2d2d30);
+  font-size: 12px;
+  color: var(--text-secondary, #b5b5bb);
+  flex-shrink: 0;
+}
+
+.editor-remote-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.editor-remote-banner-machine {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  color: var(--text-primary, #e4e4e7);
+  font-weight: 500;
+}
+
+.editor-remote-banner-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.editor-remote-banner-readonly {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle, #3a3a3d);
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.editor-remote-banner-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle, #3a3a3d);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary, #e4e4e7);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.editor-remote-banner-refresh:hover:not(:disabled) {
+  background: rgb(255 255 255 / 8%);
+}
+
+.editor-remote-banner-refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .pdf-preview {

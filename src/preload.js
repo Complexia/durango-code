@@ -481,6 +481,7 @@ contextBridge.exposeInMainWorld('orion', {
   remoteResolveProject: (input) => ipcRenderer.invoke('remote:resolveProject', input),
   remoteListThreads: (input) => ipcRenderer.invoke('remote:listThreads', input),
   remoteFetchAttachment: (input) => ipcRenderer.invoke('remote:fetchAttachment', input),
+  remoteFetchLinkedFile: (input) => ipcRenderer.invoke('remote:fetchLinkedFile', input),
   remotePrepareUpload: (input) => ipcRenderer.invoke('remote:prepareUpload', input),
   remoteCancelUpload: (input) => ipcRenderer.invoke('remote:cancelUpload', input),
   remoteListUploads: () => ipcRenderer.invoke('remote:listUploads'),

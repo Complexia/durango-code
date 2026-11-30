@@ -3172,6 +3172,22 @@ type OrionCodexBrowserIntegrationStatus = {
       }) => Promise<{ ok: boolean; threads?: RemoteListedThread[]; error?: string }>;
       /** A local copy of one of a paired machine's attachments. */
       remoteFetchAttachment?: (input: { machineId: string; path: string }) => Promise<{ ok: boolean; path?: string; error?: string }>;
+      /** Fetch a linked file on demand from a paired remote host (for opening in Code). */
+      remoteFetchLinkedFile?: (input: {
+        machineId: string;
+        href: string;
+        threadId?: string;
+        projectId?: string;
+        baseDirs?: string[];
+      }) => Promise<{
+        ok: boolean;
+        path?: string;
+        content?: string;
+        preview?: boolean;
+        localPreviewPath?: string;
+        tooLarge?: boolean;
+        error?: string;
+      }>;
       /** Start sending a prompt-box file to the machine its thread runs on. */
       remotePrepareUpload?: (input: {
         machineId: string;

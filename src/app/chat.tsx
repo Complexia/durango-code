@@ -19,6 +19,7 @@ import { RemoteUploadStatus } from './remoteUploads';
 import {
   MarkdownBaseDirContext,
   MarkdownContent,
+  MarkdownRemoteContext,
   StreamingMarkdownContent,
   ThreadReferenceText,
 } from './markdown';
@@ -1252,6 +1253,18 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     () => (shell && transcript ? threadRecordOf(shell, transcript) : undefined),
     [shell, transcript]
   );
+  const remoteLinkedFileTarget = useMemo(
+    () =>
+      shell?.remote
+        ? {
+            machineId: shell.remote.machineId,
+            machineName: shell.remote.machineName,
+            ...(shell.remote.threadId ? { threadId: shell.remote.threadId } : {}),
+            ...(shell.remote.projectId ? { projectId: shell.remote.projectId } : {}),
+          }
+        : null,
+    [shell?.remote?.machineId, shell?.remote?.machineName, shell?.remote?.threadId, shell?.remote?.projectId]
+  );
   // A turn sent from the composer shows its prompt and a working run at once,
   // while its start is still preparing (they become the real messages).
   const pendingTurn = usePendingTurn(threadId);
@@ -2002,6 +2015,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         data-lightbox-scope=""
       >
         <OpenFileInCodeContext.Provider value={onOpenFileInCode ?? null}>
+        <MarkdownRemoteContext.Provider value={remoteLinkedFileTarget}>
         <MarkdownBaseDirContext.Provider value={mediaBaseDirs}>
           <div className="chat-container">
             {awaitingRemoteCopy && (
@@ -2193,6 +2207,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
             <div ref={chatEndRef} />
           </div>
         </MarkdownBaseDirContext.Provider>
+        </MarkdownRemoteContext.Provider>
         </OpenFileInCodeContext.Provider>
       </div>
 

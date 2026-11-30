@@ -51,17 +51,38 @@ export const createUiLayoutSlice: OrionSliceCreator<UiLayoutSlice> = (set, get) 
 
   setWorkspacePath: (path) => set({ workspacePath: path }),
 
-  openFile: (path, content) => {
+  openFile: (path, content, options) => {
     // A tab without a path can never be rendered, closed, or saved — refuse
     // it here rather than letting it break the whole editor.
     if (!path) return;
+    const remote = options?.remote;
     const existing = get().openFiles.find((f) => f.path === path);
     if (existing) {
+      if (remote) {
+        set((state) => ({
+          openFiles: state.openFiles.map((candidate) =>
+            candidate.path === path
+              ? {
+                  ...candidate,
+                  content,
+                  isDirty: false,
+                  remote,
+                  diskRevision: (candidate.diskRevision ?? 0) + 1,
+                }
+              : candidate
+          ),
+          activeFilePath: path,
+        }));
+        return;
+      }
       set({ activeFilePath: path });
       return;
     }
     set((state) => ({
-      openFiles: [...state.openFiles, { path, content, isDirty: false, diskRevision: 0 }],
+      openFiles: [
+        ...state.openFiles,
+        { path, content, isDirty: false, diskRevision: 0, ...(remote ? { remote } : {}) },
+      ],
       activeFilePath: path,
     }));
   },

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
+import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
 
 export function registerRemoteIpc({
@@ -225,6 +225,7 @@ export function registerRemoteIpc({
   ipcMain.handle('remote:resolveProject', afterRemoteControlInit((_event, input) => resolveRemoteProject(input)));
   ipcMain.handle('remote:listThreads', afterRemoteControlInit((_event, input) => listRemoteThreads(input)));
   ipcMain.handle('remote:fetchAttachment', afterRemoteControlInit((_event, input) => fetchRemoteAttachment(input)));
+  ipcMain.handle('remote:fetchLinkedFile', afterRemoteControlInit((_event, input) => fetchRemoteLinkedFile(input)));
   ipcMain.handle('remote:prepareUpload', afterRemoteControlInit((_event, input) => prepareRemoteAttachmentUpload(input)));
   ipcMain.handle('remote:cancelUpload', afterRemoteControlInit((_event, input) => cancelRemoteAttachmentUpload(input)));
   ipcMain.handle('remote:listUploads', afterRemoteControlInit(() => listRemoteAttachmentUploads()));

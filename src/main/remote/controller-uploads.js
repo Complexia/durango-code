@@ -7,6 +7,7 @@ import {
   ATTACHMENT_CHUNK_BYTES,
   LEGACY_MAX_REMOTE_ATTACHMENT_BYTES,
   MAX_MIRRORED_ATTACHMENT_BYTES,
+  MAX_REMOTE_LINKED_TEXT_BYTES,
   REQUEST_TIMEOUT_MS,
   TRANSFER_SESSION_IDLE_MS,
   UPLOAD_CHUNK_BYTES,
@@ -683,6 +684,173 @@ export const fetchRemoteAttachment = async ({ machineId, path: hostPath } = {}) 
       }
     }
     return { ok: true, path: localPath };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/**
+ * Fetch a linked file on demand from a paired host (resolving relative paths
+ * against that host's thread workspace/project/artifact directories). Text
+ * files return UTF-8 content directly; binary preview files (PDF/video) are
+ * written to the local remote attachment cache so the Code tab can preview them.
+ */
+export const fetchRemoteLinkedFile = async ({
+  machineId,
+  href,
+  threadId,
+  projectId,
+  baseDirs,
+} = {}) => {
+  try {
+    const targetMachineId = String(machineId ?? '');
+    const requestedHref = String(href ?? '').trim();
+    if (!targetMachineId || !requestedHref) {
+      return { ok: false, error: 'The linked file could not be found.' };
+    }
+    const cleanThreadId = typeof threadId === 'string' ? threadId.trim() : '';
+    const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+    const cleanBaseDirs = Array.isArray(baseDirs)
+      ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
+      : [];
+
+    const first = await clientRequestRef(targetMachineId, {
+      t: 'linkedFileRead',
+      href: requestedHref,
+      ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
+      ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+      ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
+      offset: 0,
+    });
+    if (!first.ok) {
+      const error =
+        first.error === 'Unsupported request.'
+          ? 'That machine cannot open linked files remotely yet. Update Durango Code on it.'
+          : (first.error ?? 'The linked file could not be found on that machine.');
+      return { ok: false, ...(first.tooLarge ? { tooLarge: true } : {}), error };
+    }
+
+    const resolvedPath = typeof first.path === 'string' ? first.path : '';
+    if (!resolvedPath || !Number.isSafeInteger(first.size) || first.size < 0 || first.offset !== 0) {
+      throw new Error('The host sent an invalid linked file.');
+    }
+    const preview = first.preview === true;
+    const size = first.size;
+    const maxBytes = preview ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
+    if (size > maxBytes) {
+      return {
+        ok: false,
+        tooLarge: true,
+        error: preview
+          ? 'The linked file is too large to preview remotely.'
+          : 'The linked file is too large to open remotely.',
+      };
+    }
+
+    const firstChunk = Buffer.from(String(first.data ?? ''), 'base64');
+    if (firstChunk.length > ATTACHMENT_CHUNK_BYTES || firstChunk.length > size) {
+      throw new Error('The host sent an invalid linked file.');
+    }
+
+    if (!preview) {
+      const chunks = firstChunk.length > 0 ? [firstChunk] : [];
+      let offset = firstChunk.length;
+      let nextOffset = first.nextOffset ?? null;
+      while (nextOffset !== null) {
+        if (nextOffset !== offset || firstChunk.length === 0 || offset >= size) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        const response = await clientRequestRef(targetMachineId, {
+          t: 'linkedFileRead',
+          href: resolvedPath,
+          offset,
+        });
+        if (!response.ok) {
+          return { ok: false, error: response.error ?? 'Could not finish reading the linked file.' };
+        }
+        if (response.size !== size || response.offset !== offset) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        const chunk = Buffer.from(String(response.data ?? ''), 'base64');
+        if (chunk.length === 0 || chunk.length > ATTACHMENT_CHUNK_BYTES || offset + chunk.length > size) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        chunks.push(chunk);
+        offset += chunk.length;
+        nextOffset = response.nextOffset ?? null;
+      }
+      if (offset !== size) throw new Error('The host sent an incomplete linked file.');
+      return {
+        ok: true,
+        path: resolvedPath,
+        content: Buffer.concat(chunks).toString('utf-8'),
+        preview: false,
+      };
+    }
+
+    if (typeof remoteState.deps?.getRemoteAttachmentCacheDir !== 'function') {
+      return { ok: false, error: 'Preview files from other machines are unavailable.' };
+    }
+    const directory = path.join(
+      remoteState.deps.getRemoteAttachmentCacheDir(),
+      'linked',
+      crypto.createHash('sha256').update(targetMachineId).digest('hex').slice(0, 16)
+    );
+    const cacheStamp = `${resolvedPath}\u0000${size}\u0000${Number.isFinite(first.mtimeMs) ? first.mtimeMs : 0}`;
+    const localPreviewPath = path.join(
+      directory,
+      `${crypto.createHash('sha256').update(cacheStamp).digest('hex').slice(0, 16)}-${sanitizeAttachmentName(path.basename(resolvedPath))}`
+    );
+    try {
+      await fs.access(localPreviewPath);
+      return { ok: true, path: resolvedPath, content: '', preview: true, localPreviewPath };
+    } catch {}
+
+    await fs.mkdir(directory, { recursive: true });
+    const temporary = `${localPreviewPath}.${crypto.randomUUID()}.part`;
+    const handle = await fs.open(temporary, 'w');
+    let complete = false;
+    try {
+      let offset = 0;
+      if (firstChunk.length > 0) {
+        await writeFully(handle, firstChunk, 0);
+        offset += firstChunk.length;
+      }
+      let nextOffset = first.nextOffset ?? null;
+      while (nextOffset !== null) {
+        if (nextOffset !== offset || offset === 0 || offset >= size) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        const response = await clientRequestRef(targetMachineId, {
+          t: 'linkedFileRead',
+          href: resolvedPath,
+          offset,
+        });
+        if (!response.ok) {
+          return { ok: false, error: response.error ?? 'Could not finish fetching the linked file.' };
+        }
+        if (response.size !== size || response.offset !== offset) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        const chunk = Buffer.from(String(response.data ?? ''), 'base64');
+        if (chunk.length === 0 || chunk.length > ATTACHMENT_CHUNK_BYTES || offset + chunk.length > size) {
+          throw new Error('The host sent an invalid linked file.');
+        }
+        await writeFully(handle, chunk, offset);
+        offset += chunk.length;
+        nextOffset = response.nextOffset ?? null;
+      }
+      if (offset !== size) throw new Error('The host sent an incomplete linked file.');
+      await handle.close();
+      await fs.rename(temporary, localPreviewPath);
+      complete = true;
+    } finally {
+      if (!complete) {
+        await handle.close().catch(() => {});
+        await fs.rm(temporary, { force: true }).catch(() => {});
+      }
+    }
+    return { ok: true, path: resolvedPath, content: '', preview: true, localPreviewPath };
   } catch (error) {
     return clientErrorResult(error);
   }

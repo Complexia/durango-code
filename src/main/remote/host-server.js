@@ -64,6 +64,7 @@ import {
   resolveUploadedAttachments,
   settleUploadedAttachments,
 } from './host-uploads.js';
+import { handleLinkedFileRead } from './host-linked-files.js';
 
 // ---------------------------------------------------------------------------
 // Host side: TCP server, pairing, inbound sessions, renderer command bridge,
@@ -1151,6 +1152,9 @@ const handleHostRequest = async (session, message) => {
         return;
       case 'attachmentRead':
         respond(await handleAttachmentRead(message));
+        return;
+      case 'linkedFileRead':
+        respond(await handleLinkedFileRead(message));
         return;
       case 'uploadOpen':
         respond(await handleUploadOpen(session, message));

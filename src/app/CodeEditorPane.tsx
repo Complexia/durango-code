@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Code2, Eye, FileText } from 'lucide-react';
+import { Code2, Eye, FileText, Monitor, RefreshCw } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { toast } from 'sonner';
 import { useOrionStore } from '../store';
 import { codeFilePreviewSrc, isPdfFilePath, isPreviewFilePath, isVideoFilePath, selectOpenFilePaths } from './codeFiles';
 import { getLanguageFromPath } from './language';
-import { MarkdownBaseDirContext, MarkdownContent } from './markdown';
+import { MarkdownBaseDirContext, MarkdownContent, MarkdownRemoteContext } from './markdown';
+import { openRemoteLinkedFileInCode } from './remoteLinkedFiles';
 
 // Keep both @monaco-editor/react and Monaco itself out of the startup graph.
 // MonacoEditor configures the bundled Electron-safe loader when the Code
@@ -69,6 +70,7 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
   const previousActiveFilePathRef = useRef(activeFilePath);
   const [editorBottomPadding, setEditorBottomPadding] = useState(280);
   const [markdownViews, setMarkdownViews] = useState<Record<string, 'code' | 'preview'>>({});
+  const [refreshingRemote, setRefreshingRemote] = useState(false);
 
   if (activeFilePath && activeFile && !buffersRef.current.has(activeFilePath)) {
     buffersRef.current.set(activeFilePath, activeFile.content);
@@ -106,6 +108,10 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
     async (path: string): Promise<boolean> => {
       if (!path || isPreviewFilePath(path) || !window.orion) return true;
       const currentFile = useOrionStore.getState().openFiles.find((file) => file.path === path);
+      if (currentFile?.remote) {
+        toast.info(`Files opened from ${currentFile.remote.machineName} are read-only.`);
+        return true;
+      }
       const content = buffersRef.current.get(path) ?? currentFile?.content;
       if (content === undefined) return true;
 
@@ -195,7 +201,7 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
 
   const handleEditorChange = useCallback(
     (value: string | undefined) => {
-      if (value === undefined || !activeFilePath) return;
+      if (value === undefined || !activeFilePath || activeFile?.remote) return;
       buffersRef.current.set(activeFilePath, value);
 
       const wasDirty = dirtyPathsRef.current.has(activeFilePath);
@@ -212,7 +218,7 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
         markFileSaved(activeFilePath, value);
       }
     },
-    [activeFilePath, markFileSaved, updateOpenFileContent]
+    [activeFile?.remote, activeFilePath, markFileSaved, updateOpenFileContent]
   );
 
   useEffect(() => {
@@ -238,19 +244,52 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
   const isMarkdownFile = Boolean(activeFilePath?.toLowerCase().endsWith('.md'));
   const isPdfFile = isPdfFilePath(activeFilePath);
   const isVideoFile = isVideoFilePath(activeFilePath);
-  const markdownView = activeFilePath ? (markdownViews[activeFilePath] ?? 'code') : 'code';
+  const isRemoteFile = Boolean(activeFile?.remote);
+  const markdownView = activeFilePath
+    ? (markdownViews[activeFilePath] ?? (isRemoteFile ? 'preview' : 'code'))
+    : 'code';
   const activeBuffer =
     activeFilePath && activeFile
       ? (buffersRef.current.get(activeFilePath) ?? activeFile.content)
       : undefined;
   const markdownBaseDirs = React.useMemo(() => {
-    if (!activeFilePath) return [];
-    const lastSeparator = Math.max(activeFilePath.lastIndexOf('/'), activeFilePath.lastIndexOf('\\'));
-    return lastSeparator > 0 ? [activeFilePath.slice(0, lastSeparator)] : [];
-  }, [activeFilePath]);
-  const previewSrc = activeFilePath && (isPdfFile || isVideoFile)
-    ? codeFilePreviewSrc(activeFilePath, activeFile?.diskRevision ?? 0)
+    const baseSourcePath = activeFile?.remote?.hostPath ?? activeFilePath;
+    if (!baseSourcePath) return [];
+    const lastSeparator = Math.max(baseSourcePath.lastIndexOf('/'), baseSourcePath.lastIndexOf('\\'));
+    return lastSeparator > 0 ? [baseSourcePath.slice(0, lastSeparator)] : [];
+  }, [activeFile?.remote?.hostPath, activeFilePath]);
+  const markdownRemoteTarget = React.useMemo(
+    () =>
+      activeFile?.remote
+        ? {
+            machineId: activeFile.remote.machineId,
+            machineName: activeFile.remote.machineName,
+          }
+        : null,
+    [activeFile?.remote?.machineId, activeFile?.remote?.machineName]
+  );
+  const previewFilePath = activeFile?.remote?.localPreviewPath ?? activeFilePath;
+  const previewSrc = previewFilePath && (isPdfFile || isVideoFile)
+    ? codeFilePreviewSrc(previewFilePath, activeFile?.diskRevision ?? 0)
     : '';
+
+  const refreshActiveRemoteFile = useCallback(async () => {
+    const remote = activeFile?.remote;
+    if (!remote || refreshingRemote) return;
+    setRefreshingRemote(true);
+    try {
+      await openRemoteLinkedFileInCode({
+        target: {
+          machineId: remote.machineId,
+          machineName: remote.machineName,
+        },
+        href: remote.hostPath,
+        switchToCode: false,
+      });
+    } finally {
+      setRefreshingRemote(false);
+    }
+  }, [activeFile?.remote, refreshingRemote]);
 
   const setMarkdownView = useCallback(
     (view: 'code' | 'preview') => {
@@ -266,73 +305,103 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorP
     <div className="editor-container" ref={editorContainerRef}>
       {activeFilePath && activeFile ? (
         <>
-          {isVideoFile ? (
-            <VideoPreview
-              key={previewSrc}
-              src={previewSrc}
-              name={activeFilePath.split(/[\\/]/).pop() ?? 'Video preview'}
-            />
-          ) : isPdfFile ? (
-            <div className="pdf-preview" role="document" aria-label="PDF preview">
-              <iframe
-                key={`${activeFilePath}:${activeFile.diskRevision ?? 0}`}
-                src={previewSrc}
-                title={activeFilePath.split(/[\\/]/).pop() ?? 'PDF preview'}
-              />
+          {activeFile.remote && (
+            <div className="editor-remote-banner" role="status" aria-label={`Remote file from ${activeFile.remote.machineName}`}>
+              <div className="editor-remote-banner-info">
+                <span className="editor-remote-banner-machine">
+                  <Monitor size={12} aria-hidden="true" />
+                  <span>{activeFile.remote.machineName}</span>
+                </span>
+                <span className="editor-remote-banner-path" title={activeFile.remote.hostPath}>
+                  {activeFile.remote.hostPath}
+                </span>
+                <span className="editor-remote-banner-readonly">Read-only</span>
+              </div>
+              <button
+                type="button"
+                className="editor-remote-banner-refresh"
+                onClick={() => void refreshActiveRemoteFile()}
+                disabled={refreshingRemote}
+                title={`Reload from ${activeFile.remote.machineName}`}
+              >
+                <RefreshCw size={12} className={refreshingRemote ? 'animate-spin' : ''} aria-hidden="true" />
+                <span>{refreshingRemote ? 'Refreshing…' : 'Refresh'}</span>
+              </button>
             </div>
-          ) : isMarkdownFile && markdownView === 'preview' ? (
-            <div className="markdown-preview" role="tabpanel" aria-label="Markdown preview">
-              <MarkdownBaseDirContext.Provider value={markdownBaseDirs}>
-                <MarkdownContent content={activeBuffer ?? ''} />
-              </MarkdownBaseDirContext.Provider>
-            </div>
-          ) : (
-            <React.Suspense fallback={<div className="editor-loading" />}>
-              <MonacoEditor
-                height="100%"
-                language={currentLanguage}
-                value={activeBuffer}
-                onChange={handleEditorChange}
-                theme="vs-dark"
-                options={{
-                  fontSize: 13,
-                  minimap: { enabled: true },
-                  scrollBeyondLastLine: false,
-                  padding: { bottom: editorBottomPadding },
-                  automaticLayout: true,
-                  tabSize: 2,
-                  wordWrap: 'on',
-                }}
-              />
-            </React.Suspense>
           )}
 
-          {isMarkdownFile && (
-            <div className="markdown-view-toggle" role="tablist" aria-label="Markdown view">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={markdownView === 'preview'}
-                aria-label="Preview Markdown"
-                title="Preview Markdown"
-                className={markdownView === 'preview' ? 'active' : ''}
-                onClick={() => setMarkdownView('preview')}
-              >
-                <Eye size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={markdownView === 'code'}
-                aria-label="Show Markdown source"
-                title="Show Markdown source"
-                className={markdownView === 'code' ? 'active' : ''}
-                onClick={() => setMarkdownView('code')}
-              >
-                <Code2 size={15} aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <div className="editor-content">
+            {isVideoFile ? (
+              <VideoPreview
+                key={previewSrc}
+                src={previewSrc}
+                name={activeFilePath.split(/[\\/]/).pop() ?? 'Video preview'}
+              />
+            ) : isPdfFile ? (
+              <div className="pdf-preview" role="document" aria-label="PDF preview">
+                <iframe
+                  key={`${activeFilePath}:${activeFile.diskRevision ?? 0}`}
+                  src={previewSrc}
+                  title={activeFilePath.split(/[\\/]/).pop() ?? 'PDF preview'}
+                />
+              </div>
+            ) : isMarkdownFile && markdownView === 'preview' ? (
+              <div className="markdown-preview" role="tabpanel" aria-label="Markdown preview">
+                <MarkdownRemoteContext.Provider value={markdownRemoteTarget}>
+                  <MarkdownBaseDirContext.Provider value={markdownBaseDirs}>
+                    <MarkdownContent content={activeBuffer ?? ''} />
+                  </MarkdownBaseDirContext.Provider>
+                </MarkdownRemoteContext.Provider>
+              </div>
+            ) : (
+              <React.Suspense fallback={<div className="editor-loading" />}>
+                <MonacoEditor
+                  height="100%"
+                  language={currentLanguage}
+                  value={activeBuffer}
+                  onChange={handleEditorChange}
+                  theme="vs-dark"
+                  options={{
+                    fontSize: 13,
+                    minimap: { enabled: true },
+                    scrollBeyondLastLine: false,
+                    padding: { bottom: editorBottomPadding },
+                    automaticLayout: true,
+                    tabSize: 2,
+                    wordWrap: 'on',
+                    readOnly: isRemoteFile,
+                  }}
+                />
+              </React.Suspense>
+            )}
+
+            {isMarkdownFile && (
+              <div className="markdown-view-toggle" role="tablist" aria-label="Markdown view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={markdownView === 'preview'}
+                  aria-label="Preview Markdown"
+                  title="Preview Markdown"
+                  className={markdownView === 'preview' ? 'active' : ''}
+                  onClick={() => setMarkdownView('preview')}
+                >
+                  <Eye size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={markdownView === 'code'}
+                  aria-label="Show Markdown source"
+                  title="Show Markdown source"
+                  className={markdownView === 'code' ? 'active' : ''}
+                  onClick={() => setMarkdownView('code')}
+                >
+                  <Code2 size={15} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
         </>
       ) : (
         <div className="empty-state">

@@ -53,6 +53,8 @@ export const ATTACHMENT_CHUNK_BYTES = 3 * 1024 * 1024;
 // host attachment this machine copies for its mirror of a thread there.
 export const LEGACY_MAX_REMOTE_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const MAX_MIRRORED_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+// Largest text/markdown file a controller may open directly from a paired host.
+export const MAX_REMOTE_LINKED_TEXT_BYTES = 16 * 1024 * 1024;
 // Resumable uploads (uploadOpen / uploadChunk / uploadStatus): fixed-size
 // chunks at chunk-aligned offsets, several in flight at once and written where
 // they belong, so they may land in any order and a dropped connection resumes

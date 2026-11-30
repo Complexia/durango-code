@@ -10,6 +10,7 @@ import React, {
 import { createPortal } from 'react-dom';
 import { CodexQuestions, asyncAnswerText, type CodexQuestionRequest } from './app/CodexQuestions';
 import type { ExplainApproval } from './app/ApprovalCard';
+import { openRemoteLinkedFileInCode } from './app/remoteLinkedFiles';
 import {
   Plus,
   Trash2,
@@ -6068,8 +6069,20 @@ const App: React.FC = () => {
   );
 
   const handleOpenFileInCode = useCallback(
-    async (rawFilePath: string) => {
+    async (rawFilePath: string, remote?: Thread['remote']) => {
       if (!window.orion || !rawFilePath.trim()) return;
+      if (remote) {
+        await openRemoteLinkedFileInCode({
+          target: {
+            machineId: remote.machineId,
+            machineName: remote.machineName,
+            ...(remote.threadId ? { threadId: remote.threadId } : {}),
+            ...(remote.projectId ? { projectId: remote.projectId } : {}),
+          },
+          href: rawFilePath.trim(),
+        });
+        return;
+      }
       if (activeWorkspaceUnavailable) {
         toast.error('Wait for the thread’s Durango workspace to become available');
         return;
@@ -13801,7 +13814,7 @@ const App: React.FC = () => {
                           onEditQueuedMessage={editQueuedMessage}
                           onEditMessage={beginEditMessage}
                           onSendMcpAppMessage={handleSendMcpAppMessage}
-                          onOpenFileInCode={(filePath) => void handleOpenFileInCode(filePath)}
+                          onOpenFileInCode={(filePath) => void handleOpenFileInCode(filePath, pane.thread.remote)}
                         />
                       </PaneErrorBoundary>
                     )}

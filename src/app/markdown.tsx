@@ -13,12 +13,18 @@ import { fenceLanguage } from './codeHighlight';
 import { MermaidBlock } from './MermaidBlock';
 import { chatIdFromReference, chatReferencePattern, knownDurangoChat, knownDurangoChats, knownDurangoChatUrl } from './durangoChats';
 import { BotRefLink, BotRefsContext, parseBotRefHref, remarkBotRefs } from './botRefs';
+import { openRemoteLinkedFileInCode, type RemoteLinkedFileTarget } from './remoteLinkedFiles';
 
 // Candidate base directories (in priority order) used to resolve relative
 // media paths that agents emit in markdown — the thread's project path, plus
 // provider-specific output dirs (e.g. the grok CLI's session dir, where Grok
 // Imagine saves generated images and references them relatively).
 export const MarkdownBaseDirContext = React.createContext<string[]>([]);
+
+// When rendering markdown from a remote thread (or an already-open remote file
+// in the Code tab), file links fetch on demand from that paired host first so
+// missing files open seamlessly and local checkouts never shadow remote files.
+export const MarkdownRemoteContext = React.createContext<RemoteLinkedFileTarget | null>(null);
 
 const bareSourceLocationPattern = /^(?!(?:javascript|data|vbscript|https?|mailto|tel):)(?:[^:/?#]+[\\/])*[^:/?#]+:\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/i;
 
@@ -278,7 +284,9 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
   ...props
 }) => {
   const baseDirs = useContext(MarkdownBaseDirContext);
+  const remoteTarget = useContext(MarkdownRemoteContext);
   const botReply = useContext(BotRefsContext);
+  const inFlightRef = useRef(false);
 
   // A change or thread a bot reply names (remarkBotRefs), and @thread links there.
   const botRef = parseBotRefHref(href);
@@ -310,6 +318,25 @@ export const MarkdownLink: React.FC<React.ComponentPropsWithoutRef<'a'> & ExtraP
         if (/^https?:\/\//i.test(webHref)) {
           const result = await window.orion.openExternalUrl(webHref);
           if (!result.ok) toast.error(result.error ?? 'Could not open the link.');
+          return;
+        }
+
+        if (remoteTarget) {
+          if (inFlightRef.current) return;
+          inFlightRef.current = true;
+          try {
+            // For remote threads, let the host resolve relative paths against
+            // its own workspace/project dirs instead of passing this machine's
+            // local paths. For links inside an already-open remote file in Code
+            // (no threadId), baseDirs already holds host directories.
+            await openRemoteLinkedFileInCode({
+              target: remoteTarget,
+              href,
+              baseDirs: remoteTarget.threadId ? [] : baseDirs,
+            });
+          } finally {
+            inFlightRef.current = false;
+          }
           return;
         }
 

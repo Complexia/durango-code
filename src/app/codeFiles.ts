@@ -11,7 +11,7 @@ export const isPreviewFilePath = (filePath: string | null | undefined) =>
 export const codeFilePreviewSrc = (filePath: string, revision = 0) =>
   `orion-attachment://local/media?path=${encodeURIComponent(filePath)}&revision=${revision}`;
 
-type OpenFileMeta = { path: string; isDirty: boolean };
+type OpenFileMeta = { path: string; isDirty: boolean; remote?: { machineName: string } };
 
 let cachedOpenFilesForPaths: readonly OpenFileMeta[] | null = null;
 let cachedOpenFilePaths: string[] = [];
@@ -25,6 +25,20 @@ export const selectOpenFilePaths = (state: { openFiles: readonly OpenFileMeta[] 
   return cachedOpenFilePaths;
 };
 
+let cachedOpenFilesForWatchedLocalPaths: readonly OpenFileMeta[] | null = null;
+let cachedWatchedLocalFilePaths: string[] = [];
+
+/** Cached local-only open file paths for `fs:setWatchedFiles` (skips remote tabs). */
+export const selectWatchedLocalFilePaths = (state: { openFiles: readonly OpenFileMeta[] }): string[] => {
+  if (state.openFiles !== cachedOpenFilesForWatchedLocalPaths) {
+    cachedOpenFilesForWatchedLocalPaths = state.openFiles;
+    cachedWatchedLocalFilePaths = state.openFiles
+      .filter((file) => !file.remote)
+      .map((file) => file.path);
+  }
+  return cachedWatchedLocalFilePaths;
+};
+
 let cachedOpenFilesForSignatures: readonly OpenFileMeta[] | null = null;
 let cachedOpenFileShellSignatures: string[] = [];
 
@@ -33,8 +47,15 @@ export const selectOpenFileShellSignatures = (state: { openFiles: readonly OpenF
   if (state.openFiles !== cachedOpenFilesForSignatures) {
     cachedOpenFilesForSignatures = state.openFiles;
     cachedOpenFileShellSignatures = state.openFiles.map(
-      (file) => `${file.path}\u0000${file.isDirty ? '1' : '0'}`
+      (file) => `${file.path}\u0000${file.isDirty ? '1' : '0'}\u0000${file.remote?.machineName ?? ''}`
     );
   }
   return cachedOpenFileShellSignatures;
+};
+
+// Namespaced tab key for files fetched from a paired remote machine, keeping
+// the filename and extension intact while preventing collisions with local paths.
+export const remoteFileTabKey = (machineId: string, hostPath: string) => {
+  const normalized = hostPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return `remote://${encodeURIComponent(machineId)}/${normalized}`;
 };

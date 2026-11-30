@@ -980,12 +980,22 @@ export type ThreadsPatch = {
   order?: string[];
 };
 
+export type OpenFileRemote = {
+  machineId: string;
+  machineName: string;
+  hostPath: string;
+  /** Local cached copy for binary previews (PDF/video) fetched from the host. */
+  localPreviewPath?: string;
+};
+
 export type OpenFile = {
   path: string;
   content: string;
   isDirty: boolean;
   /** Changes whenever a clean tab is refreshed from disk, including binary previews. */
   diskRevision?: number;
+  /** Set when this tab displays a read-only file fetched from a paired remote machine. */
+  remote?: OpenFileRemote;
 };
 
 export type ProviderId =
@@ -1349,7 +1359,7 @@ export interface OrionState {
 
   setWorkspacePath: (path: string | null) => void;
 
-  openFile: (path: string, content: string) => void;
+  openFile: (path: string, content: string, options?: { remote?: OpenFileRemote }) => void;
   closeFile: (path: string) => void;
   setActiveFile: (path: string) => void;
   updateOpenFileContent: (path: string, content: string) => void;
