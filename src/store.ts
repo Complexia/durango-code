@@ -969,6 +969,12 @@ export type Thread = {
    * means the thread works in its project directory and never gets one.
    */
   durangoWorkspace?: ThreadDurangoWorkspace | null;
+  /**
+   * All Durango workspaces associated with this thread (e.g. parallel subagents
+   * or swarm workers created during a turn), deduplicated by path.
+   * `durangoWorkspace` remains the primary workspace for backwards compatibility.
+   */
+  durangoWorkspaces?: ThreadDurangoWorkspace[];
   /** Set when the thread's workspace was removed; its next turn creates a new one. */
   durangoWorkspaceRemovedAt?: string;
   /**

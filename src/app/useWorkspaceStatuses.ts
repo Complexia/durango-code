@@ -14,7 +14,7 @@ import { createFocusCooldown } from './focusCooldown';
 //   while immediately invalidating cached state when the workspace switches to a
 //   new changeId.
 
-const POLL_MS = 8_000;
+const POLL_MS = 30_000;
 export const WORKSPACE_BATCH_CHUNK_SIZE = 100;
 export const REMOTE_SYNC_CONCURRENCY = 6;
 
@@ -521,11 +521,15 @@ export const useWorkspaceStatuses = (
     };
     window.addEventListener('focus', onResume);
     document.addEventListener('visibilitychange', onResume);
+    const unsubscribeChanged = window.orion?.onDurangoWorkspaceChanged?.(() => {
+      if (isDocumentVisible()) run();
+    });
     return () => {
       focusCooldown.cancel();
       window.clearInterval(timer);
       window.removeEventListener('focus', onResume);
       document.removeEventListener('visibilitychange', onResume);
+      unsubscribeChanged?.();
     };
   }, [enabled, targetsKey]);
 

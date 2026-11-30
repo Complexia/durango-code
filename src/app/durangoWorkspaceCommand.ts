@@ -12,7 +12,7 @@ const VALUE_WRAPPER_FLAGS: Record<string, Set<string>> = {
 };
 
 /** Options accepted before or after `ws <action>` that consume the next token as a value. */
-const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path']);
+const WS_VALUE_FLAGS = new Set(['--from', '--repo', '--change', '--thread', '--project', '--token', '--path', '--target']);
 
 function baseName(token: string): string {
   const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
@@ -220,6 +220,26 @@ export function activityRanWorkspaceCommand(activity: Pick<AgentActivity, 'title
 }
 
 /**
+ * All `ws new` / `ws create` / `ws rm` / `ws remove` commands that succeeded
+ * in a turn, in execution order. Mid-turn only finished commands count; once
+ * the turn is over, so does any that did not fail.
+ */
+export function workspaceCommandsFromActivities(
+  activities: Array<Pick<AgentActivity, 'title' | 'input' | 'status' | 'exitCode'>>,
+  turnOver: boolean
+): Array<{ action: 'new' | 'rm'; name: string }> {
+  const commands: Array<{ action: 'new' | 'rm'; name: string }> = [];
+  for (const activity of activities) {
+    if (!turnOver && activity.status !== 'done' && activity.exitCode === undefined) continue;
+    if (activity.status === 'error' || (activity.exitCode !== undefined && activity.exitCode !== 0)) continue;
+    for (const cmd of parseWorkspaceCommandsInActivity(activity)) {
+      commands.push(cmd);
+    }
+  }
+  return commands;
+}
+
+/**
  * The last `ws new` / `ws create` / `ws rm` / `ws remove` that succeeded in a
  * turn. Mid-turn only finished commands count; once the turn is over, so does
  * any that did not fail.
@@ -228,13 +248,6 @@ export function lastWorkspaceCommand(
   activities: Array<Pick<AgentActivity, 'title' | 'input' | 'status' | 'exitCode'>>,
   turnOver: boolean
 ): { action: 'new' | 'rm'; name: string } | null {
-  let last: { action: 'new' | 'rm'; name: string } | null = null;
-  for (const activity of activities) {
-    if (!turnOver && activity.status !== 'done' && activity.exitCode === undefined) continue;
-    if (activity.status === 'error' || (activity.exitCode !== undefined && activity.exitCode !== 0)) continue;
-    for (const cmd of parseWorkspaceCommandsInActivity(activity)) {
-      last = cmd;
-    }
-  }
-  return last;
+  const commands = workspaceCommandsFromActivities(activities, turnOver);
+  return commands.length > 0 ? commands[commands.length - 1]! : null;
 }

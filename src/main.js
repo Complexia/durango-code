@@ -319,13 +319,19 @@ import {
   inspectDurangoWorkspaceProject,
   landDurangoChange,
   landDurangoWorkspace,
+  listDurangoWorkspaces,
+  listThreadDurangoWorkspaces,
   locateDurangoChange,
   missingDurangoWorkspaces,
   pruneDurangoWorkspaces,
   removeDurangoWorkspace,
+  resolveOpenableWorkspaceDir,
   serveDurangoWorkspace,
+  startDurangoWorkspaceWatch,
   stopAllDurangoWorkspaceServers,
   stopDurangoWorkspaceServer,
+  stopDurangoWorkspaceWatch,
+  syncDurangoWorkspace,
 } from './main/durango-workspaces.js';
 import {
   configureOrionSourceControl,
@@ -1572,6 +1578,7 @@ app.whenReady().then(async () => {
   void initDevices().catch((error) => console.error('Device setup failed:', error));
   void installBundledCli();
   void installDurangoGitCredentials();
+  startDurangoWorkspaceWatch((payload) => sendToAllWindows('durangoWorkspace:changed', payload));
 
   // Seed the model catalog from the last discovery so the first picker render
   // and first turn never wait on provider CLIs, then revalidate it in the
@@ -2051,6 +2058,7 @@ const disposeForQuit = (reason = 'quit') => {
   cancelActiveProviderUpdate();
   disposeAntigravityLogin();
   stopAllDurangoWorkspaceServers();
+  stopDurangoWorkspaceWatch();
   // Ends agent-device sessions and stops its daemon; simulators keep running.
   // Idempotent and bounded; waitForPendingQuitWork awaits the same promise.
   void shutdownDevices();
@@ -2090,6 +2098,7 @@ const appShutdownError = () =>
 
 app.on('before-quit', () => {
   disposeAntigravityLogin();
+  stopDurangoWorkspaceWatch();
 });
 
 app.on('will-quit', (event) => {
@@ -3642,6 +3651,56 @@ ipcMain.handle('durangoWorkspace:stopServer', async (_event, input) => {
     name: input.name,
     repo: isPathInput(input.repo) ? input.repo : undefined,
   });
+});
+
+ipcMain.handle('durangoWorkspace:list', async (_event, input) => {
+  try {
+    return await listDurangoWorkspaces({ includeSizes: input?.includeSizes === true });
+  } catch (error) {
+    return { ok: false, workspaces: [], error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:listForThread', async (_event, input) => {
+  if (typeof input?.threadId !== 'string' || !input.threadId.trim()) {
+    return { ok: true, workspaces: [] };
+  }
+  try {
+    return listThreadDurangoWorkspaces({
+      threadId: input.threadId.trim(),
+      projectPath: isPathInput(input?.projectPath) ? input.projectPath : undefined,
+    });
+  } catch (error) {
+    return { ok: false, workspaces: [], error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:sync', async (_event, input) => {
+  if (!isWorkspaceNameInput(input?.name)) {
+    return { ok: false, error: 'Missing workspace name.' };
+  }
+  try {
+    await installBundledCli();
+    return await syncDurangoWorkspace({
+      path: isPathInput(input?.path) ? input.path : undefined,
+      name: input.name,
+      repo: isPathInput(input?.repo) ? input.repo : undefined,
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:openFolder', async (_event, input) => {
+  if (!isPathInput(input?.path)) return { ok: false, error: 'Missing workspace path.' };
+  try {
+    const resolved = resolveOpenableWorkspaceDir(input.path);
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const error = await shell.openPath(resolved.path);
+    return error ? { ok: false, error } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
 });
 
 // --- Orion Cloud repositories -------------------------------------------------

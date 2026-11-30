@@ -27,7 +27,7 @@ export const CLI_DEFAULT_ORIGIN = 'https://durango.sh';
  * durango.sh plus the retired code.durango.sh / orioncode.xyz, whose saved
  * tokens durango.sh still accepts.
  */
-const CLI_EQUIVALENT_ORIGINS = [CLI_DEFAULT_ORIGIN, 'https://code.durango.sh', 'https://orioncode.xyz'];
+export const CLI_EQUIVALENT_ORIGINS = [CLI_DEFAULT_ORIGIN, 'https://code.durango.sh', 'https://orioncode.xyz'];
 
 const cliPackageRoots = () => {
   // Tests run main modules outside the app bundle.

@@ -1,10 +1,18 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { bundledCliCommand, bundledCliEntry, bundledCliError, runBundledCli } from './bundled-cli.js';
+import {
+  bundledCliCommand,
+  bundledCliEntry,
+  bundledCliError,
+  bundledCliVersion,
+  CLI_DEFAULT_ORIGIN,
+  CLI_EQUIVALENT_ORIGINS,
+  runBundledCli,
+} from './bundled-cli.js';
 import { execFileAsync } from './shell-env.js';
 
 // Durango workspaces (docs/workspaces.md): an isolated checkout per thread,
@@ -98,26 +106,86 @@ export const readWorkspaceRegistry = () => {
 /**
  * Read-only view of `~/.durango/server-slots.json` with live PID/process-group
  * filtering matching `cli/orion/src/server-slots.ts` (`pruneState`).
+ * Indexes by canonical `path` when present so same-named workspaces in
+ * different repositories never alias each other, falling back to workspace name
+ * only for legacy entries lacking `path`.
  */
 export const readWorkspaceServerSlots = () => {
   const parsed = readCachedJsonFile(slotsPath());
   const running = new Set();
+  const runningPaths = new Set();
   const queued = new Set();
+  const queuedPaths = new Set();
   if (Array.isArray(parsed?.running)) {
     for (const server of parsed.running) {
-      if (server?.workspace && (pidAlive(server.pid) || groupAlive(server.childPid))) {
+      if (!(pidAlive(server?.pid) || groupAlive(server?.childPid))) continue;
+      if (typeof server?.path === 'string' && server.path.trim()) {
+        runningPaths.add(realpath(server.path));
+      } else if (typeof server?.workspace === 'string' && server.workspace) {
         running.add(server.workspace);
       }
     }
   }
   if (Array.isArray(parsed?.queue)) {
     for (const waiter of parsed.queue) {
-      if (waiter?.workspace && pidAlive(waiter.pid)) {
+      if (!pidAlive(waiter?.pid)) continue;
+      if (typeof waiter?.path === 'string' && waiter.path.trim()) {
+        queuedPaths.add(realpath(waiter.path));
+      } else if (typeof waiter?.workspace === 'string' && waiter.workspace) {
         queued.add(waiter.workspace);
       }
     }
   }
-  return { running, queued };
+  return { running, runningPaths, queued, queuedPaths };
+};
+
+const workspaceServerSlotState = (slots, { canonicalPath, name }) => {
+  if (canonicalPath && slots.runningPaths?.has(canonicalPath)) return 'running';
+  if (name && slots.running?.has(name)) return 'running';
+  if (canonicalPath && slots.queuedPaths?.has(canonicalPath)) return 'queued';
+  if (name && slots.queued?.has(name)) return 'queued';
+  return null;
+};
+
+/**
+ * Verifies that `targetPath` matches a registered workspace's canonical path in
+ * `~/.durango/workspaces.json` and resolves to an existing real directory (not a
+ * file or a symlink to a file) before passing it to `shell.openPath`.
+ */
+export const resolveOpenableWorkspaceDir = (targetPath) => {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) {
+    return { ok: false, error: 'Missing workspace path.' };
+  }
+  let targetCanonical;
+  try {
+    targetCanonical = realpathSync(targetPath);
+  } catch {
+    return { ok: false, error: 'Workspace folder not found.' };
+  }
+  const matched = readWorkspaceRegistry().find((entry) => {
+    if (typeof entry?.path !== 'string' || !entry.path) return false;
+    try {
+      return realpathSync(entry.path) === targetCanonical;
+    } catch {
+      return false;
+    }
+  });
+  if (!matched) {
+    return { ok: false, error: 'Path is not a registered Durango workspace.' };
+  }
+  try {
+    const lstat = lstatSync(targetCanonical);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+      return { ok: false, error: 'Workspace path is not a directory.' };
+    }
+    const stat = statSync(targetCanonical);
+    if (!stat.isDirectory()) {
+      return { ok: false, error: 'Workspace path is not a directory.' };
+    }
+  } catch {
+    return { ok: false, error: 'Workspace folder not found.' };
+  }
+  return { ok: true, path: targetCanonical };
 };
 
 const realpath = (value) => {
@@ -170,6 +238,147 @@ const workspaceFromCli = (workspace, relativeDir) => ({
   createdAt: workspace.createdAt ?? new Date().toISOString(),
 });
 
+const normalizeRelDir = (value) =>
+  String(value ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+
+/**
+ * Strips a TOML inline comment (`# ...`) outside quoted strings.
+ */
+const stripTomlComment = (line) => {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+};
+
+/**
+ * Extracts string elements from a TOML string array literal (`["a", "b"]`).
+ */
+const parseTomlStringArray = (raw) => {
+  const items = [];
+  const pattern = /"((?:\\.|[^"\\])*)"|'([^']*)'/g;
+  let match;
+  while ((match = pattern.exec(raw)) !== null) {
+    const value = match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : match[2];
+    if (typeof value === 'string') items.push(value);
+  }
+  return items;
+};
+
+/**
+ * Inspects `<baseRoot>/durango.toml` for `[target.<name>]` sections whose
+ * `roots` match `relativeDir` (e.g., when a sub-package of a monorepo like
+ * `code` or `chat/andromedus` is opened as a project). Returns matching target
+ * names in declaration order.
+ */
+export const inferDurangoTargetsForDir = (baseRoot, relativeDir) => {
+  const rel = normalizeRelDir(relativeDir);
+  if (!rel || typeof baseRoot !== 'string' || !baseRoot) return [];
+  let text;
+  try {
+    text = readFileSync(path.join(baseRoot, 'durango.toml'), 'utf8');
+  } catch {
+    return [];
+  }
+  const matched = [];
+  const seen = new Set();
+  let currentTarget = null;
+  let collectingRoots = false;
+  let rootsBuffer = '';
+
+  const flushRoots = () => {
+    if (!currentTarget || !collectingRoots) return;
+    const roots = parseTomlStringArray(rootsBuffer);
+    const hits = roots.some((rawRoot) => {
+      const root = normalizeRelDir(rawRoot);
+      if (!root || root === '.') return true;
+      return rel === root || rel.startsWith(`${root}/`) || root.startsWith(`${rel}/`);
+    });
+    if (hits && !seen.has(currentTarget)) {
+      seen.add(currentTarget);
+      matched.push(currentTarget);
+    }
+    collectingRoots = false;
+    rootsBuffer = '';
+  };
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    if (collectingRoots) {
+      rootsBuffer += ` ${line}`;
+      if (line.includes(']')) flushRoots();
+      continue;
+    }
+    const section = /^\[([^\[\]]+)\]$/.exec(line);
+    if (section) {
+      const header = section[1].trim();
+      const targetMatch = /^target\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))$/.exec(header);
+      currentTarget = targetMatch ? (targetMatch[1] ?? targetMatch[2] ?? targetMatch[3]) : null;
+      continue;
+    }
+    if (!currentTarget) continue;
+    const rootsMatch = /^roots\s*=\s*(.+)$/.exec(line);
+    if (rootsMatch) {
+      rootsBuffer = rootsMatch[1];
+      collectingRoots = true;
+      if (rootsBuffer.includes(']')) flushRoots();
+    }
+  }
+  flushRoots();
+  return matched;
+};
+
+const parseSemver = (version) => {
+  if (typeof version !== 'string') return null;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+};
+
+const semverAtLeast = (version, minMajor, minMinor, minPatch) => {
+  const parsed = parseSemver(version);
+  if (!parsed) return true; // unknown/dev version: assume capable and rely on runtime fallback
+  const [major, minor, patch] = parsed;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+};
+
+/**
+ * `durango-code 0.13.0` declares `--target` in its global option parser (for
+ * `deploys hotfix`), so `ws new --target` is silently accepted and ignored on
+ * `< 0.14.0`. Require `>= 0.14.0` (defaulting to `true` when unknown/dev).
+ */
+export const cliSupportsWorkspaceTargets = (version) => semverAtLeast(version, 0, 14, 0);
+
+/** `ws sync` was introduced in `durango-code >= 0.14.0` (defaults to `true` when unknown/dev). */
+export const cliSupportsWorkspaceSync = (version) => semverAtLeast(version, 0, 14, 0);
+
+const landRuns = new Map(); // canonical workspace path (or `change:<id>`) -> { promise, startedAt }
+const syncRuns = new Map(); // canonical workspace path -> { promise, startedAt }
+const serveRuns = new Map(); // workspace path -> { child, queued }
+
 /**
  * `ws new` from the project's base checkout. A name taken by an earlier
  * workspace gets a numeric suffix rather than failing the thread's turn.
@@ -177,19 +386,51 @@ const workspaceFromCli = (workspace, relativeDir) => ({
  * records the thread on the workspace, so the changes opened from it carry it
  * and a Durango task linked to the thread follows them.
  */
-export const createDurangoWorkspace = async ({ projectPath, name, threadId, env }) => {
+export const createDurangoWorkspace = async ({
+  projectPath,
+  name,
+  threadId,
+  env,
+  cliRunner = runBundledCli,
+  cliVersion,
+}) => {
   const project = await inspectDurangoWorkspaceProject(projectPath);
   if (!project.eligible) {
     return { ok: false, error: 'This project is not in a Durango repository (no durango.toml at its root).' };
   }
+  const targets = inferDurangoTargetsForDir(project.baseRoot, project.relativeDir);
+  const supportsTargets =
+    cliVersion !== undefined
+      ? cliSupportsWorkspaceTargets(cliVersion)
+      : cliRunner !== runBundledCli
+        ? true
+        : cliSupportsWorkspaceTargets(bundledCliVersion());
+  let includeTargets = targets.length > 0 && supportsTargets;
   let lastError = null;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const candidate = attempt === 0 ? name : `${name.slice(0, 45)}-${attempt + 1}`;
-    const result = await runBundledCli(['ws', 'new', candidate, '--repo', project.baseRoot, '--json'], {
+    const buildArgs = (withTargets) => [
+      'ws',
+      'new',
+      candidate,
+      '--repo',
+      project.baseRoot,
+      ...(withTargets && targets.length > 0 ? ['--target', targets.join(',')] : []),
+      '--json',
+    ];
+    const runOpts = {
       cwd: project.baseRoot,
       env: typeof threadId === 'string' && threadId ? { ...env, DURANGO_THREAD_ID: threadId } : env,
       timeout: WS_NEW_TIMEOUT_MS,
-    });
+    };
+    let result = await cliRunner(buildArgs(includeTargets), runOpts);
+    if (includeTargets && !(result.json?.ok && result.json.workspace)) {
+      const errText = bundledCliError(result, '');
+      if (/Unknown option '--target'/i.test(errText)) {
+        includeTargets = false;
+        result = await cliRunner(buildArgs(false), runOpts);
+      }
+    }
     if (result.json?.ok && result.json.workspace) {
       return {
         ok: true,
@@ -221,6 +462,133 @@ export const findDurangoWorkspace = async ({ projectPath, name }) => {
       realpath(workspace.repo ?? '') === project.baseRoot
   );
   return { ok: true, workspace: entry ? workspaceFromCli(entry, project.relativeDir) : null };
+};
+
+/**
+ * All existing registered workspaces in `~/.durango/workspaces.json` associated
+ * with `threadId` (e.g. parallel subagents or swarm workers sharing a thread).
+ * Reads the registry directly with zero subprocess spawns.
+ */
+export const listThreadDurangoWorkspaces = ({ threadId, projectPath } = {}) => {
+  if (typeof threadId !== 'string' || !threadId) return { ok: true, workspaces: [] };
+  const canonicalProject = typeof projectPath === 'string' && projectPath && existsSync(projectPath) ? realpath(projectPath) : null;
+  const seen = new Set();
+  const workspaces = [];
+  for (const entry of readWorkspaceRegistry()) {
+    if (entry?.threadId !== threadId) continue;
+    if (typeof entry.path !== 'string' || !entry.path || !existsSync(entry.path)) continue;
+    const canonicalPath = realpath(entry.path);
+    if (seen.has(canonicalPath)) continue;
+    seen.add(canonicalPath);
+    let relativeDir = '';
+    if (canonicalProject && typeof entry.repo === 'string' && entry.repo && existsSync(entry.repo)) {
+      const rel = path.relative(realpath(entry.repo), canonicalProject);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) relativeDir = rel;
+    }
+    workspaces.push({ ...workspaceFromCli(entry, relativeDir), adopted: true });
+  }
+  return { ok: true, workspaces };
+};
+
+/**
+ * `ws sync <name> --json`: rebases or fast-forwards a workspace onto latest main.
+ * Deduplicates in-flight syncs per canonical workspace path, refuses while a
+ * `land` run is active on the same workspace, and gracefully reports
+ * `{ ok: false, unsupported: true }` when an older bundled CLI predates `ws sync`.
+ */
+export const syncDurangoWorkspace = async ({
+  path: workspacePath,
+  name,
+  repo,
+  env,
+  cliRunner = runBundledCli,
+  cliVersion,
+} = {}) => {
+  if (typeof name !== 'string' || !name) return { ok: false, error: 'Missing workspace name.' };
+
+  let canonicalPath = null;
+  if (typeof workspacePath === 'string' && workspacePath) {
+    canonicalPath = realpath(workspacePath);
+  } else {
+    const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
+    const entry = readWorkspaceRegistry().find(
+      (candidate) =>
+        candidate?.name === name &&
+        (!canonicalRepo || (typeof candidate.repo === 'string' && realpath(candidate.repo) === canonicalRepo))
+    );
+    if (typeof entry?.path === 'string' && entry.path) {
+      canonicalPath = realpath(entry.path);
+    }
+  }
+  const runKey = canonicalPath ?? `${name}\0${typeof repo === 'string' && repo ? realpath(repo) : ''}`;
+
+  if ((canonicalPath && landRuns.has(canonicalPath)) || (workspacePath && landRuns.has(workspacePath))) {
+    return {
+      ok: false,
+      error: 'Cannot sync workspace while a land operation is in progress.',
+      conflict: false,
+      conflictFiles: null,
+    };
+  }
+
+  const existing = syncRuns.get(runKey);
+  if (existing) return existing.promise;
+
+  const supportsSync =
+    cliVersion !== undefined
+      ? cliSupportsWorkspaceSync(cliVersion)
+      : cliRunner !== runBundledCli
+        ? true
+        : cliSupportsWorkspaceSync(bundledCliVersion());
+  if (!supportsSync) {
+    return {
+      ok: false,
+      error: 'durango-code ws sync requires CLI >= 0.14.0.',
+      conflict: false,
+      conflictFiles: null,
+      unsupported: true,
+    };
+  }
+
+  const cwd =
+    typeof workspacePath === 'string' && workspacePath && existsSync(workspacePath)
+      ? workspacePath
+      : typeof repo === 'string' && repo && existsSync(repo)
+        ? repo
+        : os.homedir();
+  const args = ['ws', 'sync', name, ...(typeof repo === 'string' && repo ? ['--repo', repo] : []), '--json'];
+  const promise = Promise.resolve()
+    .then(async () => {
+      const result = await cliRunner(args, { cwd, env, timeout: 120_000 });
+      if (result.json?.ok) {
+        return {
+          ok: true,
+          upToDate: Boolean(result.json.upToDate),
+          baseOid: typeof result.json.baseOid === 'string' ? result.json.baseOid : null,
+          previousBase: typeof result.json.previousBase === 'string' ? result.json.previousBase : null,
+          branch: typeof result.json.branch === 'string' ? result.json.branch : null,
+          hints: Array.isArray(result.json.hints) ? result.json.hints : [],
+        };
+      }
+      const error = bundledCliError(result, 'durango-code ws sync failed.');
+      const unsupported = /Unknown ws command/i.test(error);
+      const conflict = !unsupported && (result.code === 3 || result.json?.conflict === true || /conflict/i.test(error));
+      const conflictFiles = Array.isArray(result.json?.conflictFiles) ? result.json.conflictFiles : null;
+      return {
+        ok: false,
+        error,
+        conflict,
+        conflictFiles,
+        exitCode: result.code,
+        ...(unsupported ? { unsupported: true } : {}),
+      };
+    })
+    .catch((error) => ({ ok: false, error: error?.message ?? String(error), conflict: false, conflictFiles: null }))
+    .finally(() => {
+      if (syncRuns.get(runKey)?.promise === promise) syncRuns.delete(runKey);
+    });
+  syncRuns.set(runKey, { promise, startedAt: Date.now() });
+  return promise;
 };
 
 /**
@@ -415,9 +783,6 @@ const readLocalChange = (workspacePath) => {
   }
 };
 
-const landRuns = new Map(); // workspace path -> { promise, startedAt }
-const serveRuns = new Map(); // workspace path -> { child, queued }
-
 const CHANGE_ID = /^chg_[a-z0-9]{8,40}$/;
 const VALID_CHANGE_STATUSES = new Set(['open', 'queued', 'landed', 'archived', 'abandoned']);
 const BATCH_CONCURRENCY = 16;
@@ -527,6 +892,232 @@ const findIndexedWorkspace = (index, { path: workspacePath, canonicalPath, name,
   return undefined;
 };
 
+const REPO_ID_TTL_MS = 60_000;
+const repoIdCache = new Map(); // canonical dir -> { repoId: string | null, at: number }
+const repoWebUrlCache = new Map(); // `${origin}\0${repoId}` -> string (base repo web URL without trailing slash)
+const dirSizeCache = new Map(); // canonicalPath -> { mtimeMs: number, bytes: number | null, at: number }
+const inFlightDirSizes = new Map(); // canonicalPath -> Promise<number | null>
+const DIR_SIZE_TTL_MS = 30_000;
+const DIR_SIZE_CONCURRENCY = 4;
+let activeDirSizeScans = 0;
+const dirSizeQueue = [];
+
+const runWithDirSizeSlot = (fn) =>
+  new Promise((resolve, reject) => {
+    const start = () => {
+      activeDirSizeScans += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          activeDirSizeScans -= 1;
+          const next = dirSizeQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeDirSizeScans < DIR_SIZE_CONCURRENCY) {
+      start();
+    } else {
+      dirSizeQueue.push(start);
+    }
+  });
+
+const runBounded = async (inputs, concurrency, worker) => {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, inputs.length) }, async () => {
+    while (cursor < inputs.length) {
+      const current = inputs[cursor];
+      cursor += 1;
+      await worker(current);
+    }
+  });
+  await Promise.all(workers);
+};
+
+const readDirectCliCredentials = (env) => {
+  const originRaw =
+    env?.DURANGO_CODE_ORIGIN ||
+    env?.ORION_ORIGIN ||
+    process.env.DURANGO_CODE_ORIGIN ||
+    process.env.ORION_ORIGIN ||
+    CLI_DEFAULT_ORIGIN;
+  const origin = String(originRaw).replace(/\/+$/, '');
+  const envToken =
+    env?.DURANGO_CODE_TOKEN || env?.ORION_TOKEN || process.env.DURANGO_CODE_TOKEN || process.env.ORION_TOKEN;
+  if (typeof envToken === 'string' && envToken.trim()) {
+    return { origin, token: envToken.trim() };
+  }
+  const customConfigDir =
+    env?.DURANGO_CODE_CONFIG_DIR ||
+    env?.ORION_CONFIG_DIR ||
+    process.env.DURANGO_CODE_CONFIG_DIR ||
+    process.env.ORION_CONFIG_DIR;
+  const configDir = customConfigDir || path.join(os.homedir(), '.config', 'durango-code');
+  const primary = readCachedJsonFile(path.join(configDir, 'credentials.json'));
+  const legacy = customConfigDir ? null : readCachedJsonFile(path.join(os.homedir(), '.config', 'orion', 'credentials.json'));
+  const all = primary ?? legacy ?? {};
+  const candidates = CLI_EQUIVALENT_ORIGINS.includes(origin)
+    ? [origin, ...CLI_EQUIVALENT_ORIGINS.filter((item) => item !== origin)]
+    : [origin];
+  for (const candidate of candidates) {
+    const token = all?.[candidate]?.token;
+    if (typeof token === 'string' && token.trim()) {
+      return { origin, token: token.trim() };
+    }
+  }
+  return null;
+};
+
+const invalidateCloudRepoIdCache = ({ workspacePath, repoPath } = {}) => {
+  for (const dir of [workspacePath, repoPath]) {
+    if (typeof dir === 'string' && dir) {
+      repoIdCache.delete(realpath(dir));
+    }
+  }
+};
+
+/**
+ * Resolves `orion.cloudrepoid` via `git config --get` (respecting git's real
+ * last-value-wins precedence, worktree config, and `include`/`includeIf`),
+ * cached per canonical path with a 60s TTL.
+ */
+const resolveCloudRepoId = async ({ workspacePath, repoPath, bypassCache = false } = {}) => {
+  const candidates = [workspacePath, repoPath].filter((value) => typeof value === 'string' && value && existsSync(value));
+  const now = Date.now();
+  for (const dir of candidates) {
+    const cacheKey = realpath(dir);
+    if (!bypassCache) {
+      const cached = repoIdCache.get(cacheKey);
+      if (cached && now - cached.at < REPO_ID_TTL_MS) {
+        if (cached.repoId) return cached.repoId;
+        continue;
+      }
+    }
+    try {
+      const value = await git(cacheKey, ['config', '--get', 'orion.cloudrepoid']);
+      if (value) {
+        repoIdCache.set(cacheKey, { repoId: value, at: Date.now() });
+        return value;
+      }
+    } catch {}
+    repoIdCache.set(cacheKey, { repoId: null, at: Date.now() });
+  }
+  return null;
+};
+
+const resolveRepoWebPageUrl = async ({ origin, repoId, token, fetchImpl }) => {
+  const key = `${origin}\0${repoId}`;
+  const cached = repoWebUrlCache.get(key);
+  if (cached) return cached;
+  const fallback = `${origin}/repos/${encodeURIComponent(repoId)}`;
+  try {
+    const response = await fetchImpl(`${origin}/api/git/repos/${encodeURIComponent(repoId)}`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.ok) {
+      const state = await response.json().catch(() => null);
+      const webUrl = typeof state?.repo?.webUrl === 'string' ? state.repo.webUrl.replace(/\/+$/, '') : '';
+      if (webUrl) {
+        repoWebUrlCache.set(key, webUrl);
+        return webUrl;
+      }
+    }
+  } catch {}
+  return fallback;
+};
+
+/**
+ * Fetches a Durango Source change directly via HTTP (matching `cli/orion`
+ * `getChange` + `changeUrl`), avoiding `durango-code change show` subprocess
+ * spawns. Returns `{ ok: false, fallback: true }` when credentials/repoId are
+ * unavailable or the response shape is unexpected so callers can fall back to
+ * the bundled CLI cleanly. On HTTP 404, invalidates cached `orion.cloudrepoid`
+ * and retries once if git config now points at a different repoId.
+ */
+export const fetchDurangoChangeDirect = async ({
+  workspacePath,
+  repoPath,
+  changeId,
+  env,
+  fetchImpl = globalThis.fetch,
+} = {}) => {
+  if (typeof fetchImpl !== 'function') return { ok: false, fallback: true, reason: 'no-fetch' };
+  const validId = validChangeId(changeId);
+  if (!validId) return { ok: false, fallback: true, reason: 'invalid-change-id' };
+  const creds = readDirectCliCredentials(env);
+  if (!creds) return { ok: false, fallback: true, reason: 'no-credentials' };
+  let repoId = await resolveCloudRepoId({ workspacePath, repoPath });
+  if (!repoId) return { ok: false, fallback: true, reason: 'no-repo-id' };
+
+  const requestChange = async (targetRepoId) => {
+    const url = `${creds.origin}/api/repos/${encodeURIComponent(targetRepoId)}/changes/${encodeURIComponent(validId)}`;
+    return fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${creds.token}`,
+        accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  };
+
+  let response;
+  try {
+    response = await requestChange(repoId);
+  } catch (error) {
+    return { ok: false, fallback: false, error: error?.message ?? 'Could not reach Durango Source for change status.' };
+  }
+
+  if (response.status === 404) {
+    invalidateCloudRepoIdCache({ workspacePath, repoPath });
+    const refreshedRepoId = await resolveCloudRepoId({ workspacePath, repoPath, bypassCache: true });
+    if (refreshedRepoId && refreshedRepoId !== repoId) {
+      repoId = refreshedRepoId;
+      try {
+        response = await requestChange(repoId);
+      } catch (error) {
+        return { ok: false, fallback: false, error: error?.message ?? 'Could not reach Durango Source for change status.' };
+      }
+    } else {
+      return { ok: false, fallback: true, status: 404, reason: 'http-404' };
+    }
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 404) {
+      return { ok: false, fallback: true, status: 404, reason: 'http-404' };
+    }
+    if (data && typeof data.error === 'string' && data.error) {
+      return { ok: false, fallback: false, status: response.status, error: data.error };
+    }
+    return { ok: false, fallback: true, status: response.status, reason: `http-${response.status}` };
+  }
+  if (!data || typeof data !== 'object' || !data.change || typeof data.change !== 'object') {
+    return { ok: false, fallback: true, reason: 'unexpected-response' };
+  }
+
+  let changeUrl = typeof data.url === 'string' && data.url ? data.url : null;
+  if (!changeUrl) {
+    const repoPage = await resolveRepoWebPageUrl({
+      origin: creds.origin,
+      repoId,
+      token: creds.token,
+      fetchImpl,
+    });
+    changeUrl = `${repoPage}/changes/${encodeURIComponent(validId)}`;
+  }
+
+  return {
+    ok: true,
+    repoId,
+    change: data.change,
+    url: changeUrl,
+  };
+};
+
 const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, registry, slots) => {
   const exists = typeof workspacePath === 'string' && existsSync(workspacePath);
   const local = exists ? readLocalChange(workspacePath) : {};
@@ -534,11 +1125,11 @@ const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, regist
   const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : null;
   const canonicalRepo = typeof repo === 'string' && repo ? realpath(repo) : null;
   const entry = findIndexedWorkspace(index, { path: workspacePath, canonicalPath, name, repo, canonicalRepo });
-  let server = null;
-  if (entry?.name) {
-    server = slots.running.has(entry.name) ? 'running' : slots.queued.has(entry.name) ? 'queued' : null;
-  }
-  const served = serveRuns.get(workspacePath);
+  const entryCanonicalPath = typeof entry?.path === 'string' && entry.path ? realpath(entry.path) : canonicalPath;
+  let server = entry
+    ? workspaceServerSlotState(slots, { canonicalPath: entryCanonicalPath, name: entry.name })
+    : null;
+  const served = serveRuns.get(workspacePath) ?? (canonicalPath ? serveRuns.get(canonicalPath) : undefined);
   if (!server && served) server = served.queued ? 'queued' : 'starting';
   const change = localChangeSummary(local);
   const lastUsed = exists ? workspaceLastUsedMs(workspacePath, entry?.createdAt) : 0;
@@ -549,9 +1140,10 @@ const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, regist
     registered: Boolean(entry),
     server,
     change,
-    landing: landRuns.has(workspacePath),
+    landing: Boolean((workspacePath && landRuns.has(workspacePath)) || (canonicalPath && landRuns.has(canonicalPath))),
     lastUsedAt: lastUsed > 0 ? new Date(lastUsed).toISOString() : null,
     staleDays,
+    _entryRepo: entry?.repo ?? null,
   };
 };
 
@@ -559,30 +1151,58 @@ const resolveWorkspaceStatusLocal = ({ path: workspacePath, name, repo }, regist
  * Everything the workspace bar shows. Local by default (reads
  * `~/.durango/workspaces.json`, `~/.durango/server-slots.json`, and the
  * workspace's `.durango/change.json` directly with zero subprocess spawns);
- * `remote` adds the change's Source status and URL, which needs the network
- * and a signed-in CLI.
+ * `remote` adds the change's Source status and URL via direct HTTP (falling
+ * back to `durango-code change show` only if direct credentials/repoId are
+ * unavailable).
  */
-export const durangoWorkspaceStatus = async ({ path: workspacePath, name, repo, remote = false, env }) => {
+export const durangoWorkspaceStatus = async ({
+  path: workspacePath,
+  name,
+  repo,
+  remote = false,
+  env,
+  fetchImpl,
+  cliRunner = runBundledCli,
+}) => {
   const registry = readWorkspaceRegistry();
   const slots = readWorkspaceServerSlots();
-  const base = resolveWorkspaceStatusLocal({ path: workspacePath, name, repo }, registry, slots);
+  const { _entryRepo, ...base } = resolveWorkspaceStatusLocal({ path: workspacePath, name, repo }, registry, slots);
   let change = base.change;
   if (remote && change && base.exists) {
-    const shown = await runBundledCli(['change', 'show', change.changeId, '--json'], { cwd: workspacePath, env, timeout: 30_000 }).catch(
-      () => null
-    );
-    if (shown?.json?.ok && shown.json.change) {
+    const direct = await fetchDurangoChangeDirect({
+      workspacePath,
+      repoPath: repo ?? _entryRepo,
+      changeId: change.changeId,
+      env,
+      fetchImpl,
+    });
+    if (direct.ok && direct.change) {
       change = {
         ...change,
-        status: validChangeStatus(shown.json.change.status) ?? change.status,
-        url: typeof shown.json.url === 'string' ? shown.json.url : null,
-        title: typeof shown.json.change.title === 'string' ? shown.json.change.title : null,
-        rejection: typeof shown.json.change.rejection?.message === 'string' ? shown.json.change.rejection.message : null,
+        status: validChangeStatus(direct.change.status) ?? change.status,
+        url: typeof direct.url === 'string' ? direct.url : null,
+        title: typeof direct.change.title === 'string' ? direct.change.title : null,
+        rejection: typeof direct.change.rejection?.message === 'string' ? direct.change.rejection.message : null,
       };
-    } else if (shown?.json && !shown.json.ok) {
-      change = { ...change, error: typeof shown.json.error === 'string' ? shown.json.error : 'Could not fetch change status.' };
-    } else if (!shown) {
-      change = { ...change, error: 'Could not reach Durango Source for change status.' };
+    } else if (!direct.fallback) {
+      change = { ...change, error: direct.error || 'Could not fetch change status.' };
+    } else {
+      const shown = await cliRunner(['change', 'show', change.changeId, '--json'], { cwd: workspacePath, env, timeout: 30_000 }).catch(
+        () => null
+      );
+      if (shown?.json?.ok && shown.json.change) {
+        change = {
+          ...change,
+          status: validChangeStatus(shown.json.change.status) ?? change.status,
+          url: typeof shown.json.url === 'string' ? shown.json.url : null,
+          title: typeof shown.json.change.title === 'string' ? shown.json.change.title : null,
+          rejection: typeof shown.json.change.rejection?.message === 'string' ? shown.json.change.rejection.message : null,
+        };
+      } else if (shown?.json && !shown.json.ok) {
+        change = { ...change, error: typeof shown.json.error === 'string' ? shown.json.error : 'Could not fetch change status.' };
+      } else if (!shown) {
+        change = { ...change, error: 'Could not reach Durango Source for change status.' };
+      }
     }
   }
   return { ...base, change };
@@ -608,18 +1228,6 @@ export const durangoWorkspaceStatuses = async (items) => {
   // Deduplicate disk probes by canonical path so shared/branched workspaces read once.
   const uniquePaths = [...new Set(list.map((item) => item.path))];
   const diskByRawPath = new Map();
-
-  const runBounded = async (inputs, concurrency, worker) => {
-    let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, inputs.length) }, async () => {
-      while (cursor < inputs.length) {
-        const current = inputs[cursor];
-        cursor += 1;
-        await worker(current);
-      }
-    });
-    await Promise.all(workers);
-  };
 
   const probeByCanonical = new Map();
   await runBounded(uniquePaths, BATCH_CONCURRENCY, async (rawPath) => {
@@ -661,10 +1269,10 @@ export const durangoWorkspaceStatuses = async (items) => {
       repo,
       canonicalRepo,
     });
-    let server = null;
-    if (entry?.name) {
-      server = slots.running.has(entry.name) ? 'running' : slots.queued.has(entry.name) ? 'queued' : null;
-    }
+    const entryCanonicalPath = typeof entry?.path === 'string' && entry.path ? realpath(entry.path) : probe.canonicalPath;
+    let server = entry
+      ? workspaceServerSlotState(slots, { canonicalPath: entryCanonicalPath, name: entry.name })
+      : null;
     const served = serveRuns.get(item.path) ?? serveRuns.get(probe.canonicalPath);
     if (!server && served) server = served.queued ? 'queued' : 'starting';
     statuses[item.id] = {
@@ -679,15 +1287,151 @@ export const durangoWorkspaceStatuses = async (items) => {
   return { ok: true, statuses };
 };
 
+const cachedDirSizeBytes = async (dirPath, { sizeRunner = dirSizeBytes } = {}) => {
+  const canonical = await realpathAsync(dirPath);
+  const currentMtime = mtimeMs(canonical);
+  const cached = dirSizeCache.get(canonical);
+  if (cached && cached.mtimeMs === currentMtime && Date.now() - cached.at < DIR_SIZE_TTL_MS) {
+    return cached.bytes;
+  }
+  const existing = inFlightDirSizes.get(canonical);
+  if (existing) return existing;
+  const promise = runWithDirSizeSlot(async () => {
+    const latestMtime = mtimeMs(canonical);
+    const rechecked = dirSizeCache.get(canonical);
+    if (rechecked && rechecked.mtimeMs === latestMtime && Date.now() - rechecked.at < DIR_SIZE_TTL_MS) {
+      return rechecked.bytes;
+    }
+    const bytes = await sizeRunner(canonical, 8_000);
+    dirSizeCache.set(canonical, { mtimeMs: latestMtime, bytes, at: Date.now() });
+    return bytes;
+  }).finally(() => {
+    if (inFlightDirSizes.get(canonical) === promise) {
+      inFlightDirSizes.delete(canonical);
+    }
+  });
+  inFlightDirSizes.set(canonical, promise);
+  return promise;
+};
+
+const readFreshCachedDirSize = (canonicalPath) => {
+  const cached = dirSizeCache.get(canonicalPath);
+  if (!cached || Date.now() - cached.at >= DIR_SIZE_TTL_MS) return null;
+  const currentMtime = mtimeMs(canonicalPath);
+  return cached.mtimeMs === currentMtime ? cached.bytes : null;
+};
+
+/**
+ * Full live inventory of every workspace registered in `~/.durango/workspaces.json`
+ * combined with `~/.durango/server-slots.json` and `.durango/change.json` (zero
+ * CLI subprocess spawns). Fast (<20ms) with `includeSizes: false`; pass
+ * `includeSizes: true` in a follow-up call to progressively hydrate apparent
+ * disk usage with bounded concurrency and a 30s mtime cache.
+ */
+export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner } = {}) => {
+  const registry = readWorkspaceRegistry();
+  const slots = readWorkspaceServerSlots();
+  const validEntries = registry.filter(
+    (entry) => entry && typeof entry.name === 'string' && entry.name && typeof entry.path === 'string' && entry.path
+  );
+  if (validEntries.length === 0) return { ok: true, workspaces: [] };
+
+  const probes = new Array(validEntries.length);
+  await runBounded(
+    validEntries.map((entry, idx) => ({ entry, idx })),
+    BATCH_CONCURRENCY,
+    async ({ entry, idx }) => {
+      let exists = false;
+      try {
+        await fs.access(entry.path);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      const canonicalPath = exists ? await realpathAsync(entry.path) : path.resolve(entry.path);
+      const local = exists ? await readLocalChangeAsync(canonicalPath) : {};
+      const change = localChangeSummary(local);
+      const lastUsed = exists ? workspaceLastUsedMs(canonicalPath, entry.createdAt) : Date.parse(entry.createdAt ?? '') || 0;
+      const staleDays = lastUsed > 0 ? Math.max(0, Math.floor((Date.now() - lastUsed) / (24 * 60 * 60 * 1000))) : 0;
+      const portBase = typeof entry.portBase === 'number' && Number.isFinite(entry.portBase) ? entry.portBase : null;
+      const portBlock = typeof entry.portBlock === 'number' && Number.isFinite(entry.portBlock) ? entry.portBlock : 10;
+      let server = workspaceServerSlotState(slots, { canonicalPath, name: entry.name });
+      const served = serveRuns.get(entry.path) ?? serveRuns.get(canonicalPath);
+      if (!server && served) server = served.queued ? 'queued' : 'starting';
+      const repo = typeof entry.repo === 'string' ? entry.repo : '';
+      const repoName =
+        typeof entry.repoName === 'string' && entry.repoName.trim()
+          ? entry.repoName.trim()
+          : repo
+            ? path.basename(repo)
+            : 'unknown';
+      const status =
+        typeof entry.status === 'string' && entry.status
+          ? exists
+            ? entry.status
+            : 'missing'
+          : exists
+            ? 'ready'
+            : 'missing';
+
+      probes[idx] = {
+        name: entry.name,
+        repo,
+        repoName,
+        path: entry.path,
+        exists,
+        status,
+        abandoned: Boolean(entry.abandoned),
+        createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : null,
+        lastUsedAt: lastUsed > 0 ? new Date(lastUsed).toISOString() : null,
+        staleDays,
+        portBase,
+        portBlock,
+        ports: portBase !== null ? [portBase, portBase + portBlock - 1] : null,
+        threadId: typeof entry.threadId === 'string' && entry.threadId ? entry.threadId : null,
+        server,
+        landing: landRuns.has(entry.path) || landRuns.has(canonicalPath),
+        change,
+        sizeBytes: exists ? readFreshCachedDirSize(canonicalPath) : null,
+        _canonicalPath: canonicalPath,
+        _lastUsedMs: lastUsed,
+      };
+    }
+  );
+
+  if (includeSizes) {
+    const needSize = probes.filter((item) => item && item.exists && item.sizeBytes === null);
+    await Promise.all(
+      needSize.map(async (item) => {
+        item.sizeBytes = await cachedDirSizeBytes(item._canonicalPath, sizeRunner ? { sizeRunner } : undefined);
+      })
+    );
+  }
+
+  const workspaces = probes
+    .filter(Boolean)
+    .sort((a, b) => {
+      const aRunning = a.server === 'running' ? 1 : 0;
+      const bRunning = b.server === 'running' ? 1 : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
+      if (a._lastUsedMs !== b._lastUsedMs) return b._lastUsedMs - a._lastUsedMs;
+      return a.name.localeCompare(b.name);
+    })
+    .map(({ _canonicalPath, _lastUsedMs, ...rest }) => rest);
+
+  return { ok: true, workspaces };
+};
+
 /**
  * `land`, waiting until the change is merged and live (or sent back), exactly
  * as the CLI does for an agent. Killing it would change nothing on the server,
  * so a run that outlives the window is simply forgotten on quit.
  */
-export const landDurangoWorkspace = ({ path: workspacePath, env }) => {
-  const existing = landRuns.get(workspacePath);
+export const landDurangoWorkspace = ({ path: workspacePath, env, cliRunner = runBundledCli }) => {
+  const canonicalPath = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : workspacePath;
+  const existing = landRuns.get(canonicalPath);
   if (existing) return existing.promise;
-  const promise = runBundledCli(['land', '--json'], { cwd: workspacePath, env, timeout: LAND_TIMEOUT_MS })
+  const promise = cliRunner(['land', '--json'], { cwd: workspacePath, env, timeout: LAND_TIMEOUT_MS })
     .then((result) => {
       if (result.json?.ok) {
         return { ok: true, changeId: result.json.changeId ?? null, url: result.json.url ?? null };
@@ -702,30 +1446,44 @@ export const landDurangoWorkspace = ({ path: workspacePath, env }) => {
       };
     })
     .catch((error) => ({ ok: false, error: error?.message ?? String(error) }))
-    .finally(() => landRuns.delete(workspacePath));
-  landRuns.set(workspacePath, { promise, startedAt: Date.now() });
+    .finally(() => {
+      if (landRuns.get(canonicalPath)?.promise === promise) landRuns.delete(canonicalPath);
+    });
+  landRuns.set(canonicalPath, { promise, startedAt: Date.now() });
   return promise;
 };
 
 /**
  * Where a Durango Source change can be acted on from this computer (a bot's
  * Ship / View change buttons): the workspace holding it, else a checkout of
- * its repository that knows it (`change show`). → `{ workspace?, repo, url, status }` or null.
+ * its repository that knows it (direct HTTP first, fallback `change show`).
+ * → `{ workspace?, repo, url, status }` or null.
  */
-export const locateDurangoChange = async (changeId) => {
+export const locateDurangoChange = async (changeId, { env, fetchImpl, cliRunner = runBundledCli } = {}) => {
   if (!CHANGE_ID.test(String(changeId ?? ''))) return null;
   const workspaces = readWorkspaceRegistry().filter(
     (entry) => typeof entry?.path === 'string' && existsSync(entry.path)
   );
   const holder = workspaces.find((entry) => readLocalChange(entry.path).changeId === changeId);
-  const show = async (cwd) => {
-    const shown = await runBundledCli(['change', 'show', changeId, '--json'], { cwd, timeout: 30_000 }).catch(() => null);
+  const show = async (cwd, repoPath) => {
+    const direct = await fetchDurangoChangeDirect({ workspacePath: cwd, repoPath, changeId, env, fetchImpl });
+    if (direct.ok && direct.change) {
+      return { url: direct.url ?? null, status: direct.change.status ?? null };
+    }
+    if (!direct.fallback) return null;
+    const shown = await cliRunner(['change', 'show', changeId, '--json'], { cwd, env, timeout: 30_000 }).catch(() => null);
     return shown?.json?.ok ? { url: shown.json.url ?? null, status: shown.json.change?.status ?? null } : null;
   };
-  if (holder) return { workspace: holder.path, repo: holder.repo ?? null, ...((await show(holder.path)) ?? { url: null, status: null }) };
+  if (holder) {
+    return {
+      workspace: holder.path,
+      repo: holder.repo ?? null,
+      ...((await show(holder.path, holder.repo ?? null)) ?? { url: null, status: null }),
+    };
+  }
   const repos = [...new Set(workspaces.map((entry) => entry.repo).filter((repo) => typeof repo === 'string' && existsSync(repo)))];
   for (const repo of repos) {
-    const shown = await show(repo);
+    const shown = await show(repo, repo);
     if (shown) return { repo, ...shown };
   }
   return null;
@@ -810,10 +1568,174 @@ export const stopAllDurangoWorkspaceServers = () => {
   serveRuns.clear();
 };
 
-const dirSizeBytes = async (dirPath) => {
+let activeWorkspaceWatch = null;
+
+const dirIdentity = (dir) => {
+  try {
+    const stat = statSync(dir, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Watches `~/.durango/` for atomic writes/renames of `workspaces.json` and
+ * `server-slots.json`, debouncing rapid bursts (~150ms) and invoking
+ * `onChange({ reason })`. Records the watched directory's `dev`/`ino` and
+ * revalidates every `revalidateMs` (60s) and on watcher error so replacing
+ * `~/.durango` reattaches and emits a refresh event. If `~/.durango/` does not
+ * exist yet, retries slowly until it appears. Returns a stop function;
+ * `stopDurangoWorkspaceWatch()` also stops the active watcher.
+ */
+export const startDurangoWorkspaceWatch = (
+  onChange,
+  { debounceMs = 150, retryMs = 5_000, revalidateMs = 60_000 } = {}
+) => {
+  stopDurangoWorkspaceWatch();
+  let stopped = false;
+  let watcher = null;
+  let watchedIdentity = null;
+  let debounceTimer = null;
+  let retryTimer = null;
+  let revalidateTimer = null;
+  const pendingReasons = new Set();
+
+  const clearTimers = () => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (revalidateTimer) {
+      clearInterval(revalidateTimer);
+      revalidateTimer = null;
+    }
+  };
+
+  const closeWatcher = () => {
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {}
+      watcher = null;
+    }
+    watchedIdentity = null;
+  };
+
+  const scheduleEmit = (reason) => {
+    if (stopped) return;
+    pendingReasons.add(reason);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (stopped) return;
+      const reasons = [...pendingReasons];
+      pendingReasons.clear();
+      const summary =
+        reasons.length === 1 ? reasons[0] : reasons.includes('workspaces') ? 'workspaces' : 'changed';
+      try {
+        onChange?.({ reason: summary });
+      } catch {}
+    }, debounceMs);
+    debounceTimer.unref?.();
+  };
+
+  const scheduleRetry = () => {
+    if (stopped || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      attach({ emitOnAttach: true });
+    }, retryMs);
+    retryTimer.unref?.();
+  };
+
+  const revalidate = () => {
+    if (stopped) return;
+    const current = dirIdentity(durangoHome());
+    if (!current) {
+      if (watcher) {
+        closeWatcher();
+        scheduleEmit('changed');
+      }
+      scheduleRetry();
+      return;
+    }
+    if (
+      !watcher ||
+      !watchedIdentity ||
+      current.dev !== watchedIdentity.dev ||
+      current.ino !== watchedIdentity.ino
+    ) {
+      closeWatcher();
+      attach({ emitOnAttach: true });
+    }
+  };
+
+  const attach = ({ emitOnAttach = false } = {}) => {
+    if (stopped || watcher) return;
+    const dir = durangoHome();
+    const identity = dirIdentity(dir);
+    if (!identity) {
+      scheduleRetry();
+      return;
+    }
+    try {
+      watcher = fsWatch(dir, { persistent: false }, (_eventType, filename) => {
+        const name = typeof filename === 'string' ? filename : filename ? String(filename) : '';
+        if (!name) {
+          scheduleEmit('changed');
+          return;
+        }
+        if (name === 'workspaces.json') {
+          scheduleEmit('workspaces');
+        } else if (name === 'server-slots.json') {
+          scheduleEmit('server-slots');
+        }
+      });
+      watchedIdentity = identity;
+      watcher.on('error', () => {
+        closeWatcher();
+        revalidate();
+      });
+      if (emitOnAttach) scheduleEmit('changed');
+    } catch {
+      closeWatcher();
+      scheduleRetry();
+    }
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    pendingReasons.clear();
+    clearTimers();
+    closeWatcher();
+    if (activeWorkspaceWatch === stop) activeWorkspaceWatch = null;
+  };
+
+  activeWorkspaceWatch = stop;
+  attach();
+  if (revalidateMs > 0) {
+    revalidateTimer = setInterval(revalidate, revalidateMs);
+    revalidateTimer.unref?.();
+  }
+  return stop;
+};
+
+export const stopDurangoWorkspaceWatch = () => {
+  const current = activeWorkspaceWatch;
+  activeWorkspaceWatch = null;
+  current?.();
+};
+
+const dirSizeBytes = async (dirPath, timeoutMs = 3_000) => {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
   try {
-    const { stdout } = await execFileAsync('du', ['-sk', dirPath], { timeout: 3_000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await execFileAsync('du', ['-sk', dirPath], { timeout: timeoutMs, maxBuffer: 1024 * 1024 });
     const kb = Number(String(stdout).trim().split(/\s+/)[0]);
     return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : null;
   } catch {

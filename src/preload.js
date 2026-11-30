@@ -120,18 +120,27 @@ contextBridge.exposeInMainWorld('orion', {
   removeDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:remove', input),
   durangoWorkspaceStatus: (input) => ipcRenderer.invoke('durangoWorkspace:status', input),
   durangoWorkspaceStatuses: (input) => ipcRenderer.invoke('durangoWorkspace:statuses', input),
+  listDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:list', input),
+  listThreadDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:listForThread', input),
   missingDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:missing', input),
   pruneDurangoWorkspaces: (input) => ipcRenderer.invoke('durangoWorkspace:prune', input),
   inspectDurangoWorkspaceDebris: () => ipcRenderer.invoke('durangoWorkspace:debris'),
   cleanDurangoWorkspaceDebris: (input) => ipcRenderer.invoke('durangoWorkspace:cleanDebris', input),
   diffDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:diff', input),
   landDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:land', input),
+  syncDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:sync', input),
+  openDurangoWorkspaceFolder: (input) => ipcRenderer.invoke('durangoWorkspace:openFolder', input),
   serveDurangoWorkspace: (input) => ipcRenderer.invoke('durangoWorkspace:serve', input),
   stopDurangoWorkspaceServer: (input) => ipcRenderer.invoke('durangoWorkspace:stopServer', input),
   onDurangoWorkspaceServerExited: (callback) => {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('durangoWorkspace:serverExited', listener);
     return () => ipcRenderer.removeListener('durangoWorkspace:serverExited', listener);
+  },
+  onDurangoWorkspaceChanged: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('durangoWorkspace:changed', listener);
+    return () => ipcRenderer.removeListener('durangoWorkspace:changed', listener);
   },
 
   // Agent skills and MCP servers (Settings > Skills & MCPs)

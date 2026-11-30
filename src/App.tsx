@@ -76,6 +76,7 @@ import {
   type ProviderId,
   type SidebarV2Settings,
   type Thread,
+  type ThreadDurangoWorkspace,
   type ThreadGoal,
   type ThreadTranscript,
   type TurnTokenStats,
@@ -101,7 +102,7 @@ import {
 } from './thread-branching';
 import { createThreadSteeringCoordinator } from './app/thread-steering';
 import { setSourceAttachmentAccount } from './app/sourceAttachments';
-import { activityRanWorkspaceCommand, lastWorkspaceCommand } from './app/durangoWorkspaceCommand';
+import { activityRanWorkspaceCommand, workspaceCommandsFromActivities } from './app/durangoWorkspaceCommand';
 import { Toaster, toast } from 'sonner';
 import { pendingTurns, type PendingTurn } from './app/pendingTurns';
 import { pendingRemoteSteers, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
@@ -254,7 +255,14 @@ import {
   resolveScopedInstructions,
   retargetThreadMention,
 } from './app/promptContext';
-import { durangoWorkspaceName } from './app/durangoWorkspace';
+import {
+  detachThreadDurangoWorkspace,
+  durangoWorkspaceName,
+  managedThreadDurangoWorkspace,
+  mergeThreadDurangoWorkspaces,
+  normalizeWorkspacePath,
+  threadDurangoWorkspaces,
+} from './app/durangoWorkspace';
 import { hasThreadReaderSupport } from './app/chatMentions';
 import { buildChatMentionsContext, knownDurangoChats, parseChatMentions } from './app/durangoChats';
 import {
@@ -573,10 +581,14 @@ const cloudBillingUrl = (repoWebUrl: string | null | undefined) => {
 // Where a thread's agent runs: the workspace the app made for it, else the
 // project. A workspace the agent made itself mid-thread is not a run
 // directory — the thread's sessions were recorded in the project directory.
-const threadWorkingDir = (thread: Pick<Thread, 'durangoWorkspace'> | undefined, project: Project) =>
-  thread?.durangoWorkspace && !thread.durangoWorkspace.adopted ? thread.durangoWorkspace.workingDir : project.path;
+const threadWorkingDir = (
+  thread: Pick<Thread, 'durangoWorkspace' | 'durangoWorkspaces'> | undefined,
+  project: Project
+) => {
+  const managed = managedThreadDurangoWorkspace(thread);
+  return managed ? managed.workingDir : project.path;
+};
 
-const WORKSPACE_PRESENCE_POLL_MS = 15_000;
 /** The finished-workspace sweep (sweepDurangoWorkspaces): soon after launch, then every few hours. */
 const WORKSPACE_SWEEP_FIRST_MS = 3 * 60_000;
 const WORKSPACE_SWEEP_EVERY_MS = 3 * 60 * 60_000;
@@ -588,37 +600,56 @@ const WORKSPACE_SWEEP_IDLE_DAYS = 3;
 /**
  * Threads whose workspace directory is gone (the agent ran `ws rm`, or it was
  * removed outside the app) stop pointing at it, so the composer shows the
- * project's own branch again. An adopted workspace was never the run
- * directory, so it is simply detached; a workspace the app made held the
- * thread's sessions, so they go too and the next message starts over, as after
- * Remove workspace. Those wait while an agent is still running inside it.
+ * remaining workspaces or the project's own branch again. An adopted workspace
+ * was never the run directory, so it is simply detached; a primary workspace
+ * the app made held the thread's sessions, so they go too and the next message
+ * starts over, as after Remove workspace. Those wait while an agent is still
+ * running inside it.
  */
 const releaseMissingDurangoWorkspaces = async (paths?: string[]) => {
+  const filterSet = paths ? new Set(paths.map(normalizeWorkspacePath)) : null;
   const tracked = [
     ...new Set(
       useOrionStore
         .getState()
-        .threads.flatMap((thread) => (thread.durangoWorkspace ? [thread.durangoWorkspace.path] : []))
+        .threads.flatMap((thread) => threadDurangoWorkspaces(thread).map((ws) => ws.path))
     ),
-  ].filter((path) => !paths || paths.includes(path));
+  ].filter((workspacePath) => !filterSet || filterSet.has(normalizeWorkspacePath(workspacePath)));
   if (tracked.length === 0 || !window.orion?.missingDurangoWorkspaces) return;
   const missing = await window.orion.missingDurangoWorkspaces({ paths: tracked }).catch(() => []);
   if (missing.length === 0) return;
   const removedAt = new Date().toISOString();
   let released = false;
-  for (const path of missing) {
+  for (const missingPath of missing) {
+    const missingKey = normalizeWorkspacePath(missingPath);
     const state = useOrionStore.getState();
-    const sharing = state.threads.filter((thread) => thread.durangoWorkspace?.path === path);
-    if (sharing.some((thread) => !thread.durangoWorkspace?.adopted && thread.status === 'running')) continue;
+    const sharing = state.threads.filter((thread) =>
+      threadDurangoWorkspaces(thread).some((ws) => normalizeWorkspacePath(ws.path) === missingKey)
+    );
+    if (
+      sharing.some((thread) => {
+        if (thread.status !== 'running') return false;
+        const managed = managedThreadDurangoWorkspace(thread);
+        return Boolean(managed && normalizeWorkspacePath(managed.path) === missingKey);
+      })
+    ) {
+      continue;
+    }
     for (const thread of sharing) {
+      const detached = detachThreadDurangoWorkspace(thread, missingPath);
+      if (!detached.changed) continue;
       released = true;
-      if (thread.durangoWorkspace?.adopted) {
-        state.updateThread(thread.id, { durangoWorkspace: undefined });
+      if (!detached.removedWasPrimaryNonAdopted) {
+        state.updateThread(thread.id, {
+          durangoWorkspace: detached.durangoWorkspace,
+          durangoWorkspaces: detached.durangoWorkspaces,
+        });
         continue;
       }
       void window.orion.disposeAgentThread?.(thread.id);
       state.updateThread(thread.id, {
-        durangoWorkspace: undefined,
+        durangoWorkspace: detached.durangoWorkspace,
+        durangoWorkspaces: detached.durangoWorkspaces,
         durangoWorkspaceRemovedAt: removedAt,
         agentSessionIds: undefined,
         pendingForkProviders: undefined,
@@ -629,37 +660,89 @@ const releaseMissingDurangoWorkspaces = async (paths?: string[]) => {
 };
 
 /**
- * Agents create their workspace when they start real work (the
- * durango-workspaces skill) and remove it once its change has landed. After
- * each `ws new` / `ws rm` and at the end of a turn, the thread follows: the
- * workspace the agent last made is attached (replacing an earlier one it
- * made), so the header shows it with Land / Run dev server and deleting the
- * thread cleans it up; one that is gone is released.
+ * Agents create one or more workspaces when they start real work (the
+ * durango-workspaces skill, parallel subagents, or swarms) and remove them once
+ * landed. After each `ws new` / `ws rm` and at the end of a turn, the thread
+ * reconciles both the shell commands run during the turn AND any registry
+ * entries in `~/.durango/workspaces.json` tagged with `threadId`, appending all
+ * discovered workspaces to `durangoWorkspaces` rather than discarding earlier
+ * ones; any gone workspace is released.
  */
 const syncAgentWorkspace = async (threadId: string, messageId: string, turnOver: boolean) => {
   const state = useOrionStore.getState();
   const thread = findThread(state.threads, threadId);
   if (!thread) return;
+  const project = findProjectById(state, thread.projectId);
+  const projectPath = project && !isNoProjectId(project.id) ? project.path : undefined;
+
   const message = state.transcripts[threadId]?.messages.find((candidate) => candidate.id === messageId);
-  const last = lastWorkspaceCommand(message?.activities ?? [], turnOver);
-  const current = thread.durangoWorkspace;
-  if (
-    last?.action === 'new' &&
-    /^[a-z0-9][a-z0-9_-]{0,47}$/.test(last.name) &&
-    (!current || (current.adopted && current.name !== last.name)) &&
-    window.orion?.findDurangoWorkspace
-  ) {
-    const project = findProjectById(state, thread.projectId);
-    if (project && !isNoProjectId(project.id)) {
-      const result = await window.orion.findDurangoWorkspace({ projectPath: project.path, name: last.name }).catch(() => null);
-      const latest = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.durangoWorkspace;
-      if (result?.ok && result.workspace && (!latest || (latest.adopted && latest.path !== result.workspace.path))) {
-        useOrionStore.getState().updateThread(threadId, { durangoWorkspace: { ...result.workspace, adopted: true } });
+  const commands = workspaceCommandsFromActivities(message?.activities ?? [], turnOver);
+  // Keep every workspace created in the turn that was not later removed in the same turn.
+  const activeCreatedNames: string[] = [];
+  const activeSet = new Set<string>();
+  for (const cmd of commands) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(cmd.name)) continue;
+    if (cmd.action === 'new') {
+      if (!activeSet.has(cmd.name)) {
+        activeSet.add(cmd.name);
+        activeCreatedNames.push(cmd.name);
+      }
+    } else if (cmd.action === 'rm') {
+      activeSet.delete(cmd.name);
+      const idx = activeCreatedNames.indexOf(cmd.name);
+      if (idx >= 0) activeCreatedNames.splice(idx, 1);
+    }
+  }
+
+  const discovered: ThreadDurangoWorkspace[] = [];
+  if (projectPath && window.orion?.findDurangoWorkspace && activeCreatedNames.length > 0) {
+    const existingNames = new Set(threadDurangoWorkspaces(thread).map((ws) => ws.name));
+    const toLookup = activeCreatedNames.filter((name) => !existingNames.has(name));
+    const foundList = await Promise.all(
+      toLookup.map((name) =>
+        window.orion!.findDurangoWorkspace!({ projectPath, name }).catch(() => null)
+      )
+    );
+    for (const found of foundList) {
+      if (found?.ok && found.workspace) {
+        discovered.push({ ...found.workspace, adopted: true });
       }
     }
   }
-  const workspace = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.durangoWorkspace;
-  if (workspace) await releaseMissingDurangoWorkspaces([workspace.path]);
+
+  if (window.orion?.listThreadDurangoWorkspaces) {
+    const byThread = await window.orion
+      .listThreadDurangoWorkspaces({ threadId, projectPath })
+      .catch(() => null);
+    if (byThread?.ok && Array.isArray(byThread.workspaces)) {
+      for (const ws of byThread.workspaces) {
+        discovered.push({ ...ws, adopted: true });
+      }
+    }
+  }
+
+  if (discovered.length > 0) {
+    const latestThread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+    if (latestThread) {
+      const existing = threadDurangoWorkspaces(latestThread);
+      const merged = mergeThreadDurangoWorkspaces(existing, discovered);
+      const changed =
+        merged.length !== existing.length ||
+        merged.some((ws, idx) => normalizeWorkspacePath(ws.path) !== normalizeWorkspacePath(existing[idx]?.path ?? ''));
+      if (changed) {
+        const primary = latestThread.durangoWorkspace ?? merged[0] ?? undefined;
+        useOrionStore.getState().updateThread(threadId, {
+          durangoWorkspace: primary,
+          durangoWorkspaces: merged,
+        });
+      }
+    }
+  }
+
+  const allPaths = threadDurangoWorkspaces(
+    useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)
+  ).map((ws) => ws.path);
+  if (allPaths.length > 0) await releaseMissingDurangoWorkspaces(allPaths);
 };
 
 const getStoredThreadTitle = (threadId: string) =>
@@ -748,6 +831,7 @@ const threadShellSignature = (thread: Thread): string => {
     // The header's workspace pill and run directory; an agent can attach its
     // own workspace when a turn ends, after every other field has settled.
     JSON.stringify(thread.durangoWorkspace ?? null),
+    JSON.stringify(thread.durangoWorkspaces ?? null),
     thread.durangoWorkspaceRemovedAt,
   ].join('\u0000');
   threadShellSignatureCache.set(thread, signature);
@@ -2658,8 +2742,20 @@ const App: React.FC = () => {
       : (activeThreadProject?.name ?? '');
 
   // The directory the repository controls act on: the selected thread's
-  // Durango workspace when it has one, otherwise the project.
-  const activeDurangoWorkspace = selectedThread?.durangoWorkspace ?? null;
+  // viewed Durango workspace when it has any, otherwise the project.
+  // (`threadWorkingDir` stays anchored to the thread's managed execution workspace.)
+  const [selectedWorkspacePathByThread, setSelectedWorkspacePathByThread] = useState<Record<string, string>>({});
+  const activeDurangoWorkspaces = useMemo(() => threadDurangoWorkspaces(selectedThread), [selectedThread]);
+  const primaryDurangoWorkspace = activeDurangoWorkspaces[0] ?? null;
+  const viewedWorkspacePath = selectedThread ? selectedWorkspacePathByThread[selectedThread.id] : undefined;
+  const activeDurangoWorkspace = useMemo(() => {
+    if (!primaryDurangoWorkspace) return null;
+    if (!viewedWorkspacePath) return primaryDurangoWorkspace;
+    const viewedKey = normalizeWorkspacePath(viewedWorkspacePath);
+    return (
+      activeDurangoWorkspaces.find((ws) => normalizeWorkspacePath(ws.path) === viewedKey) ?? primaryDurangoWorkspace
+    );
+  }, [activeDurangoWorkspaces, primaryDurangoWorkspace, viewedWorkspacePath]);
   const activeWorkspaceUnavailable = selectedThreadWorkspaceUnavailable;
   const activeWorkingDir = activeWorkspaceUnavailable
     ? null
@@ -3059,19 +3155,63 @@ const App: React.FC = () => {
         }
       }
 
-      // A Durango workspace no remaining thread uses goes with them, unless it
-      // still holds work that has not landed: that is never discarded silently.
-      const orphaned = new Map(
-        removedThreads.flatMap((thread) =>
-          thread.durangoWorkspace &&
-          !remaining.some((candidate) => candidate.durangoWorkspace?.path === thread.durangoWorkspace?.path)
-            ? [[thread.durangoWorkspace.path, thread.durangoWorkspace] as const]
-            : []
+      setSelectedWorkspacePathByThread((prev) => {
+        let mutated = false;
+        const next = { ...prev };
+        for (const thread of removedThreads) {
+          if (thread.id in next) {
+            delete next[thread.id];
+            mutated = true;
+          }
+        }
+        return mutated ? next : prev;
+      });
+
+      // Every Durango workspace no remaining thread uses goes with them, unless
+      // it still holds work that has not landed: that is never discarded silently.
+      // Union store-tracked workspaces with registry-tagged entries (`threadId`)
+      // so workspaces created mid-turn or by subagents are also cleaned up.
+      const remainingWorkspacePaths = new Set(
+        remaining.flatMap((candidate) =>
+          threadDurangoWorkspaces(candidate).map((ws) => normalizeWorkspacePath(ws.path))
         )
       );
+      const registryResults = window.orion?.listThreadDurangoWorkspaces
+        ? await Promise.all(
+            removedThreads.map((thread) =>
+              window.orion!.listThreadDurangoWorkspaces!({ threadId: thread.id }).catch(() => null)
+            )
+          )
+        : [];
+      const orphaned = new Map<string, ThreadDurangoWorkspace>();
+      const considerOrphan = (ws: ThreadDurangoWorkspace) => {
+        if (!ws?.path) return;
+        const key = normalizeWorkspacePath(ws.path);
+        if (!remainingWorkspacePaths.has(key) && !orphaned.has(key)) {
+          orphaned.set(key, ws);
+        }
+      };
+      for (const thread of removedThreads) {
+        for (const ws of threadDurangoWorkspaces(thread)) {
+          considerOrphan(ws);
+        }
+      }
+      for (const res of registryResults) {
+        if (res?.ok && Array.isArray(res.workspaces)) {
+          for (const ws of res.workspaces) {
+            considerOrphan(ws);
+          }
+        }
+      }
       for (const workspace of orphaned.values()) {
         void window.orion
-          ?.removeDurangoWorkspace?.({ name: workspace.name, repo: workspace.repo, path: workspace.path })
+          ?.removeDurangoWorkspace?.({
+            name: workspace.name,
+            repo: workspace.repo,
+            path: workspace.path,
+            expectedPath: workspace.path,
+            expectedCreatedAt: workspace.createdAt || undefined,
+          })
           .then((result) => {
             if (result.ok) return;
             toast.warning(`Kept Durango workspace ${workspace.name}`, {
@@ -3086,7 +3226,9 @@ const App: React.FC = () => {
   );
 
   // A workspace removed outside its thread (by another thread's agent, or in a
-  // terminal) is released from every thread that still points at it.
+  // terminal) is released from every thread that still points at it. Driven by
+  // main's `~/.durango/` watcher (with mount, focus/visibility, and a 60s
+  // visible-window safety poll for direct folder deletions like `rm -rf`).
   useEffect(() => {
     const focusCooldown = createFocusCooldown(10_000);
     const isVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
@@ -3102,13 +3244,17 @@ const App: React.FC = () => {
     };
     check();
     const timer = window.setInterval(() => {
-      if (isVisible()) check();
-    }, WORKSPACE_PRESENCE_POLL_MS);
+      if (isVisible()) void releaseMissingDurangoWorkspaces();
+    }, 60_000);
+    const unsubscribeChanged = window.orion?.onDurangoWorkspaceChanged?.(() => {
+      void releaseMissingDurangoWorkspaces();
+    });
     window.addEventListener('focus', onResume);
     document.addEventListener('visibilitychange', onResume);
     return () => {
       focusCooldown.cancel();
       window.clearInterval(timer);
+      unsubscribeChanged?.();
       window.removeEventListener('focus', onResume);
       document.removeEventListener('visibilitychange', onResume);
     };
@@ -3131,24 +3277,46 @@ const App: React.FC = () => {
       pendingTurnStartsRef.current.has(thread.id) ||
       workspaceSetupThreadIdsRef.current.has(thread.id) ||
       (workspaceRemovalThreadIdsRef.current.has(thread.id) && !ownRemoval.has(thread.id));
-    const busyPaths = (exceptIds: Set<string> = new Set()) => [
-      ...new Set(
-        useOrionStore
-          .getState()
-          .threads.flatMap((thread) =>
-            thread.durangoWorkspace && !exceptIds.has(thread.id) && busy(thread) ? [thread.durangoWorkspace.path] : []
-          )
-      ),
-    ];
+    const busyPaths = async (exceptIds: Set<string> = new Set()) => {
+      const threads = useOrionStore.getState().threads;
+      const busyThreadIds = new Set<string>();
+      const keep = new Set<string>();
+      for (const thread of threads) {
+        if (exceptIds.has(thread.id) || !busy(thread)) continue;
+        busyThreadIds.add(thread.id);
+        for (const ws of threadDurangoWorkspaces(thread)) {
+          keep.add(ws.path);
+        }
+      }
+      // Also protect any workspace in ~/.durango/workspaces.json whose threadId
+      // belongs to a busy thread (e.g. parallel subagents not yet adopted into the store).
+      if (busyThreadIds.size > 0 && orion.listDurangoWorkspaces) {
+        const listed = await orion.listDurangoWorkspaces({ includeSizes: false }).catch(() => null);
+        if (listed?.ok && Array.isArray(listed.workspaces)) {
+          for (const entry of listed.workspaces) {
+            if (entry.threadId && busyThreadIds.has(entry.threadId) && entry.path) {
+              keep.add(entry.path);
+            }
+          }
+        }
+      }
+      return [...keep];
+    };
     const plan = await orion.pruneDurangoWorkspaces({
       dryRun: true,
-      keep: busyPaths(),
+      keep: await busyPaths(),
       idleDays: WORKSPACE_SWEEP_IDLE_DAYS,
     });
     if (!plan.ok || !plan.removed?.length) return;
     const now = Date.now();
-    const sharing = (workspacePath: string) =>
-      useOrionStore.getState().threads.filter((thread) => thread.durangoWorkspace?.path === workspacePath);
+    const sharing = (workspacePath: string) => {
+      const targetKey = normalizeWorkspacePath(workspacePath);
+      return useOrionStore
+        .getState()
+        .threads.filter((thread) =>
+          threadDurangoWorkspaces(thread).some((ws) => normalizeWorkspacePath(ws.path) === targetKey)
+        );
+    };
     const quietFor = (reason: string) =>
       reason === 'idle' ? WORKSPACE_SWEEP_IDLE_DAYS * 24 * 60 * 60_000 : reason === 'missing' ? 0 : WORKSPACE_SWEEP_GRACE_MS;
     const candidates = plan.removed.filter((verdict) =>
@@ -3173,7 +3341,7 @@ const App: React.FC = () => {
       await Promise.all([...threadIds].map((id) => disposeThreadRuntime(id)));
       const result = await orion.pruneDurangoWorkspaces({
         only: stillQuiet.map((verdict) => verdict.path),
-        keep: busyPaths(threadIds),
+        keep: await busyPaths(threadIds),
         idleDays: WORKSPACE_SWEEP_IDLE_DAYS,
       });
       if (!result.removed?.length) return;
@@ -3209,15 +3377,19 @@ const App: React.FC = () => {
     };
   }, [sweepDurangoWorkspaces]);
 
-  // Removes a thread's Durango workspace (and with it, the workspace of every
-  // branch or subagent sharing it). Their sessions were recorded inside it, so
-  // they are cleared: the next message starts a fresh session in a new one.
+  // Removes a thread's Durango workspace (and detaches it from every branch or
+  // subagent sharing it). When the primary app-managed workspace is removed,
+  // sessions recorded inside it are cleared so the next message starts fresh.
   const handleRemoveThreadWorkspace = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, targetWorkspace?: ThreadDurangoWorkspace) => {
       const state = useOrionStore.getState();
-      const workspace = state.threads.find((thread) => thread.id === threadId)?.durangoWorkspace;
+      const targetThread = state.threads.find((thread) => thread.id === threadId);
+      const workspace = targetWorkspace ?? targetThread?.durangoWorkspace ?? threadDurangoWorkspaces(targetThread)[0];
       if (!workspace || !window.orion?.removeDurangoWorkspace) return;
-      const sharing = state.threads.filter((thread) => thread.durangoWorkspace?.path === workspace.path);
+      const targetKey = normalizeWorkspacePath(workspace.path);
+      const sharing = state.threads.filter((thread) =>
+        threadDurangoWorkspaces(thread).some((ws) => normalizeWorkspacePath(ws.path) === targetKey)
+      );
       const sharingIds = sharing.map((thread) => thread.id);
       if (sharingIds.some((id) => workspaceRemovalThreadIdsRef.current.has(id))) return;
       if (sharing.some((thread) => thread.status === 'running' || activeRunsByThreadRef.current[thread.id])) {
@@ -3243,6 +3415,8 @@ const App: React.FC = () => {
           name: workspace.name,
           repo: workspace.repo,
           path: workspace.path,
+          expectedPath: workspace.path,
+          expectedCreatedAt: workspace.createdAt || undefined,
         });
         if (!result.ok && result.unlanded) {
           const discardConfirmed = await confirmDialog({
@@ -3260,6 +3434,8 @@ const App: React.FC = () => {
             repo: workspace.repo,
             path: workspace.path,
             force: true,
+            expectedPath: workspace.path,
+            expectedCreatedAt: workspace.createdAt || undefined,
           });
         }
         if (!result.ok) {
@@ -3267,13 +3443,25 @@ const App: React.FC = () => {
           return;
         }
         const removedAt = new Date().toISOString();
+        const latestThreads = useOrionStore.getState().threads;
         for (const thread of sharing) {
-          updateThread(thread.id, {
-            durangoWorkspace: undefined,
-            durangoWorkspaceRemovedAt: removedAt,
-            agentSessionIds: undefined,
-            pendingForkProviders: undefined,
-          });
+          const liveThread = latestThreads.find((candidate) => candidate.id === thread.id) ?? thread;
+          const detached = detachThreadDurangoWorkspace(liveThread, workspace.path);
+          if (!detached.changed) continue;
+          if (!detached.removedWasPrimaryNonAdopted) {
+            updateThread(thread.id, {
+              durangoWorkspace: detached.durangoWorkspace,
+              durangoWorkspaces: detached.durangoWorkspaces,
+            });
+          } else {
+            updateThread(thread.id, {
+              durangoWorkspace: detached.durangoWorkspace,
+              durangoWorkspaces: detached.durangoWorkspaces,
+              durangoWorkspaceRemovedAt: removedAt,
+              agentSessionIds: undefined,
+              pendingForkProviders: undefined,
+            });
+          }
         }
         await flushOrionThreadsSave();
         toast.success(`Removed Durango workspace ${workspace.name}`);
@@ -6434,7 +6622,7 @@ const App: React.FC = () => {
       const thread = state.threads.find((candidate) => candidate.id === threadId);
       if (!thread) return { ok: false, error: 'Thread no longer exists' };
       if (
-        thread.durangoWorkspace !== undefined ||
+        managedThreadDurangoWorkspace(thread) !== undefined ||
         state.durangoWorkspaceSettings?.enabled === false ||
         thread.parentThreadId ||
         thread.branchedFromThreadId ||
@@ -6464,17 +6652,26 @@ const App: React.FC = () => {
           };
         }
         const workspace = result.workspace;
-        if (!useOrionStore.getState().threads.some((candidate) => candidate.id === threadId)) {
+        const liveThread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+        if (!liveThread) {
           // Deleted while the workspace was being made: nothing can use it.
           void window.orion.removeDurangoWorkspace?.({
             name: workspace.name,
             repo: workspace.repo,
             path: workspace.path,
             force: true,
+            expectedPath: workspace.path,
+            expectedCreatedAt: workspace.createdAt || undefined,
           });
           return { ok: false, error: 'Thread no longer exists' };
         }
-        updateThread(threadId, { durangoWorkspace: workspace });
+        const existingWorkspaces = threadDurangoWorkspaces(liveThread);
+        const mergedWorkspaces =
+          existingWorkspaces.length > 0 ? mergeThreadDurangoWorkspaces([workspace], existingWorkspaces) : undefined;
+        updateThread(threadId, {
+          durangoWorkspace: workspace,
+          ...(mergedWorkspaces ? { durangoWorkspaces: mergedWorkspaces } : {}),
+        });
         // Record it before the agent starts, so a crash can never leave a
         // session in the workspace that the thread does not know about.
         await flushOrionThreadsSave();
@@ -12423,10 +12620,20 @@ const App: React.FC = () => {
         )}
         {showLocalGitControls && activeDurangoWorkspace && (
           <DurangoWorkspaceControl
-            workspace={activeDurangoWorkspace}
+            workspace={primaryDurangoWorkspace ?? activeDurangoWorkspace}
+            workspaces={activeDurangoWorkspaces}
+            selectedPath={activeDurangoWorkspace.path}
+            onSelectWorkspace={(ws) => {
+              if (!selectedThread) return;
+              setSelectedWorkspacePathByThread((prev) =>
+                prev[selectedThread.id] === ws.path ? prev : { ...prev, [selectedThread.id]: ws.path }
+              );
+            }}
             disabled={repositoryOperationBusy || activeWorkspaceUnavailable}
-            onRemove={() => void handleRemoveThreadWorkspace(selectedThread.id)}
+            onRemove={() => void handleRemoveThreadWorkspace(selectedThread.id, activeDurangoWorkspace)}
+            onRemoveWorkspace={(ws) => void handleRemoveThreadWorkspace(selectedThread.id, ws)}
             onMissing={() => void releaseMissingDurangoWorkspaces([activeDurangoWorkspace.path])}
+            onMissingWorkspace={(ws) => void releaseMissingDurangoWorkspaces([ws.path])}
             onChangeObserved={(observed) => {
               const live = useOrionStore.getState();
               const current = live.threads.find((t) => t.id === selectedThread.id);

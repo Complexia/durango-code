@@ -2,8 +2,15 @@ import assert from 'node:assert/strict';
 import {
   activityRanWorkspaceCommand,
   lastWorkspaceCommand,
+  workspaceCommandsFromActivities,
   workspaceNameFromWsArgs,
 } from '../src/app/durangoWorkspaceCommand.ts';
+import {
+  detachThreadDurangoWorkspace,
+  managedThreadDurangoWorkspace,
+  mergeThreadDurangoWorkspaces,
+  threadDurangoWorkspaces,
+} from '../src/app/durangoWorkspace.ts';
 
 // Value flags (including --thread, --project, --repo with spaces, and --flag=value).
 assert.equal(workspaceNameFromWsArgs('--thread th_123 fix-bug'), 'fix-bug');
@@ -147,5 +154,138 @@ assert.deepEqual(
   lastWorkspaceCommand([{ title: 'ds ws create pending-ws', status: 'running' }], true),
   { action: 'new', name: 'pending-ws' }
 );
+
+// M2: --target value flag does not steal workspace name.
+assert.equal(workspaceNameFromWsArgs('--target durango-code-desktop my-desktop-ws'), 'my-desktop-ws');
+assert.deepEqual(
+  lastWorkspaceCommand([{ title: 'ds ws new --target code,cli my-desktop-ws', status: 'done' }], false),
+  { action: 'new', name: 'my-desktop-ws' }
+);
+
+// M4: workspaceCommandsFromActivities extracts ALL workspace commands across a turn.
+assert.deepEqual(
+  workspaceCommandsFromActivities(
+    [
+      { title: 'ds ws new worker-1 && ds ws new worker-2', status: 'done' },
+      {
+        title: 'Command - durango-code ws create worker-3',
+        input: JSON.stringify({ command: 'durango-code ws create --target code worker-3' }),
+        status: 'done',
+      },
+      { title: 'ds ws new bad-worker', status: 'error', exitCode: 1 },
+      { title: 'ds ws rm worker-2', status: 'done' },
+      { title: 'ds ws new pending-worker', status: 'running' },
+    ],
+    false
+  ),
+  [
+    { action: 'new', name: 'worker-1' },
+    { action: 'new', name: 'worker-2' },
+    { action: 'new', name: 'worker-3' },
+    { action: 'rm', name: 'worker-2' },
+  ]
+);
+assert.deepEqual(
+  workspaceCommandsFromActivities(
+    [
+      { title: 'ds ws new worker-1', status: 'done' },
+      { title: 'ds ws new pending-worker', status: 'running' },
+    ],
+    true
+  ),
+  [
+    { action: 'new', name: 'worker-1' },
+    { action: 'new', name: 'pending-worker' },
+  ]
+);
+
+// M4: multi-workspace thread helpers (union, merge/dedupe, detach/promotion).
+const wsA = {
+  name: 'ws-a',
+  path: '/tmp/ws/a',
+  workingDir: '/tmp/ws/a',
+  repo: '/tmp/repo',
+  portBase: 3100,
+  portBlock: 10,
+  createdAt: '2026-01-01T00:00:00.000Z',
+};
+const wsB = {
+  name: 'ws-b',
+  path: '/tmp/ws/b',
+  workingDir: '/tmp/ws/b',
+  repo: '/tmp/repo',
+  portBase: 3200,
+  portBlock: 10,
+  createdAt: '2026-01-01T00:01:00.000Z',
+  adopted: true,
+};
+const wsC = {
+  name: 'ws-c',
+  path: '/tmp/ws/c',
+  workingDir: '/tmp/ws/c',
+  repo: '/tmp/repo',
+  portBase: 3300,
+  portBlock: 10,
+  createdAt: '2026-01-01T00:02:00.000Z',
+  adopted: true,
+};
+assert.deepEqual(
+  threadDurangoWorkspaces({ durangoWorkspace: wsA, durangoWorkspaces: [{ ...wsA, path: '/tmp/ws/a/' }, wsB] }).map(
+    (w) => w.name
+  ),
+  ['ws-a', 'ws-b']
+);
+const merged = mergeThreadDurangoWorkspaces([wsA], [{ ...wsA, adopted: true }, wsB, wsC]);
+assert.deepEqual(merged.map((w) => w.name), ['ws-a', 'ws-b', 'ws-c']);
+assert.equal(merged[0].adopted, undefined, 'merge preserves primary non-adopted flag');
+
+const detachedPrimary = detachThreadDurangoWorkspace({ durangoWorkspace: wsA, durangoWorkspaces: [wsA, wsB] }, '/tmp/ws/a');
+assert.equal(detachedPrimary.changed, true);
+assert.equal(detachedPrimary.removedWasPrimaryNonAdopted, true);
+assert.equal(
+  detachedPrimary.durangoWorkspace,
+  undefined,
+  'removing primary managed workspace does not promote adopted workspace into durangoWorkspace'
+);
+assert.deepEqual(detachedPrimary.durangoWorkspaces?.map((w) => w.name), ['ws-b'], 'preserves remaining adopted workspaces');
+assert.equal(
+  managedThreadDurangoWorkspace({
+    durangoWorkspace: detachedPrimary.durangoWorkspace,
+    durangoWorkspaces: detachedPrimary.durangoWorkspaces,
+  }),
+  undefined,
+  'thread has no managed workspace after primary managed removal even when adopted workspaces remain'
+);
+
+const detachedSecondaryAdopted = detachThreadDurangoWorkspace(
+  { durangoWorkspace: wsA, durangoWorkspaces: [wsA, wsB] },
+  '/tmp/ws/b'
+);
+assert.equal(detachedSecondaryAdopted.changed, true);
+assert.equal(detachedSecondaryAdopted.removedWasPrimaryNonAdopted, false);
+assert.equal(detachedSecondaryAdopted.durangoWorkspace?.name, 'ws-a', 'keeps managed primary workspace');
+assert.deepEqual(detachedSecondaryAdopted.durangoWorkspaces?.map((w) => w.name), ['ws-a']);
+assert.equal(
+  managedThreadDurangoWorkspace({
+    durangoWorkspace: detachedSecondaryAdopted.durangoWorkspace,
+    durangoWorkspaces: detachedSecondaryAdopted.durangoWorkspaces,
+  })?.name,
+  'ws-a'
+);
+
+const detachedAdoptedPrimary = detachThreadDurangoWorkspace(
+  { durangoWorkspace: wsB, durangoWorkspaces: [wsB, wsC] },
+  '/tmp/ws/b'
+);
+assert.equal(detachedAdoptedPrimary.changed, true);
+assert.equal(detachedAdoptedPrimary.removedWasPrimaryNonAdopted, false);
+assert.equal(detachedAdoptedPrimary.durangoWorkspace?.name, 'ws-c', 'promotes next adopted workspace when primary was already adopted');
+assert.deepEqual(detachedAdoptedPrimary.durangoWorkspaces?.map((w) => w.name), ['ws-c']);
+
+const detachedLast = detachThreadDurangoWorkspace({ durangoWorkspace: wsB, durangoWorkspaces: [wsB] }, '/tmp/ws/b');
+assert.equal(detachedLast.changed, true);
+assert.equal(detachedLast.removedWasPrimaryNonAdopted, false);
+assert.equal(detachedLast.durangoWorkspace, undefined);
+assert.equal(detachedLast.durangoWorkspaces, undefined);
 
 console.log('Durango workspace command parser tests passed');

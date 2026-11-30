@@ -2025,7 +2025,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
             </>
           )}
 
-          {settingsTab === 'workspaces' && <WorkspacesSettings />}
+          {settingsTab === 'workspaces' && <WorkspacesSettings onOpenThread={handleOpenThreadFromSettings} />}
 
           {settingsTab === 'usage' && (
             <React.Suspense fallback={null}>

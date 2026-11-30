@@ -269,6 +269,45 @@ export type DurangoLegacyDebris = {
   bytes: number | null;
 };
 
+export type DurangoWorkspaceListItem = {
+  name: string;
+  repo: string;
+  repoName: string;
+  path: string;
+  exists: boolean;
+  status: string;
+  abandoned: boolean;
+  createdAt: string | null;
+  lastUsedAt: string | null;
+  staleDays: number;
+  portBase: number | null;
+  portBlock: number;
+  ports: [number, number] | null;
+  threadId: string | null;
+  server: 'running' | 'queued' | 'starting' | null;
+  landing: boolean;
+  change: DurangoWorkspaceStatus['change'];
+  sizeBytes: number | null;
+};
+
+export type DurangoWorkspaceSyncResult =
+  | {
+      ok: true;
+      upToDate: boolean;
+      baseOid: string | null;
+      previousBase: string | null;
+      branch: string | null;
+      hints: string[];
+    }
+  | {
+      ok: false;
+      error: string;
+      conflict?: boolean;
+      conflictFiles?: string[] | null;
+      exitCode?: number;
+      unsupported?: boolean;
+    };
+
 /**
  * One agent skill directory under ~/.claude/skills (active) or
  * ~/.claude/skills-disabled (deactivated by Orion). The filesystem is the only
@@ -1767,6 +1806,13 @@ type OrionCodexBrowserIntegrationStatus = {
       durangoWorkspaceStatuses?: (input: {
         workspaces: Array<{ id: string; path: string; name?: string; repo?: string }>;
       }) => Promise<{ ok: boolean; statuses: Record<string, DurangoWorkspaceStatus>; error?: string }>;
+      listDurangoWorkspaces?: (input?: {
+        includeSizes?: boolean;
+      }) => Promise<{ ok: boolean; workspaces: DurangoWorkspaceListItem[]; error?: string }>;
+      listThreadDurangoWorkspaces?: (input: {
+        threadId: string;
+        projectPath?: string;
+      }) => Promise<{ ok: boolean; workspaces: import('./store').ThreadDurangoWorkspace[]; error?: string }>;
       /** The workspace directories in `paths` that no longer exist. */
       missingDurangoWorkspaces?: (input: { paths: string[] }) => Promise<string[]>;
       /** `durango-code ws prune`: removes workspaces whose change merged or was abandoned, or that sat idle with no change. */
@@ -1818,6 +1864,15 @@ type OrionCodexBrowserIntegrationStatus = {
         exitCode?: number;
         error?: string;
       }>;
+      syncDurangoWorkspace?: (input: {
+        path?: string;
+        name: string;
+        repo?: string;
+      }) => Promise<DurangoWorkspaceSyncResult>;
+      openDurangoWorkspaceFolder?: (input: { path: string }) => Promise<{
+        ok: boolean;
+        error?: string;
+      }>;
       serveDurangoWorkspace?: (input: { path: string; name: string; repo?: string }) => Promise<{
         ok: boolean;
         error?: string;
@@ -1828,6 +1883,9 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       onDurangoWorkspaceServerExited?: (
         cb: (payload: { path: string; code: number; error: string | null }) => void
+      ) => () => void;
+      onDurangoWorkspaceChanged?: (
+        cb: (payload: { reason: string }) => void
       ) => () => void;
       listSkills?: (input?: { projectDir?: string | null }) => Promise<SkillsListResult>;
       /** Omit `paths` to let the user pick folders, SKILL.md files, or .zip archives. */

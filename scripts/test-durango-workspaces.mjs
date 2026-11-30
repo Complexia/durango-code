@@ -419,6 +419,583 @@ try {
   });
   assert.deepEqual([existing.signedIn, existing.created], [true, false]);
 
+  // --- M2: target inference & --target fallback ----------------------------------
+  await fs.writeFile(
+    path.join(repo, 'durango.toml'),
+    [
+      '[workspace]',
+      'port_block = 10',
+      '',
+      '[target.app-web]',
+      'roots = ["app"] # inline comment',
+      '',
+      '[target.multi-pkg]',
+      'roots = [',
+      '  "packages/core",',
+      '  "app/sub",',
+      ']',
+      '',
+      '[target.other]',
+      'roots = ["other"]',
+    ].join('\n')
+  );
+  assert.deepEqual(
+    workspaces.inferDurangoTargetsForDir(repo, 'app'),
+    ['app-web', 'multi-pkg'],
+    'infers matching targets from single-line and multi-line roots'
+  );
+  assert.deepEqual(
+    workspaces.inferDurangoTargetsForDir(repo, 'app/sub/nested'),
+    ['app-web', 'multi-pkg'],
+    'matches nested subdirectories of target roots'
+  );
+  assert.deepEqual(workspaces.inferDurangoTargetsForDir(repo, ''), [], 'empty relativeDir returns no targets');
+
+  // Semver capability gating: 0.13.0 skips --target; >= 0.14.0 (or unknown) forwards --target and retries on Unknown option.
+  assert.equal(workspaces.cliSupportsWorkspaceTargets('0.11.0'), false);
+  assert.equal(workspaces.cliSupportsWorkspaceTargets('0.13.0'), false);
+  assert.equal(workspaces.cliSupportsWorkspaceTargets('0.14.0'), true);
+  assert.equal(workspaces.cliSupportsWorkspaceTargets('1.0.0'), true);
+  assert.equal(workspaces.cliSupportsWorkspaceTargets(null), true, 'unknown/dev CLI version defaults to capable');
+  assert.equal(workspaces.cliSupportsWorkspaceSync('0.13.0'), false);
+  assert.equal(workspaces.cliSupportsWorkspaceSync('0.14.0'), true);
+
+  const gated013Calls = [];
+  const gated013Created = await workspaces.createDurangoWorkspace({
+    projectPath: path.join(repo, 'app'),
+    name: 'gated-013-ws',
+    cliVersion: '0.13.0',
+    cliRunner: async (args) => {
+      gated013Calls.push(args);
+      return {
+        code: 0,
+        stdout: '',
+        stderr: '',
+        json: {
+          ok: true,
+          workspace: {
+            name: 'gated-013-ws',
+            path: path.join(testRoot, 'fake-ws-013'),
+            repo,
+            portBase: 3190,
+            portBlock: 10,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      };
+    },
+  });
+  assert.equal(gated013Created.ok, true);
+  assert.equal(gated013Calls.length, 1);
+  assert.equal(gated013Calls[0].includes('--target'), false, '0.13.0 capability gate omits --target');
+
+  // Mock cliRunner with >= 0.14.0 verifies --target is passed first and retried without --target on Unknown option.
+  const recordedCliCalls = [];
+  const targetRetryCreated = await workspaces.createDurangoWorkspace({
+    projectPath: path.join(repo, 'app'),
+    name: 'target-retry-ws',
+    threadId: 'thread_m4_a',
+    cliVersion: '0.14.0',
+    cliRunner: async (args) => {
+      recordedCliCalls.push(args);
+      if (args.includes('--target')) {
+        return { code: 1, stdout: '', stderr: "Unknown option '--target'\n", json: null };
+      }
+      return {
+        code: 0,
+        stdout: '',
+        stderr: '',
+        json: {
+          ok: true,
+          workspace: {
+            name: 'target-retry-ws',
+            path: path.join(testRoot, 'fake-ws-dir'),
+            repo,
+            portBase: 3200,
+            portBlock: 10,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      };
+    },
+  });
+  assert.equal(targetRetryCreated.ok, true);
+  assert.equal(recordedCliCalls.length, 2, 'retries once without --target on Unknown option');
+  assert.ok(recordedCliCalls[0].includes('--target'), 'first attempt passes --target on >= 0.14.0');
+  assert.equal(recordedCliCalls[0][recordedCliCalls[0].indexOf('--target') + 1], 'app-web,multi-pkg');
+  assert.equal(recordedCliCalls[1].includes('--target'), false, 'second attempt omits --target');
+
+  // Real bundled CLI (0.13.0) also falls back cleanly when --target is inferred.
+  const realTargetWs1 = await workspaces.createDurangoWorkspace({
+    projectPath: path.join(repo, 'app'),
+    name: 'm4-worker-1',
+    threadId: 'thread_swarm_1',
+  });
+  assert.equal(realTargetWs1.ok, true, realTargetWs1.error);
+  const realTargetWs2 = await workspaces.createDurangoWorkspace({
+    projectPath: path.join(repo, 'app'),
+    name: 'm4-worker-2',
+    threadId: 'thread_swarm_1',
+  });
+  assert.equal(realTargetWs2.ok, true, realTargetWs2.error);
+
+  // --- M4 & M5: listThreadDurangoWorkspaces & listDurangoWorkspaces --------------
+  // Ensure workspaces.json has threadId tagged on both workspaces (older CLIs may not persist DURANGO_THREAD_ID).
+  const registryFile = path.join(process.env.HOME, '.durango', 'workspaces.json');
+  const rawReg = JSON.parse(await fs.readFile(registryFile, 'utf8'));
+  for (const entry of rawReg.workspaces) {
+    if (entry.name === 'm4-worker-1' || entry.name === 'm4-worker-2') {
+      entry.threadId = 'thread_swarm_1';
+    }
+  }
+  await writeJsonAtomic(registryFile, rawReg);
+
+  const threadListed = workspaces.listThreadDurangoWorkspaces({
+    threadId: 'thread_swarm_1',
+    projectPath: path.join(repo, 'app'),
+  });
+  assert.equal(threadListed.ok, true);
+  assert.deepEqual(
+    threadListed.workspaces.map((w) => w.name).sort(),
+    ['m4-worker-1', 'm4-worker-2'],
+    'discovers all registered workspaces for a threadId'
+  );
+  assert.equal(threadListed.workspaces[0].workingDir, path.join(threadListed.workspaces[0].path, 'app'));
+
+  const fastList = await workspaces.listDurangoWorkspaces({ includeSizes: false });
+  assert.equal(fastList.ok, true);
+  assert.equal(fastList.workspaces.length, 2);
+  const listedWorker1 = fastList.workspaces.find((w) => w.name === 'm4-worker-1');
+  assert.ok(listedWorker1);
+  assert.equal(listedWorker1.exists, true);
+  assert.equal(listedWorker1.threadId, 'thread_swarm_1');
+  assert.equal(listedWorker1.repoName, path.basename(repo));
+  assert.deepEqual(listedWorker1.ports, [listedWorker1.portBase, listedWorker1.portBase + listedWorker1.portBlock - 1]);
+  assert.equal(listedWorker1.sizeBytes, null, 'includeSizes:false skips du');
+
+  const sizedList = await workspaces.listDurangoWorkspaces({ includeSizes: true });
+  assert.equal(sizedList.ok, true);
+  const sizedWorker1 = sizedList.workspaces.find((w) => w.name === 'm4-worker-1');
+  assert.ok(
+    process.platform === 'win32' || (typeof sizedWorker1.sizeBytes === 'number' && sizedWorker1.sizeBytes >= 0),
+    'includeSizes:true hydrates apparent sizeBytes'
+  );
+
+  // --- M5: syncDurangoWorkspace (mock success/conflict + real 0.13.0 unsupported) --
+  const syncOk = await workspaces.syncDurangoWorkspace({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+    cliRunner: async (args) => {
+      assert.deepEqual(args, ['ws', 'sync', 'm4-worker-1', '--repo', repo, '--json']);
+      return {
+        code: 0,
+        stdout: '',
+        stderr: '',
+        json: { ok: true, upToDate: false, baseOid: 'abc123', previousBase: 'def456', branch: 'main', hints: ['bun install'] },
+      };
+    },
+  });
+  assert.equal(syncOk.ok, true);
+  assert.equal(syncOk.upToDate, false);
+  assert.equal(syncOk.baseOid, 'abc123');
+  assert.deepEqual(syncOk.hints, ['bun install']);
+
+  const syncConflict = await workspaces.syncDurangoWorkspace({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+    cliRunner: async () => ({
+      code: 3,
+      stdout: '',
+      stderr: '',
+      json: { ok: false, error: 'Rebase conflict', conflict: true, conflictFiles: ['app/index.js'] },
+    }),
+  });
+  assert.equal(syncConflict.ok, false);
+  assert.equal(syncConflict.conflict, true);
+  assert.deepEqual(syncConflict.conflictFiles, ['app/index.js']);
+
+  // Against the real bundled CLI (< 0.14.0): returns unsupported:true cleanly.
+  const syncUnsupported = await workspaces.syncDurangoWorkspace({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+  });
+  assert.equal(syncUnsupported.ok, false);
+  assert.equal(syncUnsupported.unsupported, true, `expected unsupported:true, got ${JSON.stringify(syncUnsupported)}`);
+
+  // In-flight sync deduplication per canonical path + refusal while land is active.
+  const syncSymlink = path.join(testRoot, 'm4-worker-1-link');
+  await fs.symlink(realTargetWs1.workspace.path, syncSymlink);
+  try {
+    let syncRunnerCalls = 0;
+    let releaseSync;
+    const syncGate = new Promise((resolve) => {
+      releaseSync = resolve;
+    });
+    const slowSyncRunner = async () => {
+      syncRunnerCalls += 1;
+      await syncGate;
+      return { code: 0, stdout: '', stderr: '', json: { ok: true, upToDate: true } };
+    };
+    const [syncA, syncB] = await Promise.all([
+      workspaces.syncDurangoWorkspace({
+        path: realTargetWs1.workspace.path,
+        name: 'm4-worker-1',
+        repo,
+        cliRunner: slowSyncRunner,
+      }),
+      (async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const secondCall = workspaces.syncDurangoWorkspace({
+          path: syncSymlink,
+          name: 'm4-worker-1',
+          repo,
+          cliRunner: slowSyncRunner,
+        });
+        releaseSync();
+        return secondCall;
+      })(),
+    ]);
+    assert.equal(syncA.ok, true);
+    assert.equal(syncB.ok, true);
+    assert.equal(syncRunnerCalls, 1, 'overlapping syncs for the same canonical path share one in-flight run');
+
+    let releaseLand;
+    const landGate = new Promise((resolve) => {
+      releaseLand = resolve;
+    });
+    const landPromise = workspaces.landDurangoWorkspace({
+      path: realTargetWs1.workspace.path,
+      cliRunner: async () => {
+        await landGate;
+        return { code: 0, stdout: '', stderr: '', json: { ok: true, changeId: 'chg_land123456' } };
+      },
+    });
+    let syncDuringLandSpawned = 0;
+    const refusedSync = await workspaces.syncDurangoWorkspace({
+      path: syncSymlink,
+      name: 'm4-worker-1',
+      repo,
+      cliRunner: async () => {
+        syncDuringLandSpawned += 1;
+        return { code: 0, stdout: '', stderr: '', json: { ok: true } };
+      },
+    });
+    releaseLand();
+    await landPromise;
+    assert.equal(refusedSync.ok, false, 'refuses sync while land is active on the same canonical workspace');
+    assert.equal(syncDuringLandSpawned, 0, 'does not spawn sync CLI while land is active');
+  } finally {
+    await fs.rm(syncSymlink, { force: true });
+  }
+
+  // --- P1 #4: resolveOpenableWorkspaceDir hardening ------------------------------
+  const validOpen = workspaces.resolveOpenableWorkspaceDir(realTargetWs1.workspace.path);
+  assert.equal(validOpen.ok, true, 'accepts registered workspace directory');
+  assert.equal(validOpen.path, realTargetWs1.workspace.path);
+  assert.equal(
+    workspaces.resolveOpenableWorkspaceDir(repo).ok,
+    false,
+    'rejects unregistered directory (repo root)'
+  );
+  const regularFile = path.join(testRoot, 'not-a-dir.txt');
+  await fs.writeFile(regularFile, 'secret\n');
+  assert.equal(
+    workspaces.resolveOpenableWorkspaceDir(regularFile).ok,
+    false,
+    'rejects unregistered regular file'
+  );
+  const fileSymlink = path.join(testRoot, 'link-to-file');
+  await fs.symlink(regularFile, fileSymlink);
+  // Even if a corrupt registry entry points at a file or symlink to a file, reject it.
+  const regWithFile = JSON.parse(await fs.readFile(registryFile, 'utf8'));
+  const origRegSnapshot = JSON.stringify(regWithFile);
+  regWithFile.workspaces.push({ name: 'corrupt-file-entry', repo, path: fileSymlink, createdAt: new Date().toISOString() });
+  await writeJsonAtomic(registryFile, regWithFile);
+  assert.equal(
+    workspaces.resolveOpenableWorkspaceDir(fileSymlink).ok,
+    false,
+    'rejects symlink to a regular file even when present in registry'
+  );
+  assert.equal(
+    workspaces.resolveOpenableWorkspaceDir(regularFile).ok,
+    false,
+    'rejects regular file even when resolved via registry'
+  );
+  await writeJsonAtomic(registryFile, JSON.parse(origRegSnapshot));
+  await fs.rm(fileSymlink, { force: true });
+  await fs.rm(regularFile, { force: true });
+
+  // --- P2 #6: Server-slot disambiguation by canonical path -----------------------
+  const repoB = path.join(testRoot, 'repo-b');
+  const wsRepoA = path.join(testRoot, 'ws-repo-a-same');
+  const wsRepoB = path.join(testRoot, 'ws-repo-b-same');
+  await fs.mkdir(repoB, { recursive: true });
+  await fs.mkdir(wsRepoA, { recursive: true });
+  await fs.mkdir(wsRepoB, { recursive: true });
+  const regSameNames = JSON.parse(await fs.readFile(registryFile, 'utf8'));
+  regSameNames.workspaces.push(
+    { name: 'same-name', repo, repoName: 'repo-a', path: wsRepoA, portBase: 3400, portBlock: 10, createdAt: new Date().toISOString() },
+    { name: 'same-name', repo: repoB, repoName: 'repo-b', path: wsRepoB, portBase: 3410, portBlock: 10, createdAt: new Date().toISOString() }
+  );
+  await writeJsonAtomic(registryFile, regSameNames);
+  await writeJsonAtomic(slotsFile, {
+    version: 1,
+    running: [{ workspace: 'same-name', path: wsRepoA, ports: [3400, 3409], command: 'dev', pid: process.pid, childPid: null, startedAt: new Date().toISOString() }],
+    queue: [],
+  });
+  const disambList = await workspaces.listDurangoWorkspaces({ includeSizes: false });
+  assert.equal(disambList.workspaces.find((w) => w.path === wsRepoA)?.server, 'running', 'running path matches repo A');
+  assert.equal(disambList.workspaces.find((w) => w.path === wsRepoB)?.server, null, 'same-named workspace in repo B is NOT marked running');
+  assert.equal((await workspaces.durangoWorkspaceStatus({ path: wsRepoA, name: 'same-name', repo })).server, 'running');
+  assert.equal((await workspaces.durangoWorkspaceStatus({ path: wsRepoB, name: 'same-name', repo: repoB })).server, null);
+  const disambBatch = await workspaces.durangoWorkspaceStatuses([
+    { id: 'a', path: wsRepoA, name: 'same-name', repo },
+    { id: 'b', path: wsRepoB, name: 'same-name', repo: repoB },
+  ]);
+  assert.equal(disambBatch.statuses.a?.server, 'running');
+  assert.equal(disambBatch.statuses.b?.server, null);
+  await writeJsonAtomic(slotsFile, { version: 1, running: [], queue: [] });
+  await writeJsonAtomic(registryFile, JSON.parse(origRegSnapshot));
+  await fs.rm(wsRepoA, { recursive: true, force: true });
+  await fs.rm(wsRepoB, { recursive: true, force: true });
+  await fs.rm(repoB, { recursive: true, force: true });
+
+  // --- P2 #11: Shared in-flight dirSizeBytes deduplication & concurrency cap <= 4 -
+  const sizeDirs = [];
+  for (let i = 0; i < 6; i += 1) {
+    const dir = path.join(testRoot, `size-ws-${i}`);
+    await fs.mkdir(dir, { recursive: true });
+    sizeDirs.push(dir);
+  }
+  const regForSizes = {
+    workspaces: sizeDirs.map((dir, i) => ({
+      name: `size-ws-${i}`,
+      repo,
+      repoName: 'repo',
+      path: dir,
+      portBase: 3500 + i * 10,
+      portBlock: 10,
+      createdAt: new Date().toISOString(),
+    })),
+  };
+  await writeJsonAtomic(registryFile, regForSizes);
+  let activeSizes = 0;
+  let maxConcurrentSizes = 0;
+  const sizeCallsByPath = new Map();
+  const mockSizeRunner = async (dirPath) => {
+    activeSizes += 1;
+    maxConcurrentSizes = Math.max(maxConcurrentSizes, activeSizes);
+    sizeCallsByPath.set(dirPath, (sizeCallsByPath.get(dirPath) ?? 0) + 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    activeSizes -= 1;
+    return 4096;
+  };
+  const [sizeRes1, sizeRes2, sizeRes3] = await Promise.all([
+    workspaces.listDurangoWorkspaces({ includeSizes: true, sizeRunner: mockSizeRunner }),
+    workspaces.listDurangoWorkspaces({ includeSizes: true, sizeRunner: mockSizeRunner }),
+    workspaces.listDurangoWorkspaces({ includeSizes: true, sizeRunner: mockSizeRunner }),
+  ]);
+  assert.equal(sizeRes1.workspaces.every((w) => w.sizeBytes === 4096), true);
+  assert.equal(sizeRes2.workspaces.every((w) => w.sizeBytes === 4096), true);
+  assert.equal(sizeRes3.workspaces.every((w) => w.sizeBytes === 4096), true);
+  assert.equal(sizeCallsByPath.size, 6, 'each of the 6 workspaces scanned');
+  for (const [dir, count] of sizeCallsByPath.entries()) {
+    assert.equal(count, 1, `expected deduplicated single size scan for ${dir}, got ${count}`);
+  }
+  assert.ok(maxConcurrentSizes <= 4, `expected global dir-size concurrency <= 4, got ${maxConcurrentSizes}`);
+  await writeJsonAtomic(registryFile, JSON.parse(origRegSnapshot));
+  for (const dir of sizeDirs) await fs.rm(dir, { recursive: true, force: true });
+
+  // --- M8: Direct Durango Source HTTP fetch (zero CLI spawns + fallback) ----------
+  git(repo, 'config', 'orion.cloudrepoid', 'repo_direct_test_1');
+  await fs.mkdir(path.join(realTargetWs1.workspace.path, '.durango'), { recursive: true });
+  await fs.writeFile(
+    path.join(realTargetWs1.workspace.path, '.durango', 'change.json'),
+    JSON.stringify({ changeId: 'chg_direct123456', status: 'open' })
+  );
+
+  const fetchCalls = [];
+  const mockFetch = async (url, init) => {
+    fetchCalls.push({ url: String(url), auth: init?.headers?.authorization });
+    if (String(url).includes('/api/repos/repo_direct_test_1/changes/chg_direct123456')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          change: {
+            changeId: 'chg_direct123456',
+            status: 'landed',
+            title: 'Direct HTTP change',
+            rejection: null,
+          },
+        }),
+      };
+    }
+    if (String(url).includes('/api/git/repos/repo_direct_test_1')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          repo: { webUrl: 'https://durango.sh/source/complexia/durango/' },
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+
+  let cliSpawnedDuringDirect = 0;
+  const directStatus = await workspaces.durangoWorkspaceStatus({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+    remote: true,
+    fetchImpl: mockFetch,
+    cliRunner: async () => {
+      cliSpawnedDuringDirect += 1;
+      throw new Error('CLI must not spawn when direct HTTP succeeds');
+    },
+  });
+  assert.equal(cliSpawnedDuringDirect, 0, 'zero CLI spawns on direct HTTP fetch');
+  assert.equal(directStatus.change?.status, 'landed');
+  assert.equal(directStatus.change?.title, 'Direct HTTP change');
+  assert.equal(
+    directStatus.change?.url,
+    'https://durango.sh/source/complexia/durango/changes/chg_direct123456',
+    'change URL matches cli/orion changeUrl format'
+  );
+  assert.equal(fetchCalls[0].auth, 'Bearer fake', 'uses saved credential from retired equivalent origin');
+  assert.equal(fetchCalls.length, 2, 'fetches change detail + repo webUrl once');
+
+  // Second call reuses cached repo webUrl (only 1 fetch call).
+  fetchCalls.length = 0;
+  const directStatus2 = await workspaces.durangoWorkspaceStatus({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+    remote: true,
+    fetchImpl: mockFetch,
+    cliRunner: async () => {
+      throw new Error('CLI must not spawn');
+    },
+  });
+  assert.equal(fetchCalls.length, 1, 'repo webUrl is cached across subsequent direct fetches');
+  assert.equal(directStatus2.change?.url, 'https://durango.sh/source/complexia/durango/changes/chg_direct123456');
+
+  // Missing credentials falls back cleanly to cliRunner.
+  let fallbackCalls = 0;
+  const fallbackStatus = await workspaces.durangoWorkspaceStatus({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+    remote: true,
+    env: { DURANGO_CODE_CONFIG_DIR: path.join(testRoot, 'empty-config-dir') },
+    fetchImpl: mockFetch,
+    cliRunner: async (args) => {
+      fallbackCalls += 1;
+      assert.deepEqual(args, ['change', 'show', 'chg_direct123456', '--json']);
+      return {
+        code: 0,
+        stdout: '',
+        stderr: '',
+        json: {
+          ok: true,
+          url: 'https://durango.sh/repos/repo_direct_test_1/changes/chg_direct123456',
+          change: { status: 'queued', title: 'Fallback title' },
+        },
+      };
+    },
+  });
+  assert.equal(fallbackCalls, 1, 'falls back to CLI when credentials are missing');
+  assert.equal(fallbackStatus.change?.status, 'queued');
+  assert.equal(fallbackStatus.change?.title, 'Fallback title');
+
+  // P2 #7: HTTP 404 invalidates cached repoId and retries once if git config changed
+  // (using git's real last-value-wins precedence via `git config --add`).
+  git(repo, 'config', '--add', 'orion.cloudrepoid', 'repo_direct_test_2');
+  const retry404Urls = [];
+  const retry404Fetch = async (url) => {
+    retry404Urls.push(String(url));
+    if (String(url).includes('/api/repos/repo_direct_test_1/changes/chg_direct123456')) {
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    }
+    if (String(url).includes('/api/repos/repo_direct_test_2/changes/chg_direct123456')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          url: 'https://durango.sh/source/complexia/durango-v2/changes/chg_direct123456',
+          change: { changeId: 'chg_direct123456', status: 'open', title: 'Retried after 404' },
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+  const retriedDirect = await workspaces.fetchDurangoChangeDirect({
+    workspacePath: realTargetWs1.workspace.path,
+    repoPath: repo,
+    changeId: 'chg_direct123456',
+    fetchImpl: retry404Fetch,
+  });
+  assert.equal(retriedDirect.ok, true, 'HTTP 404 invalidates stale repoId cache and retries with new git config value');
+  assert.equal(retriedDirect.repoId, 'repo_direct_test_2', 'git config --get uses last-value-wins precedence');
+  assert.equal(retriedDirect.change?.title, 'Retried after 404');
+  assert.equal(retry404Urls.length, 2, 'retries HTTP fetch once after refreshing repoId');
+
+  // If 404 occurs and repoId has NOT changed, falls through cleanly to CLI fallback.
+  const unchanged404 = await workspaces.fetchDurangoChangeDirect({
+    workspacePath: realTargetWs1.workspace.path,
+    repoPath: repo,
+    changeId: 'chg_direct123456',
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({ error: 'not found' }) }),
+  });
+  assert.equal(unchanged404.ok, false);
+  assert.equal(unchanged404.fallback, true, '404 with unchanged repoId falls back to CLI');
+
+  // --- M8 & P2 #10: Event-driven ~/.durango/ watcher + directory replacement -----
+  const watchEvents = [];
+  const stopWatch = workspaces.startDurangoWorkspaceWatch(
+    (payload) => {
+      watchEvents.push(payload);
+    },
+    { debounceMs: 60, revalidateMs: 80 }
+  );
+  try {
+    // Emit rapid burst of atomic renames -> should debounce cleanly into event(s).
+    await writeJsonAtomic(slotsFile, { version: 1, running: [], queue: [] });
+    await writeJsonAtomic(registryFile, rawReg);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.ok(watchEvents.length >= 1, `expected debounced watch event, got ${watchEvents.length}`);
+    assert.ok(watchEvents.length <= 2, `expected debounced events, got ${watchEvents.length}`);
+
+    // Replace ~/.durango with a new directory (different inode): revalidation reattaches & emits refresh.
+    const countBeforeReplace = watchEvents.length;
+    const durangoDir = path.join(process.env.HOME, '.durango');
+    const replacedDir = path.join(process.env.HOME, '.durango-old');
+    await fs.rename(durangoDir, replacedDir);
+    await fs.mkdir(durangoDir, { recursive: true });
+    await writeJsonAtomic(registryFile, rawReg);
+    await writeJsonAtomic(slotsFile, { version: 1, running: [], queue: [] });
+    await fs.rm(replacedDir, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(
+      watchEvents.length > countBeforeReplace,
+      'watcher detects ~/.durango directory replacement (dev/ino change), reattaches, and emits refresh'
+    );
+  } finally {
+    stopWatch();
+  }
+  const countAfterStop = watchEvents.length;
+  await writeJsonAtomic(slotsFile, { version: 1, running: [], queue: [] });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(watchEvents.length, countAfterStop, 'stopped watcher emits no further events');
+
+  // Cleanup M4 test workspaces
+  assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-1', repo, force: true })).ok, true);
+  assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-2', repo, force: true })).ok, true);
+
   console.log('Durango workspace and bundled CLI tests passed');
 } finally {
   await fs.rm(testRoot, { recursive: true, force: true });

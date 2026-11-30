@@ -1,9 +1,11 @@
 import React from 'react';
 import {
+  Check,
   ChevronDown,
   FolderGit2,
   GitMerge,
   Play,
+  RefreshCw,
   Square,
   SquareArrowOutUpRight,
   Trash2,
@@ -14,16 +16,14 @@ import type { DurangoWorkspaceStatus } from '../types';
 import { confirmDialog } from './ConfirmDialog';
 import { createFocusCooldown } from './focusCooldown';
 
-// Thread header pill for the thread's Durango workspace (docs/workspaces.md):
-// where it is, the change it holds, its dev server, landing, and removal. The
-// status is main-process state (direct reads of workspaces.json,
-// server-slots.json and the workspace's change file), so the pill refreshes it
-// while the window is visible (pausing when hidden, refreshing immediately on
-// return) and asks Durango Source for the change's own status only when
-// mounted or the menu opens. A workspace whose directory is gone is handed
-// back to the thread (onMissing), which then shows its branch again.
+// Thread header pill for the thread's Durango workspace(s) (docs/workspaces.md):
+// where they are, the change held, dev server, sync with main, landing, and
+// removal. Local status refreshes instantaneously on main-process
+// `~/.durango/` watch events (with a 60s fallback while visible and immediate
+// refresh on focus/visibility return), and asks Durango Source for the
+// change's own status only when mounted, switched, or when the menu opens.
 
-const STATUS_POLL_MS = 10_000;
+const STATUS_POLL_MS = 60_000;
 const VISIBILITY_REFRESH_COOLDOWN_MS = 2_000;
 const FOCUS_REFRESH_COOLDOWN_MS = 5_000;
 
@@ -39,11 +39,21 @@ const changeStatusLabel: Record<string, string> = {
 
 type Props = {
   workspace: ThreadDurangoWorkspace;
+  /** All workspaces associated with this thread (defaults to `[workspace]`). */
+  workspaces?: ThreadDurangoWorkspace[];
+  /** Controlled viewed workspace path (lifted to App.tsx so header controls follow selection). */
+  selectedPath?: string;
+  /** Called when the user switches the viewed workspace in the header switcher. */
+  onSelectWorkspace?: (ws: ThreadDurangoWorkspace) => void;
   /** Repository work is running or the workspace is changing. */
   disabled: boolean;
   onRemove: () => void;
+  /** Remove a specific workspace when a thread owns multiple workspaces. */
+  onRemoveWorkspace?: (ws: ThreadDurangoWorkspace) => void;
   /** The workspace directory is gone (removed by the agent or outside the app). */
   onMissing: () => void;
+  /** Specific workspace directory is gone when a thread owns multiple workspaces. */
+  onMissingWorkspace?: (ws: ThreadDurangoWorkspace) => void;
   /** Observed change status (e.g. from Source lookup or successful land) so the owning thread retains terminal status after workspace cleanup. */
   onChangeObserved?: (change: {
     changeId: string;
@@ -58,32 +68,78 @@ const TERMINAL_STATUSES = new Set(['landed', 'archived', 'abandoned']);
 
 const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   workspace,
+  workspaces,
+  selectedPath: controlledSelectedPath,
+  onSelectWorkspace,
   disabled,
   onRemove,
+  onRemoveWorkspace,
   onMissing,
+  onMissingWorkspace,
   onChangeObserved,
 }: Props) {
+  const workspaceList = React.useMemo(() => {
+    const source = workspaces && workspaces.length > 0 ? workspaces : [workspace];
+    const seen = new Set<string>();
+    const out: ThreadDurangoWorkspace[] = [];
+    for (const item of source) {
+      if (!item?.path || seen.has(item.path)) continue;
+      seen.add(item.path);
+      out.push(item);
+    }
+    return out.length > 0 ? out : [workspace];
+  }, [workspace, workspaces]);
+
+  const [internalSelectedPath, setInternalSelectedPath] = React.useState<string>(workspace.path);
+  const effectiveSelectedPath = controlledSelectedPath ?? internalSelectedPath;
+  const activeWorkspace = React.useMemo(
+    () => workspaceList.find((item) => item.path === effectiveSelectedPath) ?? workspaceList[0] ?? workspace,
+    [effectiveSelectedPath, workspace, workspaceList]
+  );
+
+  React.useEffect(() => {
+    if (!workspaceList.some((item) => item.path === effectiveSelectedPath)) {
+      if (onSelectWorkspace) onSelectWorkspace(workspace);
+      else setInternalSelectedPath(workspace.path);
+    }
+  }, [effectiveSelectedPath, onSelectWorkspace, workspace, workspaceList]);
+
+  const selectWorkspace = (item: ThreadDurangoWorkspace) => {
+    setInternalSelectedPath(item.path);
+    onSelectWorkspace?.(item);
+  };
+
   const [open, setOpen] = React.useState(false);
   const [status, setStatus] = React.useState<DurangoWorkspaceStatus | null>(null);
-  const [busy, setBusy] = React.useState<'land' | 'serve' | 'stop' | null>(null);
+  const [busy, setBusy] = React.useState<'land' | 'serve' | 'stop' | 'sync' | null>(null);
+  const syncInFlightRef = React.useRef(false);
   const rootRef = React.useRef<HTMLDivElement>(null);
   const onMissingRef = React.useRef(onMissing);
   onMissingRef.current = onMissing;
+  const onMissingWorkspaceRef = React.useRef(onMissingWorkspace);
+  onMissingWorkspaceRef.current = onMissingWorkspace;
   const onChangeObservedRef = React.useRef(onChangeObserved);
   onChangeObservedRef.current = onChangeObserved;
+  const activeWorkspaceRef = React.useRef(activeWorkspace);
+  activeWorkspaceRef.current = activeWorkspace;
   const focusCooldownRef = React.useRef(createFocusCooldown(FOCUS_REFRESH_COOLDOWN_MS));
   const visibilityCooldownRef = React.useRef(createFocusCooldown(VISIBILITY_REFRESH_COOLDOWN_MS));
-  const lastPorts = workspace.portBase + workspace.portBlock - 1;
-  const localUrl = `http://127.0.0.1:${workspace.portBase}`;
+  const lastPorts = activeWorkspace.portBase + activeWorkspace.portBlock - 1;
+  const localUrl = `http://127.0.0.1:${activeWorkspace.portBase}`;
 
   const refresh = React.useCallback(
     async (remote = false) => {
       focusCooldownRef.current.mark();
       visibilityCooldownRef.current.mark();
+      const target = activeWorkspaceRef.current;
       const next = await window.orion
-        ?.durangoWorkspaceStatus?.({ path: workspace.path, name: workspace.name, repo: workspace.repo, remote })
+        ?.durangoWorkspaceStatus?.({ path: target.path, name: target.name, repo: target.repo, remote })
         .catch(() => null);
-      if (next?.ok && !next.exists) onMissingRef.current();
+      if (activeWorkspaceRef.current.path !== target.path) return;
+      if (next?.ok && !next.exists) {
+        if (onMissingWorkspaceRef.current) onMissingWorkspaceRef.current(target);
+        else onMissingRef.current();
+      }
       if (next?.ok) {
         if (next.change) {
           onChangeObservedRef.current?.({
@@ -113,10 +169,11 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
         );
       }
     },
-    [workspace.name, workspace.path, workspace.repo]
+    [activeWorkspace.name, activeWorkspace.path, activeWorkspace.repo]
   );
 
   React.useEffect(() => {
+    setStatus(null);
     focusCooldownRef.current.reset();
     visibilityCooldownRef.current.reset();
     void refresh(true);
@@ -137,10 +194,13 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', onFocus);
-    const unsubscribe = window.orion?.onDurangoWorkspaceServerExited?.(({ path, code, error }) => {
-      if (path !== workspace.path) return;
-      if (code) toast.error(`The ${workspace.name} dev server stopped`, { description: error ?? undefined });
+    const unsubscribeExited = window.orion?.onDurangoWorkspaceServerExited?.(({ path, code, error }) => {
+      if (path !== activeWorkspace.path) return;
+      if (code) toast.error(`The ${activeWorkspace.name} dev server stopped`, { description: error ?? undefined });
       void refresh(false);
+    });
+    const unsubscribeChanged = window.orion?.onDurangoWorkspaceChanged?.(() => {
+      if (isDocumentVisible()) void refresh(false);
     });
     return () => {
       focusCooldownRef.current.cancel();
@@ -148,9 +208,10 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
-      unsubscribe?.();
+      unsubscribeExited?.();
+      unsubscribeChanged?.();
     };
-  }, [refresh, workspace.name, workspace.path]);
+  }, [refresh, activeWorkspace.name, activeWorkspace.path]);
 
   React.useEffect(() => {
     if (!open) return undefined;
@@ -164,6 +225,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
 
   const change = status?.change ?? null;
   const landing = busy === 'land' || status?.landing === true;
+  const syncing = busy === 'sync';
   const serverRunning = status?.server === 'running';
   const serverPending = status?.server === 'queued' || status?.server === 'starting';
 
@@ -180,7 +242,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
     setBusy('land');
     toast.info(`Landing ${change.changeId} — it is on the train`);
     try {
-      const result = await window.orion.landDurangoWorkspace({ path: workspace.path });
+      const result = await window.orion.landDurangoWorkspace({ path: activeWorkspace.path });
       if (result.ok) {
         onChangeObservedRef.current?.({
           changeId: result.changeId ?? change.changeId,
@@ -206,28 +268,69 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
     }
   };
 
+  const syncWithMain = async () => {
+    if (disabled || busy !== null || landing || syncInFlightRef.current || !window.orion?.syncDurangoWorkspace) return;
+    syncInFlightRef.current = true;
+    setOpen(false);
+    setBusy('sync');
+    try {
+      const result = await window.orion.syncDurangoWorkspace({
+        path: activeWorkspace.path,
+        name: activeWorkspace.name,
+        repo: activeWorkspace.repo,
+      });
+      if (result.ok) {
+        if (result.upToDate) {
+          toast.info(`${activeWorkspace.name} is already up to date with main`);
+        } else {
+          toast.success(`Synced ${activeWorkspace.name} with main`, {
+            description: result.hints?.length ? result.hints[0] : undefined,
+          });
+        }
+      } else if (result.unsupported) {
+        toast.warning('Workspace sync requires a newer durango-code CLI', {
+          description: 'The bundled CLI version predates `durango-code ws sync`.',
+        });
+      } else if (result.conflict) {
+        toast.error(`Sync conflict in ${activeWorkspace.name}`, {
+          description: result.conflictFiles?.length
+            ? `Conflicting files: ${result.conflictFiles.slice(0, 5).join(', ')}`
+            : result.error,
+        });
+      } else {
+        toast.error(`Could not sync ${activeWorkspace.name}`, { description: result.error });
+      }
+    } finally {
+      syncInFlightRef.current = false;
+      setBusy(null);
+      void refresh(false);
+    }
+  };
+
   const toggleServer = async () => {
     setOpen(false);
     if (serverRunning || serverPending) {
       setBusy('stop');
       const result = await window.orion?.stopDurangoWorkspaceServer?.({
-        path: workspace.path,
-        name: workspace.name,
-        repo: workspace.repo,
+        path: activeWorkspace.path,
+        name: activeWorkspace.name,
+        repo: activeWorkspace.repo,
       });
       if (result && !result.ok) toast.error('Could not stop the dev server', { description: result.error });
     } else {
       setBusy('serve');
       const result = await window.orion?.serveDurangoWorkspace?.({
-        path: workspace.path,
-        name: workspace.name,
-        repo: workspace.repo,
+        path: activeWorkspace.path,
+        name: activeWorkspace.name,
+        repo: activeWorkspace.repo,
       });
       if (result && !result.ok) toast.error('Could not start the dev server', { description: result.error });
     }
     setBusy(null);
     void refresh(false);
   };
+
+  const extraCount = workspaceList.length - 1;
 
   return (
     <div className="shell-branch-control" ref={rootRef}>
@@ -236,12 +339,24 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
         className="shell-branch-trigger"
         onClick={() => setOpen((current) => !current)}
         disabled={disabled}
-        title={`Durango workspace · ${workspace.path}`}
+        title={
+          extraCount > 0
+            ? `${workspaceList.length} Durango workspaces · ${activeWorkspace.path}`
+            : `Durango workspace · ${activeWorkspace.path}`
+        }
         aria-haspopup="menu"
         aria-expanded={open}
       >
         <FolderGit2 size={14} />
-        <span className="truncate">{workspace.name}</span>
+        <span className="truncate">{activeWorkspace.name}</span>
+        {extraCount > 0 && (
+          <span
+            className="shrink-0 rounded bg-[var(--bg-hover)] px-1 py-px text-[10px] font-medium leading-none text-[var(--text-secondary)]"
+            title={`${workspaceList.length} workspaces attached to this thread`}
+          >
+            +{extraCount}
+          </span>
+        )}
         {(landing || serverRunning) && (
           <span
             className={`size-1.5 shrink-0 rounded-full ${landing ? 'bg-[var(--warning)]' : 'bg-[var(--success)]'}`}
@@ -252,12 +367,46 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
       </button>
       {open && !disabled && (
         <div className="shell-branch-picker" role="menu">
+          {workspaceList.length > 1 && (
+            <>
+              <div className="branch-picker-note">
+                <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  Thread workspaces ({workspaceList.length})
+                </div>
+              </div>
+              <div className="max-h-40 overflow-y-auto">
+                {workspaceList.map((item) => {
+                  const selected = item.path === activeWorkspace.path;
+                  return (
+                    <button
+                      key={item.path}
+                      type="button"
+                      className={`branch-picker-item justify-between ${selected ? 'bg-[var(--bg-hover)] font-medium' : ''}`}
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      onClick={() => selectWorkspace(item)}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <FolderGit2 size={12} className="shrink-0 opacity-75" />
+                        <span className="truncate">{item.name}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                        <span>:{item.portBase}</span>
+                        {selected && <Check size={12} className="text-[var(--accent)]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="project-picker-divider" />
+            </>
+          )}
           <div className="branch-picker-note">
-            <div className="truncate text-[var(--text-secondary)]" title={workspace.path}>
-              {workspace.path}
+            <div className="truncate text-[var(--text-secondary)]" title={activeWorkspace.path}>
+              {activeWorkspace.path}
             </div>
             <div>
-              Ports {workspace.portBase}–{lastPorts} · <code>.durango/ws.env</code>
+              Ports {activeWorkspace.portBase}–{lastPorts} · <code>.durango/ws.env</code>
             </div>
             {status && !status.exists && <div className="text-[var(--danger)]">The workspace directory is missing.</div>}
             {status?.exists && (status.staleDays ?? 0) >= 3 && status.change?.status !== 'landed' && (
@@ -310,6 +459,19 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
             <div className="branch-picker-note">No change yet — the agent opens one with durango-code change create.</div>
           )}
           <div className="project-picker-divider" />
+          {typeof window.orion?.syncDurangoWorkspace === 'function' && (
+            <button
+              type="button"
+              className="branch-picker-item"
+              role="menuitem"
+              disabled={disabled || busy !== null || landing || status?.exists === false}
+              onClick={() => void syncWithMain()}
+              title="durango-code ws sync: update this workspace onto latest main"
+            >
+              <RefreshCw size={13} className={syncing ? 'animate-spin' : ''} />
+              {syncing ? 'Syncing with main…' : 'Sync with main'}
+            </button>
+          )}
           <button
             type="button"
             className="branch-picker-item"
@@ -347,10 +509,11 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
             type="button"
             className="branch-picker-item project-picker-item danger"
             role="menuitem"
-            disabled={landing}
+            disabled={landing || syncing}
             onClick={() => {
               setOpen(false);
-              onRemove();
+              if (onRemoveWorkspace) onRemoveWorkspace(activeWorkspace);
+              else onRemove();
             }}
           >
             <Trash2 size={13} /> Remove workspace
