@@ -1,0 +1,263 @@
+import { ipcMain } from 'electron';
+import path from 'node:path';
+import { getCloudRepoLink } from '../../cloud-sync.js';
+import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
+import { readThreadsIndex } from '../thread-storage.js';
+import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
+import { remoteThreadSpawner } from '../machine-tools.js';
+
+export function registerRemoteIpc({
+  markRemoteCommandRendererReady,
+  readPersistedStoreState,
+  getRemoteCommandRenderer,
+  getRemoteControlReady,
+  claimDispatchRendererCommand,
+  getConfiguredProjects,
+  isDispatchRendererCommand,
+  resolveDispatchRendererCommand,
+}) {
+  // Remote control surface. The engine no-ops while disabled or signed out;
+  // every mutating handler re-checks the live account session inside the
+  // engine, so a stale renderer can never act on a signed-out machine. Calls
+  // wait for the engine's startup, which no longer holds up the window.
+  // Durango Source repository ids of projects (git config), cached: a remote
+  // snapshot or thread list asks for them every few seconds.
+  const REPO_ID_CACHE_MS = 5 * 60_000;
+  const MAX_REPO_ID_CACHE_ENTRIES = 256;
+  const repoIdCache = new Map(); // path → { repoId, at }
+  const repoIdForPath = async (projectPath) => {
+    if (!projectPath) return null;
+    const now = Date.now();
+    const cached = repoIdCache.get(projectPath);
+    if (cached && now - cached.at < REPO_ID_CACHE_MS) return cached.repoId;
+    const repoId = (await getCloudRepoLink(projectPath).catch(() => null))?.repoId ?? null;
+    repoIdCache.delete(projectPath);
+    repoIdCache.set(projectPath, { repoId, at: Date.now() });
+    if (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+      const pruneNow = Date.now();
+      for (const [key, entry] of repoIdCache) {
+        if (pruneNow - entry.at >= REPO_ID_CACHE_MS) repoIdCache.delete(key);
+      }
+      while (repoIdCache.size > MAX_REPO_ID_CACHE_ENTRIES) {
+        repoIdCache.delete(repoIdCache.keys().next().value);
+      }
+    }
+    return repoId;
+  };
+  const projectRepoIds = async (projects) => {
+    const ids = new Map();
+    for (const project of Array.isArray(projects) ? projects : []) {
+      if (typeof project?.path !== 'string') continue;
+      ids.set(project.path, await repoIdForPath(project.path));
+    }
+    return ids;
+  };
+
+  // Host side: the branch a thread here works on, for a controller's prompt
+  // box. Its Durango workspace when it has one, else its project directory.
+  const remoteThreadGitState = async (threadId) => {
+    // The shell is enough (project, workspace): read it from the index rather
+    // than loading the whole transcript.
+    const entry = threadId
+      ? ((await readThreadsIndex().catch(() => null))?.entries ?? []).find((candidate) => candidate?.id === threadId)
+      : null;
+    const thread = entry?.shell ?? null;
+    if (!thread) return { ok: false, error: 'Thread not found on this machine.' };
+    const state = (await readPersistedStoreState().catch(() => null)) ?? {};
+    const project = [...(state.noProject ? [state.noProject] : []), ...(Array.isArray(state.projects) ? state.projects : [])].find(
+      (candidate) => candidate?.id === thread.projectId
+    );
+    const workingDir = thread.durangoWorkspace?.workingDir ?? thread.durangoWorkspace?.path ?? project?.path;
+    if (!workingDir) return { ok: true, branch: null, detachedHead: null, workspaceName: null, dirty: false };
+    try {
+      const gitRoot = await getGitRoot(workingDir);
+      const [branch, entries] = await Promise.all([getCurrentGitBranch(gitRoot), readGitStatusEntries(gitRoot)]);
+      return {
+        ok: true,
+        branch,
+        detachedHead: branch === null ? await getDetachedGitHead(gitRoot) : null,
+        workspaceName: typeof thread.durangoWorkspace?.name === 'string' ? thread.durangoWorkspace.name : null,
+        dirty: entries.length > 0,
+      };
+    } catch {
+      // Not a git repository (No project, a plain folder).
+      return { ok: true, branch: null, detachedHead: null, workspaceName: null, dirty: false };
+    }
+  };
+
+  /**
+   * A paired machine's threads for this machine's sidebar, each with the local
+   * project it belongs to here: the same Durango Source repository, else a
+   * project of the same name or folder (null = none; the renderer files it
+   * under No project, labeled with that machine's project name).
+   */
+  const listRemoteThreads = async ({ machineId } = {}) => {
+    const snapshot = await fetchRemoteSnapshot({ machineId: String(machineId ?? '') });
+    if (!snapshot.ok || !snapshot.snapshot) return { ok: false, error: snapshot.error ?? 'Could not reach that machine.' };
+    const local = getConfiguredProjects().filter((project) => typeof project?.id === 'string');
+    const localRepoIds = await projectRepoIds(local);
+    const localFor = (hostProject) => {
+      if (!hostProject) return null;
+      if (hostProject.id === REMOTE_NO_PROJECT_ID) return REMOTE_NO_PROJECT_ID;
+      if (hostProject.repoId) {
+        const byRepo = local.find((project) => localRepoIds.get(project.path) === hostProject.repoId);
+        if (byRepo) return byRepo.id;
+      }
+      // Same name or folder, unless both are Source repositories and differ.
+      const name = String(hostProject.name ?? '').toLowerCase();
+      const folder = typeof hostProject.path === 'string' ? path.basename(hostProject.path) : '';
+      return (
+        local.find((project) => {
+          const localRepoId = localRepoIds.get(project.path);
+          if (hostProject.repoId && localRepoId && localRepoId !== hostProject.repoId) return false;
+          return (
+            String(project.name ?? '').toLowerCase() === name ||
+            (folder && typeof project.path === 'string' && path.basename(project.path) === folder)
+          );
+        })?.id ?? null
+      );
+    };
+    const hostProjects = new Map((snapshot.snapshot.projects ?? []).map((project) => [project.id, project]));
+    const ownMachineId = getRemoteControlState()?.machineId ?? null;
+    // A thread an agent here started there (machine_run_agent) shows under
+    // that agent's thread, like its other subagents: the host says so (it
+    // knows this machine as the device that asked), else this run remembers.
+    const localParentOf = (thread) =>
+      (ownMachineId && thread.spawnedBy?.machineId === ownMachineId ? thread.spawnedBy.threadId : null) ??
+      remoteThreadSpawner(String(machineId ?? ''), thread.id);
+    // Subagent threads come too (`parentThreadId` = their parent's id there):
+    // the store lists them under their parent's mirror, like subagents here.
+    return {
+      ok: true,
+      machine: snapshot.snapshot.machine,
+      threads: (snapshot.snapshot.threads ?? [])
+        .map((thread) => {
+          const hostProject = hostProjects.get(thread.projectId);
+          return {
+            ...thread,
+            localProjectId: localFor(hostProject),
+            projectName: hostProject?.name ?? null,
+            localParentThreadId: localParentOf(thread),
+          };
+        }),
+    };
+  };
+
+  // Where a thread started here runs on a paired machine: its project's Durango
+  // Source repository there (cloned if that machine lacks it), else a project
+  // of the same name or folder, else nothing (the user adds it there first).
+  // "No project" threads use that machine's No project scratch.
+  const REMOTE_NO_PROJECT_ID = 'orion:no-project';
+  const resolveRemoteProject = async ({ machineId, project } = {}) => {
+    const targetMachineId = String(machineId ?? '');
+    if (!project || project.id === REMOTE_NO_PROJECT_ID) {
+      return { ok: true, projectId: REMOTE_NO_PROJECT_ID, projectName: 'No project' };
+    }
+    const name = String(project.name ?? '').slice(0, 200);
+    const localPath = typeof project.path === 'string' ? project.path : '';
+    const snapshot = await fetchRemoteSnapshot({ machineId: targetMachineId });
+    if (!snapshot.ok) return { ok: false, error: snapshot.error ?? 'Could not reach that machine.' };
+    const hostProjects = (snapshot.snapshot?.projects ?? []).filter((candidate) => candidate.id !== REMOTE_NO_PROJECT_ID);
+    const repoId = localPath ? await repoIdForPath(localPath) : null;
+    // The same Durango Source repository, already there.
+    const sameRepo = repoId ? hostProjects.find((candidate) => candidate.repoId === repoId) : null;
+    if (sameRepo) return { ok: true, projectId: sameRepo.id, projectName: sameRepo.name };
+    // Same name or folder, but never a different repository that happens to
+    // share it (an "api" or "app").
+    const folder = localPath ? path.basename(localPath) : '';
+    const sameName = hostProjects.find(
+      (candidate) =>
+        !(repoId && candidate.repoId && candidate.repoId !== repoId) &&
+        (candidate.name?.toLowerCase() === name.toLowerCase() ||
+          (folder && typeof candidate.path === 'string' && path.basename(candidate.path) === folder))
+    );
+    if (repoId) {
+      // Clone it there (an existing checkout the snapshot didn't link is reused).
+      const checkout = await checkoutRemoteSource({ machineId: targetMachineId, repoId, name });
+      if (checkout.ok && checkout.projectId) return { ok: true, projectId: checkout.projectId, projectName: name };
+      if (!sameName) return { ok: false, error: checkout.error ?? `Could not set up ${name} on that machine.` };
+    }
+    if (sameName) return { ok: true, projectId: sameName.id, projectName: sameName.name };
+    return {
+      ok: false,
+      error: `${name || 'This project'} is not on that machine. Add it there, or publish it to Durango Source so it can be cloned there.`,
+    };
+  };
+
+  // Where an agent's machine_run_agent runs on another machine when it names no
+  // project: the agent's own project there (resolveRemoteProject), else that
+  // machine's No project.
+  const resolveCallerProjectOnMachine = async ({ machineId, projectPath }) => {
+    const byPath = (projects) =>
+      (Array.isArray(projects) ? projects : []).find((candidate) => candidate?.path === projectPath) ?? null;
+    const project =
+      typeof projectPath === 'string' && projectPath
+        ? (byPath(getConfiguredProjects()) ?? byPath((await readPersistedStoreState().catch(() => null))?.projects))
+        : null;
+    return resolveRemoteProject({ machineId, project: project ?? null });
+  };
+
+  const afterRemoteControlInit =
+    (handler) =>
+    async (...args) => {
+      await getRemoteControlReady();
+      return handler(...args);
+    };
+  // State reads never wait: before the engine has started they report
+  // `starting`, and the engine broadcasts 'remote:state' once it has.
+  ipcMain.handle('remote:getState', () => getRemoteControlState());
+  ipcMain.handle('remote:configure', afterRemoteControlInit((_event, value) => configureRemoteControl(value)));
+  ipcMain.handle('remote:startPairing', afterRemoteControlInit(() => startRemotePairing()));
+  ipcMain.handle('remote:cancelPairing', afterRemoteControlInit(() => cancelRemotePairing()));
+  ipcMain.handle('remote:revokeDevice', afterRemoteControlInit((_event, input) => revokeRemoteDevice(input)));
+  ipcMain.handle('remote:relayDeregister', afterRemoteControlInit(() => deregisterRelayMachine()));
+  ipcMain.handle('remote:pair', afterRemoteControlInit((_event, input) => pairWithRemoteHost(input)));
+  ipcMain.handle('remote:removeMachine', afterRemoteControlInit((_event, input) => removeRemoteMachine(input)));
+  ipcMain.handle('remote:connectMachine', afterRemoteControlInit((_event, input) => connectRemoteMachine(input)));
+  ipcMain.handle('remote:disconnectMachine', afterRemoteControlInit((_event, input) => disconnectRemoteMachine(input)));
+  ipcMain.handle('remote:fetchSnapshot', afterRemoteControlInit((_event, input) => fetchRemoteSnapshot(input)));
+  ipcMain.handle('remote:fetchThread', afterRemoteControlInit((_event, input) => fetchRemoteThread(input)));
+  ipcMain.handle('remote:runTurn', afterRemoteControlInit((_event, input) => runRemoteTurn(input)));
+  ipcMain.handle('remote:checkoutSource', afterRemoteControlInit((_event, input) => checkoutRemoteSource(input)));
+  ipcMain.handle('remote:stopTurn', afterRemoteControlInit((_event, input) => stopRemoteTurn(input)));
+  ipcMain.handle('remote:retryTurn', afterRemoteControlInit((_event, input) => retryRemoteTurn(input)));
+  ipcMain.handle('remote:steerTurn', afterRemoteControlInit((_event, input) => steerRemoteTurn(input)));
+  ipcMain.handle('remote:resolveProject', afterRemoteControlInit((_event, input) => resolveRemoteProject(input)));
+  ipcMain.handle('remote:listThreads', afterRemoteControlInit((_event, input) => listRemoteThreads(input)));
+  ipcMain.handle('remote:fetchAttachment', afterRemoteControlInit((_event, input) => fetchRemoteAttachment(input)));
+  ipcMain.handle('remote:prepareUpload', afterRemoteControlInit((_event, input) => prepareRemoteAttachmentUpload(input)));
+  ipcMain.handle('remote:cancelUpload', afterRemoteControlInit((_event, input) => cancelRemoteAttachmentUpload(input)));
+  ipcMain.handle('remote:listUploads', afterRemoteControlInit(() => listRemoteAttachmentUploads()));
+  ipcMain.handle('remote:threadGit', afterRemoteControlInit((_event, input) => fetchRemoteThreadGit(input)));
+  ipcMain.handle('remote:listQuestions', afterRemoteControlInit((_event, input) => listRemoteQuestions(input)));
+  ipcMain.handle('remote:answerQuestion', afterRemoteControlInit((_event, input) => answerRemoteQuestion(input)));
+  ipcMain.handle('remote:userAction', afterRemoteControlInit((_event, input) => remoteUserAction(input)));
+  ipcMain.handle('remote:threadState', afterRemoteControlInit((_event, input) => setRemoteThreadState(input)));
+  ipcMain.handle('remote:followThreads', afterRemoteControlInit((_event, input) => followRemoteThreads(input)));
+  // Registered only after the renderer has installed onRemoteCommandRequest.
+  // A main-frame navigation, a crash or destruction clears this authority until the next mount.
+  ipcMain.handle('remote:rendererReady', (event) => markRemoteCommandRendererReady(event.sender));
+  ipcMain.handle('remote:claimCommand', (event, input) =>
+    event.sender !== getRemoteCommandRenderer()
+      ? { ok: false }
+      : isDispatchRendererCommand(input?.commandId)
+        ? claimDispatchRendererCommand(input)
+        : claimRemoteCommand(input)
+  );
+  // The host renderer reports a remote command's outcome here, unblocking the
+  // controller's pending request (mirrors orchestration:subagentResult).
+  ipcMain.handle('remote:commandResult', (event, payload) =>
+    event.sender !== getRemoteCommandRenderer()
+      ? { ok: false }
+      : isDispatchRendererCommand(payload?.commandId)
+        ? resolveDispatchRendererCommand(payload)
+        : resolveRemoteCommand(payload)
+  );
+
+
+  return {
+    projectRepoIds,
+    remoteThreadGitState,
+    resolveCallerProjectOnMachine,
+  };
+}

@@ -17,7 +17,7 @@ import {
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createCompletedCodexQuestions } from '../src/main/codex-questions.js';
 
-const mainSource = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+const mainSource = await readFile(new URL('../src/main/ipc/agent-turns.js', import.meta.url), 'utf8');
 
 const model = {
   id: 'codex:gpt-test',

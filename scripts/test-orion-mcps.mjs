@@ -1249,7 +1249,7 @@ await server.connect(new StdioServerTransport());
   );
 
   // --- main.js wiring --------------------------------------------------------------------------
-  const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf-8');
+  const mainSource = await fs.readFile(new URL('../src/main/ipc/agent-turns.js', import.meta.url), 'utf-8');
   const runTurnSource = mainSource.slice(
     mainSource.indexOf("ipcMain.handle('agent:runTurn'"),
     mainSource.indexOf("ipcMain.handle('agent:steerTurn'")
@@ -1280,6 +1280,7 @@ await server.connect(new StdioServerTransport());
     const process = { env: {} };
     const commandForModel = () => ['codex', 'app-server'];
     const shellQuote = (value) => value;
+    const spawnSpecForArgv = (argv) => ({ command: argv[0], args: argv.slice(1), options: {} });
     const withClaudeEnv = (value) => value;
     const spawnCodexServerProcess = (_command, _args, options) => ({ kind: 'codex', options });
     const spawn = (_command, _args, options) => ({ kind: 'exec', options });
@@ -1337,7 +1338,8 @@ await server.connect(new StdioServerTransport());
   // support and failed registration/configuration, before any prompt is sent.
   const routing = await import('../src/main/thread-reader-routing.js');
   const bridgeStart = runTurnSource.indexOf('    const bridgeProvider = isMcpBridgeProvider(model.providerId);');
-  const bridgeEnd = runTurnSource.indexOf("    if (\n      model.providerId === 'codex'", bridgeStart);
+  const bridgeEndMatch = runTurnSource.slice(bridgeStart).match(/\n\s+if \(\n\s+model\.providerId === 'codex'/);
+  const bridgeEnd = bridgeEndMatch ? bridgeStart + bridgeEndMatch.index : -1;
   assert.ok(bridgeStart >= 0 && bridgeEnd > bridgeStart);
   const prepareBridge = new (Object.getPrototypeOf(async function () {}).constructor)(
     'model', 'input', 'orionMcps', 'accountMcps', 'codexMcpServers', 'isMcpBridgeProvider', 'providerSupportsRunPlugin',

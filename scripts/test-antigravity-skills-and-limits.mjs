@@ -527,7 +527,7 @@ await check('antigravitySessionManager.recycleIdleSessions recycles idle session
 });
 
 await check('main.js guards Antigravity slash-command pushes with monotonic skills generation', async () => {
-  const mainSource = await fs.readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  const mainSource = await fs.readFile(new URL('../src/main/ipc/agent-turns.js', import.meta.url), 'utf8');
   assert.match(mainSource, /let antigravitySkillsGeneration = 0;/);
   assert.match(mainSource, /const generation = \+\+antigravitySkillsGeneration;/);
   assert.match(mainSource, /if \(generation !== antigravitySkillsGeneration\) return;/);
