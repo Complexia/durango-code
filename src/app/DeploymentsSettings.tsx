@@ -3,6 +3,7 @@ import { ChevronDown, Play, RotateCcw, SquareArrowOutUpRight } from 'lucide-reac
 import type { DeploymentSettings } from '../store';
 import { agentProviders, type AgentModel, type AgentProvider, type AgentProviderId } from '../agentCatalog';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import { isInsideModelInfoTooltip } from './modelInfoTooltip';
 import { SelectMenu } from './SelectMenu';
 
 // Deploys themselves live in App (the navbar button owns the flow); this panel
@@ -59,6 +60,7 @@ const DeploymentsSettings = React.memo(function DeploymentsSettings({
   React.useEffect(() => {
     if (!pickerOpen) return undefined;
     const onPointerDown = (event: MouseEvent) => {
+      if (isInsideModelInfoTooltip(event.target)) return;
       if (!pickerRef.current?.contains(event.target as Node)) {
         setPickerOpen(false);
         setSearch('');

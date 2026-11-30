@@ -82,6 +82,7 @@
     "test:composer-drafts": "bun scripts/test-composer-drafts.ts && bun scripts/test-composer-drafts.ts --failed-backfill && bun scripts/test-composer-drafts.ts --cleared-backfill && bun scripts/test-composer-draft-controller.ts",
     "test:work-log": "bun scripts/test-work-log.tsx",
     "test:mid-turn-model-picker": "bun scripts/test-mid-turn-model-picker.tsx",
+    "test:model-info-tooltips": "bun scripts/test-model-info-tooltips.tsx",
     "test:html-visuals": "bun scripts/test-html-visuals.tsx",
     "test:mcp-apps": "bun --loader .png:file scripts/test-mcp-apps.tsx",
     "test:mcp-apps-runtime": "node scripts/run-electron-test.mjs scripts/test-mcp-apps-runtime.mjs",

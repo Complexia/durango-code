@@ -57,6 +57,15 @@ const normalizeEffortValue = (value) => {
   return clean;
 };
 
+const normalizeModelDescription = (value) => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || undefined;
+};
+
 const safeHttpsUpgradeUri = (value) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -353,7 +362,7 @@ export const extractAntigravityThoughtLevelConfig = (configOptions) => {
 };
 
 /**
- * Extracts `{ currentModel, entries: [{ value, name }] }` from ACP
+ * Extracts `{ currentModel, entries: [{ value, name, description? }] }` from ACP
  * `configOptions`'s `model` select option.
  */
 export const extractAntigravityModelSelectConfig = (configOptions) => {
@@ -374,7 +383,8 @@ export const extractAntigravityModelSelectConfig = (configOptions) => {
     if (!value || seen.has(value)) continue;
     seen.add(value);
     const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : value;
-    entries.push({ value, name });
+    const description = normalizeModelDescription(raw.description);
+    entries.push({ value, name, ...(description ? { description } : {}) });
   }
   return {
     currentModel: typeof option.currentValue === 'string' ? option.currentValue.trim() : null,
@@ -396,6 +406,22 @@ export const buildAntigravityModelsFromAcpProbe = (
   thinkingLevelsByModel = new Map(),
   { fallbackGroupRows } = {}
 ) => {
+  const available = Array.isArray(sessionSetup?.models?.availableModels)
+    ? sessionSetup.models.availableModels
+    : [];
+  const exactDescriptions = new Map();
+  const familyDescriptions = new Map();
+  for (const item of available) {
+    const id = typeof item?.modelId === 'string' ? item.modelId.trim() : '';
+    const description = normalizeModelDescription(item?.description);
+    if (!id || !description) continue;
+    if (!exactDescriptions.has(id)) exactDescriptions.set(id, description);
+    const baseMatch = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i.exec(id);
+    if (baseMatch && !familyDescriptions.has(baseMatch[1])) {
+      familyDescriptions.set(baseMatch[1], description);
+    }
+  }
+
   const modelSelect = extractAntigravityModelSelectConfig(sessionSetup?.configOptions);
   if (modelSelect && modelSelect.entries.length > 0) {
     const initialThinking = extractAntigravityThoughtLevelConfig(sessionSetup?.configOptions);
@@ -405,6 +431,8 @@ export const buildAntigravityModelsFromAcpProbe = (
       const baseLabel = entry.name;
       const label = seenLabels.has(baseLabel) ? `${baseLabel} (${slug})` : baseLabel;
       seenLabels.add(baseLabel);
+      const description =
+        entry.description ?? exactDescriptions.get(slug) ?? familyDescriptions.get(slug);
 
       const observed = thinkingLevelsByModel.has(slug)
         ? thinkingLevelsByModel.get(slug)
@@ -419,6 +447,7 @@ export const buildAntigravityModelsFromAcpProbe = (
         label,
         slug,
         command: 'agy',
+        ...(description ? { description } : {}),
         ...(observed && observed.efforts.length > 0
           ? {
               reasoningEfforts: observed.efforts,
@@ -432,9 +461,6 @@ export const buildAntigravityModelsFromAcpProbe = (
     });
   }
 
-  const available = Array.isArray(sessionSetup?.models?.availableModels)
-    ? sessionSetup.models.availableModels
-    : [];
   if (available.length > 0 && typeof fallbackGroupRows === 'function') {
     const rows = [];
     const seen = new Set();
@@ -443,7 +469,8 @@ export const buildAntigravityModelsFromAcpProbe = (
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : id;
-      rows.push([id, name]);
+      const description = normalizeModelDescription(item?.description);
+      rows.push(description ? [id, name, description] : [id, name]);
     }
     return fallbackGroupRows(rows);
   }

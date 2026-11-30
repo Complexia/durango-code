@@ -133,6 +133,7 @@ import {
   isOrionModelId,
   providerFollowUpSupport,
   resolveAntigravityModelAndEffort,
+  withResolvedModelDescriptions,
   type AgentModel,
   type AgentProviderId,
   type AntigravityReasoningEffort,
@@ -183,6 +184,7 @@ import {
 } from './app/Composer';
 import { createComposerDraftController } from './app/composerDraft';
 import { ModelPickerPopover } from './app/ModelPickerPopover';
+import { isInsideModelInfoTooltip } from './app/modelInfoTooltip';
 import { goalStatusLabels, goalSummaryLine, goalUsageSummary } from './app/activity';
 import {
   activeThreadReasoningEffort,
@@ -3503,7 +3505,7 @@ const App: React.FC = () => {
     try {
       const models = await window.orion.listAgentModels({ force });
       if (models.length > 0) {
-        setAgentModels(models);
+        setAgentModels(withResolvedModelDescriptions(models));
         setAgentModelsLoaded(true);
       }
     } catch {
@@ -3956,6 +3958,7 @@ const App: React.FC = () => {
     if (!modelPickerOpen) return undefined;
 
     const handlePointerDown = (event: MouseEvent) => {
+      if (isInsideModelInfoTooltip(event.target)) return;
       if (!modelPickerRef.current?.contains(event.target as Node)) {
         setModelPickerOpen(false);
         setModelSearch('');
@@ -3985,6 +3988,7 @@ const App: React.FC = () => {
       setUtilityModelSearch('');
     };
     const handlePointerDown = (event: MouseEvent) => {
+      if (isInsideModelInfoTooltip(event.target)) return;
       if (!utilityModelPickerRef.current?.contains(event.target as Node)) close();
     };
     const handleKeyDown = (event: KeyboardEvent) => {

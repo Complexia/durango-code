@@ -1,7 +1,38 @@
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Download, Loader2, Play, Search } from 'lucide-react';
-import type { AgentModel, AgentProvider, AgentProviderId } from '../agentCatalog';
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { Check, Download, Info, Loader2, Play, Search } from 'lucide-react';
+import {
+  resolveModelDescription,
+  type AgentModel,
+  type AgentProvider,
+  type AgentProviderId,
+} from '../agentCatalog';
 import { installFx, useFxInstall } from './fxInstall';
+import {
+  attachModelInfoTooltipEscapeListener,
+  buildModelInfoTooltipId,
+  computeModelInfoTooltipPosition,
+  getActiveModelInfoTooltipId,
+  INITIAL_MODEL_INFO_TOOLTIP_STATE,
+  isInsideModelInfoTooltip,
+  isTooltipAnchorVisible,
+  MODEL_INFO_HOVER_LEAVE_GRACE_MS,
+  modelInfoTooltipReducer,
+  type ModelInfoTooltipAction,
+  type TooltipAnchorRect,
+  type TooltipPlacement,
+} from './modelInfoTooltip';
 
 type ModelPickerPopoverProps = {
   /** Provider tabs on the left rail, in order. */
@@ -37,6 +68,292 @@ type ModelPickerPopoverProps = {
 const MarkDot = ({ title }: { title?: string }) => (
   <span className="ml-1.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] align-middle" title={title} />
 );
+
+const DEFAULT_TOOLTIP_WIDTH = 264;
+const DEFAULT_TOOLTIP_HEIGHT = 68;
+const FALLBACK_ZERO_ANCHOR: TooltipAnchorRect = {
+  top: 0,
+  bottom: 0,
+  left: 0,
+  right: 0,
+  width: 0,
+  height: 0,
+};
+
+const readAnchorRect = (element: HTMLElement): TooltipAnchorRect => {
+  const rect = element.getBoundingClientRect();
+  return {
+    top: rect.top,
+    bottom: rect.bottom,
+    left: rect.left,
+    right: rect.right,
+    width: rect.width,
+    height: rect.height,
+  };
+};
+
+const placementsEqual = (a: TooltipPlacement, b: TooltipPlacement): boolean =>
+  a.top === b.top && a.left === b.left && a.side === b.side && a.maxHeight === b.maxHeight;
+
+export type ModelInfoTooltipProps = {
+  modelId: string;
+  label: string;
+  description: string;
+  tooltipId: string;
+  rowIndex?: number;
+  getAnchorElement?: () => HTMLElement | null;
+  fallbackAnchor?: TooltipAnchorRect;
+  listContainerRef?: RefObject<HTMLDivElement | null>;
+  popoverRef?: RefObject<HTMLDivElement | null>;
+  onDismiss?: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+};
+
+export const ModelInfoTooltip = ({
+  modelId,
+  label,
+  description,
+  tooltipId,
+  rowIndex,
+  getAnchorElement,
+  fallbackAnchor,
+  listContainerRef,
+  popoverRef,
+  onDismiss,
+  onMouseEnter,
+  onMouseLeave,
+}: ModelInfoTooltipProps) => {
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const initialViewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const initialViewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+
+  const [placement, setPlacement] = useState<TooltipPlacement>(() => {
+    const liveAnchor =
+      typeof window !== 'undefined' ? getAnchorElement?.() : null;
+    const anchorRect =
+      liveAnchor && liveAnchor.isConnected
+        ? readAnchorRect(liveAnchor)
+        : (fallbackAnchor ?? FALLBACK_ZERO_ANCHOR);
+    return computeModelInfoTooltipPosition({
+      anchor: anchorRect,
+      tooltipWidth: DEFAULT_TOOLTIP_WIDTH,
+      tooltipHeight: DEFAULT_TOOLTIP_HEIGHT,
+      viewportWidth: initialViewportWidth,
+      viewportHeight: initialViewportHeight,
+    });
+  });
+
+  const syncPosition = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const node = tooltipRef.current;
+    if (!node) return;
+
+    let anchorRect: TooltipAnchorRect | null = null;
+    if (getAnchorElement) {
+      const anchorEl = getAnchorElement();
+      if (!anchorEl || !anchorEl.isConnected) {
+        onDismiss?.();
+        return;
+      }
+      anchorRect = readAnchorRect(anchorEl);
+      const listEl = listContainerRef?.current ?? null;
+      const containerRect =
+        listEl && listEl.contains(anchorEl) ? readAnchorRect(listEl) : null;
+      if (
+        !isTooltipAnchorVisible({
+          anchor: anchorRect,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          containerRect,
+        })
+      ) {
+        onDismiss?.();
+        return;
+      }
+    } else if (fallbackAnchor) {
+      anchorRect = fallbackAnchor;
+    }
+
+    if (!anchorRect) return;
+
+    const next = computeModelInfoTooltipPosition({
+      anchor: anchorRect,
+      tooltipWidth: node.offsetWidth || DEFAULT_TOOLTIP_WIDTH,
+      tooltipHeight: node.offsetHeight || DEFAULT_TOOLTIP_HEIGHT,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    setPlacement((prev) => (placementsEqual(prev, next) ? prev : next));
+  }, [fallbackAnchor, getAnchorElement, listContainerRef, onDismiss]);
+
+  useLayoutEffect(() => {
+    syncPosition();
+  }, [syncPosition, modelId, label, description, rowIndex]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !getAnchorElement) return undefined;
+
+    let frame: number | null = null;
+    const scheduleSync = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        syncPosition();
+      });
+    };
+
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      const tip = tooltipRef.current;
+      // Scrolling inside a long tooltip itself should never reposition/dismiss it.
+      if (tip && (target === tip || (target instanceof Node && tip.contains(target)))) {
+        return;
+      }
+      scheduleSync();
+    };
+
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', scheduleSync);
+
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
+    if (observer) {
+      const anchorEl = getAnchorElement();
+      if (anchorEl) observer.observe(anchorEl);
+      if (popoverRef?.current) observer.observe(popoverRef.current);
+      if (listContainerRef?.current) observer.observe(listContainerRef.current);
+      if (tooltipRef.current) observer.observe(tooltipRef.current);
+    }
+
+    return () => {
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', scheduleSync);
+      observer?.disconnect();
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [getAnchorElement, listContainerRef, modelId, popoverRef, syncPosition]);
+
+  const content = (
+    <div
+      ref={tooltipRef}
+      id={tooltipId}
+      role="tooltip"
+      className="model-info-tooltip"
+      data-model-info-tooltip="true"
+      data-side={placement.side}
+      style={{ top: placement.top, left: placement.left, maxHeight: placement.maxHeight }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={(event) => {
+        event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+      }}
+    >
+      <div className="model-info-tooltip-title">{label}</div>
+      <div className="model-info-tooltip-desc">{description}</div>
+    </div>
+  );
+
+  return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content;
+};
+
+export type ModelPickerRowProps = {
+  model: AgentModel;
+  providerIcon: AgentProvider['icon'] | typeof Play;
+  selected: boolean;
+  installable: boolean;
+  disabled: boolean;
+  marked: boolean;
+  markTitle?: string;
+  description?: string;
+  tooltipId?: string;
+  infoOpen: boolean;
+  rowRef?: RefObject<HTMLDivElement | null>;
+  infoButtonRef?: (node: HTMLButtonElement | null) => void;
+  onSelect: () => void;
+  onTooltipAction: (action: ModelInfoTooltipAction) => void;
+};
+
+export const ModelPickerRow = ({
+  model,
+  providerIcon: ProviderIcon,
+  selected,
+  installable,
+  disabled,
+  marked,
+  markTitle,
+  description,
+  tooltipId,
+  infoOpen,
+  rowRef,
+  infoButtonRef,
+  onSelect,
+  onTooltipAction,
+}: ModelPickerRowProps) => {
+  return (
+    <div
+      ref={rowRef}
+      className={`model-row-item${selected ? ' selected' : ''}${disabled ? ' is-disabled' : ''}`}
+    >
+      <button
+        type="button"
+        className={`model-row model-row-select${selected ? ' selected' : ''}`}
+        onClick={onSelect}
+        disabled={disabled}
+        title={installable ? 'Install fx and use this model' : model.unavailableReason ?? model.slug}
+      >
+        <ProviderIcon size={18} />
+        <span className="model-row-text">
+          <span className="model-row-label">
+            {model.label}
+            {marked && <MarkDot title={markTitle} />}
+          </span>
+          <span className="model-row-provider">{model.providerLabel}</span>
+        </span>
+        {model.shortcut && <span className="model-shortcut">{model.shortcut}</span>}
+        {selected && <Check size={15} />}
+      </button>
+      {description && tooltipId && (
+        <button
+          ref={infoButtonRef}
+          type="button"
+          className={`model-row-info-btn${infoOpen ? ' is-active' : ''}`}
+          aria-label={`About ${model.label}`}
+          aria-describedby={infoOpen ? tooltipId : undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onTooltipAction({ type: 'click-toggle', modelId: model.id });
+          }}
+          onMouseEnter={() => {
+            onTooltipAction({ type: 'hover-enter', modelId: model.id });
+          }}
+          onMouseLeave={() => {
+            onTooltipAction({ type: 'hover-leave', modelId: model.id });
+          }}
+          onFocus={() => {
+            onTooltipAction({ type: 'focus', modelId: model.id });
+          }}
+          onBlur={() => {
+            onTooltipAction({ type: 'blur', modelId: model.id });
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && infoOpen) {
+              event.preventDefault();
+              event.stopPropagation();
+              onTooltipAction({ type: 'escape' });
+            }
+          }}
+        >
+          <Info size={14} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+};
 
 /**
  * The provider-rail model picker shared by the composer and Settings. Both
@@ -92,7 +409,120 @@ export const ModelPickerPopover = ({
   // scrolls the list box by hand rather than with scrollIntoView, which walks
   // up to every scrollable ancestor and yanks the whole Settings pane.
   const listRef = useRef<HTMLDivElement | null>(null);
-  const selectedRowRef = useRef<HTMLButtonElement | null>(null);
+  const selectedRowRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const infoButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const hoverLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tooltipBaseId = useId();
+  const [tooltipState, dispatchTooltip] = useReducer(
+    modelInfoTooltipReducer,
+    INITIAL_MODEL_INFO_TOOLTIP_STATE
+  );
+
+  const describedModelsById = useMemo(() => {
+    const map = new Map<
+      string,
+      { model: AgentModel; description: string; tooltipId: string; rowIndex: number }
+    >();
+    visibleModels.forEach((model, rowIndex) => {
+      const description = resolveModelDescription(model);
+      if (!description) return;
+      map.set(model.id, {
+        model,
+        description,
+        tooltipId: buildModelInfoTooltipId(tooltipBaseId, model.id),
+        rowIndex,
+      });
+    });
+    return map;
+  }, [tooltipBaseId, visibleModels]);
+
+  const cancelHoverLeaveTimer = useCallback(() => {
+    if (hoverLeaveTimerRef.current !== null) {
+      clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverLeave = useCallback(
+    (modelId: string) => {
+      cancelHoverLeaveTimer();
+      hoverLeaveTimerRef.current = setTimeout(() => {
+        hoverLeaveTimerRef.current = null;
+        dispatchTooltip({ type: 'hover-leave', modelId });
+      }, MODEL_INFO_HOVER_LEAVE_GRACE_MS);
+    },
+    [cancelHoverLeaveTimer]
+  );
+
+  const dismissTooltip = useCallback(() => {
+    cancelHoverLeaveTimer();
+    dispatchTooltip({ type: 'dismiss' });
+  }, [cancelHoverLeaveTimer]);
+
+  const handleTooltipAction = useCallback(
+    (action: ModelInfoTooltipAction) => {
+      if (action.type === 'hover-leave') {
+        scheduleHoverLeave(action.modelId);
+        return;
+      }
+      if (action.type !== 'blur') {
+        cancelHoverLeaveTimer();
+      }
+      dispatchTooltip(action);
+    },
+    [cancelHoverLeaveTimer, scheduleHoverLeave]
+  );
+
+  const registerInfoButtonRef = useCallback(
+    (modelId: string, node: HTMLButtonElement | null) => {
+      if (node) infoButtonRefs.current.set(modelId, node);
+      else infoButtonRefs.current.delete(modelId);
+    },
+    []
+  );
+
+  useEffect(() => cancelHoverLeaveTimer, [cancelHoverLeaveTimer]);
+
+  useEffect(() => {
+    dismissTooltip();
+  }, [activeProviderId, search, dismissTooltip]);
+
+  useEffect(() => {
+    dispatchTooltip({ type: 'prune', validModelIds: new Set(describedModelsById.keys()) });
+  }, [describedModelsById]);
+
+  const activeModelId = getActiveModelInfoTooltipId(tooltipState);
+  const activeEntry = activeModelId ? describedModelsById.get(activeModelId) ?? null : null;
+  const hasActiveTooltip = Boolean(activeEntry);
+
+  const getActiveAnchorElement = useCallback(
+    () => (activeModelId ? infoButtonRefs.current.get(activeModelId) ?? null : null),
+    [activeModelId]
+  );
+
+  useEffect(() => {
+    if (!hasActiveTooltip) return undefined;
+    // Capture phase ensures Escape dismisses an open model tooltip before the
+    // parent picker's document-level keydown listener closes the entire popover.
+    return attachModelInfoTooltipEscapeListener(document, () => {
+      cancelHoverLeaveTimer();
+      dispatchTooltip({ type: 'escape' });
+    });
+  }, [hasActiveTooltip, cancelHoverLeaveTimer]);
+
+  useEffect(() => {
+    if (!tooltipState.pinnedModelId) return undefined;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (isInsideModelInfoTooltip(target)) return;
+      if (target instanceof Element && target.closest('.model-row-info-btn')) return;
+      dismissTooltip();
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [tooltipState.pinnedModelId, dismissTooltip]);
+
   useEffect(() => {
     const list = listRef.current;
     const row = selectedRowRef.current;
@@ -109,7 +539,6 @@ export const ModelPickerPopover = ({
   // A popover that unfolds downward hangs off a scrolling pane (Settings), so
   // it can run past the window. Flip it above the trigger when the room is
   // there — the page itself must never scroll just because a menu opened.
-  const popoverRef = useRef<HTMLDivElement | null>(null);
   const [flipped, setFlipped] = useState(false);
   useLayoutEffect(() => {
     const popover = popoverRef.current;
@@ -343,31 +772,50 @@ export const ModelPickerPopover = ({
               providers.find((provider) => provider.id === model.providerId)?.icon ?? Play;
             const selected = selectedModelId === model.id;
             const installable = fxMissing && model.providerId === 'fx';
+            const disabled = installable ? fxInstall.installing : model.available === false;
+            const described = describedModelsById.get(model.id);
             return (
-              <button
+              <ModelPickerRow
                 key={model.id}
-                ref={selected ? selectedRowRef : undefined}
-                className={`model-row ${selected ? 'selected' : ''}`}
-                onClick={() => (installable ? void installThenSelect(model) : onSelect(model))}
-                disabled={installable ? fxInstall.installing : model.available === false}
-                title={installable ? 'Install fx and use this model' : model.unavailableReason ?? model.slug}
-              >
-                <ProviderIcon size={18} />
-                <span className="model-row-text">
-                  <span className="model-row-label">
-                    {model.label}
-                    {markedModelIds?.has(model.id) && <MarkDot title={markTitle} />}
-                  </span>
-                  <span className="model-row-provider">{model.providerLabel}</span>
-                </span>
-                {model.shortcut && <span className="model-shortcut">{model.shortcut}</span>}
-                {selected && <Check size={15} />}
-              </button>
+                model={model}
+                providerIcon={ProviderIcon}
+                selected={selected}
+                installable={installable}
+                disabled={disabled}
+                marked={Boolean(markedModelIds?.has(model.id))}
+                markTitle={markTitle}
+                description={described?.description}
+                tooltipId={described?.tooltipId}
+                infoOpen={activeEntry?.model.id === model.id}
+                rowRef={selected ? selectedRowRef : undefined}
+                infoButtonRef={
+                  described
+                    ? (node) => registerInfoButtonRef(model.id, node)
+                    : undefined
+                }
+                onSelect={() => (installable ? void installThenSelect(model) : onSelect(model))}
+                onTooltipAction={handleTooltipAction}
+              />
             );
           })}
           {visibleModels.length === 0 && !leadingRows && <div className="model-empty">No models</div>}
         </div>
       </div>
+      {activeEntry && (
+        <ModelInfoTooltip
+          modelId={activeEntry.model.id}
+          label={activeEntry.model.label}
+          description={activeEntry.description}
+          tooltipId={activeEntry.tooltipId}
+          rowIndex={activeEntry.rowIndex}
+          getAnchorElement={getActiveAnchorElement}
+          listContainerRef={listRef}
+          popoverRef={popoverRef}
+          onDismiss={dismissTooltip}
+          onMouseEnter={cancelHoverLeaveTimer}
+          onMouseLeave={() => scheduleHoverLeave(activeEntry.model.id)}
+        />
+      )}
     </div>
   );
 };

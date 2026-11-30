@@ -3,6 +3,7 @@ import { Check, ChevronDown, Globe } from 'lucide-react';
 import { agentProviders, type AgentModel, type AgentProvider, type AgentProviderId } from '../agentCatalog';
 import type { OrchestrationSettings, ProviderId } from '../store';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import { isInsideModelInfoTooltip } from './modelInfoTooltip';
 
 export type InstructionScope =
   | { kind: 'global' }
@@ -114,6 +115,7 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
   useEffect(() => {
     if (!open) return undefined;
     const handlePointerDown = (event: MouseEvent) => {
+      if (isInsideModelInfoTooltip(event.target)) return;
       if (!anchorRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {

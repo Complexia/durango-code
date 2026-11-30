@@ -5,6 +5,15 @@ import { checkCommandAvailable, execFileAsync, shellPathSyncPromise } from './sh
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
 
+export const normalizeModelDescription = (value) => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || undefined;
+};
+
 // Canonical low→high order of every reasoning tier any harness advertises.
 export const reasoningEffortTiers = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
@@ -262,20 +271,29 @@ export const antigravityFavoriteModelSlugs = new Set([
 export const groupAntigravityModelRows = (rows) => {
   const entries = [];
   const groups = new Map();
-  for (const [rawSlug, rawLabel] of rows) {
+  for (const [rawSlug, rawLabel, rawDescription] of rows) {
+    const description = normalizeModelDescription(rawDescription);
     const variant = parseAntigravityEffortVariant(rawSlug, rawLabel);
     if (variant) {
       let group = groups.get(variant.baseSlug);
       if (!group) {
-        group = { kind: 'group', baseSlug: variant.baseSlug, baseLabel: variant.baseLabel, variants: [] };
+        group = {
+          kind: 'group',
+          baseSlug: variant.baseSlug,
+          baseLabel: variant.baseLabel,
+          description,
+          variants: [],
+        };
         groups.set(variant.baseSlug, group);
         entries.push(group);
+      } else if (!group.description && description) {
+        group.description = description;
       }
       if (!group.variants.some((candidate) => candidate.effort === variant.effort)) {
-        group.variants.push({ slug: rawSlug, label: rawLabel, effort: variant.effort });
+        group.variants.push({ slug: rawSlug, label: rawLabel, effort: variant.effort, description });
       }
     } else {
-      entries.push({ kind: 'single', slug: rawSlug, label: rawLabel });
+      entries.push({ kind: 'single', slug: rawSlug, label: rawLabel, description });
     }
   }
 
@@ -294,6 +312,7 @@ export const groupAntigravityModelRows = (rows) => {
         label: entry.baseLabel,
         slug: entry.baseSlug,
         command: 'agy',
+        ...(entry.description ? { description: entry.description } : {}),
         reasoningEfforts,
         defaultReasoningEffort,
         ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
@@ -301,6 +320,7 @@ export const groupAntigravityModelRows = (rows) => {
       };
     }
     const single = entry.kind === 'group' ? entry.variants[0] : entry;
+    const singleDescription = entry.kind === 'group' ? (entry.description ?? single.description) : single.description;
     return {
       id: `antigravity:${single.slug}`,
       providerId: 'antigravity',
@@ -308,6 +328,7 @@ export const groupAntigravityModelRows = (rows) => {
       label: single.label,
       slug: single.slug,
       command: 'agy',
+      ...(singleDescription ? { description: singleDescription } : {}),
       ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
       favorite: antigravityFavoriteModelSlugs.has(single.slug),
     };
@@ -781,10 +802,11 @@ export const cursorFavoriteModelSlugs = new Set([
   'composer-2.5',
 ]);
 
-export const cursorModelFromCliRow = (slug, label) => {
+export const cursorModelFromCliRow = (slug, label, description) => {
   const cleanSlug = String(slug || '').trim();
   if (!cleanSlug) return null;
   const cleanLabel = cleanCursorModelLabel(label) || humanizeModelSlug(cleanSlug);
+  const cleanDescription = normalizeModelDescription(description);
   return {
     id: `cursor:${cleanSlug}`,
     providerId: 'cursor',
@@ -792,6 +814,7 @@ export const cursorModelFromCliRow = (slug, label) => {
     label: cleanLabel,
     slug: cleanSlug,
     command: 'cursor-agent',
+    ...(cleanDescription ? { description: cleanDescription } : {}),
     favorite: cursorFavoriteModelSlugs.has(cleanSlug),
   };
 };
@@ -814,7 +837,7 @@ export const parseCursorModelObject = (value) => {
     value.name ||
     value.model ||
     slug;
-  return cursorModelFromCliRow(slug, label);
+  return cursorModelFromCliRow(slug, label, value.description);
 };
 
 export const parseCursorModelsOutput = (output) => {
@@ -915,6 +938,7 @@ export const listKimiModels = async () => {
         const label =
           (value && typeof value === 'object' && typeof value.displayName === 'string' && value.displayName) ||
           humanizeModelSlug(alias);
+        const description = normalizeModelDescription(value && typeof value === 'object' ? value.description : undefined);
         return {
           id: `kimi:${alias}`,
           providerId: 'kimi',
@@ -922,6 +946,7 @@ export const listKimiModels = async () => {
           label,
           slug: alias,
           command: 'kimi',
+          ...(description ? { description } : {}),
           ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
           favorite: kimiFavoriteModelAliases.has(alias),
         };
@@ -1032,6 +1057,8 @@ export const museModelsFromCatalogRows = (rows) => {
   const newestStandard = records.find((record) => !record.contributor) ?? records[0];
   return records.map(({ slug, row }, index) => {
     const reasoningEfforts = effortValues(row.reasoning_effort_variants, 'tier');
+    const description =
+      normalizeModelDescription(row.description) ?? normalizeModelDescription(row.short_description);
     return {
       id: `muse:${slug}`,
       providerId: 'muse',
@@ -1039,6 +1066,7 @@ export const museModelsFromCatalogRows = (rows) => {
       label: humanizeModelSlug(row.display_label || slug),
       slug,
       command: 'muse',
+      ...(description ? { description } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
       ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
       favorite: row.is_default === true || slug === newestStandard?.slug,
@@ -1087,6 +1115,7 @@ export const codexModelsFromCache = (cache) => {
     .map(({ row }) => {
       const slug = row.slug.trim();
       const reasoningEfforts = effortValues(row.supported_reasoning_levels, 'effort');
+      const description = normalizeModelDescription(row.description);
       return {
         id: `codex:${slug}`,
         providerId: 'codex',
@@ -1094,6 +1123,7 @@ export const codexModelsFromCache = (cache) => {
         label: codexModelLabel(row.display_name, slug),
         slug,
         command: 'codex',
+        ...(description ? { description } : {}),
         ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
         ...(typeof row.default_reasoning_level === 'string' && row.default_reasoning_level
           ? { defaultReasoningEffort: row.default_reasoning_level }
@@ -1131,6 +1161,7 @@ export const grokModelsFromCache = (cache) => {
       (Array.isArray(info.reasoning_efforts) && info.reasoning_efforts.find((effort) => effort?.default)?.value) ||
       info.reasoning_effort;
     const index = models.length;
+    const description = normalizeModelDescription(info.description);
     models.push({
       id: `grok:${slug}`,
       providerId: 'grok',
@@ -1138,6 +1169,7 @@ export const grokModelsFromCache = (cache) => {
       label: (typeof info.name === 'string' && info.name.trim()) || humanizeModelSlug(slug),
       slug,
       command: 'grok',
+      ...(description ? { description } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
       ...(reasoningEfforts.length > 0 && typeof defaultReasoningEffort === 'string' && defaultReasoningEffort
         ? { defaultReasoningEffort }
@@ -1192,6 +1224,7 @@ export const claudeModelsFromCatalog = (cacheFile) => {
     const name = typeof row.name === 'string' ? row.name.trim() : '';
     const reasoningEfforts = effortValues(row.runtime?.effort_levels);
     const defaultReasoningEffort = row.runtime?.default_effort;
+    const description = normalizeModelDescription(row.description);
     return {
       id: `claude:${slug}`,
       providerId: 'claude',
@@ -1199,6 +1232,7 @@ export const claudeModelsFromCatalog = (cacheFile) => {
       label: name ? (/^claude\b/i.test(name) ? name : `Claude ${name}`) : humanizeModelSlug(slug),
       slug,
       command: 'claude',
+      ...(description ? { description } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
       ...(typeof defaultReasoningEffort === 'string' && defaultReasoningEffort ? { defaultReasoningEffort } : {}),
       ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
@@ -1245,6 +1279,7 @@ export const openCodeModelFromCliRow = (slug, metadata = {}, index = 0) => {
     metadata.variants && typeof metadata.variants === 'object'
       ? Object.keys(metadata.variants).filter(Boolean)
       : [];
+  const description = normalizeModelDescription(metadata?.description);
   return {
     id: `opencode:${cleanSlug}`,
     providerId: 'opencode',
@@ -1252,6 +1287,7 @@ export const openCodeModelFromCliRow = (slug, metadata = {}, index = 0) => {
     label,
     slug: cleanSlug,
     command: 'opencode',
+    ...(description ? { description } : {}),
     ...(reasoningVariants.length > 0 ? { reasoningVariants } : {}),
     ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
     favorite: cleanSlug === 'opencode/big-pickle',
@@ -1410,7 +1446,9 @@ const normalizeCachedProviderBlock = (providerId, block) => {
   if (block.some((model) => Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length > 0)) {
     return block;
   }
-  const grouped = groupAntigravityModelRows(block.map((model) => [model.slug, model.label]));
+  const grouped = groupAntigravityModelRows(
+    block.map((model) => (model.description ? [model.slug, model.label, model.description] : [model.slug, model.label]))
+  );
   return grouped.length < block.length ? grouped : block;
 };
 
@@ -1433,7 +1471,14 @@ const sanitizeProviderBlocks = (providers) =>
                 typeof model.slug === 'string' &&
                 typeof model.label === 'string'
             )
-            .map((model) => ({ ...model, command: providerCommands[providerId] }))
+            .map(({ description, ...model }) => {
+              const cleanDescription = normalizeModelDescription(description);
+              return {
+                ...model,
+                ...(cleanDescription ? { description: cleanDescription } : {}),
+                command: providerCommands[providerId],
+              };
+            })
         ),
       ])
       .filter(([, block]) => block.length > 0)

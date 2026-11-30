@@ -6307,6 +6307,17 @@ html.theme-light .setting-row .release-notes-list {
   font-size: 10.5px;
 }
 
+.model-picker-popover.compact .model-row-info-btn {
+  width: 22px;
+  height: 22px;
+  margin-right: 5px;
+}
+
+.model-picker-popover.compact .model-row-info-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
 @keyframes popover-in {
   from {
     opacity: 0;
@@ -6562,7 +6573,7 @@ html.theme-light .setting-row .release-notes-list {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #d8d8d8;
+  color: var(--text-primary);
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr) auto auto;
   align-items: center;
@@ -6574,12 +6585,121 @@ html.theme-light .setting-row .release-notes-list {
 
 .model-row:hover,
 .model-row.selected {
-  background: #2a2a2b;
+  background: var(--bg-hover);
 }
 
 .model-row:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+}
+
+.model-row-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.model-row-item:hover,
+.model-row-item.selected {
+  background: var(--bg-hover);
+}
+
+.model-row-item .model-row-select {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+
+.model-row-item .model-row-select:hover,
+.model-row-item .model-row-select.selected {
+  background: transparent;
+}
+
+.model-row-info-btn {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    color var(--transition-fast),
+    background var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
+.model-row-item:hover .model-row-info-btn,
+.model-row-item.selected .model-row-info-btn {
+  opacity: 0.92;
+}
+
+.model-row-info-btn:hover,
+.model-row-info-btn:focus-visible,
+.model-row-info-btn.is-active {
+  opacity: 1;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+.model-row-info-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.model-info-tooltip {
+  position: fixed;
+  z-index: 1200;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 20px));
+  max-height: min(240px, calc(100vh - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
+  animation: model-info-tooltip-in 120ms var(--ease-out) both;
+}
+
+.model-info-tooltip-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.model-info-tooltip-desc {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@keyframes model-info-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .model-row-text {
@@ -6592,7 +6712,7 @@ html.theme-light .setting-row .release-notes-list {
 .model-row-label {
   font-size: 14px;
   font-weight: 650;
-  color: #f1f1f1;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6600,12 +6720,12 @@ html.theme-light .setting-row .release-notes-list {
 
 .model-row-provider {
   font-size: 12px;
-  color: #838383;
+  color: var(--text-secondary);
 }
 
 .model-shortcut {
-  color: #9a9a9a;
-  background: #343438;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--text-primary) 9%, transparent);
   border-radius: 6px;
   padding: 3px 7px;
   font-size: 12px;
@@ -6613,7 +6733,7 @@ html.theme-light .setting-row .release-notes-list {
 
 .model-empty {
   padding: 18px;
-  color: #777;
+  color: var(--text-muted);
   font-size: 13px;
 }
 

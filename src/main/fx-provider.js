@@ -328,16 +328,29 @@ export const fxPinnedModelIds = [
   'anthropic/claude-haiku-5.5',
 ];
 
-const fxModelRow = ({ id, label, favorite }, index) => ({
-  id: `fx:${id}`,
-  providerId: 'fx',
-  providerLabel: 'fx',
-  label,
-  slug: id,
-  command: FX_COMMAND,
-  ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
-  favorite,
-});
+const normalizeModelDescription = (value) => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || undefined;
+};
+
+const fxModelRow = ({ id, label, favorite, description }, index) => {
+  const cleanDescription = normalizeModelDescription(description);
+  return {
+    id: `fx:${id}`,
+    providerId: 'fx',
+    providerLabel: 'fx',
+    label,
+    slug: id,
+    command: FX_COMMAND,
+    ...(cleanDescription ? { description: cleanDescription } : {}),
+    ...(index < 9 ? { shortcut: `⌘${index + 1}` } : {}),
+    favorite,
+  };
+};
 
 // fx models are Durango's live chat catalog: every current model with tool
 // use (fx is an agent; models without function calling can't drive it).
@@ -379,6 +392,7 @@ export const listFxModels = async ({ fetchImpl = fetch } = {}) => {
           {
             id: model.id,
             label: typeof model.name === 'string' && model.name ? model.name : model.id,
+            description: model.description,
             favorite: fxPinnedModelIds.includes(model.id),
           },
           index

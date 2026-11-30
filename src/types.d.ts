@@ -2103,6 +2103,7 @@ type OrionCodexBrowserIntegrationStatus = {
         providerLabel: string;
         label: string;
         slug: string;
+        description?: string;
         shortcut?: string;
         favorite?: boolean;
         reasoningVariants?: string[];

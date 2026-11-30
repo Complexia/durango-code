@@ -30,6 +30,7 @@ export type AgentModel = {
   providerLabel: string;
   label: string;
   slug: string;
+  description?: string;
   shortcut?: string;
   favorite?: boolean;
   reasoningVariants?: string[];
@@ -664,7 +665,146 @@ export const agentProviders: AgentProvider[] = [
   { id: 'opencode', label: 'OpenCode', icon: OpenCodeBrandIcon },
 ];
 
-export const fallbackAgentModels: AgentModel[] = [
+export const normalizeModelDescription = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || undefined;
+};
+
+/**
+ * Concise built-in model descriptions shown in the model picker info tooltip
+ * whenever a provider's live catalog does not supply a description of its own.
+ * Live provider-discovered descriptions always take precedence over this map.
+ */
+export const builtinModelDescriptions: Record<string, string> = {
+  // Durango Code orchestrator
+  'orion:orchestrator':
+    'Routes turns through your configured main driver and role-specific subagent models from Settings → Orchestration.',
+
+  // Antigravity
+  'antigravity:gemini-4-neon':
+    'Flagship Gemini 4 model for complex coding, architecture, and deep multi-step reasoning.',
+  'antigravity:gemini-4-hydrogen':
+    'High-capability Gemini 4 reasoning model tuned for demanding engineering and research tasks.',
+  'antigravity:gemini-4-carbon':
+    'Balanced, lower-latency Gemini 4 model for everyday coding, iteration, and quick edits.',
+  'antigravity:gemini-4-argon':
+    'Fast Gemini 4 model suited for lighter tasks and rapid iterations.',
+  'antigravity:gemini-pro-orchestrator-neon':
+    'Multi-agent orchestrator powered by Gemini 4 Neon that plans and delegates across specialized workers.',
+  'antigravity:gemini-pro-orchestrator':
+    'Configurable Antigravity orchestrator that runs single-agent or two-phase plan-and-execute workflows based on your Antigravity Orchestrator settings.',
+  'antigravity:gemini-pro-orchestrator-argon':
+    'Lightweight multi-agent orchestrator powered by Gemini 4 Argon for quick coordinated workflows.',
+  'antigravity:gemini-pro-orchestrator-hydrogen':
+    'Multi-agent orchestrator powered by Gemini 4 Hydrogen for deep planning and delegated execution.',
+  'antigravity:gemini-3.8-flash':
+    'Fast, lightweight Gemini Flash model for quick questions and rapid code edits.',
+  'antigravity:claude-sonnet-5-5':
+    'Anthropic Claude Sonnet 5.5 via Antigravity — fast, efficient coding and everyday engineering.',
+  'antigravity:claude-opus-5-5':
+    'Anthropic Claude Opus 5.5 via Antigravity — deep reasoning for complex software engineering.',
+  'antigravity:gpt-oss-120b-medium':
+    'Open-weight 120B reasoning model hosted through Antigravity.',
+
+  // Grok
+  'grok:grok-4.7': 'Flagship Grok coding model for complex tasks and thorough reasoning.',
+  'grok:grok-4.7-build-fast': 'High-speed Grok 4.7 variant optimized for lower latency at 2× usage.',
+  'grok:grok-4.6': 'Previous-generation Grok model with broad reasoning effort support.',
+  'grok:grok-4.5': 'Earlier Grok model for general coding and quick tasks.',
+
+  // Codex (fallback when Codex's live models_cache.json is unavailable)
+  'codex:gpt-6.2-sol': 'Fast, go-to model for coding and everyday work.',
+  'codex:gpt-6.2-astra': 'Most capable Codex model for complex coding and professional work.',
+  'codex:gpt-6.1-terra': 'Efficient model tuned for visual understanding and computer use.',
+  'codex:gpt-6.1-sol': 'Fast coding model for everyday engineering tasks.',
+  'codex:gpt-6-astra': 'High-capability model for complex coding and architecture.',
+  'codex:gpt-6-sol': 'Balanced Codex model for coding and everyday work.',
+  'codex:gpt-6-luna': 'Fast, affordable Codex model for simpler tasks.',
+  'codex:gpt-5.6-sol': 'Previous-generation Codex model for coding and everyday work.',
+  'codex:gpt-5.6-terra': 'Previous-generation balanced model for agentic coding.',
+  'codex:gpt-5.6-luna': 'Previous-generation fast model for simpler tasks.',
+
+  // Claude (fallback when Claude's live model-catalog is unavailable or omits a description)
+  'claude:claude-fable-5-2': 'Flagship Claude model for your toughest engineering challenges.',
+  'claude:claude-fable-5-1': 'High-intelligence Claude Fable model for complex reasoning and architecture.',
+  'claude:claude-opus-5-5': 'For complex work and everyday engineering tasks.',
+  'claude:claude-sonnet-5-5': 'Most efficient Claude model for fast coding and everyday tasks.',
+  'claude:claude-haiku-5-5': 'Fastest Claude model for quick answers and lightweight edits.',
+  'claude:claude-fable-5': 'Previous-generation Claude Fable model for demanding tasks.',
+  'claude:claude-opus-5': 'Previous-generation Claude Opus model for complex work.',
+  'claude:claude-code-cli': 'Runs the interactive Claude Code terminal UI inside an embedded PTY.',
+
+  // Kimi
+  'kimi:kimi-code/k3.1-pro': 'Flagship Kimi coding model for complex software engineering.',
+  'kimi:kimi-code/k3.1-pro-highspeed': 'Accelerated K3.1 Pro variant tuned for faster token generation.',
+  'kimi:kimi-code/k3': 'Balanced Kimi K3 model for general coding and problem solving.',
+  'kimi:kimi-code/kimi-for-coding': 'Preview Kimi coding model for everyday development workflows.',
+  'kimi:kimi-code/kimi-for-coding-highspeed': 'High-speed Kimi coding model for rapid iterations.',
+  'kimi:kimi-code/k3-256k': 'Extended 256K-context Kimi K3 variant for large codebases.',
+
+  // fx
+  'fx:anthropic/claude-sonnet-5.5': 'Claude Sonnet 5.5 routed through fx (Durango credits or Vercel AI Gateway).',
+  'fx:openai/gpt-6-astra': 'GPT-6 Astra routed through fx (ChatGPT subscription, Durango credits, or AI Gateway).',
+  'fx:anthropic/claude-opus-5.5': 'Claude Opus 5.5 routed through fx (Durango credits or Vercel AI Gateway).',
+  'fx:openai/gpt-6.1-sol': 'GPT-6.1 Sol routed through fx (ChatGPT subscription, Durango credits, or AI Gateway).',
+  'fx:x-ai/grok-4.7': 'Grok 4.7 routed through fx (Grok subscription, Durango credits, or AI Gateway).',
+  'fx:google/gemini-3.8-flash': 'Fast Gemini 3.8 Flash routed through fx.',
+  'fx:moonshotai/kimi-k3': 'Kimi K3 routed through fx.',
+  'fx:openai/gpt-6-luna': 'Lightweight GPT-6 Luna routed through fx.',
+  'fx:anthropic/claude-haiku-5.5': 'Fast Claude Haiku 5.5 routed through fx.',
+
+  // Muse
+  'muse:muse-wonder-full-1.0': 'Full-capacity Muse Wonder model (subscription-only Power/Maximum plans).',
+  'muse:muse-wonder-1.0': 'Flagship Muse Wonder model for complex reasoning and coding.',
+  'muse:muse-spark-1.3': 'Latest Muse Spark model for fast, everyday coding.',
+  'muse:muse-spark-1.3-contributor':
+    'Discounted Muse Spark 1.3 contributor tier; sessions may be used by Meta to improve products.',
+  'muse:muse-spark-1.2': 'Previous-generation Muse Spark model for everyday coding.',
+  'muse:muse-spark-1.2-contributor':
+    'Discounted Muse Spark 1.2 contributor tier; sessions may be used by Meta to improve products.',
+
+  // Cursor
+  'cursor:auto': 'Automatically picks a balanced model for each request in Cursor.',
+  'cursor:composer-2.5': "Cursor's fast, agentic Composer model built for multi-file edits.",
+  'cursor:cursor-grok-4.6-high-fast': 'Fast Grok 4.6 variant served through Cursor.',
+};
+
+export const resolveModelDescription = (
+  model: Pick<AgentModel, 'id' | 'providerId' | 'slug' | 'description'> | null | undefined
+): string | undefined => {
+  if (!model) return undefined;
+  const discovered = normalizeModelDescription(model.description);
+  if (discovered) return discovered;
+  const exact = builtinModelDescriptions[model.id];
+  if (exact) return exact;
+  if (model.providerId === 'antigravity') {
+    const legacy = splitLegacyAntigravityModelId(model.id);
+    if (legacy && builtinModelDescriptions[legacy.baseId]) {
+      return builtinModelDescriptions[legacy.baseId];
+    }
+    if (/orchestrator/i.test(model.slug)) {
+      return 'Configurable Antigravity orchestrator that coordinates planning and execution based on your Antigravity Orchestrator settings.';
+    }
+  }
+  return undefined;
+};
+
+export const withResolvedModelDescriptions = <T extends AgentModel>(models: readonly T[]): T[] =>
+  models.map((model) => {
+    const description = resolveModelDescription(model);
+    if (!description) {
+      if (model.description === undefined) return model;
+      const { description: _dropped, ...rest } = model;
+      return rest as T;
+    }
+    return model.description === description ? model : { ...model, description };
+  });
+
+const rawFallbackAgentModels: AgentModel[] = [
   {
     id: 'orion:orchestrator',
     providerId: 'orion',
@@ -1089,6 +1229,8 @@ export const fallbackAgentModels: AgentModel[] = [
     favorite: slug === 'opencode/big-pickle',
   })),
 ];
+
+export const fallbackAgentModels: AgentModel[] = withResolvedModelDescriptions(rawFallbackAgentModels);
 
 export const defaultAgentModelId = 'grok:grok-4.7';
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Play } from 'lucide-react';
 import type { AgentModel, AgentProvider, AgentProviderId } from '../agentCatalog';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import { isInsideModelInfoTooltip } from './modelInfoTooltip';
 
 type RoleModelPickerProps = {
   label: string;
@@ -25,6 +26,7 @@ export const RoleModelPicker: React.FC<RoleModelPickerProps> = ({ label, modelGr
   useEffect(() => {
     if (!open) return undefined;
     const handlePointerDown = (event: MouseEvent) => {
+      if (isInsideModelInfoTooltip(event.target)) return;
       if (!anchorRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {

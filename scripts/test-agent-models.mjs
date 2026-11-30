@@ -18,6 +18,7 @@ import {
   codexReasoningEffortForModel,
   configureAgentModelsCache,
   getAgentModels,
+  groupAntigravityModelRows,
   grokModelsFromCache,
   invalidateAgentModelsCache,
   onAgentModelsChanged,
@@ -32,6 +33,7 @@ import {
   resolveLegacyAntigravityModelId,
 } from '../src/main/models.js';
 import { validateAgentWorkspace } from '../src/main/agent-run-preflight.js';
+import { buildAntigravityModelsFromAcpProbe } from '../src/main/antigravity-models-probe.js';
 
 const grokModels = agentModels.filter((model) => model.providerId === 'grok');
 assert.deepEqual(
@@ -906,5 +908,132 @@ assert.equal(
   resolveLegacyAntigravityModelId(antigravityFallbackModels, 'antigravity:claude-opus-4-6-thinking')?.model.id,
   'antigravity:claude-opus-5-5'
 );
+
+// Provider description preservation across live catalogs & ACP probes.
+{
+  const codexWithDesc = codexModelsFromCache({
+    models: [
+      {
+        slug: 'gpt-6.2-sol',
+        display_name: 'GPT-6.2-Sol',
+        description: '  Fast,\tgo-to model for coding.\n',
+        visibility: 'list',
+        priority: 1,
+      },
+      {
+        slug: 'gpt-6-luna',
+        display_name: 'GPT-6-Luna',
+        description: '   ',
+        visibility: 'list',
+        priority: 2,
+      },
+    ],
+  });
+  assert.equal(codexWithDesc[0]?.description, 'Fast, go-to model for coding.');
+  assert.equal('description' in (codexWithDesc[1] ?? {}), false, 'whitespace-only description is omitted');
+
+  const claudeWithDesc = claudeModelsFromCatalog({
+    catalog: {
+      config: {
+        models: [
+          {
+            id: 'claude-opus-5-5',
+            name: 'Opus 5.5',
+            description: 'For complex work and everyday tasks',
+            section: 'main',
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(claudeWithDesc[0]?.description, 'For complex work and everyday tasks');
+
+  const grokWithDesc = grokModelsFromCache({
+    models: {
+      'grok-4.7': {
+        info: {
+          id: 'grok-4.7',
+          name: 'Grok 4.7',
+          description: 'Flagship Grok coding model.',
+        },
+      },
+    },
+  });
+  assert.equal(grokWithDesc[0]?.description, 'Flagship Grok coding model.');
+
+  const museWithDesc = museModelsFromCatalogRows([
+    {
+      model_id: 'muse-wonder-1.0',
+      display_label: 'Muse Wonder 1.0',
+      description: 'Deep reasoning Muse model.',
+    },
+    {
+      model_id: 'muse-spark-1.3',
+      display_label: 'Muse Spark 1.3',
+      description: '   \n\t  ',
+      short_description: '  Fast everyday Muse Spark model. ',
+    },
+  ]);
+  assert.equal(museWithDesc[0]?.description, 'Deep reasoning Muse model.');
+  assert.equal(
+    museWithDesc[1]?.description,
+    'Fast everyday Muse Spark model.',
+    'Muse falls back to short_description when description is whitespace-only'
+  );
+
+  const cursorWithDesc = parseCursorModelsOutput(
+    JSON.stringify([{ id: 'composer-2.5', label: 'Composer 2.5', description: 'Fast agentic edits.' }])
+  );
+  assert.equal(cursorWithDesc[0]?.description, 'Fast agentic edits.');
+
+  const agyAcpWithDesc = buildAntigravityModelsFromAcpProbe(
+    {
+      configOptions: [
+        {
+          id: 'model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon', description: '  Live ACP Neon description\n' },
+            { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+            { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          ],
+        },
+      ],
+      models: {
+        availableModels: [
+          { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', description: 'Fallback ACP description' },
+          { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', description: 'Effort-specific Hydrogen description' },
+          { modelId: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', description: 'Exact Hydrogen description' },
+        ],
+      },
+    },
+    new Map(),
+    { fallbackGroupRows: groupAntigravityModelRows }
+  );
+  assert.equal(agyAcpWithDesc[0]?.description, 'Live ACP Neon description');
+  assert.equal(agyAcpWithDesc[1]?.description, 'Fallback ACP description');
+  assert.equal(
+    agyAcpWithDesc[2]?.description,
+    'Exact Hydrogen description',
+    'exact Antigravity model ID description takes precedence over an earlier effort-suffixed alias'
+  );
+
+  const agyLegacyAcpWithDesc = buildAntigravityModelsFromAcpProbe(
+    {
+      models: {
+        availableModels: [
+          { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', description: 'Legacy ACP Neon desc' },
+          { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+        ],
+      },
+    },
+    new Map(),
+    { fallbackGroupRows: groupAntigravityModelRows }
+  );
+  assert.equal(agyLegacyAcpWithDesc[0]?.id, 'antigravity:gemini-4-neon');
+  assert.equal(agyLegacyAcpWithDesc[0]?.description, 'Legacy ACP Neon desc');
+}
 
 console.log('Agent model discovery and cache tests passed.');
