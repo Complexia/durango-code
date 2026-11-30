@@ -349,8 +349,36 @@ export type DurangoWorkspaceStatus = {
 
 export type DurangoLegacyDebris = {
   path: string;
-  kind: 'legacy-backup' | 'rifts';
+  kind: 'legacy-backup' | 'rifts' | 'release-cache' | 'stale-tmp' | 'empty-ws-dirs';
   bytes: number | null;
+  count?: number;
+};
+
+export type DurangoWorkspaceSeedSummary = {
+  key: string;
+  repoName: string;
+  repo: string | null;
+  repoExists: boolean;
+  seedDir: string;
+  updatedAt: string | null;
+  entries: string[];
+  entryCount: number;
+  bytes: number | null;
+};
+
+export type DurangoBinaryCacheSummary = {
+  path: string;
+  exists: boolean;
+  entries: string[];
+  entryCount: number;
+  bytes: number | null;
+};
+
+export type DurangoWorkspaceCachesResult = {
+  ok: boolean;
+  seeds: DurangoWorkspaceSeedSummary[];
+  binaryCache: DurangoBinaryCacheSummary | null;
+  error?: string;
 };
 
 export type DurangoWorkspaceListItem = {
@@ -1953,6 +1981,27 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       cleanDurangoWorkspaceDebris?: (input: { targetPath: string }) => Promise<{
         ok: boolean;
+        error?: string;
+      }>;
+      inspectDurangoWorkspaceCaches?: (input?: { includeSizes?: boolean }) => Promise<DurangoWorkspaceCachesResult>;
+      refreshDurangoWorkspaceSeed?: (input: { repoPath: string }) => Promise<{
+        ok: boolean;
+        repo?: string;
+        repoName?: string;
+        updated?: number;
+        upToDate?: number;
+        unsupported?: boolean;
+        error?: string;
+      }>;
+      cleanDurangoWorkspaceSeed?: (input: { repoPath?: string; seedDir?: string }) => Promise<{
+        ok: boolean;
+        removed?: boolean;
+        unsupported?: boolean;
+        error?: string;
+      }>;
+      cleanDurangoBinaryCache?: () => Promise<{
+        ok: boolean;
+        removed?: boolean;
         error?: string;
       }>;
       diffDurangoWorkspace?: (input: { path: string }) => Promise<

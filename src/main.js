@@ -326,12 +326,15 @@ import { cliSupportsClone, createSourceCheckout } from './main/source-checkout.j
 import { installGitCredentialHelper } from './main/git-credential-helper.js';
 import { disposeSnapShot, registerSnapShotIpc, startSnapShot } from './main/snapshot.js';
 import {
+  cleanDurangoBinaryCache,
   cleanDurangoWorkspaceDebris,
+  cleanDurangoWorkspaceSeed,
   createDurangoWorkspace,
   diffDurangoWorkspace,
   durangoWorkspaceStatus,
   durangoWorkspaceStatuses,
   findDurangoWorkspace,
+  inspectDurangoWorkspaceCaches,
   inspectDurangoWorkspaceDebris,
   inspectDurangoWorkspaceProject,
   landDurangoChange,
@@ -341,6 +344,7 @@ import {
   locateDurangoChange,
   missingDurangoWorkspaces,
   pruneDurangoWorkspaces,
+  refreshDurangoWorkspaceSeed,
   removeDurangoWorkspace,
   resolveOpenableWorkspaceDir,
   serveDurangoWorkspace,
@@ -3736,6 +3740,47 @@ ipcMain.handle('durangoWorkspace:openFolder', async (_event, input) => {
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const error = await shell.openPath(resolved.path);
     return error ? { ok: false, error } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:inspectCaches', async (_event, input) => {
+  try {
+    return await inspectDurangoWorkspaceCaches({ includeSizes: input?.includeSizes !== false });
+  } catch (error) {
+    return { ok: false, seeds: [], binaryCache: null, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:refreshSeed', async (_event, input) => {
+  if (!isPathInput(input?.repoPath)) return { ok: false, error: 'Missing repository path.' };
+  try {
+    await installBundledCli();
+    return await refreshDurangoWorkspaceSeed({
+      repoPath: input.repoPath,
+      trustedProjectPaths: await trustedDurangoProjectPaths(),
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:cleanSeed', async (_event, input) => {
+  const repoPath = isPathInput(input?.repoPath) ? input.repoPath : undefined;
+  const seedDir = isPathInput(input?.seedDir) ? input.seedDir : undefined;
+  if (!repoPath && !seedDir) return { ok: false, error: 'Missing repository or seed directory.' };
+  try {
+    if (repoPath) await installBundledCli();
+    return await cleanDurangoWorkspaceSeed({ repoPath, seedDir });
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle('durangoWorkspace:cleanBinaryCache', async () => {
+  try {
+    return await cleanDurangoBinaryCache();
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }

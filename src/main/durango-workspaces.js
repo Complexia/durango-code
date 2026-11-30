@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -375,8 +375,12 @@ export const cliSupportsWorkspaceTargets = (version) => semverAtLeast(version, 0
 /** `ws sync` was introduced in `durango-code >= 0.14.0` (defaults to `true` when unknown/dev). */
 export const cliSupportsWorkspaceSync = (version) => semverAtLeast(version, 0, 14, 0);
 
+/** `ws seed` was introduced in `durango-code >= 0.14.0` (defaults to `true` when unknown/dev). */
+export const cliSupportsWorkspaceSeeds = (version) => semverAtLeast(version, 0, 14, 0);
+
 const landRuns = new Map(); // canonical workspace path (or `change:<id>`) -> { promise, startedAt }
 const syncRuns = new Map(); // canonical workspace path -> { promise, startedAt }
+const seedRuns = new Map(); // canonical repo/seed key -> { promise, startedAt }
 const serveRuns = new Map(); // workspace path -> { child, queued }
 
 /**
@@ -1775,13 +1779,343 @@ const isUntrackedRiftsDir = async (repoRoot, riftsPath) => {
   }
 };
 
-/** Legacy leftovers (`~/.durango/legacy-backup` and untracked `<repo>/.rifts`) surfaced in Settings → Workspaces. */
+const STALE_TMP_PATTERN = /^.+\.(\d+)\.\d+\.tmp$/;
+const STALE_TMP_GRACE_MS = 5 * 60_000;
+
+const listStaleTmpFiles = (canonicalHome, now = Date.now()) => {
+  const results = [];
+  let names;
+  try {
+    names = readdirSync(canonicalHome);
+  } catch {
+    return results;
+  }
+  for (const name of names) {
+    const match = STALE_TMP_PATTERN.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (Number.isFinite(pid) && pid > 0 && pidAlive(pid)) continue;
+    const filePath = path.join(canonicalHome, name);
+    try {
+      const st = lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (now - st.mtimeMs < STALE_TMP_GRACE_MS) continue;
+      results.push({ path: filePath, bytes: st.size });
+    } catch {
+      // Ignore vanished/unreadable files.
+    }
+  }
+  return results;
+};
+
+const listEmptyWorkspaceRepoDirs = (canonicalHome) => {
+  const wsDir = path.join(canonicalHome, 'ws');
+  if (!isRealDirectory(wsDir)) return [];
+  let names;
+  try {
+    names = readdirSync(wsDir);
+  } catch {
+    return [];
+  }
+  const activeRepoDirs = new Set(
+    readWorkspaceRegistry()
+      .map((entry) => entry?.repoName)
+      .filter((name) => typeof name === 'string' && name.length > 0)
+  );
+  const results = [];
+  for (const name of names) {
+    if (name === '.durango-trash' || name.startsWith('.') || activeRepoDirs.has(name)) continue;
+    const candidate = path.join(wsDir, name);
+    if (!isRealDirectory(candidate)) continue;
+    try {
+      if (readdirSync(candidate).length === 0) results.push(candidate);
+    } catch {
+      // Ignore unreadable entries.
+    }
+  }
+  return results;
+};
+
+const seedsRoot = () => process.env.DURANGO_SEEDS_ROOT || path.join(durangoHome(), 'seeds');
+const binaryCacheRoot = () => process.env.DURANGO_BINARY_CACHE_ROOT || path.join(durangoHome(), 'cache', 'binaries');
+
+/**
+ * Read-only inspection of managed dependency seeds (`~/.durango/seeds/`) and
+ * the shared postinstall binary cache (`~/.durango/cache/binaries/`).
+ */
+export const inspectDurangoWorkspaceCaches = async ({ includeSizes = true } = {}) => {
+  const seeds = [];
+  const rawSeedsRoot = seedsRoot();
+  if (isRealDirectory(rawSeedsRoot)) {
+    const canonicalSeedsRoot = realpath(rawSeedsRoot);
+    let names = [];
+    try {
+      names = readdirSync(canonicalSeedsRoot);
+    } catch {
+      names = [];
+    }
+    for (const name of names) {
+      if (name.startsWith('.')) continue;
+      const seedDir = path.join(canonicalSeedsRoot, name);
+      if (!isRealDirectory(seedDir)) continue;
+      const manifestPath = path.join(seedDir, '.durango-seed.json');
+      let manifest = null;
+      try {
+        const st = lstatSync(manifestPath);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        }
+      } catch {
+        manifest = null;
+      }
+      const entryNames =
+        manifest?.entries && typeof manifest.entries === 'object'
+          ? Object.keys(manifest.entries).sort()
+          : [];
+      const repoPath = typeof manifest?.repo === 'string' ? manifest.repo : null;
+      seeds.push({
+        key: name,
+        repoName: typeof manifest?.repoName === 'string' ? manifest.repoName : name,
+        repo: repoPath,
+        repoExists: Boolean(repoPath && isRealDirectory(repoPath)),
+        seedDir,
+        updatedAt: typeof manifest?.updatedAt === 'string' ? manifest.updatedAt : null,
+        entries: entryNames,
+        entryCount: entryNames.length,
+        bytes: null,
+      });
+    }
+  }
+
+  const rawBinaryRoot = binaryCacheRoot();
+  const binaryCacheExists = isRealDirectory(rawBinaryRoot);
+  const canonicalBinaryRoot = binaryCacheExists ? realpath(rawBinaryRoot) : rawBinaryRoot;
+  let binaryEntries = [];
+  if (binaryCacheExists) {
+    try {
+      binaryEntries = readdirSync(canonicalBinaryRoot)
+        .filter((name) => !name.startsWith('.') && isRealDirectory(path.join(canonicalBinaryRoot, name)))
+        .sort();
+    } catch {
+      binaryEntries = [];
+    }
+  }
+
+  let binaryBytes = null;
+  if (includeSizes) {
+    await Promise.all([
+      ...seeds.map(async (seed) => {
+        seed.bytes = await runWithDirSizeSlot(() => dirSizeBytes(seed.seedDir, 8_000));
+      }),
+      (async () => {
+        if (binaryCacheExists && binaryEntries.length > 0) {
+          binaryBytes = await runWithDirSizeSlot(() => dirSizeBytes(canonicalBinaryRoot, 8_000));
+        } else if (binaryCacheExists) {
+          binaryBytes = 0;
+        }
+      })(),
+    ]);
+  }
+
+  seeds.sort((a, b) => a.repoName.localeCompare(b.repoName) || a.key.localeCompare(b.key));
+  return {
+    ok: true,
+    seeds,
+    binaryCache: {
+      path: canonicalBinaryRoot,
+      exists: binaryCacheExists && binaryEntries.length > 0,
+      entries: binaryEntries,
+      entryCount: binaryEntries.length,
+      bytes: binaryBytes,
+    },
+  };
+};
+
+/** Runs `durango-code ws seed refresh --repo <repoPath> --json` (deduplicated per repo). */
+export const refreshDurangoWorkspaceSeed = async ({
+  repoPath,
+  trustedProjectPaths = [],
+  env,
+  cliRunner = runBundledCli,
+  cliVersion,
+} = {}) => {
+  if (typeof repoPath !== 'string' || !repoPath.trim()) {
+    return { ok: false, error: 'Missing repository path.' };
+  }
+  const canonicalRepo = realpath(repoPath);
+  const known = knownDebrisRepos(trustedProjectPaths);
+  const isKnownRepo = known.includes(canonicalRepo) || existsSync(path.join(canonicalRepo, 'durango.toml'));
+  if (!isRealDirectory(canonicalRepo) || !existsSync(path.join(canonicalRepo, '.git')) || !isKnownRepo) {
+    return { ok: false, error: 'Path is not a recognized Durango repository.' };
+  }
+  const supportsSeeds =
+    cliVersion !== undefined
+      ? cliSupportsWorkspaceSeeds(cliVersion)
+      : cliRunner !== runBundledCli
+        ? true
+        : cliSupportsWorkspaceSeeds(bundledCliVersion());
+  if (!supportsSeeds) {
+    return { ok: false, error: 'durango-code ws seed requires CLI >= 0.14.0.', unsupported: true };
+  }
+  const runKey = `refresh:${canonicalRepo}`;
+  const existing = seedRuns.get(runKey);
+  if (existing) return existing.promise;
+
+  const promise = Promise.resolve()
+    .then(async () => {
+      const result = await cliRunner(['ws', 'seed', 'refresh', '--repo', canonicalRepo, '--json'], {
+        cwd: canonicalRepo,
+        env,
+        timeout: 180_000,
+      });
+      if (result.json?.ok) {
+        return {
+          ok: true,
+          repo: result.json.repo ?? canonicalRepo,
+          repoName: result.json.repoName ?? path.basename(canonicalRepo),
+          updated: Array.isArray(result.json.results)
+            ? result.json.results.filter((r) => r.action === 'updated').length
+            : 0,
+          upToDate: Array.isArray(result.json.results)
+            ? result.json.results.filter((r) => r.action === 'up-to-date').length
+            : 0,
+        };
+      }
+      const error = bundledCliError(result, 'durango-code ws seed refresh failed.');
+      const unsupported = /Unknown ws command/i.test(error);
+      return { ok: false, error, ...(unsupported ? { unsupported: true } : {}) };
+    })
+    .finally(() => {
+      if (seedRuns.get(runKey)?.promise === promise) seedRuns.delete(runKey);
+    });
+  seedRuns.set(runKey, { promise, startedAt: Date.now() });
+  return promise;
+};
+
+/** Cleans a managed dependency seed via CLI (`ws seed clean`) or removes a verified orphaned seed directory. */
+export const cleanDurangoWorkspaceSeed = async ({
+  repoPath,
+  seedDir,
+  env,
+  cliRunner = runBundledCli,
+  cliVersion,
+} = {}) => {
+  if (typeof repoPath === 'string' && repoPath.trim() && isRealDirectory(repoPath) && existsSync(path.join(repoPath, '.git'))) {
+    const canonicalRepo = realpath(repoPath);
+    const supportsSeeds =
+      cliVersion !== undefined
+        ? cliSupportsWorkspaceSeeds(cliVersion)
+        : cliRunner !== runBundledCli
+          ? true
+          : cliSupportsWorkspaceSeeds(bundledCliVersion());
+    if (!supportsSeeds) {
+      return { ok: false, error: 'durango-code ws seed requires CLI >= 0.14.0.', unsupported: true };
+    }
+    const runKey = `clean:${canonicalRepo}`;
+    const existing = seedRuns.get(runKey);
+    if (existing) return existing.promise;
+    const promise = Promise.resolve()
+      .then(async () => {
+        const result = await cliRunner(['ws', 'seed', 'clean', '--repo', canonicalRepo, '--json'], {
+          cwd: canonicalRepo,
+          env,
+          timeout: 60_000,
+        });
+        if (result.json?.ok) return { ok: true, removed: Boolean(result.json.removed) };
+        const error = bundledCliError(result, 'durango-code ws seed clean failed.');
+        const unsupported = /Unknown ws command/i.test(error);
+        return { ok: false, error, ...(unsupported ? { unsupported: true } : {}) };
+      })
+      .finally(() => {
+        if (seedRuns.get(runKey)?.promise === promise) seedRuns.delete(runKey);
+      });
+    seedRuns.set(runKey, { promise, startedAt: Date.now() });
+    return promise;
+  }
+
+  // Fallback for orphaned seeds whose repository directory was deleted on disk.
+  if (typeof seedDir === 'string' && seedDir.trim()) {
+    const rawRoot = seedsRoot();
+    if (!isRealDirectory(rawRoot)) return { ok: false, error: 'Seeds directory does not exist.' };
+    const canonicalRoot = realpath(rawRoot);
+    const resolved = path.resolve(seedDir);
+    if (path.dirname(resolved) !== canonicalRoot || !isRealDirectory(resolved)) {
+      return { ok: false, error: 'Seed directory is not inside the managed seeds folder.' };
+    }
+    try {
+      await fs.rm(resolved, { recursive: true, force: true });
+      return { ok: true, removed: true };
+    } catch (error) {
+      return { ok: false, error: error?.message ?? String(error) };
+    }
+  }
+  return { ok: false, error: 'Missing repository or seed directory.' };
+};
+
+/** Removes the verified shared postinstall binary cache (`~/.durango/cache/binaries`). */
+export const cleanDurangoBinaryCache = async () => {
+  const rawRoot = binaryCacheRoot();
+  if (!existsSync(rawRoot)) return { ok: true, removed: false };
+  if (!isRealDirectory(rawRoot)) {
+    return { ok: false, error: 'Refusing to remove symlinked or non-directory binary cache.' };
+  }
+  const canonicalCache = realpath(rawRoot);
+  if (!process.env.DURANGO_BINARY_CACHE_ROOT) {
+    const home = durangoHome();
+    if (!isRealDirectory(home)) return { ok: false, error: 'Durango home directory is invalid.' };
+    const expected = path.join(realpath(home), 'cache', 'binaries');
+    if (canonicalCache !== expected) {
+      return { ok: false, error: 'Binary cache path did not match expected Durango cache location.' };
+    }
+  }
+  try {
+    await fs.rm(canonicalCache, { recursive: true, force: true });
+    return { ok: true, removed: true };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+};
+
+/** Legacy leftovers & local workspace debris surfaced in Settings → Workspaces. */
 export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] } = {}) => {
   const candidates = [];
   const home = durangoHome();
-  const legacyBackup = path.join(home, 'legacy-backup');
-  if (isRealDirectory(home) && isRealDirectory(legacyBackup)) {
-    candidates.push({ path: path.join(realpath(home), 'legacy-backup'), kind: 'legacy-backup' });
+  const homeValid = isRealDirectory(home);
+  const canonicalHome = homeValid ? realpath(home) : null;
+  if (canonicalHome) {
+    const legacyBackup = path.join(canonicalHome, 'legacy-backup');
+    if (isRealDirectory(legacyBackup)) {
+      candidates.push({ path: legacyBackup, kind: 'legacy-backup' });
+    }
+    const releaseDir = path.join(canonicalHome, 'release');
+    if (isRealDirectory(releaseDir)) {
+      try {
+        if (readdirSync(releaseDir).length > 0) {
+          candidates.push({ path: releaseDir, kind: 'release-cache' });
+        }
+      } catch {
+        // Ignore unreadable release directory.
+      }
+    }
+    const staleTmps = listStaleTmpFiles(canonicalHome);
+    if (staleTmps.length > 0) {
+      const totalBytes = staleTmps.reduce((sum, item) => sum + item.bytes, 0);
+      candidates.push({
+        path: path.join(canonicalHome, '.stale-tmp'),
+        kind: 'stale-tmp',
+        count: staleTmps.length,
+        bytes: totalBytes,
+      });
+    }
+    const emptyWsDirs = listEmptyWorkspaceRepoDirs(canonicalHome);
+    if (emptyWsDirs.length > 0) {
+      candidates.push({
+        path: path.join(canonicalHome, 'ws', '.empty-dirs'),
+        kind: 'empty-ws-dirs',
+        count: emptyWsDirs.length,
+        bytes: 0,
+      });
+    }
   }
   for (const repo of knownDebrisRepos(trustedProjectPaths)) {
     const rifts = path.join(repo, '.rifts');
@@ -1792,37 +2126,65 @@ export const inspectDurangoWorkspaceDebris = async ({ trustedProjectPaths = [] }
   const items = await Promise.all(
     candidates.map(async (item) => ({
       ...item,
-      bytes: await dirSizeBytes(item.path),
+      bytes: item.bytes !== undefined ? item.bytes : await runWithDirSizeSlot(() => dirSizeBytes(item.path, 8_000)),
     }))
   );
   return { ok: true, items };
 };
 
 /**
- * Safely deletes a verified legacy debris directory (`~/.durango/legacy-backup`
- * or an untracked, non-symlink `<trusted-repo>/.rifts` directory). Always derives
- * trusted repos from main-process state and deletes only the validated canonical path.
+ * Safely deletes a verified local workspace debris item (`~/.durango/legacy-backup`,
+ * `~/.durango/release`, dead-PID `~/.durango/*.tmp` files, empty `~/.durango/ws/*`
+ * repo folders, or an untracked, non-symlink `<trusted-repo>/.rifts` directory).
+ * Always derives trusted repos from main-process state and deletes only validated paths.
  */
 export const cleanDurangoWorkspaceDebris = async ({ targetPath, trustedProjectPaths = [] } = {}) => {
   if (typeof targetPath !== 'string' || !targetPath) {
     return { ok: false, error: 'Missing debris path.' };
   }
   const home = durangoHome();
-  let validatedCanonical = null;
   if (isRealDirectory(home)) {
-    const canonicalLegacy = path.join(realpath(home), 'legacy-backup');
-    if (path.resolve(targetPath) === path.resolve(path.join(home, 'legacy-backup')) || path.resolve(targetPath) === canonicalLegacy) {
-      if (isRealDirectory(canonicalLegacy)) validatedCanonical = canonicalLegacy;
+    const canonicalHome = realpath(home);
+    const resolvedTarget = path.resolve(targetPath);
+
+    // Dead-PID atomic-write temp files directly under ~/.durango/
+    if (resolvedTarget === path.join(canonicalHome, '.stale-tmp') || resolvedTarget === path.resolve(path.join(home, '.stale-tmp'))) {
+      const stale = listStaleTmpFiles(canonicalHome);
+      await Promise.all(stale.map((item) => fs.rm(item.path, { force: true }).catch(() => {})));
+      return { ok: true };
+    }
+
+    // Empty repo folders under ~/.durango/ws/
+    if (resolvedTarget === path.join(canonicalHome, 'ws', '.empty-dirs') || resolvedTarget === path.resolve(path.join(home, 'ws', '.empty-dirs'))) {
+      const emptyDirs = listEmptyWorkspaceRepoDirs(canonicalHome);
+      await Promise.all(emptyDirs.map((dir) => fs.rmdir(dir).catch(() => {})));
+      return { ok: true };
+    }
+
+    // ~/.durango/legacy-backup or ~/.durango/release
+    for (const allowedName of ['legacy-backup', 'release']) {
+      const canonicalAllowed = path.join(canonicalHome, allowedName);
+      if (resolvedTarget === path.resolve(path.join(home, allowedName)) || resolvedTarget === canonicalAllowed) {
+        if (!isRealDirectory(canonicalAllowed)) {
+          return { ok: false, error: 'Path is not a recognized legacy debris directory.' };
+        }
+        try {
+          await fs.rm(canonicalAllowed, { recursive: true, force: true });
+          return { ok: true };
+        } catch (error) {
+          return { ok: false, error: error?.message ?? String(error) };
+        }
+      }
     }
   }
-  if (!validatedCanonical) {
-    const resolved = path.resolve(targetPath);
-    if (path.basename(resolved) === '.rifts' && isRealDirectory(resolved)) {
-      const canonicalParent = realpath(path.dirname(resolved));
-      const candidatePath = path.join(canonicalParent, '.rifts');
-      if (knownDebrisRepos(trustedProjectPaths).includes(canonicalParent) && (await isUntrackedRiftsDir(canonicalParent, candidatePath))) {
-        validatedCanonical = candidatePath;
-      }
+
+  let validatedCanonical = null;
+  const resolved = path.resolve(targetPath);
+  if (path.basename(resolved) === '.rifts' && isRealDirectory(resolved)) {
+    const canonicalParent = realpath(path.dirname(resolved));
+    const candidatePath = path.join(canonicalParent, '.rifts');
+    if (knownDebrisRepos(trustedProjectPaths).includes(canonicalParent) && (await isUntrackedRiftsDir(canonicalParent, candidatePath))) {
+      validatedCanonical = candidatePath;
     }
   }
   if (!validatedCanonical || !isRealDirectory(validatedCanonical)) {

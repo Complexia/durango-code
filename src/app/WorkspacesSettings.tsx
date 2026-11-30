@@ -1,8 +1,12 @@
 import React from 'react';
 import {
+  Check,
+  ChevronDown,
+  Database,
   FileDiff,
   FolderOpen,
   GitBranch,
+  HardDrive,
   LogIn,
   MessageSquare,
   Play,
@@ -14,10 +18,12 @@ import {
 import { toast } from 'sonner';
 import { defaultDurangoWorkspaceSettings, useOrionStore, type Thread } from '../store';
 import type {
+  DurangoBinaryCacheSummary,
   DurangoCliStatus,
   DurangoLegacyDebris,
   DurangoWorkspaceListItem,
   DurangoWorkspacePruneVerdict,
+  DurangoWorkspaceSeedSummary,
 } from '../types';
 import { confirmDialog } from './ConfirmDialog';
 import { normalizeWorkspacePath, threadDurangoWorkspaces } from './durangoWorkspace';
@@ -74,6 +80,27 @@ const removableLabel: Record<string, string> = {
   missing: 'directory missing',
 };
 
+const debrisTitle = (item: DurangoLegacyDebris): string => {
+  switch (item.kind) {
+    case 'legacy-backup':
+      return 'Legacy backup';
+    case 'rifts':
+      return 'Legacy .rifts directory';
+    case 'release-cache':
+      return 'Old release artifacts & logs';
+    case 'stale-tmp':
+      return `Stale temporary files${item.count ? ` (${item.count})` : ''}`;
+    case 'empty-ws-dirs':
+      return `Empty workspace repo folders${item.count ? ` (${item.count})` : ''}`;
+  }
+};
+
+const debrisDescription = (item: DurangoLegacyDebris): string => {
+  if (item.kind === 'stale-tmp') return 'Orphaned atomic-write .tmp files left under ~/.durango/ by exited processes.';
+  if (item.kind === 'empty-ws-dirs') return 'Empty repository directories left under ~/.durango/ws/ with no active workspaces.';
+  return item.path;
+};
+
 type Props = {
   onOpenThread?: (threadId: string) => void;
 };
@@ -91,12 +118,21 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
   const [debris, setDebris] = React.useState<DurangoLegacyDebris[]>([]);
   const [cleaningDebrisPath, setCleaningDebrisPath] = React.useState<string | null>(null);
 
+  // Managed dependency seeds & shared binary cache state
+  const [seeds, setSeeds] = React.useState<DurangoWorkspaceSeedSummary[]>([]);
+  const [binaryCache, setBinaryCache] = React.useState<DurangoBinaryCacheSummary | null>(null);
+  const [loadingCaches, setLoadingCaches] = React.useState(false);
+  const [busySeedAction, setBusySeedAction] = React.useState<Record<string, 'refresh' | 'clean'>>({});
+  const [cleaningBinaryCache, setCleaningBinaryCache] = React.useState(false);
+
   // Active workspace manager state (M5)
   const [activeWorkspaces, setActiveWorkspaces] = React.useState<DurangoWorkspaceListItem[]>([]);
   const [loadingWorkspaces, setLoadingWorkspaces] = React.useState(false);
   const [hydratingSizes, setHydratingSizes] = React.useState(false);
   const [listError, setListError] = React.useState<string | null>(null);
   const [repoFilter, setRepoFilter] = React.useState<string>('all');
+  const [repoDropdownOpen, setRepoDropdownOpen] = React.useState(false);
+  const repoDropdownRef = React.useRef<HTMLDivElement | null>(null);
   const [searchQuery, setSearchQuery] = React.useState<string>('');
   const [busyWorkspaceAction, setBusyWorkspaceAction] = React.useState<
     Record<string, 'server' | 'sync' | 'remove'>
@@ -230,11 +266,48 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
     if (result?.ok && Array.isArray(result.items)) setDebris(result.items);
   }, []);
 
+  const refreshCaches = React.useCallback(async () => {
+    if (!window.orion?.inspectDurangoWorkspaceCaches) return;
+    setLoadingCaches(true);
+    try {
+      const fast = await window.orion.inspectDurangoWorkspaceCaches({ includeSizes: false }).catch(() => null);
+      if (fast?.ok) {
+        setSeeds(fast.seeds);
+        setBinaryCache(fast.binaryCache);
+      }
+      const sized = await window.orion.inspectDurangoWorkspaceCaches({ includeSizes: true }).catch(() => null);
+      if (sized?.ok) {
+        setSeeds(sized.seeds);
+        setBinaryCache(sized.binaryCache);
+      }
+    } finally {
+      setLoadingCaches(false);
+    }
+  }, []);
+
   const refresh = React.useCallback(async () => {
     const status = await window.orion?.durangoCliStatus?.().catch(() => null);
     setCli(status ?? null);
-    await Promise.all([refreshActiveWorkspaces(), refreshDebris()]);
-  }, [refreshActiveWorkspaces, refreshDebris]);
+    await Promise.all([refreshActiveWorkspaces(), refreshDebris(), refreshCaches()]);
+  }, [refreshActiveWorkspaces, refreshDebris, refreshCaches]);
+
+  React.useEffect(() => {
+    if (!repoDropdownOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (repoDropdownRef.current && !repoDropdownRef.current.contains(event.target as Node)) {
+        setRepoDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setRepoDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [repoDropdownOpen]);
 
   React.useEffect(() => {
     void refresh();
@@ -527,9 +600,13 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
   const cleanDebris = async (item: DurangoLegacyDebris) => {
     if (!window.orion?.cleanDurangoWorkspaceDebris) return;
     const sizeLabel = formatBytes(item.bytes);
+    const title = debrisTitle(item);
     const confirmed = await confirmDialog({
-      title: `Remove ${item.kind === 'legacy-backup' ? 'legacy backup' : 'legacy .rifts folder'}?`,
-      description: `Permanently delete ${item.path}${sizeLabel ? ` (${sizeLabel})` : ''}.`,
+      title: `Remove ${title.toLowerCase()}?`,
+      description:
+        item.kind === 'stale-tmp' || item.kind === 'empty-ws-dirs'
+          ? `${debrisDescription(item)}${sizeLabel ? ` (${sizeLabel})` : ''}`
+          : `Permanently delete ${item.path}${sizeLabel ? ` (${sizeLabel})` : ''}.`,
       confirmLabel: 'Remove',
     });
     if (!confirmed) return;
@@ -537,13 +614,95 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
     try {
       const result = await window.orion.cleanDurangoWorkspaceDebris({ targetPath: item.path });
       if (!result.ok) {
-        toast.error('Could not remove legacy folder', { description: result.error });
+        toast.error(`Could not remove ${title.toLowerCase()}`, { description: result.error });
       } else {
-        toast.success(`Removed ${item.path}`);
+        toast.success(`Removed ${title.toLowerCase()}`);
         await refreshDebris();
       }
     } finally {
       setCleaningDebrisPath(null);
+    }
+  };
+
+  const setSeedBusy = (key: string, action: 'refresh' | 'clean' | null) => {
+    setBusySeedAction((current) => {
+      const next = { ...current };
+      if (action === null) delete next[key];
+      else next[key] = action;
+      return next;
+    });
+  };
+
+  const refreshSeed = async (repoPath: string, key: string, repoName: string) => {
+    if (!window.orion?.refreshDurangoWorkspaceSeed) return;
+    setSeedBusy(key, 'refresh');
+    try {
+      const result = await window.orion.refreshDurangoWorkspaceSeed({ repoPath });
+      if (!result.ok) {
+        if (result.unsupported) {
+          toast.warning('Dependency seeds require a newer durango-code CLI', {
+            description: 'The bundled CLI version predates `durango-code ws seed`.',
+          });
+        } else {
+          toast.error(`Could not refresh seed for ${repoName}`, { description: result.error });
+        }
+      } else {
+        toast.success(`Seed for ${repoName} refreshed`, {
+          description: `${result.updated ?? 0} updated, ${result.upToDate ?? 0} up to date.`,
+        });
+        await refreshCaches();
+      }
+    } finally {
+      setSeedBusy(key, null);
+    }
+  };
+
+  const cleanSeed = async (seed: DurangoWorkspaceSeedSummary) => {
+    if (!window.orion?.cleanDurangoWorkspaceSeed) return;
+    const sizeLabel = formatBytes(seed.bytes);
+    const confirmed = await confirmDialog({
+      title: `Remove dependency seed for ${seed.repoName}?`,
+      description: `Deletes ${seed.seedDir}${sizeLabel ? ` (${sizeLabel} apparent)` : ''}. New workspaces will still clone from sibling workspaces or the base checkout.`,
+      confirmLabel: 'Remove',
+    });
+    if (!confirmed) return;
+    setSeedBusy(seed.key, 'clean');
+    try {
+      const result = await window.orion.cleanDurangoWorkspaceSeed({
+        repoPath: seed.repoExists && seed.repo ? seed.repo : undefined,
+        seedDir: seed.seedDir,
+      });
+      if (!result.ok) {
+        toast.error(`Could not remove seed for ${seed.repoName}`, { description: result.error });
+      } else {
+        toast.success(`Removed seed for ${seed.repoName}`);
+        await refreshCaches();
+      }
+    } finally {
+      setSeedBusy(seed.key, null);
+    }
+  };
+
+  const cleanBinaryCache = async () => {
+    if (!window.orion?.cleanDurangoBinaryCache || !binaryCache) return;
+    const sizeLabel = formatBytes(binaryCache.bytes);
+    const confirmed = await confirmDialog({
+      title: 'Clear shared binary cache?',
+      description: `Deletes ${binaryCache.path}${sizeLabel ? ` (${sizeLabel})` : ''}. Cached Electron and ffmpeg-static binaries will repopulate automatically on future seed refreshes.`,
+      confirmLabel: 'Clear cache',
+    });
+    if (!confirmed) return;
+    setCleaningBinaryCache(true);
+    try {
+      const result = await window.orion.cleanDurangoBinaryCache();
+      if (!result.ok) {
+        toast.error('Could not clear binary cache', { description: result.error });
+      } else {
+        toast.success('Cleared shared binary cache');
+        await refreshCaches();
+      }
+    } finally {
+      setCleaningBinaryCache(false);
     }
   };
 
@@ -565,6 +724,21 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
     () => [...new Set(activeWorkspaces.map((ws) => ws.repoName).filter(Boolean))].sort(),
     [activeWorkspaces]
   );
+  const unseededRepos = React.useMemo(() => {
+    const seededRepoPaths = new Set(
+      seeds
+        .map((seed) => (seed.repo ? normalizeWorkspacePath(seed.repo) : null))
+        .filter((value): value is string => Boolean(value))
+    );
+    const byRepo = new Map<string, { repo: string; repoName: string }>();
+    for (const ws of activeWorkspaces) {
+      if (!ws.repo) continue;
+      const key = normalizeWorkspacePath(ws.repo);
+      if (seededRepoPaths.has(key) || byRepo.has(key)) continue;
+      byRepo.set(key, { repo: ws.repo, repoName: ws.repoName });
+    }
+    return [...byRepo.values()].sort((a, b) => a.repoName.localeCompare(b.repoName));
+  }, [activeWorkspaces, seeds]);
   const runningServerCount = React.useMemo(
     () => activeWorkspaces.filter((ws) => ws.server === 'running').length,
     [activeWorkspaces]
@@ -721,19 +895,61 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
               />
             </div>
             {repoNames.length > 1 && (
-              <select
-                value={repoFilter}
-                onChange={(e) => setRepoFilter(e.target.value)}
-                aria-label="Filter workspaces by repository"
-                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              >
-                <option value="all">All repos ({activeWorkspaces.length})</option>
-                {repoNames.map((repoName) => (
-                  <option key={repoName} value={repoName}>
-                    {repoName}
-                  </option>
-                ))}
-              </select>
+              <div ref={repoDropdownRef} className="relative">
+                <button
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={repoDropdownOpen}
+                  aria-label="Filter workspaces by repository"
+                  onClick={() => setRepoDropdownOpen((open) => !open)}
+                  className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] focus:outline-none"
+                >
+                  <span>
+                    {repoFilter === 'all' ? `All repos (${activeWorkspaces.length})` : repoFilter}
+                  </span>
+                  <ChevronDown
+                    size={13}
+                    className={`text-[var(--text-muted)] transition-transform ${repoDropdownOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+                {repoDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Filter workspaces by repository"
+                    className="absolute right-0 z-30 mt-1 min-w-[180px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated,var(--bg-secondary))] p-1 shadow-lg"
+                  >
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={repoFilter === 'all'}
+                      onClick={() => {
+                        setRepoFilter('all');
+                        setRepoDropdownOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <span>All repos ({activeWorkspaces.length})</span>
+                      {repoFilter === 'all' && <Check size={13} className="text-[var(--accent)]" />}
+                    </button>
+                    {repoNames.map((repoName) => (
+                      <button
+                        key={repoName}
+                        type="button"
+                        role="option"
+                        aria-selected={repoFilter === repoName}
+                        onClick={() => {
+                          setRepoFilter(repoName);
+                          setRepoDropdownOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="truncate">{repoName}</span>
+                        {repoFilter === repoName && <Check size={13} className="text-[var(--accent)]" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -915,6 +1131,152 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
         )}
       </div>
 
+      <div className="settings-group-label">Shared seeds &amp; binary cache</div>
+      <div className="settings-group">
+        <div className="setting-row">
+          <div className="setting-label">
+            <div className="setting-label-title">Copy-on-write dependency seeds &amp; binaries</div>
+            <div className="setting-label-desc">
+              Managed seeds (<code>~/.durango/seeds</code>) and deduplicated Electron / <code>ffmpeg-static</code>{' '}
+              binaries warm automatically so new workspaces start fast without installing in the base checkout.
+            </div>
+          </div>
+          <div className="setting-row-actions">
+            <button
+              type="button"
+              className="provider-auth-button"
+              disabled={loadingCaches}
+              onClick={() => void refreshCaches()}
+            >
+              <RefreshCw size={13} className={loadingCaches ? 'animate-spin' : ''} />
+              {loadingCaches ? 'Refreshing…' : 'Refresh'}
+            </button>
+          </div>
+        </div>
+
+        {seeds.map((seed) => {
+          const sizeLabel = formatBytes(seed.bytes);
+          const ageLabel = formatRelativeAge(seed.updatedAt);
+          const busy = busySeedAction[seed.key] ?? null;
+          return (
+            <div key={`seed:${seed.key}`} className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-title flex items-center gap-1.5">
+                  <Database size={13} className="text-[var(--text-muted)]" />
+                  <span>{seed.repoName}</span>
+                  <span className="text-[var(--text-muted)]">
+                    · {seed.entryCount} {seed.entryCount === 1 ? 'package' : 'packages'}
+                    {sizeLabel ? ` · ${sizeLabel} apparent` : ''}
+                  </span>
+                </div>
+                <div className="setting-label-desc">
+                  <code>{seed.seedDir}</code>
+                  {ageLabel ? ` · updated ${ageLabel}` : ''}
+                  {!seed.repoExists && ' · repository directory missing'}
+                </div>
+              </div>
+              <div className="setting-row-actions">
+                {seed.repoExists && seed.repo && (
+                  <button
+                    type="button"
+                    className="provider-auth-button"
+                    disabled={busy !== null || cli?.available === false}
+                    onClick={() => void refreshSeed(seed.repo!, seed.key, seed.repoName)}
+                    title={`durango-code ws seed refresh --repo ${seed.repo}`}
+                  >
+                    <RefreshCw size={13} className={busy === 'refresh' ? 'animate-spin' : ''} />
+                    {busy === 'refresh' ? 'Refreshing…' : 'Refresh'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="provider-auth-button"
+                  disabled={busy !== null}
+                  onClick={() => void cleanSeed(seed)}
+                >
+                  <Trash2 size={13} />
+                  {busy === 'clean' ? 'Removing…' : 'Remove'}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        {unseededRepos.map((item) => {
+          const busy = busySeedAction[`warm:${item.repo}`] ?? null;
+          return (
+            <div key={`unseeded:${item.repo}`} className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-title flex items-center gap-1.5">
+                  <Database size={13} className="text-[var(--text-muted)]" />
+                  <span>{item.repoName}</span>
+                  <span className="text-[var(--text-muted)]">· no seed yet</span>
+                </div>
+                <div className="setting-label-desc">
+                  Seed will warm automatically on the next workspace or install, or warm it now via CoW clone.
+                </div>
+              </div>
+              <div className="setting-row-actions">
+                <button
+                  type="button"
+                  className="provider-auth-button"
+                  disabled={busy !== null || cli?.available === false}
+                  onClick={() => void refreshSeed(item.repo, `warm:${item.repo}`, item.repoName)}
+                >
+                  <RefreshCw size={13} className={busy === 'refresh' ? 'animate-spin' : ''} />
+                  {busy === 'refresh' ? 'Warming…' : 'Warm seed'}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        {seeds.length === 0 && unseededRepos.length === 0 && (
+          <div className="setting-row">
+            <div className="setting-label">
+              <div className="setting-label-desc">No managed dependency seeds yet.</div>
+            </div>
+          </div>
+        )}
+
+        <div className="setting-row">
+          <div className="setting-label">
+            <div className="setting-label-title flex items-center gap-1.5">
+              <HardDrive size={13} className="text-[var(--text-muted)]" />
+              <span>Shared binary cache</span>
+              <span className="text-[var(--text-muted)]">
+                {binaryCache?.exists
+                  ? `· ${binaryCache.entryCount} cached${formatBytes(binaryCache.bytes) ? ` · ${formatBytes(binaryCache.bytes)}` : ''}`
+                  : '· empty'}
+              </span>
+            </div>
+            <div className="setting-label-desc">
+              {binaryCache?.exists ? (
+                <>
+                  <code>{binaryCache.path}</code>
+                  {binaryCache.entries.length > 0 ? ` (${binaryCache.entries.slice(0, 3).join(', ')}${binaryCache.entries.length > 3 ? '…' : ''})` : ''}
+                </>
+              ) : (
+                'Deduplicates heavy Electron and ffmpeg-static postinstall binaries across workspaces via copy-on-write.'
+              )}
+            </div>
+          </div>
+          {binaryCache?.exists && (
+            <div className="setting-row-actions">
+              <button
+                type="button"
+                className="provider-auth-button"
+                disabled={cleaningBinaryCache}
+                onClick={() => void cleanBinaryCache()}
+              >
+                <Trash2 size={13} />
+                {cleaningBinaryCache ? 'Clearing…' : 'Clear'}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="settings-group-label">Cleanup &amp; stale workspaces</div>
       <div className="settings-group">
         <div className="setting-row">
@@ -1021,11 +1383,15 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
             <div key={`debris:${item.path}`} className="setting-row">
               <div className="setting-label">
                 <div className="setting-label-title">
-                  {item.kind === 'legacy-backup' ? 'Legacy backup' : 'Legacy .rifts directory'}
+                  {debrisTitle(item)}
                   {sizeLabel ? ` (${sizeLabel})` : ''}
                 </div>
                 <div className="setting-label-desc">
-                  <code>{item.path}</code>
+                  {item.kind === 'stale-tmp' || item.kind === 'empty-ws-dirs' ? (
+                    debrisDescription(item)
+                  ) : (
+                    <code>{item.path}</code>
+                  )}
                 </div>
               </div>
               <div className="setting-row-actions">

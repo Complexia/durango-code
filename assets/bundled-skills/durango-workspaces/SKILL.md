@@ -25,13 +25,26 @@ names it. Use that one for the whole task and don't make a second.
 ## Start
 
 ```bash
-durango-code ws new fix-sidebar-dots      # name it after the task; starts from main
+durango-code ws new fix-sidebar-dots                       # name it after the task; starts from main
+durango-code ws new fix-sidebar-dots --target <target>     # faster in monorepos: clone only the target(s) you need
 cd "$(durango-code ws path fix-sidebar-dots)"
 ```
 
 - Do all of the task's work inside the workspace, including installs, dev
   servers and tests. If your shell starts in the base checkout on later turns,
   `cd` back into the workspace (or use its paths) before running anything.
+- In a monorepo with multiple `[target.<name>]` entries in `durango.toml`, pass
+  `--target <name>` (repeatable or comma-separated) to `ws new` so it skips
+  unrelated `node_modules` and `target/` directories. If scope grows later,
+  materialize additional dependencies on demand with `durango-code ws deps --target <name>`
+  (or `ws deps --all` / `ws deps --dir <subdir>`).
+- Keep long-lived workspaces current before conflicts pile up with
+  `durango-code ws sync` (fast-forwards or rebases onto latest `main`, writing
+  a safety backup commit first; exit `3` reports conflict files).
+- Shared copy-on-write dependency seeds (`~/.durango/seeds/`) warm automatically
+  from lockfile-matched workspaces; you can inspect or refresh them explicitly
+  with `durango-code ws seed status` or `durango-code ws seed refresh [--from-ws <name>]`
+  without ever installing in the base checkout.
 - If `durango-code ws new --help` lists `--no-copy-env`, new workspaces copy
   local env files such as `.env.local` and `.dev.vars` by default. Pass that
   flag to skip the copy. If env files are missing from your workspace, use

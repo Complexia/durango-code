@@ -1007,6 +1007,91 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(watchEvents.length, countAfterStop, 'stopped watcher emits no further events');
 
+  // --- Shared seeds, binary cache & extended debris inspection/cleanup ---------
+  const durangoHomeDir = path.join(process.env.HOME, '.durango');
+  const seedsDir = path.join(durangoHomeDir, 'seeds');
+  const fakeSeedDir = path.join(seedsDir, 'demo-seed-1234567890ab');
+  await fs.mkdir(path.join(fakeSeedDir, 'node_modules'), { recursive: true });
+  await fs.writeFile(
+    path.join(fakeSeedDir, '.durango-seed.json'),
+    JSON.stringify({
+      version: 1,
+      repo: '/nonexistent/deleted-repo',
+      repoName: 'deleted-repo',
+      updatedAt: new Date().toISOString(),
+      entries: { node_modules: { lockfileHash: 'abc', updatedAt: new Date().toISOString(), source: 'base' } },
+    })
+  );
+  const binCacheDir = path.join(durangoHomeDir, 'cache', 'binaries');
+  await fs.mkdir(path.join(binCacheDir, 'electron-39.2.0-darwin-arm64', 'dist'), { recursive: true });
+  await fs.writeFile(path.join(binCacheDir, 'electron-39.2.0-darwin-arm64', 'dist', 'electron'), 'bin');
+
+  const cacheInfo = await workspaces.inspectDurangoWorkspaceCaches({ includeSizes: true });
+  assert.equal(cacheInfo.ok, true);
+  assert.equal(cacheInfo.seeds.length, 1);
+  assert.equal(cacheInfo.seeds[0].repoName, 'deleted-repo');
+  assert.equal(cacheInfo.seeds[0].repoExists, false);
+  assert.equal(cacheInfo.binaryCache.exists, true);
+  assert.equal(cacheInfo.binaryCache.entryCount, 1);
+
+  // Refresh seed rejects unknown/older CLI gracefully & deduplicates concurrent calls
+  const oldSeedRefresh = await workspaces.refreshDurangoWorkspaceSeed({
+    repoPath: repo,
+    trustedProjectPaths: [repo],
+    cliVersion: '0.13.0',
+  });
+  assert.equal(oldSeedRefresh.ok, false);
+  assert.equal(oldSeedRefresh.unsupported, true);
+
+  let seedCalls = 0;
+  const fakeSeedRunner = async () => {
+    seedCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return { code: 0, json: { ok: true, repo, repoName: 'repo', results: [{ action: 'updated' }] }, stdout: '', stderr: '' };
+  };
+  const [sr1, sr2] = await Promise.all([
+    workspaces.refreshDurangoWorkspaceSeed({ repoPath: repo, trustedProjectPaths: [repo], cliRunner: fakeSeedRunner }),
+    workspaces.refreshDurangoWorkspaceSeed({ repoPath: repo, trustedProjectPaths: [repo], cliRunner: fakeSeedRunner }),
+  ]);
+  assert.equal(seedCalls, 1, 'concurrent seed refreshes for same repo coalesce');
+  assert.equal(sr1.ok, true);
+  assert.equal(sr2.ok, true);
+
+  // Orphan seed cleanup & binary cache cleanup
+  const orphanClean = await workspaces.cleanDurangoWorkspaceSeed({ seedDir: fakeSeedDir });
+  assert.equal(orphanClean.ok, true);
+  assert.equal(existsSync(fakeSeedDir), false);
+  const binClean = await workspaces.cleanDurangoBinaryCache();
+  assert.equal(binClean.ok, true);
+  assert.equal(existsSync(binCacheDir), false);
+
+  // Extended debris: release-cache, stale-tmp, empty-ws-dirs
+  const releaseDir = path.join(durangoHomeDir, 'release');
+  await fs.mkdir(releaseDir, { recursive: true });
+  await fs.writeFile(path.join(releaseDir, 'deploy-1.0.log'), 'old release log');
+  const staleTmpPath = path.join(durangoHomeDir, 'server-slots.json.999999.1700000000000.tmp');
+  await fs.writeFile(staleTmpPath, '{}');
+  const oldTime = new Date(Date.now() - 10 * 60_000);
+  await fs.utimes(staleTmpPath, oldTime, oldTime);
+  const emptyWsDir = path.join(durangoHomeDir, 'ws', 'empty-unused-repo');
+  await fs.mkdir(emptyWsDir, { recursive: true });
+
+  const debrisScan = await workspaces.inspectDurangoWorkspaceDebris({ trustedProjectPaths: [repo] });
+  assert.equal(debrisScan.ok, true);
+  const debrisKinds = debrisScan.items.map((item) => item.kind);
+  assert.ok(debrisKinds.includes('release-cache'), `expected release-cache in ${JSON.stringify(debrisKinds)}`);
+  assert.ok(debrisKinds.includes('stale-tmp'), `expected stale-tmp in ${JSON.stringify(debrisKinds)}`);
+  assert.ok(debrisKinds.includes('empty-ws-dirs'), `expected empty-ws-dirs in ${JSON.stringify(debrisKinds)}`);
+
+  for (const kind of ['release-cache', 'stale-tmp', 'empty-ws-dirs']) {
+    const item = debrisScan.items.find((d) => d.kind === kind);
+    const cleaned = await workspaces.cleanDurangoWorkspaceDebris({ targetPath: item.path, trustedProjectPaths: [repo] });
+    assert.equal(cleaned.ok, true, `expected ${kind} cleanup to succeed: ${JSON.stringify(cleaned)}`);
+  }
+  assert.equal(existsSync(releaseDir), false);
+  assert.equal(existsSync(staleTmpPath), false);
+  assert.equal(existsSync(emptyWsDir), false);
+
   // Cleanup M4 test workspaces
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-1', repo, force: true })).ok, true);
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-2', repo, force: true })).ok, true);
