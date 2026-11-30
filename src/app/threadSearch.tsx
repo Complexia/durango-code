@@ -68,7 +68,7 @@ const fuzzyNameScore = (name: string, token: string) => {
 };
 
 /** How well one query token matches a short name (title, project): 0–100. */
-const scoreNameToken = (name: string, token: string) => {
+export const scoreNameToken = (name: string, token: string) => {
   if (!name) return 0;
   if (name === token) return 100;
   if (name.startsWith(token)) return 85;
@@ -405,7 +405,7 @@ const requestExcerptsFor = (entries: ThreadSearchEntry[], query: SearchQuery) =>
   );
 
 /** Wraps each occurrence of a query word in <mark>. */
-const highlightMatches = (text: string, tokens: readonly string[]): React.ReactNode => {
+export const highlightMatches = (text: string, tokens: readonly string[]): React.ReactNode => {
   if (!text || tokens.length === 0) return text;
   const lower = text.toLowerCase();
   const ranges: Array<[number, number]> = [];

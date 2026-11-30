@@ -14,6 +14,12 @@ export const MonacoEditor = React.lazy(() => import('../MonacoEditor'));
 
 export type CodeEditorPaneHandle = {
   flushBuffers: () => void;
+  saveFile: (path: string) => Promise<boolean>;
+};
+
+export type CodeEditorPaneProps = {
+  /** Guarded close handler invoked by ⌘W / Ctrl+W; falls back to direct closeFile. */
+  onRequestCloseFile?: (path: string) => void;
 };
 
 const VideoPreview = ({ src, name }: { src: string; name: string }) => {
@@ -44,7 +50,7 @@ const VideoPreview = ({ src, name }: { src: string; name: string }) => {
  * observes tab metadata (path/dirty state), so editing no longer re-renders
  * the sidebar, transcript, settings, or composer.
  */
-const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle>(function CodeEditorPane(_props, ref) {
+const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle, CodeEditorPaneProps>(function CodeEditorPane({ onRequestCloseFile }, ref) {
   const { activeFilePath, activeFile, closeFile, updateOpenFileContent, markFileSaved } =
     useOrionStore(
       useShallow((state) => ({
@@ -98,14 +104,43 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle>(function Co
     [updateOpenFileContent]
   );
 
+  const saveFileByPath = useCallback(
+    async (path: string): Promise<boolean> => {
+      if (!path || isPreviewFilePath(path) || !window.orion) return true;
+      const currentFile = useOrionStore.getState().openFiles.find((file) => file.path === path);
+      const content = buffersRef.current.get(path) ?? currentFile?.content;
+      if (content === undefined) return true;
+
+      const success = await window.orion.writeFile(path, content);
+      if (success) {
+        savedContentsRef.current.set(path, content);
+        const latestContent = buffersRef.current.get(path) ?? content;
+        if (latestContent === content) {
+          dirtyPathsRef.current.delete(path);
+          markFileSaved(path, content);
+        } else {
+          // Edits made while the write was in flight remain dirty against the
+          // content that actually reached disk.
+          dirtyPathsRef.current.add(path);
+          updateOpenFileContent(path, latestContent);
+        }
+        return true;
+      }
+      toast.error(`Failed to save ${path.split(/[\\/]/).pop() || 'file'}`);
+      return false;
+    },
+    [markFileSaved, updateOpenFileContent]
+  );
+
   React.useImperativeHandle(
     ref,
     () => ({
       flushBuffers: () => {
         for (const path of dirtyPathsRef.current) flushFileBuffer(path);
       },
+      saveFile: saveFileByPath,
     }),
-    [flushFileBuffer]
+    [flushFileBuffer, saveFileByPath]
   );
 
   useEffect(() => {
@@ -156,28 +191,9 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle>(function Co
 
   const saveActiveFile = useCallback(async () => {
     const path = useOrionStore.getState().activeFilePath;
-    if (!path || isPreviewFilePath(path) || !window.orion) return;
-    const currentFile = useOrionStore.getState().openFiles.find((file) => file.path === path);
-    const content = buffersRef.current.get(path) ?? currentFile?.content;
-    if (content === undefined) return;
-
-    const success = await window.orion.writeFile(path, content);
-    if (success) {
-      savedContentsRef.current.set(path, content);
-      const latestContent = buffersRef.current.get(path) ?? content;
-      if (latestContent === content) {
-        dirtyPathsRef.current.delete(path);
-        markFileSaved(path, content);
-      } else {
-        // Edits made while the write was in flight remain dirty against the
-        // content that actually reached disk.
-        dirtyPathsRef.current.add(path);
-        updateOpenFileContent(path, latestContent);
-      }
-    } else {
-      toast.error('Failed to save file');
-    }
-  }, [markFileSaved, updateOpenFileContent]);
+    if (!path) return;
+    await saveFileByPath(path);
+  }, [saveFileByPath]);
 
   const handleEditorChange = useCallback(
     (value: string | undefined) => {
@@ -212,12 +228,13 @@ const CodeEditorPaneWithRef = React.forwardRef<CodeEditorPaneHandle>(function Co
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w' && activeFilePath) {
         event.preventDefault();
-        closeFile(activeFilePath);
+        if (onRequestCloseFile) onRequestCloseFile(activeFilePath);
+        else closeFile(activeFilePath);
       }
     };
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true });
-  }, [activeFilePath, closeFile, saveActiveFile]);
+  }, [activeFilePath, closeFile, onRequestCloseFile, saveActiveFile]);
 
   const currentLanguage = activeFilePath ? getLanguageFromPath(activeFilePath) : 'plaintext';
   const isMarkdownFile = Boolean(activeFilePath?.toLowerCase().endsWith('.md'));

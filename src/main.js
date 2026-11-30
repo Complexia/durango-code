@@ -2889,6 +2889,72 @@ ipcMain.handle('fs:readDirectory', async (_event, dirPath) => {
   }
 });
 
+const QUICK_OPEN_IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  '.vite',
+  '.turbo',
+  '.cache',
+  '.durango',
+  'dist',
+  'build',
+  'out',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+]);
+
+// Fast bounded recursive workspace file list for @file mentions and Cmd+P quick-open.
+ipcMain.handle('fs:listFiles', async (_event, rootPath, options = {}) => {
+  try {
+    if (!rootPath || typeof rootPath !== 'string') return [];
+    const maxFiles = Math.min(Math.max(Number(options?.maxFiles) || 5000, 1), 10000);
+    const maxDepth = Math.min(Math.max(Number(options?.maxDepth) || 10, 1), 16);
+    const results = [];
+    const queue = [{ dir: rootPath, relPrefix: '', depth: 0 }];
+
+    while (queue.length > 0 && results.length < maxFiles) {
+      const { dir, relPrefix, depth } = queue.shift();
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const name = entry.name;
+        if (entry.isDirectory()) {
+          if (
+            depth < maxDepth &&
+            !hiddenSystemDirectories.has(name) &&
+            !QUICK_OPEN_IGNORED_DIRS.has(name)
+          ) {
+            queue.push({
+              dir: path.join(dir, name),
+              relPrefix: relPrefix ? `${relPrefix}/${name}` : name,
+              depth: depth + 1,
+            });
+          }
+        } else if (entry.isFile()) {
+          results.push({
+            name,
+            relativePath: relPrefix ? `${relPrefix}/${name}` : name,
+            fullPath: path.join(dir, name),
+          });
+          if (results.length >= maxFiles) break;
+        }
+      }
+    }
+    return results;
+  } catch (err) {
+    console.error('listFiles error', err);
+    return [];
+  }
+});
+
 // Read file content
 ipcMain.handle('fs:readFile', async (_event, filePath) => {
   try {

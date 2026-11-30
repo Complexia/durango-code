@@ -864,8 +864,16 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           )}
         </div>
         <div className="settings-sidebar-footer">
-          <button type="button" className="settings-back-button" onClick={() => setSettingsOpen(false)}>
-            ← Back
+          <button
+            type="button"
+            className="settings-back-button flex w-full items-center justify-between"
+            onClick={() => setSettingsOpen(false)}
+            title="Close Settings (Esc)"
+          >
+            <span>← Back</span>
+            <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] font-normal text-[var(--text-muted)]">
+              Esc
+            </kbd>
           </button>
         </div>
       </div>

@@ -1,13 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { FileText, Folder, FolderOpen, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { findProjectById, isNoProjectId, useOrionStore } from '../store';
 import { CodeEditorPane, type CodeEditorPaneHandle } from './CodeEditorPane';
 import { isPreviewFilePath } from './codeFiles';
+import { guardDirtyFilesClose } from './dirtyFileGuard';
 import { type FileTreeItem, FileTreeNode } from './fileTree';
+import { formatShortcut, hasOpenModalOrPopover, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
 import { SidebarFooter, type SidebarFooterProps } from './SidebarFooter';
 import { useSidebarResize } from './useSidebarResize';
+import {
+  fetchWorkspaceFiles,
+  invalidateWorkspaceFilesCache,
+  rankWorkspaceFiles,
+  type WorkspaceFileEntry,
+} from './workspaceFiles';
 
 type CodeWorkspaceProps = {
   runningAgentCount: number;
@@ -73,6 +82,13 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   const [treeRoot, setTreeRoot] = useState<string | null>(null);
   const [treeItems, setTreeItems] = useState<FileTreeItem[]>([]);
   const [treeRefreshToken, setTreeRefreshToken] = useState(0);
+  const [explorerFilter, setExplorerFilter] = useState('');
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [quickOpenQuery, setQuickOpenQuery] = useState('');
+  const [quickOpenIndex, setQuickOpenIndex] = useState(0);
+  const quickOpenInputRef = useRef<HTMLInputElement | null>(null);
+  const quickOpenListRef = useRef<HTMLDivElement | null>(null);
   const treeRootRef = useRef<string | null>(null);
   const loadRootSeqRef = useRef(0);
   const previousRunningAgentCountRef = useRef(runningAgentCount);
@@ -216,9 +232,123 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
   }, []);
 
   const refreshTree = useCallback(() => {
-    if (treeRoot) void loadRoot(treeRoot);
+    if (treeRoot) {
+      invalidateWorkspaceFilesCache(treeRoot);
+      void loadRoot(treeRoot);
+      if (quickOpenVisible || explorerFilter.trim()) {
+        void fetchWorkspaceFiles(treeRoot, { force: true }).then((files) => {
+          if (treeRootRef.current === treeRoot) setWorkspaceFiles(files);
+        });
+      }
+    }
     setTreeRefreshToken((value) => value + 1);
-  }, [treeRoot, loadRoot]);
+  }, [explorerFilter, loadRoot, quickOpenVisible, treeRoot]);
+
+  // Reset filter/quick-open file list when switching workspace root.
+  useEffect(() => {
+    setWorkspaceFiles([]);
+    setExplorerFilter('');
+    setQuickOpenVisible(false);
+    setQuickOpenQuery('');
+  }, [treeRoot]);
+
+  // Lazily index workspace files when Explorer filter or ⌘P Quick-Open is used.
+  useEffect(() => {
+    if (!treeRoot || (!quickOpenVisible && !explorerFilter.trim())) return undefined;
+    let active = true;
+    void fetchWorkspaceFiles(treeRoot).then((files) => {
+      if (active && treeRootRef.current === treeRoot) setWorkspaceFiles(files);
+    });
+    return () => {
+      active = false;
+    };
+  }, [explorerFilter, quickOpenVisible, treeRoot]);
+
+  // ⌘P / Ctrl+P opens Quick-Open in the Code tab.
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      if (!isPrimaryMod(event) || event.shiftKey || event.key.toLowerCase() !== 'p') return;
+      if (!treeRoot) return;
+      if (!quickOpenVisible && hasOpenModalOrPopover()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setQuickOpenVisible((open) => {
+        const next = !open;
+        if (next) {
+          setQuickOpenQuery('');
+          setQuickOpenIndex(0);
+          requestAnimationFrame(() => quickOpenInputRef.current?.focus());
+        }
+        return next;
+      });
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [quickOpenVisible, treeRoot]);
+
+  const filteredExplorerFiles = useMemo(
+    () => (explorerFilter.trim() ? rankWorkspaceFiles(workspaceFiles, explorerFilter, 80) : []),
+    [explorerFilter, workspaceFiles]
+  );
+
+  const quickOpenMatches = useMemo(
+    () => (quickOpenVisible ? rankWorkspaceFiles(workspaceFiles, quickOpenQuery, 40) : []),
+    [quickOpenQuery, quickOpenVisible, workspaceFiles]
+  );
+
+  useEffect(() => {
+    setQuickOpenIndex(0);
+  }, [quickOpenQuery, quickOpenVisible]);
+
+  useEffect(() => {
+    if (!quickOpenVisible) return;
+    quickOpenListRef.current
+      ?.querySelector<HTMLElement>(`[data-quick-open-index="${quickOpenIndex}"]`)
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [quickOpenIndex, quickOpenVisible]);
+
+  const saveFileForGuard = useCallback(async (filePath: string): Promise<boolean> => {
+    if (codeEditorPaneRef.current) {
+      return codeEditorPaneRef.current.saveFile(filePath);
+    }
+    const open = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
+    if (!open || !window.orion) return true;
+    const ok = await window.orion.writeFile(filePath, open.content);
+    if (ok) useOrionStore.getState().markFileSaved(filePath, open.content);
+    else toast.error(`Failed to save ${filePath.split(/[\\/]/).pop() || 'file'}`);
+    return ok;
+  }, []);
+
+  const requestCloseFile = useCallback(
+    async (filePath: string) => {
+      codeEditorPaneRef.current?.flushBuffers();
+      const target = useOrionStore.getState().openFiles.find((file) => file.path === filePath);
+      if (!target) return;
+      const decision = await guardDirtyFilesClose({
+        files: [target],
+        saveFile: saveFileForGuard,
+      });
+      if (decision === 'proceed') closeFile(filePath);
+    },
+    [closeFile, saveFileForGuard]
+  );
+
+  const requestCloseAllFiles = useCallback(
+    async (actionLabel?: string): Promise<boolean> => {
+      codeEditorPaneRef.current?.flushBuffers();
+      const currentFiles = useOrionStore.getState().openFiles;
+      const decision = await guardDirtyFilesClose({
+        files: currentFiles,
+        saveFile: saveFileForGuard,
+        actionLabel,
+      });
+      if (decision !== 'proceed') return false;
+      closeAllFiles();
+      return true;
+    },
+    [closeAllFiles, saveFileForGuard]
+  );
 
   useEffect(() => {
     const turnCompleted =
@@ -303,10 +433,26 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
     if (!window.orion) return;
     const dir = await window.orion.openDirectory();
     if (!dir) return;
+    if (dir !== useOrionStore.getState().workspacePath) {
+      const ok = await requestCloseAllFiles('opening another folder');
+      if (!ok) return;
+    }
     setWorkspacePath(dir);
-    closeAllFiles();
     toast.success('Workspace opened');
-  }, [closeAllFiles, setWorkspacePath]);
+  }, [requestCloseAllFiles, setWorkspacePath]);
+
+  const handleUseSelectedProject = useCallback(async () => {
+    if (!selectedProject) {
+      await handleOpenFolderForCode();
+      return;
+    }
+    if (selectedProject.path !== useOrionStore.getState().workspacePath) {
+      const ok = await requestCloseAllFiles(`switching to ${selectedProject.name}`);
+      if (!ok) return;
+    }
+    setWorkspacePath(selectedProject.path);
+    toast.info(`Opened ${selectedProject.name}`);
+  }, [handleOpenFolderForCode, requestCloseAllFiles, selectedProject, setWorkspacePath]);
 
   return (
     <>
@@ -314,9 +460,25 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
         <div className="sidebar-header">
           <span>Explorer</span>
           <div className="flex gap-1">
+            {treeRoot && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickOpenVisible(true);
+                  setQuickOpenQuery('');
+                  setQuickOpenIndex(0);
+                  requestAnimationFrame(() => quickOpenInputRef.current?.focus());
+                }}
+                className="btn secondary small"
+                title={`Quick open file (${formatShortcut('P')})`}
+                aria-label="Quick open file"
+              >
+                <Search size={12} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleOpenFolderForCode}
+              onClick={() => void handleOpenFolderForCode()}
               className="btn secondary small"
               title="Open folder"
               aria-label="Open folder"
@@ -325,15 +487,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (selectedProject) {
-                  setWorkspacePath(selectedProject.path);
-                  closeAllFiles();
-                  toast.info(`Opened ${selectedProject.name}`);
-                } else {
-                  void handleOpenFolderForCode();
-                }
-              }}
+              onClick={() => void handleUseSelectedProject()}
               className="btn secondary small"
               title="Use selected project as workspace"
               aria-label="Use selected project as workspace"
@@ -354,12 +508,47 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
           </div>
         </div>
 
+        {treeRoot && (
+          <div className="px-2 pb-1.5 pt-1">
+            <div className="flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[color-mix(in_srgb,var(--bg-base)_55%,transparent)] px-2 focus-within:border-[var(--border-strong)]">
+              <Search size={12} className="shrink-0 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={explorerFilter}
+                onChange={(event) => setExplorerFilter(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape' && explorerFilter) {
+                    event.preventDefault();
+                    setExplorerFilter('');
+                  } else if (event.key === 'Enter' && filteredExplorerFiles[0]) {
+                    event.preventDefault();
+                    void handleOpenFile(filteredExplorerFiles[0].fullPath);
+                  }
+                }}
+                placeholder={`Filter files… (${formatShortcut('P')})`}
+                aria-label="Filter workspace files"
+                className="min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              />
+              {explorerFilter && (
+                <button
+                  type="button"
+                  onClick={() => setExplorerFilter('')}
+                  aria-label="Clear filter"
+                  className="inline-flex h-4 w-4 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="sidebar-content">
           {!treeRoot && (
             <div className="empty-state p-6">
               <Folder size={32} />
               <div className="mt-1">No folder open</div>
-              <button type="button" onClick={handleOpenFolderForCode} className="btn mt-3">
+              <button type="button" onClick={() => void handleOpenFolderForCode()} className="btn mt-3">
                 Open Folder
               </button>
               {projects.length > 0 && (
@@ -368,7 +557,42 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
             </div>
           )}
 
-          {treeRoot && (
+          {treeRoot && explorerFilter.trim() && (
+            <div className="flex flex-col gap-0.5 px-1.5 py-1">
+              {filteredExplorerFiles.map((file) => {
+                const isActive = file.fullPath === activeFilePath;
+                const dir = file.relativePath.includes('/')
+                  ? file.relativePath.slice(0, file.relativePath.lastIndexOf('/'))
+                  : '';
+                return (
+                  <button
+                    key={file.fullPath}
+                    type="button"
+                    onClick={() => void handleOpenFile(file.fullPath)}
+                    title={file.relativePath}
+                    className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[12px] transition-colors ${
+                      isActive
+                        ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <FileText size={12} className="shrink-0 opacity-70" />
+                    <span className="min-w-0 flex-1 truncate">
+                      <span className="font-medium text-[var(--text-primary)]">{file.name}</span>
+                      {dir && <span className="ml-1.5 text-[10.5px] text-[var(--text-muted)]">{dir}</span>}
+                    </span>
+                  </button>
+                );
+              })}
+              {filteredExplorerFiles.length === 0 && (
+                <div className="px-2 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                  No matching files
+                </div>
+              )}
+            </div>
+          )}
+
+          {treeRoot && !explorerFilter.trim() && (
             <div className="file-tree pt-1">
               {treeItems.map((item) => (
                 <FileTreeNode
@@ -420,7 +644,7 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
                     aria-label={`Close ${fileName}`}
                     onClick={(event) => {
                       event.stopPropagation();
-                      closeFile(file.path);
+                      void requestCloseFile(file.path);
                     }}
                   >
                     <X size={13} />
@@ -431,8 +655,118 @@ export const CodeWorkspace = React.memo(function CodeWorkspace({
           </div>
         )}
 
-        <CodeEditorPane ref={codeEditorPaneRef} />
+        <CodeEditorPane
+          ref={codeEditorPaneRef}
+          onRequestCloseFile={(filePath) => void requestCloseFile(filePath)}
+        />
       </div>
+
+      {quickOpenVisible &&
+        typeof document !== 'undefined' &&
+        document.body &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[1220] flex items-start justify-center bg-[rgb(8_8_10_/_0.58)] px-4 pt-[12vh] backdrop-blur-[4px] [-webkit-app-region:no-drag]"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setQuickOpenVisible(false);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Quick open file"
+              className="flex max-h-[64vh] w-full max-w-[520px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--bg-elevated)_95%,var(--bg-base))] text-[var(--text-primary)] shadow-[var(--shadow-lg),0_0_0_1px_rgb(255_255_255_/_0.04)] backdrop-blur-xl"
+            >
+              <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+                <Search size={15} className="shrink-0 text-[var(--text-muted)]" />
+                <input
+                  ref={quickOpenInputRef}
+                  autoFocus
+                  type="text"
+                  value={quickOpenQuery}
+                  onChange={(event) => setQuickOpenQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (isImeComposingEvent(event)) return;
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setQuickOpenVisible(false);
+                      return;
+                    }
+                    if (event.key === 'ArrowDown' && quickOpenMatches.length > 0) {
+                      event.preventDefault();
+                      setQuickOpenIndex((index) => (index + 1) % quickOpenMatches.length);
+                      return;
+                    }
+                    if (event.key === 'ArrowUp' && quickOpenMatches.length > 0) {
+                      event.preventDefault();
+                      setQuickOpenIndex((index) => (index - 1 + quickOpenMatches.length) % quickOpenMatches.length);
+                      return;
+                    }
+                    if (event.key === 'Enter' && quickOpenMatches[quickOpenIndex]) {
+                      event.preventDefault();
+                      const chosen = quickOpenMatches[quickOpenIndex];
+                      setQuickOpenVisible(false);
+                      void handleOpenFile(chosen.fullPath);
+                    }
+                  }}
+                  placeholder="Go to file…"
+                  aria-label="Go to file"
+                  className="min-w-0 flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                />
+                <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]">
+                  Esc
+                </kbd>
+              </div>
+              <div ref={quickOpenListRef} role="listbox" className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {quickOpenMatches.map((file, index) => {
+                  const active = index === quickOpenIndex;
+                  const dir = file.relativePath.includes('/')
+                    ? file.relativePath.slice(0, file.relativePath.lastIndexOf('/'))
+                    : '';
+                  return (
+                    <button
+                      key={file.fullPath}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      data-quick-open-index={index}
+                      onMouseMove={() => {
+                        if (!active) setQuickOpenIndex(index);
+                      }}
+                      onClick={() => {
+                        setQuickOpenVisible(false);
+                        void handleOpenFile(file.fullPath);
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-colors ${
+                        active
+                          ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <FileText size={13} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                        {file.name}
+                      </span>
+                      {dir && (
+                        <span className="min-w-0 flex-1 truncate text-right text-[11px] text-[var(--text-muted)]">
+                          {dir}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+                {quickOpenMatches.length === 0 && (
+                  <div className="px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
+                    No matching files in workspace
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 });

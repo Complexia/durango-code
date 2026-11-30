@@ -12,6 +12,7 @@ import {
   ArrowUp,
   Bot,
   Eraser,
+  FileCode2,
   GitBranch,
   ListPlus,
   MessageCircle,
@@ -26,7 +27,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { Project, Thread } from '../store';
+import { useOrionStore, type Project, type Thread } from '../store';
 import type { OrionMcpEntry, SlashCommandInfo } from '../types';
 import { agentProviders, claudeCodeCliModelId, isClaudeCodeCliModelId, type AgentModel, type AgentProviderId } from '../agentCatalog';
 import { THREAD_DRAG_MIME } from './SavedViewsSection';
@@ -51,6 +52,13 @@ import {
 } from './slashCommands';
 import { formatShortTime, getThreadActivityTime } from './time';
 import type { ComposerDraftController } from './composerDraft';
+import { formatShortcut, isImeComposingEvent } from './keyboardShortcuts';
+import {
+  fetchWorkspaceFiles,
+  formatFileMentionToken,
+  rankWorkspaceFiles,
+  type WorkspaceFileEntry,
+} from './workspaceFiles';
 import ThemeSlot from './themes/ThemeSlot';
 
 // The composer: draft text, attachments, the @-mention and slash-command
@@ -61,10 +69,11 @@ import ThemeSlot from './themes/ThemeSlot';
 // as ready-made nodes, which React skips when only the composer re-renders.
 
 // One row of the composer's @-mention dropdown. The root level offers the
-// mention kinds; picking one (or just typing) narrows to models or threads.
-type ChatMentionMode = 'model' | 'thread' | 'mcp' | 'chat';
+// mention kinds; picking one (or just typing) narrows to files, models, or threads.
+type ChatMentionMode = 'file' | 'model' | 'thread' | 'mcp' | 'chat';
 type ChatMentionCandidate =
   | { kind: 'category'; category: ChatMentionMode; label: string; hint: string }
+  | { kind: 'file'; file: WorkspaceFileEntry }
   | { kind: 'model'; model: AgentModel }
   | { kind: 'thread'; thread: Thread; projectName: string }
   | { kind: 'mcp'; server: OrionMcpEntry }
@@ -76,6 +85,7 @@ type ChatMentionCandidate =
 type ChatMention = { start: number; query: string; mode?: ChatMentionMode };
 
 const chatMentionCategories: Array<Extract<ChatMentionCandidate, { kind: 'category' }>> = [
+  { kind: 'category', category: 'file', label: 'File', hint: 'reference a file in this workspace' },
   { kind: 'category', category: 'model', label: 'Model', hint: 'delegate to a model' },
   { kind: 'category', category: 'thread', label: 'Thread', hint: 'reference another thread' },
   { kind: 'category', category: 'chat', label: 'Durango chats', hint: 'reference a Durango Chat conversation' },
@@ -149,6 +159,8 @@ export type ComposerProps = {
   canReferenceThreads: boolean;
   liveSlashCommands: SlashCommandInfo[] | null;
   reviewBranches: string[];
+  /** Active workspace directory for @file mention autocomplete. */
+  workspaceRoot?: string | null;
   // The selected thread's model and state.
   providerId: AgentProviderId | null;
   modelAvailable: boolean;
@@ -195,6 +207,7 @@ export const Composer = ({
   canReferenceThreads,
   liveSlashCommands,
   reviewBranches,
+  workspaceRoot,
   providerId,
   modelAvailable,
   claudeBacked,
@@ -284,6 +297,14 @@ export const Composer = ({
   // exact draft dismissed with Escape (any edit reopens the menu).
   const [slashCommandIndex, setSlashCommandIndex] = useState(0);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
+  // Codex /review preset & base-branch popover keyboard navigation state.
+  const [reviewPopoverIndex, setReviewPopoverIndex] = useState(0);
+  const [reviewDismissedDraft, setReviewDismissedDraft] = useState<string | null>(null);
+  // Workspace file list for @file mention autocomplete (lazily fetched when @ opens).
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  // ArrowUp/ArrowDown prompt history browsing index (null = not browsing).
+  const promptHistoryIndexRef = useRef<number | null>(null);
+  const promptHistoryListRef = useRef<string[]>([]);
   // Start offset of a token dismissed with Escape, so it stays closed until
   // the user begins a new mention.
   const chatMentionDismissRef = useRef<number | null>(null);
@@ -320,8 +341,22 @@ export const Composer = ({
     setChatMention(null);
     chatMentionDismissRef.current = null;
     setSlashDismissedDraft(null);
+    setReviewDismissedDraft(null);
+    promptHistoryIndexRef.current = null;
     atBottomRef.current = true;
   }, [draftKey]);
+
+  const canMentionFilesFromComposer = Boolean(workspaceRoot) && !isTerminalThread;
+  useEffect(() => {
+    if (!chatMention || !canMentionFilesFromComposer || !workspaceRoot) return undefined;
+    let active = true;
+    void fetchWorkspaceFiles(workspaceRoot).then((files) => {
+      if (active) setWorkspaceFiles(files);
+    });
+    return () => {
+      active = false;
+    };
+  }, [canMentionFilesFromComposer, chatMention !== null, workspaceRoot]);
 
   const [scrolling, setScrolling] = useState(false);
   const scrollTimerRef = useRef<number | null>(null);
@@ -415,6 +450,15 @@ export const Composer = ({
         )
         .slice(0, limit)
         .map((server) => ({ kind: 'mcp' as const, server }));
+
+    if (chatMention.mode === 'file') {
+      if (!canMentionFilesFromComposer) return { candidates: [], threadMatchTotal: 0 };
+      const ranked = rankWorkspaceFiles(workspaceFiles, chatMention.query, 24);
+      return {
+        candidates: ranked.map((file) => ({ kind: 'file' as const, file })),
+        threadMatchTotal: 0,
+      };
+    }
 
     if (chatMention.mode === 'mcp') {
       return { candidates: mcpMatches(20), threadMatchTotal: 0 };
@@ -511,6 +555,7 @@ export const Composer = ({
     );
     const categoryAvailable = (category: ChatMentionMode) =>
       category === 'model' ||
+      (category === 'file' && canMentionFilesFromComposer) ||
       ((category === 'thread' || category === 'chat') && canReferenceThreadsFromComposer) ||
       (category === 'mcp' && canMentionMcpsFromComposer && orionMcps.length > 0);
     if (!query) {
@@ -549,11 +594,19 @@ export const Composer = ({
       )
       .slice(0, 8)
       .map((model) => ({ kind: 'model' as const, model }));
-    // Typing straight after '@' also finds connected MCPs by nickname.
+    // Typing straight after '@' also finds connected MCPs and workspace files.
     const mcps = chatMention.mode ? [] : mcpMatches(4);
-    return { candidates: [...categories, ...mcps, ...models], threadMatchTotal: 0 };
+    const files =
+      chatMention.mode || !canMentionFilesFromComposer
+        ? []
+        : rankWorkspaceFiles(workspaceFiles, query, 5).map((file) => ({
+            kind: 'file' as const,
+            file,
+          }));
+    return { candidates: [...categories, ...mcps, ...models, ...files], threadMatchTotal: 0 };
   }, [
     agentModels,
+    canMentionFilesFromComposer,
     canMentionMcpsFromComposer,
     canReferenceThreadsFromComposer,
     orionMcps,
@@ -564,6 +617,7 @@ export const Composer = ({
     projects,
     threadId,
     threads,
+    workspaceFiles,
   ]);
   const chatMentionHasMoreThreads =
     chatMention?.mode === 'thread' && chatMentionThreadTotal > chatMentionCandidates.length;
@@ -638,15 +692,17 @@ export const Composer = ({
     .map((candidate) =>
       candidate.kind === 'category'
         ? `category:${candidate.category}`
-        : candidate.kind === 'model'
-          ? `model:${candidate.model.id}`
-          : candidate.kind === 'mcp'
-            ? `mcp:${candidate.server.id}`
-            : candidate.kind === 'chat'
-              ? `chat:${candidate.chat.id}`
-              : candidate.kind === 'chatStatus'
-                ? `chatStatus:${candidate.message}`
-                : `thread:${candidate.thread.id}`
+        : candidate.kind === 'file'
+          ? `file:${candidate.file.relativePath}`
+          : candidate.kind === 'model'
+            ? `model:${candidate.model.id}`
+            : candidate.kind === 'mcp'
+              ? `mcp:${candidate.server.id}`
+              : candidate.kind === 'chat'
+                ? `chat:${candidate.chat.id}`
+                : candidate.kind === 'chatStatus'
+                  ? `chatStatus:${candidate.message}`
+                  : `thread:${candidate.thread.id}`
     )
     .join('|');
   const prevChatMentionListKeyRef = useRef('');
@@ -699,13 +755,32 @@ export const Composer = ({
   // Codex's one-click /review presets outrank the generic slash menu: a bare
   // "/review" draft goes straight to the preset popover so a single click
   // dispatches the review instead of first re-completing the command.
+  const reviewDraft = chatInput.trimStart();
   const codexReviewPresetsActive =
-    providerId === 'codex' && !isTerminalThread && /^\/review\s*$/i.test(chatInput.trimStart());
+    providerId === 'codex' &&
+    !isTerminalThread &&
+    /^\/review\s*$/i.test(reviewDraft) &&
+    chatInput !== reviewDismissedDraft;
   const slashMenuOpen =
     Boolean(slashToken) &&
     slashCommandCandidates.length > 0 &&
     chatInput !== slashDismissedDraft &&
     !codexReviewPresetsActive;
+  const codexReviewBaseActive =
+    !slashMenuOpen &&
+    providerId === 'codex' &&
+    !isTerminalThread &&
+    /^\/review\s+base\s*$/i.test(reviewDraft) &&
+    chatInput !== reviewDismissedDraft;
+  const visibleReviewBranches = useMemo(() => reviewBranches.slice(0, 12), [reviewBranches]);
+  const reviewPopoverKey = codexReviewPresetsActive
+    ? 'presets'
+    : codexReviewBaseActive
+      ? `base:${visibleReviewBranches.join('|')}`
+      : '';
+  useEffect(() => {
+    setReviewPopoverIndex(0);
+  }, [reviewPopoverKey]);
   const slashCommandListKey = slashCommandCandidates
     .map((candidate) => `${candidate.source}:${candidate.command.name}`)
     .join('|');
@@ -797,13 +872,15 @@ export const Composer = ({
     }
     if (candidate.kind === 'chat') rememberDurangoChats([candidate.chat]);
     const inserted =
-      candidate.kind === 'model'
-        ? `@${modelMentionToken(candidate.model, agentModels)} `
-        : candidate.kind === 'mcp'
-          ? `@${candidate.server.nickname} `
-          : candidate.kind === 'chat'
-            ? `@${chatMentionToken(candidate.chat)} `
-            : `@${threadMentionToken(candidate.thread)} `;
+      candidate.kind === 'file'
+        ? `${formatFileMentionToken(candidate.file.relativePath)} `
+        : candidate.kind === 'model'
+          ? `@${modelMentionToken(candidate.model, agentModels)} `
+          : candidate.kind === 'mcp'
+            ? `@${candidate.server.nickname} `
+            : candidate.kind === 'chat'
+              ? `@${chatMentionToken(candidate.chat)} `
+              : `@${threadMentionToken(candidate.thread)} `;
     // Thread and chat searches can contain spaces, so text after the caret
     // is ambiguous and must be preserved. Model mentions have a safe
     // slug-like token boundary and still consume a matching suffix.
@@ -841,15 +918,21 @@ export const Composer = ({
     focusAt(nextValue.length);
   };
 
-  // Handle chat submit: ⏎ sends (or queues mid-run), ⌘⏎ steers mid-run.
-  const handleChatKeyDown = (e: React.KeyboardEvent) => {
+  // Handle chat submit: ⏎ sends (or queues mid-run), ⌘⏎ / Ctrl+⏎ steers mid-run.
+  const handleChatKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Guard against IME composition (CJK, dead-key accents, etc.) so Enter /
+    // Arrow / Escape act on the IME candidate window instead of submitting.
+    if (isImeComposingEvent(e)) return;
+
     // The suggestion only shows in an empty composer, where neither menu can
     // be open. Tab fills it in for editing; Escape hides it so Tab moves focus
-    // again. IME composition keeps its own Tab/Escape.
-    if (offeredPromptSuggestion && !e.nativeEvent.isComposing) {
+    // again.
+    if (offeredPromptSuggestion) {
       if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         setSlashDismissedDraft(null);
+        setReviewDismissedDraft(null);
+        promptHistoryIndexRef.current = null;
         setLocalText(offeredPromptSuggestion);
         updateChatMention(offeredPromptSuggestion, offeredPromptSuggestion.length);
         focusAt(offeredPromptSuggestion.length);
@@ -858,6 +941,54 @@ export const Composer = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         onDismissPromptSuggestion(threadId);
+        return;
+      }
+    }
+    // Codex /review preset & base-branch popovers capture arrow/Enter/Escape.
+    if (codexReviewPresetsActive) {
+      const count = 2;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        setReviewPopoverIndex((index) => (index + delta + count) % count);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault();
+        if (reviewPopoverIndex === 0) {
+          onDispatchReview('/review', { mode: 'uncommitted' });
+        } else {
+          setReviewDismissedDraft(null);
+          setLocalText('/review base ');
+          focusAt('/review base '.length);
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setReviewDismissedDraft(chatInput);
+        return;
+      }
+    }
+    if (codexReviewBaseActive) {
+      const count = visibleReviewBranches.length;
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && count > 0) {
+        e.preventDefault();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        setReviewPopoverIndex((index) => (index + delta + count) % count);
+        return;
+      }
+      if (((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') && count > 0) {
+        e.preventDefault();
+        const branch = visibleReviewBranches[reviewPopoverIndex] ?? visibleReviewBranches[0];
+        if (branch) {
+          onDispatchReview(`/review base ${branch}`, { mode: 'base', base: branch });
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setReviewDismissedDraft(chatInput);
         return;
       }
     }
@@ -925,8 +1056,56 @@ export const Composer = ({
         return;
       }
     }
+    // ArrowUp when empty recalls recent user prompts in this thread; ArrowDown
+    // steps forward and returns to an empty composer.
+    if (
+      (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey
+    ) {
+      const el = e.currentTarget;
+      const browsing = promptHistoryIndexRef.current !== null;
+      if (e.key === 'ArrowUp' && (chatInput === '' || (browsing && (el.selectionStart === 0 || el.selectionStart === chatInput.length)))) {
+        const list = browsing
+          ? promptHistoryListRef.current
+          : (useOrionStore.getState().transcripts[threadId]?.messages ?? [])
+              .filter((message) => message.role === 'user' && message.content.trim().length > 0)
+              .map((message) => message.content)
+              .reverse();
+        if (list.length > 0) {
+          e.preventDefault();
+          promptHistoryListRef.current = list;
+          const nextIdx =
+            promptHistoryIndexRef.current === null
+              ? 0
+              : Math.min(promptHistoryIndexRef.current + 1, list.length - 1);
+          promptHistoryIndexRef.current = nextIdx;
+          const recalled = list[nextIdx];
+          setLocalText(recalled);
+          focusAt(recalled.length);
+          return;
+        }
+      } else if (e.key === 'ArrowDown' && browsing && (el.selectionStart === 0 || el.selectionStart === chatInput.length)) {
+        e.preventDefault();
+        const nextIdx = promptHistoryIndexRef.current! - 1;
+        if (nextIdx < 0) {
+          promptHistoryIndexRef.current = null;
+          setLocalText('');
+          focusAt(0);
+        } else {
+          promptHistoryIndexRef.current = nextIdx;
+          const recalled = promptHistoryListRef.current[nextIdx] ?? '';
+          setLocalText(recalled);
+          focusAt(recalled.length);
+        }
+        return;
+      }
+    }
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
+    promptHistoryIndexRef.current = null;
     if ((e.metaKey || e.ctrlKey) && isSending && steerReady) {
       onSteer();
       return;
@@ -1002,7 +1181,7 @@ export const Composer = ({
     controller.setAttachments((current) => current.filter((attachment) => attachment.id !== id));
   };
 
-  const reviewDraft = chatInput.trimStart();
+  const steerShortcutHint = formatShortcut('⏎');
 
   return (
     <div
@@ -1120,7 +1299,9 @@ export const Composer = ({
             <button
               type="button"
               role="option"
-              className="mention-row"
+              aria-selected={reviewPopoverIndex === 0}
+              className={`mention-row ${reviewPopoverIndex === 0 ? 'selected' : ''}`}
+              onMouseEnter={() => setReviewPopoverIndex(0)}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 onDispatchReview('/review', {
@@ -1134,25 +1315,31 @@ export const Composer = ({
             <button
               type="button"
               role="option"
-              className="mention-row"
+              aria-selected={reviewPopoverIndex === 1}
+              className={`mention-row ${reviewPopoverIndex === 1 ? 'selected' : ''}`}
+              onMouseEnter={() => setReviewPopoverIndex(1)}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setLocalText('/review base ')}
+              onClick={() => {
+                setReviewDismissedDraft(null);
+                setLocalText('/review base ');
+                focusAt('/review base '.length);
+              }}
             >
               <GitBranch size={14} />
               <span className="mention-row-label">Review against a base branch</span>
             </button>
           </ComposerPopover>
         )}
-      {!slashMenuOpen &&
-        providerId === 'codex' &&
-        /^\/review\s+base\s*$/i.test(reviewDraft) && (
+      {codexReviewBaseActive && (
           <ComposerPopover className="review-popover">
-            {reviewBranches.slice(0, 12).map((branch) => (
+            {visibleReviewBranches.map((branch, index) => (
               <button
                 key={branch}
                 type="button"
                 role="option"
-                className="mention-row"
+                aria-selected={reviewPopoverIndex === index}
+                className={`mention-row ${reviewPopoverIndex === index ? 'selected' : ''}`}
+                onMouseEnter={() => setReviewPopoverIndex(index)}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() =>
                   onDispatchReview(`/review base ${branch}`, {
@@ -1165,7 +1352,7 @@ export const Composer = ({
                 <span className="mention-row-label">{branch}</span>
               </button>
             ))}
-            {reviewBranches.length === 0 && (
+            {visibleReviewBranches.length === 0 && (
               <div className="mention-row" aria-disabled="true">
                 <GitBranch size={14} />
                 <span className="mention-row-label">No other branches — type a branch name</span>
@@ -1233,18 +1420,33 @@ export const Composer = ({
             };
             if (candidate.kind === 'category') {
               const CategoryIcon =
-                candidate.category === 'model'
-                  ? Bot
-                  : candidate.category === 'mcp'
-                    ? Plug
-                    : candidate.category === 'chat'
-                      ? MessageCircle
-                      : MessageSquare;
+                candidate.category === 'file'
+                  ? FileCode2
+                  : candidate.category === 'model'
+                    ? Bot
+                    : candidate.category === 'mcp'
+                      ? Plug
+                      : candidate.category === 'chat'
+                        ? MessageCircle
+                        : MessageSquare;
               return (
                 <button key={`category:${candidate.category}`} {...rowProps} title={candidate.hint}>
                   <CategoryIcon size={16} />
                   <span className="mention-row-label">{candidate.label}</span>
                   <span className="mention-row-slug">{candidate.hint}</span>
+                </button>
+              );
+            }
+            if (candidate.kind === 'file') {
+              const { file } = candidate;
+              const dir = file.relativePath.includes('/')
+                ? file.relativePath.slice(0, file.relativePath.lastIndexOf('/'))
+                : '';
+              return (
+                <button key={`file:${file.relativePath}`} {...rowProps} title={file.relativePath}>
+                  <FileCode2 size={16} />
+                  <span className="mention-row-label">{file.name}</span>
+                  {dir && <span className="mention-row-slug">{dir}</span>}
                 </button>
               );
             }
@@ -1356,7 +1558,7 @@ export const Composer = ({
                 ? 'Type a prompt — ⏎ sends it to the Claude Code terminal…'
                 : isSending
                   ? steerSupported
-                    ? 'Queue a follow-up (⏎) or steer the agent now (⌘⏎)…'
+                    ? `Queue a follow-up (⏎) or steer the agent now (${steerShortcutHint})…`
                     : 'Queue a follow-up — sends when the agent finishes (⏎)…'
                   : starting
                     ? 'Starting the agent…'
@@ -1371,6 +1573,8 @@ export const Composer = ({
         value={chatInput}
         onChange={(e) => {
           setSlashDismissedDraft(null);
+          setReviewDismissedDraft(null);
+          promptHistoryIndexRef.current = null;
           setLocalText(e.target.value);
           updateChatMention(e.target.value, e.target.selectionStart);
         }}
@@ -1410,7 +1614,7 @@ export const Composer = ({
                     disabled={!steerReady}
                     title={
                       steerReady
-                        ? 'Steer — the agent picks this up mid-run without losing its work (⌘⏎)'
+                        ? `Steer — the agent picks this up mid-run without losing its work (${steerShortcutHint})`
                         : 'Steer is unavailable — the message will queue instead'
                     }
                     aria-label="Steer agent"

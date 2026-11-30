@@ -18,26 +18,35 @@ export type ConfirmDialogOptions = {
   detail?: string;
   checkbox?: ConfirmDialogCheckbox;
   confirmLabel?: string;
+  /** Optional third action button rendered between Cancel and Confirm (e.g. "Discard"). */
+  secondaryLabel?: string;
+  secondaryTone?: ConfirmDialogTone;
   cancelLabel?: string;
   tone?: ConfirmDialogTone;
   testId?: string;
 };
+
+export type ConfirmDialogOutcome = 'confirm' | 'secondary' | 'cancel';
 
 export type ConfirmDialogChoiceResult = {
   confirmed: boolean;
   checked: boolean;
 };
 
+type ConfirmDialogInternalResult = ConfirmDialogChoiceResult & {
+  outcome: ConfirmDialogOutcome;
+};
+
 type ConfirmDialogRequest = {
   id: number;
   options: ConfirmDialogOptions;
-  resolve: (result: ConfirmDialogChoiceResult) => void;
+  resolve: (result: ConfirmDialogInternalResult) => void;
 };
 
 type ConfirmDialogState = {
   queue: ConfirmDialogRequest[];
-  enqueue: (options: ConfirmDialogOptions) => Promise<ConfirmDialogChoiceResult>;
-  settle: (confirmed: boolean, checked?: boolean) => void;
+  enqueue: (options: ConfirmDialogOptions) => Promise<ConfirmDialogInternalResult>;
+  settle: (confirmed: boolean, checked?: boolean, outcome?: ConfirmDialogOutcome) => void;
   cancelAll: () => void;
 };
 
@@ -46,21 +55,26 @@ let nextDialogId = 1;
 export const useConfirmDialog = create<ConfirmDialogState>((set, get) => ({
   queue: [],
   enqueue: (options) =>
-    new Promise<ConfirmDialogChoiceResult>((resolve) => {
+    new Promise<ConfirmDialogInternalResult>((resolve) => {
       const request: ConfirmDialogRequest = { id: nextDialogId++, options, resolve };
       set((state) => ({ queue: [...state.queue, request] }));
     }),
-  settle: (confirmed, checked = false) => {
+  settle: (confirmed, checked = false, outcome) => {
     const [current, ...rest] = get().queue;
     if (!current) return;
     set({ queue: rest });
-    current.resolve({ confirmed, checked: Boolean(confirmed && checked) });
+    const resolvedOutcome: ConfirmDialogOutcome = outcome ?? (confirmed ? 'confirm' : 'cancel');
+    current.resolve({
+      confirmed: resolvedOutcome === 'confirm',
+      checked: Boolean(resolvedOutcome === 'confirm' && checked),
+      outcome: resolvedOutcome,
+    });
   },
   cancelAll: () => {
     const pending = get().queue;
     if (pending.length === 0) return;
     set({ queue: [] });
-    for (const request of pending) request.resolve({ confirmed: false, checked: false });
+    for (const request of pending) request.resolve({ confirmed: false, checked: false, outcome: 'cancel' });
   },
 }));
 
@@ -80,10 +94,24 @@ export const confirmDialog = (options: ConfirmDialogOptions): Promise<boolean> =
  * was ticked when the user confirmed.
  */
 export const confirmDialogWithChoice = (options: ConfirmDialogOptions): Promise<ConfirmDialogChoiceResult> =>
-  useConfirmDialog.getState().enqueue(options);
+  useConfirmDialog
+    .getState()
+    .enqueue(options)
+    .then(({ confirmed, checked }) => ({ confirmed, checked }));
+
+/**
+ * Opens a 3-way modal (e.g. Save / Discard / Cancel) and resolves to
+ * `'confirm' | 'secondary' | 'cancel'`.
+ */
+export const confirmDialogThreeWay = (options: ConfirmDialogOptions): Promise<ConfirmDialogOutcome> =>
+  useConfirmDialog
+    .getState()
+    .enqueue(options)
+    .then((result) => result.outcome);
 
 export type ConfirmModalProps = ConfirmDialogOptions & {
   onCancel: () => void;
+  onSecondary?: () => void;
   onConfirm: (checked?: boolean) => void;
 };
 
@@ -93,10 +121,13 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   detail,
   checkbox,
   confirmLabel = 'Confirm',
+  secondaryLabel,
+  secondaryTone = 'default',
   cancelLabel = 'Cancel',
   tone = 'default',
   testId = 'confirm-dialog',
   onCancel,
+  onSecondary,
   onConfirm,
 }) => {
   const titleId = useId();
@@ -105,6 +136,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   const [checked, setChecked] = useState(Boolean(checkbox?.defaultChecked && !checkbox?.disabled));
   const checkboxRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const secondaryRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const onCancelRef = useRef(onCancel);
@@ -125,6 +157,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         const candidates: Array<HTMLElement | null> = [
           checkboxRef.current && !checkboxRef.current.disabled ? checkboxRef.current : null,
           cancelRef.current,
+          secondaryRef.current,
           confirmRef.current,
         ];
         const focusables = candidates.filter((element): element is HTMLElement => element !== null);
@@ -232,6 +265,21 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
           >
             {cancelLabel}
           </button>
+          {secondaryLabel && onSecondary && (
+            <button
+              ref={secondaryRef}
+              type="button"
+              data-testid={`${testId}-secondary`}
+              className={
+                secondaryTone === 'danger'
+                  ? 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[var(--radius-sm)] border border-red-500/35 bg-red-500/15 px-4 py-2 text-[12px] font-medium text-red-200 transition-[background-color,color,transform] duration-150 hover:bg-red-500/25 hover:text-white active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:ring-offset-1 focus-visible:ring-offset-transparent'
+                  : 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-hover)] px-4 py-2 text-[12px] font-medium text-[var(--text-secondary)] transition-[background-color,color,transform] duration-150 hover:bg-[color-mix(in_srgb,var(--bg-hover)_82%,var(--text-primary)_18%)] hover:text-[var(--text-primary)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1 focus-visible:ring-offset-transparent'
+              }
+              onClick={onSecondary}
+            >
+              {secondaryLabel}
+            </button>
+          )}
           <button
             ref={confirmRef}
             type="button"
@@ -262,8 +310,9 @@ export const ConfirmDialogHost: React.FC = () => {
     <ConfirmModal
       key={active.id}
       {...active.options}
-      onCancel={() => settle(false, false)}
-      onConfirm={(checked) => settle(true, Boolean(checked))}
+      onCancel={() => settle(false, false, 'cancel')}
+      onSecondary={active.options.secondaryLabel ? () => settle(false, false, 'secondary') : undefined}
+      onConfirm={(checked) => settle(true, Boolean(checked), 'confirm')}
     />
   );
 };

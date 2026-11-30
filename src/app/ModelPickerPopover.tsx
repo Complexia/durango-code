@@ -20,6 +20,18 @@ import {
 } from '../agentCatalog';
 import { installFx, useFxInstall } from './fxInstall';
 import {
+  formatPlatformShortcutBadge,
+  formatShortcut,
+  isImeComposingEvent,
+  isPrimaryMod,
+} from './keyboardShortcuts';
+import {
+  cycleProviderId,
+  filterAndOrderPickerModels,
+  findModelForShortcutDigit,
+  findNextEnabledIndex,
+} from './modelPickerFilter';
+import {
   attachModelInfoTooltipEscapeListener,
   buildModelInfoTooltipId,
   computeModelInfoTooltipPosition,
@@ -264,6 +276,9 @@ export type ModelPickerRowProps = {
   model: AgentModel;
   providerIcon: AgentProvider['icon'] | typeof Play;
   selected: boolean;
+  highlighted?: boolean;
+  shortcutLabel?: string;
+  showProviderBadge?: boolean;
   installable: boolean;
   disabled: boolean;
   marked: boolean;
@@ -271,9 +286,10 @@ export type ModelPickerRowProps = {
   description?: string;
   tooltipId?: string;
   infoOpen: boolean;
-  rowRef?: RefObject<HTMLDivElement | null>;
+  rowRef?: RefObject<HTMLDivElement | null> | ((node: HTMLDivElement | null) => void);
   infoButtonRef?: (node: HTMLButtonElement | null) => void;
   onSelect: () => void;
+  onHighlight?: () => void;
   onTooltipAction: (action: ModelInfoTooltipAction) => void;
 };
 
@@ -281,6 +297,9 @@ export const ModelPickerRow = ({
   model,
   providerIcon: ProviderIcon,
   selected,
+  highlighted = false,
+  shortcutLabel,
+  showProviderBadge = false,
   installable,
   disabled,
   marked,
@@ -291,12 +310,15 @@ export const ModelPickerRow = ({
   rowRef,
   infoButtonRef,
   onSelect,
+  onHighlight,
   onTooltipAction,
 }: ModelPickerRowProps) => {
+  const displayShortcut = shortcutLabel ?? formatPlatformShortcutBadge(model.shortcut);
   return (
     <div
       ref={rowRef}
-      className={`model-row-item${selected ? ' selected' : ''}${disabled ? ' is-disabled' : ''}`}
+      className={`model-row-item${selected ? ' selected' : ''}${highlighted ? ' highlighted' : ''}${disabled ? ' is-disabled' : ''}`}
+      onMouseMove={onHighlight}
     >
       <button
         type="button"
@@ -311,9 +333,15 @@ export const ModelPickerRow = ({
             {model.label}
             {marked && <MarkDot title={markTitle} />}
           </span>
-          <span className="model-row-provider">{model.providerLabel}</span>
+          <span className="model-row-provider">
+            {showProviderBadge ? (
+              <span className="model-provider-badge">{model.providerLabel}</span>
+            ) : (
+              model.providerLabel
+            )}
+          </span>
         </span>
-        {model.shortcut && <span className="model-shortcut">{model.shortcut}</span>}
+        {displayShortcut && <span className="model-shortcut">{displayShortcut}</span>}
         {selected && <Check size={15} />}
       </button>
       {description && tooltipId && (
@@ -379,37 +407,170 @@ export const ModelPickerPopover = ({
   searchPlaceholder = 'Search models...',
   hint,
 }: ModelPickerPopoverProps) => {
-  const visibleModels = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return models.filter((model) => {
-      if (model.providerId !== activeProviderId) return false;
-      if (!query) return true;
-      return (
-        model.label.toLowerCase().includes(query) ||
-        model.providerLabel.toLowerCase().includes(query) ||
-        model.slug.toLowerCase().includes(query)
-      );
-    });
-  }, [activeProviderId, models, search]);
+  const { models: visibleModels, crossProvider } = useMemo(
+    () => filterAndOrderPickerModels(models, providers, activeProviderId, search),
+    [activeProviderId, models, providers, search]
+  );
 
   // fx is the one provider Durango Code can install itself: while its CLI is
   // missing, its tab offers the install and its rows install then select.
   const fxInstall = useFxInstall();
   const fxMissing =
-    activeProviderId === 'fx' &&
     models.some((model) => model.providerId === 'fx') &&
     models.every((model) => model.providerId !== 'fx' || model.available === false);
-  const installThenSelect = async (model?: AgentModel) => {
-    if (await installFx()) {
-      if (model) onSelect(model);
-    }
-  };
+  const showFxMissingBanner = fxMissing && !crossProvider && activeProviderId === 'fx';
+  const isModelInstallable = useCallback(
+    (model: AgentModel) => fxMissing && model.providerId === 'fx',
+    [fxMissing]
+  );
+  const isModelDisabled = useCallback(
+    (model: AgentModel) =>
+      isModelInstallable(model) ? fxInstall.installing : model.available === false,
+    [fxInstall.installing, isModelInstallable]
+  );
+  const installThenSelect = useCallback(
+    async (model?: AgentModel) => {
+      if (await installFx()) {
+        if (model) onSelect(model);
+      }
+    },
+    [onSelect]
+  );
+  const selectModelRow = useCallback(
+    (model: AgentModel) => {
+      if (isModelDisabled(model)) return;
+      if (isModelInstallable(model)) {
+        void installThenSelect(model);
+        return;
+      }
+      onSelect(model);
+    },
+    [installThenSelect, isModelDisabled, isModelInstallable, onSelect]
+  );
 
   // Keep the selected row in view when the popover opens on a long list. This
   // scrolls the list box by hand rather than with scrollIntoView, which walks
   // up to every scrollable ancestor and yanks the whole Settings pane.
   const listRef = useRef<HTMLDivElement | null>(null);
   const selectedRowRef = useRef<HTMLDivElement | null>(null);
+
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(() => {
+    const selectedIdx = visibleModels.findIndex((model) => model.id === selectedModelId);
+    if (selectedIdx >= 0) return selectedIdx;
+    return findNextEnabledIndex(visibleModels, -1, 1, (model) => model.available === false);
+  });
+  const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const registerRowRef = useCallback((modelId: string, node: HTMLDivElement | null, isSelected: boolean) => {
+    if (node) rowElementsRef.current.set(modelId, node);
+    else rowElementsRef.current.delete(modelId);
+    if (isSelected) selectedRowRef.current = node;
+  }, []);
+
+  useEffect(() => {
+    if (visibleModels.length === 0) {
+      setHighlightedIndex(-1);
+      return;
+    }
+    if (!crossProvider) {
+      const selectedIdx = visibleModels.findIndex(
+        (model) => model.id === selectedModelId && !isModelDisabled(model)
+      );
+      if (selectedIdx >= 0) {
+        setHighlightedIndex(selectedIdx);
+        return;
+      }
+    }
+    setHighlightedIndex(findNextEnabledIndex(visibleModels, -1, 1, isModelDisabled));
+  }, [activeProviderId, crossProvider, search, visibleModels, selectedModelId, isModelDisabled]);
+
+  const scrollRowIntoListView = useCallback((row: HTMLDivElement | null) => {
+    const list = listRef.current;
+    if (!list || !row) return;
+    const rowTop = row.offsetTop;
+    const rowBottom = rowTop + row.offsetHeight;
+    if (rowTop < list.scrollTop) list.scrollTop = rowTop;
+    else if (rowBottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = rowBottom - list.clientHeight;
+    }
+  }, []);
+
+  // Capture ⌘1–⌘9 / Ctrl+1–9 while the popover is open so shortcuts work
+  // regardless of whether focus is in the search field or a provider rail tab,
+  // and before global ⌘1/⌘2 tab switching sees the event.
+  useEffect(() => {
+    const handleShortcutKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      if (!isPrimaryMod(event) || event.shiftKey) return;
+      if (!/^[1-9]$/.test(event.key)) return;
+      const digit = Number(event.key);
+      const targetModel = findModelForShortcutDigit(visibleModels, digit, crossProvider);
+      if (!targetModel) return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectModelRow(targetModel);
+    };
+    window.addEventListener('keydown', handleShortcutKeyDown, true);
+    return () => window.removeEventListener('keydown', handleShortcutKeyDown, true);
+  }, [crossProvider, selectModelRow, visibleModels]);
+
+  const handlePopoverKeyDown = useCallback(
+    (event: React.KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (visibleModels.length === 0) return;
+        event.preventDefault();
+        const delta: 1 | -1 = event.key === 'ArrowDown' ? 1 : -1;
+        setHighlightedIndex((current) => {
+          const next = findNextEnabledIndex(visibleModels, current, delta, isModelDisabled);
+          const nextModel = next >= 0 ? visibleModels[next] : null;
+          if (nextModel) scrollRowIntoListView(rowElementsRef.current.get(nextModel.id) ?? null);
+          return next;
+        });
+        return;
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        const targetModel = visibleModels[highlightedIndex] ?? visibleModels.find((m) => !isModelDisabled(m));
+        if (!targetModel || isModelDisabled(targetModel)) return;
+        event.preventDefault();
+        selectModelRow(targetModel);
+        return;
+      }
+      if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const nextProvider = cycleProviderId(providers, activeProviderId, event.shiftKey ? -1 : 1);
+        if (nextProvider) {
+          event.preventDefault();
+          onActiveProviderChange(nextProvider);
+        }
+        return;
+      }
+      if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const isInput = event.target instanceof HTMLInputElement;
+        // Let Left/Right move the text caret while editing a search query.
+        if (isInput && search.length > 0) return;
+        const nextProvider = cycleProviderId(
+          providers,
+          activeProviderId,
+          event.key === 'ArrowRight' ? 1 : -1
+        );
+        if (nextProvider) {
+          event.preventDefault();
+          onActiveProviderChange(nextProvider);
+        }
+      }
+    },
+    [
+      activeProviderId,
+      highlightedIndex,
+      isModelDisabled,
+      onActiveProviderChange,
+      providers,
+      scrollRowIntoListView,
+      search.length,
+      selectModelRow,
+      visibleModels,
+    ]
+  );
+
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const infoButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const hoverLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -707,6 +868,7 @@ export const ModelPickerPopover = ({
       className={`model-picker-popover${placement === 'below' ? ' below' : ''}${
         flipped ? ' flip-up' : ''
       }${className ? ` ${className}` : ''}`}
+      onKeyDown={handlePopoverKeyDown}
     >
       <div className="model-provider-rail" role="tablist" aria-label="Model providers">
         {providers.map((provider) => {
@@ -749,7 +911,7 @@ export const ModelPickerPopover = ({
           </div>
         )}
         <div className="model-list" ref={listRef}>
-          {fxMissing && (
+          {showFxMissingBanner && (
             <div className="mx-1 mb-1.5 mt-1 flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2.5">
               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span className="text-[13px] font-medium text-[var(--text-primary,#e5e5e5)]">
@@ -773,35 +935,52 @@ export const ModelPickerPopover = ({
             </div>
           )}
           {leadingRows}
-          {visibleModels.map((model) => {
+          {visibleModels.map((model, index) => {
             const ProviderIcon =
               providers.find((provider) => provider.id === model.providerId)?.icon ?? Play;
             const selected = selectedModelId === model.id;
-            const installable = fxMissing && model.providerId === 'fx';
-            const disabled = installable ? fxInstall.installing : model.available === false;
+            const installable = isModelInstallable(model);
+            const disabled = isModelDisabled(model);
             const described = describedModelsById.get(model.id);
+            const showGroupHeader =
+              crossProvider && (index === 0 || visibleModels[index - 1]?.providerId !== model.providerId);
+            const shortcutLabel = crossProvider
+              ? index < 9
+                ? formatShortcut(String(index + 1))
+                : undefined
+              : formatPlatformShortcutBadge(model.shortcut);
             return (
-              <ModelPickerRow
-                key={model.id}
-                model={model}
-                providerIcon={ProviderIcon}
-                selected={selected}
-                installable={installable}
-                disabled={disabled}
-                marked={Boolean(markedModelIds?.has(model.id))}
-                markTitle={markTitle}
-                description={described?.description}
-                tooltipId={described?.tooltipId}
-                infoOpen={activeEntry?.model.id === model.id}
-                rowRef={selected ? selectedRowRef : undefined}
-                infoButtonRef={
-                  described
-                    ? (node) => registerInfoButtonRef(model.id, node)
-                    : undefined
-                }
-                onSelect={() => (installable ? void installThenSelect(model) : onSelect(model))}
-                onTooltipAction={handleTooltipAction}
-              />
+              <div key={model.id}>
+                {showGroupHeader && (
+                  <div className="model-provider-group-header">{model.providerLabel}</div>
+                )}
+                <ModelPickerRow
+                  model={model}
+                  providerIcon={ProviderIcon}
+                  selected={selected}
+                  highlighted={index === highlightedIndex}
+                  shortcutLabel={shortcutLabel}
+                  showProviderBadge={crossProvider}
+                  installable={installable}
+                  disabled={disabled}
+                  marked={Boolean(markedModelIds?.has(model.id))}
+                  markTitle={markTitle}
+                  description={described?.description}
+                  tooltipId={described?.tooltipId}
+                  infoOpen={activeEntry?.model.id === model.id}
+                  rowRef={(node) => registerRowRef(model.id, node, selected)}
+                  infoButtonRef={
+                    described
+                      ? (node) => registerInfoButtonRef(model.id, node)
+                      : undefined
+                  }
+                  onHighlight={() => {
+                    if (highlightedIndex !== index) setHighlightedIndex(index);
+                  }}
+                  onSelect={() => selectModelRow(model)}
+                  onTooltipAction={handleTooltipAction}
+                />
+              </div>
             );
           })}
           {visibleModels.length === 0 && !leadingRows && <div className="model-empty">No models</div>}

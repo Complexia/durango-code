@@ -87,6 +87,7 @@ contextBridge.exposeInMainWorld('orion', {
 
   // File system
   readDirectory: (dirPath) => ipcRenderer.invoke('fs:readDirectory', dirPath),
+  listFiles: (rootPath, options) => ipcRenderer.invoke('fs:listFiles', rootPath, options),
   readFile: (filePath) => ipcRenderer.invoke('fs:readFile', filePath),
   readFileResult: (filePath) => ipcRenderer.invoke('fs:readFileResult', filePath),
   setWatchedFiles: (filePaths) => ipcRenderer.invoke('fs:setWatchedFiles', filePaths),

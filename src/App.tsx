@@ -38,6 +38,9 @@ import {
   Menu,
   SlidersHorizontal,
   Plug,
+  Copy,
+  Download,
+  PanelLeft,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import {
@@ -104,6 +107,18 @@ import { classifySteerTurnResult, createThreadSteeringCoordinator } from './app/
 import { setSourceAttachmentAccount } from './app/sourceAttachments';
 import { activityRanWorkspaceCommand, workspaceCommandsFromActivities } from './app/durangoWorkspaceCommand';
 import { Toaster, toast } from 'sonner';
+import { CommandPalette } from './app/CommandPalette';
+import { isPreviewFilePath } from './app/codeFiles';
+import { guardDirtyFilesClose } from './app/dirtyFileGuard';
+import {
+  formatShortcut,
+  hasOpenModalOrPopover,
+  isEditableTarget,
+  isImeComposingEvent,
+  isPrimaryMod,
+  shouldCloseSettingsOnEscape,
+} from './app/keyboardShortcuts';
+import { formatThreadAsMarkdown, sanitizeExportFilename } from './app/transcriptSearch';
 import { pendingTurns, type PendingTurn } from './app/pendingTurns';
 import { pendingRemoteSteers, remoteSteerContent, steeredMessageIds } from './app/pendingRemoteSteers';
 import {
@@ -4528,6 +4543,26 @@ const App: React.FC = () => {
     [composerDraft]
   );
 
+  // "Edit" on a queued follow-up bubble: restore text + attachments to the
+  // composer and remove it from the queue.
+  const editQueuedMessage = useCallback(
+    (threadId: string, queuedId: string) => {
+      const queued = useOrionStore
+        .getState()
+        .transcripts[threadId]?.queuedMessages?.find((item) => item.id === queuedId);
+      if (!queued) return;
+      const restoredAttachments = (queued.attachments ?? []).map((attachment) => ({ ...attachment }));
+      composerDraft.updateThreadDraft(threadId, (draft) => ({
+        ...draft,
+        text: queued.text,
+        attachments: restoredAttachments,
+      }));
+      removeQueuedThreadMessage(threadId, queuedId);
+      requestAnimationFrame(() => composerDraft.focus());
+    },
+    [composerDraft, removeQueuedThreadMessage]
+  );
+
   // A sign-in that ends on a page showing a code to paste back (Antigravity).
   const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<{
     providerId: string;
@@ -5909,21 +5944,152 @@ const App: React.FC = () => {
     [activeWorkspaceUnavailable, closeAllFiles, setActiveTab, setSettingsOpen, setWorkspacePath]
   );
 
-  const handleSetActiveTab = (tab: 'agents' | 'code') => {
-    // Open the directory the agents are actually editing: the thread's
-    // Durango workspace when it has one, else the project.
-    const codeRoot = activeWorkingDir;
-    if (tab === 'code' && activeWorkspaceUnavailable) {
-      toast.error('Wait for the thread’s Durango workspace to become available');
-      return;
-    }
-    if (tab === 'code' && codeRoot && workspacePath !== codeRoot) {
-      setWorkspacePath(codeRoot);
-      closeAllFiles();
-    }
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-    setActiveTab(tab);
-  };
+  const guardCodeWorkspaceSwitch = useCallback(
+    async (actionLabel: string): Promise<boolean> => {
+      const currentFiles = useOrionStore.getState().openFiles;
+      const decision = await guardDirtyFilesClose({
+        files: currentFiles,
+        actionLabel,
+        saveFile: async (filePath) => {
+          if (!window.orion) return true;
+          const file = useOrionStore.getState().openFiles.find((entry) => entry.path === filePath);
+          if (!file) return true;
+          const ok = await window.orion.writeFile(filePath, file.content);
+          if (ok) useOrionStore.getState().markFileSaved(filePath, file.content);
+          else toast.error(`Failed to save ${filePath.split(/[\\/]/).pop() || 'file'}`);
+          return ok;
+        },
+      });
+      return decision === 'proceed';
+    },
+    []
+  );
+
+  const handleSetActiveTab = useCallback(
+    async (tab: 'agents' | 'code') => {
+      // Open the directory the agents are actually editing: the thread's
+      // Durango workspace when it has one, else the project.
+      const codeRoot = activeWorkingDir;
+      if (tab === 'code' && activeWorkspaceUnavailable) {
+        toast.error('Wait for the thread’s Durango workspace to become available');
+        return;
+      }
+      if (tab === 'code' && codeRoot && workspacePath !== codeRoot) {
+        const ok = await guardCodeWorkspaceSwitch('switching workspaces');
+        if (!ok) return;
+        setWorkspacePath(codeRoot);
+        closeAllFiles();
+      }
+
+      setActiveTab(tab);
+    },
+    [activeWorkingDir, activeWorkspaceUnavailable, closeAllFiles, guardCodeWorkspaceSwitch, setActiveTab, setWorkspacePath, workspacePath]
+  );
+
+  const handleOpenWorkspaceInCode = useCallback(
+    async (ws: ThreadDurangoWorkspace) => {
+      if (!ws?.path) return;
+      if (workspacePath !== ws.path) {
+        const ok = await guardCodeWorkspaceSwitch(`opening ${ws.name}`);
+        if (!ok) return;
+        setWorkspacePath(ws.path);
+        closeAllFiles();
+      }
+      setSettingsOpen(false);
+      setActiveTab('code');
+    },
+    [closeAllFiles, guardCodeWorkspaceSwitch, setActiveTab, setSettingsOpen, setWorkspacePath, workspacePath]
+  );
+
+  const handleOpenFileInCode = useCallback(
+    async (rawFilePath: string) => {
+      if (!window.orion || !rawFilePath.trim()) return;
+      if (activeWorkspaceUnavailable) {
+        toast.error('Wait for the thread’s Durango workspace to become available');
+        return;
+      }
+      const trimmed = rawFilePath.trim();
+      const isAbsolute =
+        trimmed.startsWith('/') ||
+        /^[A-Za-z]:[\\/]/.test(trimmed) ||
+        trimmed.startsWith('\\\\');
+      const baseRoot = activeWorkingDir || workspacePath || '';
+      const sep = baseRoot.includes('\\') && !baseRoot.includes('/') ? '\\' : '/';
+      const resolvedPath = isAbsolute
+        ? trimmed
+        : baseRoot
+          ? `${baseRoot.replace(/[\\/]+$/, '')}${sep}${trimmed.replace(/^[./\\]+/, '')}`
+          : trimmed;
+
+      let content = '';
+      if (!isPreviewFilePath(resolvedPath)) {
+        const result = await window.orion.readFileResult(resolvedPath).catch(() => ({ ok: false as const, error: 'Could not read file' }));
+        if (!result.ok) {
+          toast.error(`Could not open ${trimmed}`, { description: result.error });
+          return;
+        }
+        content = result.content;
+      }
+
+      if (baseRoot && workspacePath !== baseRoot) {
+        const ok = await guardCodeWorkspaceSwitch('switching workspaces');
+        if (!ok) return;
+        setWorkspacePath(baseRoot);
+        closeAllFiles();
+      }
+      useOrionStore.getState().openFile(resolvedPath, content);
+      setSettingsOpen(false);
+      setActiveTab('code');
+    },
+    [activeWorkingDir, activeWorkspaceUnavailable, closeAllFiles, guardCodeWorkspaceSwitch, setActiveTab, setSettingsOpen, setWorkspacePath, workspacePath]
+  );
+
+  const handleCopyThreadMarkdown = useCallback(async (thread: Thread) => {
+    const transcript = await ensureThreadTranscript(thread.id);
+    const project = findProjectById(
+      { projects: useOrionStore.getState().projects, noProject: useOrionStore.getState().noProject },
+      thread.projectId
+    );
+    const md = formatThreadAsMarkdown(
+      { title: thread.title, modelId: thread.modelId, messages: transcript?.messages ?? [] },
+      { projectName: project?.name ?? null }
+    );
+    try {
+      await navigator.clipboard.writeText(md);
+      toast.success('Copied thread as Markdown');
+    } catch {
+      toast.error('Could not copy to clipboard');
+    }
+  }, []);
+
+  const handleExportThreadMarkdown = useCallback(async (thread: Thread) => {
+    const transcript = await ensureThreadTranscript(thread.id);
+    const project = findProjectById(
+      { projects: useOrionStore.getState().projects, noProject: useOrionStore.getState().noProject },
+      thread.projectId
+    );
+    const md = formatThreadAsMarkdown(
+      { title: thread.title, modelId: thread.modelId, messages: transcript?.messages ?? [] },
+      { projectName: project?.name ?? null }
+    );
+    try {
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = sanitizeExportFilename(thread.title);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(`Exported ${sanitizeExportFilename(thread.title)}`);
+    } catch {
+      toast.error('Could not export transcript');
+    }
+  }, []);
 
   const handleNewAgent = () => {
     // The new agent starts where the most recent thread ran; the project
@@ -12691,6 +12857,7 @@ const App: React.FC = () => {
             onRemoveWorkspace={(ws) => void handleRemoveThreadWorkspace(selectedThread.id, ws)}
             onMissing={() => void releaseMissingDurangoWorkspaces([activeDurangoWorkspace.path])}
             onMissingWorkspace={(ws) => void releaseMissingDurangoWorkspaces([ws.path])}
+            onOpenInCode={(ws) => void handleOpenWorkspaceInCode(ws)}
             onChangeObserved={(observed) => {
               const live = useOrionStore.getState();
               const current = live.threads.find((t) => t.id === selectedThread.id);
@@ -12903,6 +13070,7 @@ const App: React.FC = () => {
         canReferenceThreads={canReferenceThreads}
         liveSlashCommands={selectedThreadSlashCommands}
         reviewBranches={reviewBranches}
+        workspaceRoot={activeWorkingDir}
         providerId={selectedAgentModel?.providerId ?? null}
         modelAvailable={selectedAgentModel?.available !== false}
         claudeBacked={selectedThreadClaudeBacked}
@@ -13495,6 +13663,7 @@ const App: React.FC = () => {
                       <PaneErrorBoundary name="Conversation" resetKey={pane.thread.id}>
                         <ChatTranscript
                           threadId={pane.thread.id}
+                          focused={pane.focused}
                           projectName={pane.project?.name}
                           canChangeProject={pane.canChangeProject}
                           onOpenProjectPicker={openProjectPicker}
@@ -13524,8 +13693,10 @@ const App: React.FC = () => {
                           onContinueRetryableError={handleContinueRetryableError}
                           onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
                           onSteerQueuedMessage={steerQueuedMessage}
+                          onEditQueuedMessage={editQueuedMessage}
                           onEditMessage={beginEditMessage}
                           onSendMcpAppMessage={handleSendMcpAppMessage}
+                          onOpenFileInCode={(filePath) => void handleOpenFileInCode(filePath)}
                         />
                       </PaneErrorBoundary>
                     )}
@@ -13565,9 +13736,139 @@ const App: React.FC = () => {
         </div>
   );
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((collapsed) => !collapsed);
+  }, []);
+
+  const handleToggleBotsThreads = useCallback(() => {
+    const store = useOrionStore.getState();
+    const nextTab = store.sidebarTab === 'bots' ? 'threads' : 'bots';
+    store.setSidebarTab(nextTab);
+    setSettingsOpen(false);
+    if (store.activeTab !== 'agents') setActiveTab('agents');
+  }, [setActiveTab, setSettingsOpen]);
+
+  const handleToggleSplitView = useCallback(() => {
+    const store = useOrionStore.getState();
+    setSettingsOpen(false);
+    if (store.activeTab !== 'agents') setActiveTab('agents');
+    if (store.sidebarTab === 'bots') store.setSidebarTab('threads');
+    if (store.paneThreadIds.length > 1) {
+      const keepId = store.selectedThreadId ?? store.paneThreadIds[0] ?? null;
+      if (keepId) selectThread(keepId);
+      return;
+    }
+    const currentId = store.selectedThreadId;
+    const other = store.threads
+      .filter((t) => t.id !== currentId && !t.parentThreadId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+    if (other) {
+      openThreadInSplit(other.id);
+    }
+  }, [openThreadInSplit, selectThread, setActiveTab, setSettingsOpen]);
+
+  const handleNewThreadGlobal = useCallback(() => {
+    setSettingsOpen(false);
+    if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+    if (useOrionStore.getState().sidebarTab === 'bots') {
+      useOrionStore.getState().setSidebarTab('threads');
+    }
+    handleNewAgent();
+  }, [handleNewAgent, setActiveTab, setSettingsOpen]);
+
+  const globalShortcutHandlersRef = useRef({
+    newThread: handleNewThreadGlobal,
+    toggleSettings: () => setSettingsOpen((open) => !open),
+    closeSettings: () => setSettingsOpen(false),
+    toggleSidebar: handleToggleSidebar,
+    switchToAgents: () => {
+      setSettingsOpen(false);
+      void handleSetActiveTab('agents');
+    },
+    switchToCode: () => {
+      setSettingsOpen(false);
+      void handleSetActiveTab('code');
+    },
+  });
+  globalShortcutHandlersRef.current = {
+    newThread: handleNewThreadGlobal,
+    toggleSettings: () => setSettingsOpen((open) => !open),
+    closeSettings: () => setSettingsOpen(false),
+    toggleSidebar: handleToggleSidebar,
+    switchToAgents: () => {
+      setSettingsOpen(false);
+      void handleSetActiveTab('agents');
+    },
+    switchToCode: () => {
+      setSettingsOpen(false);
+      void handleSetActiveTab('code');
+    },
+  };
+
+  // Global keyboard shortcut dispatcher:
+  // Always active: ⌘K (Command Palette), ⌘, (Settings), Escape (close Settings when no nested overlay is open).
+  // Non-editable-target only: ⌘N (New thread), ⌘B (Toggle sidebar), ⌘1 / ⌘2 (Agents / Code tab).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      const key = event.key.toLowerCase();
+
+      if (isPrimaryMod(event) && !event.shiftKey) {
+        if (key === 'k') {
+          event.preventDefault();
+          event.stopPropagation();
+          setCommandPaletteOpen((open) => !open);
+          return;
+        }
+        if (key === ',') {
+          event.preventDefault();
+          event.stopPropagation();
+          setCommandPaletteOpen(false);
+          globalShortcutHandlersRef.current.toggleSettings();
+          return;
+        }
+      }
+
+      if (event.key === 'Escape') {
+        if (
+          shouldCloseSettingsOnEscape({
+            settingsOpen: useOrionStore.getState().settingsOpen,
+            commandPaletteOpen,
+            defaultPrevented: event.defaultPrevented,
+            isComposing: isImeComposingEvent(event),
+            nestedOverlayOpen: hasOpenModalOrPopover(),
+          })
+        ) {
+          event.preventDefault();
+          globalShortcutHandlersRef.current.closeSettings();
+        }
+        return;
+      }
+
+      if (!isPrimaryMod(event) || event.shiftKey) return;
+      if (commandPaletteOpen || hasOpenModalOrPopover() || isEditableTarget(event.target)) return;
+
+      if (key === 'n') {
+        event.preventDefault();
+        globalShortcutHandlersRef.current.newThread();
+      } else if (key === 'b') {
+        event.preventDefault();
+        globalShortcutHandlersRef.current.toggleSidebar();
+      } else if (key === '1') {
+        event.preventDefault();
+        globalShortcutHandlersRef.current.switchToAgents();
+      } else if (key === '2') {
+        event.preventDefault();
+        globalShortcutHandlersRef.current.switchToCode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [commandPaletteOpen]);
+
   return (
     <div
-      className={`app-container ${draggingFiles && rootFileDropLabel ? 'dragging-files' : ''}`}
+      className={`app-container ${draggingFiles && rootFileDropLabel ? 'dragging-files' : ''}${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}
       onDragEnter={handleRootDragEnter}
       onDragOver={handleRootDragOver}
       onDragLeave={handleRootDragLeave}
@@ -13576,6 +13877,46 @@ const App: React.FC = () => {
       <Toaster position="top-center" richColors closeButton />
       <ThemeLayer />
       <CommunityInstallDialog />
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        projects={sortedProjects}
+        activeTab={activeTab}
+        settingsOpen={settingsOpen}
+        botsTabOpen={botsTabOpen}
+        sidebarCollapsed={sidebarCollapsed}
+        splitActive={paneThreadIds.length > 1}
+        canToggleSplit={threads.length > 1}
+        onSelectThread={(threadId) => {
+          setSettingsOpen(false);
+          if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+          if (useOrionStore.getState().sidebarTab === 'bots') {
+            useOrionStore.getState().setSidebarTab('threads');
+          }
+          selectThread(threadId);
+        }}
+        onSelectProject={(projectId) => {
+          setSettingsOpen(false);
+          if (useOrionStore.getState().activeTab !== 'agents') setActiveTab('agents');
+          if (useOrionStore.getState().sidebarTab === 'bots') {
+            useOrionStore.getState().setSidebarTab('threads');
+          }
+          stableAgentsSidebarActions.handleCreateThread(projectId);
+        }}
+        onNewThread={handleNewThreadGlobal}
+        onOpenProjectPicker={() => {
+          setSettingsOpen(false);
+          openProjectPicker();
+        }}
+        onToggleSettings={() => setSettingsOpen((open) => !open)}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleAgentsCode={() => {
+          setSettingsOpen(false);
+          void handleSetActiveTab(activeTab === 'code' ? 'agents' : 'code');
+        }}
+        onToggleBotsThreads={handleToggleBotsThreads}
+        onToggleSplitView={handleToggleSplitView}
+      />
       <ProjectPickerModal
         open={projectPickerOpen && !repositoryOperationBusy}
         initialView={projectPickerView}
@@ -13613,6 +13954,18 @@ const App: React.FC = () => {
             <img src={orionIconUrl} alt="Durango Code" className="shell-brand-logo" width={28} height={28} draggable={false} />
             <span className="shell-brand-name">Code</span>
           </div>
+          {sidebarCollapsed && !settingsOpen && (
+            <button
+              type="button"
+              className="ml-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+              onClick={handleToggleSidebar}
+              title={`Show sidebar (${formatShortcut('B')})`}
+              aria-label="Show sidebar"
+            >
+              <PanelLeft size={15} />
+            </button>
+          )}
           <ThemeSlot name="titlebar-left" />
         </div>
 
@@ -13751,6 +14104,28 @@ const App: React.FC = () => {
                       }}
                     >
                       <GitBranch size={13} /> Branch
+                    </button>
+                    <button
+                      type="button"
+                      className="project-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setThreadMenuOpen(false);
+                        if (selectedThread) void handleCopyThreadMarkdown(selectedThread);
+                      }}
+                    >
+                      <Copy size={13} /> Copy as Markdown
+                    </button>
+                    <button
+                      type="button"
+                      className="project-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setThreadMenuOpen(false);
+                        if (selectedThread) void handleExportThreadMarkdown(selectedThread);
+                      }}
+                    >
+                      <Download size={13} /> Export transcript
                     </button>
                     <button
                       type="button"
@@ -13920,7 +14295,8 @@ const App: React.FC = () => {
                 role="tab"
                 aria-selected={activeTab === 'agents'}
                 className={`shell-mode-tab ${activeTab === 'agents' ? 'active' : ''}`}
-                onClick={() => handleSetActiveTab('agents')}
+                onClick={() => void handleSetActiveTab('agents')}
+                title={`Agents (${formatShortcut('1')})`}
               >
                 <MessageSquare size={15} /> Agents
               </button>
@@ -13929,7 +14305,8 @@ const App: React.FC = () => {
                 role="tab"
                 aria-selected={activeTab === 'code'}
                 className={`shell-mode-tab ${activeTab === 'code' ? 'active' : ''}`}
-                onClick={() => handleSetActiveTab('code')}
+                onClick={() => void handleSetActiveTab('code')}
+                title={`Code (${formatShortcut('2')})`}
               >
                 <Code2 size={15} /> Code
               </button>

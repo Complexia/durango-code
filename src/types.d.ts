@@ -1779,6 +1779,10 @@ type OrionCodexBrowserIntegrationStatus = {
         gitStatusLabel: string | null;
         hasChildGitStatus: boolean;
       }>>;
+      listFiles?: (
+        rootPath: string,
+        options?: { maxFiles?: number; maxDepth?: number }
+      ) => Promise<Array<{ name: string; relativePath: string; fullPath: string }>>;
       readFile: (filePath: string) => Promise<string>;
       readFileResult: (filePath: string) => Promise<
         { ok: true; content: string } | { ok: false; error?: string }

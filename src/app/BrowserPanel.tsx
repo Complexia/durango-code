@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BrowserTab } from './useBrowserTabs';
+import { formatShortcut, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
 
 // The corner preview: a thumbnail of the selected tab (CSS px).
 const MINI_WIDTH = 320;
@@ -101,6 +102,7 @@ export const BrowserPanel = ({
   const api = window.orion?.browser;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const placeholderRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   const [covered, setCovered] = useState(false);
   const [miniBottom, setMiniBottom] = useState(MINI_MARGIN);
   const [thumb, setThumb] = useState<{ tabId: string; src: string } | null>(null);
@@ -228,18 +230,50 @@ export const BrowserPanel = ({
   }, [api, canThumb, tabId, pageBusy, tab?.url, tab?.lastAgentActionAt]);
 
   // Escape closes the modal (focus in the page itself keeps Escape there).
+  // Standard browser shortcuts (⌘L focus address bar, ⌘R reload, ⌘W close tab)
+  // apply while the browser modal is open or focus is inside the browser panel.
   useEffect(() => {
-    if (!expanded) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      // Escape in a field (the address bar resets itself) stays there.
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
       const target = event.target;
-      if (target instanceof Element && target.closest('input, textarea, [contenteditable="true"]')) return;
-      onCollapse();
+      const inPanel = Boolean(panelRef.current && target instanceof Node && panelRef.current.contains(target));
+
+      if (expanded && event.key === 'Escape') {
+        // Escape in a field (the address bar resets itself) stays there.
+        if (target instanceof Element && target.closest('input, textarea, [contenteditable="true"]')) return;
+        event.preventDefault();
+        onCollapse();
+        return;
+      }
+
+      if (!expanded && !inPanel) return;
+      if (!isPrimaryMod(event) || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === 'l') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!expanded) onExpand();
+        requestAnimationFrame(() => {
+          urlInputRef.current?.focus();
+          urlInputRef.current?.select();
+        });
+      } else if (key === 'r' && tab && api) {
+        event.preventDefault();
+        event.stopPropagation();
+        void (tab.loading ? api.stop(tab.id) : api.reload(tab.id));
+      } else if (key === 'w') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (tab && api) {
+          void api.close(tab.id);
+        } else if (expanded) {
+          onCollapse();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [expanded, onCollapse]);
+  }, [api, expanded, onCollapse, onExpand, tab]);
 
   // ---- Actions ----
   const report = (result: OrionBrowserResult | undefined) => {
@@ -465,7 +499,7 @@ export const BrowserPanel = ({
           type="button"
           className={iconButton}
           aria-label={tab?.loading ? 'Stop' : 'Reload'}
-          title={tab?.loading ? 'Stop' : 'Reload'}
+          title={tab?.loading ? 'Stop' : `Reload (${formatShortcut('R')})`}
           disabled={!tab}
           onClick={() => tab && void (tab.loading ? api?.stop(tab.id) : api?.reload(tab.id))}
         >
@@ -474,9 +508,10 @@ export const BrowserPanel = ({
         <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#101012] px-2 focus-within:border-[#4d8dff]/60">
           <Globe size={12} className="shrink-0 text-[#6b6b74]" />
           <input
+            ref={urlInputRef}
             className="min-w-0 flex-1 bg-transparent text-[12px] text-[#ececef] outline-none placeholder:text-[#6b6b74]"
             value={urlDraft}
-            placeholder="Enter a URL, e.g. localhost:3000"
+            placeholder={`Enter a URL, e.g. localhost:3000 (${formatShortcut('L')})`}
             spellCheck={false}
             aria-label="Address"
             onFocus={(event) => {

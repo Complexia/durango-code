@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, CircleCheck, Copy, Pencil, Sparkles, SquareKanban, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Copy, List, Pencil, Search, Sparkles, SquareKanban, Terminal, X, Zap } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type LinkedBoardTask, type Message, type Thread, useOrionStore } from '../store';
 import type { AgentModel } from '../agentCatalog';
@@ -9,7 +9,7 @@ import { HtmlVisual } from './HtmlVisual';
 import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 import { PaneErrorBoundary } from './PaneErrorBoundary';
 import { ThemeCard } from './themes/ThemeCard';
-import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, ThinkingRow, useRunTicker } from './activity';
+import { AgentActivityCard, buildAgentRunSegments, FloatingTasksCard, formatRunDuration, formatTokenCount, OpenFileInCodeContext, ThinkingRow, useRunTicker } from './activity';
 import { AttachmentThumb } from './attachments';
 import { RemoteUploadStatus } from './remoteUploads';
 import {
@@ -27,6 +27,12 @@ import {
   usePendingRemoteSteers,
 } from './pendingRemoteSteers';
 import { isSteer, workStartedAt } from './threadLists';
+import { formatShortcut, hasOpenModalOrPopover, isImeComposingEvent, isPrimaryMod } from './keyboardShortcuts';
+import {
+  computeExpandedWindowStartId,
+  extractTurnOutline,
+  findTranscriptMatches,
+} from './transcriptSearch';
 
 export const CopyMessageButton: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
   const [copied, setCopied] = useState(false);
@@ -517,7 +523,10 @@ const AgentRunPart = React.memo(function AgentRunPart({
   // A folded run's earlier part with no visuals shows nothing but its header.
   const empty = visibleSegments.length === 0 && !thinking && !message.error;
   return (
-    <div className={`message agent agent-run ${message.status ?? ''}${empty ? ' agent-run-part-empty' : ''}`}>
+    <div
+      data-message-id={message.id}
+      className={`message agent agent-run ${message.status ?? ''}${empty ? ' agent-run-part-empty' : ''}`}
+    >
       {header && (
         <AgentRunHeader
           running={headerRunning}
@@ -731,6 +740,7 @@ export const ChatMessage = React.memo(function ChatMessage({
 
   return (
     <div
+      data-message-id={message.id}
       className={`message ${message.role}${
         message.role === 'user' && message.steer
           ? // Another machine's copy of a steer shown from here: already on screen.
@@ -1053,6 +1063,8 @@ const remoteUnreachableNote = (reason: RemoteMachineUnreachable, machineName: st
 
 export type ChatTranscriptProps = {
   threadId: string;
+  /** Whether this pane is the focused pane (for pane-scoped shortcuts like ⌘F). */
+  focused?: boolean;
   projectName?: string | null;
   /** Welcome-screen project picker (only used while the thread is empty). */
   canChangeProject?: boolean;
@@ -1086,10 +1098,14 @@ export type ChatTranscriptProps = {
   onContinueRetryableError?: (threadId: string, messageId: string, mode: 'continue' | 'retry') => void;
   onDiscardClaudeBackgroundTasks: (threadId: string, messageId: string, runId: string) => void;
   onSteerQueuedMessage: (threadId: string, queuedId: string) => void;
+  /** Restore a queued message back into the composer for editing and remove it from the queue. */
+  onEditQueuedMessage?: (threadId: string, queuedId: string) => void;
   /** Edit an earlier user message: the transcript is cut there and the text goes back to the composer. */
   onEditMessage?: (threadId: string, messageId: string) => void;
   /** Send a user-confirmed follow-up message proposed by an inline MCP App (`ui/message`). */
   onSendMcpAppMessage?: (threadId: string, text: string) => Promise<McpAppSendMessageResult>;
+  /** Open a file path referenced in a tool call or diff in the Code tab. */
+  onOpenFileInCode?: (filePath: string) => void;
 };
 
 /**
@@ -1175,6 +1191,7 @@ export const groupTranscriptRuns = (messages: Message[], start: number): Transcr
 
 export const ChatTranscript = React.memo(function ChatTranscript({
   threadId,
+  focused = true,
   projectName,
   canChangeProject,
   onOpenProjectPicker,
@@ -1203,8 +1220,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   onContinueRetryableError,
   onDiscardClaudeBackgroundTasks,
   onSteerQueuedMessage,
+  onEditQueuedMessage,
   onEditMessage,
   onSendMcpAppMessage,
+  onOpenFileInCode,
 }: ChatTranscriptProps) {
   // This thread's shell and transcript only: other threads' output, and
   // streaming into another pane, never re-render this one.
@@ -1387,12 +1406,196 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     if (windowRef.current.windowStart > 0) setWindowStartId(earlierPageStart());
   };
 
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  const [hasUnreadWhileScrolledUp, setHasUnreadWhileScrolledUp] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const outlineRef = useRef<HTMLDivElement | null>(null);
+  const pendingJumpMessageIdRef = useRef<string | null>(null);
+
+  const transcriptSearch = useMemo(
+    () => (findOpen && findQuery.trim() ? findTranscriptMatches(messages, findQuery) : { matches: [], totalOccurrences: 0 }),
+    [findOpen, findQuery, messages]
+  );
+  const turnOutline = useMemo(() => extractTurnOutline(messages), [messages]);
+
+  // Reset find/outline/unread indicators when switching threads.
+  useEffect(() => {
+    setFindOpen(false);
+    setFindQuery('');
+    setFindActiveIndex(0);
+    setOutlineOpen(false);
+    setHasUnreadWhileScrolledUp(false);
+    pendingJumpMessageIdRef.current = null;
+  }, [threadId]);
+
+  // Flag new incoming activity while the user is reading further up the transcript.
+  const latestMessageSignature = useMemo(() => {
+    const last = messages.at(-1);
+    return `${messages.length}:${last?.id ?? ''}:${last?.content.length ?? 0}:${last?.activities?.length ?? 0}`;
+  }, [messages]);
+  const prevMessageSignatureRef = useRef<{ threadId: string; sig: string }>({
+    threadId,
+    sig: latestMessageSignature,
+  });
+  useEffect(() => {
+    const prev = prevMessageSignatureRef.current;
+    prevMessageSignatureRef.current = { threadId, sig: latestMessageSignature };
+    if (prev.threadId !== threadId) return;
+    if (prev.sig !== latestMessageSignature && !chatPinnedRef.current) {
+      setHasUnreadWhileScrolledUp(true);
+    }
+  }, [chatPinnedRef, latestMessageSignature, threadId]);
+
+  const scrollToMessageById = useCallback(
+    (messageId: string, messageIndex: number) => {
+      const { messages: all, windowStart: start } = windowRef.current;
+      const expandedStartId = computeExpandedWindowStartId(all, start, messageIndex);
+      if (expandedStartId) {
+        pendingJumpMessageIdRef.current = messageId;
+        setWindowStartId(expandedStartId);
+        return;
+      }
+      const container = chatScrollRef.current;
+      const target = container?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
+      if (target) {
+        chatPinnedRef.current = false;
+        setIsScrolledUp(true);
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    },
+    [chatPinnedRef, chatScrollRef, setWindowStartId]
+  );
+
+  // Finish scrolling after windowStartId expands to include an older matched message.
+  useLayoutEffect(() => {
+    const pendingId = pendingJumpMessageIdRef.current;
+    if (!pendingId) return;
+    const container = chatScrollRef.current;
+    const target = container?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(pendingId)}"]`);
+    if (!target) return;
+    pendingJumpMessageIdRef.current = null;
+    chatPinnedRef.current = false;
+    setIsScrolledUp(true);
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [chatPinnedRef, chatScrollRef, windowStart, messages]);
+
+  // Highlight matched messages in DOM without invalidating React.memo on messages.
+  const activeFindMatch = transcriptSearch.matches[findActiveIndex] ?? null;
+  useEffect(() => {
+    const container = chatScrollRef.current;
+    if (!container) return;
+    for (const node of container.querySelectorAll<HTMLElement>('[data-transcript-match]')) {
+      node.removeAttribute('data-transcript-match');
+    }
+    if (!findOpen || transcriptSearch.matches.length === 0) return;
+    const matchedIds = new Set(transcriptSearch.matches.map((match) => match.messageId));
+    for (const id of matchedIds) {
+      const node = container.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+      if (!node) continue;
+      node.setAttribute(
+        'data-transcript-match',
+        activeFindMatch?.messageId === id ? 'active' : 'hit'
+      );
+    }
+  }, [activeFindMatch?.messageId, chatScrollRef, findOpen, transcriptSearch.matches, windowStart]);
+
+  useEffect(() => {
+    setFindActiveIndex(0);
+    if (findOpen && transcriptSearch.matches.length > 0) {
+      const first = transcriptSearch.matches[0];
+      scrollToMessageById(first.messageId, first.messageIndex);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- jump only when query changes
+  }, [findQuery, findOpen]);
+
+  const stepFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      const list = transcriptSearch.matches;
+      if (list.length === 0) return;
+      const nextIndex = (findActiveIndex + delta + list.length) % list.length;
+      setFindActiveIndex(nextIndex);
+      const nextMatch = list[nextIndex];
+      if (nextMatch) scrollToMessageById(nextMatch.messageId, nextMatch.messageIndex);
+    },
+    [findActiveIndex, scrollToMessageById, transcriptSearch.matches]
+  );
+
+  // ⌘F / Ctrl+F opens in-transcript find on the focused pane.
+  useEffect(() => {
+    if (!focused) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      if (isPrimaryMod(event) && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        if (hasOpenModalOrPopover()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setFindOpen(true);
+        setOutlineOpen(false);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [focused]);
+
+  // Dismiss turn-jump outline on outside click or Escape.
+  useEffect(() => {
+    if (!outlineOpen) return undefined;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!outlineRef.current?.contains(event.target as Node)) setOutlineOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOutlineOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [outlineOpen]);
+
+  const jumpToBottom = useCallback(() => {
+    chatPinnedRef.current = true;
+    setIsScrolledUp(false);
+    setHasUnreadWhileScrolledUp(false);
+    const element = chatScrollRef.current;
+    if (element) {
+      element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+    } else {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+    const saved = chatScrollPositionsRef.current.get(threadId);
+    chatScrollPositionsRef.current.set(threadId, {
+      top: element?.scrollHeight ?? saved?.top ?? 0,
+      pinned: true,
+      windowStartId: null,
+    });
+    setWindowStartId(null);
+  }, [chatEndRef, chatPinnedRef, chatScrollPositionsRef, chatScrollRef, setWindowStartId, threadId]);
+
   const handleChatScroll = useCallback(() => {
     const element = chatScrollRef.current;
     if (!element) return;
     const wasPinned = chatPinnedRef.current;
-    chatPinnedRef.current =
-      element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+    chatPinnedRef.current = distanceFromBottom < 80;
+    const nextScrolledUp = !chatPinnedRef.current && element.scrollHeight > element.clientHeight + 120;
+    setIsScrolledUp((current) => (current === nextScrolledUp ? current : nextScrolledUp));
+    if (chatPinnedRef.current) {
+      setHasUnreadWhileScrolledUp(false);
+    }
     chatScrollTopRef.current = element.scrollTop;
 
     const { messages: all, windowStart: start, windowStartId: startId } = windowRef.current;
@@ -1460,6 +1663,9 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         top: chatPinnedRef.current ? element.scrollHeight : chatScrollTopRef.current,
         behavior: 'instant',
       });
+      const nextScrolledUp =
+        !chatPinnedRef.current && element.scrollHeight > element.clientHeight + 120;
+      setIsScrolledUp(nextScrolledUp);
     };
 
     applyPosition();
@@ -1644,12 +1850,126 @@ export const ChatTranscript = React.memo(function ChatTranscript({
 
   return (
     <div className="chat-scroll-wrap">
+      {findOpen && (
+        <div
+          className="transcript-find-bar"
+          role="search"
+          aria-label="Find in thread"
+        >
+          <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(event) => setFindQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (isImeComposingEvent(event)) return;
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                setFindOpen(false);
+                return;
+              }
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                stepFindMatch(event.shiftKey ? -1 : 1);
+              }
+            }}
+            placeholder={`Find in thread… (${formatShortcut('F')})`}
+            aria-label="Find in thread"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+          {findQuery.trim() && (
+            <span className="shrink-0 tabular-nums text-[11px] text-[var(--text-muted)]">
+              {transcriptSearch.matches.length > 0
+                ? `${findActiveIndex + 1}/${transcriptSearch.matches.length}`
+                : '0/0'}
+            </span>
+          )}
+          <button
+            type="button"
+            className="transcript-find-btn"
+            disabled={transcriptSearch.matches.length === 0}
+            onClick={() => stepFindMatch(-1)}
+            title="Previous match (Shift+Enter)"
+            aria-label="Previous match"
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="transcript-find-btn"
+            disabled={transcriptSearch.matches.length === 0}
+            onClick={() => stepFindMatch(1)}
+            title="Next match (Enter)"
+            aria-label="Next match"
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            className="transcript-find-btn"
+            onClick={() => setFindOpen(false)}
+            title="Close find (Esc)"
+            aria-label="Close find"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {turnOutline.length >= 2 && (
+        <div
+          ref={outlineRef}
+          className={`transcript-outline-anchor${findOpen ? ' below-find' : ''}`}
+        >
+          <button
+            type="button"
+            className={`transcript-outline-trigger${outlineOpen ? ' open' : ''}`}
+            onClick={() => setOutlineOpen((value) => !value)}
+            aria-haspopup="menu"
+            aria-expanded={outlineOpen}
+            title={`Jump to turn (${turnOutline.length} prompts)`}
+            aria-label="Turn outline"
+          >
+            <List size={13} />
+            <span className="tabular-nums">{turnOutline.length}</span>
+          </button>
+          {outlineOpen && (
+            <div className="transcript-outline-popover" role="menu" aria-label="Turns in this thread">
+              <div className="transcript-outline-header">
+                Turns ({turnOutline.length})
+              </div>
+              <div className="transcript-outline-list">
+                {turnOutline.map((entry) => (
+                  <button
+                    key={entry.messageId}
+                    type="button"
+                    role="menuitem"
+                    className="transcript-outline-item"
+                    onClick={() => {
+                      setOutlineOpen(false);
+                      scrollToMessageById(entry.messageId, entry.messageIndex);
+                    }}
+                    title={entry.preview}
+                  >
+                    <span className="transcript-outline-num">{entry.turnNumber}</span>
+                    <span className="min-w-0 flex-1 truncate">{entry.preview}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <div
         className="chat-scroll"
         ref={chatScrollRef}
         onScroll={handleChatScroll}
         data-lightbox-scope=""
       >
+        <OpenFileInCodeContext.Provider value={onOpenFileInCode ?? null}>
         <MarkdownBaseDirContext.Provider value={mediaBaseDirs}>
           <div className="chat-container">
             {awaitingRemoteCopy && (
@@ -1814,6 +2134,17 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                       Steer now
                     </button>
                   )}
+                  {onEditQueuedMessage && (
+                    <button
+                      type="button"
+                      className="queued-message-action edit"
+                      onClick={() => onEditQueuedMessage(threadId, queued.id)}
+                      title="Edit queued message in composer"
+                    >
+                      <Pencil size={11} />
+                      Edit
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="queued-message-action remove"
@@ -1830,7 +2161,23 @@ export const ChatTranscript = React.memo(function ChatTranscript({
             <div ref={chatEndRef} />
           </div>
         </MarkdownBaseDirContext.Provider>
+        </OpenFileInCodeContext.Provider>
       </div>
+
+      {isScrolledUp && (
+        <button
+          type="button"
+          onClick={jumpToBottom}
+          aria-label="Jump to bottom"
+          className="absolute bottom-3 left-1/2 z-20 flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full bg-neutral-800/95 px-3 text-[12px] text-neutral-200 shadow-lg ring-1 ring-white/10 transition-colors duration-75 hover:bg-neutral-700"
+        >
+          <ArrowDown size={12} />
+          <span>{hasUnreadWhileScrolledUp ? 'New messages' : 'Jump to bottom'}</span>
+          {hasUnreadWhileScrolledUp && (
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+          )}
+        </button>
+      )}
 
       {floatingPlan && tasksCardDismissedFor !== floatingPlan.messageId && (
         <FloatingTasksCard

@@ -2,6 +2,8 @@ import React from 'react';
 import {
   Check,
   ChevronDown,
+  Code2,
+  Copy,
   FolderGit2,
   GitMerge,
   Play,
@@ -62,6 +64,8 @@ type Props = {
     title: string | null;
     sourceConfirmed?: boolean;
   }) => void;
+  /** Switch to the Code tab focused on this workspace. */
+  onOpenInCode?: (ws: ThreadDurangoWorkspace) => void;
 };
 
 const TERMINAL_STATUSES = new Set(['landed', 'archived', 'abandoned']);
@@ -77,6 +81,7 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   onMissing,
   onMissingWorkspace,
   onChangeObserved,
+  onOpenInCode,
 }: Props) {
   const workspaceList = React.useMemo(() => {
     const source = workspaces && workspaces.length > 0 ? workspaces : [workspace];
@@ -110,6 +115,8 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   };
 
   const [open, setOpen] = React.useState(false);
+  const [copiedPath, setCopiedPath] = React.useState(false);
+  const copiedPathTimerRef = React.useRef<number | null>(null);
   const [status, setStatus] = React.useState<DurangoWorkspaceStatus | null>(null);
   const [busy, setBusy] = React.useState<'land' | 'serve' | 'stop' | 'sync' | null>(null);
   const syncInFlightRef = React.useRef(false);
@@ -214,14 +221,46 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
   }, [refresh, activeWorkspace.name, activeWorkspace.path]);
 
   React.useEffect(() => {
+    return () => {
+      if (copiedPathTimerRef.current !== null) window.clearTimeout(copiedPathTimerRef.current);
+    };
+  }, []);
+
+  React.useEffect(() => {
     if (!open) return undefined;
     void refresh(true);
     const handlePointerDown = (event: MouseEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
   }, [open, refresh]);
+
+  const copyWorkspacePath = async () => {
+    try {
+      await navigator.clipboard.writeText(activeWorkspace.path);
+      setCopiedPath(true);
+      toast.success('Copied workspace path');
+      if (copiedPathTimerRef.current !== null) window.clearTimeout(copiedPathTimerRef.current);
+      copiedPathTimerRef.current = window.setTimeout(() => {
+        copiedPathTimerRef.current = null;
+        setCopiedPath(false);
+      }, 1600);
+    } catch {
+      toast.error('Could not copy workspace path');
+    }
+  };
 
   const change = status?.change ?? null;
   const landing = busy === 'land' || status?.landing === true;
@@ -402,9 +441,19 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
             </>
           )}
           <div className="branch-picker-note">
-            <div className="truncate text-[var(--text-secondary)]" title={activeWorkspace.path}>
-              {activeWorkspace.path}
-            </div>
+            <button
+              type="button"
+              onClick={() => void copyWorkspacePath()}
+              className="group flex w-full items-center gap-1.5 rounded px-1 py-0.5 -mx-1 text-left text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title={`Click to copy path: ${activeWorkspace.path}`}
+            >
+              <span className="min-w-0 flex-1 truncate">{activeWorkspace.path}</span>
+              {copiedPath ? (
+                <Check size={12} className="shrink-0 text-[var(--success)]" />
+              ) : (
+                <Copy size={11} className="shrink-0 opacity-50 transition-opacity group-hover:opacity-100" />
+              )}
+            </button>
             <div>
               Ports {activeWorkspace.portBase}–{lastPorts} · <code>.durango/ws.env</code>
             </div>
@@ -459,6 +508,21 @@ const DurangoWorkspaceControl = React.memo(function DurangoWorkspaceControl({
             <div className="branch-picker-note">No change yet — the agent opens one with durango-code change create.</div>
           )}
           <div className="project-picker-divider" />
+          {onOpenInCode && (
+            <button
+              type="button"
+              className="branch-picker-item"
+              role="menuitem"
+              disabled={disabled || status?.exists === false}
+              onClick={() => {
+                setOpen(false);
+                onOpenInCode(activeWorkspace);
+              }}
+              title="Open this workspace in the Code explorer"
+            >
+              <Code2 size={13} /> Open in Code
+            </button>
+          )}
           {typeof window.orion?.syncDurangoWorkspace === 'function' && (
             <button
               type="button"

@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, Code2, Copy, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 import { isSubagentReportActivity } from '../subagent-reports.js';
 import { McpAppVisual, type McpAppSendMessageResult } from './McpAppVisual';
 import { PaneErrorBoundary } from './PaneErrorBoundary';
+
+/** Provided by ChatTranscript so clickable file paths in tool/diff blocks open in Code. */
+export const OpenFileInCodeContext = React.createContext<((filePath: string) => void) | null>(null);
 
 export const formatRunDuration = (startedAt?: string, completedAt?: string) => {
   if (!startedAt) return '';
@@ -708,10 +711,86 @@ const effectiveStatus = (activity: AgentActivity, runRunning: boolean) =>
 const activityFailed = (activity: AgentActivity) =>
   activity.status === 'error' || activity.type === 'error' || (typeof activity.exitCode === 'number' && activity.exitCode !== 0);
 
+const CopyBlockButton: React.FC<{ text: string; label?: string }> = ({ text, label = 'Copy' }) => {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    []
+  );
+
+  const handleCopy = async (event: React.MouseEvent) => {
+    event.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1500);
+    } catch {
+      // Clipboard denied.
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      className={`agent-tool-copy-btn${copied ? ' copied' : ''}`}
+      onClick={(event) => void handleCopy(event)}
+      aria-label={copied ? 'Copied' : label}
+      title={copied ? 'Copied' : label}
+    >
+      {copied ? <Check size={11} /> : <Copy size={11} />}
+      <span>{copied ? 'Copied' : 'Copy'}</span>
+    </button>
+  );
+};
+
+/** Best-effort file path extraction for read/edit/diff activity rows. */
+export const extractActivityFilePath = (activity: AgentActivity): string | null => {
+  if (activity.diff?.path?.trim()) return activity.diff.path.trim();
+  const action = activityAction(activity);
+  if (action !== 'read' && action !== 'edit') return null;
+
+  const detailLine = firstLine(activity.detail ?? '');
+  if (detailLine && !detailLine.includes(' ') && !detailLine.startsWith('{')) {
+    return detailLine;
+  }
+  const input = activity.input?.trim();
+  if (input && input.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(input) as Record<string, unknown>;
+      for (const key of ['file_path', 'filePath', 'path', 'target_file', 'filename']) {
+        const value = parsed[key];
+        if (typeof value === 'string' && value.trim()) return value.trim();
+      }
+    } catch {
+      // Non-JSON or truncated input.
+    }
+  }
+  return detailLine && !detailLine.startsWith('{') ? detailLine : null;
+};
+
+const parseDiffHeaderPath = (line: string): string | null => {
+  if (!line.startsWith('+++ ') && !line.startsWith('--- ')) return null;
+  const raw = line.slice(4).trim().split('\t')[0]?.trim();
+  if (!raw || raw === '/dev/null') return null;
+  return raw.replace(/^[ab]\//, '');
+};
+
 // What an opened step shows: the full call and what it returned.
-const DiffPatchView: React.FC<{ patch: string }> = ({ patch }) => (
+const DiffPatchView: React.FC<{
+  patch: string;
+  onOpenFile?: ((filePath: string) => void) | null;
+}> = ({ patch, onOpenFile }) => (
   <pre className="agent-tool-output font-mono text-xs leading-relaxed overflow-x-auto">
     {patch.split('\n').map((line, index) => {
+      const diffPath = onOpenFile ? parseDiffHeaderPath(line) : null;
       const cls =
         line.startsWith('+++') || line.startsWith('---')
           ? 'text-zinc-400 font-semibold'
@@ -722,6 +801,21 @@ const DiffPatchView: React.FC<{ patch: string }> = ({ patch }) => (
               : line.startsWith('-')
                 ? 'text-rose-400 bg-rose-500/10 block'
                 : 'text-zinc-300';
+      if (diffPath && onOpenFile) {
+        return (
+          <span key={index} className={cls}>
+            <button
+              type="button"
+              className="inline cursor-pointer border-0 bg-transparent p-0 font-mono text-xs font-semibold text-sky-300 underline decoration-sky-400/40 underline-offset-2 hover:text-sky-200"
+              onClick={() => onOpenFile(diffPath)}
+              title={`Open ${diffPath} in Code`}
+            >
+              {line}
+            </button>
+            {'\n'}
+          </span>
+        );
+      }
       return (
         <span key={index} className={cls}>
           {line}
@@ -733,31 +827,56 @@ const DiffPatchView: React.FC<{ patch: string }> = ({ patch }) => (
 );
 
 const ActivityDetails: React.FC<{ activity: AgentActivity; label: string }> = ({ activity, label }) => {
+  const onOpenFileInCode = useContext(OpenFileInCodeContext);
   const detail = activity.detail?.trim();
   const showDetail = !!detail && detail !== label && activity.type !== 'command' && detail !== activity.input?.trim();
   const patch = activity.diff?.patch?.trim();
+  const filePath = extractActivityFilePath(activity);
   return (
     <div className="work-row-details" onClick={(event) => event.stopPropagation()}>
       {activity.type === 'thought' ? (
         <div className="work-row-thought">{activity.detail}</div>
       ) : (
         <>
+          {filePath && onOpenFileInCode && (
+            <div className="agent-tool-file-bar">
+              <button
+                type="button"
+                className="agent-tool-open-file-btn"
+                onClick={() => onOpenFileInCode(filePath)}
+                title={`Open ${filePath} in Code`}
+              >
+                <Code2 size={12} />
+                <span className="truncate">{filePath}</span>
+                <span className="agent-tool-open-file-hint">Open in Code</span>
+              </button>
+            </div>
+          )}
           {showDetail && <pre className="agent-tool-output input">{activity.detail}</pre>}
           {patch && (
             <div className="agent-tool-io">
-              <span className="agent-tool-io-label">Diff</span>
-              <DiffPatchView patch={patch} />
+              <div className="agent-tool-io-header">
+                <span className="agent-tool-io-label">Diff</span>
+                <CopyBlockButton text={patch} label="Copy diff" />
+              </div>
+              <DiffPatchView patch={patch} onOpenFile={onOpenFileInCode} />
             </div>
           )}
           {activity.input && (
             <div className="agent-tool-io">
-              <span className="agent-tool-io-label">Called with</span>
+              <div className="agent-tool-io-header">
+                <span className="agent-tool-io-label">Called with</span>
+                <CopyBlockButton text={activity.input} label="Copy input" />
+              </div>
               <pre className="agent-tool-output input">{activity.input}</pre>
             </div>
           )}
           {activity.output && (
             <div className="agent-tool-io">
-              <span className="agent-tool-io-label">Output</span>
+              <div className="agent-tool-io-header">
+                <span className="agent-tool-io-label">Output</span>
+                <CopyBlockButton text={activity.output} label="Copy output" />
+              </div>
               <pre className="agent-tool-output">{activity.output}</pre>
             </div>
           )}
