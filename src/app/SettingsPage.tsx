@@ -1664,6 +1664,11 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
               setRemoteControlSettings={setRemoteControlSettings}
               accountState={accountState}
               formatCheckedTime={formatCheckedTime}
+              localAntigravityVersion={
+                providerUpdateState?.providers?.find((provider) => provider.id === 'antigravity')?.currentVersion ??
+                null
+              }
+              localAntigravityStorageThresholdBytes={antigravityStorageThresholdBytes}
             />
           )}
 

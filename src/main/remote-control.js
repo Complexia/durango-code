@@ -20,6 +20,7 @@ import {
   pairingCodeToPsk,
 } from './remote-crypto.js';
 import { sanitizeAttachmentName } from './media.js';
+import { sanitizeRemoteAntigravityHealth } from '../remote-antigravity-health.js';
 import { EXEC_MAX_TIMEOUT_MS, runExecCommand } from './remote-exec.js';
 import {
   createRelayListener,
@@ -109,7 +110,7 @@ const UPLOAD_RESUME_ATTEMPTS = 6;
 const UNFINISHED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 const UNCLAIMED_UPLOAD_TTL_MS = 60 * 60 * 1000;
 // What this host supports beyond the base protocol, announced in `welcome`.
-const HOST_FEATURES = ['uploads2', 'lan'];
+const HOST_FEATURES = ['uploads2', 'lan', 'health'];
 // The controller's connection that carries uploads, separate from the one
 // that carries the thread, closes after this long unused.
 const TRANSFER_SESSION_IDLE_MS = 60_000;
@@ -592,10 +593,26 @@ const checkHostFirewall = async (port) => {
   } catch {}
 };
 
+const readLocalAntigravityHealth = ({ triggerRefresh = false } = {}) => {
+  if (shuttingDown || typeof deps?.getAntigravityHealth !== 'function') return null;
+  try {
+    return sanitizeRemoteAntigravityHealth(deps.getAntigravityHealth({ triggerRefresh }));
+  } catch {
+    return null;
+  }
+};
+
 const clientStatus = (machineId) => {
   const session = clientSessions.get(machineId);
   if (!session) return { status: 'offline', error: null };
-  if (session.ready) return { status: 'connected', route: session.route, error: null };
+  if (session.ready) {
+    return {
+      status: 'connected',
+      route: session.route,
+      error: null,
+      ...(session.antigravityHealth ? { antigravity: session.antigravityHealth } : {}),
+    };
+  }
   if (session.connecting) return { status: 'connecting', error: null };
   return { status: session.lastError ? 'error' : 'offline', error: session.lastError };
 };
@@ -618,6 +635,9 @@ export const getRemoteControlState = () => {
   const connectedDeviceIds = [...hostSessions]
     .filter((session) => session.ready)
     .map((session) => session.deviceId);
+  const localAntigravity = readLocalAntigravityHealth({
+    triggerRefresh: Boolean(settings.enabled && currentUserId),
+  });
   return {
     available: true,
     error: stateError,
@@ -625,6 +645,7 @@ export const getRemoteControlState = () => {
     machineName: identity.machineName,
     authenticated: Boolean(currentUserId),
     connectionMode: settings.connectionMode,
+    ...(localAntigravity ? { antigravity: localAntigravity } : {}),
     host: {
       enabled: Boolean(settings.enabled && settings.allowIncoming),
       listening,
@@ -1480,6 +1501,7 @@ const handleInboundConnection = (transport, { ip = null } = {}) => {
         session.device.lastSeenAt = new Date().toISOString();
         void savePersistedState().catch(() => {});
         hostSessions.add(session);
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
         channel.send({
           t: 'welcome',
           machine: { id: identity.machineId, name: identity.machineName },
@@ -1489,6 +1511,7 @@ const handleInboundConnection = (transport, { ip = null } = {}) => {
           // Where this machine listens on its own networks: a controller that
           // reached it through the relay tries these first next time.
           lan: listening && listeningPort ? { port: listeningPort, addresses: lanAddresses() } : null,
+          ...(antigravityHealth ? { health: { antigravity: antigravityHealth } } : {}),
         });
         publishState();
       }
@@ -2639,10 +2662,29 @@ const handleHostRequest = async (session, message) => {
   };
   try {
     switch (message?.t) {
-      case 'ping':
-        respond({ ok: true });
+      case 'ping': {
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
+        respond({
+          ok: true,
+          ...(antigravityHealth ? { health: { antigravity: antigravityHealth } } : {}),
+        });
         return;
+      }
+      case 'health': {
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
+        respond({
+          ok: true,
+          health: {
+            antigravity: antigravityHealth,
+          },
+        });
+        return;
+      }
       case 'snapshot':
+        // Touch cached Antigravity health non-blockingly so periodic thread-snapshot
+        // polls kick off background TTL refreshes (pushing `hostHealth` once ready)
+        // without delaying the snapshot response.
+        readLocalAntigravityHealth({ triggerRefresh: true });
         respond({ ok: true, snapshot: fitSnapshot(await buildSnapshot()) });
         return;
       case 'models':
@@ -3169,6 +3211,27 @@ export const notifyRemoteWorkspaceChanged = () => {
     workspaceEventTimer = null;
     pushToControllers({ t: 'event', kind: 'workspaceChanged' });
   }, WORKSPACE_EVENT_DEBOUNCE_MS);
+};
+
+/**
+ * Cached Antigravity health snapshot updated on this machine — refresh local
+ * remote:state (for local version-lag baseline) and push to any connected
+ * controllers so they pick up newly completed probes or plan/storage updates.
+ */
+export const notifyRemoteAntigravityHealthChanged = (snapshot = null) => {
+  if (shuttingDown) return;
+  const sanitized =
+    snapshot !== null && snapshot !== undefined
+      ? sanitizeRemoteAntigravityHealth(snapshot)
+      : readLocalAntigravityHealth({ triggerRefresh: false });
+  publishState();
+  if (sanitized && hostSessions.size > 0) {
+    pushToControllers({
+      t: 'event',
+      kind: 'hostHealth',
+      payload: { antigravity: sanitized },
+    });
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -3806,6 +3869,7 @@ const ensureClientSession = async (machineId, { transfer = false } = {}) => {
     transfer,
     machineId,
     hostFeatures: new Set(),
+    antigravityHealth: null,
     channel: null,
     ready: false,
     connecting: true,
@@ -3960,11 +4024,20 @@ const ensureClientSession = async (machineId, { transfer = false } = {}) => {
       // The transfer session gets the host's lifecycle events too; the
       // thread's session already delivered them.
       if (message?.t === 'event' && !session.transfer) {
+        if (message.kind === 'hostHealth') {
+          const nextHealth = sanitizeRemoteAntigravityHealth(message.payload?.antigravity);
+          if (JSON.stringify(nextHealth) !== JSON.stringify(session.antigravityHealth ?? null)) {
+            session.antigravityHealth = nextHealth;
+            publishState();
+          }
+          return;
+        }
         const event = { machineId, kind: message.kind, payload: message.payload ?? null };
         deps.broadcast('remote:event', event);
         notifyRemoteEventListeners(event);
       }
     };
+    session.antigravityHealth = sanitizeRemoteAntigravityHealth(welcome.health?.antigravity);
     while (beforeRouter.length > 0) routeMessage(beforeRouter.shift());
     channel.onClose(() => {
       if (clientSessions.get(key) === session) {

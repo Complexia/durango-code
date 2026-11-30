@@ -797,6 +797,9 @@ if (
           },
         }
       : remoteAccountProofDeps;
+  let hostAntigravityHealth = process.env.ORION_REMOTE_TEST_ANTIGRAVITY_HEALTH
+    ? JSON.parse(process.env.ORION_REMOTE_TEST_ANTIGRAVITY_HEALTH)
+    : undefined;
   let largeThreadMutated = false;
   await engine.initRemoteControl({
     readSession: async () => {
@@ -950,6 +953,9 @@ if (
     },
     ...hostPairingProofDeps,
     getAppVersion: () => '0.0.0-test',
+    ...(hostAntigravityHealth !== undefined
+      ? { getAntigravityHealth: () => hostAntigravityHealth }
+      : {}),
     ...(process.env.ORION_REMOTE_TEST_RUN_TIMEOUT_MS
       ? { runTurnTimeoutMs: Number(process.env.ORION_REMOTE_TEST_RUN_TIMEOUT_MS) }
       : {}),
@@ -1073,6 +1079,11 @@ if (
         if (line.trim().startsWith('claim ')) {
           const commandId = line.trim().slice('claim '.length);
           send({ kind: 'claimResult', result: engine.claimRemoteCommand({ commandId }) });
+        }
+        if (line.trim().startsWith('update-antigravity-health ')) {
+          hostAntigravityHealth = JSON.parse(line.trim().slice('update-antigravity-health '.length));
+          engine.notifyRemoteAntigravityHealthChanged(hostAntigravityHealth);
+          send({ kind: 'antigravityHealthUpdated', state: engine.getRemoteControlState() });
         }
         if (line.trim() === 'exit') process.exit(0);
       }
@@ -2059,6 +2070,90 @@ if (
     saveRaceHost.send('exit');
     console.log('ok  pairing disconnect during persistence rolls back durably');
   },
+
+  // Remote Antigravity health travels in `welcome` and updates live via `hostHealth`
+  // events, with extra/sensitive fields stripped before reaching the controller.
+  async () => {
+    const healthPort = port + 23;
+    const initialHealth = {
+      installed: true,
+      cliVersion: '1.5.12',
+      commandPath: '/secret/home/.local/bin/agy',
+      planTier: { name: 'Pro', id: 'pro', email: 'secret@example.com' },
+      storage: {
+        totalBytes: Math.round(1.25 * 1024 ** 3),
+        conversationCount: 171,
+        backupBytes: 10 * 1024 ** 2,
+        thresholdBytes: 1024 ** 3,
+        status: 'warning',
+        conversations: [{ id: 'c1', title: 'Private conversation title' }],
+      },
+      checkedAt: '2026-11-30T06:00:00.000Z',
+    };
+    const healthHost = spawnRole('host', {
+      ORION_REMOTE_TEST_PORT: String(healthPort),
+      ORION_REMOTE_TEST_ANTIGRAVITY_HEALTH: JSON.stringify(initialHealth),
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'agy-health-host'),
+    });
+    const healthReady = await healthHost.waitFor('ready');
+    const healthController = spawnRole('controller', {
+      ORION_REMOTE_TEST_PORT: String(healthPort),
+      ORION_REMOTE_TEST_CODE: healthReady.code,
+      ORION_REMOTE_TEST_STAY_CONNECTED: '1',
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'agy-health-controller'),
+    });
+    const { results } = await healthController.waitFor('results', 20_000);
+    assert.equal(results.pair.ok, true);
+    const initialMachine = results.state.machines[0];
+    assert.equal(initialMachine.status, 'connected');
+    assert.deepEqual(initialMachine.antigravity, {
+      installed: true,
+      cliVersion: '1.5.12',
+      planTier: { name: 'Google AI Pro' },
+      storage: {
+        totalBytes: Math.round(1.25 * 1024 ** 3),
+        conversationCount: 171,
+        backupBytes: 10 * 1024 ** 2,
+        thresholdBytes: 1024 ** 3,
+        status: 'warning',
+      },
+      checkedAt: '2026-11-30T06:00:00.000Z',
+    });
+    assert.ok(!JSON.stringify(initialMachine.antigravity).includes('Private conversation title'));
+    assert.ok(!JSON.stringify(initialMachine.antigravity).includes('secret@example.com'));
+
+    // Host pushes an updated Antigravity health snapshot over the live session.
+    const updatedHealth = {
+      installed: true,
+      cliVersion: '1.5.20',
+      planTier: { name: 'Google AI Ultra' },
+      storage: {
+        totalBytes: 256 * 1024 ** 2,
+        conversationCount: 42,
+        backupBytes: null,
+        thresholdBytes: 1024 ** 3,
+        status: 'ok',
+      },
+      checkedAt: '2026-11-30T06:05:00.000Z',
+    };
+    healthHost.send(`update-antigravity-health ${JSON.stringify(updatedHealth)}`);
+    await healthHost.waitFor('antigravityHealthUpdated');
+
+    let updatedMachine = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      healthController.send('state');
+      const { state } = await healthController.waitFor('state');
+      updatedMachine = state.machines[0];
+      if (updatedMachine?.antigravity?.cliVersion === '1.5.20') break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.deepEqual(updatedMachine?.antigravity, updatedHealth);
+
+    healthController.send('exit');
+    healthHost.send('exit');
+    console.log('ok  remote Antigravity health travels in welcome and live hostHealth events');
+  },
   ]);
 
   const host = spawnRole('host', {
@@ -2128,6 +2223,11 @@ if (
 
     assert.equal(results.wrongCode.ok, false, 'wrong pairing code must fail');
     assert.equal(results.pair.ok, true, `pairing failed: ${results.pair.error}`);
+    assert.equal(
+      results.state.machines[0].antigravity,
+      undefined,
+      'older peers that omit Antigravity health must stay backwards-compatible'
+    );
     assert.equal(results.snapshot.ok, true, `snapshot failed: ${results.snapshot.error}`);
     assert.equal(results.snapshot.snapshot.projects.length, 2);
     const noProject = results.snapshot.snapshot.projects.find((project) => project.id === 'orion:no-project');

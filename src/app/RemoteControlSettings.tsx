@@ -1,8 +1,16 @@
 import React from 'react';
-import { Cast, KeyRound, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Cast, HardDrive, KeyRound, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { RemoteControlSettings as RemoteControlSettingsValue } from '../store';
-import type { RemoteControlState } from '../types';
+import type { RemoteControlState, RemoteMachineEntry } from '../types';
 import type { OrionAccountState } from './appTypes';
+import { formatStorageBytes } from '../antigravity-storage-helpers.js';
+import {
+  evaluateAntigravityVersionLag,
+  formatRemoteAntigravityBackupDetail,
+  formatRemoteAntigravityStorageSummary,
+  isRemoteAntigravityStorageWarning,
+  resolveRemoteAntigravityStorageThresholdBytes,
+} from '../remote-antigravity-health.js';
 import {
   canGenerateRemotePairingCode,
   parseRemotePortDraft,
@@ -18,16 +26,98 @@ export type RemoteControlSettingsProps = {
   setRemoteControlSettings: (updates: Partial<RemoteControlSettingsValue>) => void;
   accountState: OrionAccountState;
   formatCheckedTime: (iso: string) => string;
+  localAntigravityVersion?: string | null;
+  localAntigravityStorageThresholdBytes?: number | null;
 };
 
 const remoteControlErrorMessage = (cause: unknown, fallback: string) =>
   cause instanceof Error && cause.message ? cause.message : fallback;
+
+const RemoteMachineAntigravityHealth = ({
+  machine,
+  localAntigravityVersion,
+  localStorageThresholdBytes,
+  formatCheckedTime,
+}: {
+  machine: RemoteMachineEntry;
+  localAntigravityVersion: string | null;
+  localStorageThresholdBytes: number | null;
+  formatCheckedTime: (iso: string) => string;
+}) => {
+  const health = machine.status === 'connected' ? machine.antigravity : null;
+  if (!health) return null;
+
+  if (!health.installed) {
+    return (
+      <div className="remote-agy-health" title={health.checkedAt ? `Checked ${formatCheckedTime(health.checkedAt)}` : undefined}>
+        <span className="remote-agy-chip muted">Antigravity: Not installed</span>
+      </div>
+    );
+  }
+
+  const versionLag = evaluateAntigravityVersionLag(health.cliVersion, {
+    localVersion: localAntigravityVersion,
+  });
+  const storageSummary = formatRemoteAntigravityStorageSummary(health.storage);
+  const backupDetail = formatRemoteAntigravityBackupDetail(health.storage);
+  const effectiveThresholdBytes = resolveRemoteAntigravityStorageThresholdBytes(
+    health.storage,
+    localStorageThresholdBytes
+  );
+  const storageWarning = isRemoteAntigravityStorageWarning(health.storage, localStorageThresholdBytes);
+  const storageTooltipParts = [
+    storageWarning
+      ? `Antigravity conversation storage exceeds ${formatStorageBytes(effectiveThresholdBytes)} warning threshold`
+      : 'Saved Antigravity conversations on this machine',
+    backupDetail,
+    health.checkedAt ? `Checked ${formatCheckedTime(health.checkedAt)}` : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="remote-agy-health-wrap">
+      <div className="remote-agy-health">
+        <span
+          className={`remote-agy-chip${versionLag.lagging ? ' warning' : ''}`}
+          title={
+            health.checkedAt
+              ? `Antigravity CLI version (checked ${formatCheckedTime(health.checkedAt)})`
+              : 'Antigravity CLI version'
+          }
+        >
+          {health.cliVersion ? `agy v${health.cliVersion}` : 'Antigravity installed'}
+        </span>
+        {health.planTier?.name && (
+          <span className="remote-agy-chip plan" title="Cached Antigravity plan tier on this machine">
+            {health.planTier.name}
+          </span>
+        )}
+        {storageSummary && (
+          <span
+            className={`remote-agy-chip storage${storageWarning ? ' warning' : ''}`}
+            title={storageTooltipParts.join(' · ')}
+          >
+            {storageWarning ? <AlertTriangle size={11} /> : <HardDrive size={11} />}
+            <span>{storageSummary}</span>
+          </span>
+        )}
+      </div>
+      {versionLag.lagging && versionLag.summary && (
+        <div className="remote-agy-lag-nudge" role="note">
+          <AlertTriangle size={12} className="remote-agy-lag-icon" />
+          <span>{versionLag.summary}</span>
+        </div>
+      )}
+    </div>
+  );
+};
 
 const RemoteControlSettings = React.memo(function RemoteControlSettings({
   remoteControlSettings,
   setRemoteControlSettings,
   accountState,
   formatCheckedTime,
+  localAntigravityVersion = null,
+  localAntigravityStorageThresholdBytes = null,
 }: RemoteControlSettingsProps) {
   const [remoteState, setRemoteState] = React.useState<RemoteControlState | null>(null);
   const [pairHost, setPairHost] = React.useState('');
@@ -94,6 +184,8 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
   const settings = remoteControlSettings;
   const host = remoteState?.host;
   const machines = remoteState?.machines ?? [];
+  const effectiveLocalAntigravityVersion =
+    remoteState?.antigravity?.cliVersion ?? localAntigravityVersion ?? null;
   const activePairing = host?.pairing ?? null;
   const overInternet = settings.connectionMode === 'relay';
   const relay = host?.relay;
@@ -503,6 +595,12 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
                           : 'Reached over the internet, or directly when on the same network'}
                     {machine.error ? ` — ${machine.error}` : ''}
                   </div>
+                  <RemoteMachineAntigravityHealth
+                    machine={machine}
+                    localAntigravityVersion={effectiveLocalAntigravityVersion}
+                    localStorageThresholdBytes={localAntigravityStorageThresholdBytes}
+                    formatCheckedTime={formatCheckedTime}
+                  />
                 </div>
                 {/* Paired machines stay connected while remote control is on
                     (their threads are listed in the sidebar); an offline one

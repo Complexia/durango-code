@@ -94,7 +94,11 @@ import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } fr
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from './main/antigravity-child-work.js';
 import { antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
-import { clearCachedAntigravityAcpInfo, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
+import {
+  clearCachedAntigravityAcpInfo,
+  onCachedAntigravityPlanTierChanged,
+  setAntigravityClientVersion,
+} from './main/antigravity-models-probe.js';
 import { readAntigravityOrchestratorConfig, writeAntigravityOrchestratorConfig } from './main/antigravity-settings.js';
 import { getProtectedAntigravitySessionIds } from './antigravity-storage-helpers.js';
 import {
@@ -275,6 +279,7 @@ import {
   getRemoteControlState,
   initRemoteControl,
   migrateRemoteControlUserId,
+  notifyRemoteAntigravityHealthChanged,
   notifyRemoteControlAccountChanged,
   notifyRemoteCommandRendererLost,
   claimRemoteCommand,
@@ -303,6 +308,7 @@ import {
   waitForRemoteControlPersistence,
 } from './main/remote-control.js';
 import { configureMachineTools, remoteThreadSpawner } from './main/machine-tools.js';
+import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { formatThreadForAgent, readThreadForAgent, setThreadReaderRemoteFetch } from './main/thread-reader.js';
 import {
   configureWorkspaceSync,
@@ -1552,6 +1558,8 @@ ipcMain.handle('browser:setVisible', (_event, visible) => getBrowserManagerInsta
 let bundledSkillsReady = Promise.resolve();
 // Remote control initializes after the window opens (see whenReady).
 let remoteControlReady = Promise.resolve();
+let remoteAntigravityHealthCollector = null;
+let unsubscribeAntigravityPlanTier = null;
 
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
@@ -1654,6 +1662,18 @@ app.whenReady().then(async () => {
   // startup reconcile refreshes the account over the network, so the window
   // opens without it; the remote IPC handlers and the account publish below
   // wait for it instead.
+  remoteAntigravityHealthCollector = createAntigravityHealthCollector({
+    getStorageThresholdBytes: async () => {
+      const state = await readPersistedStoreState().catch(() => null);
+      return state?.providerSettings?.antigravity?.options?.antigravityStorageThresholdBytes ?? null;
+    },
+    onUpdate: (snapshot) => notifyRemoteAntigravityHealthChanged(snapshot),
+  });
+  unsubscribeAntigravityPlanTier?.();
+  unsubscribeAntigravityPlanTier = onCachedAntigravityPlanTierChanged(() => {
+    remoteAntigravityHealthCollector?.notifyPlanTierChanged?.();
+  });
+
   remoteControlReady = initRemoteControl({
     readSession: () => readAccountSession(),
     readStoreState: () => readPersistedStoreState(),
@@ -1662,6 +1682,7 @@ app.whenReady().then(async () => {
     // Cached-list entry point (same path as agent:listModels without `force`),
     // so a remote `models` request never triggers a CLI re-probe by itself.
     listAgentModels: () => listAgentModelsWithAvailability(),
+    getAntigravityHealth: (opts) => remoteAntigravityHealthCollector.getCachedSnapshot(opts),
     broadcast: (channel, payload) => sendToAllWindows(channel, payload),
     dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
     // A run a controller follows ended: the renderer saves its threads now
@@ -2115,6 +2136,9 @@ app.on('before-quit', () => {
 app.on('will-quit', (event) => {
   disposeSnapShot();
   shutdownWorkspaceSync();
+  unsubscribeAntigravityPlanTier?.();
+  unsubscribeAntigravityPlanTier = null;
+  remoteAntigravityHealthCollector?.dispose?.();
   shutdownRemoteControl();
   dispatchWorker.stop();
   botReplyWorker.stop();
@@ -2147,6 +2171,9 @@ const settleQuitBarrierForUpdate = async () => {
   // when will-quit sees the already-satisfied updater barrier.
   disposeSnapShot();
   shutdownWorkspaceSync();
+  unsubscribeAntigravityPlanTier?.();
+  unsubscribeAntigravityPlanTier = null;
+  remoteAntigravityHealthCollector?.dispose?.();
   shutdownRemoteControl();
   dispatchWorker.stop();
   botReplyWorker.stop();
@@ -6740,6 +6767,7 @@ ipcMain.handle('providers:getAntigravityInfo', async (_event, input) => {
     invalidateAgentModelsCache();
     getAgentModels({ fresh: true }).catch(() => {});
   }
+  remoteAntigravityHealthCollector?.notifyPlanTierChanged?.();
   return info;
 });
 
@@ -11090,10 +11118,14 @@ invalidateAntigravityStoragePreviews = () => {
 
 ipcMain.handle('antigravity:listConversations', async (_event, input) => {
   try {
-    return await listAntigravityConversations({
+    const result = await listAntigravityConversations({
       limit: input?.limit,
       sort: input?.sort,
     });
+    if (result?.ok === true) {
+      void remoteAntigravityHealthCollector?.seedStorage?.(result);
+    }
+    return result;
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }
@@ -11101,7 +11133,13 @@ ipcMain.handle('antigravity:listConversations', async (_event, input) => {
 
 ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
   try {
-    return await antigravityCleanupController.handleClean(input);
+    const result = await antigravityCleanupController.handleClean(input);
+    if (result?.ok === true && input?.dryRun === false) {
+      remoteAntigravityHealthCollector?.invalidateStorage?.({
+        triggerRefresh: Boolean(getRemoteControlState()?.host?.enabled),
+      });
+    }
+    return result;
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }
@@ -11109,7 +11147,16 @@ ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
 
 ipcMain.handle('antigravity:compactConversations', async (_event, input) => {
   try {
-    return await antigravityCompactController.handleCompact(input);
+    const result = await antigravityCompactController.handleCompact(input);
+    if (
+      input?.dryRun === false &&
+      (result?.ok === true || (typeof result?.compactedCount === 'number' && result.compactedCount > 0))
+    ) {
+      remoteAntigravityHealthCollector?.invalidateStorage?.({
+        triggerRefresh: Boolean(getRemoteControlState()?.host?.enabled),
+      });
+    }
+    return result;
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }

@@ -12622,6 +12622,11 @@ const App: React.FC = () => {
           <MachinePicker
             localName={localMachineName}
             machines={remoteMachines}
+            localAntigravityVersion={
+              remoteControlState?.antigravity?.cliVersion ??
+              providerStatusById.get('antigravity')?.currentVersion ??
+              null
+            }
             value={selectedThread.remote ?? null}
             locked={
               selectedThread.summary.messageCount > 0 ||

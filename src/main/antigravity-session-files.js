@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatStorageBytes } from '../antigravity-storage-helpers.js';
 import { execFileAsync, resolveCommandPath } from './shell-env.js';
+import { compareSemver, extractSemverVersion } from '../remote-antigravity-health.js';
 
 // Antigravity on-disk session file inspection & cleanup.
 // Verifies workspace ownership via `<sessionId>.meta` or the protobuf
@@ -46,6 +47,8 @@ export const isAntigravityVersionAtLeast = (
   version,
   minimumVersion = ANTIGRAVITY_CONVERSATIONS_MIN_VERSION
 ) => {
+  const semverCmp = compareSemver(version, minimumVersion);
+  if (semverCmp !== null) return semverCmp >= 0;
   const found = versionParts(version);
   if (found.length === 0) return false;
   const minimum = versionParts(minimumVersion);
@@ -831,6 +834,7 @@ export const getAntigravityCliVersion = async ({
   command = null,
   timeoutMs = 5_000,
   bypassCache = false,
+  signal = undefined,
 } = {}) => {
   const isDefaultRunner = execFile === execFileAsync && !command;
   if (
@@ -845,6 +849,9 @@ export const getAntigravityCliVersion = async ({
       version: cachedAgyVersion.version,
     };
   }
+  if (signal?.aborted) {
+    return { installed: false, command: null, version: null };
+  }
   const agyBin = await resolveAgyBin(command);
   if (!agyBin) {
     const result = { installed: false, command: null, version: null };
@@ -853,13 +860,17 @@ export const getAntigravityCliVersion = async ({
     }
     return result;
   }
+  if (signal?.aborted) {
+    return { installed: false, command: agyBin, version: null };
+  }
   try {
     const { stdout } = await execFile(agyBin, ['--version'], {
       timeout: timeoutMs,
       env: cliEnv(),
       maxBuffer: 1024 * 1024,
+      ...(signal ? { signal } : {}),
     });
-    const version = String(stdout ?? '').trim().match(/\d+\.\d+\.\d+/)?.[0] ?? null;
+    const version = extractSemverVersion(String(stdout ?? ''));
     const result = { installed: true, command: agyBin, version };
     if (isDefaultRunner) {
       cachedAgyVersion = { ...result, expiresAt: Date.now() + AGY_VERSION_CACHE_TTL_MS };
@@ -876,6 +887,7 @@ export const listAntigravityConversations = async ({
   timeoutMs = DEFAULT_CLI_TIMEOUT_MS,
   execFile = execFileAsync,
   command = null,
+  signal = undefined,
 } = {}) => {
   let args;
   try {
@@ -889,7 +901,7 @@ export const listAntigravityConversations = async ({
     };
   }
 
-  const cli = await getAntigravityCliVersion({ execFile, command });
+  const cli = await getAntigravityCliVersion({ execFile, command, signal });
   if (!cli.installed || !cli.command) {
     return {
       ok: false,
@@ -914,6 +926,7 @@ export const listAntigravityConversations = async ({
       timeout: timeoutMs,
       env: cliEnv(),
       maxBuffer: 8 * 1024 * 1024,
+      ...(signal ? { signal } : {}),
     });
     const parsed = parseConversationsListOutput(stdout);
     return {

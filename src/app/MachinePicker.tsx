@@ -2,6 +2,11 @@ import React from 'react';
 import { Check, ChevronDown, Monitor, MonitorSmartphone, Settings } from 'lucide-react';
 import type { ThreadRemote } from '../store';
 import type { RemoteMachineEntry } from '../types';
+import {
+  evaluateAntigravityVersionLag,
+  formatRemoteAntigravityBackupDetail,
+  formatRemoteAntigravityStorageSummary,
+} from '../remote-antigravity-health.js';
 
 // Above the prompt box, left of the branch picker: which machine the thread's
 // agents run on. This machine, or any machine paired under Remote control.
@@ -15,9 +20,32 @@ const statusLabel: Record<RemoteMachineEntry['status'], string> = {
   error: 'Unreachable',
 };
 
+const machineTooltip = (
+  machine: RemoteMachineEntry,
+  localAntigravityVersion: string | null
+): string | undefined => {
+  if (machine.error) return machine.error;
+  const health = machine.status === 'connected' ? machine.antigravity : null;
+  if (!health) return undefined;
+  if (!health.installed) return 'Antigravity: Not installed';
+  const parts: string[] = [health.cliVersion ? `Antigravity v${health.cliVersion}` : 'Antigravity installed'];
+  if (health.planTier?.name) parts.push(health.planTier.name);
+  const storage = formatRemoteAntigravityStorageSummary(health.storage);
+  if (storage) parts.push(storage);
+  const backupDetail = formatRemoteAntigravityBackupDetail(health.storage);
+  if (backupDetail) parts.push(backupDetail);
+  const lag = evaluateAntigravityVersionLag(health.cliVersion, {
+    localVersion: localAntigravityVersion,
+  });
+  if (lag.lagging) parts.push(`Update recommended (v${lag.recommendedVersion}+)`);
+  return parts.join(' · ');
+};
+
 type Props = {
   localName: string;
   machines: RemoteMachineEntry[];
+  /** Local machine's `agy` CLI version, used as version-lag baseline parity with Settings. */
+  localAntigravityVersion?: string | null;
   /** The thread's machine; null = this machine. */
   value: ThreadRemote | null;
   /** The thread has started: the machine can no longer change. */
@@ -26,7 +54,15 @@ type Props = {
   onManage: () => void;
 };
 
-const MachinePicker = React.memo(function MachinePicker({ localName, machines, value, locked, onChange, onManage }: Props) {
+const MachinePicker = React.memo(function MachinePicker({
+  localName,
+  machines,
+  localAntigravityVersion = null,
+  value,
+  locked,
+  onChange,
+  onManage,
+}: Props) {
   const [open, setOpen] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement>(null);
 
@@ -96,7 +132,7 @@ const MachinePicker = React.memo(function MachinePicker({ localName, machines, v
                 type="button"
                 role="menuitem"
                 className={`branch-picker-item ${selected ? 'selected' : ''}`}
-                title={machine.error ?? undefined}
+                title={machineTooltip(machine, localAntigravityVersion)}
                 onClick={() => {
                   setOpen(false);
                   onChange(machine);

@@ -920,6 +920,29 @@ export type RemoteDeviceEntry = {
   connected: boolean;
 };
 
+/** Cached Antigravity plan tier advertised over Remote Control (sanitized). */
+export type RemoteAntigravityPlanTier = {
+  name: string;
+};
+
+/** Cached Antigravity conversation disk usage advertised over Remote Control. */
+export type RemoteAntigravityStorageHealth = {
+  totalBytes: number;
+  conversationCount: number;
+  backupBytes: number | null;
+  thresholdBytes: number | null;
+  status: 'ok' | 'warning' | 'unavailable';
+};
+
+/** Bounded, sanitized Antigravity health snapshot reported by a remote machine. */
+export type RemoteAntigravityHealth = {
+  installed: boolean;
+  cliVersion: string | null;
+  planTier: RemoteAntigravityPlanTier | null;
+  storage: RemoteAntigravityStorageHealth | null;
+  checkedAt: string | null;
+};
+
 /** A paired host this machine can control. */
 export type RemoteMachineEntry = {
   id: string;
@@ -934,6 +957,8 @@ export type RemoteMachineEntry = {
   /** How the live session reaches it: the typed address, its local network, or the relay. */
   route?: 'direct' | 'lan' | 'relay' | null;
   error: string | null;
+  /** Cached Antigravity CLI health/storage reported by newer connected hosts. */
+  antigravity?: RemoteAntigravityHealth | null;
 };
 
 /** A file on its way to another machine (remote:uploadProgress). */
@@ -961,6 +986,8 @@ export type RemoteControlState = {
   machineName?: string;
   authenticated?: boolean;
   connectionMode?: 'direct' | 'relay';
+  /** Cached Antigravity health snapshot for this local machine (version-lag baseline). */
+  antigravity?: RemoteAntigravityHealth | null;
   host?: {
     enabled: boolean;
     listening: boolean;

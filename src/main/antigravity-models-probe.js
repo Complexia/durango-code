@@ -258,6 +258,24 @@ export const getCachedAntigravityAcpInfo = () => ({
   probedAuth: cachedAntigravityAcpInfo.probedAuth,
 });
 
+const planTierListeners = new Set();
+
+export const onCachedAntigravityPlanTierChanged = (listener) => {
+  if (typeof listener !== 'function') return () => {};
+  planTierListeners.add(listener);
+  return () => {
+    planTierListeners.delete(listener);
+  };
+};
+
+const emitPlanTierChanged = (tier) => {
+  for (const listener of planTierListeners) {
+    try {
+      listener(tier ? { ...tier } : null);
+    } catch {}
+  }
+};
+
 export const setCachedAntigravityPlanTier = (tier, { expectedGeneration } = {}) => {
   if (expectedGeneration !== undefined && expectedGeneration !== antigravityAuthGeneration) {
     return false;
@@ -276,6 +294,9 @@ export const setCachedAntigravityPlanTier = (tier, { expectedGeneration } = {}) 
     planTier: normalized,
     updatedAt: Date.now(),
   };
+  if (changed) {
+    emitPlanTierChanged(normalized);
+  }
   return changed;
 };
 
@@ -309,6 +330,7 @@ export const setCachedAntigravityAuthInfo = ({ authMethods, supportsLogout } = {
 };
 
 export const clearCachedAntigravityAcpInfo = ({ keepAuthCapabilities = false } = {}) => {
+  const hadTier = cachedAntigravityAcpInfo.planTier !== null;
   antigravityAuthGeneration += 1;
   cachedAntigravityAcpInfo = {
     planTier: null,
@@ -317,6 +339,9 @@ export const clearCachedAntigravityAcpInfo = ({ keepAuthCapabilities = false } =
     updatedAt: 0,
     probedAuth: keepAuthCapabilities ? cachedAntigravityAcpInfo.probedAuth : false,
   };
+  if (hadTier) {
+    emitPlanTierChanged(null);
+  }
 };
 
 /**

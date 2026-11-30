@@ -132,7 +132,26 @@ assert.equal(parsedList.conversations[1].sizeBytes, Math.round(992 * 1024));
 const emptyList = parseConversationsListOutput('No saved conversations.\n');
 assert.equal(emptyList.totalCount, 0);
 assert.equal(emptyList.totalBytes, 0);
+assert.equal(emptyList.backupCount, 0);
+assert.equal(emptyList.backupBytes, 0);
+assert.equal(emptyList.combinedBytes, 0);
 assert.deepEqual(emptyList.conversations, []);
+
+// agy 1.5.20 pre-compact backup summary (normal list + empty-with-backups)
+const sampleList1520 = `${sampleListStdout}180 pre-compact backup(s) use 1.07 GB in /home/example/.gemini/antigravity-cli/conversations_precompact.\n`;
+const parsedList1520 = parseConversationsListOutput(sampleList1520);
+assert.equal(parsedList1520.totalCount, 12);
+assert.equal(parsedList1520.backupCount, 180);
+assert.equal(parsedList1520.backupBytes, Math.round(1.07 * 1024 ** 3));
+
+const emptyWithBackups = parseConversationsListOutput(
+  'No saved conversations found.\n5 pre-compact backup(s) use 42.5 MB in /home/example/.gemini/antigravity-cli/conversations_precompact.\n'
+);
+assert.equal(emptyWithBackups.totalCount, 0);
+assert.equal(emptyWithBackups.totalBytes, 0);
+assert.equal(emptyWithBackups.backupCount, 5);
+assert.equal(emptyWithBackups.backupBytes, Math.round(42.5 * 1024 * 1024));
+
 assert.throws(
   () => parseConversationsListOutput('unexpected banner output\n'),
   /Unrecognized output/,
