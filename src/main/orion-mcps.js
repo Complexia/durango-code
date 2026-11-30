@@ -286,6 +286,9 @@ class OrionOAuthProvider {
     this.expectedState = null;
     this.verifier = null;
     this.grantTypes = ['authorization_code', 'refresh_token'];
+    this.transactionDiscovery = null;
+    this.lastClientInformation = null;
+    this.appendedOfflineAccess = false;
   }
 
   get redirectUrl() {
@@ -331,10 +334,12 @@ class OrionOAuthProvider {
     // registered with; a new sign-in listens on a fresh port and registers
     // again. Refreshes do not send a redirect_uri, so any client works there.
     if (this.interactive && oauth.clientRedirectUrl !== String(this.redirectUrl)) return undefined;
+    this.lastClientInformation = oauth.client;
     return oauth.client;
   }
 
   async saveClientInformation(client) {
+    this.lastClientInformation = client;
     await this.saveOAuth((oauth) => ({
       ...oauth,
       client,
@@ -343,11 +348,15 @@ class OrionOAuthProvider {
   }
 
   async discoveryState() {
-    // A reconnect has a fresh WWW-Authenticate challenge; rediscover there.
-    return this.interactive ? undefined : (await this.stored()).discovery;
+    // Interactive sign-ins start fresh (ignoring any prior persisted discovery)
+    // but reuse the single validated discovery result captured for this
+    // transaction across scope selection, authorization redirect, and token exchange.
+    if (this.interactive) return this.transactionDiscovery ?? undefined;
+    return (await this.stored()).discovery;
   }
 
   async saveDiscoveryState(discovery) {
+    if (this.interactive) this.transactionDiscovery = discovery;
     await this.saveOAuth((oauth) => ({ ...oauth, discovery }));
   }
 
@@ -372,7 +381,17 @@ class OrionOAuthProvider {
   async redirectToAuthorization(authorizationUrl) {
     this.signal?.throwIfAborted();
     this.needsAuthorization = true;
-    const safeUrl = externalWebUrl(authorizationUrl);
+    if (!externalWebUrl(authorizationUrl)) {
+      throw new Error('OAuth authorization URL must use http or https.');
+    }
+    const normalizedUrl = this.interactive
+      ? normalizeMcpAuthorizationUrl(authorizationUrl, {
+          authorizationEndpoint: this.transactionDiscovery?.authorizationServerMetadata?.authorization_endpoint,
+          registeredScope: this.lastClientInformation?.scope,
+          appendedOfflineAccess: this.appendedOfflineAccess,
+        })
+      : authorizationUrl;
+    const safeUrl = externalWebUrl(normalizedUrl);
     if (!safeUrl) {
       throw new Error('OAuth authorization URL must use http or https.');
     }
@@ -404,6 +423,8 @@ class OrionOAuthProvider {
       if (scope === 'discovery') delete next.discovery;
       return next;
     });
+    if (scope === 'all' || scope === 'client') this.lastClientInformation = null;
+    if (scope === 'all' || scope === 'discovery') this.transactionDiscovery = null;
     if (scope === 'all' || scope === 'verifier') this.verifier = null;
   }
 }
@@ -538,12 +559,19 @@ export const cancelOrionMcpSignIn = (id, operationId) => {
 };
 
 const OFFLINE_ACCESS_SCOPE = 'offline_access';
+// RFC 6749 §3.3 scope-token: 1*( %x21 / %x23-5B / %x5D-7E )
+const SCOPE_TOKEN_PATTERN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+// RFC 8414 §2 default when a published AS metadata document omits grant_types_supported.
+const RFC8414_DEFAULT_GRANT_TYPES = ['authorization_code', 'implicit'];
+
+const isValidScopeToken = (value) =>
+  typeof value === 'string' && SCOPE_TOKEN_PATTERN.test(value);
 
 const parseScopeString = (value) =>
-  typeof value === 'string' ? value.trim().split(/\s+/).filter(Boolean) : [];
+  typeof value === 'string' ? value.split(' ').filter(isValidScopeToken) : [];
 
 const parseScopeArray = (value) =>
-  Array.isArray(value) ? value.flatMap((entry) => parseScopeString(entry)) : [];
+  Array.isArray(value) ? value.filter(isValidScopeToken) : [];
 
 const dedupeScopes = (tokens) => {
   const seen = new Set();
@@ -558,20 +586,29 @@ const dedupeScopes = (tokens) => {
 };
 
 const supportsScope = (metadata, targetScope) =>
-  Array.isArray(metadata?.scopes_supported) &&
-  metadata.scopes_supported.some((entry) => typeof entry === 'string' && entry.trim() === targetScope);
+  parseScopeArray(metadata?.scopes_supported).includes(targetScope);
 
 /**
- * Resolve the OAuth scope to request during interactive MCP sign-in.
+ * Resolve the OAuth grant types to advertise in Dynamic Client Registration
+ * and use for refresh-token eligibility checks.
  *
- * Follows MCP SEP-835 precedence (WWW-Authenticate challenge scope ->
- * Protected Resource Metadata `scopes_supported` -> client fallback scope),
- * deduplicates whitespace-separated tokens while preserving order, and appends
- * `offline_access` whenever either authorization server or protected resource
- * metadata advertises it (and `refresh_token` is not excluded by
- * `grant_types_supported`) so providers issue refresh tokens.
+ * Per RFC 8414 §2, a published AS metadata document that omits
+ * `grant_types_supported` defaults to `["authorization_code", "implicit"]`
+ * (no `refresh_token`). When no AS metadata document was discovered, keep
+ * `refresh_token` for legacy compatibility.
  */
-export const resolveMcpOAuthScope = ({
+export const resolveOAuthGrantTypes = (authorizationServerMetadata) => {
+  const supported = isPlainRecord(authorizationServerMetadata)
+    ? Array.isArray(authorizationServerMetadata.grant_types_supported)
+      ? authorizationServerMetadata.grant_types_supported.filter((grant) => typeof grant === 'string')
+      : RFC8414_DEFAULT_GRANT_TYPES
+    : ['authorization_code', 'refresh_token'];
+  return supported.includes('refresh_token')
+    ? ['authorization_code', 'refresh_token']
+    : ['authorization_code'];
+};
+
+const resolveMcpOAuthScopeDetails = ({
   scope,
   authorizationServerMetadata,
   resourceMetadata,
@@ -591,18 +628,100 @@ export const resolveMcpOAuthScope = ({
         : fallbackTokens;
 
   const tokens = dedupeScopes(baseTokens);
+  // Preserve scope omission when neither the challenge, PRM, nor client
+  // fallback supplies a base scope; sending `scope=offline_access` alone can
+  // suppress a server's default resource scopes (RFC 6749 §3.3 / SEP-835).
+  if (tokens.length === 0) return { scope: undefined, appendedOfflineAccess: false };
 
-  const grantTypes = authorizationServerMetadata?.grant_types_supported;
-  const refreshGrantSupported = !Array.isArray(grantTypes) || grantTypes.includes('refresh_token');
+  const refreshGrantSupported = resolveOAuthGrantTypes(authorizationServerMetadata).includes('refresh_token');
   const advertisesOfflineAccess =
     supportsScope(authorizationServerMetadata, OFFLINE_ACCESS_SCOPE) ||
     supportsScope(prm, OFFLINE_ACCESS_SCOPE);
 
+  let appendedOfflineAccess = false;
   if (refreshGrantSupported && advertisesOfflineAccess && !tokens.includes(OFFLINE_ACCESS_SCOPE)) {
     tokens.push(OFFLINE_ACCESS_SCOPE);
+    appendedOfflineAccess = true;
   }
 
-  return tokens.length > 0 ? tokens.join(' ') : undefined;
+  return { scope: tokens.join(' '), appendedOfflineAccess };
+};
+
+/**
+ * Resolve the OAuth scope to request during interactive MCP sign-in.
+ *
+ * Follows MCP SEP-835 precedence (WWW-Authenticate challenge scope ->
+ * Protected Resource Metadata `scopes_supported` -> client fallback scope),
+ * validates RFC 6749 §3.3 scope tokens while deduplicating in order, preserves
+ * omission when no base scope is supplied, and appends `offline_access`
+ * whenever either authorization server or protected resource metadata
+ * advertises it and `refresh_token` is supported.
+ */
+export const resolveMcpOAuthScope = (options) => resolveMcpOAuthScopeDetails(options).scope;
+
+const parsePromptValues = (values) =>
+  dedupeScopes(values.flatMap((value) => (typeof value === 'string' ? value.split(' ').filter(Boolean) : [])));
+
+/**
+ * Normalize the SDK-generated OAuth authorization URL before opening it:
+ * - Drop an optionally appended `offline_access` token if Dynamic Client
+ *   Registration returned an explicit `scope` list omitting `offline_access`.
+ * - Remove SDK-appended `prompt=consent` when the final scope does not contain
+ *   the exact `offline_access` token (e.g. DCR dropped it, or the SDK matched
+ *   a substring like `my_offline_access`).
+ * - Merge duplicate `prompt` query parameters into a single deduplicated
+ *   space-delimited value per OIDC Core §3.1.2.1.
+ */
+export const normalizeMcpAuthorizationUrl = (
+  authorizationUrl,
+  { authorizationEndpoint, registeredScope, appendedOfflineAccess = false } = {}
+) => {
+  const url = new URL(String(authorizationUrl));
+  const rawScope = url.searchParams.get('scope') ?? '';
+  const sdkAppendedConsent = rawScope.includes(OFFLINE_ACCESS_SCOPE);
+  let scopeTokens = parseScopeString(rawScope);
+
+  if (appendedOfflineAccess) {
+    const registeredTokens = parseScopeString(registeredScope);
+    if (registeredTokens.length > 0 && !registeredTokens.includes(OFFLINE_ACCESS_SCOPE)) {
+      scopeTokens = scopeTokens.filter((token) => token !== OFFLINE_ACCESS_SCOPE);
+      if (scopeTokens.length > 0) url.searchParams.set('scope', scopeTokens.join(' '));
+      else url.searchParams.delete('scope');
+    }
+  }
+
+  let basePromptCount = 0;
+  if (authorizationEndpoint) {
+    try {
+      basePromptCount = new URL(String(authorizationEndpoint)).searchParams.getAll('prompt').length;
+    } catch {
+      basePromptCount = 0;
+    }
+  }
+
+  const promptValues = url.searchParams.getAll('prompt');
+  const hasExactOfflineAccess = scopeTokens.includes(OFFLINE_ACCESS_SCOPE);
+  let promptChanged = false;
+
+  if (
+    sdkAppendedConsent &&
+    !hasExactOfflineAccess &&
+    promptValues.length > basePromptCount &&
+    promptValues.at(-1) === 'consent'
+  ) {
+    promptValues.pop();
+    promptChanged = true;
+  }
+
+  if (promptChanged || promptValues.length > 1) {
+    const mergedPrompts = parsePromptValues(promptValues);
+    url.searchParams.delete('prompt');
+    if (mergedPrompts.length > 0) {
+      url.searchParams.set('prompt', mergedPrompts.join(' '));
+    }
+  }
+
+  return url;
 };
 
 const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal } = {}) => {
@@ -638,22 +757,28 @@ const runInteractiveOAuth = async (server, { resourceMetadataUrl, scope, signal 
     // Stored tokens that still refresh are enough; only a REDIRECT needs the browser.
     let first;
     try {
-      // Register only for grants the server offers: strict registration
-      // endpoints reject metadata asking for refresh_token when it has none.
+      // Discover once and reuse the validated metadata across grant/scope
+      // selection, DCR, authorization redirect, and token exchange.
       const discovered = await discoverOAuthServerInfo(server.url, {
         fetchFn,
         ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
       });
-      const supported = discovered.authorizationServerMetadata?.grant_types_supported;
-      if (Array.isArray(supported) && !supported.includes('refresh_token')) {
-        provider.grantTypes = ['authorization_code'];
-      }
-      const resolvedScope = resolveMcpOAuthScope({
+      await provider.saveDiscoveryState({
+        authorizationServerUrl: String(discovered.authorizationServerUrl),
+        resourceMetadataUrl: resourceMetadataUrl?.toString(),
+        resourceMetadata: discovered.resourceMetadata,
+        authorizationServerMetadata: discovered.authorizationServerMetadata,
+      });
+      // Register only for grants the server offers (honoring RFC 8414 §2
+      // defaults when grant_types_supported is omitted).
+      provider.grantTypes = resolveOAuthGrantTypes(discovered.authorizationServerMetadata);
+      const { scope: resolvedScope, appendedOfflineAccess } = resolveMcpOAuthScopeDetails({
         scope,
         authorizationServerMetadata: discovered.authorizationServerMetadata,
         resourceMetadata: discovered.resourceMetadata,
         fallbackScope: provider.clientMetadata.scope,
       });
+      provider.appendedOfflineAccess = appendedOfflineAccess;
       if (resolvedScope) options.scope = resolvedScope;
       first = await auth(provider, options);
       signal?.throwIfAborted();

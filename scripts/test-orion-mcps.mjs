@@ -29,8 +29,10 @@ const { buildMcpMentionsContext, mergeMcpAttachments, parseMcpMentions, splitCom
 
 // --- A local MCP server with an optional fake OAuth authorization server ------
 
-const counters = { register: 0, token: 0, refresh: 0 };
+const counters = { register: 0, token: 0, refresh: 0, prmDiscovery: 0, asDiscovery: 0 };
 const validTokens = new Set();
+const tokenScopes = new Map();
+const DEFAULT_AS_GRANT_TYPES = ['authorization_code', 'refresh_token'];
 let origin = '';
 let holdMcpRequest = null;
 let holdRefreshRequest = null;
@@ -39,9 +41,12 @@ let rotateRefreshTokens = false;
 let acceptedRefreshToken = 'refresh-1';
 let customAuthorizationEndpoint = null;
 let customAsScopesSupported = undefined;
-let customAsGrantTypesSupported = undefined;
+let customAsGrantTypesSupported = DEFAULT_AS_GRANT_TYPES;
 let customResourceScopesSupported = undefined;
 let customWwwAuthenticateScope = null;
+let customDcrApprovedScope = undefined;
+let requiredResourceScope = 'mcp:read';
+let customAsDiscoveryHandler = null;
 let requireOfflineAccessForRefreshToken = false;
 let lastAuthorizeUrl = null;
 let lastRegisteredMetadata = null;
@@ -88,6 +93,7 @@ const httpServer = http.createServer(async (req, res) => {
   // Discovery is available only at the advertised URL, with a separate issuer
   // path and token endpoint. Guessing from the MCP URL cannot refresh tokens.
   if (url.pathname === '/custom-resource-metadata') {
+    counters.prmDiscovery += 1;
     return json(res, 200, {
       resource: `${origin}/secure/mcp`,
       authorization_servers: [`${origin}/oauth-issuer`],
@@ -98,13 +104,17 @@ const httpServer = http.createServer(async (req, res) => {
     return json(res, 200, { resource: `${origin}/tenant/mcp`, authorization_servers: [`${origin}/oauth-issuer`] });
   }
   if (url.pathname === '/.well-known/oauth-authorization-server/oauth-issuer') {
+    counters.asDiscovery += 1;
+    if (customAsDiscoveryHandler) {
+      return customAsDiscoveryHandler(req, res, counters.asDiscovery);
+    }
     return json(res, 200, {
       issuer: `${origin}/oauth-issuer`,
       authorization_endpoint: customAuthorizationEndpoint ?? `${origin}/authorize`,
       token_endpoint: `${origin}/oauth-token`,
       registration_endpoint: `${origin}/register`,
       response_types_supported: ['code'],
-      grant_types_supported: customAsGrantTypesSupported ?? ['authorization_code', 'refresh_token'],
+      ...(customAsGrantTypesSupported !== undefined ? { grant_types_supported: customAsGrantTypesSupported } : {}),
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
       ...(customAsScopesSupported !== undefined ? { scopes_supported: customAsScopesSupported } : {}),
@@ -117,17 +127,30 @@ const httpServer = http.createServer(async (req, res) => {
     assert.equal(metadata.client_name, 'Durango Code');
     assert.equal(metadata.client_uri, 'https://durango.sh');
     assert.match(metadata.redirect_uris[0], /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
-    return json(res, 201, { ...metadata, client_id: `client-${counters.register}` });
+    const responseMetadata =
+      customDcrApprovedScope !== undefined ? { ...metadata, scope: customDcrApprovedScope } : metadata;
+    return json(res, 201, { ...responseMetadata, client_id: `client-${counters.register}` });
   }
   if (url.pathname === '/authorize') {
     lastAuthorizeUrl = new URL(url.toString());
     assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
     const redirect = new URL(url.searchParams.get('redirect_uri'));
+    const requestedScopes = String(url.searchParams.get('scope') ?? '').split(' ').filter(Boolean);
+    const approvedScopes =
+      customDcrApprovedScope !== undefined
+        ? new Set(customDcrApprovedScope.split(' ').filter(Boolean))
+        : null;
+    const unapprovedScope = approvedScopes
+      ? requestedScopes.find((scopeToken) => !approvedScopes.has(scopeToken))
+      : undefined;
     if (authorizeError !== null || authorizeErrorDescription !== null) {
       redirect.searchParams.set('error', authorizeError ?? 'access_denied');
       if (authorizeErrorDescription !== null) {
         redirect.searchParams.set('error_description', authorizeErrorDescription);
       }
+    } else if (unapprovedScope) {
+      redirect.searchParams.set('error', 'invalid_scope');
+      redirect.searchParams.set('error_description', `Scope not registered for client: ${unapprovedScope}`);
     } else {
       redirect.searchParams.set('code', 'auth-code');
     }
@@ -145,6 +168,7 @@ const httpServer = http.createServer(async (req, res) => {
       if (rotateRefreshTokens) acceptedRefreshToken = `rotated-${counters.refresh}`;
       if (holdRefreshRequest) await holdRefreshRequest();
       validTokens.add('token-refreshed');
+      tokenScopes.set('token-refreshed', new Set(tokenScopes.get('token-1') ?? ['mcp:read']));
       return json(res, 200, {
         access_token: 'token-refreshed', token_type: 'Bearer', expires_in: 3600,
         ...(rotateRefreshTokens ? { refresh_token: acceptedRefreshToken } : {}),
@@ -154,9 +178,14 @@ const httpServer = http.createServer(async (req, res) => {
     counters.token += 1;
     assert.equal(params.get('code'), 'auth-code');
     assert.ok(params.get('code_verifier'));
+    const rawRequestedScope = lastAuthorizeUrl?.searchParams.get('scope');
+    const requestedScopes = rawRequestedScope ? rawRequestedScope.split(' ').filter(Boolean) : [];
+    // Per RFC 6749 §3.3, omitting `scope` grants the server's default resource
+    // scope (`mcp:read`); explicitly sending `scope` grants only what was asked.
+    const grantedScopes = requestedScopes.length > 0 ? requestedScopes : ['mcp:read'];
     validTokens.add('token-1');
+    tokenScopes.set('token-1', new Set(grantedScopes));
     acceptedRefreshToken = 'refresh-1';
-    const requestedScopes = String(lastAuthorizeUrl?.searchParams.get('scope') ?? '').split(/\s+/).filter(Boolean);
     const issueRefreshToken = !requireOfflineAccessForRefreshToken || requestedScopes.includes('offline_access');
     return json(res, 200, {
       access_token: 'token-1',
@@ -179,6 +208,12 @@ const httpServer = http.createServer(async (req, res) => {
         ];
         res.writeHead(401, {
           'WWW-Authenticate': `Bearer ${challengeParts.join(', ')}`,
+        });
+        return res.end();
+      }
+      if (!tenant && requiredResourceScope && !tokenScopes.get(token)?.has(requiredResourceScope)) {
+        res.writeHead(403, {
+          'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${requiredResourceScope}"`,
         });
         return res.end();
       }
@@ -1438,31 +1473,70 @@ await server.connect(new StdioServerTransport());
     authorizeError = null;
   }
 
-  // --- OAuth offline_access scope resolution ------------------------------------
+  // --- OAuth offline_access scope resolution, grants, discovery reuse & URL normalization ---
+  // Unit tests for resolveOAuthGrantTypes (RFC 8414 §2 defaults).
+  assert.deepEqual(
+    orionMcps.resolveOAuthGrantTypes(undefined),
+    ['authorization_code', 'refresh_token'],
+    'absent AS metadata retains refresh_token for legacy compatibility'
+  );
+  assert.deepEqual(
+    orionMcps.resolveOAuthGrantTypes({}),
+    ['authorization_code'],
+    'published AS metadata omitting grant_types_supported defaults to authorization_code/implicit (no refresh_token)'
+  );
+  assert.deepEqual(
+    orionMcps.resolveOAuthGrantTypes({ grant_types_supported: ['authorization_code'] }),
+    ['authorization_code'],
+    'explicit authorization_code-only AS omits refresh_token'
+  );
+  assert.deepEqual(
+    orionMcps.resolveOAuthGrantTypes({ grant_types_supported: ['authorization_code', 'refresh_token'] }),
+    ['authorization_code', 'refresh_token'],
+    'explicit refresh_token grant_types_supported enables refresh_token'
+  );
+  assert.deepEqual(
+    orionMcps.resolveOAuthGrantTypes({ grant_types_supported: 'refresh_token' }),
+    ['authorization_code'],
+    'non-array grant_types_supported falls back to RFC 8414 default without refresh_token'
+  );
+
   // Unit tests for resolveMcpOAuthScope covering AS metadata, PRM metadata,
-  // WWW-Authenticate precedence, deduplication, case sensitivity, grant_types, and malformed inputs.
+  // WWW-Authenticate precedence, RFC 6749 §3.3 token validation, deduplication,
+  // case sensitivity, RFC 8414 grant_types defaults, and malformed inputs.
+  const refreshCapableAs = (scopes_supported) => ({
+    scopes_supported,
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+  });
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: 'mcp:read mcp:write',
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'mcp:write', 'offline_access']),
     }),
     'mcp:read mcp:write offline_access',
     'AS scopes_supported advertising offline_access preserves WWW-Authenticate scope and appends offline_access'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'offline_access']),
     }),
-    'offline_access',
-    'AS scopes_supported advertising offline_access without WWW-Authenticate scope requests offline_access'
+    undefined,
+    'AS-only offline_access with no base scope preserves omission so default resource scopes are not suppressed'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['offline_access']),
+    }),
+    undefined,
+    'AS-only scopes_supported: [offline_access] without challenge/PRM/fallback preserves omission'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'offline_access']),
       resourceMetadata: { scopes_supported: ['mcp:read', 'mcp:tools'] },
     }),
     'mcp:read mcp:tools offline_access',
-    'AS offline_access preserves PRM default scopes when WWW-Authenticate scope is absent'
+    'AS offline_access appends to PRM base scopes when WWW-Authenticate scope is absent'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
@@ -1490,7 +1564,7 @@ await server.connect(new StdioServerTransport());
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: 'mcp:read',
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'mcp:write']),
       resourceMetadata: { scopes_supported: ['mcp:read'] },
     }),
     'mcp:read',
@@ -1498,7 +1572,7 @@ await server.connect(new StdioServerTransport());
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'mcp:write']),
     }),
     undefined,
     'no WWW-Authenticate scope, no PRM scopes, and no advertised offline_access leaves scope undefined'
@@ -1512,16 +1586,16 @@ await server.connect(new StdioServerTransport());
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
-      scope: '  mcp:read\toffline_access   mcp:write  mcp:read  offline_access ',
-      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'mcp:write', 'offline_access'] },
+      scope: '  mcp:read   offline_access   mcp:write  mcp:read  offline_access ',
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'mcp:write', 'offline_access']),
     }),
     'mcp:read offline_access mcp:write',
-    'deduplicates whitespace-separated scope tokens and preserves token order'
+    'deduplicates space-delimited scope tokens and preserves token order'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: 'Offline_Access mcp:read',
-      authorizationServerMetadata: { scopes_supported: ['Offline_Access', 'mcp:read', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['Offline_Access', 'mcp:read', 'offline_access']),
     }),
     'Offline_Access mcp:read offline_access',
     'OAuth scope tokens are treated case-sensitively'
@@ -1529,7 +1603,7 @@ await server.connect(new StdioServerTransport());
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: 'mcp:read',
-      authorizationServerMetadata: { scopes_supported: ['OFFLINE_ACCESS', 'my_offline_access', 'offline_access_v2'] },
+      authorizationServerMetadata: refreshCapableAs(['OFFLINE_ACCESS', 'my_offline_access', 'offline_access_v2']),
     }),
     'mcp:read',
     'non-exact or differently cased offline_access entries do not match'
@@ -1537,10 +1611,19 @@ await server.connect(new StdioServerTransport());
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: '   \t  ',
-      authorizationServerMetadata: { scopes_supported: ['offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['offline_access']),
     }),
-    'offline_access',
-    'whitespace-only WWW-Authenticate scope is treated as empty'
+    undefined,
+    'whitespace-only WWW-Authenticate scope with no PRM/fallback preserves omission'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: '   \t  ',
+      resourceMetadata: { scopes_supported: ['mcp:read'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:read', 'offline_access']),
+    }),
+    'mcp:read offline_access',
+    'whitespace-only WWW-Authenticate scope falls back to PRM base scope and appends offline_access'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
@@ -1555,13 +1638,29 @@ await server.connect(new StdioServerTransport());
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+    }),
+    'mcp:read',
+    'does not inject optional offline_access when published AS metadata omits grant_types_supported (RFC 8414 §2)'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read offline_access',
+      authorizationServerMetadata: { scopes_supported: ['mcp:read', 'offline_access'] },
+    }),
+    'mcp:read offline_access',
+    'preserves offline_access explicitly demanded by WWW-Authenticate even when AS omits grant_types_supported'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
       fallbackScope: 'client:default',
-      authorizationServerMetadata: { scopes_supported: ['client:default', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs(['client:default', 'offline_access']),
     }),
     'client:default offline_access',
     'preserves client fallback scope when challenge and PRM scopes are absent'
   );
-  // Malformed / non-array metadata values must never throw.
+  // Malformed metadata and non-RFC-6749-§3.3 tokens must be rejected, never split into valid tokens.
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
       scope: 'mcp:read',
@@ -1573,11 +1672,36 @@ await server.connect(new StdioServerTransport());
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope({
-      authorizationServerMetadata: { scopes_supported: [null, 123, {}, '', '  ', 'offline_access'] },
+      authorizationServerMetadata: refreshCapableAs([null, 123, {}, '', '  ', 'offline_access']),
       resourceMetadata: { scopes_supported: [null, 42, 'mcp:read', '  '] },
     }),
     'mcp:read offline_access',
     'malformed non-string entries inside scopes_supported arrays are safely ignored'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read',
+      authorizationServerMetadata: refreshCapableAs(['mcp:read\toffline_access', ' offline_access ', 'mcp:read offline_access']),
+      resourceMetadata: { scopes_supported: ['mcp:read\toffline_access', 'bad"scope', 'bad\\scope'] },
+    }),
+    'mcp:read',
+    'malformed scopes_supported entries containing whitespace, tabs, quotes, or backslashes never manufacture valid tokens'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      resourceMetadata: { scopes_supported: ['mcp:read\toffline_access', 'mcp:tools'] },
+      authorizationServerMetadata: refreshCapableAs(['mcp:tools']),
+    }),
+    'mcp:tools',
+    'malformed tab-containing PRM scopes_supported entry is rejected instead of split into mcp:read and offline_access'
+  );
+  assert.equal(
+    orionMcps.resolveMcpOAuthScope({
+      scope: 'mcp:read\toffline_access mcp:write',
+      authorizationServerMetadata: refreshCapableAs(['mcp:write']),
+    }),
+    'mcp:write',
+    'malformed tab-containing token in scope string is rejected instead of split'
   );
   assert.equal(
     orionMcps.resolveMcpOAuthScope(),
@@ -1585,12 +1709,90 @@ await server.connect(new StdioServerTransport());
     'calling with no arguments returns undefined'
   );
 
+  // Unit tests for normalizeMcpAuthorizationUrl (DCR narrowing + SDK prompt=consent edges).
+  {
+    const substringUrl = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?scope=mcp%3Aread+my_offline_access&prompt=consent',
+      { authorizationEndpoint: 'https://auth.example/authorize' }
+    );
+    assert.equal(substringUrl.searchParams.get('scope'), 'mcp:read my_offline_access');
+    assert.equal(
+      substringUrl.searchParams.get('prompt'),
+      null,
+      'removes spurious SDK prompt=consent triggered by substring my_offline_access'
+    );
+
+    const substringWithBasePrompt = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?prompt=login&scope=mcp%3Aread+my_offline_access&prompt=consent',
+      { authorizationEndpoint: 'https://auth.example/authorize?prompt=login' }
+    );
+    assert.deepEqual(
+      substringWithBasePrompt.searchParams.getAll('prompt'),
+      ['login'],
+      'preserves authorization endpoint prompt=login when removing spurious substring prompt=consent'
+    );
+
+    const substringWithBaseConsent = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?prompt=consent&scope=mcp%3Aread+my_offline_access&prompt=consent',
+      { authorizationEndpoint: 'https://auth.example/authorize?prompt=consent' }
+    );
+    assert.deepEqual(
+      substringWithBaseConsent.searchParams.getAll('prompt'),
+      ['consent'],
+      'preserves authorization endpoint own prompt=consent when removing duplicate SDK append'
+    );
+
+    const mergedPromptUrl = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?prompt=login&scope=mcp%3Aread+offline_access&prompt=consent',
+      { authorizationEndpoint: 'https://auth.example/authorize?prompt=login' }
+    );
+    assert.deepEqual(
+      mergedPromptUrl.searchParams.getAll('prompt'),
+      ['login consent'],
+      'merges duplicate prompt params into a single space-delimited OIDC prompt parameter'
+    );
+
+    const dcrNarrowedUrl = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?prompt=login&scope=mcp%3Aread+offline_access&prompt=consent',
+      {
+        authorizationEndpoint: 'https://auth.example/authorize?prompt=login',
+        registeredScope: 'mcp:read',
+        appendedOfflineAccess: true,
+      }
+    );
+    assert.equal(dcrNarrowedUrl.searchParams.get('scope'), 'mcp:read', 'drops unapproved optional offline_access');
+    assert.deepEqual(
+      dcrNarrowedUrl.searchParams.getAll('prompt'),
+      ['login'],
+      'drops SDK-appended prompt=consent when optional offline_access is removed while preserving base prompt'
+    );
+
+    const challengeDemandedUrl = orionMcps.normalizeMcpAuthorizationUrl(
+      'https://auth.example/authorize?scope=mcp%3Aread+offline_access&prompt=consent',
+      {
+        authorizationEndpoint: 'https://auth.example/authorize',
+        registeredScope: 'mcp:read',
+        appendedOfflineAccess: false,
+      }
+    );
+    assert.equal(
+      challengeDemandedUrl.searchParams.get('scope'),
+      'mcp:read offline_access',
+      'preserves offline_access explicitly required by WWW-Authenticate'
+    );
+    assert.deepEqual(challengeDemandedUrl.searchParams.getAll('prompt'), ['consent']);
+  }
+
   // End-to-end OAuth flows exercising runInteractiveOAuth + non-interactive token refresh.
   const resetOfflineAccessFixtures = () => {
+    customAuthorizationEndpoint = null;
     customAsScopesSupported = undefined;
-    customAsGrantTypesSupported = undefined;
+    customAsGrantTypesSupported = DEFAULT_AS_GRANT_TYPES;
     customResourceScopesSupported = undefined;
     customWwwAuthenticateScope = null;
+    customDcrApprovedScope = undefined;
+    requiredResourceScope = 'mcp:read';
+    customAsDiscoveryHandler = null;
     requireOfflineAccessForRefreshToken = false;
     lastAuthorizeUrl = null;
     lastRegisteredMetadata = null;
@@ -1611,6 +1813,7 @@ await server.connect(new StdioServerTransport());
     });
     assert.equal(offlineAsMcp.ok, true, offlineAsMcp.error);
     assert.equal(lastRegisteredMetadata?.scope, 'mcp:read offline_access', 'DCR carries resolved scope including offline_access');
+    assert.deepEqual(lastRegisteredMetadata?.grant_types, ['authorization_code', 'refresh_token']);
     assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read offline_access', 'authorization URL includes offline_access');
     assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), 'consent', 'SDK sets prompt=consent when offline_access is requested');
 
@@ -1635,29 +1838,228 @@ await server.connect(new StdioServerTransport());
     }
   }
 
-  // 2. AS advertises offline_access without WWW-Authenticate scope -> sends scope=offline_access.
+  // 2. Blocking #1 (case A): No WWW-Authenticate scope + PRM scopes_supported: ['mcp:read']
+  //    + AS scopes_supported: ['mcp:read', 'offline_access'] -> requests 'mcp:read offline_access',
+  //    receives refresh token, and tool discovery succeeds against resource enforcing mcp:read.
   validTokens.clear();
+  customResourceScopesSupported = ['mcp:read'];
   customAsScopesSupported = ['mcp:read', 'offline_access'];
-  let offlineNoChallengeMcp;
+  requireOfflineAccessForRefreshToken = true;
+  let offlinePrmBaseMcp;
   try {
-    offlineNoChallengeMcp = await orionMcps.addOrionMcp({
-      nickname: 'oauth-offline-only',
+    offlinePrmBaseMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-prm-base-offline',
       transport: 'http',
       url: `${origin}/secure/mcp`,
     });
-    assert.equal(offlineNoChallengeMcp.ok, true, offlineNoChallengeMcp.error);
-    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'offline_access');
+    assert.equal(offlinePrmBaseMcp.ok, true, offlinePrmBaseMcp.error);
+    assert.equal(lastRegisteredMetadata?.scope, 'mcp:read offline_access');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read offline_access');
+    const saved = JSON.parse(JSON.parse(await fs.readFile(credentialsPath, 'utf-8')).value);
+    assert.equal(saved[offlinePrmBaseMcp.server.id].oauth.tokens.refresh_token, 'refresh-1');
   } finally {
     resetOfflineAccessFixtures();
-    if (offlineNoChallengeMcp?.server?.id) {
-      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlineNoChallengeMcp.server.id }), { ok: true });
+    if (offlinePrmBaseMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlinePrmBaseMcp.server.id }), { ok: true });
     }
   }
 
-  // 3. PRM advertises offline_access (AS omits scopes_supported) -> appends offline_access.
+  // 3. Blocking #1 (case B): No WWW-Authenticate scope + NO PRM scopes_supported + AS-only
+  //    scopes_supported: ['offline_access'] -> omits scope so server grants default mcp:read
+  //    and tool discovery succeeds without suppressing default resource permissions.
+  validTokens.clear();
+  customAsScopesSupported = ['offline_access'];
+  let offlineOmittedScopeMcp;
+  try {
+    offlineOmittedScopeMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-default-scope-preserved',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(offlineOmittedScopeMcp.ok, true, offlineOmittedScopeMcp.error);
+    assert.equal(lastRegisteredMetadata?.scope, undefined, 'DCR omits scope when no base scope exists');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), null, 'authorization URL omits scope so default resource scopes apply');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), null);
+  } finally {
+    resetOfflineAccessFixtures();
+    if (offlineOmittedScopeMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: offlineOmittedScopeMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 4. Medium #1: Published AS metadata omits grant_types_supported -> RFC 8414 §2 default
+  //    has no refresh_token, so DCR sends ['authorization_code'] and optional offline_access
+  //    is not appended.
+  validTokens.clear();
+  customAsGrantTypesSupported = undefined;
+  customAsScopesSupported = ['mcp:read', 'offline_access'];
+  customWwwAuthenticateScope = 'mcp:read';
+  let omittedGrantsMcp;
+  try {
+    omittedGrantsMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-omitted-grants',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(omittedGrantsMcp.ok, true, omittedGrantsMcp.error);
+    assert.deepEqual(lastRegisteredMetadata?.grant_types, ['authorization_code'], 'DCR omits refresh_token when AS omits grant_types_supported');
+    assert.equal(lastRegisteredMetadata?.scope, 'mcp:read');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), null);
+  } finally {
+    resetOfflineAccessFixtures();
+    if (omittedGrantsMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: omittedGrantsMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 5. Medium #2: DCR accepts mcp:read and declines offline_access -> authorization URL drops
+  //    unapproved optional offline_access and SDK-added prompt=consent so strict AS succeeds.
+  validTokens.clear();
+  customAsScopesSupported = ['mcp:read', 'offline_access'];
+  customWwwAuthenticateScope = 'mcp:read';
+  customDcrApprovedScope = 'mcp:read';
+  let dcrNarrowedMcp;
+  try {
+    dcrNarrowedMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-dcr-narrowed',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(dcrNarrowedMcp.ok, true, dcrNarrowedMcp.error);
+    assert.equal(lastRegisteredMetadata?.scope, 'mcp:read offline_access', 'DCR requested offline_access');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read', 'authorize request honors DCR-approved scope');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('prompt'), null, 'SDK-added prompt=consent removed when optional offline_access was dropped');
+  } finally {
+    resetOfflineAccessFixtures();
+    if (dcrNarrowedMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: dcrNarrowedMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 6. Medium #3: Single discovery reused throughout an interactive transaction (scope/grant
+  //    selection, DCR, authorize, and code exchange), while reconnect starts fresh.
+  validTokens.clear();
+  customWwwAuthenticateScope = 'mcp:read';
+  let asCallsForTx = 0;
+  customAsDiscoveryHandler = (_req, res) => {
+    asCallsForTx += 1;
+    // First call (initial sign-in) and second call (reconnect) succeed; any extra
+    // call within the same transaction would disagree with scope/grant selection.
+    if (asCallsForTx === 1) {
+      return json(res, 200, {
+        issuer: `${origin}/oauth-issuer`,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/oauth-token`,
+        registration_endpoint: `${origin}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none'],
+        scopes_supported: ['mcp:read', 'offline_access'],
+      });
+    }
+    if (asCallsForTx === 2) {
+      // Returned only on fresh reconnect discovery (different scopes_supported).
+      return json(res, 200, {
+        issuer: `${origin}/oauth-issuer`,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/oauth-token`,
+        registration_endpoint: `${origin}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none'],
+        scopes_supported: ['mcp:read'],
+      });
+    }
+    return json(res, 500, { error: 'unexpected_rediscovery' });
+  };
+  let discoveryReuseMcp;
+  try {
+    const prmBefore = counters.prmDiscovery;
+    const asBefore = counters.asDiscovery;
+    discoveryReuseMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-discovery-reuse',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(discoveryReuseMcp.ok, true, discoveryReuseMcp.error);
+    assert.equal(counters.prmDiscovery, prmBefore + 1, 'initial sign-in fetches PRM discovery exactly once');
+    assert.equal(counters.asDiscovery, asBefore + 1, 'initial sign-in fetches AS discovery exactly once');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read offline_access');
+
+    // Reconnect starts fresh instead of reusing prior sign-in's discovery.
+    validTokens.clear();
+    const reconnectedFresh = await orionMcps.reconnectOrionMcp({ id: discoveryReuseMcp.server.id });
+    assert.equal(reconnectedFresh.ok, true, reconnectedFresh.error);
+    assert.equal(counters.prmDiscovery, prmBefore + 2, 'reconnect fetches PRM discovery once');
+    assert.equal(counters.asDiscovery, asBefore + 2, 'reconnect fetches AS discovery once');
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read', 'reconnect uses freshly discovered metadata');
+    assert.deepEqual(lastRegisteredMetadata?.grant_types, ['authorization_code']);
+  } finally {
+    resetOfflineAccessFixtures();
+    if (discoveryReuseMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: discoveryReuseMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 7. Low #2: Authorization endpoint with pre-existing ?prompt=login merges SDK prompt=consent
+  //    into one space-delimited prompt param, and substring my_offline_access does not add prompt=consent.
+  validTokens.clear();
+  customAuthorizationEndpoint = `${origin}/authorize?prompt=login`;
+  customAsScopesSupported = ['mcp:read', 'offline_access'];
+  customWwwAuthenticateScope = 'mcp:read';
+  let mergedPromptMcp;
+  try {
+    mergedPromptMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-merged-prompt',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(mergedPromptMcp.ok, true, mergedPromptMcp.error);
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read offline_access');
+    assert.deepEqual(
+      lastAuthorizeUrl?.searchParams.getAll('prompt'),
+      ['login consent'],
+      'merges pre-existing prompt=login with SDK prompt=consent into one parameter'
+    );
+  } finally {
+    resetOfflineAccessFixtures();
+    if (mergedPromptMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: mergedPromptMcp.server.id }), { ok: true });
+    }
+  }
+
+  validTokens.clear();
+  customAsScopesSupported = ['mcp:read', 'my_offline_access'];
+  customWwwAuthenticateScope = 'mcp:read my_offline_access';
+  let substringScopeMcp;
+  try {
+    substringScopeMcp = await orionMcps.addOrionMcp({
+      nickname: 'oauth-substring-scope',
+      transport: 'http',
+      url: `${origin}/secure/mcp`,
+    });
+    assert.equal(substringScopeMcp.ok, true, substringScopeMcp.error);
+    assert.equal(lastAuthorizeUrl?.searchParams.get('scope'), 'mcp:read my_offline_access');
+    assert.equal(
+      lastAuthorizeUrl?.searchParams.get('prompt'),
+      null,
+      'substring my_offline_access must not leave spurious prompt=consent'
+    );
+  } finally {
+    resetOfflineAccessFixtures();
+    if (substringScopeMcp?.server?.id) {
+      assert.deepEqual(await orionMcps.removeOrionMcp({ id: substringScopeMcp.server.id }), { ok: true });
+    }
+  }
+
+  // 8. PRM advertises offline_access (AS omits scopes_supported) -> appends offline_access.
   validTokens.clear();
   customResourceScopesSupported = ['mcp:tools', 'offline_access'];
   customWwwAuthenticateScope = 'mcp:tools';
+  requiredResourceScope = 'mcp:tools';
   let offlinePrmMcp;
   try {
     offlinePrmMcp = await orionMcps.addOrionMcp({
@@ -1674,7 +2076,7 @@ await server.connect(new StdioServerTransport());
     }
   }
 
-  // 4. Neither AS nor PRM advertises offline_access -> does NOT inject offline_access.
+  // 9. Neither AS nor PRM advertises offline_access -> does NOT inject offline_access.
   validTokens.clear();
   customAsScopesSupported = ['mcp:read'];
   customWwwAuthenticateScope = 'mcp:read';
