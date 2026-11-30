@@ -173,6 +173,7 @@ contextBridge.exposeInMainWorld('orion', {
   usageLiveLimits: (input) => ipcRenderer.invoke('usage:liveLimits', input),
   listAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:listConversations', input),
   cleanAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:cleanConversations', input),
+  compactAntigravityConversations: (input) => ipcRenderer.invoke('antigravity:compactConversations', input),
   deleteAntigravityThreadSession: (input) => ipcRenderer.invoke('antigravity:deleteThreadSession', input),
   onUsageProgress: (callback) => {
     const listener = (_event, data) => callback(data);

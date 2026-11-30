@@ -15,6 +15,73 @@ const MIN_CUSTOM_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_CUSTOM_THRESHOLD_BYTES = 1024 * 1024 ** 3; // 1 TB
 const SAFE_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
+export const ANTIGRAVITY_COMPACT_MIN_VERSION = '1.5.20';
+
+const versionParts = (value) =>
+  String(value || '')
+    .match(/\d+/g)
+    ?.slice(0, 3)
+    .map(Number) ?? [];
+
+const isVersionAtLeast = (version, minimumVersion) => {
+  const found = versionParts(version);
+  if (found.length === 0) return false;
+  const minimum = versionParts(minimumVersion);
+  for (let index = 0; index < 3; index += 1) {
+    const a = found[index] ?? 0;
+    const b = minimum[index] ?? 0;
+    if (a > b) return true;
+    if (a < b) return false;
+  }
+  return true;
+};
+
+/**
+ * Reports whether the installed Antigravity CLI supports `agy conversations compact`
+ * (`agy >= 1.5.20`). Honors explicit `status.supportsCompact` when provided.
+ */
+export const supportsAntigravityCompact = (status) => {
+  if (!status || status.ok !== true) return false;
+  if (typeof status.supportsCompact === 'boolean') return status.supportsCompact;
+  return isVersionAtLeast(status.version, ANTIGRAVITY_COMPACT_MIN_VERSION);
+};
+
+/**
+ * Formats a failed `agy conversations compact` result for the Settings UI,
+ * surfacing partial-success counts when at least one conversation was compacted
+ * before the CLI exited non-zero.
+ */
+export const formatAntigravityCompactFailure = (result) => {
+  const compactedCount =
+    typeof result?.compactedCount === 'number' &&
+    Number.isFinite(result.compactedCount) &&
+    result.compactedCount > 0
+      ? Math.floor(result.compactedCount)
+      : 0;
+  const failedCount = Array.isArray(result?.failedItems) ? result.failedItems.length : 0;
+  const baseError =
+    typeof result?.error === 'string' && result.error.trim()
+      ? result.error.trim()
+      : 'Compaction failed.';
+  if (compactedCount === 0) {
+    return {
+      partial: false,
+      compactedCount: 0,
+      failedCount,
+      message: baseError,
+    };
+  }
+  const pluralConv = (count) => `${count.toLocaleString()} conversation${count === 1 ? '' : 's'}`;
+  const failedSummary =
+    failedCount > 0 ? `${pluralConv(failedCount)} failed` : 'one or more conversations failed';
+  return {
+    partial: true,
+    compactedCount,
+    failedCount,
+    message: `Compacted ${pluralConv(compactedCount)}, but ${failedSummary}: ${baseError}`,
+  };
+};
+
 const trimTrailingZeros = (numStr) => numStr.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
 
 /** Formats a byte count consistently into B, KB, MB, or GB. */
@@ -93,9 +160,10 @@ export const parseStorageThresholdInput = (raw) => {
 };
 
 /**
- * Evaluates whether Antigravity storage usage exceeds the user's configured
- * disk-usage threshold. Never triggers when threshold is disabled/invalid or
- * when storage stats failed to load (`status.ok !== true`).
+ * Evaluates whether Antigravity storage usage (saved conversations + pre-compact
+ * backups) exceeds the user's configured disk-usage threshold. Never triggers
+ * when threshold is disabled/invalid or when storage stats failed to load
+ * (`status.ok !== true`).
  */
 export const evaluateStorageThreshold = (status, thresholdBytes) => {
   const validThreshold =
@@ -107,29 +175,48 @@ export const evaluateStorageThreshold = (status, thresholdBytes) => {
     return {
       exceeded: false,
       totalBytes: 0,
+      savedBytes: 0,
+      backupBytes: 0,
       thresholdBytes: validThreshold,
       overByBytes: 0,
       totalLabel: '0 B',
+      savedLabel: '0 B',
+      backupLabel: '0 B',
       thresholdLabel: validThreshold ? formatStorageBytes(validThreshold) : null,
     };
   }
 
-  const totalBytes =
+  const savedBytes =
     typeof status.totalBytes === 'number' && Number.isFinite(status.totalBytes) && status.totalBytes >= 0
       ? Math.round(status.totalBytes)
       : 0;
-  const totalLabel =
+  const backupBytes =
+    typeof status.backupBytes === 'number' && Number.isFinite(status.backupBytes) && status.backupBytes >= 0
+      ? Math.round(status.backupBytes)
+      : 0;
+  const totalBytes = savedBytes + backupBytes;
+
+  const savedLabel =
     typeof status.totalSizeLabel === 'string' && status.totalSizeLabel.trim()
       ? status.totalSizeLabel.trim()
-      : formatStorageBytes(totalBytes);
+      : formatStorageBytes(savedBytes);
+  const backupLabel =
+    typeof status.backupSizeLabel === 'string' && status.backupSizeLabel.trim()
+      ? status.backupSizeLabel.trim()
+      : formatStorageBytes(backupBytes);
+  const totalLabel = backupBytes > 0 ? formatStorageBytes(totalBytes) : savedLabel;
 
   if (validThreshold === null) {
     return {
       exceeded: false,
       totalBytes,
+      savedBytes,
+      backupBytes,
       thresholdBytes: null,
       overByBytes: 0,
       totalLabel,
+      savedLabel,
+      backupLabel,
       thresholdLabel: null,
     };
   }
@@ -138,9 +225,13 @@ export const evaluateStorageThreshold = (status, thresholdBytes) => {
   return {
     exceeded,
     totalBytes,
+    savedBytes,
+    backupBytes,
     thresholdBytes: validThreshold,
     overByBytes: exceeded ? totalBytes - validThreshold : 0,
     totalLabel,
+    savedLabel,
+    backupLabel,
     thresholdLabel: formatStorageBytes(validThreshold),
   };
 };

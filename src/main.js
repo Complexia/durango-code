@@ -89,6 +89,7 @@ import { readAntigravityOrchestratorConfig, writeAntigravityOrchestratorConfig }
 import { getProtectedAntigravitySessionIds } from './antigravity-storage-helpers.js';
 import {
   createAntigravityCleanupController,
+  createAntigravityCompactController,
   deleteSingleAntigravityConversation,
   listAntigravityConversations,
   sweepOrphanAntigravityTempSessions,
@@ -10935,9 +10936,33 @@ ipcMain.handle('usage:liveLimits', async (_event, input) => {
   }
 });
 
-// Antigravity conversation storage & cleanup (`agy conversations list` / `clean`).
-// Destructive deletes are bound to a short-lived preview token generated on dry-run.
-const antigravityCleanupController = createAntigravityCleanupController();
+// Antigravity conversation storage, cleanup & compaction (`agy conversations list` / `clean` / `compact`).
+// All mutating operations are serialized and bound to a short-lived single-use preview token.
+let antigravityStorageMutationQueue = Promise.resolve();
+const withAntigravityStorageMutationLock = (fn) => {
+  const run = antigravityStorageMutationQueue.then(fn, fn);
+  antigravityStorageMutationQueue = run.then(() => undefined, () => undefined);
+  return run;
+};
+
+const reserveAntigravitySessionsForStorageMutation = (sessionIds, fn) =>
+  antigravitySessionManager.reserveSessionsForStorageMutation(sessionIds, fn);
+
+let invalidateAntigravityStoragePreviews = () => {};
+const antigravityCleanupController = createAntigravityCleanupController({
+  withMutationLock: withAntigravityStorageMutationLock,
+  withSessionReservation: reserveAntigravitySessionsForStorageMutation,
+  onMutated: () => invalidateAntigravityStoragePreviews(),
+});
+const antigravityCompactController = createAntigravityCompactController({
+  withMutationLock: withAntigravityStorageMutationLock,
+  withSessionReservation: reserveAntigravitySessionsForStorageMutation,
+  onMutated: () => invalidateAntigravityStoragePreviews(),
+});
+invalidateAntigravityStoragePreviews = () => {
+  antigravityCleanupController.invalidatePreviews();
+  antigravityCompactController.invalidatePreviews();
+};
 
 ipcMain.handle('antigravity:listConversations', async (_event, input) => {
   try {
@@ -10953,6 +10978,14 @@ ipcMain.handle('antigravity:listConversations', async (_event, input) => {
 ipcMain.handle('antigravity:cleanConversations', async (_event, input) => {
   try {
     return await antigravityCleanupController.handleClean(input);
+  } catch (error) {
+    return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('antigravity:compactConversations', async (_event, input) => {
+  try {
+    return await antigravityCompactController.handleCompact(input);
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }
@@ -11040,7 +11073,7 @@ ipcMain.handle('antigravity:deleteThreadSession', async (_event, input) => {
       }
     }
 
-    return await deleteSingleAntigravityConversation({
+    const deleteResult = await deleteSingleAntigravityConversation({
       sessionId,
       remainingSessionIds,
       withCleanupReservation: (targetSessionId, run) =>
@@ -11048,6 +11081,10 @@ ipcMain.handle('antigravity:deleteThreadSession', async (_event, input) => {
           allowThreadIds: deletedThreadIds,
         }),
     });
+    if (deleteResult?.ok && !deleteResult.alreadyRemoved) {
+      invalidateAntigravityStoragePreviews();
+    }
+    return deleteResult;
   } catch (error) {
     return { ok: false, supported: false, reason: 'error', error: error instanceof Error ? error.message : String(error) };
   }

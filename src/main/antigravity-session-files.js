@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatStorageBytes } from '../antigravity-storage-helpers.js';
 import { execFileAsync, resolveCommandPath } from './shell-env.js';
 
 // Antigravity on-disk session file inspection & cleanup.
@@ -11,6 +12,8 @@ import { execFileAsync, resolveCommandPath } from './shell-env.js';
 // removing any session files, using symlink-safe path checks throughout.
 // On `agy >= 1.5.19`, prefers `agy conversations clean --yes -- <id>` and
 // exposes structured `agy conversations list` / `clean` helpers.
+// On `agy >= 1.5.20`, also exposes structured `agy conversations compact`
+// helpers (idle compaction, backup tracking, undo/restore, backup deletion).
 
 export const TRAJECTORY_WORKSPACES = 1;
 export const WORKSPACE_URI = 1;
@@ -18,6 +21,7 @@ export const TRAJECTORY_SESSION_ID = 6;
 export const TRAJECTORY_WORKSPACE_URIS = 7;
 
 export const ANTIGRAVITY_CONVERSATIONS_MIN_VERSION = '1.5.19';
+export const ANTIGRAVITY_COMPACT_MIN_VERSION = '1.5.20';
 export const SAFE_ANTIGRAVITY_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const SAFE_DURATION = /^\d+[smhdw]$/i;
 const SAFE_SIZE = /^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB|K|M|G|T)$/i;
@@ -26,6 +30,8 @@ const META_MAX_BYTES = 2 * 1024 * 1024;
 const AGY_VERSION_CACHE_TTL_MS = 60_000;
 const DEFAULT_CLI_TIMEOUT_MS = 15_000;
 const DEFAULT_CLEAN_TIMEOUT_MS = 30_000;
+const DEFAULT_COMPACT_TIMEOUT_MS = 120_000;
+const VALID_COMPACT_MODES = new Set(['compact', 'undo', 'delete-backups']);
 
 export const isSafeAntigravitySessionId = (value) =>
   typeof value === 'string' && SAFE_ANTIGRAVITY_SESSION_ID.test(value);
@@ -165,14 +171,70 @@ export const buildConversationsCleanArgs = ({
   return args;
 };
 
+const isFullSafeConversationId = (id) =>
+  isSafeAntigravitySessionId(id) && !id.includes('…') && !id.includes('...');
+
+export const buildConversationsCompactArgs = ({
+  mode = 'compact',
+  dryRun = true,
+  ids,
+} = {}) => {
+  if (!VALID_COMPACT_MODES.has(mode)) {
+    throw new Error('Invalid compact mode: expected "compact", "undo", or "delete-backups"');
+  }
+  const args = ['conversations', 'compact'];
+  if (mode === 'undo') {
+    args.push('--undo');
+  } else if (mode === 'delete-backups') {
+    args.push('--delete-backups');
+  }
+  if (dryRun !== false) {
+    args.push('--dry-run');
+  } else {
+    args.push('--yes');
+  }
+
+  const validIds = [];
+  const seenIds = new Set();
+  if (ids !== undefined && ids !== null) {
+    if (!Array.isArray(ids)) {
+      throw new Error('Invalid ids: expected an array of conversation IDs');
+    }
+    for (const rawId of ids) {
+      if (!isFullSafeConversationId(rawId)) {
+        throw new Error(`Invalid conversation id: ${String(rawId)}`);
+      }
+      if (!seenIds.has(rawId)) {
+        seenIds.add(rawId);
+        validIds.push(rawId);
+      }
+    }
+  }
+
+  if (mode === 'undo' && validIds.length === 0) {
+    throw new Error('Undo requires at least one conversation ID');
+  }
+
+  if (validIds.length > 0) {
+    args.push('--', ...validIds);
+  }
+
+  return args;
+};
+
 export const parseConversationsListOutput = (stdout) => {
   const text = String(stdout ?? '');
   const lines = text.split(/\r?\n/);
   let totalCount = null;
   let totalSizeLabel = '0 B';
   let totalBytes = 0;
+  let backupCount = 0;
+  let backupSizeLabel = '0 B';
+  let backupBytes = 0;
+  let backupDir = null;
   let sawExplicitEmpty = false;
   let sawSummaryHeader = false;
+  let sawBackupSummary = false;
   const conversations = [];
 
   for (const rawLine of lines) {
@@ -189,13 +251,25 @@ export const parseConversationsListOutput = (stdout) => {
       if (totalCount === 0) sawExplicitEmpty = true;
       continue;
     }
-    if (/^No saved conversations\.?$/i.test(line)) {
+    if (/^No saved conversations(?:\s+found)?\.?$/i.test(line)) {
       totalCount = 0;
       totalSizeLabel = '0 B';
       totalBytes = 0;
       sawExplicitEmpty = true;
       continue;
     }
+    const backupMatch = line.match(
+      /^(\d+)\s+pre-compact\s+backup(?:\(s\)|s)?\s+uses?\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\b(?:\s+in\s+(.+?))?\.?$/i
+    );
+    if (backupMatch) {
+      backupCount = Number(backupMatch[1]);
+      backupSizeLabel = backupMatch[2].trim();
+      backupBytes = parseHumanBytes(backupSizeLabel);
+      backupDir = backupMatch[3] ? backupMatch[3].trim().replace(/\.$/, '') || null : null;
+      sawBackupSummary = true;
+      continue;
+    }
+    if (/^(?:Undo|Delete backups):\s+agy\s+conversations\s+compact\b/i.test(line)) continue;
     if (/^ID\s+SIZE\s+MODIFIED\s+STATUS\s+TITLE$/i.test(line)) continue;
     if (/^Showing\s+\d+\s+of\s+\d+\s+conversations/i.test(line)) continue;
 
@@ -215,7 +289,7 @@ export const parseConversationsListOutput = (stdout) => {
     }
   }
 
-  if (!sawExplicitEmpty && !sawSummaryHeader && conversations.length === 0) {
+  if (!sawExplicitEmpty && !sawSummaryHeader && !sawBackupSummary && conversations.length === 0) {
     throw new SyntaxError('Unrecognized output from `agy conversations list`');
   }
 
@@ -228,6 +302,11 @@ export const parseConversationsListOutput = (stdout) => {
     totalCount,
     totalBytes,
     totalSizeLabel,
+    backupCount,
+    backupBytes,
+    backupSizeLabel,
+    backupDir,
+    combinedBytes: totalBytes + backupBytes,
     shownCount: conversations.length,
     conversations,
   };
@@ -374,6 +453,367 @@ export const parseConversationsCleanOutput = (stdout, { dryRun = true } = {}) =>
   };
 };
 
+export const parseConversationsCompactOutput = (stdout, { dryRun = true } = {}) => {
+  const text = String(stdout ?? '');
+  const lines = text.split(/\r?\n/);
+  let matchedCount = null;
+  let totalSizeLabel = '0 B';
+  let totalBytes = 0;
+  let skippedRecentCount = 0;
+  let skippedRecentWindow = null;
+  let backupDir = null;
+  let compactedCount = null;
+  let beforeBytes = 0;
+  let beforeSizeLabel = null;
+  let afterBytes = 0;
+  let afterSizeLabel = null;
+  let sawExplicitEmpty = false;
+  let sawMatchedHeader = false;
+  let sawCompactedSummary = false;
+  let sawDryRunNotice = false;
+  let inTable = false;
+  let unparsedRowCount = 0;
+  const items = [];
+  const itemsById = new Map();
+  const failedItems = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (/^No conversations to compact\.?$/i.test(trimmed)) {
+      sawExplicitEmpty = true;
+      inTable = false;
+      continue;
+    }
+
+    const skippedMatch = trimmed.match(
+      /^Skipping\s+(\d+)\s+conversation(?:\(s\)|s)?\s+modified\s+in\s+the\s+last\s+([^.]+)\.?$/i
+    );
+    if (skippedMatch) {
+      skippedRecentCount = Number(skippedMatch[1]);
+      skippedRecentWindow = skippedMatch[2].trim();
+      inTable = false;
+      continue;
+    }
+
+    const matchedMatch = trimmed.match(
+      /^Matched\s+(\d+)\s+conversation(?:\(s\)|s)?\s+to\s+compact\s*\(([^)]+?)(?:\s+on disk)?\):?$/i
+    );
+    if (matchedMatch) {
+      matchedCount = Number(matchedMatch[1]);
+      totalSizeLabel = matchedMatch[2].trim();
+      totalBytes = parseHumanBytes(totalSizeLabel);
+      sawMatchedHeader = true;
+      inTable = false;
+      continue;
+    }
+
+    const backupDirMatch = trimmed.match(
+      /^Originals are kept as backups in\s+(.+?)\s+until you delete them\.?$/i
+    );
+    if (backupDirMatch) {
+      backupDir = backupDirMatch[1].trim() || null;
+      inTable = false;
+      continue;
+    }
+
+    if (/^ID\s+SIZE\s+MODIFIED\s+TITLE$/i.test(trimmed)) {
+      inTable = true;
+      continue;
+    }
+
+    if (/^Dry run only/i.test(trimmed)) {
+      sawDryRunNotice = true;
+      inTable = false;
+      continue;
+    }
+
+    if (/^(?:Undo|Delete backups):\s+agy\s+conversations\s+compact\b/i.test(trimmed)) {
+      inTable = false;
+      continue;
+    }
+
+    const compactedSummaryMatch = trimmed.match(
+      /^Compacted\s+(\d+)\s+conversation(?:\(s\)|s)?(?::\s*(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\s*->\s*(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T)))?/i
+    );
+    if (compactedSummaryMatch) {
+      compactedCount = Number(compactedSummaryMatch[1]);
+      if (compactedSummaryMatch[2] && compactedSummaryMatch[3]) {
+        beforeSizeLabel = compactedSummaryMatch[2].trim();
+        beforeBytes = parseHumanBytes(beforeSizeLabel);
+        afterSizeLabel = compactedSummaryMatch[3].trim();
+        afterBytes = parseHumanBytes(afterSizeLabel);
+      }
+      sawCompactedSummary = true;
+      inTable = false;
+      continue;
+    }
+
+    const failedRowMatch = trimmed.match(/^([A-Za-z0-9][A-Za-z0-9_-]*)\s+failed:\s*(.+)$/i);
+    if (failedRowMatch) {
+      inTable = false;
+      failedItems.push({
+        id: failedRowMatch[1],
+        error: failedRowMatch[2].trim(),
+      });
+      continue;
+    }
+
+    const transitionRowMatch = trimmed.match(
+      /^([A-Za-z0-9][A-Za-z0-9_-]*)\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\s*->\s*(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))$/i
+    );
+    if (transitionRowMatch) {
+      inTable = false;
+      const [, id, beforeLbl, afterLbl] = transitionRowMatch;
+      const bBytes = parseHumanBytes(beforeLbl);
+      const aBytes = parseHumanBytes(afterLbl);
+      const saved = Math.max(0, bBytes - aBytes);
+      const existing = itemsById.get(id);
+      if (existing) {
+        existing.beforeSizeLabel = beforeLbl.trim();
+        existing.beforeBytes = bBytes;
+        existing.afterSizeLabel = afterLbl.trim();
+        existing.afterBytes = aBytes;
+        existing.savedBytes = saved;
+      } else {
+        const entry = {
+          id,
+          sizeLabel: beforeLbl.trim(),
+          sizeBytes: bBytes,
+          beforeSizeLabel: beforeLbl.trim(),
+          beforeBytes: bBytes,
+          afterSizeLabel: afterLbl.trim(),
+          afterBytes: aBytes,
+          savedBytes: saved,
+        };
+        items.push(entry);
+        itemsById.set(id, entry);
+      }
+      continue;
+    }
+
+    if (inTable) {
+      const rowMatch = rawLine.match(
+        /^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\s+(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)\s+(.*?)\s*$/i
+      );
+      if (rowMatch) {
+        const [, id, sizeLabel, modifiedAt, title] = rowMatch;
+        const entry = {
+          id,
+          sizeLabel: sizeLabel.trim(),
+          sizeBytes: parseHumanBytes(sizeLabel),
+          modifiedAt: modifiedAt.trim(),
+          title: title.trim() || '(untitled)',
+        };
+        items.push(entry);
+        itemsById.set(id, entry);
+      } else {
+        unparsedRowCount += 1;
+      }
+    }
+  }
+
+  if (!dryRun) {
+    if (sawDryRunNotice || (!sawExplicitEmpty && !sawCompactedSummary)) {
+      throw new SyntaxError('Unrecognized output from `agy conversations compact` (missing completion summary)');
+    }
+  } else if (!sawExplicitEmpty && !sawMatchedHeader && !sawCompactedSummary && items.length === 0) {
+    throw new SyntaxError('Unrecognized output from `agy conversations compact`');
+  }
+
+  const totalMatched = sawExplicitEmpty
+    ? 0
+    : Math.max(matchedCount ?? 0, items.length);
+  if (totalBytes === 0 && items.length > 0) {
+    totalBytes = items.reduce((sum, item) => sum + item.sizeBytes, 0);
+    totalSizeLabel = formatStorageBytes(totalBytes);
+  }
+  const savedBytes = beforeBytes > 0 ? Math.max(0, beforeBytes - afterBytes) : 0;
+
+  return {
+    mode: 'compact',
+    dryRun: Boolean(dryRun),
+    totalMatched,
+    totalBytes,
+    totalSizeLabel,
+    items,
+    unparsedRowCount,
+    skippedRecentCount,
+    skippedRecentWindow,
+    backupDir,
+    ...(dryRun
+      ? {}
+      : {
+          compactedCount: sawExplicitEmpty ? 0 : compactedCount,
+          beforeBytes,
+          beforeSizeLabel,
+          afterBytes,
+          afterSizeLabel,
+          savedBytes,
+          savedSizeLabel: formatStorageBytes(savedBytes),
+          failedItems,
+        }),
+  };
+};
+
+export const parseConversationsDeleteBackupsOutput = (stdout, { dryRun = true } = {}) => {
+  const text = String(stdout ?? '');
+  const lines = text.split(/\r?\n/);
+  let sawExplicitEmpty = false;
+  let sawDryRunNotice = false;
+  let sawDeletedSummary = false;
+  let deletedCount = null;
+  let freedBytes = 0;
+  let freedSizeLabel = null;
+  let unparsedRowCount = 0;
+  const items = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (/^No pre-compact backups found\.?$/i.test(trimmed)) {
+      sawExplicitEmpty = true;
+      continue;
+    }
+    if (/^Dry run only/i.test(trimmed)) {
+      sawDryRunNotice = true;
+      continue;
+    }
+    const deletedMatch = trimmed.match(
+      /^Deleted\s+(\d+)\s+backup(?:\(s\)|s)?,\s*freed\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\.?$/i
+    );
+    if (deletedMatch) {
+      deletedCount = Number(deletedMatch[1]);
+      freedSizeLabel = deletedMatch[2].trim();
+      freedBytes = parseHumanBytes(freedSizeLabel);
+      sawDeletedSummary = true;
+      continue;
+    }
+
+    const rowMatch = rawLine.match(
+      /^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\s*$/i
+    );
+    if (rowMatch) {
+      const [, id, sizeLabel] = rowMatch;
+      items.push({
+        id,
+        sizeLabel: sizeLabel.trim(),
+        sizeBytes: parseHumanBytes(sizeLabel),
+      });
+    } else {
+      unparsedRowCount += 1;
+    }
+  }
+
+  if (!dryRun) {
+    if (sawDryRunNotice || (!sawExplicitEmpty && !sawDeletedSummary)) {
+      throw new SyntaxError(
+        'Unrecognized output from `agy conversations compact --delete-backups` (missing completion summary)'
+      );
+    }
+  } else if (!sawExplicitEmpty && !sawDeletedSummary && !sawDryRunNotice && items.length === 0) {
+    throw new SyntaxError('Unrecognized output from `agy conversations compact --delete-backups`');
+  }
+
+  const totalMatched = sawExplicitEmpty ? 0 : Math.max(deletedCount ?? 0, items.length);
+  const sumBytes = items.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const totalBytes = freedBytes > 0 ? freedBytes : sumBytes;
+  const totalSizeLabel = freedSizeLabel || formatStorageBytes(totalBytes);
+
+  return {
+    mode: 'delete-backups',
+    dryRun: Boolean(dryRun),
+    totalMatched,
+    totalBytes,
+    totalSizeLabel,
+    items,
+    unparsedRowCount,
+    ...(dryRun
+      ? {}
+      : {
+          deletedCount: sawExplicitEmpty ? 0 : deletedCount,
+          freedBytes: totalBytes,
+          freedSizeLabel: totalSizeLabel,
+        }),
+  };
+};
+
+export const parseConversationsUndoOutput = (stdout, { dryRun = true } = {}) => {
+  const text = String(stdout ?? '');
+  const lines = text.split(/\r?\n/);
+  let sawExplicitEmpty = false;
+  let sawDryRunNotice = false;
+  let sawRestoredSummary = false;
+  let restoredCount = null;
+  let unparsedRowCount = 0;
+  const items = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (/^No pre-compact backups found\.?$/i.test(trimmed)) {
+      sawExplicitEmpty = true;
+      continue;
+    }
+    if (/^Dry run only/i.test(trimmed)) {
+      sawDryRunNotice = true;
+      continue;
+    }
+    const restoredMatch = trimmed.match(/^Restored\s+(\d+)\s+conversation(?:\(s\)|s)?\.?$/i);
+    if (restoredMatch) {
+      restoredCount = Number(restoredMatch[1]);
+      sawRestoredSummary = true;
+      continue;
+    }
+
+    const rowMatch = rawLine.match(
+      /^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s+(\d+(?:\.\d+)?\s*(?:B|Ki?B|Mi?B|Gi?B|Ti?B|K|M|G|T))\s*$/i
+    );
+    if (rowMatch) {
+      const [, id, sizeLabel] = rowMatch;
+      items.push({
+        id,
+        sizeLabel: sizeLabel.trim(),
+        sizeBytes: parseHumanBytes(sizeLabel),
+      });
+    } else {
+      unparsedRowCount += 1;
+    }
+  }
+
+  if (!dryRun) {
+    if (sawDryRunNotice || (!sawExplicitEmpty && !sawRestoredSummary)) {
+      throw new SyntaxError(
+        'Unrecognized output from `agy conversations compact --undo` (missing completion summary)'
+      );
+    }
+  } else if (!sawExplicitEmpty && !sawRestoredSummary && !sawDryRunNotice && items.length === 0) {
+    throw new SyntaxError('Unrecognized output from `agy conversations compact --undo`');
+  }
+
+  const totalMatched = sawExplicitEmpty ? 0 : Math.max(restoredCount ?? 0, items.length);
+  const totalBytes = items.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const totalSizeLabel = formatStorageBytes(totalBytes);
+
+  return {
+    mode: 'undo',
+    dryRun: Boolean(dryRun),
+    totalMatched,
+    totalBytes,
+    totalSizeLabel,
+    items,
+    unparsedRowCount,
+    ...(dryRun
+      ? {}
+      : {
+          restoredCount: sawExplicitEmpty ? 0 : restoredCount,
+        }),
+  };
+};
+
 let cachedAgyVersion = null;
 const resolveAgyBin = async (command) => {
   if (typeof command === 'string' && command.trim()) return command.trim();
@@ -480,6 +920,7 @@ export const listAntigravityConversations = async ({
       ok: true,
       supported: true,
       version: cli.version,
+      supportsCompact: isAntigravityVersionAtLeast(cli.version, ANTIGRAVITY_COMPACT_MIN_VERSION),
       ...parsed,
     };
   } catch (error) {
@@ -563,8 +1004,119 @@ export const cleanAntigravityConversations = async ({
   }
 };
 
-const isFullSafeConversationId = (id) =>
-  isSafeAntigravitySessionId(id) && !id.includes('…') && !id.includes('...');
+export const compactAntigravityConversations = async ({
+  mode = 'compact',
+  dryRun = true,
+  ids,
+  timeoutMs,
+  execFile = execFileAsync,
+  command = null,
+} = {}) => {
+  let args;
+  try {
+    args = buildConversationsCompactArgs({ mode, dryRun, ids });
+  } catch (error) {
+    return {
+      ok: false,
+      supported: false,
+      mode: VALID_COMPACT_MODES.has(mode) ? mode : undefined,
+      reason: 'invalid-args',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const cli = await getAntigravityCliVersion({ execFile, command });
+  if (!cli.installed || !cli.command) {
+    return {
+      ok: false,
+      supported: false,
+      mode,
+      reason: 'not-installed',
+      version: null,
+      error: 'Antigravity CLI (agy) is not installed.',
+    };
+  }
+  if (!isAntigravityVersionAtLeast(cli.version, ANTIGRAVITY_COMPACT_MIN_VERSION)) {
+    return {
+      ok: false,
+      supported: false,
+      mode,
+      reason: 'unsupported-version',
+      version: cli.version,
+      error: `Antigravity ${cli.version ?? 'unknown'} does not support \`agy conversations compact\`. Update to ${ANTIGRAVITY_COMPACT_MIN_VERSION} or newer.`,
+    };
+  }
+
+  const effectiveTimeout =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : mode === 'compact' && dryRun === false
+        ? DEFAULT_COMPACT_TIMEOUT_MS
+        : DEFAULT_CLEAN_TIMEOUT_MS;
+
+  const parseForMode = (stdout) => {
+    const isDryRun = dryRun !== false;
+    if (mode === 'delete-backups') {
+      return parseConversationsDeleteBackupsOutput(stdout, { dryRun: isDryRun });
+    }
+    if (mode === 'undo') {
+      return parseConversationsUndoOutput(stdout, { dryRun: isDryRun });
+    }
+    return parseConversationsCompactOutput(stdout, { dryRun: isDryRun });
+  };
+
+  try {
+    const { stdout } = await execFile(cli.command, args, {
+      timeout: effectiveTimeout,
+      env: cliEnv(),
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const parsed = parseForMode(stdout);
+    return {
+      ok: true,
+      supported: true,
+      version: cli.version,
+      ...parsed,
+    };
+  } catch (error) {
+    let partial = null;
+    if (
+      !(error instanceof SyntaxError) &&
+      mode === 'compact' &&
+      dryRun === false &&
+      typeof error?.stdout === 'string' &&
+      error.stdout.trim()
+    ) {
+      try {
+        partial = parseConversationsCompactOutput(error.stdout, { dryRun: false });
+      } catch {}
+    }
+    const stderrText = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+    const firstFailure = partial?.failedItems?.[0];
+    const baseError =
+      stderrText ||
+      (error instanceof Error ? error.message : String(error));
+    const detailedError =
+      firstFailure && !baseError.includes(firstFailure.error)
+        ? `${baseError} (${firstFailure.id}: ${firstFailure.error})`
+        : baseError;
+
+    return {
+      ok: false,
+      supported: true,
+      mode,
+      reason: error instanceof SyntaxError ? 'parse-error' : 'error',
+      version: cli.version,
+      error: detailedError,
+      ...(partial
+        ? {
+            compactedCount: partial.compactedCount,
+            failedItems: partial.failedItems,
+          }
+        : {}),
+    };
+  }
+};
 
 /**
  * Strictly scoped argv builder for single-thread Antigravity deletion.
@@ -822,8 +1374,17 @@ export const createAntigravityCleanupController = ({
   previewTtlMs = 5 * 60_000,
   maxPreviews = 20,
   nowFn = () => Date.now(),
+  withMutationLock = (fn) => fn(),
+  withSessionReservation = null,
+  onMutated = null,
 } = {}) => {
   const previews = new Map();
+  let mutationEpoch = 0;
+
+  const invalidatePreviews = () => {
+    mutationEpoch += 1;
+    previews.clear();
+  };
 
   const pruneExpired = (now) => {
     for (const [token, entry] of previews) {
@@ -850,6 +1411,7 @@ export const createAntigravityCleanupController = ({
           error: 'Invalid ids: expected an array of conversation IDs',
         };
       }
+      const previewEpoch = mutationEpoch;
       const result = await cleanFn({
         dryRun: true,
         olderThan: input?.olderThan,
@@ -863,7 +1425,14 @@ export const createAntigravityCleanupController = ({
       }
 
       const items = Array.isArray(result.items) ? result.items : [];
-      if (items.length === 0 || !items.every((item) => isFullSafeConversationId(item?.id))) {
+      const uniqueAllIds = [...new Set(items.map((item) => item?.id))];
+      const validItems =
+        (result.unparsedRowCount ?? 0) === 0 &&
+        items.length > 0 &&
+        items.length === uniqueAllIds.length &&
+        uniqueAllIds.length === result.totalMatched &&
+        uniqueAllIds.every((id) => isFullSafeConversationId(id));
+      if (!validItems) {
         return {
           ok: false,
           supported: true,
@@ -873,16 +1442,17 @@ export const createAntigravityCleanupController = ({
         };
       }
       const mainIds = items.filter((item) => item.role === 'main').map((item) => item.id);
-      const targetIds = mainIds.length > 0 ? mainIds : items.map((item) => item.id);
-      const allIds = items.map((item) => item.id);
+      const targetIds = mainIds.length > 0 ? mainIds : uniqueAllIds;
       const previewToken = crypto.randomUUID();
+      const mintedAt = nowFn();
       previews.set(previewToken, {
         targetIds: [...new Set(targetIds)],
-        allIds: new Set(allIds),
-        createdAt: now,
-        expiresAt: now + previewTtlMs,
+        allIds: new Set(uniqueAllIds),
+        createdEpoch: previewEpoch,
+        createdAt: mintedAt,
+        expiresAt: mintedAt + previewTtlMs,
       });
-      pruneExpired(now);
+      pruneExpired(mintedAt);
       return { ...result, previewToken };
     }
 
@@ -910,29 +1480,396 @@ export const createAntigravityCleanupController = ({
     // Consume token immediately so it cannot be replayed concurrently.
     previews.delete(token);
 
-    // Re-verify via dry-run on the exact previewed IDs that the cascade set has
-    // not expanded beyond what the user confirmed.
-    const verify = await cleanFn({ dryRun: true, ids: stored.targetIds });
-    if (!verify?.ok) return verify;
-    const verifyItems = Array.isArray(verify.items) ? verify.items : [];
-    const unexpected = verifyItems.some((item) => !stored.allIds.has(item.id));
-    if (unexpected || (verify.totalMatched > 0 && verifyItems.length === 0)) {
+    return await withMutationLock(async () => {
+      if (stored.expiresAt <= nowFn()) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'preview-expired',
+          error: 'Cleanup preview expired. Preview cleanup again before deleting.',
+        };
+      }
+      if (stored.createdEpoch !== mutationEpoch) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'preview-stale',
+          error: 'Storage changed since preview. Please preview cleanup again.',
+        };
+      }
+
+      // Re-verify via dry-run on the exact previewed IDs that the cascade set
+      // parses completely and has not expanded beyond what the user confirmed.
+      const verify = await cleanFn({ dryRun: true, ids: stored.targetIds });
+      if (!verify?.ok) return verify;
+      const verifyItems = Array.isArray(verify.items) ? verify.items : [];
+      const verifyUniqueIds = [...new Set(verifyItems.map((item) => item?.id))];
+      const verifyComplete =
+        (verify.unparsedRowCount ?? 0) === 0 &&
+        verifyItems.length === verifyUniqueIds.length &&
+        verifyUniqueIds.length === verify.totalMatched &&
+        verifyUniqueIds.every((id) => isFullSafeConversationId(id));
+      if (!verifyComplete) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'parse-error',
+          version: verify.version ?? null,
+          error: 'Cleanup re-verification could not verify exact conversation IDs. Delete aborted.',
+        };
+      }
+      const unexpected = verifyUniqueIds.some((id) => !stored.allIds.has(id));
+      if (unexpected) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'preview-stale',
+          version: verify.version ?? null,
+          error: 'Matched conversations changed since preview. Please preview cleanup again.',
+        };
+      }
+      if (verify.totalMatched === 0) {
+        return { ...verify, dryRun: false };
+      }
+
+      if (stored.expiresAt <= nowFn()) {
+        return {
+          ok: false,
+          supported: true,
+          reason: 'preview-expired',
+          version: verify.version ?? null,
+          error: 'Cleanup preview expired. Preview cleanup again before deleting.',
+        };
+      }
+
+      const runClean = async () => {
+        try {
+          return await cleanFn({ dryRun: false, ids: stored.targetIds });
+        } finally {
+          invalidatePreviews();
+          onMutated?.();
+        }
+      };
+
+      if (typeof withSessionReservation === 'function') {
+        try {
+          return await withSessionReservation(verifyUniqueIds, runClean);
+        } catch (error) {
+          const code = error?.code;
+          return {
+            ok: false,
+            supported: true,
+            reason:
+              code === 'SESSION_ACTIVE' || code === 'CLEANUP_IN_PROGRESS'
+                ? 'session-active'
+                : 'teardown-failed',
+            version: verify.version ?? null,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      return await runClean();
+    });
+  };
+
+  return { handleClean, invalidatePreviews };
+};
+
+/**
+ * Main-process preview-token controller for `agy conversations compact`
+ * (compact, undo/restore, and delete-backups).
+ * Every mutating operation (`dryRun: false`) requires a short-lived single-use
+ * previewToken minted by a dry-run of the SAME mode, re-verifies exact IDs and
+ * CLI-reported sizes before executing under `withMutationLock`, and optionally
+ * reserves/evicts idle warm ACP sessions via `withSessionReservation` for
+ * `compact` and `undo`.
+ */
+export const createAntigravityCompactController = ({
+  compactFn = compactAntigravityConversations,
+  previewTtlMs = 5 * 60_000,
+  maxPreviews = 20,
+  nowFn = () => Date.now(),
+  withMutationLock = (fn) => fn(),
+  withSessionReservation = null,
+  onMutated = null,
+} = {}) => {
+  const previews = new Map();
+  let mutationEpoch = 0;
+
+  const invalidatePreviews = () => {
+    mutationEpoch += 1;
+    previews.clear();
+  };
+
+  const pruneExpired = (now) => {
+    for (const [token, entry] of previews) {
+      if (entry.expiresAt <= now) previews.delete(token);
+    }
+    while (previews.size > maxPreviews) {
+      const oldest = previews.keys().next().value;
+      if (oldest === undefined) break;
+      previews.delete(oldest);
+    }
+  };
+
+  const handleCompact = async (input = {}) => {
+    const mode = input?.mode === undefined ? 'compact' : input.mode;
+    if (!VALID_COMPACT_MODES.has(mode)) {
+      return {
+        ok: false,
+        supported: false,
+        reason: 'invalid-args',
+        error: 'Invalid compact mode: expected "compact", "undo", or "delete-backups".',
+      };
+    }
+
+    const dryRun = input?.dryRun !== false;
+    const now = nowFn();
+    pruneExpired(now);
+
+    if (dryRun) {
+      let requestedIds;
+      if (input?.ids !== undefined && input?.ids !== null) {
+        if (!Array.isArray(input.ids)) {
+          return {
+            ok: false,
+            supported: false,
+            mode,
+            reason: 'invalid-args',
+            error: 'Invalid ids: expected an array of conversation IDs.',
+          };
+        }
+        requestedIds = [];
+        for (const rawId of input.ids) {
+          if (!isFullSafeConversationId(rawId)) {
+            return {
+              ok: false,
+              supported: false,
+              mode,
+              reason: 'invalid-args',
+              error: `Invalid conversation id: ${String(rawId)}`,
+            };
+          }
+          if (!requestedIds.includes(rawId)) requestedIds.push(rawId);
+        }
+      }
+      if (mode === 'undo' && (!requestedIds || requestedIds.length === 0)) {
+        return {
+          ok: false,
+          supported: false,
+          mode,
+          reason: 'invalid-args',
+          error: 'Undo requires at least one conversation ID.',
+        };
+      }
+
+      const previewEpoch = mutationEpoch;
+      const result = await compactFn({
+        mode,
+        dryRun: true,
+        ids: requestedIds,
+      });
+      if (!result?.ok) return result;
+      if (result.totalMatched === 0) {
+        return { ...result, previewToken: null };
+      }
+
+      const items = Array.isArray(result.items) ? result.items : [];
+      const uniqueIds = [...new Set(items.map((item) => item?.id))];
+      const requestedSet = requestedIds && requestedIds.length > 0 ? new Set(requestedIds) : null;
+      const validItems =
+        items.length > 0 &&
+        (result.unparsedRowCount ?? 0) === 0 &&
+        items.length === uniqueIds.length &&
+        uniqueIds.length === result.totalMatched &&
+        uniqueIds.every((id) => isFullSafeConversationId(id)) &&
+        (!requestedSet || uniqueIds.every((id) => requestedSet.has(id)));
+      if (!validItems) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'parse-error',
+          version: result.version ?? null,
+          error: 'Preview could not verify exact conversation IDs. Operation aborted.',
+        };
+      }
+
+      const itemSizesById = new Map(
+        items.map((item) => [
+          item.id,
+          {
+            sizeBytes: item.sizeBytes,
+            sizeLabel: item.sizeLabel ?? null,
+          },
+        ])
+      );
+      const previewToken = crypto.randomUUID();
+      const mintedAt = nowFn();
+      previews.set(previewToken, {
+        mode,
+        targetIds: uniqueIds,
+        allIds: new Set(uniqueIds),
+        totalBytes: result.totalBytes,
+        totalSizeLabel: result.totalSizeLabel ?? null,
+        itemSizesById,
+        createdEpoch: previewEpoch,
+        createdAt: mintedAt,
+        expiresAt: mintedAt + previewTtlMs,
+      });
+      pruneExpired(mintedAt);
+      return { ...result, previewToken };
+    }
+
+    // Mutating operation: MUST present a valid, unexpired previewToken for the SAME mode.
+    const token = typeof input?.previewToken === 'string' ? input.previewToken.trim() : '';
+    if (!token) {
       return {
         ok: false,
         supported: true,
-        reason: 'preview-stale',
-        version: verify.version ?? null,
-        error: 'Matched conversations changed since preview. Please preview cleanup again.',
+        mode,
+        reason: 'preview-expired',
+        error: 'A confirmed dry-run preview is required before running this operation.',
       };
     }
-    if (verify.totalMatched === 0) {
-      return { ...verify, dryRun: false };
+    const stored = previews.get(token);
+    if (!stored || stored.expiresAt <= now) {
+      previews.delete(token);
+      return {
+        ok: false,
+        supported: true,
+        mode,
+        reason: 'preview-expired',
+        error: 'Preview expired. Run a fresh preview before continuing.',
+      };
+    }
+    if (stored.mode !== mode) {
+      return {
+        ok: false,
+        supported: true,
+        mode,
+        reason: 'preview-mismatch',
+        error: 'Preview token does not match the requested operation. Run a fresh preview.',
+      };
     }
 
-    return cleanFn({ dryRun: false, ids: stored.targetIds });
+    // Consume token immediately so it cannot be replayed concurrently.
+    previews.delete(token);
+
+    return await withMutationLock(async () => {
+      if (stored.expiresAt <= nowFn()) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'preview-expired',
+          error: 'Preview expired. Run a fresh preview before continuing.',
+        };
+      }
+      if (stored.createdEpoch !== mutationEpoch) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'preview-stale',
+          error: 'Storage changed since preview. Please preview again.',
+        };
+      }
+
+      const verify = await compactFn({ mode, dryRun: true, ids: stored.targetIds });
+      if (!verify?.ok) return verify;
+      const verifyItems = Array.isArray(verify.items) ? verify.items : [];
+      const verifyUniqueIds = [...new Set(verifyItems.map((item) => item?.id))];
+      const verifyComplete =
+        (verify.unparsedRowCount ?? 0) === 0 &&
+        verifyItems.length === verifyUniqueIds.length &&
+        verifyUniqueIds.length === verify.totalMatched &&
+        verifyUniqueIds.every((id) => isFullSafeConversationId(id));
+      if (!verifyComplete) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'parse-error',
+          version: verify.version ?? null,
+          error: 'Re-verification could not verify exact conversation IDs. Operation aborted.',
+        };
+      }
+
+      const sameIdSet =
+        verifyUniqueIds.length === stored.allIds.size &&
+        verifyUniqueIds.every((id) => stored.allIds.has(id));
+      const sameTotalSize =
+        verify.totalBytes === stored.totalBytes &&
+        (stored.totalSizeLabel == null ||
+          verify.totalSizeLabel == null ||
+          verify.totalSizeLabel === stored.totalSizeLabel);
+      const sameItemSizes = verifyItems.every((item) => {
+        const expected = stored.itemSizesById.get(item.id);
+        if (!expected) return false;
+        return (
+          item.sizeBytes === expected.sizeBytes &&
+          (expected.sizeLabel == null ||
+            item.sizeLabel == null ||
+            item.sizeLabel === expected.sizeLabel)
+        );
+      });
+      if (!sameIdSet || !sameTotalSize || !sameItemSizes) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'preview-stale',
+          version: verify.version ?? null,
+          error: 'Matched conversations changed since preview. Please preview again.',
+        };
+      }
+
+      if (stored.expiresAt <= nowFn()) {
+        return {
+          ok: false,
+          supported: true,
+          mode,
+          reason: 'preview-expired',
+          version: verify.version ?? null,
+          error: 'Preview expired. Run a fresh preview before continuing.',
+        };
+      }
+
+      const runMutation = async () => {
+        try {
+          return await compactFn({ mode, dryRun: false, ids: verifyUniqueIds });
+        } finally {
+          invalidatePreviews();
+          onMutated?.();
+        }
+      };
+
+      if ((mode === 'compact' || mode === 'undo') && typeof withSessionReservation === 'function') {
+        try {
+          return await withSessionReservation(verifyUniqueIds, runMutation);
+        } catch (error) {
+          const code = error?.code;
+          return {
+            ok: false,
+            supported: true,
+            mode,
+            reason:
+              code === 'SESSION_ACTIVE' || code === 'CLEANUP_IN_PROGRESS'
+                ? 'session-active'
+                : 'teardown-failed',
+            version: verify.version ?? null,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      return await runMutation();
+    });
   };
 
-  return { handleClean };
+  return { handleCompact, invalidatePreviews };
 };
 
 export const antigravityCliHome = () => path.join(os.homedir(), '.gemini', 'antigravity-cli');

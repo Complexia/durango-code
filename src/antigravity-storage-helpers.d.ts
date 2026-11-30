@@ -1,5 +1,5 @@
 import type { Thread } from './store';
-import type { AntigravityConversationsListResult } from './types';
+import type { AntigravityCompactFailedItem, AntigravityConversationsListResult } from './types';
 
 export type StorageThresholdPreset = {
   value: string;
@@ -8,6 +8,29 @@ export type StorageThresholdPreset = {
 };
 
 export declare const ANTIGRAVITY_STORAGE_THRESHOLD_PRESETS: readonly StorageThresholdPreset[];
+export declare const ANTIGRAVITY_COMPACT_MIN_VERSION: string;
+
+export declare function supportsAntigravityCompact(
+  status: AntigravityConversationsListResult | null | undefined
+): boolean;
+
+export type AntigravityCompactFailureSummary = {
+  partial: boolean;
+  compactedCount: number;
+  failedCount: number;
+  message: string;
+};
+
+export declare function formatAntigravityCompactFailure(
+  result:
+    | {
+        error?: string | null;
+        compactedCount?: number;
+        failedItems?: AntigravityCompactFailedItem[];
+      }
+    | null
+    | undefined
+): AntigravityCompactFailureSummary;
 
 export declare function formatStorageBytes(bytes: number | null | undefined): string;
 export declare function formatEditableStorageThreshold(bytes: number | null | undefined): string;
@@ -22,9 +45,13 @@ export declare function parseStorageThresholdInput(
 export type StorageThresholdEvaluation = {
   exceeded: boolean;
   totalBytes: number;
+  savedBytes: number;
+  backupBytes: number;
   thresholdBytes: number | null;
   overByBytes: number;
   totalLabel: string;
+  savedLabel: string;
+  backupLabel: string;
   thresholdLabel: string | null;
 };
 

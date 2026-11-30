@@ -118,9 +118,15 @@ export type AntigravityConversationsListResult =
       ok: true;
       supported: true;
       version: string | null;
+      supportsCompact?: boolean;
       totalCount: number;
       totalBytes: number;
       totalSizeLabel: string;
+      backupCount?: number;
+      backupBytes?: number;
+      backupSizeLabel?: string;
+      backupDir?: string | null;
+      combinedBytes?: number;
       shownCount: number;
       conversations: AntigravityConversationItem[];
     }
@@ -130,6 +136,82 @@ export type AntigravityConversationsListResult =
       reason?: 'not-installed' | 'unsupported-version' | 'invalid-args' | 'parse-error' | 'error';
       version?: string | null;
       error: string;
+    };
+
+export type AntigravityCompactMode = 'compact' | 'undo' | 'delete-backups';
+
+export type AntigravityCompactMatchedItem = {
+  id: string;
+  sizeLabel: string;
+  sizeBytes: number;
+  modifiedAt?: string;
+  title?: string;
+  beforeSizeLabel?: string;
+  beforeBytes?: number;
+  afterSizeLabel?: string;
+  afterBytes?: number;
+  savedBytes?: number;
+};
+
+export type AntigravityCompactFailedItem = {
+  id: string;
+  error: string;
+};
+
+export type AntigravityConversationsCompactInput = {
+  mode?: AntigravityCompactMode;
+  dryRun?: boolean;
+  previewToken?: string;
+  ids?: string[];
+};
+
+export type AntigravityConversationsCompactResult =
+  | {
+      ok: true;
+      supported: true;
+      version: string | null;
+      mode: AntigravityCompactMode;
+      dryRun: boolean;
+      previewToken?: string | null;
+      totalMatched: number;
+      totalBytes: number;
+      totalSizeLabel: string;
+      items: AntigravityCompactMatchedItem[];
+      skippedRecentCount?: number;
+      skippedRecentWindow?: string | null;
+      backupDir?: string | null;
+      compactedCount?: number;
+      beforeBytes?: number;
+      beforeSizeLabel?: string | null;
+      afterBytes?: number;
+      afterSizeLabel?: string | null;
+      savedBytes?: number;
+      savedSizeLabel?: string | null;
+      failedItems?: AntigravityCompactFailedItem[];
+      restoredCount?: number;
+      deletedCount?: number;
+      freedBytes?: number;
+      freedSizeLabel?: string | null;
+    }
+  | {
+      ok: false;
+      supported: boolean;
+      mode?: AntigravityCompactMode;
+      reason?:
+        | 'not-installed'
+        | 'unsupported-version'
+        | 'invalid-args'
+        | 'parse-error'
+        | 'preview-expired'
+        | 'preview-mismatch'
+        | 'preview-stale'
+        | 'session-active'
+        | 'teardown-failed'
+        | 'error';
+      version?: string | null;
+      error: string;
+      compactedCount?: number;
+      failedItems?: AntigravityCompactFailedItem[];
     };
 
 export type AntigravityCleanMatchedItem = {
@@ -175,6 +257,8 @@ export type AntigravityConversationsCleanResult =
         | 'parse-error'
         | 'preview-expired'
         | 'preview-stale'
+        | 'session-active'
+        | 'teardown-failed'
         | 'error';
       version?: string | null;
       error: string;
@@ -1978,6 +2062,10 @@ type OrionCodexBrowserIntegrationStatus = {
       listAntigravityConversations?: (input?: { limit?: number; sort?: 'size' | 'age' }) => Promise<AntigravityConversationsListResult>;
       /** Antigravity conversation cleanup (dry-run preview or explicit delete) via `agy conversations clean`. */
       cleanAntigravityConversations?: (input: AntigravityConversationsCleanInput) => Promise<AntigravityConversationsCleanResult>;
+      /** Antigravity conversation compaction, undo/restore, and backup cleanup via `agy conversations compact` (`agy >= 1.5.20`). */
+      compactAntigravityConversations?: (
+        input: AntigravityConversationsCompactInput
+      ) => Promise<AntigravityConversationsCompactResult>;
       /** Strictly scoped single-session Antigravity cleanup for thread-delete sync. */
       deleteAntigravityThreadSession?: (
         input: AntigravityDeleteThreadSessionInput

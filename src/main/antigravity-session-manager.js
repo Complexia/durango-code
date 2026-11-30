@@ -51,6 +51,8 @@ export const createAntigravitySessionManager = ({
 } = {}) => {
   /** @type {Map<string, any>} */
   const sessions = new Map();
+  /** @type {Set<any>} */
+  const retiringEntries = new Set();
   /** @type {Set<Promise<void>>} */
   const pendingDestroys = new Set();
   /** @type {Map<string, Set<{ promise: Promise<void>, entry: any }>>} */
@@ -58,6 +60,15 @@ export const createAntigravitySessionManager = ({
   /** @type {Set<string>} */
   const cleanupReservedSessionIds = new Set();
   let shuttingDown = false;
+
+  const allLiveEntries = () => {
+    if (retiringEntries.size === 0) return [...sessions.values()];
+    const combined = new Set(sessions.values());
+    for (const entry of retiringEntries) {
+      combined.add(entry);
+    }
+    return [...combined];
+  };
 
   const normalizeSessionId = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
@@ -129,6 +140,7 @@ export const createAntigravitySessionManager = ({
     if (sessions.get(entry.threadId) === entry) {
       sessions.delete(entry.threadId);
     }
+    retiringEntries.delete(entry);
     const closeRecord = { promise: null, entry };
     const op = (async () => {
       if (aliveBeforeDestroy && entry.sessionId) {
@@ -328,6 +340,8 @@ export const createAntigravitySessionManager = ({
 
     if (key && !shuttingDown && !sessions.has(key)) {
       sessions.set(key, entry);
+    } else {
+      retiringEntries.add(entry);
     }
 
     child.stdout?.on?.('data', (data) => {
@@ -377,6 +391,7 @@ export const createAntigravitySessionManager = ({
       if (key && sessions.get(key) === entry) {
         sessions.delete(key);
       }
+      retiringEntries.delete(entry);
       const mcp = entry.orionMcp;
       entry.orionMcp = null;
       try {
@@ -489,22 +504,41 @@ export const createAntigravitySessionManager = ({
   };
 
   /**
-   * Reserves `sessionId` against new acquisitions, disposes any matching active
-   * warm entry, awaits all in-flight closes for `sessionId`, and fails closed
-   * if teardown fails or another live owner still holds `sessionId`.
+   * Iteratively reserves an entire batch of `sessionIds` against new acquisitions
+   * before awaiting any teardown, verifies both active and retiring busy leases
+   * (failing closed with `SESSION_ACTIVE` without killing any busy turn unless
+   * `allowBusy` is explicitly true), disposes matching idle warm entries, awaits
+   * all in-flight closes, and rolls back all reservations cleanly in `finally`.
    */
-  const withSessionCleanupReservation = async (sessionId, fn, { allowThreadIds = null } = {}) => {
-    const target = normalizeSessionId(sessionId);
-    if (!target) {
-      const err = new Error('Invalid Antigravity session id');
+  const reserveSessionsForStorageMutation = async (
+    sessionIds,
+    fn,
+    { allowThreadIds = null, allowBusy = false } = {}
+  ) => {
+    if (!Array.isArray(sessionIds)) {
+      const err = new Error('Invalid Antigravity session ids');
       err.code = 'INVALID_SESSION_ID';
       throw err;
     }
-    if (cleanupReservedSessionIds.has(target)) {
-      const err = new Error('Cleanup is already in progress for this Antigravity session.');
-      err.code = 'CLEANUP_IN_PROGRESS';
-      throw err;
+
+    const targets = [];
+    const targetSet = new Set();
+    for (const rawId of sessionIds) {
+      const normalized = normalizeSessionId(rawId);
+      if (!normalized) {
+        const err = new Error('Invalid Antigravity session id');
+        err.code = 'INVALID_SESSION_ID';
+        throw err;
+      }
+      if (!targetSet.has(normalized)) {
+        targetSet.add(normalized);
+        targets.push(normalized);
+      }
     }
+    if (targets.length === 0) {
+      return await fn();
+    }
+
     const allowedThreads =
       allowThreadIds instanceof Set
         ? allowThreadIds
@@ -512,33 +546,87 @@ export const createAntigravitySessionManager = ({
           ? new Set(allowThreadIds.filter((id) => typeof id === 'string' && id))
           : null;
 
-    cleanupReservedSessionIds.add(target);
+    const entryMatchesTargetSet = (entry) => {
+      if (!entry || entry.destroyed) return false;
+      const active = normalizeSessionId(entry.sessionId);
+      if (active && targetSet.has(active)) return true;
+      const pending = normalizeSessionId(entry.pendingResumeSessionId);
+      if (pending && targetSet.has(pending)) return true;
+      return false;
+    };
+
+    const assertEntryAllowedForMutation = (entry) => {
+      if (allowedThreads && (!entry.threadId || !allowedThreads.has(entry.threadId))) {
+        const err = new Error('Another active thread currently holds this Antigravity session.');
+        err.code = 'SESSION_ACTIVE';
+        throw err;
+      }
+      if (!allowBusy && entry.busy) {
+        const err = new Error('Cannot modify an Antigravity conversation while a turn is running in it.');
+        err.code = 'SESSION_ACTIVE';
+        throw err;
+      }
+    };
+
+    // Synchronous atomic pre-check BEFORE reserving or awaiting any teardown.
+    for (const target of targets) {
+      if (cleanupReservedSessionIds.has(target)) {
+        const err = new Error('Cleanup is already in progress for this Antigravity session.');
+        err.code = 'CLEANUP_IN_PROGRESS';
+        throw err;
+      }
+    }
+    for (const entry of allLiveEntries()) {
+      if (!entryMatchesTargetSet(entry)) continue;
+      assertEntryAllowedForMutation(entry);
+    }
+
+    // Reserve the ENTIRE target set synchronously so no target can be acquired
+    // or start a busy turn while another target is closing.
+    for (const target of targets) {
+      cleanupReservedSessionIds.add(target);
+    }
+
     try {
       for (let pass = 0; pass < 4; pass += 1) {
         const matches = [];
-        for (const entry of sessions.values()) {
-          if (!entry.destroyed && entryMatchesSessionId(entry, target)) {
-            if (allowedThreads && entry.threadId && !allowedThreads.has(entry.threadId)) {
-              const err = new Error('Another active thread currently holds this Antigravity session.');
-              err.code = 'SESSION_ACTIVE';
-              throw err;
-            }
-            matches.push(entry);
+        for (const entry of allLiveEntries()) {
+          if (!entryMatchesTargetSet(entry)) continue;
+          assertEntryAllowedForMutation(entry);
+          matches.push(entry);
+        }
+
+        const pendingRecords = [];
+        const seenPendingRecords = new Set();
+        for (const target of targets) {
+          const bucket = pendingCloses.get(target);
+          if (!bucket) continue;
+          for (const record of bucket) {
+            if (seenPendingRecords.has(record)) continue;
+            seenPendingRecords.add(record);
+            pendingRecords.push(record);
           }
         }
 
-        const pendingRecords = [...(pendingCloses.get(target) ?? [])];
         if (matches.length === 0 && pendingRecords.length === 0) {
           break;
         }
 
-        const destroyOps = matches.map((entry) => ({
-          entry,
-          promise: destroyEntry(entry, { notifyClose: entry.busy }),
-        }));
+        const destroyOps = [];
+        const destroyEntries = new Set();
+        for (const entry of matches) {
+          // Re-verify live busy/ownership state right before evicting.
+          assertEntryAllowedForMutation(entry);
+          destroyEntries.add(entry);
+          destroyOps.push({
+            entry,
+            promise: destroyEntry(entry, { notifyClose: entry.busy }),
+          });
+        }
+
         const allRecords = [
           ...destroyOps,
-          ...pendingRecords.filter((record) => !destroyOps.some((d) => d.entry === record.entry)),
+          ...pendingRecords.filter((record) => !destroyEntries.has(record.entry)),
         ];
         await Promise.all(allRecords.map((record) => record.promise));
 
@@ -558,25 +646,47 @@ export const createAntigravitySessionManager = ({
         }
       }
 
-      // Final fail-closed verification: refuse cleanup if any live owner or
-      // unresolved close still holds this session ID.
-      for (const entry of sessions.values()) {
-        if (!entry.destroyed && entryMatchesSessionId(entry, target)) {
+      // Final fail-closed verification across both active and retiring entries
+      // plus any unresolved closes.
+      for (const entry of allLiveEntries()) {
+        if (entryMatchesTargetSet(entry)) {
           const err = new Error('Another active session currently holds this Antigravity conversation.');
           err.code = 'SESSION_ACTIVE';
           throw err;
         }
       }
-      if ((pendingCloses.get(target)?.size ?? 0) > 0) {
-        const err = new Error('Antigravity session close did not settle before cleanup.');
-        err.code = 'TEARDOWN_FAILED';
-        throw err;
+      for (const target of targets) {
+        if ((pendingCloses.get(target)?.size ?? 0) > 0) {
+          const err = new Error('Antigravity session close did not settle before cleanup.');
+          err.code = 'TEARDOWN_FAILED';
+          throw err;
+        }
       }
 
       return await fn();
     } finally {
-      cleanupReservedSessionIds.delete(target);
+      for (const target of targets) {
+        cleanupReservedSessionIds.delete(target);
+      }
     }
+  };
+
+  /**
+   * Reserves `sessionId` against new acquisitions, disposes any matching active
+   * warm entry, awaits all in-flight closes for `sessionId`, and fails closed
+   * if teardown fails or another live owner still holds `sessionId`.
+   */
+  const withSessionCleanupReservation = async (sessionId, fn, { allowThreadIds = null } = {}) => {
+    const target = normalizeSessionId(sessionId);
+    if (!target) {
+      const err = new Error('Invalid Antigravity session id');
+      err.code = 'INVALID_SESSION_ID';
+      throw err;
+    }
+    return await reserveSessionsForStorageMutation([target], fn, {
+      allowThreadIds,
+      allowBusy: true,
+    });
   };
 
   /**
@@ -604,12 +714,15 @@ export const createAntigravitySessionManager = ({
   // terminated immediately with their close callback fired once when
   // `terminateBusy: true` (explicit logout / app shutdown).
   const disposeAll = async ({ terminateBusy = false } = {}) => {
-    const all = [...sessions.values()];
+    const all = allLiveEntries();
     sessions.clear();
+    retiringEntries.clear();
     const toDestroy = [];
     for (const entry of all) {
+      if (entry.destroyed) continue;
       if (entry.busy && !terminateBusy) {
         entry.retireOnRelease = true;
+        retiringEntries.add(entry);
       } else {
         toDestroy.push(destroyEntry(entry, { notifyClose: entry.busy }));
       }
@@ -646,6 +759,7 @@ export const createAntigravitySessionManager = ({
     acquire,
     disposeThread,
     disposeBySessionId,
+    reserveSessionsForStorageMutation,
     withSessionCleanupReservation,
     getThreadSessionId,
     isSessionCleanupReserved,

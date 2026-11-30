@@ -1,20 +1,25 @@
 import React from 'react';
-import { AlertTriangle, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Archive, HardDrive, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   ANTIGRAVITY_STORAGE_THRESHOLD_PRESETS,
   evaluateStorageThreshold,
+  formatAntigravityCompactFailure,
   formatEditableStorageThreshold,
+  formatStorageBytes,
   nextAntigravityStorageStatusSeq,
   parseStorageThresholdInput,
+  supportsAntigravityCompact,
   thresholdPresetValueForBytes,
 } from '../antigravity-storage-helpers.js';
 import { AntigravityBrandIcon } from '../providerIcons';
 import { useOrionStore } from '../store';
 import { SelectMenu } from './SelectMenu';
 import type {
+  AntigravityCompactMatchedItem,
   AntigravityConversationsCleanInput,
   AntigravityConversationsCleanResult,
+  AntigravityConversationsCompactResult,
   AntigravityConversationsListResult,
 } from '../types';
 
@@ -69,6 +74,33 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   const [confirming, setConfirming] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
 
+  // Compaction & backup management state (`agy >= 1.5.20`)
+  const [compactPreview, setCompactPreview] = React.useState<Extract<
+    AntigravityConversationsCompactResult,
+    { ok: true }
+  > | null>(null);
+  const [compactError, setCompactError] = React.useState<string | null>(null);
+  const [compactPreviewing, setCompactPreviewing] = React.useState(false);
+  const [compacting, setCompacting] = React.useState(false);
+
+  const [backupPanel, setBackupPanel] = React.useState<'none' | 'restore' | 'delete'>('none');
+  const [backupItems, setBackupItems] = React.useState<AntigravityCompactMatchedItem[]>([]);
+  const [backupLoading, setBackupLoading] = React.useState(false);
+  const [backupError, setBackupError] = React.useState<string | null>(null);
+  const [deleteBackupsPreview, setDeleteBackupsPreview] = React.useState<Extract<
+    AntigravityConversationsCompactResult,
+    { ok: true }
+  > | null>(null);
+  const [confirmingDeleteBackups, setConfirmingDeleteBackups] = React.useState(false);
+  const [deletingBackups, setDeletingBackups] = React.useState(false);
+  const [undoPreview, setUndoPreview] = React.useState<Extract<
+    AntigravityConversationsCompactResult,
+    { ok: true }
+  > | null>(null);
+  const [undoTargetId, setUndoTargetId] = React.useState<string | null>(null);
+  const [undoPreviewingId, setUndoPreviewingId] = React.useState<string | null>(null);
+  const [restoring, setRestoring] = React.useState(false);
+
   const presetFromStore = thresholdPresetValueForBytes(thresholdBytes);
   const [customThresholdMode, setCustomThresholdMode] = React.useState(presetFromStore === 'custom');
   const [customThresholdDraft, setCustomThresholdDraft] = React.useState(
@@ -98,6 +130,54 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
   const thresholdEval = antigravityEnabled
     ? evaluateStorageThreshold(status, thresholdBytes)
     : evaluateStorageThreshold(null, null);
+  const compactSupported = Boolean(
+    supportsAntigravityCompact(status) && window.orion?.compactAntigravityConversations
+  );
+  const backupCount = status?.ok ? (status.backupCount ?? 0) : 0;
+  const backupBytes = status?.ok ? (status.backupBytes ?? 0) : 0;
+  const backupSizeLabel = status?.ok ? (status.backupSizeLabel || formatStorageBytes(backupBytes)) : '0 B';
+  const hasBackups = backupCount > 0 || backupBytes > 0;
+  const combinedBytes = status?.ok ? (status.combinedBytes ?? status.totalBytes + backupBytes) : 0;
+  const combinedSizeLabel = status?.ok
+    ? hasBackups
+      ? formatStorageBytes(combinedBytes)
+      : status.totalSizeLabel
+    : '0 B';
+  const anyMutationBusy = deleting || compacting || restoring || deletingBackups;
+
+  const conversationTitleById = React.useMemo(() => {
+    const map = new Map<string, string>();
+    if (status?.ok) {
+      for (const item of status.conversations) {
+        if (item.title && item.title !== '(untitled)') {
+          map.set(item.id, item.title);
+        }
+      }
+    }
+    return map;
+  }, [status]);
+
+  const undoPreviewReqIdRef = React.useRef(0);
+  const backupPanelReqIdRef = React.useRef(0);
+
+  const clearTransientPanels = React.useCallback(() => {
+    undoPreviewReqIdRef.current += 1;
+    backupPanelReqIdRef.current += 1;
+    setPreview(null);
+    setPreviewError(null);
+    setConfirming(false);
+    setCompactPreview(null);
+    setCompactError(null);
+    setBackupPanel('none');
+    setBackupItems([]);
+    setBackupLoading(false);
+    setBackupError(null);
+    setDeleteBackupsPreview(null);
+    setConfirmingDeleteBackups(false);
+    setUndoPreview(null);
+    setUndoTargetId(null);
+    setUndoPreviewingId(null);
+  }, []);
 
   const onStatusChangeRef = React.useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
@@ -138,6 +218,8 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
     void refresh();
     return () => {
       refreshSeqRef.current = nextAntigravityStorageStatusSeq();
+      undoPreviewReqIdRef.current += 1;
+      backupPanelReqIdRef.current += 1;
     };
   }, [refresh]);
 
@@ -228,9 +310,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
         await refresh();
         onCleaned?.();
       } else {
-        if (result.reason === 'preview-expired' || result.reason === 'preview-stale') {
-          setPreview(null);
-        }
+        setPreview(null);
         setPreviewError(result.error || 'Cleanup failed.');
         setConfirming(false);
       }
@@ -239,6 +319,266 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
       setConfirming(false);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handlePreviewCompact = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn) return;
+    setCompactPreviewing(true);
+    setCompactError(null);
+    try {
+      const result = await compactFn({ mode: 'compact', dryRun: true });
+      if (result.ok) {
+        setCompactPreview(result);
+      } else {
+        setCompactPreview(null);
+        setCompactError(result.error || 'Could not preview compaction.');
+      }
+    } catch (error) {
+      setCompactPreview(null);
+      setCompactError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCompactPreviewing(false);
+    }
+  };
+
+  const handleCompactConfirmed = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn || !compactPreview || compactPreview.totalMatched === 0) return;
+    if (!compactPreview.previewToken) {
+      setCompactPreview(null);
+      setCompactError('Compaction preview expired. Preview compaction again before running.');
+      return;
+    }
+    setCompacting(true);
+    setCompactError(null);
+    try {
+      const result = await compactFn({
+        mode: 'compact',
+        dryRun: false,
+        previewToken: compactPreview.previewToken,
+      });
+      if (result.ok) {
+        const count = result.compactedCount ?? result.totalMatched;
+        const sizeDetail =
+          result.beforeSizeLabel && result.afterSizeLabel
+            ? `: ${result.beforeSizeLabel} → ${result.afterSizeLabel}`
+            : '';
+        const savedDetail =
+          typeof result.savedBytes === 'number' && result.savedBytes > 0
+            ? ` (saved ${result.savedSizeLabel || formatStorageBytes(result.savedBytes)})`
+            : '';
+        toast.success('Antigravity conversations compacted', {
+          description: `Compacted ${plural(count, 'conversation')}${sizeDetail}${savedDetail}. Originals kept in backups.`,
+        });
+        setCompactPreview(null);
+        await refresh();
+        onCleaned?.();
+      } else {
+        // The single-use preview token was consumed on submission; clear it so
+        // the user always previews fresh state before retrying.
+        setCompactPreview(null);
+        const failure = formatAntigravityCompactFailure(result);
+        setCompactError(failure.message);
+        if (failure.partial) {
+          await refresh();
+          onCleaned?.();
+        }
+      }
+    } catch (error) {
+      setCompactPreview(null);
+      setCompactError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleOpenRestoreBackups = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn) return;
+    const reqId = ++backupPanelReqIdRef.current;
+    undoPreviewReqIdRef.current += 1;
+    setBackupLoading(true);
+    setBackupError(null);
+    setDeleteBackupsPreview(null);
+    setConfirmingDeleteBackups(false);
+    setUndoPreview(null);
+    setUndoTargetId(null);
+    setUndoPreviewingId(null);
+    try {
+      const result = await compactFn({ mode: 'delete-backups', dryRun: true });
+      if (reqId !== backupPanelReqIdRef.current) return;
+      if (result.ok) {
+        setBackupItems(result.items);
+        setBackupPanel('restore');
+      } else {
+        setBackupItems([]);
+        setBackupPanel('none');
+        setBackupError(result.error || 'Could not load pre-compact backups.');
+      }
+    } catch (error) {
+      if (reqId !== backupPanelReqIdRef.current) return;
+      setBackupItems([]);
+      setBackupPanel('none');
+      setBackupError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (reqId === backupPanelReqIdRef.current) {
+        setBackupLoading(false);
+      }
+    }
+  };
+
+  const handlePreviewUndo = async (conversationId: string) => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn) return;
+    const reqId = ++undoPreviewReqIdRef.current;
+    // Clear any previously confirmed backup preview immediately so clicking
+    // Confirm Restore before the new preview returns can never send a stale token.
+    setUndoPreview(null);
+    setUndoTargetId(null);
+    setUndoPreviewingId(conversationId);
+    setBackupError(null);
+    try {
+      const result = await compactFn({ mode: 'undo', dryRun: true, ids: [conversationId] });
+      if (reqId !== undoPreviewReqIdRef.current) return;
+      if (result.ok && result.totalMatched > 0 && result.previewToken) {
+        setUndoTargetId(conversationId);
+        setUndoPreview(result);
+      } else if (result.ok) {
+        setUndoTargetId(null);
+        setUndoPreview(null);
+        setBackupError('Backup is no longer available for this conversation.');
+      } else {
+        setUndoTargetId(null);
+        setUndoPreview(null);
+        setBackupError(result.error || 'Could not preview restore.');
+      }
+    } catch (error) {
+      if (reqId !== undoPreviewReqIdRef.current) return;
+      setUndoTargetId(null);
+      setUndoPreview(null);
+      setBackupError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (reqId === undoPreviewReqIdRef.current) {
+        setUndoPreviewingId(null);
+      }
+    }
+  };
+
+  const handleConfirmUndo = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn || undoPreviewingId !== null) return;
+    if (!undoPreview || !undoPreview.previewToken || !undoTargetId) {
+      setUndoPreview(null);
+      setUndoTargetId(null);
+      setBackupError('Restore preview expired. Select the backup again before restoring.');
+      return;
+    }
+    setRestoring(true);
+    setBackupError(null);
+    try {
+      const result = await compactFn({
+        mode: 'undo',
+        dryRun: false,
+        previewToken: undoPreview.previewToken,
+      });
+      if (result.ok) {
+        toast.success('Conversation restored from backup', {
+          description: `Restored ${plural(result.restoredCount ?? result.totalMatched, 'conversation')} (${undoPreview.totalSizeLabel}).`,
+        });
+        setUndoPreview(null);
+        setUndoTargetId(null);
+        setBackupPanel('none');
+        setBackupItems([]);
+        await refresh();
+        onCleaned?.();
+      } else {
+        setUndoPreview(null);
+        setUndoTargetId(null);
+        setBackupError(result.error || 'Could not restore conversation from backup.');
+      }
+    } catch (error) {
+      setUndoPreview(null);
+      setUndoTargetId(null);
+      setBackupError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const handlePreviewDeleteBackups = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn) return;
+    const reqId = ++backupPanelReqIdRef.current;
+    undoPreviewReqIdRef.current += 1;
+    setBackupLoading(true);
+    setBackupError(null);
+    setUndoPreview(null);
+    setUndoTargetId(null);
+    setUndoPreviewingId(null);
+    setConfirmingDeleteBackups(false);
+    try {
+      const result = await compactFn({ mode: 'delete-backups', dryRun: true });
+      if (reqId !== backupPanelReqIdRef.current) return;
+      if (result.ok) {
+        setDeleteBackupsPreview(result);
+        setBackupPanel('delete');
+      } else {
+        setDeleteBackupsPreview(null);
+        setBackupPanel('none');
+        setBackupError(result.error || 'Could not preview backup deletion.');
+      }
+    } catch (error) {
+      if (reqId !== backupPanelReqIdRef.current) return;
+      setDeleteBackupsPreview(null);
+      setBackupPanel('none');
+      setBackupError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (reqId === backupPanelReqIdRef.current) {
+        setBackupLoading(false);
+      }
+    }
+  };
+
+  const handleDeleteBackupsConfirmed = async () => {
+    const compactFn = window.orion?.compactAntigravityConversations;
+    if (!compactFn || !deleteBackupsPreview || deleteBackupsPreview.totalMatched === 0) return;
+    if (!deleteBackupsPreview.previewToken) {
+      setDeleteBackupsPreview(null);
+      setConfirmingDeleteBackups(false);
+      setBackupError('Backup deletion preview expired. Preview again before deleting.');
+      return;
+    }
+    setDeletingBackups(true);
+    setBackupError(null);
+    try {
+      const result = await compactFn({
+        mode: 'delete-backups',
+        dryRun: false,
+        previewToken: deleteBackupsPreview.previewToken,
+      });
+      if (result.ok) {
+        toast.success('Pre-compact backups deleted', {
+          description: `Deleted ${plural(result.deletedCount ?? result.totalMatched, 'backup')}, freed ${result.freedSizeLabel || result.totalSizeLabel}.`,
+        });
+        setDeleteBackupsPreview(null);
+        setConfirmingDeleteBackups(false);
+        setBackupPanel('none');
+        setBackupItems([]);
+        await refresh();
+        onCleaned?.();
+      } else {
+        setDeleteBackupsPreview(null);
+        setConfirmingDeleteBackups(false);
+        setBackupError(result.error || 'Could not delete backups.');
+      }
+    } catch (error) {
+      setDeleteBackupsPreview(null);
+      setConfirmingDeleteBackups(false);
+      setBackupError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeletingBackups(false);
     }
   };
 
@@ -263,18 +603,19 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
             {loading
               ? 'Checking…'
               : status?.ok
-                ? `${plural(status.totalCount, 'conversation')} · ${status.totalSizeLabel}`
+                ? hasBackups
+                  ? `${plural(status.totalCount, 'conversation')} · ${combinedSizeLabel} total`
+                  : `${plural(status.totalCount, 'conversation')} · ${status.totalSizeLabel}`
                 : ''}
           </span>
           <button
             type="button"
             className="usage-icon-button h-6 w-6"
             onClick={() => {
-              setPreview(null);
-              setConfirming(false);
+              clearTransientPanels();
               void refresh();
             }}
-            disabled={loading || deleting}
+            disabled={loading || anyMutationBusy}
             title="Refresh Antigravity storage"
             aria-label="Refresh Antigravity storage"
           >
@@ -296,24 +637,65 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                 <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-300" />
                 <span className="leading-snug">
                   Antigravity local storage is{' '}
-                  <strong className="font-semibold text-amber-100">{thresholdEval.totalLabel}</strong> — above your{' '}
+                  <strong className="font-semibold text-amber-100">{thresholdEval.totalLabel}</strong>
+                  {thresholdEval.backupBytes > 0 && (
+                    <>
+                      {' '}
+                      ({thresholdEval.savedLabel} conversations + {thresholdEval.backupLabel} backups)
+                    </>
+                  )}{' '}
+                  — above your{' '}
                   <strong className="font-semibold text-amber-100">{thresholdEval.thresholdLabel}</strong> warning
                   threshold.
                 </span>
               </div>
-              <button
-                type="button"
-                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-amber-300/40 bg-amber-400/15 px-2.5 text-[11.5px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-50"
-                onClick={() => void handlePreview()}
-                disabled={previewing || deleting || status.totalCount === 0}
-              >
-                <span>{previewing ? 'Previewing…' : 'Preview cleanup'}</span>
-              </button>
+              {status.totalCount === 0 && hasBackups && compactSupported ? (
+                <button
+                  type="button"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-amber-300/40 bg-amber-400/15 px-2.5 text-[11.5px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-50"
+                  onClick={() => void handlePreviewDeleteBackups()}
+                  disabled={backupLoading || anyMutationBusy}
+                >
+                  <span>{backupLoading ? 'Loading…' : 'Preview backup cleanup'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-amber-300/40 bg-amber-400/15 px-2.5 text-[11.5px] font-medium text-amber-100 transition-colors hover:bg-amber-400/25 disabled:opacity-50"
+                  onClick={() => void handlePreview()}
+                  disabled={previewing || anyMutationBusy || status.totalCount === 0}
+                >
+                  <span>{previewing ? 'Previewing…' : 'Preview cleanup'}</span>
+                </button>
+              )}
             </div>
           )}
 
           {status?.ok && (
             <>
+              {hasBackups && (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>
+                      Saved conversations:{' '}
+                      <strong className="usage-num font-medium text-[var(--text-primary)]">
+                        {status.totalSizeLabel}
+                      </strong>
+                    </span>
+                    <span>
+                      Pre-compact backups:{' '}
+                      <strong className="usage-num font-medium text-[var(--text-primary)]">
+                        {backupSizeLabel}
+                      </strong>{' '}
+                      <span className="text-[var(--text-muted)]">({plural(backupCount, 'backup')})</span>
+                    </span>
+                  </div>
+                  <span className="usage-num font-medium text-[var(--text-primary)]">
+                    Total {combinedSizeLabel}
+                  </span>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                   <HardDrive size={13} className="shrink-0 opacity-70" />
@@ -325,7 +707,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                       label: preset.label,
                     }))}
                     onChange={handlePresetChange}
-                    disabled={previewing || deleting}
+                    disabled={previewing || anyMutationBusy}
                     compact
                     align="left"
                   />
@@ -335,13 +717,17 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                   type="button"
                   className="usage-limits-refresh"
                   onClick={() => void handlePreview()}
-                  disabled={previewing || deleting || status.totalCount === 0}
+                  disabled={previewing || anyMutationBusy || status.totalCount === 0}
                 >
                   <span>{previewing ? 'Previewing…' : 'Preview cleanup'}</span>
                 </button>
               </div>
 
-              {previewError && <p className="usage-empty-note text-[var(--danger)]">{previewError}</p>}
+              {previewError && (
+                <p role="alert" className="usage-empty-note text-[var(--danger)]">
+                  {previewError}
+                </p>
+              )}
 
               {preview && preview.totalMatched === 0 && (
                 <p className="usage-empty-note">No conversations matched this cleanup rule.</p>
@@ -386,7 +772,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                           type="button"
                           className="usage-limits-refresh"
                           onClick={() => setPreview(null)}
-                          disabled={deleting}
+                          disabled={anyMutationBusy}
                         >
                           Cancel
                         </button>
@@ -394,7 +780,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                           type="button"
                           className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20 disabled:opacity-50"
                           onClick={() => setConfirming(true)}
-                          disabled={deleting}
+                          disabled={anyMutationBusy}
                         >
                           <Trash2 size={12} />
                           <span>Delete {plural(preview.matchedMain, 'conversation')}…</span>
@@ -409,7 +795,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                           type="button"
                           className="usage-limits-refresh"
                           onClick={() => setConfirming(false)}
-                          disabled={deleting}
+                          disabled={anyMutationBusy}
                         >
                           Keep
                         </button>
@@ -417,7 +803,7 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                           type="button"
                           className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--danger)] px-2.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                           onClick={() => void handleDeleteConfirmed()}
-                          disabled={deleting}
+                          disabled={anyMutationBusy}
                         >
                           <Trash2 size={12} />
                           <span>{deleting ? 'Deleting…' : 'Confirm delete'}</span>
@@ -425,6 +811,372 @@ export const AntigravityStorageCard = React.memo(function AntigravityStorageCard
                       </>
                     )}
                   </div>
+                </div>
+              )}
+
+              {compactSupported && (
+                <div className="mt-3 space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                        Compact idle conversations
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Shrink idle conversation databases on disk while keeping originals as restorable backups.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="usage-limits-refresh"
+                      onClick={() => void handlePreviewCompact()}
+                      disabled={compactPreviewing || anyMutationBusy || status.totalCount === 0}
+                    >
+                      <span>{compactPreviewing ? 'Previewing…' : 'Preview compact'}</span>
+                    </button>
+                  </div>
+
+                  {compactError && (
+                    <p role="alert" className="usage-empty-note text-[var(--danger)]">
+                      {compactError}
+                    </p>
+                  )}
+
+                  {compactPreview && compactPreview.totalMatched === 0 && (
+                    <p className="usage-empty-note">
+                      No idle conversations need compaction.
+                      {(compactPreview.skippedRecentCount ?? 0) > 0 && (
+                        <>
+                          {' '}
+                          Skipping {plural(compactPreview.skippedRecentCount ?? 0, 'conversation')} modified in the
+                          last {compactPreview.skippedRecentWindow || '10m'}.
+                        </>
+                      )}
+                    </p>
+                  )}
+
+                  {compactPreview && compactPreview.totalMatched > 0 && (
+                    <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-[12px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          Will compact {plural(compactPreview.totalMatched, 'idle conversation')}{' '}
+                          <span className="usage-num text-[var(--text-secondary)]">
+                            ({compactPreview.totalSizeLabel} on disk)
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          Dry-run preview · originals kept as backups
+                        </span>
+                      </div>
+
+                      {(compactPreview.skippedRecentCount ?? 0) > 0 && (
+                        <div className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                          Skipping {plural(compactPreview.skippedRecentCount ?? 0, 'recently modified conversation')} (last{' '}
+                          {compactPreview.skippedRecentWindow || '10m'}).
+                        </div>
+                      )}
+
+                      {compactPreview.items.length > 0 && (
+                        <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto border-t border-[var(--border-subtle)] pt-2 text-[11.5px] text-[var(--text-secondary)]">
+                          {compactPreview.items.slice(0, 8).map((item) => (
+                            <li key={item.id} className="flex items-center justify-between gap-3">
+                              <span className="min-w-0 flex-1 truncate" title={item.title || item.id}>
+                                {item.title || item.id}
+                              </span>
+                              {item.modifiedAt && (
+                                <span className="shrink-0 text-[var(--text-muted)]">{item.modifiedAt}</span>
+                              )}
+                              <span className="usage-num w-16 shrink-0 text-right">{item.sizeLabel}</span>
+                            </li>
+                          ))}
+                          {compactPreview.items.length > 8 && (
+                            <li className="text-[11px] text-[var(--text-muted)]">
+                              +{plural(compactPreview.items.length - 8, 'more conversation')}
+                            </li>
+                          )}
+                        </ul>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                        <button
+                          type="button"
+                          className="usage-limits-refresh"
+                          onClick={() => setCompactPreview(null)}
+                          disabled={anyMutationBusy}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          onClick={() => void handleCompactConfirmed()}
+                          disabled={anyMutationBusy}
+                        >
+                          <Archive size={12} />
+                          <span>
+                            {compacting
+                              ? 'Compacting…'
+                              : `Compact ${plural(compactPreview.totalMatched, 'conversation')}`}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {hasBackups && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[12px] font-medium text-[var(--text-primary)]">
+                            <span>Pre-compact backups</span>
+                            <span className="usage-num inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-px text-[10.5px] font-medium text-[var(--text-secondary)]">
+                              {plural(backupCount, 'backup')} · {backupSizeLabel}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            Restore an original conversation from backup, or delete backups to reclaim disk space.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            className="usage-limits-refresh"
+                            onClick={() => void handleOpenRestoreBackups()}
+                            disabled={backupLoading || anyMutationBusy}
+                          >
+                            <RotateCcw size={11} />
+                            <span>{backupLoading && backupPanel !== 'delete' ? 'Loading…' : 'Restore…'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 text-[11.5px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20 disabled:opacity-50"
+                            onClick={() => void handlePreviewDeleteBackups()}
+                            disabled={backupLoading || anyMutationBusy}
+                          >
+                            <Trash2 size={11} />
+                            <span>Delete backups</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {backupError && (
+                        <p role="alert" className="usage-empty-note text-[var(--danger)]">
+                          {backupError}
+                        </p>
+                      )}
+
+                      {backupPanel === 'restore' && (
+                        <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-[12px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-[var(--text-primary)]">
+                              Restore a conversation from backup
+                            </span>
+                            <button
+                              type="button"
+                              className="usage-limits-refresh"
+                              onClick={() => {
+                                undoPreviewReqIdRef.current += 1;
+                                backupPanelReqIdRef.current += 1;
+                                setBackupPanel('none');
+                                setUndoPreview(null);
+                                setUndoTargetId(null);
+                                setUndoPreviewingId(null);
+                              }}
+                              disabled={anyMutationBusy}
+                            >
+                              Close
+                            </button>
+                          </div>
+
+                          {backupItems.length === 0 ? (
+                            <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">
+                              No pre-compact backups found.
+                            </p>
+                          ) : (
+                            <ul className="mt-2 max-h-40 space-y-1.5 overflow-y-auto border-t border-[var(--border-subtle)] pt-2 text-[11.5px] text-[var(--text-secondary)]">
+                              {backupItems.map((item) => {
+                                const title = conversationTitleById.get(item.id);
+                                const accessibleLabel = title || item.title || item.id;
+                                const isSelected = undoTargetId === item.id;
+                                return (
+                                  <li
+                                    key={item.id}
+                                    className={`flex items-center justify-between gap-2 rounded px-1.5 py-1 ${
+                                      isSelected ? 'bg-[var(--bg-elevated)]' : ''
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div
+                                        className={`truncate ${title ? 'text-[var(--text-primary)]' : 'font-mono text-[11px]'}`}
+                                        title={item.id}
+                                      >
+                                        {title || item.id}
+                                      </div>
+                                      {title && (
+                                        <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                          {item.id}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span className="usage-num shrink-0 text-[var(--text-muted)]">
+                                      {item.sizeLabel}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="usage-limits-refresh"
+                                      aria-label={`Restore backup for ${accessibleLabel}`}
+                                      onClick={() => void handlePreviewUndo(item.id)}
+                                      disabled={undoPreviewingId === item.id || anyMutationBusy}
+                                    >
+                                      <span>{undoPreviewingId === item.id ? 'Checking…' : 'Restore'}</span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+
+                          {undoPreview && undoTargetId && (
+                            <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                              <span className="mr-auto text-[11.5px] text-amber-200">
+                                Restore{' '}
+                                <strong className="font-medium">
+                                  {conversationTitleById.get(undoTargetId) || undoTargetId}
+                                </strong>{' '}
+                                ({undoPreview.totalSizeLabel})? Turns added since compacting will be lost.
+                              </span>
+                              <button
+                                type="button"
+                                className="usage-limits-refresh"
+                                onClick={() => {
+                                  undoPreviewReqIdRef.current += 1;
+                                  setUndoPreview(null);
+                                  setUndoTargetId(null);
+                                  setUndoPreviewingId(null);
+                                }}
+                                disabled={anyMutationBusy}
+                              >
+                                Keep current
+                              </button>
+                              <button
+                                type="button"
+                                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/20 px-2.5 text-[12px] font-medium text-amber-100 transition-colors hover:bg-amber-500/30 disabled:opacity-50"
+                                onClick={() => void handleConfirmUndo()}
+                                disabled={
+                                  anyMutationBusy ||
+                                  undoPreviewingId !== null ||
+                                  !undoPreview?.previewToken ||
+                                  !undoTargetId
+                                }
+                              >
+                                <RotateCcw size={12} />
+                                <span>{restoring ? 'Restoring…' : 'Confirm restore'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {backupPanel === 'delete' && deleteBackupsPreview && (
+                        <>
+                          {deleteBackupsPreview.totalMatched === 0 ? (
+                            <p className="usage-empty-note">No pre-compact backups found.</p>
+                          ) : (
+                            <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-[12px]">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium text-[var(--text-primary)]">
+                                  Will delete {plural(deleteBackupsPreview.totalMatched, 'pre-compact backup')}{' '}
+                                  <span className="usage-num text-[var(--text-secondary)]">
+                                    ({deleteBackupsPreview.totalSizeLabel})
+                                  </span>
+                                </span>
+                                <span className="text-[11px] text-[var(--text-muted)]">
+                                  Dry-run preview · compacted conversations stay intact
+                                </span>
+                              </div>
+
+                              {deleteBackupsPreview.items.length > 0 && (
+                                <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto border-t border-[var(--border-subtle)] pt-2 text-[11.5px] text-[var(--text-secondary)]">
+                                  {deleteBackupsPreview.items.slice(0, 8).map((item) => {
+                                    const title = conversationTitleById.get(item.id);
+                                    return (
+                                      <li key={item.id} className="flex items-center justify-between gap-3">
+                                        <span
+                                          className={`min-w-0 flex-1 truncate ${title ? '' : 'font-mono text-[11px]'}`}
+                                          title={item.id}
+                                        >
+                                          {title || item.id}
+                                        </span>
+                                        <span className="usage-num w-16 shrink-0 text-right">{item.sizeLabel}</span>
+                                      </li>
+                                    );
+                                  })}
+                                  {deleteBackupsPreview.items.length > 8 && (
+                                    <li className="text-[11px] text-[var(--text-muted)]">
+                                      +{plural(deleteBackupsPreview.items.length - 8, 'more backup')}
+                                    </li>
+                                  )}
+                                </ul>
+                              )}
+
+                              <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                                {!confirmingDeleteBackups ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="usage-limits-refresh"
+                                      onClick={() => {
+                                        backupPanelReqIdRef.current += 1;
+                                        setDeleteBackupsPreview(null);
+                                        setBackupPanel('none');
+                                      }}
+                                      disabled={anyMutationBusy}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20 disabled:opacity-50"
+                                      onClick={() => setConfirmingDeleteBackups(true)}
+                                      disabled={anyMutationBusy}
+                                    >
+                                      <Trash2 size={12} />
+                                      <span>
+                                        Delete {plural(deleteBackupsPreview.totalMatched, 'backup')}…
+                                      </span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="mr-auto text-[11.5px] text-[var(--danger)]">
+                                      Permanently delete {plural(deleteBackupsPreview.totalMatched, 'backup')} (
+                                      {deleteBackupsPreview.totalSizeLabel})? Compaction cannot be undone afterward.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="usage-limits-refresh"
+                                      onClick={() => setConfirmingDeleteBackups(false)}
+                                      disabled={anyMutationBusy}
+                                    >
+                                      Keep
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--danger)] px-2.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                                      onClick={() => void handleDeleteBackupsConfirmed()}
+                                      disabled={anyMutationBusy}
+                                    >
+                                      <Trash2 size={12} />
+                                      <span>{deletingBackups ? 'Deleting…' : 'Confirm delete'}</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
