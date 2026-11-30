@@ -1,7 +1,7 @@
 import { app } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise } from './shell-env.js';
+import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
 
 const settingsFileName = 'mcp-settings.json';
 const reservedServerNames = new Set(['orion']);
@@ -130,6 +130,16 @@ export const readConfiguredMcps = async (options = {}) => {
       const env = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...options.env };
       // Match the app-server supervisor's environment cleanup.
       delete env.ELECTRON_RUN_AS_NODE;
+      if (process.platform === 'win32') {
+        const spec = spawnSpecForArgv([command, ...args], { env });
+        return execFileAsync(spec.command, spec.args, {
+          ...spec.options,
+          env,
+          cwd: runOptions?.cwd ?? shellCwd,
+          timeout: 15000,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+      }
       return execFileAsync(options.shell || loginShell, ['-lc', script], {
         env,
         cwd: shellCwd,

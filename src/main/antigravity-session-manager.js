@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { killAgentChild, trackAgentShutdown } from './run-registry.js';
-import { loginShell, shellQuote } from './shell-env.js';
+import { spawnInShell } from './shell-env.js';
 import { ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS, closeAntigravitySession } from './antigravity-protocol.js';
 
 // Persistent per-thread `agy acp` process pool.
@@ -19,11 +19,12 @@ export const ANTIGRAVITY_SESSION_IDLE_MS = 10 * 60 * 1000;
 export const MAX_IDLE_ANTIGRAVITY_SESSIONS = 3;
 
 const defaultSpawnProcess = ({ commandArgs, cwd, env }) =>
-  spawn(loginShell, ['-lc', commandArgs.map(shellQuote).join(' ')], {
+  spawnInShell(commandArgs, {
     cwd,
     env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) },
     stdio: ['pipe', 'pipe', 'pipe'],
-  });
+    detached: process.platform !== 'win32',
+  }, spawn);
 
 // envKey: what of the spawn environment must match to reuse a warm process
 // (the run's DURANGO_MODEL), since a running process keeps its environment.

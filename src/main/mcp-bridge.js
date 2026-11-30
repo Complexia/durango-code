@@ -81,6 +81,7 @@ export const handleSubagentStarted = (payload) => {
   const pending = pendingSubagentSpawns.get(payload?.spawnId);
   if (!pending?.background) return { ok: false };
   pendingSubagentSpawns.delete(payload.spawnId);
+  pending.cleanup?.();
   const entry = backgroundSubagents.start(payload.spawnId, {
     driverThreadId: pending.threadId,
     childThreadId: String(payload.childThreadId ?? ''),
@@ -99,6 +100,7 @@ export const handleSubagentResult = (payload) => {
   const pending = pendingSubagentSpawns.get(payload?.spawnId);
   if (pending) {
     pendingSubagentSpawns.delete(payload.spawnId);
+    pending.cleanup?.();
     // Stopped or deleted by the user (not a failure of its own).
     pending.onOutcome?.({ stopped: payload.stopped === true });
     pending.resolve(subagentOutcomeText(payload));
@@ -135,7 +137,25 @@ export const discardSubagentReports = (threadIds) => {
 
 // Orchestration: stop_subagent calls waiting on the renderer to halt the
 // subthread and report back via the orchestration:subagentStopResult invoke.
-export const pendingSubagentStops = new Map(); // stopId -> { resolve }
+export const pendingSubagentStops = new Map(); // stopId -> { resolve, cleanup }
+
+// Drains and settles every pending spawn/stop promise when the renderer window
+// closes or the app quits so waiting bridge/SDK tool calls never hang forever.
+export const cancelPendingSubagentRequests = (
+  reason = 'the Durango Code window is no longer available.'
+) => {
+  for (const [spawnId, pending] of [...pendingSubagentSpawns.entries()]) {
+    pendingSubagentSpawns.delete(spawnId);
+    pending.cleanup?.();
+    pending.onOutcome?.({ stopped: true });
+    pending.resolve(`Unable to spawn subagent: ${reason}`);
+  }
+  for (const [stopId, pending] of [...pendingSubagentStops.entries()]) {
+    pendingSubagentStops.delete(stopId);
+    pending.cleanup?.();
+    pending.resolve(`Unable to stop subagent: ${reason}`);
+  }
+};
 
 // Ask the renderer to run a subagent subthread and resolve with its final
 // report. Failures resolve as text (never reject) so every caller — the
@@ -146,8 +166,18 @@ export const pendingSubagentStops = new Map(); // stopId -> { resolve }
 // `background`: resolve once the subthread has started instead of when it
 // finishes (handleSubagentStarted); the report then waits in
 // backgroundSubagents.
-export const requestSubagentSpawn = ({ getSender, threadId, projectPath, accessMode }, args, { onOutcome, background = false } = {}) =>
+export const requestSubagentSpawn = (
+  { getSender, threadId, projectPath, accessMode, abortController },
+  args,
+  { onOutcome, background = false, signal } = {}
+) =>
   new Promise((resolve) => {
+    const abortSignal = signal ?? abortController?.signal;
+    if (abortSignal?.aborted) {
+      onOutcome?.({ stopped: true });
+      resolve('Unable to spawn subagent: the parent run was aborted.');
+      return;
+    }
     // Read the sender at call time: sessions rebind it when the window
     // closes and reopens.
     const sender = getSender();
@@ -156,7 +186,32 @@ export const requestSubagentSpawn = ({ getSender, threadId, projectPath, accessM
       return;
     }
     const spawnId = crypto.randomUUID();
-    pendingSubagentSpawns.set(spawnId, { resolve, onOutcome, background, getSender, threadId });
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      pendingSubagentSpawns.delete(spawnId);
+      onOutcome?.({ stopped: true });
+      resolve('Unable to spawn subagent: the parent run was aborted.');
+    };
+    const cleanup = () => {
+      abortSignal?.removeEventListener('abort', onAbort);
+    };
+    const settle = (text) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(text);
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    pendingSubagentSpawns.set(spawnId, {
+      resolve: settle,
+      onOutcome,
+      background,
+      getSender,
+      threadId,
+      cleanup,
+    });
     try {
       sender.send('orchestration:spawnRequest', {
         spawnId,
@@ -171,21 +226,47 @@ export const requestSubagentSpawn = ({ getSender, threadId, projectPath, accessM
       });
     } catch {
       pendingSubagentSpawns.delete(spawnId);
-      resolve('Unable to spawn subagent: the Durango Code window is no longer available.');
+      settle('Unable to spawn subagent: the Durango Code window is no longer available.');
     }
   });
 
 // Ask the renderer to stop a running subagent subthread of the calling
 // driver thread. Resolves as text for the same reason as spawns above.
-export const requestSubagentStop = ({ getSender, threadId }, args) =>
+export const requestSubagentStop = (
+  { getSender, threadId, abortController },
+  args,
+  { signal } = {}
+) =>
   new Promise((resolve) => {
+    const abortSignal = signal ?? abortController?.signal;
+    if (abortSignal?.aborted) {
+      resolve('Unable to stop subagent: the parent run was aborted.');
+      return;
+    }
     const sender = getSender();
     if (!sender || sender.isDestroyed()) {
       resolve('Unable to stop subagent: the Durango Code window is no longer available.');
       return;
     }
     const stopId = crypto.randomUUID();
-    pendingSubagentStops.set(stopId, { resolve });
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      pendingSubagentStops.delete(stopId);
+      resolve('Unable to stop subagent: the parent run was aborted.');
+    };
+    const cleanup = () => {
+      abortSignal?.removeEventListener('abort', onAbort);
+    };
+    const settle = (text) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(text);
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    pendingSubagentStops.set(stopId, { resolve: settle, cleanup });
     try {
       sender.send('orchestration:stopRequest', {
         stopId,
@@ -196,7 +277,7 @@ export const requestSubagentStop = ({ getSender, threadId }, args) =>
       });
     } catch {
       pendingSubagentStops.delete(stopId);
-      resolve('Unable to stop subagent: the Durango Code window is no longer available.');
+      settle('Unable to stop subagent: the Durango Code window is no longer available.');
     }
   });
 
@@ -293,23 +374,34 @@ export const callMcpToolFromBridgeSession = async (bridgeToken, serverName, tool
   });
 };
 
-let mcpBridgeInstanceIdCache = null;
-// The single-instance lock already prevents two processes from sharing one
-// profile. Hashing userData keeps dev and packaged profiles distinct while
-// leaving one stable socket path that can be unlinked on restart. Computed
-// lazily because the dev build swaps userData after startup imports.
-const mcpBridgeInstanceId = () => {
-  mcpBridgeInstanceIdCache ??= crypto
+// macOS limits Unix domain socket `sun_path` to 104 bytes including the NUL
+// terminator. Stay safely underneath it by falling back to a short tmpdir path
+// when the userData directory path is too long.
+export const UNIX_SOCKET_MAX_PATH_BYTES = 100;
+
+export const resolveMcpBridgeSocketPath = ({
+  userDataDir = app.getPath('userData'),
+  tmpDir = os.tmpdir(),
+  platform = process.platform,
+} = {}) => {
+  const instanceId = crypto
     .createHash('sha256')
-    .update(app.getPath('userData'))
+    .update(String(userDataDir))
     .digest('hex')
     .slice(0, 16);
-  return mcpBridgeInstanceIdCache;
+  if (platform === 'win32') return `\\\\.\\pipe\\orion-mcp-${instanceId}`;
+  const preferred = path.join(userDataDir, `orion-mcp-${instanceId}.sock`);
+  if (Buffer.byteLength(preferred, 'utf8') <= UNIX_SOCKET_MAX_PATH_BYTES) {
+    return preferred;
+  }
+  const tmpCandidate = path.join(tmpDir, `omcp-${instanceId}.sock`);
+  if (Buffer.byteLength(tmpCandidate, 'utf8') <= UNIX_SOCKET_MAX_PATH_BYTES) {
+    return tmpCandidate;
+  }
+  return path.join('/tmp', `omcp-${instanceId}.sock`);
 };
-export const mcpBridgeSocketPath = () =>
-  process.platform === 'win32'
-    ? `\\\\.\\pipe\\orion-mcp-${mcpBridgeInstanceId()}`
-    : path.join(app.getPath('userData'), `orion-mcp-${mcpBridgeInstanceId()}.sock`);
+
+export const mcpBridgeSocketPath = () => resolveMcpBridgeSocketPath();
 
 const { createOrionMcpBridgeHandler } = mcpBridgeShimModule;
 
@@ -504,6 +596,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     }
     const text = await requestSubagentSpawn(session, args, {
       background: spawnsSubagentsInBackground(session.providerId),
+      signal: session.abortController?.signal,
     });
     return finish(true, text);
   }
@@ -528,7 +621,9 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
         'stop_subagent takes optional string `model`/`title` and boolean `all` arguments.'
       );
     }
-    const text = await requestSubagentStop(session, args);
+    const text = await requestSubagentStop(session, args, {
+      signal: session.abortController?.signal,
+    });
     return finish(true, text);
   }
   if (tool === 'read_thread') {
@@ -628,10 +723,26 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
   return finish(false, `Unknown tool: ${tool}`);
 };
 
-export const handleMcpBridgeConnection = (socket) => {
+export const MCP_BRIDGE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+
+export const handleMcpBridgeConnection = (
+  socket,
+  { maxBufferBytes = MCP_BRIDGE_MAX_BUFFER_BYTES } = {}
+) => {
   let buffer = '';
+  let bufferBytes = 0;
   socket.on('data', (chunk) => {
-    buffer += chunk.toString();
+    const text = chunk.toString('utf8');
+    const chunkBytes = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(text, 'utf8');
+    if (bufferBytes + chunkBytes > maxBufferBytes) {
+      buffer = '';
+      bufferBytes = 0;
+      try {
+        socket.destroy(new Error('MCP bridge message exceeded maximum buffer size.'));
+      } catch {}
+      return;
+    }
+    buffer += text;
     let newline;
     while ((newline = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, newline).trim();
@@ -660,6 +771,7 @@ export const handleMcpBridgeConnection = (socket) => {
       }
       void dispatchBridgeToolCall(session, message.tool, message.args).then(sendReply);
     }
+    bufferBytes = Buffer.byteLength(buffer, 'utf8');
   });
   socket.on('error', () => {});
 };
@@ -958,6 +1070,11 @@ export const ensureMcpBridge = () => {
           resolve();
         });
       });
+      if (process.platform !== 'win32') {
+        try {
+          await fs.chmod(socketPath, 0o600);
+        } catch {}
+      }
       mcpBridgeServer = server;
       return { shimPath, socketPath };
     })().catch((error) => {
@@ -1507,9 +1624,17 @@ export const cleanupLegacyMcpBridgeConfigs = async () => {
   // Per-run plugins are disposable. A crash may leave an old tokenized
   // directory behind, but no active process can legitimately use it after a
   // fresh app launch.
-  await fs
-    .rm(path.join(app.getPath('userData'), 'mcp-runs'), { recursive: true, force: true })
-    .catch(() => {});
+      await Promise.all([
+        fs
+          .rm(path.join(app.getPath('userData'), 'mcp-runs'), { recursive: true, force: true })
+          .catch(() => {}),
+        fs
+          .rm(path.join(app.getPath('userData'), 'orion-mcp-runs'), {
+            recursive: true,
+            force: true,
+          })
+          .catch(() => {}),
+      ]);
 
   const grokConfigPath = path.join(os.homedir(), '.grok', 'config.toml');
   try {

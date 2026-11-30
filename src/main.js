@@ -115,6 +115,7 @@ import { sanitizeInitialActivities } from './subagent-reports.js';
 import {
   ackSubagentReports,
   callMcpToolFromBridgeSession,
+  cancelPendingSubagentRequests,
   closeMcpBridge,
   discardSubagentReports,
   registerBotToolsBridge,
@@ -174,6 +175,7 @@ import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } fro
 import { createProjectFileReader, createProjectNotesReader, setProjectFileReader, setProjectNotesReader } from './main/project-notes-tool.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
 import { clearThreadsStorage, readThreadById, readThreadsByIds, readThreadsForSync, readThreadsBatch, readThreadRawSync, readThreadShells, readThreadsIndex, searchThreadBodies, searchThreadExcerpts, warmThreadSearch, writeThreadsPatch, writeThreadsPatchSync } from './main/thread-storage.js';
+import { createAttachmentProtocolHandler } from './main/attachment-protocol.js';
 import { ensureMediaExtension, getMimeTypeForMediaPath, mediaPreviewExtensions, sanitizeAttachmentName } from './main/media.js';
 import { convertHeicToJpeg, isHeicInput, jpegNameForHeic } from './main/heic.js';
 import {
@@ -193,7 +195,7 @@ import {
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getNoProjectDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
 import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, getProviderStatuses, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns, waitForPendingAgentShutdowns } from './main/run-registry.js';
-import { checkCommandAvailable, execFileAsync, loginShell, runShellCommand, shellPathSyncPromise, shellQuote, startShellPathSync } from './main/shell-env.js';
+import { checkCommandAvailable, execFileAsync, launchPathInTerminal, loginShell, runShellCommand, shellPathSyncPromise, shellQuote, spawnInShell, spawnSpecForArgv, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from './main/stream-adapters.js';
 import { syncOrchestrationInstructionFiles } from './main/orchestration-files.js';
@@ -1635,87 +1637,10 @@ app.whenReady().then(async () => {
   protocol.handle(SOURCE_ATTACHMENT_PROTOCOL, sourceAttachments.handle);
   protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
 
-  protocol.handle(attachmentProtocol, async (request) => {
-    try {
-      const url = new URL(request.url);
-      // The renderer may pass several `path` candidates for one media
-      // reference (e.g. a relative markdown path resolved against the project
-      // dir and against the grok session dir) — serve the first that exists.
-      const requestedPaths = url.searchParams.getAll('path');
-      const attachmentDir = path.resolve(getAttachmentDirectoryPath());
-      const candidatePaths = requestedPaths.length
-        ? requestedPaths.map((requestedPath) =>
-            path.resolve(
-              /^~[\\/]/.test(requestedPath)
-                ? path.join(os.homedir(), requestedPath.slice(2))
-                : requestedPath
-            )
-          )
-        : [
-            path.resolve(
-              getAttachmentDirectoryPath(),
-              path.basename(decodeURIComponent(url.pathname.replace(/^\/+/, '')))
-            ),
-          ];
-
-      let filePath = null;
-      let stats = null;
-      for (const candidate of candidatePaths) {
-        const isSavedAttachment = candidate.startsWith(`${attachmentDir}${path.sep}`);
-        const isMediaPreview = mediaPreviewExtensions.has(path.extname(candidate).toLowerCase());
-        if (!isSavedAttachment && !isMediaPreview) continue;
-        const candidateStats = await fs.stat(candidate).catch(() => null);
-        if (candidateStats?.isFile()) {
-          filePath = candidate;
-          stats = candidateStats;
-          break;
-        }
-      }
-      if (!filePath) {
-        return new Response('Not found', { status: 404 });
-      }
-
-      const headers = {
-        'content-type': getMimeTypeForMediaPath(filePath),
-        'cache-control': 'no-store',
-        'accept-ranges': 'bytes',
-      };
-
-      if (stats.size === 0) {
-        return new Response(new Uint8Array(), { headers });
-      }
-
-      // Honor Range requests so <video> can seek.
-      let start = 0;
-      let end = stats.size - 1;
-      let status = 200;
-      const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
-      if (rangeMatch && (rangeMatch[1] || rangeMatch[2])) {
-        if (rangeMatch[1]) {
-          start = Number(rangeMatch[1]);
-          if (rangeMatch[2]) end = Math.min(end, Number(rangeMatch[2]));
-        } else {
-          start = Math.max(0, stats.size - Number(rangeMatch[2]));
-        }
-        if (start > end || start >= stats.size) {
-          return new Response('Range not satisfiable', {
-            status: 416,
-            headers: { 'content-range': `bytes */${stats.size}` },
-          });
-        }
-        status = 206;
-        headers['content-range'] = `bytes ${start}-${end}/${stats.size}`;
-      }
-      headers['content-length'] = String(end - start + 1);
-
-      return new Response(Readable.toWeb(createReadStream(filePath, { start, end })), {
-        status,
-        headers,
-      });
-    } catch {
-      return new Response('Not found', { status: 404 });
-    }
-  });
+  protocol.handle(
+    attachmentProtocol,
+    createAttachmentProtocolHandler({ getAttachmentDirectoryPath })
+  );
 
   // Expose deferred promises immediately so any IPC handler invoked while the
   // window is loading awaits the real background initialization.
@@ -2103,6 +2028,9 @@ const reapActiveAgentRuns = () => {
 // output is not sent to destroyed webContents and background agents cannot
 // keep working invisibly: a fresh renderer cannot reattach to these runs.
 const disposeRendererBoundWork = () => {
+  browserManager?.closeAll();
+  unwatchUserActions();
+  cancelPendingSubagentRequests();
   disposeAllClaudeSdkSessions();
   disposeAllTerminalSessions();
   disposeAllCodexGoalOps();
@@ -2127,6 +2055,9 @@ const disposeForQuit = (reason = 'quit') => {
   appShutdownReason ??= reason;
   providerSignInWatch?.close?.();
   providerSignInWatch = null;
+  browserManager?.closeAll();
+  unwatchUserActions();
+  cancelPendingSubagentRequests();
   disposeAllClaudeSdkSessions();
   disposeAllTerminalSessions();
   disposeAllCodexGoalOps();
@@ -3456,13 +3387,7 @@ const openPathInTerminal = async (targetPath) => {
     dir = path.dirname(targetPath);
   }
 
-  if (process.platform === 'darwin') {
-    await execFileAsync('open', ['-a', 'Terminal', dir]);
-  } else if (process.platform === 'win32') {
-    spawn('cmd.exe', ['/c', 'start', 'cmd.exe'], { cwd: dir, detached: true, shell: false });
-  } else {
-    spawn('x-terminal-emulator', [], { cwd: dir, detached: true });
-  }
+  await launchPathInTerminal(dir);
 };
 
 // Native context menu for the Code file tree. Resolves with the action the
@@ -5470,7 +5395,8 @@ const isBotHarnessDown = (providerId) => (botHarnessDownUntil.get(providerId) ??
 // binary behind a JS launcher, the bot tools' MCP shim) and reaps it when the
 // reply ends, and also when this app quits or is killed (its IPC lease closes).
 const spawnBotHarness = (argv, { cwd, env } = {}) => {
-  const child = spawnCodexServerProcess(loginShell, ['-lc', argv.map(shellQuote).join(' ')], {
+  const spec = spawnSpecForArgv(argv);
+  const child = spawnCodexServerProcess(spec.command, spec.args, {
     cwd: cwd || os.homedir(),
     env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env ?? {}) }),
   });
@@ -7236,7 +7162,7 @@ ipcMain.handle('fx:install', async (event) => {
 ipcMain.handle('fx:connect', async (event, target) => {
   if (!fxLoginTargets.has(target)) return { ok: false, error: `Unknown fx connection: ${target}` };
   try {
-    const child = spawn(loginShell, ['-lc', `fx login ${target}`], {
+    const child = spawnInShell(['fx', 'login', target], {
       detached: true,
       stdio: 'ignore',
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', FX_AUTO_UPGRADE: '0' },
@@ -8859,12 +8785,13 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
       forkSession: forkWithNativeFlag && Boolean(resumeSessionId),
       orionMcp,
     });
-    const commandString = args.map(shellQuote).join(' ');
+    const spawnSpec = spawnSpecForArgv(args);
     const child = persistentCodexAppServer
       ? codexAppServerLease.child
       : persistentAntigravity
       ? antigravityLease.child
-      : (useCodexAppServer ? spawnCodexServerProcess : spawn)(loginShell, ['-lc', commandString], {
+      : (useCodexAppServer ? spawnCodexServerProcess : spawn)(spawnSpec.command, spawnSpec.args, {
+          ...spawnSpec.options,
           // Shared-server startup/connection failures retry directly. Keep
           // the shell context used by MCP discovery on every attempt; the
           // driver's thread/start or thread/resume supplies the project cwd.
@@ -8881,6 +8808,8 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
             // per-thread config instead (codexAgentEnvConfig).
             ...(useCodexAppServer ? {} : runAgentEnv),
           }),
+          // Own process group on POSIX so killAgentChild can reap descendants.
+          ...(useCodexAppServer ? {} : { detached: process.platform !== 'win32' }),
           // ACP and app-server runs speak JSON-RPC over stdin; one-shot CLIs
           // take no input.
           stdio: [useAcp || useCodexAppServer ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -9741,12 +9670,10 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
 
     child.on('error', (error) => {
       activeAgentRuns.delete(runId);
-      emitAgentEvent(event.sender, {
-        runId,
-        threadId: input.threadId,
-        type: 'error',
-        error: error.message,
-      });
+      const wasStopped = stoppedAgentRuns.delete(runId);
+      if (finalized) return;
+      fatalError = error?.message || String(error);
+      void finalizeRun(1, { wasStopped });
     });
 
     // 'close' waits for the stdio pipes to drain, not just process exit. An
@@ -10813,10 +10740,10 @@ ipcMain.handle('terminal:ensure', async (_event, input) => {
       return { ok: false, error: 'Terminal start was cancelled.' };
     }
 
-    const commandString = args.map(shellQuote).join(' ');
+    const ptySpec = spawnSpecForArgv(args);
     const cols = Math.max(20, Math.floor(Number(input?.cols)) || 120);
     const rows = Math.max(5, Math.floor(Number(input?.rows)) || 30);
-    const ptyProcess = ptyModule.spawn(loginShell, ['-lc', commandString], {
+    const ptyProcess = ptyModule.spawn(ptySpec.command, ptySpec.args, {
       name: 'xterm-256color',
       cols,
       rows,
@@ -11050,9 +10977,8 @@ const runOneShotAgentText = async (
     ...(model.providerId === 'muse' ? { museReasoningEffort: effort } : {}),
   });
 
-  const commandString = args.map(shellQuote).join(' ');
   return await new Promise((resolve) => {
-    const child = spawn(loginShell, ['-lc', commandString], {
+    const child = spawnInShell(args, {
       cwd,
       env: {
         ...process.env,
@@ -11060,6 +10986,7 @@ const runOneShotAgentText = async (
         NO_COLOR: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
 
     let settled = false;

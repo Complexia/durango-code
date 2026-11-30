@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,12 +9,17 @@ import {
   commandPathCache,
   execFileAsync,
   findExecutableInPath,
+  launchPathInTerminal,
   resolveCommandPath,
+  resolveLoginShell,
   resyncShellPath,
   parseCommandPath,
+  shellInvocationForCommand,
   shellPathProbeCommand,
+  spawnSpecForArgv,
   startShellPathSync,
 } from '../src/main/shell-env.js';
+import { killAgentChild } from '../src/main/run-registry.js';
 import { createFocusCooldown, isSameGitState } from '../src/app/focusCooldown.ts';
 
 // --- 1. Shell PATH probe command (POSIX + fish + other shells) ----------------
@@ -301,5 +308,137 @@ assert.equal(
 );
 assert.equal(isSameGitState(null, gitA), false);
 assert.equal(isSameGitState(null, null), true);
+
+// --- 4. Cross-platform shell resolution, spawn helpers & Linux terminal probe -
+
+assert.equal(
+  resolveLoginShell({ platform: 'linux', env: {}, hasFile: (p) => p === '/bin/bash' || p === '/bin/sh' }),
+  '/bin/bash',
+  'Linux falls back to /bin/bash when SHELL is unset and /bin/zsh is absent'
+);
+assert.equal(
+  resolveLoginShell({ platform: 'linux', env: {}, hasFile: (p) => p === '/bin/sh' }),
+  '/bin/sh',
+  'Linux falls back to /bin/sh when /bin/bash is absent'
+);
+assert.equal(
+  resolveLoginShell({ platform: 'win32', env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' } }),
+  'C:\\Windows\\System32\\cmd.exe',
+  'Windows resolves ComSpec'
+);
+
+const winExeSpec = spawnSpecForArgv(['C:\\Tools\\codex.exe', 'app-server', '--flag'], { platform: 'win32' });
+assert.equal(winExeSpec.command, 'C:\\Tools\\codex.exe');
+assert.deepEqual(winExeSpec.args, ['app-server', '--flag']);
+assert.equal(winExeSpec.options.shell, false);
+
+const winCmdSpec = spawnSpecForArgv(['codex', 'exec', 'hello & world'], {
+  platform: 'win32',
+  env: { ComSpec: 'cmd.exe' },
+});
+assert.equal(winCmdSpec.command, 'cmd.exe');
+assert.equal(winCmdSpec.args[0], '/d');
+assert.equal(winCmdSpec.args[1], '/s');
+assert.equal(winCmdSpec.args[2], '/c');
+assert.doesNotMatch(winCmdSpec.args[3], /^-lc|'/);
+assert.equal(winCmdSpec.options.windowsVerbatimArguments, true);
+
+const winShellCmd = shellInvocationForCommand('npm --version', { platform: 'win32', env: {} });
+assert.equal(winShellCmd.command, 'cmd.exe');
+assert.deepEqual(winShellCmd.args, ['/d', '/s', '/c', '"npm --version"']);
+
+// Linux terminal probe picks first available terminal, attaches error handler, and unrefs.
+{
+  const spawned = [];
+  let unrefCalled = false;
+  let errorListenerCount = 0;
+  const result = await launchPathInTerminal('/tmp/demo', {
+    platform: 'linux',
+    findExecutable: async (name) => (name === 'kitty' ? '/usr/bin/kitty' : null),
+    spawnImpl: (cmd, args, opts) => {
+      spawned.push({ cmd, args, opts });
+      const fake = new EventEmitter();
+      fake.unref = () => {
+        unrefCalled = true;
+      };
+      const origOn = fake.on.bind(fake);
+      fake.on = (ev, fn) => {
+        if (ev === 'error') errorListenerCount += 1;
+        return origOn(ev, fn);
+      };
+      return fake;
+    },
+    onSpawnError: () => {},
+  });
+  assert.equal(result.launched, 'kitty');
+  assert.equal(spawned[0].cmd, '/usr/bin/kitty');
+  assert.equal(spawned[0].opts.detached, true);
+  assert.equal(unrefCalled, true);
+  assert.ok(errorListenerCount >= 1, 'attaches error listener to prevent uncaught ENOENT crash');
+
+  await assert.rejects(
+    launchPathInTerminal('/tmp/demo', {
+      platform: 'linux',
+      findExecutable: async () => null,
+    }),
+    /No supported Linux terminal/
+  );
+}
+
+// --- 5. killAgentChild spawn failure, error, ESRCH & bounded fallback --------
+
+{
+  // Spawn failure (ENOENT -> pid === undefined) settles immediately without hanging.
+  const missingChild = spawn('/nonexistent-durango-binary-xyz', [], { stdio: 'ignore' });
+  missingChild.on('error', () => {});
+  assert.equal(missingChild.pid, undefined);
+  await killAgentChild(missingChild);
+
+  // Child that emits 'error' resolves killAgentChild promptly.
+  const errChild = new EventEmitter();
+  errChild.pid = 99999998;
+  errChild.exitCode = null;
+  errChild.signalCode = null;
+  errChild.kill = () => {
+    queueMicrotask(() => errChild.emit('error', new Error('boom')));
+    return true;
+  };
+  await killAgentChild(errChild, 'thread-err', { forceDelayMs: 50, fallbackDelayMs: 50 });
+
+  // Child whose kill throws ESRCH resolves immediately.
+  const esrchChild = new EventEmitter();
+  esrchChild.pid = 99999997;
+  esrchChild.exitCode = null;
+  esrchChild.signalCode = null;
+  esrchChild.kill = () => {
+    const err = new Error('ESRCH');
+    err.code = 'ESRCH';
+    throw err;
+  };
+  await killAgentChild(esrchChild, 'thread-esrch', { forceDelayMs: 5000, fallbackDelayMs: 5000 });
+
+  // Stubborn child that ignores signals and never emits exit/close settles via fallback timeout.
+  const stubbornChild = new EventEmitter();
+  stubbornChild.pid = 99999996;
+  stubbornChild.exitCode = null;
+  stubbornChild.signalCode = null;
+  const signals = [];
+  stubbornChild.kill = (sig) => {
+    signals.push(sig);
+    return true;
+  };
+  await killAgentChild(stubbornChild, 'thread-stubborn', { forceDelayMs: 25, fallbackDelayMs: 25 });
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+
+  // Real detached POSIX child exits cleanly via process-group signal.
+  if (process.platform !== 'win32') {
+    const sleepy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    await killAgentChild(sleepy, 'thread-real');
+    assert.ok(sleepy.exitCode !== null || sleepy.signalCode !== null);
+  }
+}
 
 console.log('Shell env and focus cooldown tests passed.');

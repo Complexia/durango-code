@@ -71,6 +71,10 @@ export {
 } from './host-server.js';
 
 export {
+  handleAttachmentUpload,
+} from './host-uploads.js';
+
+export {
   cancelRemoteAttachmentUpload,
   fetchRemoteAttachment,
   listRemoteAttachmentUploads,

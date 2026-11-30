@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
-import { loginShell } from './shell-env.js';
+import { spawnInShell } from './shell-env.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 
@@ -503,11 +503,12 @@ export const buildAntigravityModelsFromAcpProbe = (
 };
 
 const defaultSpawnProbe = ({ cwd, env }) =>
-  spawn(loginShell, ['-lc', 'agy acp'], {
+  spawnInShell(['agy', 'acp'], {
     cwd,
     env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...(env || {}) },
     stdio: ['pipe', 'pipe', 'pipe'],
-  });
+    detached: process.platform !== 'win32',
+  }, spawn);
 
 const withAntigravityAcpClient = async (
   {

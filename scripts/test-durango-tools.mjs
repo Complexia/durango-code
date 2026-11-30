@@ -834,6 +834,21 @@ try {
   unwatchUserActions({ threadId: 'thread-2', id: 'ua_other' });
   assert.equal(isWatchingUserAction('ua_other'), false);
 
+  // Calling unwatchUserActions() with no arguments clears all active watches (window close / quit).
+  watchUserAction(
+    { threadId: 'thread-q1', id: 'ua_q1', check: 'false', getSender: () => fakeSender },
+    { firstDelayMs: 60_000, runCheck: async () => false }
+  );
+  watchUserAction(
+    { threadId: 'thread-q2', id: 'ua_q2', check: 'false', getSender: () => fakeSender },
+    { firstDelayMs: 60_000, runCheck: async () => false }
+  );
+  assert.equal(isWatchingUserAction('ua_q1'), true);
+  assert.equal(isWatchingUserAction('ua_q2'), true);
+  unwatchUserActions();
+  assert.equal(isWatchingUserAction('ua_q1'), false);
+  assert.equal(isWatchingUserAction('ua_q2'), false);
+
   // --- Secret requests: private card, owner-only file, scrubbed events -----------------------
   const secretsDir = path.join(testRoot, 'secrets');
   setSecretsDirForTests(secretsDir);

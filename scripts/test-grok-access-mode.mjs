@@ -164,5 +164,244 @@ assert.deepEqual(grokCommand('workspace-write').slice(0, 4), [
 ]);
 assert.deepEqual(grokCommand('full-access').slice(0, 3), ['grok', '--always-approve', 'agent']);
 
-console.log('ok  Grok access modes keep read-only turns out of plan mode');
+// Workspace-write enforces workspace boundary on mutations and strips allow_always.
+const permRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-grok-perm-'));
+try {
+  const wsDir = path.join(permRoot, 'ws');
+  const outsideDir = path.join(permRoot, 'outside');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(wsDir, 'inside.txt'), 'ok');
+  await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'nope');
+  const escapeLink = path.join(wsDir, 'escape-link.txt');
+  await fs.symlink(path.join(outsideDir, 'secret.txt'), escapeLink);
+
+  const runPermissionCheck = (accessMode, messages) => {
+    const written = [];
+    const activities = [];
+    const child = {
+      stdin: {
+        write(raw) {
+          written.push(JSON.parse(raw));
+        },
+      },
+    };
+    const driver = createGrokAcpDriver({
+      child,
+      cwd: wsDir,
+      promptText: 'Test',
+      resumeSessionId: null,
+      accessMode,
+      callbacks: {
+        onSessionId() {},
+        onReasoning() {},
+        onText() {},
+        onActivity(activity) {
+          activities.push(activity);
+        },
+        onFatal(error) {
+          throw new Error(error);
+        },
+        onTurnEnd() {},
+      },
+    });
+    for (const msg of messages) driver.handleMessage(msg);
+    driver.dispose();
+    return { written, activities };
+  };
+
+  const permOptions = [
+    { optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' },
+    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+  ];
+
+  // 1. Inside-workspace edit is approved with allow_once (never allow_always).
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-in',
+            kind: 'edit',
+            rawInput: { file_path: path.join(wsDir, 'inside.txt') },
+          },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'allow_once' });
+  }
+
+  // 2. If only allow_always is offered on a path-gated edit, it must be stripped (cancelled).
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-always-only',
+            kind: 'edit',
+            locations: [{ path: path.join(wsDir, 'new-file.txt') }],
+          },
+          options: [{ optionId: 'allow_always', name: 'Allow always', kind: 'allow_always' }],
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'cancelled' });
+  }
+
+  // 3. Outside-workspace edit is denied.
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-out',
+            kind: 'edit',
+            rawInput: { file_path: path.join(outsideDir, 'secret.txt') },
+          },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'reject_once' });
+  }
+
+  // 4. Symlink inside workspace escaping outside is denied.
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'session/request_permission',
+        params: {
+          toolCall: {
+            toolCallId: 'tc-symlink',
+            kind: 'edit',
+            rawInput: { path: escapeLink },
+          },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'reject_once' });
+  }
+
+  // 5. Edit with no target path is denied.
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'session/request_permission',
+        params: {
+          toolCall: { toolCallId: 'tc-notarget', kind: 'edit', rawInput: {} },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'reject_once' });
+  }
+
+  // 6. Prior tool_call update's known.filePath inside workspace is honored.
+  {
+    const { written } = runPermissionCheck('workspace-write', [
+      {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-known',
+            kind: 'edit',
+            rawInput: { file_path: path.join(wsDir, 'inside.txt') },
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'session/request_permission',
+        params: {
+          toolCall: { toolCallId: 'tc-known', kind: 'edit' },
+          options: permOptions,
+        },
+      },
+    ]);
+    assert.deepEqual(written[0]?.result?.outcome, { outcome: 'selected', optionId: 'allow_once' });
+  }
+
+  // 7. dispose() settles pending requests cleanly and cancels throttled emit timers.
+  {
+    let fatalCalled = false;
+    let turnEndCalled = false;
+    const activities = [];
+    const driver = createGrokAcpDriver({
+      child: { stdin: { write() {} } },
+      cwd: wsDir,
+      promptText: 'Dispose test',
+      resumeSessionId: null,
+      accessMode: 'workspace-write',
+      callbacks: {
+        onSessionId() {},
+        onReasoning() {},
+        onText() {},
+        onActivity(activity) {
+          activities.push(activity);
+        },
+        onFatal() {
+          fatalCalled = true;
+        },
+        onTurnEnd() {
+          turnEndCalled = true;
+        },
+      },
+    });
+    const startPromise = driver.start();
+    // Emit two rapid updates so the second schedules a throttled emitTimer.
+    driver.handleMessage({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-timer',
+          kind: 'execute',
+          rawInput: { command: 'echo 1' },
+        },
+      },
+    });
+    driver.handleMessage({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-timer',
+          rawOutput: { output_for_prompt: 'chunk' },
+        },
+      },
+    });
+    const countBeforeDispose = activities.length;
+    driver.dispose();
+    await startPromise;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(fatalCalled, false, 'dispose settles pending start without firing onFatal');
+    assert.equal(turnEndCalled, false, 'dispose settles pending start without firing onTurnEnd');
+    assert.equal(activities.length, countBeforeDispose, 'dispose clears throttled emit timers');
+  }
+} finally {
+  await fs.rm(permRoot, { recursive: true, force: true });
+}
+
+console.log('ok  Grok access modes enforce workspace boundary and dispose cleanly');
 app.quit();

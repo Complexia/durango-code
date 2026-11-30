@@ -21,7 +21,9 @@
 //   and Monaco workers (`'self'` / `blob:`).
 // - `frame-src 'self' orion-attachment: durango-mcp-app:`: `about:srcdoc`
 //   visuals/theme scenes, Code-tab PDF preview iframes (`orion-attachment://`),
-//   and isolated MCP App frames (`durango-mcp-app://view/<token>`).
+//   and isolated MCP App frames (`durango-mcp-app://view/<token>`). The
+//   `orion-attachment://` handler enforces `default-src 'none'; sandbox` +
+//   `X-Content-Type-Options: nosniff` and blocks framing `.svg` responses.
 // - `connect-src`: no external network in production (the renderer talks to
 //   main over IPC); dev mode adds loopback + configured Vite dev server HTTP
 //   and WebSocket origins for HMR so the HTTP header and `<meta>` CSP always
@@ -126,6 +128,9 @@ export const buildRendererCsp = ({
 export const RENDERER_CSP_PROD = buildRendererCsp();
 
 export const RENDERER_CSP_DEV = buildRendererCsp({ devMode: true });
+
+export const ATTACHMENT_RESPONSE_CSP = "default-src 'none'; sandbox";
+export const ATTACHMENT_SVG_RESPONSE_CSP = "default-src 'none'; sandbox; frame-ancestors 'none'";
 
 export const rewriteIndexHtmlCsp = (html, csp) =>
   String(html).replace(

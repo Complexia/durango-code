@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
-import { loginShell } from './shell-env.js';
+import { spawnInShell } from './shell-env.js';
 import {
   countDiffLines,
   formatToolInput,
@@ -2187,11 +2187,12 @@ export const antigravityReadOnlyOneShot = async (
     // child for an already-aborted utility turn.
     if (signal?.aborted) return '';
     return await new Promise((resolve) => {
-      const child = spawn(loginShell, ['-lc', 'agy acp'], {
+      const child = spawnInShell(['agy', 'acp'], {
         cwd: tempCwd,
         env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],
-      });
+        detached: process.platform !== 'win32',
+      }, spawn);
       let text = '';
       let settled = false;
       let deadline = null;

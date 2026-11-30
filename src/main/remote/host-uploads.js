@@ -362,8 +362,8 @@ export const handleUploadDiscard = (session, message) => {
  * attachment folder, like a file attached here, and stays there with the
  * transcript that references it.
  */
-export const handleAttachmentUpload = async (session, message) => {
-  if (typeof remoteState.deps?.getAttachmentDirectoryPath !== 'function') {
+export const handleAttachmentUpload = async (session, message, runtimeDeps = remoteState.deps) => {
+  if (typeof runtimeDeps?.getAttachmentDirectoryPath !== 'function') {
     return { ok: false, error: 'This machine cannot receive attachments. Update Durango Code on it.' };
   }
   const offset = Number(message?.offset);
@@ -371,7 +371,13 @@ export const handleAttachmentUpload = async (session, message) => {
   if (!chunk || !Number.isSafeInteger(offset) || offset < 0 || chunk.length > ATTACHMENT_CHUNK_BYTES) {
     return { ok: false, error: 'Invalid attachment chunk.' };
   }
+  const runUploadSerialized = (target, work) => {
+    const next = (target.queue ?? Promise.resolve()).then(work, work);
+    target.queue = next.catch(() => {});
+    return next;
+  };
   let upload;
+  let needsCreate = false;
   if (offset === 0 && !message?.uploadId) {
     const size = Number(message?.size);
     if (!Number.isSafeInteger(size) || size < 0 || size > LEGACY_MAX_REMOTE_ATTACHMENT_BYTES) {
@@ -382,7 +388,7 @@ export const handleAttachmentUpload = async (session, message) => {
     const unused = [...session.uploads.values()].filter((candidate) => !candidate.used).length;
     if (unused >= MAX_OPEN_UPLOADS) return { ok: false, error: 'Too many attachments at once.' };
     const id = crypto.randomUUID();
-    const directory = remoteState.deps.getAttachmentDirectoryPath();
+    const directory = runtimeDeps.getAttachmentDirectoryPath();
     upload = {
       id,
       name: safeAttachmentName(message?.name),
@@ -391,41 +397,51 @@ export const handleAttachmentUpload = async (session, message) => {
       written: 0,
       done: false,
       used: false,
+      directory,
       path: path.join(directory, `${id}-${sanitizeAttachmentName(message?.name)}`),
+      queue: Promise.resolve(),
     };
     session.uploads.set(id, upload);
-    try {
-      await fs.mkdir(directory, { recursive: true });
-      await fs.writeFile(upload.path, Buffer.alloc(0));
-    } catch (error) {
-      discardUpload(session, upload);
-      throw error;
-    }
+    needsCreate = true;
   } else {
     upload = session.uploads.get(String(message?.uploadId ?? ''));
     if (!upload || upload.done) return { ok: false, error: 'Unknown attachment upload.' };
   }
-  if (offset !== upload.written || upload.written + chunk.length > upload.size) {
-    discardUpload(session, upload);
-    return { ok: false, error: 'Attachment chunks arrived out of order.' };
-  }
-  if (chunk.length > 0) {
-    try {
-      await fs.appendFile(upload.path, chunk);
-    } catch (error) {
-      discardUpload(session, upload);
-      throw error;
+  return await runUploadSerialized(upload, async () => {
+    if (session.uploads.get(upload.id) !== upload || upload.done) {
+      return { ok: false, error: 'Unknown attachment upload.' };
     }
-  }
-  upload.written += chunk.length;
-  if (upload.written === upload.size) upload.done = true;
-  return {
-    ok: true,
-    uploadId: upload.id,
-    done: upload.done,
-    received: upload.written,
-    ...(upload.done ? { path: upload.path } : {}),
-  };
+    if (needsCreate) {
+      try {
+        await fs.mkdir(upload.directory, { recursive: true });
+        await fs.writeFile(upload.path, Buffer.alloc(0));
+      } catch (error) {
+        discardUpload(session, upload);
+        throw error;
+      }
+    }
+    if (offset !== upload.written || upload.written + chunk.length > upload.size) {
+      discardUpload(session, upload);
+      return { ok: false, error: 'Attachment chunks arrived out of order.' };
+    }
+    if (chunk.length > 0) {
+      try {
+        await fs.appendFile(upload.path, chunk);
+      } catch (error) {
+        discardUpload(session, upload);
+        throw error;
+      }
+    }
+    upload.written += chunk.length;
+    if (upload.written === upload.size) upload.done = true;
+    return {
+      ok: true,
+      uploadId: upload.id,
+      done: upload.done,
+      received: upload.written,
+      ...(upload.done ? { path: upload.path } : {}),
+    };
+  });
 };
 
 /**

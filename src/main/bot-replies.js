@@ -2128,8 +2128,17 @@ export const createBotReplyWorker = ({
   const waitForSlot = (signal) =>
     new Promise((resolve) => {
       if (signal?.aborted || !atLimit()) return resolve();
-      slotWaiters.push(resolve);
-      signal?.addEventListener('abort', resolve, { once: true });
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        signal?.removeEventListener('abort', finish);
+        const idx = slotWaiters.indexOf(finish);
+        if (idx !== -1) slotWaiters.splice(idx, 1);
+        resolve();
+      };
+      slotWaiters.push(finish);
+      signal?.addEventListener('abort', finish, { once: true });
     });
 
   /** One POST, retried on network errors. Throws the last error. */
@@ -2147,7 +2156,6 @@ export const createBotReplyWorker = ({
   // --- one lane ------------------------------------------------------------------------
 
   const handleLane = async (lane) => {
-    const machineId = (await getMachineId().catch(() => null)) ?? undefined;
     const abort = new AbortController();
     const entry = {
       lane,
@@ -2163,8 +2171,11 @@ export const createBotReplyWorker = ({
       chain: Promise.resolve(),
       seenSeqs: new Set(),
     };
+    // Register synchronously before any await so the poll loop sees the
+    // occupied slot immediately and cannot exceed `maxLanes`.
     running.set(lane.laneId, entry);
     publish();
+    let machineId;
     const heartbeatMs = lane.heartbeatMs || 10_000;
 
     const clearTimers = () => {
@@ -2734,6 +2745,7 @@ export const createBotReplyWorker = ({
 
     let outcome;
     try {
+      machineId = (await getMachineId().catch(() => null)) ?? undefined;
       void send(false); // started: the first heartbeat
       try {
         // Threads in a project start here (delegate_task `project`); the

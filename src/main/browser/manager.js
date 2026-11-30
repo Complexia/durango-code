@@ -934,7 +934,15 @@ export const createBrowserManager = ({
     emitEvent,
     scheduleState,
     closeAll: () => {
+      if (stateTimer) {
+        clearTimeout(stateTimer);
+        stateTimer = null;
+      }
       for (const tab of [...tabs.values()]) closeTab(tab);
+      if (stateTimer) {
+        clearTimeout(stateTimer);
+        stateTimer = null;
+      }
     },
   };
 };

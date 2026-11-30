@@ -425,6 +425,38 @@ const startSteerableTurn = ({ steering = true, onSteer }) => {
   await turn.endTurn();
 }
 
+// --- dispose() settles pending requests and disables steering cleanly ---
+{
+  let fatalCalled = false;
+  let turnEndCalled = false;
+  const driver = createFxAcpDriver({
+    child: { stdin: { write() {} } },
+    cwd: workspace,
+    promptText: 'Dispose test',
+    resumeSessionId: null,
+    accessMode: 'workspace-write',
+    routes: [{ provider: 'durango', model: 'anthropic/claude-sonnet-4-6', label: 'Durango credits' }],
+    callbacks: {
+      onSessionId() {},
+      onReasoning() {},
+      onText() {},
+      onActivity() {},
+      onFatal() {
+        fatalCalled = true;
+      },
+      onTurnEnd() {
+        turnEndCalled = true;
+      },
+    },
+  });
+  const starting = driver.start();
+  driver.dispose();
+  await starting;
+  assert.equal(await driver.steer('too late', []), false);
+  assert.equal(fatalCalled, false, 'dispose settles pending start without firing onFatal');
+  assert.equal(turnEndCalled, false, 'dispose settles pending start without firing onTurnEnd');
+}
+
 await rm(workspace, { recursive: true, force: true });
 console.log('fx provider tests passed');
 app.exit(0);

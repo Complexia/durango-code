@@ -3,6 +3,7 @@
 // which tab.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canonicalizePath } from '../workspace-boundary.js';
 
 export const BROWSER_PARTITION = 'persist:durango-browser';
 export const MAX_TABS_PER_OWNER = 6;
@@ -80,9 +81,15 @@ export const checkBrowserUrl = (url, { projectPath = null, topLevel = true, full
     } catch {
       return { ok: false, reason: `"${url}" is not a valid file URL.` };
     }
-    return isInside(path.resolve(filePath), path.resolve(projectPath))
-      ? { ok: true }
-      : { ok: false, reason: `file: URLs are only allowed inside the project directory (${projectPath}).` };
+    try {
+      const canonicalFile = canonicalizePath(filePath);
+      const canonicalProject = canonicalizePath(projectPath);
+      return isInside(canonicalFile, canonicalProject)
+        ? { ok: true }
+        : { ok: false, reason: `file: URLs are only allowed inside the project directory (${projectPath}).` };
+    } catch {
+      return { ok: false, reason: `file: URLs are only allowed inside the project directory (${projectPath}).` };
+    }
   }
   if (!topLevel && (scheme === 'data:' || scheme === 'blob:')) return { ok: true };
   if (scheme === 'data:') return { ok: false, reason: 'Top-level data: URLs are blocked in the built-in browser.' };

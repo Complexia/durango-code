@@ -1541,9 +1541,19 @@ export const landDurangoChange = async ({ changeId, env }) => {
   return promise;
 };
 
+const serveRunKey = (workspacePath) => {
+  if (!workspacePath) return '';
+  try {
+    return realpathSync(workspacePath);
+  } catch {
+    return path.resolve(workspacePath);
+  }
+};
+
 /** `ws serve` in the background: the CLI waits for a server slot and runs `[workspace] serve`. */
 export const serveDurangoWorkspace = ({ path: workspacePath, name, repo, onExit }) => {
-  if (serveRuns.has(workspacePath)) return { ok: true };
+  const key = serveRunKey(workspacePath);
+  if (serveRuns.has(key)) return { ok: true };
   if (!existsSync(workspacePath)) return { ok: false, error: 'The workspace directory is missing.' };
   if (!bundledCliEntry()) return { ok: false, error: 'This Durango Code build does not include the durango-code CLI.' };
   const cli = bundledCliCommand();
@@ -1560,24 +1570,27 @@ export const serveDurangoWorkspace = ({ path: workspacePath, name, repo, onExit 
     if (/Server slot \d+\/\d+/.test(chunk)) run.queued = false;
   });
   const finish = (code) => {
-    if (serveRuns.get(workspacePath) !== run) return;
-    serveRuns.delete(workspacePath);
+    if (serveRuns.get(key) !== run) return;
+    serveRuns.delete(key);
     onExit?.({ code, error: code ? run.stderr.trim().split('\n').at(-1) ?? null : null });
   };
   child.on('error', () => finish(1));
   child.on('close', (code) => finish(code ?? 0));
-  serveRuns.set(workspacePath, run);
+  serveRuns.set(key, run);
   return { ok: true };
 };
 
 export const stopDurangoWorkspaceServer = async ({ path: workspacePath, name, repo }) => {
-  const run = serveRuns.get(workspacePath);
+  const key = serveRunKey(workspacePath);
+  const run = serveRuns.get(key) ?? serveRuns.get(workspacePath);
   const result = await runBundledCli(['ws', 'stop', name, '--json'], {
     cwd: repo && existsSync(repo) ? repo : os.homedir(),
     timeout: 30_000,
   }).catch(() => null);
   // A server still waiting for a slot holds none, so `ws stop` cannot see it.
-  if (run && serveRuns.get(workspacePath) === run) run.child.kill('SIGTERM');
+  if (run && (serveRuns.get(key) === run || serveRuns.get(workspacePath) === run)) {
+    run.child.kill('SIGTERM');
+  }
   return result?.json?.ok === false ? { ok: false, error: result.json.error } : { ok: true };
 };
 

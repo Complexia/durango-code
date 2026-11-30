@@ -1,13 +1,148 @@
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 export const execFileAsync = promisify(execFile);
-export const loginShell = process.env.SHELL || '/bin/zsh';
+
+export const resolveLoginShell = ({
+  platform = process.platform,
+  env = process.env,
+  hasFile = existsSync,
+} = {}) => {
+  if (platform === 'win32') {
+    return env?.ComSpec || env?.COMSPEC || 'cmd.exe';
+  }
+  const configured = typeof env?.SHELL === 'string' ? env.SHELL.trim() : '';
+  if (configured && hasFile(configured)) return configured;
+  const fallbacks =
+    platform === 'darwin'
+      ? ['/bin/zsh', '/bin/bash', '/bin/sh']
+      : ['/bin/bash', '/bin/sh', '/bin/zsh'];
+  for (const candidate of fallbacks) {
+    if (hasFile(candidate)) return candidate;
+  }
+  return configured || (platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+};
+
+export const loginShell = resolveLoginShell();
 export let shellPathSyncPromise = Promise.resolve();
 export const shellQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
+
+// Escapes an argument for cmd.exe `/d /s /c "..."` so metacharacters and spaces
+// cannot split arguments or trigger shell expansion.
+export const winCmdQuote = (value) => {
+  const str = String(value);
+  if (!str) return '""';
+  const escaped = str
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1')
+    .replace(/([&|<>^%!])/g, '^$1');
+  return /[\s"&|<>^%!]/.test(str) ? `"${escaped}"` : escaped;
+};
+
+export const shellInvocationForCommand = (
+  command,
+  { platform = process.platform, env = process.env, shell = loginShell } = {}
+) => {
+  if (platform === 'win32') {
+    return {
+      command: env?.ComSpec || env?.COMSPEC || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${command}"`],
+      options: { windowsVerbatimArguments: true, windowsHide: true },
+    };
+  }
+  return {
+    command: shell || loginShell,
+    args: ['-lc', command],
+    options: {},
+  };
+};
+
+export const spawnSpecForArgv = (
+  argv,
+  { platform = process.platform, env = process.env, shell = loginShell } = {}
+) => {
+  const list = Array.isArray(argv) ? argv.map(String) : [];
+  if (platform === 'win32') {
+    const exe = list[0] || '';
+    if (/\.(?:exe|com)$/i.test(exe)) {
+      return {
+        command: exe,
+        args: list.slice(1),
+        options: { shell: false, windowsHide: true },
+      };
+    }
+    return {
+      command: env?.ComSpec || env?.COMSPEC || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${list.map(winCmdQuote).join(' ')}"`],
+      options: { windowsVerbatimArguments: true, windowsHide: true },
+    };
+  }
+  return {
+    command: shell || loginShell,
+    args: ['-lc', list.map(shellQuote).join(' ')],
+    options: {},
+  };
+};
+
+export const spawnInShell = (argv, options = {}, spawnImpl = spawn) => {
+  const { shell: customShell, ...restOptions } = options ?? {};
+  const spec = spawnSpecForArgv(argv, { shell: customShell });
+  return spawnImpl(spec.command, spec.args, { ...spec.options, ...restOptions });
+};
+
+export const LINUX_TERMINALS = Object.freeze([
+  'x-terminal-emulator',
+  'ghostty',
+  'kitty',
+  'alacritty',
+  'gnome-terminal',
+  'konsole',
+  'xfce4-terminal',
+  'xterm',
+]);
+
+export const launchPathInTerminal = async (
+  dir,
+  {
+    platform = process.platform,
+    execFileImpl = execFileAsync,
+    spawnImpl = spawn,
+    findExecutable = findExecutableInPath,
+    onSpawnError = (error) => console.error('openInTerminal spawn error', error),
+  } = {}
+) => {
+  if (platform === 'darwin') {
+    await execFileImpl('open', ['-a', 'Terminal', dir]);
+    return { launched: 'Terminal' };
+  }
+  if (platform === 'win32') {
+    const child = spawnImpl('cmd.exe', ['/c', 'start', 'cmd.exe'], {
+      cwd: dir,
+      detached: true,
+      shell: false,
+      stdio: 'ignore',
+    });
+    child.on?.('error', onSpawnError);
+    child.unref?.();
+    return { launched: 'cmd.exe' };
+  }
+  for (const terminal of LINUX_TERMINALS) {
+    const resolved = await findExecutable(terminal);
+    if (!resolved) continue;
+    const child = spawnImpl(resolved, [], {
+      cwd: dir,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.on?.('error', onSpawnError);
+    child.unref?.();
+    return { launched: terminal, path: resolved };
+  }
+  throw new Error(`No supported Linux terminal found in PATH (${LINUX_TERMINALS.join(', ')}).`);
+};
 
 const SHELL_PATH_RETRY_COOLDOWN_MS = 30_000;
 const MAX_INTERACTIVE_SYNC_RETRIES = 2;
@@ -96,7 +231,9 @@ export const syncPathFromUserShell = async () => {
 };
 
 export const runShellCommand = async (command, timeout = 30000, env = {}) => {
-  const { stdout, stderr } = await execFileAsync(loginShell, ['-lc', command], {
+  const spec = shellInvocationForCommand(command);
+  const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
+    ...spec.options,
     timeout,
     env: {
       ...process.env,

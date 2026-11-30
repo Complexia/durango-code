@@ -997,7 +997,17 @@ const CONTENT_TYPES = { md: 'text/markdown', markdown: 'text/markdown', txt: 'te
 const guessContentType = (name) => CONTENT_TYPES[path.extname(name).slice(1).toLowerCase()] ?? 'application/octet-stream';
 const isTextFile = (file) => /^(text\/|application\/(json|xml|yaml|javascript))/i.test(file.contentType ?? '') || /\.(md|markdown|txt|json|ya?ml|toml|csv|tsv|xml|html?|css|js|jsx|ts|tsx|py|rb|go|rs|sh|sql|ini|log)$/i.test(file.name);
 
-const safeFileName = (name) => clip(str(name).replace(/[\\/\u0000-\u001f]/g, '_').replace(/^\.+/, '_').trim(), 160);
+const WINDOWS_RESERVED_FILE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+export const safeFileName = (name) => {
+  const cleaned = str(name)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/^\.+/, '_')
+    .replace(/[. ]+$/, '')
+    .trim();
+  if (!cleaned) return '';
+  const guarded = WINDOWS_RESERVED_FILE_NAME.test(cleaned) ? `_${cleaned}` : cleaned;
+  return clip(guarded, 160);
+};
 
 const normalizeMessage = (raw) =>
   raw && typeof raw === 'object' && Number.isInteger(raw.seq) && typeof raw.content === 'string'

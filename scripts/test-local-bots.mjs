@@ -16,6 +16,7 @@ import {
   durangoModelForLocalBot,
   inboxSourceOf,
   nextRunAfter,
+  safeFileName,
 } from '../src/main/local-bots.js';
 import { normalizeBotInbox } from '../src/main/durango-client.js';
 import { createClaudeOneShot } from '../src/main/bot-replies.js';
@@ -770,6 +771,21 @@ test('delegate_task runs in the background and its report wakes the bot', async 
   const report = thread.messages.find((message) => message.authorLabel === 'Task: Find flats');
   assert.equal(report.role, 'user');
   assert.equal(report.content, 'Found 5 flats: …');
+});
+
+test('safeFileName sanitizes Windows-illegal characters and reserved device names', () => {
+  assert.equal(safeFileName('report:2026*?"<>|.md'), 'report_2026______.md');
+  assert.equal(safeFileName('CON'), '_CON');
+  assert.equal(safeFileName('con.txt'), '_con.txt');
+  assert.equal(safeFileName('PRN'), '_PRN');
+  assert.equal(safeFileName('AUX.log'), '_AUX.log');
+  assert.equal(safeFileName('nul'), '_nul');
+  assert.equal(safeFileName('COM1'), '_COM1');
+  assert.equal(safeFileName('com9.csv'), '_com9.csv');
+  assert.equal(safeFileName('LPT1'), '_LPT1');
+  assert.equal(safeFileName('lpt9.json'), '_lpt9.json');
+  assert.equal(safeFileName('notes. . '), 'notes');
+  assert.equal(safeFileName('normal-file_1.md'), 'normal-file_1.md');
 });
 
 test('delegate_task with a project starts a Durango Code thread; its outcome is a task report', async () => {

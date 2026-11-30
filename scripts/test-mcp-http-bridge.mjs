@@ -13,15 +13,24 @@ import { app } from 'electron';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
+import { EventEmitter } from 'node:events';
 import {
+  UNIX_SOCKET_MAX_PATH_BYTES,
+  cancelPendingSubagentRequests,
+  cleanupLegacyMcpBridgeConfigs,
   closeMcpBridge,
   dispatchBridgeToolCall,
   ensureMcpHttpBridge,
+  handleMcpBridgeConnection,
   mcpBridgeSessions,
   orionAcpHttpMcpServers,
   orionAcpMcpServers,
   pendingSubagentSpawns,
+  pendingSubagentStops,
   registerMcpBridgeForRun,
+  requestSubagentSpawn,
+  requestSubagentStop,
+  resolveMcpBridgeSocketPath,
 } from '../src/main/mcp-bridge.js';
 import { setProjectNotesReader } from '../src/main/project-notes-tool.js';
 import { setDeviceDataRootForTests } from '../src/main/devices/device-settings.js';
@@ -610,6 +619,86 @@ try {
   const restarted = await ensureMcpHttpBridge();
   assert.match(restarted.httpUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
   await closeMcpBridge();
+
+  // --- Unix socket path stays safely under macOS 104-byte sun_path limit --------------
+  {
+    const longUserData = path.join('/Users/someone/Library/Application Support/Durango Code/very/deep/nested/profile/dir/that/exceeds/limit');
+    const resolvedLong = resolveMcpBridgeSocketPath({
+      userDataDir: longUserData,
+      tmpDir: '/tmp',
+      platform: 'darwin',
+    });
+    assert.ok(
+      Buffer.byteLength(resolvedLong, 'utf8') <= UNIX_SOCKET_MAX_PATH_BYTES,
+      `socket path must stay <= ${UNIX_SOCKET_MAX_PATH_BYTES} bytes, got ${Buffer.byteLength(resolvedLong, 'utf8')}: ${resolvedLong}`
+    );
+    assert.ok(resolvedLong.startsWith('/tmp/omcp-'));
+    const winPipe = resolveMcpBridgeSocketPath({ userDataDir: longUserData, platform: 'win32' });
+    assert.match(winPipe, /^\\\\\.\\pipe\\orion-mcp-[0-9a-f]{16}$/);
+  }
+
+  // --- handleMcpBridgeConnection caps socket buffer size ------------------------------
+  {
+    const fakeSocket = new EventEmitter();
+    let destroyedError = null;
+    fakeSocket.write = () => {};
+    fakeSocket.destroy = (err) => {
+      destroyedError = err;
+    };
+    handleMcpBridgeConnection(fakeSocket, { maxBufferBytes: 1024 });
+    fakeSocket.emit('data', Buffer.alloc(600, 'a'));
+    assert.equal(destroyedError, null, 'under limit stays open');
+    fakeSocket.emit('data', Buffer.alloc(600, 'b'));
+    assert.ok(destroyedError instanceof Error, 'exceeding buffer cap destroys socket');
+    assert.match(destroyedError.message, /maximum buffer size/i);
+  }
+
+  // --- cleanupLegacyMcpBridgeConfigs removes both mcp-runs and orion-mcp-runs ---------
+  {
+    const botRunsDir = path.join(testRoot, 'orion-mcp-runs', 'stale-token');
+    const stdRunsDir = path.join(testRoot, 'mcp-runs', 'stale-token');
+    await fs.mkdir(botRunsDir, { recursive: true });
+    await fs.mkdir(stdRunsDir, { recursive: true });
+    await cleanupLegacyMcpBridgeConfigs();
+    await assert.rejects(fs.access(botRunsDir), 'orion-mcp-runs cleaned on startup');
+    await assert.rejects(fs.access(stdRunsDir), 'mcp-runs cleaned on startup');
+  }
+
+  // --- cancelPendingSubagentRequests & abortController settle pending promises --------
+  {
+    const liveSender = { isDestroyed: () => false, send: () => {} };
+    const abortController = new AbortController();
+    const spawnPromise = requestSubagentSpawn(
+      { getSender: () => liveSender, threadId: 't-abort', projectPath: testRoot, accessMode: 'full-access', abortController },
+      { model: 'claude', prompt: 'hello' }
+    );
+    const stopPromise = requestSubagentStop(
+      { getSender: () => liveSender, threadId: 't-abort', abortController },
+      { all: true }
+    );
+    assert.equal(pendingSubagentSpawns.size, 1);
+    assert.equal(pendingSubagentStops.size, 1);
+    abortController.abort();
+    assert.match(await spawnPromise, /aborted/i);
+    assert.match(await stopPromise, /aborted/i);
+    assert.equal(pendingSubagentSpawns.size, 0);
+    assert.equal(pendingSubagentStops.size, 0);
+
+    // Window close / quit drain settles all remaining spawns & stops.
+    const spawnQuit = requestSubagentSpawn(
+      { getSender: () => liveSender, threadId: 't-quit', projectPath: testRoot, accessMode: 'full-access' },
+      { model: 'claude', prompt: 'hello' }
+    );
+    const stopQuit = requestSubagentStop(
+      { getSender: () => liveSender, threadId: 't-quit' },
+      { all: true }
+    );
+    cancelPendingSubagentRequests();
+    assert.match(await spawnQuit, /no longer available/i);
+    assert.match(await stopQuit, /no longer available/i);
+    assert.equal(pendingSubagentSpawns.size, 0);
+    assert.equal(pendingSubagentStops.size, 0);
+  }
 
   console.log('mcp http bridge: ok');
 } catch (error) {

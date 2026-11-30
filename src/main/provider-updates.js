@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { readFile, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { loginShell, resolveCommandPath, resyncShellPath, runShellCommand, shellQuote } from './shell-env.js';
+import { loginShell, resolveCommandPath, resyncShellPath, runShellCommand, shellInvocationForCommand, shellQuote, spawnInShell } from './shell-env.js';
 import { readFxConnections } from './fx-provider.js';
 import {
   authenticateAntigravityOverAcp,
@@ -190,7 +190,9 @@ export const runStreamingShellCommand = (command, options = {}) =>
       return;
     }
 
-    const child = spawn(loginShell, ['-lc', command], {
+    const spec = shellInvocationForCommand(command);
+    const child = spawn(spec.command, spec.args, {
+      ...spec.options,
       env: {
         ...process.env,
         FORCE_COLOR: '0',
@@ -1384,14 +1386,12 @@ export const resolveAntigravityTerminalAuthArgs = (terminalAuth = null) => {
   return { ok: true, command: 'agy', args: ['acp', '--login'] };
 };
 
-const defaultSpawnAntigravityLogin = ({ args }) => {
-  const command = ['agy', ...args].map(shellQuote).join(' ');
-  return spawn(loginShell, ['-lc', command], {
+const defaultSpawnAntigravityLogin = ({ args }) =>
+  spawnInShell(['agy', ...args], {
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
     env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
-  });
-};
+  }, spawn);
 
 export const startAntigravityLogin = ({
   methodId = 'terminal-login',
@@ -1735,8 +1735,7 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
 
   for (const args of config.authCommands ?? []) {
     try {
-      const command = [config.command, ...args].map(shellQuote).join(' ');
-      const child = spawn(loginShell, ['-lc', command], {
+      const child = spawnInShell([config.command, ...args], {
         detached: true,
         stdio: 'ignore',
         env: {
@@ -1744,7 +1743,7 @@ export const authenticateProviderTool = async (providerId, options = {}) => {
           FORCE_COLOR: '0',
           NO_COLOR: '1',
         },
-      });
+      }, spawn);
       const completion = new Promise((resolve) => {
         child.once('error', (error) => {
           resolve({ ok: false, error: getProcessErrorMessage(error) });

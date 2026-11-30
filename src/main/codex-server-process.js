@@ -14,6 +14,8 @@ const child = spawn(command, args, {
   env,
   stdio: [0, 1, 2],
   detached: process.platform !== 'win32',
+  windowsHide: true,
+  windowsVerbatimArguments: process.platform === 'win32' && /(?:^|[/\\\\])cmd(?:\.exe)?$/i.test(String(command)),
 });
 let stopping = false;
 let exitCode = 0;

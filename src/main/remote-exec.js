@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { resolveLoginShell } from './shell-env.js';
 
 // Shell commands a paired controller runs on this machine (remote control's
 // `exec` request, used by the machine_exec agent tool on the controller).
@@ -29,7 +30,7 @@ export const EXEC_MAX_OUTPUT_BYTES = 512 * 1024;
 const EXEC_DRAIN_AFTER_EXIT_MS = 300;
 const EXEC_KILL_GRACE_MS = 3_000;
 
-const loginShell = () => process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
+const loginShell = () => resolveLoginShell();
 
 /** Keeps the first and last half of the budget, counting what was dropped. */
 const createOutputBuffer = (limit) => {

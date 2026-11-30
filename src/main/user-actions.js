@@ -286,14 +286,18 @@ export const watchUserAction = (
 };
 
 /**
- * Stops watching action `id` on `threadId`, or every action on `threadId`
- * without `id`. With both, both must match: another thread's action is not
- * this thread's to stop.
+ * Stops watching action `id` on `threadId`, every action on `threadId`
+ * without `id`, or every active watch when called with no arguments (or
+ * `{ all: true }`). With both `threadId` and `id`, both must match: another
+ * thread's action is not this thread's to stop.
  */
-export const unwatchUserActions = ({ threadId, id } = {}) => {
-  if (!threadId && !id) return;
+export const unwatchUserActions = (filter) => {
+  const unwatchAll = filter === undefined || filter?.all === true;
+  const threadId = filter?.threadId;
+  const id = filter?.id;
+  if (!unwatchAll && !threadId && !id) return;
   for (const [watchedId, watch] of userActionWatches) {
-    if ((id && watchedId !== id) || (threadId && watch.threadId !== threadId)) continue;
+    if (!unwatchAll && ((id && watchedId !== id) || (threadId && watch.threadId !== threadId))) continue;
     watch.stopped = true;
     clearTimeout(watch.timer);
     watch.abort.abort();

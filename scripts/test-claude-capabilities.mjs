@@ -4,7 +4,17 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from '../src/main/claude-input.js';
-import { createClaudeSdkSession, supportsClaudeSdkRuntime, claudeSdkOptionsForInput, steerClaudeSdkRun, claudeSdkSessions } from '../src/main/claude-driver.js';
+import {
+  CLAUDE_SESSION_IDLE_EVICT_MS,
+  createClaudeSdkSession,
+  evictIdleClaudeSdkSessions,
+  hasIdleEvictionTimer,
+  interruptClaudeSdkRun,
+  supportsClaudeSdkRuntime,
+  claudeSdkOptionsForInput,
+  steerClaudeSdkRun,
+  claudeSdkSessions,
+} from '../src/main/claude-driver.js';
 import { claudeModelArgForContextWindow } from '../src/main/models.js';
 import { CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV, withClaudeEnv } from '../src/main/claude-env.js';
 
@@ -226,5 +236,43 @@ try {
   assert.deepEqual(withClaudeEnv({ PATH: '/bin' }), { [CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV]: 'false', PATH: '/bin' });
   assert.equal(withClaudeEnv({ [CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV]: 'true' })[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], 'true');
   assert.equal(withClaudeEnv()[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV], process.env[CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV] ?? 'false');
+
+  // --- Idle eviction routes through disposeClaudeSdkSession & stops lazy timer ---
+  {
+    assert.equal(hasIdleEvictionTimer(), false, 'idle eviction timer does not run when no sessions exist');
+    const idleSession = createClaudeSdkSession({ sender, threadId: 'idle-evict-thread', projectPath: dir, model, input: {} });
+    idleSession.lastActivityAt = Date.now() - CLAUDE_SESSION_IDLE_EVICT_MS - 10_000;
+    claudeSdkSessions.set('idle-evict-thread', idleSession);
+    evictIdleClaudeSdkSessions();
+    assert.equal(claudeSdkSessions.has('idle-evict-thread'), false, 'evictIdleClaudeSdkSessions removes evicted session via disposeClaudeSdkSession');
+    assert.equal(idleSession.disposed, true, 'evicted session is disposed');
+    assert.equal(hasIdleEvictionTimer(), false, 'idle eviction timer stops when sessions map is empty');
+  }
+
+  // --- interruptClaudeSdkRun catches teardown timeout instead of rejecting ---
+  {
+    const stuckSession = createClaudeSdkSession({ sender, threadId: 'stuck-stop-thread', projectPath: dir, model, input: {} });
+    stuckSession.resultsOwed = 1;
+    stuckSession.activeTurns.push({
+      runId: 'stuck-run-1',
+      snapshot: null,
+      textSeen: false,
+      reasoningStream: { push() {}, finishStep() {}, flush() {} },
+      activities: new Map(),
+      toolUses: new Map(),
+      stats: null,
+    });
+    // Never resolve endedPromise to force disposeClaudeSdkSessionAndWait's 3s timeout.
+    stuckSession.endedPromise = new Promise(() => {});
+    stuckSession.query = {
+      interrupt: async () => {},
+      close: () => {},
+    };
+    claudeSdkSessions.set('stuck-stop-thread', stuckSession);
+    const stopped = await interruptClaudeSdkRun('stuck-run-1', { terminateBackground: true });
+    assert.equal(stopped, true, 'interruptClaudeSdkRun catches teardown timeout and resolves true');
+    assert.equal(claudeSdkSessions.has('stuck-stop-thread'), false);
+  }
+
   console.log('Claude capabilities tests passed');
 } finally { await fs.rm(dir, { recursive: true, force: true }); app.quit(); }

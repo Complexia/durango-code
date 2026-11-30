@@ -433,12 +433,26 @@ export const switchSourceControlToOrion = async ({
   return { ...configured, ...initialized, repo };
 };
 
-const askPassSource = `#!/bin/sh
+const askPassSourcePosix = `#!/bin/sh
 case "$1" in
   *[Uu]sername*) printf '%s\\n' "$ORION_GIT_USERNAME" ;;
   *) printf '%s\\n' "$ORION_GIT_TOKEN" ;;
 esac
 `;
+
+const askPassSourceWin32 = [
+  '@echo off',
+  'setlocal EnableDelayedExpansion',
+  'set "PROMPT_TEXT=%~1"',
+  'if defined PROMPT_TEXT (',
+  '  if /i not "!PROMPT_TEXT:username=!"=="!PROMPT_TEXT!" (',
+  '    echo(!ORION_GIT_USERNAME!',
+  '    exit /b 0',
+  '  )',
+  ')',
+  'echo(!ORION_GIT_TOKEN!',
+  '',
+].join('\r\n');
 
 /**
  * Provide credentials through a short-lived askpass executable. The token is
@@ -446,12 +460,14 @@ esac
  * process argument, or the script on disk.
  */
 export const withGitAskPass = async (
-  { token, username = 'orion', env = process.env, tempRoot = os.tmpdir() },
+  { token, username = 'orion', env = process.env, tempRoot = os.tmpdir(), platform = process.platform },
   operation
 ) => {
   if (!token) throw new Error('A Durango Git token is required.');
   const tempDir = await fs.mkdtemp(path.join(tempRoot, 'orion-git-auth-'));
-  const askPassPath = path.join(tempDir, 'askpass.sh');
+  const isWin = platform === 'win32';
+  const askPassPath = path.join(tempDir, isWin ? 'askpass.cmd' : 'askpass.sh');
+  const askPassSource = isWin ? askPassSourceWin32 : askPassSourcePosix;
   try {
     await fs.writeFile(askPassPath, askPassSource, { encoding: 'utf8', mode: 0o700 });
     const authenticatedEnv = {

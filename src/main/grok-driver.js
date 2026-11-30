@@ -13,6 +13,7 @@ import {
 } from './stream-adapters.js';
 import { grokSessionModeForAccessMode } from './grok-access-mode.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
+import { createWorkspaceBoundary } from './workspace-boundary.js';
 
 // --- grok: <session dir>/updates.jsonl holds raw session/update lines -------
 
@@ -228,6 +229,8 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
   let replayingSession = false;
   let textSeen = false;
   let pendingTextBreak = false;
+  let turnActive = false;
+  let disposed = false;
 
   const write = (message) => {
     try {
@@ -270,8 +273,10 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
   // changes immediately.
   const TOOL_EMIT_INTERVAL_MS = 130;
   const emitToolActivity = (state, immediate) => {
+    if (disposed) return;
     const send = () => {
       state.emitTimer = null;
+      if (disposed) return;
       state.lastEmitAt = Date.now();
       callbacks.onActivity(buildActivity(state));
     };
@@ -286,7 +291,20 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     if (!state.emitTimer) state.emitTimer = setTimeout(send, TOOL_EMIT_INTERVAL_MS);
   };
 
+  const clearToolEmitTimers = () => {
+    for (const state of toolCalls.values()) {
+      if (state.emitTimer) {
+        clearTimeout(state.emitTimer);
+        state.emitTimer = null;
+      }
+    }
+  };
+
   const flushToolEmits = () => {
+    if (disposed) {
+      clearToolEmitTimers();
+      return;
+    }
     for (const state of toolCalls.values()) {
       if (state.emitTimer) {
         clearTimeout(state.emitTimer);
@@ -494,9 +512,27 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
   };
 
   // Approvals are answered by access-mode policy: Read only allows read-only
-  // tools; Workspace write additionally allows edits but not commands. This
+  // tools; Workspace write additionally allows file mutations whose every
+  // target resolves inside the workspace, and denies commands outright. This
   // replaces the old headless behavior where a denied tool cancelled the
   // whole turn — now the model is told no and keeps going.
+  const { isInsideWorkspace } = createWorkspaceBoundary(cwd);
+  const mutationTargets = (toolCall, known) => {
+    const targets = [];
+    const record = toolCall.rawInput;
+    if (record && typeof record === 'object') {
+      for (const key of ['file_path', 'path', 'old_path', 'new_path', 'source', 'destination']) {
+        if (typeof record[key] === 'string' && record[key]) targets.push(record[key]);
+      }
+    }
+    for (const location of Array.isArray(toolCall.locations) ? toolCall.locations : []) {
+      if (typeof location?.path === 'string' && location.path) targets.push(location.path);
+    }
+    if (!targets.length && typeof known?.filePath === 'string' && known.filePath) {
+      targets.push(known.filePath);
+    }
+    return targets;
+  };
   const answerPermission = (message) => {
     const params = message.params ?? {};
     const toolCall = params.toolCall ?? {};
@@ -521,19 +557,41 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
       typeof grokMcpToolName === 'string' &&
       grokMcpToolName.startsWith('orion__') &&
       isPreapprovedOrionTool(grokMcpToolName.slice('orion__'.length), accessMode);
-    const allow =
-      isOrionSpawn || accessMode === 'full-access'
-        ? true
-        : accessMode === 'workspace-write'
-          ? readOnly || kind !== 'execute'
-          : readOnly;
+    let allow;
+    let denialDetail = "mode doesn't permit this tool.";
+    if (isOrionSpawn || accessMode === 'full-access') {
+      allow = true;
+    } else if (accessMode !== 'workspace-write') {
+      allow = readOnly;
+    } else if (readOnly) {
+      allow = true;
+    } else if (kind === 'execute') {
+      allow = false;
+    } else {
+      const targets = mutationTargets(toolCall, known);
+      allow = targets.length > 0 && targets.every(isInsideWorkspace);
+      if (!allow) {
+        denialDetail = targets.length
+          ? 'mode only permits file changes inside the workspace.'
+          : 'mode requires a known target path for file changes.';
+      }
+    }
 
-    const options = Array.isArray(params.options) ? params.options : [];
+    // A path-gated approval must never persist ("Allow for this session"
+    // would let Grok self-approve later calls outside the workspace).
+    const pathGated = allow && accessMode === 'workspace-write' && !readOnly && !isOrionSpawn;
+    const options = (Array.isArray(params.options) ? params.options : []).filter(
+      (option) =>
+        !pathGated ||
+        (option?.kind !== 'allow_always' &&
+          !/always/i.test(`${option?.optionId ?? ''} ${option?.name ?? ''}`))
+    );
     const pick = (kinds, pattern) =>
       kinds.map((wanted) => options.find((option) => option?.kind === wanted)).find(Boolean) ??
       options.find((option) => pattern.test(`${option?.optionId ?? ''} ${option?.name ?? ''}`));
     const chosen = allow
-      ? pick(['allow_once', 'allow_always'], /allow|approve|yes/i) ?? options[0]
+      ? pick(pathGated ? ['allow_once'] : ['allow_once', 'allow_always'], /allow|approve|yes/i) ??
+        (pathGated ? undefined : options[0])
       : pick(['reject_once', 'reject_always'], /reject|deny|no/i);
 
     write(
@@ -550,16 +608,28 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
       known.status = 'error';
       known.output = `Skipped — ${
         accessMode === 'read-only' ? 'Read only' : 'Workspace write'
-      } mode doesn't permit this tool. Switch to Full Access to allow it.`;
+      } ${denialDetail} Switch to Full Access to allow it.`;
       emitToolActivity(known, true);
     }
   };
 
   const fail = (error) => {
+    if (disposed) return;
     flushToolEmits();
     callbacks.onFatal(
       typeof error === 'string' ? error : error?.message ?? 'Grok agent protocol error.'
     );
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    turnActive = false;
+    clearToolEmitTimers();
+    for (const resolve of pendingRequests.values()) {
+      resolve({ error: { message: 'Grok agent process exited.' } });
+    }
+    pendingRequests.clear();
   };
 
   const start = async () => {
@@ -567,6 +637,7 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
     });
+    if (disposed) return;
     if (init.error) return fail(init.error);
     const rawPromptCaps = init.result?.agentCapabilities?.promptCapabilities;
     const promptCapabilities =
@@ -581,11 +652,13 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
         mcpServers: [],
       });
       replayingSession = false;
+      if (disposed) return;
       if (loaded.error) callbacks.onResumeFallback?.();
       else sessionId = resumeSessionId;
     }
     if (!sessionId) {
       const created = await request('session/new', { cwd, mcpServers: [] });
+      if (disposed) return;
       if (created.error || typeof created.result?.sessionId !== 'string') {
         return fail(created.error ?? 'Grok agent did not return a session id.');
       }
@@ -604,13 +677,18 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
         sessionId,
         modeId: sessionModeId,
       });
+      if (disposed) return;
     }
 
     const prompt = await buildAcpPromptBlocks(promptText, attachments, promptCapabilities);
+    if (disposed) return;
+    turnActive = true;
     const response = await request('session/prompt', {
       sessionId,
       prompt,
     });
+    turnActive = false;
+    if (disposed) return;
     flushToolEmits();
     if (response.error) return fail(response.error);
     callbacks.onTurnEnd(response.result ?? {});
@@ -679,5 +757,5 @@ export const createGrokAcpDriver = ({ child, cwd, promptText, attachments = [], 
     handleXaiUpdate(update);
   };
 
-  return { start, handleMessage };
+  return { start, handleMessage, dispose };
 };

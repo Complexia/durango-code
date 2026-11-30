@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readConfiguredMcps, readMcpOverrides } from './mcps.js';
 import { addOrionMcpForOperation, nicknamePattern, readOrionMcpRegistryForMatching, reservedNicknames, withMcpBearerToken, withOrionMcpConnection } from './orion-mcps.js';
-import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise } from './shell-env.js';
+import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
 import { withClaudeEnv } from './claude-env.js';
 import { parseExtraArgs } from './models.js';
 
@@ -629,15 +629,30 @@ export const assertOpenCodeMcpNamesAvailable = async (servers, options = {}) => 
     // Match runTurn's login shell, PATH resolution, and environment. Finder
     // launches do not inherit exports such as OPENCODE_CONFIG from .zprofile.
     // Apply --dir only after shell startup, just as `opencode run` does.
-    const command = [options.openCodePath || 'opencode', 'debug', 'config', ...configArgs].map(shellQuote).join(' ');
-    const shellCommand = directory ? `cd -- ${shellQuote(directory)} && ${command}` : command;
-    const { stdout } = await (options.run || execFileAsync)(options.shell || loginShell, ['-lc', shellCommand], {
-      cwd: options.cwd,
-      env: withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...options.env }),
-      timeout: 15_000,
-      maxBuffer: 8 * 1024 * 1024,
-      signal: options.signal,
-    });
+    const openCodeArgv = [options.openCodePath || 'opencode', 'debug', 'config', ...configArgs];
+    const openCodeEnv = withClaudeEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...options.env });
+    let stdout;
+    if (process.platform === 'win32' && !options.shell) {
+      const spec = spawnSpecForArgv(openCodeArgv, { env: openCodeEnv });
+      ({ stdout } = await (options.run || execFileAsync)(spec.command, spec.args, {
+        ...spec.options,
+        cwd: directory || options.cwd,
+        env: openCodeEnv,
+        timeout: 15_000,
+        maxBuffer: 8 * 1024 * 1024,
+        signal: options.signal,
+      }));
+    } else {
+      const command = openCodeArgv.map(shellQuote).join(' ');
+      const shellCommand = directory ? `cd -- ${shellQuote(directory)} && ${command}` : command;
+      ({ stdout } = await (options.run || execFileAsync)(options.shell || loginShell, ['-lc', shellCommand], {
+        cwd: options.cwd,
+        env: openCodeEnv,
+        timeout: 15_000,
+        maxBuffer: 8 * 1024 * 1024,
+        signal: options.signal,
+      }));
+    }
     options.signal?.throwIfAborted();
     const config = JSON.parse(String(stdout));
     if (!isPlainRecord(config) || (config.mcp !== undefined && !isPlainRecord(config.mcp))) {

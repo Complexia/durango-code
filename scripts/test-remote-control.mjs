@@ -2975,6 +2975,49 @@ if (
     for (const socket of await Promise.all(sockets)) socket.destroy();
   }
 
+  // Legacy handleAttachmentUpload serializes pipelined chunks per upload so
+  // concurrent duplicate-offset chunks cannot both append and corrupt writes.
+  {
+    const { register } = await import('node:module');
+    register('./remote-control-loader.mjs', import.meta.url);
+    const { handleAttachmentUpload } = await import('../src/main/remote-control.js');
+    const uploadDir = path.join(tmpRoot, 'pipelined-uploads');
+    const session = { uploads: new Map() };
+    const uploadDeps = { getAttachmentDirectoryPath: () => uploadDir };
+    const first = await handleAttachmentUpload(
+      session,
+      {
+        name: 'demo.txt',
+        mimeType: 'text/plain',
+        size: 10,
+        offset: 0,
+        data: Buffer.from('hello').toString('base64'),
+      },
+      uploadDeps
+    );
+    assert.equal(first.ok, true);
+    assert.equal(first.received, 5);
+    const [r1, r2] = await Promise.all([
+      handleAttachmentUpload(
+        session,
+        { uploadId: first.uploadId, offset: 5, data: Buffer.from('world').toString('base64') },
+        uploadDeps
+      ),
+      handleAttachmentUpload(
+        session,
+        { uploadId: first.uploadId, offset: 5, data: Buffer.from('XXXXX').toString('base64') },
+        uploadDeps
+      ),
+    ]);
+    assert.equal([r1.ok, r2.ok].filter(Boolean).length, 1, 'only one pipelined chunk at offset 5 may succeed');
+    const okResult = r1.ok ? r1 : r2;
+    assert.equal(okResult.done, true);
+    const written = fs.readFileSync(okResult.path, 'utf8');
+    assert.equal(written.length, 10, 'duplicate-offset chunk must not corrupt file size');
+    assert.equal(written, 'helloworld');
+    console.log('ok  pipelined duplicate-offset legacy attachment chunks are serialized cleanly');
+  }
+
   host.send('exit');
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   console.log('All remote-control integration tests passed.');

@@ -2146,6 +2146,7 @@ export const endClaudeSession = (session, error) => {
   clearClaudeBackgroundCheckIn(session);
   if (claudeSdkSessions.get(session.threadId) === session) {
     claudeSdkSessions.delete(session.threadId);
+    if (claudeSdkSessions.size === 0) stopIdleEvictionTimer();
   }
 
   const pendingTurns = session.activeTurns.splice(0);
@@ -2173,6 +2174,7 @@ export const endClaudeSession = (session, error) => {
       forkSession: false,
     });
     claudeSdkSessions.set(session.threadId, fresh);
+    ensureIdleEvictionTimer();
     fresh.activeTurns.push(pendingTurns[0]);
     fresh
       .start()
@@ -2543,6 +2545,31 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     disposeClaudeSdkSession(threadId);
   }
 
+  const startFreshSession = async (resumeSessionId, forkSession) => {
+    const fresh = createClaudeSdkSession({
+      sender,
+      threadId,
+      projectPath: input.projectPath,
+      model,
+      input,
+      resumeSessionId,
+      forkSession,
+    });
+    claudeSdkSessions.set(threadId, fresh);
+    ensureIdleEvictionTimer();
+    try {
+      await fresh.start();
+    } catch (error) {
+      fresh.dispose();
+      if (claudeSdkSessions.get(threadId) === fresh) {
+        claudeSdkSessions.delete(threadId);
+        if (claudeSdkSessions.size === 0) stopIdleEvictionTimer();
+      }
+      return { ok: false, error: error?.message ?? String(error) };
+    }
+    return { ok: true, session: fresh };
+  };
+
   if (!session) {
     const resumeSessionId =
       existing?.sessionId ??
@@ -2552,23 +2579,9 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     // A branched thread's first turn forks the parent session instead of
     // resuming it in place; replacement sessions resume their own id.
     const forkSession = Boolean(input.forkSession) && Boolean(resumeSessionId) && !existing;
-    session = createClaudeSdkSession({
-      sender,
-      threadId,
-      projectPath: input.projectPath,
-      model,
-      input,
-      resumeSessionId,
-      forkSession,
-    });
-    claudeSdkSessions.set(threadId, session);
-    try {
-      await session.start();
-    } catch (error) {
-      session.dispose();
-      if (claudeSdkSessions.get(threadId) === session) claudeSdkSessions.delete(threadId);
-      return { ok: false, error: error?.message ?? String(error) };
-    }
+    const started = await startFreshSession(resumeSessionId, forkSession);
+    if (!started.ok) return { ok: false, error: started.error };
+    session = started.session;
   }
 
   let mcpErrors;
@@ -2616,6 +2629,45 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
       disposeClaudeSdkSession(threadId);
     }
     return { ok: true, runId };
+  }
+  // The persistent session can exit or be disposed while startup awaited
+  // syncClaudeOrionMcpServers or captureGitChangeSnapshot. Never push a turn
+  // into an ended/disposed session (its input queue is closed, which would
+  // leave the thread wedged in 'running' forever).
+  if (session.ended || session.disposed || claudeSdkSessions.get(threadId) !== session) {
+    if (!session.disposed && (claudeSdkSessions.get(threadId) === session || !claudeSdkSessions.has(threadId))) {
+      if (claudeSdkSessions.get(threadId) === session) disposeClaudeSdkSession(threadId);
+      const resumeSessionId =
+        session.sessionId ??
+        (typeof input.resumeSessionId === 'string' && input.resumeSessionId
+          ? input.resumeSessionId
+          : null);
+      const restarted = await startFreshSession(resumeSessionId, false);
+      if (!restarted.ok) return { ok: false, error: restarted.error };
+      session = restarted.session;
+      try {
+        await syncClaudeOrionMcpServers(session, input.orionMcpServers);
+      } catch (error) {
+        if (claudeSdkSessions.get(threadId) === session) disposeClaudeSdkSession(threadId);
+        else session.dispose();
+        return { ok: false, error: error?.message ?? String(error) };
+      }
+      const abortedAfterRestart = startingAgentRuns.get(runId);
+      if (abortedAfterRestart?.aborted) {
+        if (
+          abortedAfterRestart.terminateBackground &&
+          claudeSdkSessions.get(threadId) === session
+        ) {
+          disposeClaudeSdkSession(threadId);
+        }
+        return { ok: true, runId };
+      }
+      if (session.ended || session.disposed || claudeSdkSessions.get(threadId) !== session) {
+        return { ok: false, error: 'Claude session ended before the turn could start.' };
+      }
+    } else {
+      return { ok: false, error: 'Claude session ended before the turn could start.' };
+    }
   }
   const turn = createClaudeTurnState(runId, snapshot);
   session.activeTurns.push(turn);
@@ -3067,7 +3119,9 @@ export const interruptClaudeSdkRun = async (runId, { terminateBackground = false
           await finalizeClaudeTurn(session, null);
         }
         if (terminateBackground) {
-          await disposeClaudeSdkSessionAndWait(session.threadId);
+          try {
+            await disposeClaudeSdkSessionAndWait(session.threadId);
+          } catch {}
         }
         return true;
       }
@@ -3090,7 +3144,9 @@ export const interruptClaudeSdkRun = async (runId, { terminateBackground = false
             new Promise((resolve) => setTimeout(resolve, 1000)),
           ]);
         } catch {}
-        await disposeClaudeSdkSessionAndWait(session.threadId);
+        try {
+          await disposeClaudeSdkSessionAndWait(session.threadId);
+        } catch {}
         return true;
       }
       // Interrupt the turn in place; the session and any background
@@ -3143,7 +3199,9 @@ export const interruptClaudeSdkRun = async (runId, { terminateBackground = false
           description: task.description,
         }))
       );
-      await disposeClaudeSdkSessionAndWait(backgroundSession.threadId);
+      try {
+        await disposeClaudeSdkSessionAndWait(backgroundSession.threadId);
+      } catch {}
     }
     // With no foreground turn there is nothing to interrupt. Returning true
     // still acknowledges the retained handle; a steer may now push a fresh
@@ -3159,6 +3217,7 @@ export const disposeClaudeSdkSession = (threadId) => {
   // Remove first so a late pump completion cannot affect a replacement
   // session created for the same thread id.
   claudeSdkSessions.delete(threadId);
+  if (claudeSdkSessions.size === 0) stopIdleEvictionTimer();
   clearClaudeBackgroundRun(session);
   let terminating = terminatingClaudeSdkSessions.get(threadId);
   if (!terminating) {
@@ -3230,18 +3289,34 @@ export const disposeAllClaudeSdkSessions = () => {
 // SDK runtime is torn down, which also prevents forgotten dev servers from
 // surviving for hours.
 export const CLAUDE_SESSION_IDLE_EVICT_MS = 15 * 60 * 1000;
+let idleEvictionTimer = null;
+const stopIdleEvictionTimer = () => {
+  if (idleEvictionTimer) {
+    clearInterval(idleEvictionTimer);
+    idleEvictionTimer = null;
+  }
+};
+const ensureIdleEvictionTimer = () => {
+  if (idleEvictionTimer || claudeSdkSessions.size === 0) return;
+  idleEvictionTimer = setInterval(() => {
+    evictIdleClaudeSdkSessions();
+  }, 60 * 1000);
+  idleEvictionTimer.unref?.();
+};
+export const hasIdleEvictionTimer = () => idleEvictionTimer !== null;
+
 export const evictIdleClaudeSdkSessions = (now = Date.now()) => {
-  for (const session of claudeSdkSessions.values()) {
+  for (const session of [...claudeSdkSessions.values()]) {
     if (session.ended || session.disposed) continue;
     if (session.activeTurns.length > 0 || session.resultsOwed > 0) continue;
     if (pendingClaudeBackgroundTasks(session).length > 0) continue;
     // A subagent a steer stopped the wait on still owes this session its report.
     if (session.detachedReportsDue > 0) continue;
     if (now - session.lastActivityAt < CLAUDE_SESSION_IDLE_EVICT_MS) continue;
-    // dispose() aborts the SDK query; the pump loop then runs
-    // endClaudeSession, which removes the session from the map and settles
-    // the thread without surfacing an error (disposed sessions end cleanly).
-    session.dispose();
+    // Route through disposeClaudeSdkSession so the session is removed from
+    // claudeSdkSessions, tracked in terminatingClaudeSdkSessions, and cancels
+    // any pending secret requests before unwinding.
+    disposeClaudeSdkSession(session.threadId);
   }
+  if (claudeSdkSessions.size === 0) stopIdleEvictionTimer();
 };
-setInterval(evictIdleClaudeSdkSessions, 60 * 1000);

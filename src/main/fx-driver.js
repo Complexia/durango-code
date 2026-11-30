@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
-import { loginShell } from './shell-env.js';
+import { spawnInShell } from './shell-env.js';
 import {
   countDiffLines,
   formatToolInput,
@@ -132,6 +132,7 @@ export const createFxAcpDriver = ({
   let promptCapabilities = { image: true };
   let activeSessionId = null;
   let turnActive = false;
+  let disposed = false;
 
   const write = (message) => {
     try {
@@ -351,7 +352,24 @@ export const createFxAcpDriver = ({
   };
 
   const fail = (error) => {
+    if (disposed) return;
     callbacks.onFatal(typeof error === 'string' ? error : error?.message ?? 'fx agent protocol error.');
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    turnActive = false;
+    for (const state of toolCalls.values()) {
+      if (state.emitTimer) {
+        clearTimeout(state.emitTimer);
+        state.emitTimer = null;
+      }
+    }
+    for (const resolve of pendingRequests.values()) {
+      resolve({ error: { message: 'fx agent process exited.' } });
+    }
+    pendingRequests.clear();
   };
 
   // Pin the first route fx accepts. The process started on routes[0]
@@ -360,11 +378,13 @@ export const createFxAcpDriver = ({
   const pinRoute = async (sessionId) => {
     const rejected = [];
     for (const route of routes) {
+      if (disposed) return { route: null, rejected };
       const provider = await request('session/set_config_option', {
         sessionId,
         configId: 'provider',
         value: route.provider,
       });
+      if (disposed) return { route: null, rejected };
       if (provider.error) {
         rejected.push({ route, reason: provider.error.message ?? 'unavailable' });
         continue;
@@ -374,6 +394,7 @@ export const createFxAcpDriver = ({
         configId: 'model',
         value: route.model,
       });
+      if (disposed) return { route: null, rejected };
       if (model.error) {
         rejected.push({ route, reason: model.error.message ?? `doesn't serve ${route.model}` });
         continue;
@@ -388,6 +409,7 @@ export const createFxAcpDriver = ({
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
     });
+    if (disposed) return;
     if (init.error) return fail(init.error);
     steeringSupported = init.result?.agentCapabilities?._meta?.fx?.steering === true;
     const rawPromptCaps = init.result?.agentCapabilities?.promptCapabilities;
@@ -400,6 +422,7 @@ export const createFxAcpDriver = ({
       // session/resume reconnects without replaying history (Orion keeps its
       // own transcript).
       const loaded = await request('session/resume', { sessionId: resumeSessionId, cwd, mcpServers });
+      if (disposed) return;
       if (loaded.error) callbacks.onResumeFallback?.();
       else {
         sessionId = resumeSessionId;
@@ -408,6 +431,7 @@ export const createFxAcpDriver = ({
     }
     if (!sessionId) {
       const created = await request('session/new', { cwd, mcpServers });
+      if (disposed) return;
       if (created.error || typeof created.result?.sessionId !== 'string') {
         return fail(created.error ?? 'fx did not return a session id.');
       }
@@ -416,6 +440,7 @@ export const createFxAcpDriver = ({
     callbacks.onSessionId(sessionId, { resumed });
 
     const { route, rejected } = await pinRoute(sessionId);
+    if (disposed) return;
     if (!route) {
       return fail(
         `fx couldn't use any model provider. ${rejected
@@ -435,15 +460,18 @@ export const createFxAcpDriver = ({
       sessionId,
       modeId: accessMode === 'full-access' ? 'full-access' : 'ask',
     });
+    if (disposed) return;
     if (setMode.error) {
       return fail(setMode.error.message ?? `fx could not enable ${accessMode} permission mode.`);
     }
 
     const prompt = await buildAcpPromptBlocks(promptText, attachments, promptCapabilities);
+    if (disposed) return;
     activeSessionId = sessionId;
     turnActive = true;
     const response = await request('session/prompt', { sessionId, prompt });
     turnActive = false;
+    if (disposed) return;
     if (response.error) return fail(response.error);
     const stopReason = response.result?.stopReason;
     if (stopReason && stopReason !== 'end_turn') {
@@ -522,10 +550,10 @@ export const createFxAcpDriver = ({
   // only arrives with the end of the turn; one that wasn't absorbed is
   // reported so the message isn't silently dropped.
   const steer = async (text, steerAttachments = []) => {
-    if (!steeringSupported || !turnActive || !activeSessionId) return false;
+    if (disposed || !steeringSupported || !turnActive || !activeSessionId) return false;
     if (typeof text !== 'string' || !text) return false;
     const prompt = await buildAcpPromptBlocks(text, steerAttachments, promptCapabilities);
-    if (!turnActive) return false;
+    if (disposed || !turnActive) return false;
     const absorbed = (reply) => !reply.error && reply.result?._meta?.fx?.steering === 'absorbed';
     const response = request('session/prompt', {
       sessionId: activeSessionId,
@@ -538,6 +566,7 @@ export const createFxAcpDriver = ({
     ]);
     if (early) return absorbed(early);
     void response.then((reply) => {
+      if (disposed) return;
       if (!absorbed(reply)) {
         callbacks.onNotice?.("_fx couldn't apply a steering message before the turn ended; send it again._\n\n");
       }
@@ -545,7 +574,7 @@ export const createFxAcpDriver = ({
     return true;
   };
 
-  return { start, handleMessage, steer };
+  return { start, handleMessage, steer, dispose };
 };
 
 // One-shot, tool-free fx text turn over ACP (ask mode, every permission
@@ -562,14 +591,16 @@ export const fxReadOnlyOneShot = async (model, promptText, cwd, { signal, thread
   }
   if (signal?.aborted) return '';
   return new Promise((resolve) => {
-    const child = spawn(loginShell, ['-lc', 'fx acp'], {
+    const child = spawnInShell(['fx', 'acp'], {
       cwd,
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', ...launch.env },
       stdio: ['pipe', 'pipe', 'pipe'],
-    });
+      detached: process.platform !== 'win32',
+    }, spawn);
     let text = '';
     let settled = false;
     let deadline = null;
+    let driver = null;
     const cleanup = () => {
       if (deadline) clearTimeout(deadline);
       signal?.removeEventListener('abort', abort);
@@ -578,6 +609,7 @@ export const fxReadOnlyOneShot = async (model, promptText, cwd, { signal, thread
       if (settled) return;
       settled = true;
       cleanup();
+      driver?.dispose?.();
       void killAgentChild(child, threadId).then(() => resolve(success ? text : ''));
     };
     const abort = () => finish(false);
@@ -589,7 +621,7 @@ export const fxReadOnlyOneShot = async (model, promptText, cwd, { signal, thread
     // The ACP server idles after the prompt resolves and never exits on its
     // own; cap the whole turn so a wedged server can't leak a process.
     deadline = setTimeout(finish, 60_000);
-    const driver = createFxAcpDriver({
+    driver = createFxAcpDriver({
       child,
       cwd,
       promptText,

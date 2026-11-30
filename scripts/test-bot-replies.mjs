@@ -4416,6 +4416,52 @@ try {
       assert.equal(botThreadTitle(title, bot), expected, `${title} / ${bot}`);
     }
   });
+
+  await test('slow getMachineId cannot let concurrent claims exceed maxLanes', async () => {
+    let laneIndex = 0;
+    let activeNow = 0;
+    let peakActive = 0;
+    let releaseFirst = null;
+    const client = createFakeClient({
+      claim: () => {
+        if (laneIndex >= 3) return { lane: null, stopTasks: [] };
+        laneIndex += 1;
+        return { lane: makeLane({ laneId: `lane_cap_${laneIndex}` }) };
+      },
+    });
+    let worker;
+    try {
+      worker = startWorker({
+        client,
+        maxLanes: 1,
+        getMachineId: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return 'machine_slow';
+        },
+        runLane: async () => {
+          activeNow += 1;
+          peakActive = Math.max(peakActive, activeNow);
+          if (!releaseFirst) {
+            await new Promise((resolve) => {
+              releaseFirst = resolve;
+            });
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          activeNow -= 1;
+          return { text: 'ok' };
+        },
+      });
+      await waitFor(() => Boolean(releaseFirst), { label: 'first lane running' });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(peakActive, 1, 'maxLanes=1 must never be exceeded even when getMachineId() is slow');
+      releaseFirst();
+      await waitFor(() => client.calls.finish.length === 3, { label: 'all 3 lanes finished' });
+      assert.equal(peakActive, 1, 'peak concurrency stayed strictly at maxLanes=1');
+    } finally {
+      await worker?.stop?.();
+    }
+  });
 } finally {
   await fs.rm(testRoot, { recursive: true, force: true });
 }

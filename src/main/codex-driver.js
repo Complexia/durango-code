@@ -6,7 +6,7 @@ import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexModelConfig, c
 import { killAgentChild } from './run-registry.js';
 import { codexAgentEnvConfig, durangoAgentEnv } from './durango-agent-env.js';
 import { spawnCodexServerProcess } from './codex-server-process.js';
-import { loginShell } from './shell-env.js';
+import { spawnSpecForArgv } from './shell-env.js';
 import {
   formatToolInput,
   formatToolOutput,
@@ -1481,9 +1481,10 @@ export const runCodexGoalOp = ({
     return Promise.resolve({ ok: false, error: 'Codex goal operation was cancelled.' });
   }
   return new Promise((resolve) => {
+    const codexSpec = spawnSpecForArgv(['codex', 'app-server']);
     const child =
       appServerChild ??
-      spawnCodexServerProcess(loginShell, ['-lc', 'codex app-server'], {
+      spawnCodexServerProcess(codexSpec.command, codexSpec.args, {
         cwd,
         env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
       });

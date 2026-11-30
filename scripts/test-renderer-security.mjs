@@ -6,15 +6,19 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ATTACHMENT_RESPONSE_CSP,
+  ATTACHMENT_SVG_RESPONSE_CSP,
   RENDERER_CSP_DEV,
   RENDERER_CSP_PROD,
   buildRendererCsp,
   rendererCspResponseHeaders,
   rewriteIndexHtmlCsp,
 } from '../src/renderer-csp.js';
+import { createAttachmentProtocolHandler } from '../src/main/attachment-protocol.js';
 import { rendererDevCspPlugin } from '../vite.renderer.config.mjs';
 import {
   MCP_APP_FRAME_PROTOCOL,
@@ -357,5 +361,78 @@ if (createdFrame.ok) {
 }
 clearMcpAppFrames();
 clearMcpAppResourceHandles();
+
+// --- 5. orion-attachment:// realpath canonicalization & SVG hardening --------
+{
+  const tmpAttachRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-attach-sec-'));
+  try {
+    const attachDir = path.join(tmpAttachRoot, 'attachments');
+    const outsideDir = path.join(tmpAttachRoot, 'outside');
+    await fs.mkdir(attachDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    const savedTxt = path.join(attachDir, 'note.txt');
+    const outsideSecret = path.join(outsideDir, 'secret.txt');
+    const escapeLink = path.join(attachDir, 'escaped.txt');
+    const svgFile = path.join(outsideDir, 'vector.svg');
+    const pdfFile = path.join(outsideDir, 'doc.pdf');
+    await fs.writeFile(savedTxt, 'hello attachment');
+    await fs.writeFile(outsideSecret, 'top-secret');
+    await fs.symlink(outsideSecret, escapeLink);
+    await fs.writeFile(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    await fs.writeFile(pdfFile, '%PDF-1.7');
+
+    const handleAttachment = createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath: () => attachDir,
+    });
+
+    // Symlink inside attachmentDir escaping to a non-media file is blocked (404).
+    const escapedResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(escapeLink)}`)
+    );
+    assert.equal(escapedResp.status, 404, 'symlink escaping attachmentDir must not be served');
+
+    // Legitimate saved attachment returns sandbox CSP + nosniff.
+    const savedResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(savedTxt)}`)
+    );
+    assert.equal(savedResp.status, 200);
+    assert.equal(savedResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
+    assert.equal(savedResp.headers.get('x-content-type-options'), 'nosniff');
+
+    // SVG image load is allowed with sandbox + frame-ancestors 'none' + X-Frame-Options: DENY + nosniff.
+    const svgImgResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(svgFile)}`, {
+        headers: { 'sec-fetch-dest': 'image' },
+      })
+    );
+    assert.equal(svgImgResp.status, 200);
+    assert.equal(svgImgResp.headers.get('content-security-policy'), ATTACHMENT_SVG_RESPONSE_CSP);
+    assert.equal(svgImgResp.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(svgImgResp.headers.get('x-frame-options'), 'DENY');
+
+    // Framing an SVG under orion-attachment:// is rejected with 403.
+    const svgIframeResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(svgFile)}`, {
+        headers: { 'sec-fetch-dest': 'iframe' },
+      })
+    );
+    assert.equal(svgIframeResp.status, 403, 'framing .svg under orion-attachment:// must be blocked');
+    assert.equal(svgIframeResp.headers.get('x-frame-options'), 'DENY');
+    assert.equal(svgIframeResp.headers.get('content-security-policy'), ATTACHMENT_SVG_RESPONSE_CSP);
+
+    // PDF iframe preview still loads with sandbox CSP + nosniff.
+    const pdfIframeResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(pdfFile)}`, {
+        headers: { 'sec-fetch-dest': 'iframe' },
+      })
+    );
+    assert.equal(pdfIframeResp.status, 200);
+    assert.equal(pdfIframeResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
+    assert.equal(pdfIframeResp.headers.get('x-content-type-options'), 'nosniff');
+  } finally {
+    await fs.rm(tmpAttachRoot, { recursive: true, force: true });
+  }
+}
 
 console.log(`Renderer security checks passed (${totalOpenExternalCalls} shell.openExternal sites audited).`);

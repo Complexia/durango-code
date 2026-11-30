@@ -7,7 +7,7 @@ import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
 import { killAgentChild } from './run-registry.js';
 import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { findKimiSessionIndexEntry } from './session-fork.js';
-import { loginShell } from './shell-env.js';
+import { spawnInShell } from './shell-env.js';
 import {
   countDiffLines,
   formatToolInput,
@@ -839,11 +839,12 @@ export const createKimiAcpDriver = ({
 export const kimiPlanModeOneShot = (model, promptText, cwd, { signal, threadId } = {}) => {
   if (signal?.aborted) return Promise.resolve('');
   return new Promise((resolve) => {
-    const child = spawn(loginShell, ['-lc', 'kimi acp'], {
+    const child = spawnInShell(['kimi', 'acp'], {
       cwd,
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
-    });
+      detached: process.platform !== 'win32',
+    }, spawn);
     let text = '';
     let settled = false;
     let deadline = null;

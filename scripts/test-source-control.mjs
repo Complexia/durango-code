@@ -286,6 +286,20 @@ try {
   });
   await assert.rejects(fs.access(askPassPath));
 
+  let winAskPassPath;
+  await withGitAskPass({ token: secret, platform: 'win32' }, async ({ env, askPassPath: candidate }) => {
+    winAskPassPath = candidate;
+    assert.equal(path.basename(candidate), 'askpass.cmd', 'win32 uses .cmd askpass helper');
+    const source = await fs.readFile(candidate, 'utf8');
+    assert.doesNotMatch(source, /^#!\/bin\/sh/m);
+    assert.doesNotMatch(source, new RegExp(secret));
+    assert.match(source, /@echo off/i);
+    assert.match(source, /ORION_GIT_USERNAME/);
+    assert.match(source, /ORION_GIT_TOKEN/);
+    assert.equal(env.GIT_ASKPASS, candidate);
+  });
+  await assert.rejects(fs.access(winAskPassPath));
+
   let observedInvocation;
   const authAbort = new AbortController();
   await runAuthenticatedGit({

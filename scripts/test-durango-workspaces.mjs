@@ -1092,6 +1092,38 @@ try {
   assert.equal(existsSync(staleTmpPath), false);
   assert.equal(existsSync(emptyWsDir), false);
 
+  // serveRuns canonicalizes symlinked workspace paths via realpath so serve/stop match.
+  {
+    const realWsDir = path.join(testRoot, 'ws-serve-real');
+    const symlinkWsDir = path.join(testRoot, 'ws-symlink-alias');
+    await fs.mkdir(realWsDir, { recursive: true });
+    await fs.symlink(realWsDir, symlinkWsDir);
+    let duplicateExited = false;
+    const servedReal = workspaces.serveDurangoWorkspace({
+      path: realWsDir,
+      name: 'm4-worker-1',
+      repo,
+    });
+    assert.equal(servedReal.ok, true, `serveDurangoWorkspace failed: ${JSON.stringify(servedReal)}`);
+    // Starting again via symlink alias must hit the same canonical key and not spawn a duplicate.
+    const servedAlias = workspaces.serveDurangoWorkspace({
+      path: symlinkWsDir,
+      name: 'm4-worker-1',
+      repo,
+      onExit: () => {
+        duplicateExited = true;
+      },
+    });
+    assert.equal(servedAlias.ok, true);
+    await workspaces.stopDurangoWorkspaceServer({
+      path: symlinkWsDir,
+      name: 'm4-worker-1',
+      repo,
+    });
+    workspaces.stopAllDurangoWorkspaceServers();
+    assert.equal(duplicateExited, false, 'symlink alias reused canonical serveRuns entry');
+  }
+
   // Cleanup M4 test workspaces
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-1', repo, force: true })).ok, true);
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-2', repo, force: true })).ok, true);

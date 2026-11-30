@@ -98,6 +98,37 @@ try {
   assert.equal(checkBrowserUrl('chrome://settings', full).ok, false, 'chrome: still unavailable');
   assert.equal(checkBrowserUrl('vscode://file/x', full).ok, false, 'no handing off to other apps');
 
+  // file: URL symlink canonicalization prevents escaping the project directory.
+  {
+    const symProj = path.join(testRoot, 'sym-project');
+    const symOutside = path.join(testRoot, 'sym-outside');
+    await fs.mkdir(symProj, { recursive: true });
+    await fs.mkdir(symOutside, { recursive: true });
+    await fs.writeFile(path.join(symProj, 'ok.html'), '<p>ok</p>');
+    await fs.writeFile(path.join(symOutside, 'secret.html'), '<p>secret</p>');
+    const escapeLink = path.join(symProj, 'escape.html');
+    const brokenEscape = path.join(symProj, 'broken-escape.html');
+    const internalLink = path.join(symProj, 'internal.html');
+    await fs.symlink(path.join(symOutside, 'secret.html'), escapeLink);
+    await fs.symlink(path.join(symOutside, 'missing.html'), brokenEscape);
+    await fs.symlink(path.join(symProj, 'ok.html'), internalLink);
+    assert.equal(
+      checkBrowserUrl(`file://${escapeLink}`, { projectPath: symProj }).ok,
+      false,
+      'symlink inside project pointing outside is blocked'
+    );
+    assert.equal(
+      checkBrowserUrl(`file://${brokenEscape}`, { projectPath: symProj }).ok,
+      false,
+      'broken symlink inside project pointing outside is blocked'
+    );
+    assert.equal(
+      checkBrowserUrl(`file://${internalLink}`, { projectPath: symProj }).ok,
+      true,
+      'symlink staying inside project is allowed'
+    );
+  }
+
   // ---- Ownership ------------------------------------------------------------------
   const parents = new Map([['child', 'parent'], ['grandchild', 'child']]);
   const agentTab = { id: 't1', ownerKey: 'parent', threadId: 'parent', controller: 'agent' };

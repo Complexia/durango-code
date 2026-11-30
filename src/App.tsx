@@ -7442,6 +7442,7 @@ const App: React.FC = () => {
           error: error instanceof Error ? error.message : String(error),
         }));
       void startup.then((result) => {
+        if (!runOutputMessages.current.has(runId)) return;
         if (result.ok && resumeContext) {
           const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
           if (current?.pendingResumeContext === resumeContext) updateThread(threadId, { pendingResumeContext: undefined });
@@ -8414,6 +8415,7 @@ const App: React.FC = () => {
           codexGoal: goalAction,
         })
         .then((result) => {
+          if (!runOutputMessages.current.has(runId)) return;
           if (result.ok && result.runId) {
             if (result.runId !== runId) {
               runOutputMessages.current.delete(runId);
@@ -8586,6 +8588,7 @@ const App: React.FC = () => {
           },
         })
         .then((result) => {
+          if (!runOutputMessages.current.has(runId)) return;
           if (result.ok && result.runId) {
             if (result.runId !== runId) {
               runOutputMessages.current.delete(runId);
@@ -9752,77 +9755,102 @@ const App: React.FC = () => {
       return;
     }
 
+    const submittedThreadId = selectedThreadId;
+    const submittedInput = draftText;
+    const submittedAttachments = draftAttachments;
+
     // Sending an edited earlier message (only an ordinary message: the slash
     // commands above act without consuming the edit). Cut the transcript
     // before it and drop the provider sessions (no CLI can rewind its own
     // conversation); the fresh session's first turn carries the kept
     // messages as context.
-    const pendingEdit = editingMessages[selectedThreadId];
+    const pendingEdit = editingMessages[submittedThreadId];
     if (pendingEdit) {
-      if (isSending || pendingTurnStartsRef.current.has(selectedThreadId)) {
+      if (isSending || pendingTurnStartsRef.current.has(submittedThreadId)) {
         toast.error('Wait for the agent to finish, or stop it, before sending the edited message.');
         return;
       }
-      const editedThreadId = selectedThreadId;
-      const messages = loadedMessages(editedThreadId) ?? [];
-      const index = messages.findIndex((message) => message.id === pendingEdit.messageId);
-      setEditingMessages(({ [editedThreadId]: _done, ...rest }) => rest);
-      if (index !== -1) {
-        const kept = messages.slice(0, index);
-        // Claude and Antigravity keep live sessions per thread in main and
-        // would carry on the old conversation whatever the renderer drops.
-        try {
-          await window.orion?.clearClaudeSession?.(editedThreadId);
-        } catch {}
-        try {
-          await window.orion?.disposeAgentThread?.(editedThreadId);
-        } catch {}
-        useOrionStore.getState().updateThreadTranscript(editedThreadId, (transcript) => ({
-          ...transcript,
-          messages: transcript.messages.slice(0, index),
-          btwExchanges: transcript.btwExchanges?.filter(
-            (exchange) => !exchange.afterMessageId || kept.some((message) => message.id === exchange.afterMessageId)
-          ),
-        }));
-        const priorRunCount = messages.filter((message) => message.role === 'agent' && message.kind === 'agent-run').length;
-        const keptRunCount = kept.filter((message) => message.role === 'agent' && message.kind === 'agent-run').length;
-        const editedThread = findThread(useOrionStore.getState().threads, editedThreadId);
-        const context = buildEditedThreadContext(kept);
-        updateThread(editedThreadId, {
-          agentSessionIds: {},
-          pendingForkProviders: undefined,
-          // A Codex goal lived in the dropped session.
-          goal: undefined,
-          pendingResumeContext: context || undefined,
-          ...(editedThread ? botThreadTurnStateAfterEdit(editedThread, priorRunCount, keptRunCount) : {}),
-        });
+      const editedThreadId = submittedThreadId;
+      pendingTurnStartsRef.current.add(editedThreadId);
+      composerDraft.setStarting(editedThreadId, true);
+      let editFinished = false;
+      try {
+        setEditingMessages(({ [editedThreadId]: _done, ...rest }) => rest);
+        const initialMessages = loadedMessages(editedThreadId) ?? [];
+        if (initialMessages.some((message) => message.id === pendingEdit.messageId)) {
+          // Claude and Antigravity keep live sessions per thread in main and
+          // would carry on the old conversation whatever the renderer drops.
+          try {
+            await window.orion?.clearClaudeSession?.(editedThreadId);
+          } catch {}
+          try {
+            await window.orion?.disposeAgentThread?.(editedThreadId);
+          } catch {}
+          let kept: Message[] | null = null;
+          let priorRunCount = 0;
+          useOrionStore.getState().updateThreadTranscript(editedThreadId, (transcript) => {
+            const index = transcript.messages.findIndex((message) => message.id === pendingEdit.messageId);
+            if (index === -1) return transcript;
+            priorRunCount = transcript.messages.filter(
+              (message) => message.role === 'agent' && message.kind === 'agent-run'
+            ).length;
+            kept = transcript.messages.slice(0, index);
+            return {
+              ...transcript,
+              messages: kept,
+              btwExchanges: transcript.btwExchanges?.filter(
+                (exchange) =>
+                  !exchange.afterMessageId ||
+                  kept!.some((message) => message.id === exchange.afterMessageId)
+              ),
+            };
+          });
+          if (kept) {
+            const keptMessages: Message[] = kept;
+            const keptRunCount = keptMessages.filter(
+              (message) => message.role === 'agent' && message.kind === 'agent-run'
+            ).length;
+            const editedThread = findThread(useOrionStore.getState().threads, editedThreadId);
+            const context = buildEditedThreadContext(keptMessages);
+            updateThread(editedThreadId, {
+              agentSessionIds: {},
+              pendingForkProviders: undefined,
+              // A Codex goal lived in the dropped session.
+              goal: undefined,
+              pendingResumeContext: context || undefined,
+              ...(editedThread ? botThreadTurnStateAfterEdit(editedThread, priorRunCount, keptRunCount) : {}),
+            });
+          }
+        }
+        editFinished = true;
+      } finally {
+        pendingTurnStartsRef.current.delete(editedThreadId);
+        if (!editFinished) composerDraft.setStarting(editedThreadId, false);
       }
     }
 
     // Agent mid-run: hold the message; it dispatches when the current turn ends.
     if (isSending) {
-      pinThreadToBottom(selectedThreadId);
-      queueMessageToThread(selectedThreadId, {
+      pinThreadToBottom(submittedThreadId);
+      queueMessageToThread(submittedThreadId, {
         text: promptText,
-        attachments: draftAttachments,
+        attachments: submittedAttachments,
       });
-      composerDraft.clear();
+      composerDraft.updateThreadDraft(submittedThreadId, () => ({ text: '', attachments: [] }));
       composerDraft.flush();
       return;
     }
 
-    const submittedThreadId = selectedThreadId;
-    const submittedInput = draftText;
-    const submittedAttachments = draftAttachments;
     // Empty the composer and show "Starting" before any preflight (linked-task
     // refresh, workspace setup, mention checks) — only the composer re-renders.
-    // A failed start restores the draft below.
-    composerDraft.clear();
+    // A failed start restores the draft below. Clear by submittedThreadId so a
+    // thread switch during an async edit teardown never wipes another thread.
+    composerDraft.updateThreadDraft(submittedThreadId, () => ({ text: '', attachments: [] }));
     composerDraft.setStarting(submittedThreadId, true);
     // The prompt and a working run show in the chat at once; the turn start
     // turns them into the real messages (or they go if it fails).
     const shownTurn = pendingTurnPlaceholders(
-      selectedThread,
+      findThread(useOrionStore.getState().threads, submittedThreadId) ?? selectedThread,
       promptText,
       submittedAttachments,
       pendingLinkedTasks
@@ -10616,8 +10644,8 @@ const App: React.FC = () => {
 
     // Each Orion child is its own provider runtime, so terminate every active
     // run and dispose every descendant before unblocking the parent's tool.
-    await Promise.all(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
-    await Promise.all(
+    await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
+    await Promise.allSettled(
       stoppedThreads
         .filter((candidate) => candidate.id !== rootThread.id)
         .map((candidate) => disposeThreadRuntime(candidate.id))
