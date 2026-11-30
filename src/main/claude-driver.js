@@ -1,3 +1,4 @@
+import { BrowserWindow } from 'electron';
 import path from 'node:path';
 import { durangoAgentEnv } from './durango-agent-env.js';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from './claude-input.js';
@@ -13,6 +14,7 @@ import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { emitAgentEvent } from './events.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
+import { extractSkillNameFromActivity, recordSkillUsage } from './skills-usage.js';
 import { captureGitChangeSnapshot, summarizeChangedFilesWithSnapshot } from './git-utils.js';
 import { requestSubagentSpawn, requestSubagentStop } from './mcp-bridge.js';
 import { READ_THREAD_DEFAULT_LIMIT, READ_THREAD_MAX_LIMIT, readThreadForAgent } from './thread-reader.js';
@@ -1732,6 +1734,100 @@ export const listClaudeSlashCommands = async ({ sender, threadId, projectPath })
   return { ok: false };
 };
 
+const getLiveBrowserWindows = () => {
+  try {
+    return BrowserWindow.getAllWindows().filter(
+      (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
+    );
+  } catch {
+    return [];
+  }
+};
+
+const broadcastClaudeSlashCommands = (projectPath, commands, excludeSender = null) => {
+  if (!projectPath || !Array.isArray(commands)) return;
+  for (const win of getLiveBrowserWindows()) {
+    if (excludeSender && win.webContents === excludeSender) continue;
+    win.webContents.send('agent:slashCommands', { projectPath, commands });
+  }
+};
+
+export const refreshClaudeAfterSkillChange = async (extraProjectPath) => {
+  const trimmedExtra =
+    typeof extraProjectPath === 'string' && extraProjectPath.trim() ? extraProjectPath.trim() : null;
+  const normalizedExtra = trimmedExtra ? path.resolve(trimmedExtra) : null;
+
+  const previouslyCachedProjects = new Set();
+  if (normalizedExtra) {
+    for (const cachedPath of [...claudeSlashCommandCache.keys()]) {
+      if (cachedPath === trimmedExtra || path.resolve(cachedPath) === normalizedExtra) {
+        previouslyCachedProjects.add(cachedPath);
+        claudeSlashCommandCache.delete(cachedPath);
+      }
+    }
+  } else {
+    for (const cachedPath of claudeSlashCommandCache.keys()) {
+      previouslyCachedProjects.add(cachedPath);
+    }
+    claudeSlashCommandCache.clear();
+  }
+
+  // Collect one live session per unique projectPath across active SDK sessions.
+  const liveSessionByProject = new Map();
+  const liveNormalizedProjects = new Set();
+  for (const session of claudeSdkSessions.values()) {
+    if (!session || session.ended || session.disposed || !session.query) continue;
+    const projectPath = typeof session.projectPath === 'string' ? session.projectPath.trim() : '';
+    if (!projectPath) continue;
+    const resolvedProject = path.resolve(projectPath);
+    if (liveNormalizedProjects.has(resolvedProject)) continue;
+    liveNormalizedProjects.add(resolvedProject);
+    liveSessionByProject.set(projectPath, session);
+  }
+
+  const liveRefreshes = [...liveSessionByProject.entries()].map(async ([projectPath, session]) => {
+    const senderBefore = session.sender;
+    const commands = await refreshClaudeSlashCommands(session);
+    if (commands) {
+      const alreadySent = senderBefore && !senderBefore.isDestroyed() ? senderBefore : null;
+      broadcastClaudeSlashCommands(projectPath, commands, alreadySent);
+    }
+  });
+
+  // For cached projects (or extraProjectPath) with no live session, ensure their
+  // cache entry is cleared and kick off a deduped background harvest when a live
+  // window exists so the composer menu updates promptly.
+  const coldProjects = new Map();
+  const addColdProject = (projectPath) => {
+    if (typeof projectPath !== 'string' || !projectPath.trim()) return;
+    const trimmed = projectPath.trim();
+    const resolved = path.resolve(trimmed);
+    if (liveNormalizedProjects.has(resolved)) return;
+    if (!coldProjects.has(resolved)) coldProjects.set(resolved, trimmed);
+  };
+  for (const cachedPath of previouslyCachedProjects) addColdProject(cachedPath);
+  if (trimmedExtra) addColdProject(trimmedExtra);
+
+  const liveWindows = getLiveBrowserWindows();
+  if (liveWindows.length > 0 && coldProjects.size > 0) {
+    const primarySender = liveWindows[0].webContents;
+    for (const projectPath of coldProjects.values()) {
+      claudeSlashCommandCache.delete(projectPath);
+      if (!existsSync(projectPath)) continue;
+      void harvestClaudeSlashCommands({ sender: primarySender, projectPath })
+        .then((commands) => {
+          if (commands) {
+            const alreadySent = primarySender && !primarySender.isDestroyed() ? primarySender : null;
+            broadcastClaudeSlashCommands(projectPath, commands, alreadySent);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  await Promise.allSettled(liveRefreshes);
+};
+
 export const handleClaudeSessionMessage = async (session, message) => {
   session.lastActivityAt = Date.now();
   recordClaudeRateLimit(message);
@@ -2079,6 +2175,25 @@ export const handleClaudeSessionMessage = async (session, message) => {
       const { key, status, ...rest } = activity;
       turn.knownToolActivities.set(key, rest);
     }
+    if (
+      (activity.type === 'tool' || activity.type === 'command') &&
+      (!activity.status || activity.status === 'running')
+    ) {
+      const recordedKeys = (session.recordedSkillUsageKeys ??= new Set());
+      if (!activity.key || !recordedKeys.has(activity.key)) {
+        const skillName = extractSkillNameFromActivity(activity);
+        if (skillName) {
+          if (activity.key) {
+            if (recordedKeys.size >= 500) {
+              const oldest = recordedKeys.values().next().value;
+              if (oldest !== undefined) recordedKeys.delete(oldest);
+            }
+            recordedKeys.add(activity.key);
+          }
+          recordSkillUsage(skillName, 'claude');
+        }
+      }
+    }
     emitAgentEvent(session.sender, {
       runId: turn.runId,
       threadId: session.threadId,
@@ -2308,6 +2423,7 @@ export const createClaudeSdkSession = ({
     tasks: new Map(), // taskId -> { subject, status }
     pendingTaskToolUses: new Map(), // tool_use id -> { name, input }
     taskToolUseIds: new Set(), // suppress these ids from generic tool rows
+    recordedSkillUsageKeys: new Set(), // bounded dedupe for skill usage tracking
     backgroundSettleTimer: null,
     backgroundCheckIn: null, // { timer, delayMs, waitingSince } while awaiting shells
     backgroundRunId: null,

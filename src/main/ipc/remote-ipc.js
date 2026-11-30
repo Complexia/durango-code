@@ -3,7 +3,7 @@ import path from 'node:path';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn } from '../remote-control.js';
+import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
 
 export function registerRemoteIpc({
@@ -232,6 +232,29 @@ export function registerRemoteIpc({
   ipcMain.handle('remote:userAction', afterRemoteControlInit((_event, input) => remoteUserAction(input)));
   ipcMain.handle('remote:threadState', afterRemoteControlInit((_event, input) => setRemoteThreadState(input)));
   ipcMain.handle('remote:followThreads', afterRemoteControlInit((_event, input) => followRemoteThreads(input)));
+  ipcMain.handle(
+    'remote:listSkills',
+    afterRemoteControlInit((_event, input) =>
+      listRemoteSkills(input?.machineId, { projectDir: input?.projectDir })
+    )
+  );
+  ipcMain.handle(
+    'remote:setSkillEnabled',
+    afterRemoteControlInit((_event, input) => setRemoteSkillEnabled(input?.machineId, input))
+  );
+  ipcMain.handle(
+    'remote:pushSkill',
+    afterRemoteControlInit((_event, input) =>
+      pushSkillToRemote(input?.machineId, {
+        id: input?.id,
+        files: input?.files,
+        scope: input?.scope,
+        projectDir: input?.projectDir,
+        providers: input?.providers,
+        overwrite: input?.overwrite,
+      })
+    )
+  );
   // Registered only after the renderer has installed onRemoteCommandRequest.
   // A main-frame navigation, a crash or destruction clears this authority until the next mount.
   ipcMain.handle('remote:rendererReady', (event) => markRemoteCommandRendererReady(event.sender));

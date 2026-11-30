@@ -940,6 +940,133 @@ const buildModelCatalog = (models) =>
         : {}),
     }));
 
+const MAX_SKILL_BUNDLE_FILES = 500;
+const MAX_SKILL_BUNDLE_BYTES = 4 * 1024 * 1024;
+const MAX_SKILL_BUNDLE_BASE64_CHARS = Math.ceil(MAX_SKILL_BUNDLE_BYTES / 3) * 4 + MAX_SKILL_BUNDLE_FILES * 4;
+const SKILLS_LIST_SOFT_LIMIT_BYTES = 6 * 1024 * 1024;
+
+const parseSkillProviders = (value) => {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'Invalid providers map.' };
+  }
+  const entries = Object.entries(value);
+  if (entries.length > 32) return { ok: false, error: 'Too many providers.' };
+  const providers = {};
+  for (const [key, enabled] of entries) {
+    if (!key || key.length > 64 || typeof enabled !== 'boolean') {
+      return { ok: false, error: 'Invalid providers map.' };
+    }
+    providers[key] = enabled;
+  }
+  return { ok: true, value: providers };
+};
+
+const parseSkillScope = (value, { defaultScope = undefined } = {}) => {
+  if (value === undefined || value === null || value === '') return { ok: true, value: defaultScope };
+  if (value === 'user' || value === 'project') return { ok: true, value };
+  return { ok: false, error: 'Invalid skill scope.' };
+};
+
+const parseOptionalProjectDir = (value) => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'Invalid project directory.' };
+  const trimmed = value.trim();
+  return { ok: true, value: trimmed ? trimmed.slice(0, 4096) : null };
+};
+
+const parseSkillBundleFiles = (rawFiles) => {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    return { ok: false, error: 'Skill bundle has no files.' };
+  }
+  if (rawFiles.length > MAX_SKILL_BUNDLE_FILES) {
+    return { ok: false, error: `Skill bundle exceeds the ${MAX_SKILL_BUNDLE_FILES}-file limit.` };
+  }
+  const files = [];
+  let totalBytes = 0;
+  let totalBase64Chars = 0;
+  for (const entry of rawFiles) {
+    if (!entry || typeof entry !== 'object') {
+      return { ok: false, error: 'Invalid skill bundle file entry.' };
+    }
+    if (
+      typeof entry.relPath !== 'string' ||
+      !entry.relPath.trim() ||
+      entry.relPath.length > 1024 ||
+      entry.relPath.includes('\0')
+    ) {
+      return { ok: false, error: 'Invalid skill file path.' };
+    }
+    if (typeof entry.contentBase64 !== 'string') {
+      return { ok: false, error: 'Invalid skill file content.' };
+    }
+    totalBase64Chars += entry.contentBase64.length;
+    if (totalBase64Chars > MAX_SKILL_BUNDLE_BASE64_CHARS) {
+      return { ok: false, error: 'Skill bundle exceeds the 4 MB size limit.' };
+    }
+    totalBytes += Buffer.byteLength(entry.contentBase64, 'base64');
+    if (totalBytes > MAX_SKILL_BUNDLE_BYTES) {
+      return { ok: false, error: 'Skill bundle exceeds the 4 MB size limit.' };
+    }
+    files.push({ relPath: entry.relPath, contentBase64: entry.contentBase64 });
+  }
+  return { ok: true, value: files };
+};
+
+const shapeSkillsListPayload = (result) => {
+  if (!result || typeof result !== 'object') {
+    return { ok: false, error: 'Could not list skills on this host.' };
+  }
+  return {
+    ok: result.ok === true,
+    ...(Array.isArray(result.skills) ? { skills: result.skills } : {}),
+    ...(Array.isArray(result.userSkills) ? { userSkills: result.userSkills } : {}),
+    ...(Array.isArray(result.projectSkills) ? { projectSkills: result.projectSkills } : {}),
+    ...(typeof result.projectDir === 'string' || result.projectDir === null
+      ? { projectDir: result.projectDir }
+      : {}),
+    ...(typeof result.projectDirError === 'string' && result.projectDirError
+      ? { projectDirError: result.projectDirError }
+      : {}),
+    ...(typeof result.skillsPath === 'string' ? { skillsPath: result.skillsPath } : {}),
+    ...(typeof result.disabledPath === 'string' ? { disabledPath: result.disabledPath } : {}),
+    ...(typeof result.projectSkillsPath === 'string' || result.projectSkillsPath === null
+      ? { projectSkillsPath: result.projectSkillsPath }
+      : {}),
+    ...(typeof result.homeDir === 'string' ? { homeDir: result.homeDir } : {}),
+    ...(Array.isArray(result.roots) ? { roots: result.roots } : {}),
+    ...(Array.isArray(result.projectRoots) ? { projectRoots: result.projectRoots } : {}),
+    ...(typeof result.error === 'string' && result.error ? { error: result.error } : {}),
+  };
+};
+
+const compactSkillList = (list) =>
+  Array.isArray(list)
+    ? list.map((skill) => {
+        if (!skill || typeof skill !== 'object') return skill;
+        const { files: _files, locations: _locations, conflicts: _conflicts, ...rest } = skill;
+        return typeof rest.description === 'string' && rest.description.length > 500
+          ? { ...rest, description: rest.description.slice(0, 500) }
+          : rest;
+      })
+    : list;
+
+const frameSizeForResponse = (reqId, payload) =>
+  Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...payload }), 'utf8') + ENCRYPTED_FRAME_OVERHEAD_BYTES;
+
+const fitSkillsListPayload = (reqId, result) => {
+  const shaped = shapeSkillsListPayload(result);
+  if (frameSizeForResponse(reqId, shaped) <= SKILLS_LIST_SOFT_LIMIT_BYTES) return shaped;
+  const compacted = {
+    ...shaped,
+    ...(Array.isArray(shaped.skills) ? { skills: compactSkillList(shaped.skills) } : {}),
+    ...(Array.isArray(shaped.userSkills) ? { userSkills: compactSkillList(shaped.userSkills) } : {}),
+    ...(Array.isArray(shaped.projectSkills) ? { projectSkills: compactSkillList(shaped.projectSkills) } : {}),
+  };
+  if (frameSizeForResponse(reqId, compacted) <= MAX_FRAME_BYTES) return compacted;
+  return { ok: false, error: 'Skills list is too large to transfer safely.' };
+};
+
 // A controller may pull a few large threads at once (one per open pane), so
 // transfers are kept per thread, a few at most: the oldest goes first.
 const MAX_THREAD_TRANSFERS = 2;
@@ -1147,6 +1274,122 @@ const handleHostRequest = async (session, message) => {
       case 'models':
         respond({ ok: true, models: buildModelCatalog(await remoteState.deps.listAgentModels()) });
         return;
+      case 'skillsList': {
+        if (typeof remoteState.deps?.listSkillsForRemote !== 'function') {
+          respond({ ok: false, error: 'This host does not support remote skills yet.' });
+          return;
+        }
+        const projectDir =
+          typeof message?.projectDir === 'string' && message.projectDir.trim()
+            ? message.projectDir.trim().slice(0, 4096)
+            : null;
+        const result = await remoteState.deps.listSkillsForRemote({ projectDir });
+        respond(fitSkillsListPayload(reqId, result));
+        return;
+      }
+      case 'skillsSetEnabled': {
+        if (typeof remoteState.deps?.setSkillEnabledForRemote !== 'function') {
+          respond({ ok: false, error: 'This host does not support remote skills yet.' });
+          return;
+        }
+        const id = typeof message?.id === 'string' ? message.id.trim() : '';
+        if (!id || id.length > 256) {
+          respond({ ok: false, error: 'Invalid skill id.' });
+          return;
+        }
+        if (typeof message?.enabled !== 'boolean') {
+          respond({ ok: false, error: 'Invalid enabled state.' });
+          return;
+        }
+        if (message?.path !== undefined && message?.path !== null && typeof message.path !== 'string') {
+          respond({ ok: false, error: 'Invalid skill path.' });
+          return;
+        }
+        if (message?.provider !== undefined && message?.provider !== null && typeof message.provider !== 'string') {
+          respond({ ok: false, error: 'Invalid provider.' });
+          return;
+        }
+        const providersResult = parseSkillProviders(message?.providers);
+        if (!providersResult.ok) {
+          respond({ ok: false, error: providersResult.error });
+          return;
+        }
+        const scopeResult = parseSkillScope(message?.scope);
+        if (!scopeResult.ok) {
+          respond({ ok: false, error: scopeResult.error });
+          return;
+        }
+        const projectDirResult = parseOptionalProjectDir(message?.projectDir);
+        if (!projectDirResult.ok) {
+          respond({ ok: false, error: projectDirResult.error });
+          return;
+        }
+        const skillPath =
+          typeof message?.path === 'string' && message.path.trim() ? message.path.trim().slice(0, 4096) : undefined;
+        const provider =
+          typeof message?.provider === 'string' && message.provider.trim()
+            ? message.provider.trim().slice(0, 64)
+            : undefined;
+        const result = await remoteState.deps.setSkillEnabledForRemote({
+          id,
+          enabled: message.enabled,
+          ...(skillPath !== undefined ? { path: skillPath } : {}),
+          ...(provider !== undefined ? { provider } : {}),
+          ...(providersResult.value !== undefined ? { providers: providersResult.value } : {}),
+          ...(scopeResult.value !== undefined ? { scope: scopeResult.value } : {}),
+          projectDir: projectDirResult.value,
+        });
+        respond(result && typeof result === 'object' ? result : { ok: false, error: 'Could not update skill.' });
+        return;
+      }
+      case 'skillsPush': {
+        if (typeof remoteState.deps?.installSkillBundleForRemote !== 'function') {
+          respond({ ok: false, error: 'This host does not support remote skills yet.' });
+          return;
+        }
+        const id = typeof message?.id === 'string' ? message.id.trim() : '';
+        if (!id || id.length > 256) {
+          respond({ ok: false, error: 'Invalid skill id.' });
+          return;
+        }
+        const filesResult = parseSkillBundleFiles(message?.files);
+        if (!filesResult.ok) {
+          respond({ ok: false, error: filesResult.error });
+          return;
+        }
+        const scopeResult = parseSkillScope(message?.scope, { defaultScope: 'user' });
+        if (!scopeResult.ok) {
+          respond({ ok: false, error: scopeResult.error });
+          return;
+        }
+        const projectDirResult = parseOptionalProjectDir(message?.projectDir);
+        if (!projectDirResult.ok) {
+          respond({ ok: false, error: projectDirResult.error });
+          return;
+        }
+        const providersResult = parseSkillProviders(message?.providers);
+        if (!providersResult.ok) {
+          respond({ ok: false, error: providersResult.error });
+          return;
+        }
+        if (message?.overwrite !== undefined && typeof message.overwrite !== 'boolean') {
+          respond({ ok: false, error: 'Invalid overwrite flag.' });
+          return;
+        }
+        const overwrite = message?.overwrite === undefined ? true : message.overwrite;
+        const result = await remoteState.deps.installSkillBundleForRemote({
+          id,
+          files: filesResult.value,
+          scope: scopeResult.value,
+          projectDir: projectDirResult.value,
+          ...(providersResult.value !== undefined ? { providers: providersResult.value } : {}),
+          overwrite,
+        });
+        respond(
+          result && typeof result === 'object' ? result : { ok: false, error: 'Could not install skill bundle.' }
+        );
+        return;
+      }
       case 'attachmentUpload':
         respond(await handleAttachmentUpload(session, message));
         return;

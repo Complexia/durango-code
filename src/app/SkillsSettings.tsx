@@ -1,29 +1,52 @@
 import React from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ChevronDown,
-  FileCode2,
+  Download,
+  Eye,
   FolderGit2,
   FolderOpen,
   FolderPlus,
+  GitCompare,
+  Globe,
+  Info,
+  Laptop,
   Layers,
+  Link2,
+  Plus,
   RefreshCw,
+  Search,
+  Server,
+  Sparkles,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import { useOrionStore } from '../store';
+import { AntigravityBrandIcon, ClaudeBrandIcon, CodexBrandIcon } from '../providerIcons';
 import { SelectMenu } from './SelectMenu';
+import {
+  ALL_PROVIDERS_SELECTION,
+  SkillProviderDropdown,
+  summarizeProviderSelection,
+  type SkillProviderSelection,
+} from './SkillProviderDropdown';
+import { SkillDrawer } from './SkillDrawer';
+import { SkillCreateModal } from './SkillCreateModal';
+import { SkillImportUrlModal } from './SkillImportUrlModal';
 import type {
+  RemoteControlState,
+  RemoteMachineEntry,
+  SkillConflictDiffResult,
   SkillConflictEntry,
+  SkillDiagnostic,
   SkillEntry,
   SkillImportResult,
   SkillProviderId,
   SkillScope,
 } from '../types';
 
-// Skills are managed straight on disk (user roots: ~/.claude/skills,
-// ~/.agents/skills, ~/.gemini/config/skills, ~/.gemini/skills; project roots:
-// <project>/.claude/skills, <project>/.agents/skills, <project>/.gemini/skills),
-// so this panel keeps its own state instead of routing through App.
 export type SkillsSettingsProps = {
   formatBytes: (bytes: number | null | undefined) => string;
   onOpenInEditor: (skill: {
@@ -33,11 +56,17 @@ export type SkillsSettingsProps = {
     readOnly?: boolean;
     readOnlyReason?: string;
   }) => void;
+  onDraftSkillWithAgent?: (input: {
+    name?: string;
+    description?: string;
+    scope: SkillScope;
+    projectDir: string | null;
+    providers: Record<SkillProviderId, boolean>;
+  }) => void;
 };
 
 type ScopeFilter = 'all' | 'user' | 'project';
-
-const SKILL_PROVIDERS: SkillProviderId[] = ['claude', 'antigravity', 'codex'];
+type ProviderFilter = 'all' | 'global' | SkillProviderId;
 
 const SKILL_PROVIDER_LABELS: Record<SkillProviderId, string> = {
   claude: 'Claude',
@@ -45,16 +74,37 @@ const SKILL_PROVIDER_LABELS: Record<SkillProviderId, string> = {
   codex: 'Codex',
 };
 
-const formatSkillPathTooltip = (skill: SkillEntry) => {
+const shortenHomePath = (inputPath: string | null | undefined, homeDir?: string | null): string => {
+  if (!inputPath) return '';
+  if (homeDir) {
+    const trimmedHome = homeDir.replace(/[\\/]+$/, '');
+    if (trimmedHome) {
+      if (inputPath === trimmedHome) return '~';
+      if (inputPath.startsWith(`${trimmedHome}/`) || inputPath.startsWith(`${trimmedHome}\\`)) {
+        return `~${inputPath.slice(trimmedHome.length)}`;
+      }
+    }
+  }
+  return inputPath.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+};
+
+const formatPromptTokens = (tokens: number): string => {
+  if (tokens >= 1000) {
+    return `~${(tokens / 1000).toFixed(tokens >= 10000 ? 0 : 1)}k`;
+  }
+  return `~${tokens}`;
+};
+
+const formatSkillPathTooltip = (skill: SkillEntry, homeDir?: string | null) => {
   const locations = skill.locations;
-  if (!Array.isArray(locations) || locations.length === 0) return skill.path;
+  if (!Array.isArray(locations) || locations.length === 0) return shortenHomePath(skill.path, homeDir);
   const lines = locations.map((loc) => {
     const suffix = loc.isSymlink ? ' (symlink)' : '';
     const state = loc.enabled ? '' : ' [inactive]';
-    return `${loc.path}${suffix}${state}`;
+    return `${shortenHomePath(loc.path, homeDir)}${suffix}${state}`;
   });
   if (skill.isExternalSymlink && skill.canonicalPath) {
-    lines.push(`Target: ${skill.canonicalPath}`);
+    lines.push(`Target: ${shortenHomePath(skill.canonicalPath, homeDir)}`);
   }
   return lines.join('\n');
 };
@@ -71,10 +121,28 @@ const isProviderEnabled = (skill: SkillEntry, provider: SkillProviderId) => {
   return Boolean(skill.enabled && skill.providers?.includes(provider));
 };
 
-const isProviderShadowed = (skill: SkillEntry, provider: SkillProviderId) =>
-  Boolean(skill.shadowedBy?.some((ref) => ref.provider === provider));
+const getSkillProviderSelection = (skill: SkillEntry): SkillProviderSelection => ({
+  claude: isProviderEnabled(skill, 'claude'),
+  antigravity: isProviderEnabled(skill, 'antigravity'),
+  codex: isProviderEnabled(skill, 'codex'),
+});
 
-const getConflictSummaryBadge = (skill: SkillEntry) => {
+const isGlobalSkill = (skill: SkillEntry) => {
+  const sel = getSkillProviderSelection(skill);
+  return sel.claude && sel.antigravity && sel.codex;
+};
+
+const getShadowedProviders = (skill: SkillEntry): SkillProviderId[] => [
+  ...new Set((skill.shadowedBy ?? []).map((ref) => ref.provider)),
+];
+
+const getWorstDiagnosticLevel = (diagnostics: SkillDiagnostic[]): SkillDiagnostic['level'] => {
+  if (diagnostics.some((d) => d.level === 'error')) return 'error';
+  if (diagnostics.some((d) => d.level === 'warning')) return 'warning';
+  return 'info';
+};
+
+const getConflictSummaryBadge = (skill: SkillEntry, homeDir?: string | null) => {
   const shadowedBy = skill.shadowedBy ?? [];
   const shadows = skill.shadows ?? [];
   const conflicts = skill.conflicts ?? [];
@@ -86,7 +154,7 @@ const getConflictSummaryBadge = (skill: SkillEntry) => {
       tone: 'warning' as const,
       icon: 'warning' as const,
       label: providers.length === 1 ? `Shadowed · ${providers[0]}` : `Shadowed (${providers.length})`,
-      tooltip: shadowedBy.map((ref) => `${ref.reason} (${ref.path})`).join('\n'),
+      tooltip: shadowedBy.map((ref) => `${ref.reason} (${shortenHomePath(ref.path, homeDir)})`).join('\n'),
     };
   }
   if (divergent.length > 0) {
@@ -94,7 +162,7 @@ const getConflictSummaryBadge = (skill: SkillEntry) => {
       tone: 'warning' as const,
       icon: 'warning' as const,
       label: divergent.length === 1 ? 'Divergent copy' : `${divergent.length} divergent copies`,
-      tooltip: divergent.map((entry) => `${entry.reason} (${entry.path})`).join('\n'),
+      tooltip: divergent.map((entry) => `${entry.reason} (${shortenHomePath(entry.path, homeDir)})`).join('\n'),
     };
   }
   if (shadows.length > 0) {
@@ -103,7 +171,7 @@ const getConflictSummaryBadge = (skill: SkillEntry) => {
       tone: 'info' as const,
       icon: 'layers' as const,
       label: providers.length === 1 ? `Overrides · ${providers[0]}` : `Overrides (${providers.length})`,
-      tooltip: shadows.map((ref) => `${ref.reason} (${ref.path})`).join('\n'),
+      tooltip: shadows.map((ref) => `${ref.reason} (${shortenHomePath(ref.path, homeDir)})`).join('\n'),
     };
   }
   return null;
@@ -132,18 +200,52 @@ const summarizeImport = (results: SkillImportResult[]) => {
   return [summary, ...warnings, ...errors].filter(Boolean).join(' ');
 };
 
-const filterSkillsByQuery = (items: SkillEntry[], query: string) => {
-  if (!query) return items;
+const matchesProviderFilter = (skill: SkillEntry, filter: ProviderFilter) => {
+  if (filter === 'all') return true;
+  if (filter === 'global') return isGlobalSkill(skill);
+  return isProviderEnabled(skill, filter);
+};
+
+const filterSkills = (items: SkillEntry[], query: string, providerFilter: ProviderFilter) => {
   return items.filter((skill) => {
+    if (!matchesProviderFilter(skill, providerFilter)) return false;
+    if (!query) return true;
+    const selectionSummary = summarizeProviderSelection(getSkillProviderSelection(skill)).label;
     const providerNames = (skill.providers ?? []).map((provider) => SKILL_PROVIDER_LABELS[provider]).join(' ');
     const conflictText = (skill.conflicts ?? []).map((entry) => entry.reason).join(' ');
-    return `${skill.name} ${skill.id} ${skill.description} ${providerNames} ${skill.scope} ${conflictText}`
+    const diagText = (skill.diagnostics ?? []).map((d) => d.message).join(' ');
+    return `${skill.name} ${skill.id} ${skill.description} ${providerNames} ${selectionSummary} ${skill.scope} ${conflictText} ${diagText}`
       .toLowerCase()
       .includes(query);
   });
 };
 
-const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenInEditor }: SkillsSettingsProps) {
+type DiffLine = {
+  text: string;
+  changed: boolean;
+};
+
+const buildSideBySideLines = (leftText: string, rightText: string): { left: DiffLine[]; right: DiffLine[] } => {
+  const leftRaw = leftText.split(/\r?\n/);
+  const rightRaw = rightText.split(/\r?\n/);
+  const maxLen = Math.max(leftRaw.length, rightRaw.length);
+  const left: DiffLine[] = [];
+  const right: DiffLine[] = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const l = leftRaw[i] ?? '';
+    const r = rightRaw[i] ?? '';
+    const changed = l !== r;
+    left.push({ text: l, changed });
+    right.push({ text: r, changed });
+  }
+  return { left, right };
+};
+
+const SkillsSettings = React.memo(function SkillsSettings({
+  formatBytes,
+  onOpenInEditor,
+  onDraftSkillWithAgent,
+}: SkillsSettingsProps) {
   const projects = useOrionStore((state) => state.projects);
   const selectedStoreProjectId = useOrionStore((state) => state.selectedProjectId);
 
@@ -163,7 +265,11 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   const [selectedProjectPath, setSelectedProjectPath] = React.useState<string | null>(defaultProjectPath);
   const [loadedProjectDir, setLoadedProjectDir] = React.useState<string | null>(null);
+  const [homeDir, setHomeDir] = React.useState<string | null>(null);
+  const [remoteMachines, setRemoteMachines] = React.useState<RemoteMachineEntry[]>([]);
+  const [selectedMachineId, setSelectedMachineId] = React.useState<string | null>(null);
   const [scopeFilter, setScopeFilter] = React.useState<ScopeFilter>('all');
+  const [providerFilter, setProviderFilter] = React.useState<ProviderFilter>('all');
   const [skills, setSkills] = React.useState<SkillEntry[]>([]);
   const [skillsPath, setSkillsPath] = React.useState('~/.claude/skills');
   const [projectDirError, setProjectDirError] = React.useState<string | null>(null);
@@ -171,13 +277,33 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   const [importingScope, setImportingScope] = React.useState<SkillScope | null>(null);
   const [busyKeys, setBusyKeys] = React.useState<Set<string>>(() => new Set());
   const [expandedConflicts, setExpandedConflicts] = React.useState<Record<string, boolean>>({});
+  const [sourcesOpen, setSourcesOpen] = React.useState(false);
+  const [importMenuOpen, setImportMenuOpen] = React.useState(false);
+  const [createModalScope, setCreateModalScope] = React.useState<SkillScope | null>(null);
+  const [importUrlModalScope, setImportUrlModalScope] = React.useState<SkillScope | null>(null);
+  const [inspectedSkillKey, setInspectedSkillKey] = React.useState<string | null>(null);
+  const [diffModal, setDiffModal] = React.useState<{
+    loading: boolean;
+    title: string;
+    error?: string | null;
+    data?: SkillConflictDiffResult | null;
+  } | null>(null);
+  const [dragActive, setDragActive] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [search, setSearch] = React.useState('');
+
   const mountedRef = React.useRef(true);
   const requestSeqRef = React.useRef(0);
+  const lastRefreshAtRef = React.useRef(0);
+  const dragDepthRef = React.useRef(0);
+  const importMenuRef = React.useRef<HTMLDivElement | null>(null);
   const selectedProjectPathRef = React.useRef<string | null>(selectedProjectPath);
   selectedProjectPathRef.current = selectedProjectPath;
+  const selectedMachineIdRef = React.useRef<string | null>(selectedMachineId);
+  selectedMachineIdRef.current = selectedMachineId;
+
+  const isRemote = selectedMachineId !== null;
 
   const setRowBusy = React.useCallback((key: string, busy: boolean) => {
     setBusyKeys((current) => {
@@ -190,8 +316,6 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
     });
   }, []);
 
-  // Keep selectedProjectPath synced if the store's projects change or the
-  // previously chosen project was removed.
   React.useEffect(() => {
     if (!selectedProjectPath && defaultProjectPath) {
       setSelectedProjectPath(defaultProjectPath);
@@ -202,18 +326,43 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
     }
   }, [selectedProjectPath, defaultProjectPath, uniqueProjects]);
 
+  React.useEffect(() => {
+    let cancelled = false;
+    const applyState = (state: RemoteControlState | null | undefined) => {
+      if (cancelled) return;
+      setRemoteMachines(state?.machines ?? []);
+    };
+    void window.orion?.remoteControlGetState?.().then(applyState).catch(() => {});
+    const unsubscribe = window.orion?.onRemoteState?.(applyState);
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (selectedMachineId && !remoteMachines.some((machine) => machine.id === selectedMachineId)) {
+      setSelectedMachineId(null);
+    }
+  }, [selectedMachineId, remoteMachines]);
+
   const selectedProject = React.useMemo(
     () => uniqueProjects.find((project) => project.path === selectedProjectPath) ?? null,
     [uniqueProjects, selectedProjectPath]
+  );
+
+  const selectedRemoteMachine = React.useMemo(
+    () => (selectedMachineId ? remoteMachines.find((m) => m.id === selectedMachineId) ?? null : null),
+    [remoteMachines, selectedMachineId]
   );
 
   const projectOptions = React.useMemo(
     () =>
       uniqueProjects.map((project) => ({
         value: project.path,
-        label: project.name || project.path,
+        label: project.name || shortenHomePath(project.path, homeDir),
       })),
-    [uniqueProjects]
+    [uniqueProjects, homeDir]
   );
 
   React.useEffect(() => {
@@ -223,25 +372,88 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
     };
   }, []);
 
-  // `preserveMessage` keeps an action's failure on screen: every mutation
-  // re-lists afterwards, and a bare refresh would otherwise clear the error it
-  // was called to report. Always read the latest `selectedProjectPathRef` so a
-  // finishing mutation never refreshes a stale project after switching.
-  const refresh = React.useCallback(
-    async (options?: { preserveMessage?: boolean; projectDir?: string | null }) => {
-      if (!window.orion?.listSkills) {
-        setLoading(false);
-        setError('This build of Durango Code cannot manage skills. Restart the app after updating.');
-        return;
+  React.useEffect(() => {
+    if (!importMenuOpen) return undefined;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!importMenuRef.current?.contains(event.target as Node)) {
+        setImportMenuOpen(false);
       }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setImportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [importMenuOpen]);
+
+  React.useEffect(() => {
+    if (!diffModal) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDiffModal(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [diffModal]);
+
+  const refresh = React.useCallback(
+    async (options?: {
+      preserveMessage?: boolean;
+      projectDir?: string | null;
+      machineId?: string | null;
+      silent?: boolean;
+    }) => {
+      const targetMachineId = options && 'machineId' in options ? options.machineId : selectedMachineIdRef.current;
       const targetProjectDir = options && 'projectDir' in options ? options.projectDir : selectedProjectPathRef.current;
       const seq = ++requestSeqRef.current;
-      setLoading(true);
+      lastRefreshAtRef.current = Date.now();
+      if (!options?.silent) setLoading(true);
+
       try {
+        if (targetMachineId) {
+          if (!window.orion?.remoteListSkills) {
+            if (!mountedRef.current || seq !== requestSeqRef.current) return;
+            setError('Remote skill management is not available in this build.');
+            setSkills([]);
+            return;
+          }
+          const result = await window.orion.remoteListSkills({ machineId: targetMachineId });
+          if (!mountedRef.current || seq !== requestSeqRef.current) return;
+          setSkills(result?.skills ?? []);
+          setLoadedProjectDir(null);
+          if (result?.homeDir) setHomeDir(result.homeDir);
+          if (result?.skillsPath) setSkillsPath(result.skillsPath);
+          setProjectDirError(null);
+          if (result?.ok === false) {
+            setError(result.error ?? 'Could not read skills from this remote machine.');
+          } else if (!options?.preserveMessage) {
+            setError(null);
+          }
+          return;
+        }
+
+        if (!window.orion?.listSkills) {
+          if (!mountedRef.current || seq !== requestSeqRef.current) return;
+          setError('This build of Durango Code cannot manage skills. Restart the app after updating.');
+          return;
+        }
+
         const result = await window.orion.listSkills(targetProjectDir ? { projectDir: targetProjectDir } : undefined);
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setSkills(result?.skills ?? []);
         setLoadedProjectDir(targetProjectDir ?? null);
+        if (result?.homeDir) setHomeDir(result.homeDir);
         if (result?.skillsPath) setSkillsPath(result.skillsPath);
         setProjectDirError(result?.projectDirError ?? null);
         if (result?.ok === false) setError(result.error ?? 'Could not read your skills folder.');
@@ -250,17 +462,45 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
-        if (mountedRef.current && seq === requestSeqRef.current) setLoading(false);
+        if (mountedRef.current && seq === requestSeqRef.current && !options?.silent) {
+          setLoading(false);
+        }
       }
     },
     []
   );
 
   React.useEffect(() => {
-    void refresh({ projectDir: selectedProjectPath });
-  }, [refresh, selectedProjectPath]);
+    setInspectedSkillKey(null);
+    void refresh({ projectDir: selectedProjectPath, machineId: selectedMachineId });
+  }, [refresh, selectedProjectPath, selectedMachineId]);
 
-  // Notices report a finished action; they shouldn't linger over the next one.
+  // Live auto-refresh: watch skills folders on disk + refresh on focus.
+  React.useEffect(() => {
+    if (isRemote || !window.orion?.watchSkills) return undefined;
+    void window.orion.watchSkills({ projectDir: selectedProjectPath });
+    return () => {
+      void window.orion?.unwatchSkills?.();
+    };
+  }, [selectedProjectPath, isRemote]);
+
+  React.useEffect(() => {
+    const unsubscribe = window.orion?.onSkillsChanged?.(() => {
+      if (selectedMachineIdRef.current) return;
+      void refresh({ preserveMessage: true, silent: true });
+    });
+    const handleFocus = () => {
+      if (selectedMachineIdRef.current) return;
+      if (Date.now() - lastRefreshAtRef.current < 1500) return;
+      void refresh({ preserveMessage: true, silent: true });
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [refresh]);
+
   React.useEffect(() => {
     if (!notice) return undefined;
     const timer = window.setTimeout(() => setNotice(null), 8000);
@@ -269,9 +509,12 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   const rowKeyOf = (skill: SkillEntry) => `${skill.scope}:${skill.path}`;
 
-  const handleImport = React.useCallback(
-    async (scope: SkillScope) => {
-      if (!window.orion?.importSkills) return;
+  const defaultActionScope: SkillScope =
+    scopeFilter === 'project' && selectedProject && !isRemote ? 'project' : 'user';
+
+  const handleImportFromDisk = React.useCallback(
+    async (scope: SkillScope, paths?: string[]) => {
+      if (selectedMachineIdRef.current || !window.orion?.importSkills) return;
       const targetProjectDir = selectedProjectPathRef.current;
       if (scope === 'project' && !targetProjectDir) {
         setError('Select a project first to import a project-scoped skill.');
@@ -280,8 +523,10 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
       setImportingScope(scope);
       try {
         const result = await window.orion.importSkills({
+          ...(paths && paths.length > 0 ? { paths } : {}),
           scope,
           ...(scope === 'project' ? { projectDir: targetProjectDir } : {}),
+          providers: ALL_PROVIDERS_SELECTION,
         });
         if (!mountedRef.current) return;
         if (result?.cancelled) return;
@@ -291,7 +536,8 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         }
         const summary = summarizeImport(result?.results ?? []);
         setNotice(summary || 'Nothing to import.');
-        await refresh();
+        setError(null);
+        await refresh({ preserveMessage: true });
       } catch (caught) {
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
@@ -303,22 +549,58 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   const handleGlobalToggle = React.useCallback(
     async (skill: SkillEntry, enabled: boolean) => {
-      if (!window.orion?.setSkillEnabled) return;
+      const machineId = selectedMachineIdRef.current;
+      if (machineId ? !window.orion?.remoteSetSkillEnabled : !window.orion?.setSkillEnabled) return;
       const key = rowKeyOf(skill);
       const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
       setRowBusy(key, true);
       setSkills((current) =>
-        current.map((entry) => (rowKeyOf(entry) === key ? { ...entry, enabled } : entry))
+        current.map((entry) => {
+          if (rowKeyOf(entry) !== key) return entry;
+          if (!enabled) {
+            return {
+              ...entry,
+              enabled: false,
+              providerStates: {
+                claude: {
+                  enabled: false,
+                  installed: entry.providerStates?.claude?.installed ?? false,
+                  roots: entry.providerStates?.claude?.roots ?? [],
+                },
+                antigravity: {
+                  enabled: false,
+                  installed: entry.providerStates?.antigravity?.installed ?? false,
+                  roots: entry.providerStates?.antigravity?.roots ?? [],
+                },
+                codex: {
+                  enabled: false,
+                  installed: entry.providerStates?.codex?.installed ?? false,
+                  roots: entry.providerStates?.codex?.roots ?? [],
+                },
+              },
+            };
+          }
+          return { ...entry, enabled: true };
+        })
       );
       let failed = false;
       try {
-        const result = await window.orion.setSkillEnabled({
-          id: skill.id,
-          path: skill.path,
-          enabled,
-          scope: skill.scope,
-          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
-        });
+        const result = machineId
+          ? await window.orion!.remoteSetSkillEnabled!({
+              machineId,
+              id: skill.id,
+              path: skill.path,
+              enabled,
+              scope: skill.scope,
+              ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
+            })
+          : await window.orion!.setSkillEnabled!({
+              id: skill.id,
+              path: skill.path,
+              enabled,
+              scope: skill.scope,
+              ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
+            });
         if (!mountedRef.current) return;
         failed = !result?.ok;
         if (failed) setError(result?.error ?? `Could not ${enabled ? 'activate' : 'deactivate'} ${skill.name}.`);
@@ -328,78 +610,72 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
         if (mountedRef.current) setRowBusy(key, false);
-        await refresh({ preserveMessage: failed });
+        await refresh({ preserveMessage: failed, silent: true });
       }
     },
     [refresh, setRowBusy]
   );
 
-  const handleProviderToggle = React.useCallback(
-    async (skill: SkillEntry, provider: SkillProviderId) => {
-      if (!window.orion?.setSkillEnabled) return;
+  const handleProviderSelectionChange = React.useCallback(
+    async (skill: SkillEntry, nextSelection: SkillProviderSelection) => {
+      const machineId = selectedMachineIdRef.current;
+      if (machineId ? !window.orion?.remoteSetSkillEnabled : !window.orion?.setSkillEnabled) return;
       const key = rowKeyOf(skill);
-      const nextEnabled = !isProviderEnabled(skill, provider);
+      const anyEnabled = Boolean(nextSelection.claude || nextSelection.antigravity || nextSelection.codex);
       const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
+
       setRowBusy(key, true);
       setSkills((current) =>
         current.map((entry) => {
           if (rowKeyOf(entry) !== key) return entry;
-          const prevClaude = isProviderEnabled(entry, 'claude');
-          const prevAntigravity = isProviderEnabled(entry, 'antigravity');
-          const prevCodex = isProviderEnabled(entry, 'codex');
-          const nextClaude = provider === 'claude' ? nextEnabled : prevClaude;
-          const nextAntigravity =
-            provider === 'antigravity'
-              ? nextEnabled
-              : provider === 'codex' && nextEnabled
-                ? true
-                : prevAntigravity;
-          const nextCodex =
-            provider === 'codex'
-              ? nextEnabled
-              : provider === 'antigravity' && !nextEnabled
-                ? false
-                : prevCodex;
           return {
             ...entry,
-            enabled: nextClaude || nextAntigravity || nextCodex,
+            enabled: anyEnabled,
             providerStates: {
               claude: {
-                enabled: nextClaude,
-                installed: entry.providerStates?.claude?.installed || nextClaude,
+                enabled: nextSelection.claude,
+                installed: entry.providerStates?.claude?.installed || nextSelection.claude,
                 roots: entry.providerStates?.claude?.roots ?? [],
               },
               antigravity: {
-                enabled: nextAntigravity,
-                installed: entry.providerStates?.antigravity?.installed || nextAntigravity,
+                enabled: nextSelection.antigravity,
+                installed: entry.providerStates?.antigravity?.installed || nextSelection.antigravity,
                 roots: entry.providerStates?.antigravity?.roots ?? [],
               },
               codex: {
-                enabled: nextCodex,
-                installed: entry.providerStates?.codex?.installed || nextCodex,
+                enabled: nextSelection.codex,
+                installed: entry.providerStates?.codex?.installed || nextSelection.codex,
                 roots: entry.providerStates?.codex?.roots ?? [],
               },
             },
           };
         })
       );
+
       let failed = false;
       try {
-        const result = await window.orion.setSkillEnabled({
-          id: skill.id,
-          path: skill.path,
-          enabled: nextEnabled,
-          provider,
-          scope: skill.scope,
-          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
-        });
+        const result = machineId
+          ? await window.orion!.remoteSetSkillEnabled!({
+              machineId,
+              id: skill.id,
+              path: skill.path,
+              enabled: anyEnabled,
+              providers: nextSelection,
+              scope: skill.scope,
+              ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
+            })
+          : await window.orion!.setSkillEnabled!({
+              id: skill.id,
+              path: skill.path,
+              enabled: anyEnabled,
+              providers: nextSelection,
+              scope: skill.scope,
+              ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
+            });
         if (!mountedRef.current) return;
         failed = !result?.ok;
         if (failed) {
-          setError(
-            result?.error ??
-              `Could not ${nextEnabled ? 'enable' : 'disable'} ${skill.name} for ${SKILL_PROVIDER_LABELS[provider]}.`
-          );
+          setError(result?.error ?? `Could not update providers for ${skill.name}.`);
         } else {
           setError(null);
         }
@@ -408,7 +684,34 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
         if (mountedRef.current) setRowBusy(key, false);
-        await refresh({ preserveMessage: failed });
+        await refresh({ preserveMessage: failed, silent: true });
+      }
+    },
+    [refresh, setRowBusy]
+  );
+
+  const handleUpdateBundled = React.useCallback(
+    async (skill: SkillEntry) => {
+      if (selectedMachineIdRef.current || !window.orion?.updateBundledSkill) return;
+      const key = rowKeyOf(skill);
+      setRowBusy(key, true);
+      let failed = false;
+      try {
+        const result = await window.orion.updateBundledSkill({ id: skill.id });
+        if (!mountedRef.current) return;
+        failed = !result?.ok;
+        if (failed) {
+          setError(result?.error ?? `Could not update bundled skill ${skill.name}.`);
+        } else {
+          setError(null);
+          setNotice(`Updated bundled skill “${skill.name}”.`);
+        }
+      } catch (caught) {
+        failed = true;
+        if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        if (mountedRef.current) setRowBusy(key, false);
+        await refresh({ preserveMessage: true, silent: true });
       }
     },
     [refresh, setRowBusy]
@@ -416,7 +719,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
 
   const handleDelete = React.useCallback(
     async (skill: SkillEntry) => {
-      if (!window.orion?.deleteSkill) return;
+      if (selectedMachineIdRef.current || !window.orion?.deleteSkill) return;
       const key = rowKeyOf(skill);
       const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
       setRowBusy(key, true);
@@ -435,6 +738,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (failed) setError(result?.error ?? `Could not delete ${skill.name}.`);
         else {
           setError(null);
+          if (inspectedSkillKey === key) setInspectedSkillKey(null);
           if (result?.disposition === 'unlinked') {
             setNotice(`Removed symlink for “${skill.name}”.`);
           } else if (result?.disposition === 'removed') {
@@ -448,14 +752,14 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
         if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
       } finally {
         if (mountedRef.current) setRowBusy(key, false);
-        await refresh({ preserveMessage: failed });
+        await refresh({ preserveMessage: true, silent: true });
       }
     },
-    [refresh, setRowBusy]
+    [inspectedSkillKey, refresh, setRowBusy]
   );
 
   const handleReveal = React.useCallback(async (skill: SkillEntry) => {
-    if (!window.orion?.revealSkill) return;
+    if (selectedMachineIdRef.current || !window.orion?.revealSkill) return;
     try {
       const result = await window.orion.revealSkill({
         id: skill.id,
@@ -476,7 +780,7 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
   }, []);
 
   const handleOpenFolder = React.useCallback(async (scope: SkillScope, projectDir?: string | null) => {
-    if (!window.orion?.openSkillsFolder) return;
+    if (selectedMachineIdRef.current || !window.orion?.openSkillsFolder) return;
     try {
       const result = await window.orion.openSkillsFolder({
         scope,
@@ -493,36 +797,310 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
     }
   }, []);
 
+  const handleCopyToScope = React.useCallback(
+    async (skill: SkillEntry, toScope: SkillScope, move?: boolean) => {
+      if (selectedMachineIdRef.current || !window.orion?.copySkillToScope) return;
+      const targetProjectDir = skill.projectDir ?? selectedProjectPathRef.current;
+      if (toScope === 'project' && !targetProjectDir) {
+        setError('Select a project first to copy this skill into a project.');
+        return;
+      }
+      const key = rowKeyOf(skill);
+      setRowBusy(key, true);
+      try {
+        const result = await window.orion.copySkillToScope({
+          id: skill.id,
+          path: skill.path,
+          enabled: skill.enabled,
+          fromScope: skill.scope,
+          toScope,
+          projectDir: targetProjectDir,
+          providers: getSkillProviderSelection(skill),
+          move: Boolean(move),
+          overwrite: true,
+        });
+        if (!mountedRef.current) return;
+        if (!result?.ok) {
+          setError(result?.error ?? `Could not ${move ? 'move' : 'copy'} ${skill.name}.`);
+        } else {
+          setError(null);
+          setNotice(
+            `${move ? 'Moved' : 'Copied'} “${skill.name}” to ${toScope === 'project' ? 'project' : 'user'} skills.`
+          );
+          if (move && inspectedSkillKey === key) setInspectedSkillKey(null);
+        }
+      } catch (caught) {
+        if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        if (mountedRef.current) setRowBusy(key, false);
+        await refresh({ preserveMessage: true, silent: true });
+      }
+    },
+    [inspectedSkillKey, refresh, setRowBusy]
+  );
+
+  const handleExportZip = React.useCallback(
+    async (skill: SkillEntry) => {
+      if (selectedMachineIdRef.current || !window.orion?.exportSkillZip) return;
+      try {
+        const result = await window.orion.exportSkillZip({
+          id: skill.id,
+          path: skill.path,
+          enabled: skill.enabled,
+          scope: skill.scope,
+          ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPathRef.current } : {}),
+        });
+        if (!mountedRef.current || result?.cancelled) return;
+        if (!result?.ok) {
+          setError(result?.error ?? `Could not export ${skill.name}.`);
+        } else {
+          setError(null);
+          setNotice(
+            result.outputPath
+              ? `Exported “${skill.name}” to ${shortenHomePath(result.outputPath, homeDir)}.`
+              : `Exported “${skill.name}”.`
+          );
+        }
+      } catch (caught) {
+        if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+      }
+    },
+    [homeDir]
+  );
+
+  const handlePushToRemote = React.useCallback(
+    async (skill: SkillEntry, machineId: string) => {
+      if (selectedMachineIdRef.current || !window.orion?.pushSkillToRemote) return;
+      const machine = remoteMachines.find((m) => m.id === machineId);
+      const key = rowKeyOf(skill);
+      setRowBusy(key, true);
+      try {
+        const result = await window.orion.pushSkillToRemote({
+          machineId,
+          id: skill.id,
+          path: skill.path,
+          enabled: skill.enabled,
+          scope: skill.scope,
+          ...(skill.scope === 'project' ? { projectDir: skill.projectDir ?? selectedProjectPathRef.current } : {}),
+          targetScope: 'user',
+          providers: getSkillProviderSelection(skill),
+          overwrite: true,
+        });
+        if (!mountedRef.current) return;
+        if (!result?.ok) {
+          setError(result?.error ?? `Could not push ${skill.name} to ${machine?.name ?? 'remote machine'}.`);
+        } else {
+          setError(null);
+          setNotice(`Pushed “${skill.name}” to ${machine?.name ?? 'remote machine'}.`);
+        }
+      } catch (caught) {
+        if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        if (mountedRef.current) setRowBusy(key, false);
+      }
+    },
+    [remoteMachines, setRowBusy]
+  );
+
+  const handleDisableShadowed = React.useCallback(
+    async (skill: SkillEntry, conflict: SkillConflictEntry) => {
+      if (selectedMachineIdRef.current || !window.orion?.resolveSkillConflict) return;
+      const key = rowKeyOf(skill);
+      const target =
+        conflict.kind === 'shadows'
+          ? { id: conflict.id, path: conflict.path, scope: conflict.scope }
+          : { id: skill.id, path: skill.path, scope: skill.scope };
+      setRowBusy(key, true);
+      try {
+        const result = await window.orion.resolveSkillConflict({
+          action: 'disable-shadowed',
+          id: target.id,
+          path: target.path,
+          scope: target.scope,
+          projectDir: skill.projectDir ?? selectedProjectPathRef.current,
+          provider: conflict.provider,
+        });
+        if (!mountedRef.current) return;
+        if (!result?.ok) {
+          setError(result?.error ?? 'Could not disable shadowed skill.');
+        } else {
+          setError(null);
+          setNotice(`Disabled shadowed copy of “${target.id}” for ${SKILL_PROVIDER_LABELS[conflict.provider]}.`);
+        }
+      } catch (caught) {
+        if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        if (mountedRef.current) setRowBusy(key, false);
+        await refresh({ preserveMessage: true, silent: true });
+      }
+    },
+    [refresh, setRowBusy]
+  );
+
+  const handleCompareDiff = React.useCallback(
+    async (skill: SkillEntry, conflict: SkillConflictEntry) => {
+      if (selectedMachineIdRef.current || !window.orion?.resolveSkillConflict) return;
+      setDiffModal({
+        loading: true,
+        title: `${skill.name} · ${SKILL_PROVIDER_LABELS[conflict.provider]}`,
+        error: null,
+        data: null,
+      });
+      try {
+        const result = await window.orion.resolveSkillConflict({
+          action: 'read-diff',
+          id: skill.id,
+          path: skill.path,
+          enabled: skill.enabled,
+          scope: skill.scope,
+          projectDir: skill.projectDir ?? selectedProjectPathRef.current,
+          otherPath: conflict.path,
+          otherScope: conflict.scope,
+          provider: conflict.provider,
+        });
+        if (!mountedRef.current) return;
+        if (!result?.ok) {
+          setDiffModal({
+            loading: false,
+            title: `${skill.name} · ${SKILL_PROVIDER_LABELS[conflict.provider]}`,
+            error: result?.error ?? 'Could not load SKILL.md files to compare.',
+            data: null,
+          });
+          return;
+        }
+        setDiffModal({
+          loading: false,
+          title: `${skill.name} · ${SKILL_PROVIDER_LABELS[conflict.provider]}`,
+          error: null,
+          data: result,
+        });
+      } catch (caught) {
+        if (!mountedRef.current) return;
+        setDiffModal({
+          loading: false,
+          title: `${skill.name} · ${SKILL_PROVIDER_LABELS[conflict.provider]}`,
+          error: caught instanceof Error ? caught.message : String(caught),
+          data: null,
+        });
+      }
+    },
+    []
+  );
+
   const toggleConflictDetails = React.useCallback((key: string) => {
     setExpandedConflicts((current) => ({ ...current, [key]: !current[key] }));
   }, []);
 
-  const projectSkillsReady = !selectedProjectPath || loadedProjectDir === selectedProjectPath;
+  // Drag-and-drop handlers for importing folders, SKILL.md, or .zip archives.
+  const hasFileDrag = (event: React.DragEvent) =>
+    !isRemote && Array.from(event.dataTransfer?.types ?? []).includes('Files');
+
+  const handleDragEnter = (event: React.DragEvent) => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleDragOver = (event: React.DragEvent) => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (event: React.DragEvent) => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+
+  const handleDrop = (event: React.DragEvent) => {
+    if (!hasFileDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    const paths = files
+      .map((file) => window.orion?.getPathForFile?.(file) || (file as File & { path?: string }).path || '')
+      .filter(Boolean);
+    if (paths.length === 0) {
+      setError('Could not read dropped file path. Use the Import button instead.');
+      return;
+    }
+    void handleImportFromDisk(defaultActionScope, paths);
+  };
+
+  const projectSkillsReady = isRemote || !selectedProjectPath || loadedProjectDir === selectedProjectPath;
   const userSkills = React.useMemo(() => skills.filter((skill) => skill.scope !== 'project'), [skills]);
   const projectSkills = React.useMemo(
-    () => (selectedProjectPath && loadedProjectDir === selectedProjectPath ? skills.filter((skill) => skill.scope === 'project') : []),
-    [skills, selectedProjectPath, loadedProjectDir]
+    () =>
+      !isRemote && selectedProjectPath && loadedProjectDir === selectedProjectPath
+        ? skills.filter((skill) => skill.scope === 'project')
+        : [],
+    [skills, isRemote, selectedProjectPath, loadedProjectDir]
   );
   const displaySkills = React.useMemo(() => [...userSkills, ...projectSkills], [userSkills, projectSkills]);
 
+  const scopeScopedSkills = React.useMemo(() => {
+    if (scopeFilter === 'user') return userSkills;
+    if (scopeFilter === 'project') return projectSkills;
+    return displaySkills;
+  }, [scopeFilter, userSkills, projectSkills, displaySkills]);
+
+  const providerCounts = React.useMemo(
+    () => ({
+      all: scopeScopedSkills.length,
+      global: scopeScopedSkills.filter(isGlobalSkill).length,
+      claude: scopeScopedSkills.filter((skill) => isProviderEnabled(skill, 'claude')).length,
+      antigravity: scopeScopedSkills.filter((skill) => isProviderEnabled(skill, 'antigravity')).length,
+      codex: scopeScopedSkills.filter((skill) => isProviderEnabled(skill, 'codex')).length,
+    }),
+    [scopeScopedSkills]
+  );
+
   const query = search.trim().toLowerCase();
-  const visibleUserSkills = React.useMemo(() => filterSkillsByQuery(userSkills, query), [userSkills, query]);
-  const visibleProjectSkills = React.useMemo(() => filterSkillsByQuery(projectSkills, query), [projectSkills, query]);
+  const visibleUserSkills = React.useMemo(
+    () => filterSkills(userSkills, query, providerFilter),
+    [userSkills, query, providerFilter]
+  );
+  const visibleProjectSkills = React.useMemo(
+    () => filterSkills(projectSkills, query, providerFilter),
+    [projectSkills, query, providerFilter]
+  );
 
   const totalActiveCount = displaySkills.filter((skill) => skill.enabled).length;
   const userActiveCount = userSkills.filter((skill) => skill.enabled).length;
   const projectActiveCount = projectSkills.filter((skill) => skill.enabled).length;
   const conflictCount = displaySkills.filter((skill) => (skill.conflicts?.length ?? 0) > 0).length;
+  const totalActivePromptTokens = React.useMemo(
+    () => displaySkills.reduce((sum, skill) => sum + (skill.enabled ? skill.promptTokens ?? 0 : 0), 0),
+    [displaySkills]
+  );
+
+  const inspectedSkill = React.useMemo(
+    () => (inspectedSkillKey ? displaySkills.find((skill) => rowKeyOf(skill) === inspectedSkillKey) ?? null : null),
+    [inspectedSkillKey, displaySkills]
+  );
+
+  const shortSkillsPath = shortenHomePath(skillsPath, homeDir);
+  const shortProjectPath = selectedProject ? shortenHomePath(selectedProject.path, homeDir) : '';
 
   const renderSkillRow = (skill: SkillEntry) => {
     const key = rowKeyOf(skill);
     const busy = busyKeys.has(key);
     const isReadOnly = Boolean(skill.readOnly);
-    const canOpenInEditor = Boolean(skill.skillFile) && !isReadOnly;
-    const conflictBadge = getConflictSummaryBadge(skill);
+    const conflictBadge = getConflictSummaryBadge(skill, homeDir);
     const conflictsExpanded = Boolean(expandedConflicts[key]);
     const conflicts = skill.conflicts ?? [];
-    const locationsTooltip = formatSkillPathTooltip(skill);
+    const diagnostics = skill.diagnostics ?? [];
+    const locationsTooltip = formatSkillPathTooltip(skill, homeDir);
+    const selection = getSkillProviderSelection(skill);
+    const shadowedProviders = getShadowedProviders(skill);
 
     return (
       <div key={key} className={`skills-row skills-row-skill${skill.enabled ? '' : ' inactive'}`}>
@@ -531,15 +1109,8 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
             <button
               type="button"
               className="skills-row-name truncate"
-              disabled={!canOpenInEditor}
-              title={
-                canOpenInEditor
-                  ? `Edit ${skill.id}/SKILL.md in the Code tab`
-                  : skill.readOnlyReason || 'Cannot open SKILL.md because it points outside the project directory'
-              }
-              onClick={() => {
-                if (canOpenInEditor) onOpenInEditor(skill);
-              }}
+              title={`Inspect ${skill.name}`}
+              onClick={() => setInspectedSkillKey(key)}
             >
               {skill.name}
             </button>
@@ -550,6 +1121,33 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </span>
             )}
             {!skill.enabled && <span className="provider-status-chip">Inactive</span>}
+            {skill.bundledUpdateAvailable && !isRemote && (
+              <button
+                type="button"
+                className="skills-update-badge"
+                disabled={busy}
+                title="Update this bundled skill to the latest version shipped with Durango Code"
+                onClick={() => void handleUpdateBundled(skill)}
+              >
+                <Download size={10} />
+                <span>Update available</span>
+              </button>
+            )}
+            {diagnostics.length > 0 && (
+              <button
+                type="button"
+                className={`skills-diag-badge ${getWorstDiagnosticLevel(diagnostics)}`}
+                title={diagnostics.map((d) => d.message).join('\n')}
+                onClick={() => setInspectedSkillKey(key)}
+              >
+                {getWorstDiagnosticLevel(diagnostics) === 'info' ? (
+                  <AlertCircle size={11} />
+                ) : (
+                  <AlertTriangle size={11} />
+                )}
+                {diagnostics.length > 1 && <span>{diagnostics.length}</span>}
+              </button>
+            )}
             {conflictBadge && (
               <button
                 type="button"
@@ -564,64 +1162,76 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
               </button>
             )}
           </div>
+
           <div className="skills-row-desc" title={skill.description || skill.readOnlyReason || undefined}>
             {isReadOnly
               ? skill.readOnlyReason || 'Points outside the project directory and cannot be read or modified.'
               : skill.description || 'No description in SKILL.md — agents will rarely pick this skill.'}
           </div>
-          <div className="skills-row-subbar">
-            <div className="skills-provider-toggles" role="group" aria-label={`Providers for ${skill.name}`}>
-              {SKILL_PROVIDERS.map((provider) => {
-                const active = isProviderEnabled(skill, provider);
-                const shadowed = active && isProviderShadowed(skill, provider);
-                const providerLabel = SKILL_PROVIDER_LABELS[provider];
-                const title = isReadOnly
-                  ? skill.readOnlyReason || 'Read-only skill cannot be modified'
-                  : shadowed
-                    ? `${providerLabel}: enabled here, but overridden by a higher-priority skill — click to disable for ${providerLabel}`
-                    : active
-                      ? `Enabled for ${providerLabel} — click to disable for ${providerLabel} only`
-                      : `Disabled for ${providerLabel} — click to enable for ${providerLabel}`;
-                return (
-                  <button
-                    key={provider}
-                    type="button"
-                    disabled={busy || isReadOnly}
-                    aria-pressed={active}
-                    title={title}
-                    onClick={() => void handleProviderToggle(skill, provider)}
-                    className={`skills-provider-toggle${active ? ' active' : ''}${shadowed ? ' shadowed' : ''}`}
-                  >
-                    <span className="skills-provider-dot" aria-hidden />
-                    <span>{providerLabel}</span>
-                    {shadowed && <AlertTriangle size={10} className="shrink-0 opacity-85" aria-hidden />}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="skills-row-meta truncate" title={locationsTooltip}>
-              {skill.id} · {skill.files} file{skill.files === 1 ? '' : 's'} · {formatBytes(skill.bytes)}
-              {skill.isExternalSymlink ? ' · linked' : ''}
-            </div>
+
+          <div className="skills-row-meta truncate" title={locationsTooltip}>
+            {skill.id} · {skill.files} file{skill.files === 1 ? '' : 's'} · {formatBytes(skill.bytes)}
+            {typeof skill.promptTokens === 'number' && skill.promptTokens > 0
+              ? ` · ${formatPromptTokens(skill.promptTokens)} tok`
+              : ''}
+            {typeof skill.usageCount === 'number' && skill.usageCount > 0 ? ` · Used ${skill.usageCount}×` : ''}
+            {skill.isExternalSymlink ? ' · linked' : ''}
           </div>
+
           {conflictsExpanded && conflicts.length > 0 && (
             <div className="skills-conflict-panel">
               {conflicts.map((conflict, index) => (
-                <div key={`${conflict.kind}-${conflict.provider}-${conflict.path}-${index}`} className="skills-conflict-item">
+                <div
+                  key={`${conflict.kind}-${conflict.provider}-${conflict.path}-${index}`}
+                  className="skills-conflict-item"
+                >
                   <span className={`skills-conflict-kind ${conflict.kind}`}>
                     {formatConflictKindLabel(conflict.kind)}
                   </span>
                   <span className="skills-conflict-provider">{SKILL_PROVIDER_LABELS[conflict.provider]}</span>
                   <span className="skills-conflict-reason">{conflict.reason}</span>
-                  <span className="skills-conflict-path truncate" title={conflict.path}>
-                    {conflict.path}
+                  <span className="skills-conflict-path truncate" title={shortenHomePath(conflict.path, homeDir)}>
+                    {shortenHomePath(conflict.path, homeDir)}
                   </span>
+                  {!isRemote && !isReadOnly && (
+                    <div className="skills-conflict-actions">
+                      <button
+                        type="button"
+                        className="skills-conflict-action-btn"
+                        disabled={busy}
+                        onClick={() => void handleDisableShadowed(skill, conflict)}
+                        title={`Disable the shadowed copy for ${SKILL_PROVIDER_LABELS[conflict.provider]}`}
+                      >
+                        Disable shadowed
+                      </button>
+                      <button
+                        type="button"
+                        className="skills-conflict-action-btn"
+                        disabled={busy}
+                        onClick={() => void handleCompareDiff(skill, conflict)}
+                        title="Compare SKILL.md side-by-side"
+                      >
+                        <GitCompare size={11} />
+                        <span>Compare diff</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
           )}
         </div>
+
         <div className="skills-row-actions">
+          <SkillProviderDropdown
+            selection={selection}
+            onChange={(next) => void handleProviderSelectionChange(skill, next)}
+            disabled={busy || isReadOnly}
+            shadowedProviders={shadowedProviders}
+            compact
+            align="right"
+            label={`Providers for ${skill.name}`}
+          />
           <label
             className="provider-toggle"
             title={
@@ -643,310 +1253,718 @@ const SkillsSettings = React.memo(function SkillsSettings({ formatBytes, onOpenI
           <button
             type="button"
             className="settings-item-action"
-            title={
-              canOpenInEditor
-                ? 'Open in the Code tab'
-                : skill.readOnlyReason || 'Cannot open SKILL.md because it points outside the project directory'
-            }
-            disabled={busy || !canOpenInEditor}
-            onClick={() => {
-              if (canOpenInEditor) onOpenInEditor(skill);
-            }}
+            title={`Inspect ${skill.name}`}
+            aria-label={`Inspect ${skill.name}`}
+            disabled={busy}
+            onClick={() => setInspectedSkillKey(key)}
           >
-            <FileCode2 size={13} />
+            <Eye size={13} />
           </button>
-          <button
-            type="button"
-            className="settings-item-action"
-            title={isReadOnly ? skill.readOnlyReason || 'Cannot reveal outside project directory' : 'Reveal'}
-            aria-label={`Reveal ${skill.name}`}
-            disabled={busy || isReadOnly}
-            onClick={() => void handleReveal(skill)}
-          >
-            <FolderOpen size={13} />
-          </button>
-          <button
-            type="button"
-            className="settings-item-action danger"
-            title={
-              isReadOnly
-                ? skill.readOnlyReason || 'Read-only skill cannot be deleted'
-                : skill.isExternalSymlink
-                  ? 'Remove symlink'
-                  : 'Delete this skill'
-            }
-            disabled={busy || isReadOnly}
-            onClick={() => void handleDelete(skill)}
-          >
-            <Trash2 size={13} />
-          </button>
+          {!isRemote && (
+            <>
+              <button
+                type="button"
+                className="settings-item-action"
+                title={isReadOnly ? skill.readOnlyReason || 'Cannot reveal outside project directory' : 'Reveal in folder'}
+                aria-label={`Reveal ${skill.name}`}
+                disabled={busy || isReadOnly}
+                onClick={() => void handleReveal(skill)}
+              >
+                <FolderOpen size={13} />
+              </button>
+              <button
+                type="button"
+                className="settings-item-action danger"
+                title={
+                  isReadOnly
+                    ? skill.readOnlyReason || 'Read-only skill cannot be deleted'
+                    : skill.isExternalSymlink
+                      ? 'Remove symlink'
+                      : 'Delete this skill'
+                }
+                aria-label={`Delete ${skill.name}`}
+                disabled={busy || isReadOnly}
+                onClick={() => void handleDelete(skill)}
+              >
+                <Trash2 size={13} />
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
   };
 
-  const showUserGroup = scopeFilter === 'all' || scopeFilter === 'user';
-  const showProjectGroup = scopeFilter === 'all' || scopeFilter === 'project';
-
-  return (
-    <>
-      <div className="settings-group-label">Skills overview</div>
-      <div className="settings-group settings-group-overflowing">
-        <div className="skills-toolbar">
-          <div className="skills-toolbar-main">
-            <div className="skills-toolbar-total">
-              {loading && displaySkills.length === 0
-                ? 'Reading skills...'
-                : `${displaySkills.length} skill${displaySkills.length === 1 ? '' : 's'} · ${totalActiveCount} active${
-                    conflictCount > 0 ? ` · ${conflictCount} with overrides` : ''
-                  }`}
-            </div>
-            <div className="skills-toolbar-caption">
-              Toggle each skill globally or independently for <strong>Claude</strong>, <strong>Antigravity</strong>,
-              and <strong>Codex</strong>. Disabling a single provider cleanly preserves other enabled providers without
-              dangling symlinks.
+  const renderUserSection = () => (
+    <React.Fragment key="user-skills-section">
+      <div className="settings-group-label skills-section-header">
+        <span>
+          {isRemote && selectedRemoteMachine ? `User skills · ${selectedRemoteMachine.name}` : 'User skills'}
+        </span>
+        <span className="skills-section-meta">
+          {loading && userSkills.length === 0
+            ? 'Reading…'
+            : `${userSkills.length} total · ${userActiveCount} active`}
+        </span>
+      </div>
+      <div className="settings-group">
+        {!loading && userSkills.length === 0 && !error && (
+          <div className="setting-row">
+            <div className="setting-label">
+              <div className="setting-label-desc">
+                {isRemote
+                  ? `No user skills found on ${selectedRemoteMachine?.name ?? 'this machine'}.`
+                  : 'No user skills installed yet. Create a new skill, import from disk or URL, or drop a folder here.'}
+              </div>
             </div>
           </div>
+        )}
+
+        {userSkills.length > 0 && visibleUserSkills.length === 0 && (
+          <div className="setting-row">
+            <div className="setting-label">
+              <div className="setting-label-desc">
+                No user skills match the current filter
+                {search.trim() ? ` (“${search.trim()}”)` : ''}.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {visibleUserSkills.length > 0 && <div className="skills-list skills-list-flush">{visibleUserSkills.map(renderSkillRow)}</div>}
+      </div>
+    </React.Fragment>
+  );
+
+  const renderProjectSection = (compactEmpty: boolean) => {
+    if (isRemote) return null;
+
+    if (compactEmpty && !projectDirError && projectSkillsReady && projectSkills.length === 0) {
+      return (
+        <div key="project-skills-compact" className="skills-compact-empty-bar">
+          <div className="skills-compact-empty-info">
+            <FolderGit2 size={13} className="shrink-0 opacity-70" />
+            <span className="truncate">
+              {selectedProject
+                ? `0 project skills in ${selectedProject.name}`
+                : 'No project open — add a project to manage project-scoped skills'}
+            </span>
+          </div>
+          {selectedProject && (
+            <div className="skills-compact-empty-actions">
+              <button
+                type="button"
+                className="btn secondary small"
+                onClick={() => setCreateModalScope('project')}
+                title={`Create a new skill in ${selectedProject.name}`}
+              >
+                <Plus size={12} />
+                New
+              </button>
+              <button
+                type="button"
+                className="btn secondary small"
+                disabled={importingScope !== null}
+                onClick={() => void handleImportFromDisk('project')}
+                title={`Import a skill into ${selectedProject.name}`}
+              >
+                <FolderPlus size={12} />
+                {importingScope === 'project' ? 'Importing…' : 'Import'}
+              </button>
+              <button
+                type="button"
+                className="btn secondary small"
+                onClick={() => void handleOpenFolder('project', selectedProject.path)}
+                title="Open project .claude/skills folder"
+              >
+                <FolderOpen size={12} />
+                Open folder
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <React.Fragment key="project-skills-section">
+        <div className="settings-group-label skills-section-header">
+          <span>Project skills{selectedProject ? ` · ${selectedProject.name}` : ''}</span>
+          <div className="skills-section-header-right">
+            <span className="skills-section-meta">
+              {!selectedProject
+                ? 'No project selected'
+                : !projectSkillsReady
+                  ? 'Reading…'
+                  : `${projectSkills.length} total · ${projectActiveCount} active`}
+            </span>
+            {selectedProject && (
+              <div className="skills-section-quick-actions">
+                <button
+                  type="button"
+                  className="skills-inline-action"
+                  onClick={() => setCreateModalScope('project')}
+                  title={`New skill in ${selectedProject.name}`}
+                >
+                  <Plus size={11} />
+                  New
+                </button>
+                <button
+                  type="button"
+                  className="skills-inline-action"
+                  disabled={importingScope !== null}
+                  onClick={() => void handleImportFromDisk('project')}
+                  title={`Import skill into ${selectedProject.name}`}
+                >
+                  <FolderPlus size={11} />
+                  Import
+                </button>
+                <button
+                  type="button"
+                  className="skills-inline-action"
+                  onClick={() => void handleOpenFolder('project', selectedProject.path)}
+                  title="Open project skills folder"
+                >
+                  <FolderOpen size={11} />
+                  Folder
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="settings-group">
+          {projectSkillsReady && projectDirError && <div className="skills-message error">{projectDirError}</div>}
+
+          {!selectedProject && (
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-desc">
+                  No project is currently open. Add a project in the sidebar to inspect or import project-scoped skills.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {selectedProject && !projectSkillsReady && (
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-desc">Reading project skills for {selectedProject.name}…</div>
+              </div>
+            </div>
+          )}
+
+          {selectedProject && projectSkillsReady && !loading && projectSkills.length === 0 && !projectDirError && (
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-desc">
+                  No project skills in {selectedProject.name} yet. Create one or import a folder,{' '}
+                  <span className="skills-path">SKILL.md</span>, or <span className="skills-path">.zip</span> archive.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {selectedProject && projectSkillsReady && projectSkills.length > 0 && visibleProjectSkills.length === 0 && (
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-desc">
+                  No project skills match the current filter
+                  {search.trim() ? ` (“${search.trim()}”)` : ''}.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {selectedProject && projectSkillsReady && visibleProjectSkills.length > 0 && (
+            <div className="skills-list skills-list-flush">{visibleProjectSkills.map(renderSkillRow)}</div>
+          )}
+        </div>
+      </React.Fragment>
+    );
+  };
+
+  const showUserGroup = scopeFilter === 'all' || scopeFilter === 'user' || isRemote;
+  const showProjectGroup = !isRemote && (scopeFilter === 'all' || scopeFilter === 'project');
+  const userFirst = !isRemote && scopeFilter === 'all' && projectSkills.length === 0;
+
+  const sideBySideDiff = React.useMemo(() => {
+    if (!diffModal?.data?.primary || !diffModal?.data?.other) return null;
+    return buildSideBySideLines(diffModal.data.primary.content, diffModal.data.other.content);
+  }, [diffModal]);
+
+  return (
+    <div
+      className={`skills-settings-root${dragActive ? ' drag-active' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div className="skills-dropzone-overlay" aria-live="polite">
+          <div className="skills-dropzone-card">
+            <Upload size={18} />
+            <span>
+              Drop skill folders, <strong>SKILL.md</strong>, or <strong>.zip</strong> archives to import into{' '}
+              {defaultActionScope === 'project' && selectedProject ? selectedProject.name : 'user skills'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      <div className="settings-group settings-group-overflowing">
+        {/* Single sleek Overview & Controls header */}
+        <div className="skills-toolbar skills-overview-toolbar">
+          <div className="skills-toolbar-main">
+            <div className="skills-overview-stats">
+              <span className="skills-toolbar-total">
+                {loading && displaySkills.length === 0
+                  ? 'Reading skills…'
+                  : `${displaySkills.length} skill${displaySkills.length === 1 ? '' : 's'} · ${totalActiveCount} active`}
+              </span>
+              {totalActivePromptTokens > 0 && (
+                <span
+                  className="skills-stat-pill"
+                  title="Estimated per-turn prompt overhead from active skill names and descriptions"
+                >
+                  <Sparkles size={11} />
+                  <span>{formatPromptTokens(totalActivePromptTokens)} prompt tokens</span>
+                </span>
+              )}
+              {conflictCount > 0 && (
+                <span
+                  className="skills-stat-pill warning"
+                  title={`${conflictCount} skill${conflictCount === 1 ? ' has' : 's have'} overrides or shadowing across roots`}
+                >
+                  <AlertTriangle size={11} />
+                  <span>
+                    {conflictCount} override{conflictCount === 1 ? '' : 's'}
+                  </span>
+                </span>
+              )}
+              {!isRemote && (
+                <button
+                  type="button"
+                  className={`skills-sources-toggle${sourcesOpen ? ' active' : ''}`}
+                  aria-expanded={sourcesOpen}
+                  onClick={() => setSourcesOpen((current) => !current)}
+                  title="Show skill discovery paths"
+                >
+                  <Info size={11} />
+                  <span>Sources</span>
+                  <ChevronDown size={11} className={`skills-conflict-chevron${sourcesOpen ? ' open' : ''}`} />
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="skills-toolbar-actions">
+            {!isRemote && (
+              <>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => setCreateModalScope(defaultActionScope)}
+                  title="Create a new skill"
+                >
+                  <Plus size={13} />
+                  New skill
+                </button>
+
+                <div className="skills-import-menu-wrap" ref={importMenuRef}>
+                  <button
+                    type="button"
+                    className="btn secondary small"
+                    disabled={importingScope !== null}
+                    aria-haspopup="menu"
+                    aria-expanded={importMenuOpen}
+                    onClick={() => setImportMenuOpen((current) => !current)}
+                    title="Import skills from disk or URL"
+                  >
+                    <FolderPlus size={13} />
+                    <span>{importingScope ? 'Importing…' : 'Import'}</span>
+                    <ChevronDown size={11} className={`skills-conflict-chevron${importMenuOpen ? ' open' : ''}`} />
+                  </button>
+                  {importMenuOpen && (
+                    <div className="skills-import-menu" role="menu">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="skills-import-menu-item"
+                        onClick={() => {
+                          setImportMenuOpen(false);
+                          void handleImportFromDisk(defaultActionScope);
+                        }}
+                      >
+                        <FolderPlus size={13} />
+                        <span>Folder, SKILL.md, or .zip…</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="skills-import-menu-item"
+                        onClick={() => {
+                          setImportMenuOpen(false);
+                          setImportUrlModalScope(defaultActionScope);
+                        }}
+                      >
+                        <Link2 size={13} />
+                        <span>From GitHub or URL…</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
             <button
               type="button"
-              className="btn secondary small"
+              className="btn secondary small skills-icon-btn"
               disabled={loading}
               onClick={() => void refresh()}
-              title="Re-read user and project skills folders"
+              title="Refresh skills"
+              aria-label="Refresh skills"
             >
               <RefreshCw size={13} className={loading ? 'spinning' : ''} />
-              Refresh
             </button>
           </div>
         </div>
 
-        <div className="skills-scope-bar">
-          <div className="mcp-add-segmented" role="group" aria-label="Skill scope filter">
+        {/* Collapsible Sources info bar */}
+        {sourcesOpen && !isRemote && (
+          <div className="skills-sources-panel">
+            <div className="skills-sources-row">
+              <span className="skills-sources-label">User</span>
+              <span className="skills-sources-paths">
+                <span className="skills-path">{shortSkillsPath}</span>
+                {' · '}
+                <span className="skills-path">~/.agents/skills</span>
+                {' · '}
+                <span className="skills-path">~/.gemini/config/skills</span>
+                {' · '}
+                <span className="skills-path">~/.gemini/skills</span>
+              </span>
+              <button
+                type="button"
+                className="skills-inline-action"
+                onClick={() => void handleOpenFolder('user')}
+              >
+                <FolderOpen size={11} />
+                Open
+              </button>
+            </div>
+            {selectedProject && (
+              <div className="skills-sources-row">
+                <span className="skills-sources-label">Project</span>
+                <span className="skills-sources-paths">
+                  <span className="skills-path">{shortProjectPath}</span>
+                  {' → '}
+                  <span className="skills-path">.claude/skills</span>
+                  {' · '}
+                  <span className="skills-path">.agents/skills</span>
+                  {' · '}
+                  <span className="skills-path">.gemini/skills</span>
+                </span>
+                <button
+                  type="button"
+                  className="skills-inline-action"
+                  onClick={() => void handleOpenFolder('project', selectedProject.path)}
+                >
+                  <FolderOpen size={11} />
+                  Open
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Machine selector strip (only when paired remote machines exist) */}
+        {remoteMachines.length > 0 && (
+          <div className="skills-machine-bar" role="tablist" aria-label="Machine">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedMachineId === null}
+              className={`skills-machine-pill${selectedMachineId === null ? ' active' : ''}`}
+              onClick={() => setSelectedMachineId(null)}
+            >
+              <Laptop size={12} />
+              <span>This machine</span>
+              <span className="machine-status-dot local" aria-hidden />
+            </button>
+            {remoteMachines.map((machine) => (
+              <button
+                key={machine.id}
+                type="button"
+                role="tab"
+                aria-selected={selectedMachineId === machine.id}
+                className={`skills-machine-pill${selectedMachineId === machine.id ? ' active' : ''}`}
+                title={`${machine.name} (${machine.status})`}
+                onClick={() => setSelectedMachineId(machine.id)}
+              >
+                <Server size={12} />
+                <span className="truncate">{machine.name}</span>
+                <span className={`machine-status-dot ${machine.status}`} aria-hidden />
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Filter bar: scope + project picker, provider filter pills, and search */}
+        <div className="skills-filter-bar">
+          {!isRemote && (
+            <div className="skills-scope-bar skills-scope-bar-inline">
+              <div className="mcp-add-segmented" role="group" aria-label="Skill scope filter">
+                {(
+                  [
+                    { id: 'all', label: `All (${displaySkills.length})` },
+                    { id: 'user', label: `User (${userSkills.length})` },
+                    {
+                      id: 'project',
+                      label: projectSkillsReady ? `Project (${projectSkills.length})` : 'Project (…)',
+                    },
+                  ] as Array<{ id: ScopeFilter; label: string }>
+                ).map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={scopeFilter === option.id}
+                    className={`skills-scope-pill${scopeFilter === option.id ? ' active' : ''}`}
+                    onClick={() => setScopeFilter(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="skills-project-picker">
+                {projectOptions.length > 0 ? (
+                  <>
+                    <span className="skills-project-picker-label">
+                      <FolderGit2 size={13} />
+                      Project
+                    </span>
+                    <SelectMenu
+                      label="Select project for project-scoped skills"
+                      value={selectedProjectPath}
+                      options={projectOptions}
+                      compact
+                      onChange={(nextPath) => setSelectedProjectPath(nextPath)}
+                    />
+                  </>
+                ) : (
+                  <span className="skills-project-picker-empty">No project open</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Per-Provider Filter Bar */}
+          <div className="skills-provider-filter" role="group" aria-label="Filter skills by provider">
             {(
               [
-                { id: 'all', label: `All (${displaySkills.length})` },
-                { id: 'user', label: `User (${userSkills.length})` },
-                { id: 'project', label: projectSkillsReady ? `Project (${projectSkills.length})` : 'Project (...)' },
-              ] as Array<{ id: ScopeFilter; label: string }>
-            ).map((option) => (
+                { id: 'all', label: 'All', count: providerCounts.all, icon: null },
+                { id: 'global', label: 'Global', count: providerCounts.global, icon: <Globe size={12} /> },
+                { id: 'claude', label: 'Claude', count: providerCounts.claude, icon: <ClaudeBrandIcon size={12} /> },
+                {
+                  id: 'antigravity',
+                  label: 'Antigravity',
+                  count: providerCounts.antigravity,
+                  icon: <AntigravityBrandIcon size={12} />,
+                },
+                { id: 'codex', label: 'Codex', count: providerCounts.codex, icon: <CodexBrandIcon size={12} /> },
+              ] as Array<{ id: ProviderFilter; label: string; count: number; icon: React.ReactNode }>
+            ).map((item) => (
               <button
-                key={option.id}
+                key={item.id}
                 type="button"
-                aria-pressed={scopeFilter === option.id}
-                className={`skills-scope-pill${scopeFilter === option.id ? ' active' : ''}`}
-                onClick={() => setScopeFilter(option.id)}
+                aria-pressed={providerFilter === item.id}
+                className={`skills-provider-filter-pill${providerFilter === item.id ? ' active' : ''}`}
+                onClick={() => setProviderFilter(item.id)}
               >
-                {option.label}
+                {item.icon}
+                <span>{item.label}</span>
+                <span className="skills-provider-filter-count">{item.count}</span>
               </button>
             ))}
           </div>
 
-          <div className="skills-project-picker">
-            {projectOptions.length > 0 ? (
-              <>
-                <span className="skills-project-picker-label">
-                  <FolderGit2 size={13} />
-                  Project
-                </span>
-                <SelectMenu
-                  label="Select project for project-scoped skills"
-                  value={selectedProjectPath}
-                  options={projectOptions}
-                  onChange={(nextPath) => setSelectedProjectPath(nextPath)}
-                />
-              </>
-            ) : (
-              <span className="skills-project-picker-empty">No project open</span>
-            )}
-          </div>
+          {displaySkills.length > 0 && (
+            <div className="skills-search-wrap">
+              <Search size={13} className="skills-search-icon" aria-hidden />
+              <input
+                type="text"
+                className="skills-filter-input skills-search-input"
+                placeholder="Filter by name, description, provider, or override…"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="skills-search-clear"
+                  aria-label="Clear filter"
+                  onClick={() => setSearch('')}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {(error || notice) && (
           <div className={`skills-message${error ? ' error' : ''}`}>{error || notice}</div>
         )}
-
-        {displaySkills.length > 0 && (
-          <div className="skills-filter">
-            <input
-              type="text"
-              className="skills-filter-input"
-              placeholder="Filter skills by name, provider, or override..."
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </div>
-        )}
       </div>
 
-      {showProjectGroup && (
+      {/* Smart ordering: User first when 0 project skills; Project first when project skills exist */}
+      {userFirst ? (
         <>
-          <div className="settings-group-label">
-            Project skills{selectedProject ? ` · ${selectedProject.name}` : ''}
-          </div>
-          <div className="settings-group">
-            <div className="skills-toolbar skills-toolbar-compact">
-              <div className="skills-toolbar-main">
-                <div className="skills-toolbar-total skills-toolbar-subtitle">
-                  {!selectedProject
-                    ? 'No project selected'
-                    : !projectSkillsReady
-                      ? `Reading skills for ${selectedProject.name}...`
-                      : `${projectSkills.length} project skill${projectSkills.length === 1 ? '' : 's'} · ${projectActiveCount} active`}
-                </div>
-                <div className="skills-toolbar-caption">
-                  {selectedProject ? (
-                    <>
-                      Discovered from <span className="skills-path">.claude/skills</span>,{' '}
-                      <span className="skills-path">.agents/skills</span>, and{' '}
-                      <span className="skills-path">.gemini/skills</span> inside{' '}
-                      <span className="skills-path">{selectedProject.path}</span>.
-                    </>
-                  ) : (
-                    'Open or add a project to discover and manage project-scoped skills in .claude/skills, .agents/skills, and .gemini/skills.'
-                  )}
-                </div>
+          {showUserGroup && renderUserSection()}
+          {showProjectGroup && renderProjectSection(true)}
+        </>
+      ) : (
+        <>
+          {showProjectGroup && renderProjectSection(false)}
+          {showUserGroup && renderUserSection()}
+        </>
+      )}
+
+      {/* Inline Skill Drawer */}
+      {inspectedSkill && (
+        <SkillDrawer
+          skill={inspectedSkill}
+          projectDir={selectedProjectPath}
+          projectName={selectedProject?.name ?? null}
+          homeDir={homeDir}
+          remoteMachines={remoteMachines}
+          isRemote={isRemote}
+          formatBytes={formatBytes}
+          onClose={() => setInspectedSkillKey(null)}
+          onProviderChange={handleProviderSelectionChange}
+          onGlobalToggle={handleGlobalToggle}
+          onSaved={() => {
+            setNotice(`Saved “${inspectedSkill.name}”.`);
+            void refresh({ preserveMessage: true, silent: true });
+          }}
+          onCopyToScope={handleCopyToScope}
+          onExportZip={handleExportZip}
+          onPushToRemote={handlePushToRemote}
+          onUpdateBundled={handleUpdateBundled}
+          onOpenInEditor={onOpenInEditor}
+          onReveal={handleReveal}
+          onDelete={handleDelete}
+        />
+      )}
+
+      {/* Create Skill Modal */}
+      <SkillCreateModal
+        open={createModalScope !== null}
+        defaultScope={createModalScope ?? defaultActionScope}
+        projectDir={selectedProjectPath}
+        projectName={selectedProject?.name ?? null}
+        onClose={() => setCreateModalScope(null)}
+        onCreated={(created) => {
+          setCreateModalScope(null);
+          setNotice(created?.id ? `Created skill “${created.id}”.` : 'Created skill.');
+          setError(null);
+          void refresh({ preserveMessage: true });
+        }}
+        onDraftWithAgent={onDraftSkillWithAgent}
+      />
+
+      {/* Import from URL Modal */}
+      <SkillImportUrlModal
+        open={importUrlModalScope !== null}
+        defaultScope={importUrlModalScope ?? defaultActionScope}
+        projectDir={selectedProjectPath}
+        projectName={selectedProject?.name ?? null}
+        onClose={() => setImportUrlModalScope(null)}
+        onImported={(summary) => {
+          setImportUrlModalScope(null);
+          setNotice(summary || 'Imported skill from URL.');
+          setError(null);
+          void refresh({ preserveMessage: true });
+        }}
+      />
+
+      {/* Conflict Diff Modal */}
+      {diffModal && (
+        <div
+          className="skills-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Compare skill versions"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setDiffModal(null);
+          }}
+        >
+          <div className="skills-modal skills-modal-wide">
+            <div className="skills-modal-header">
+              <div className="skills-modal-title-wrap">
+                <GitCompare size={15} />
+                <h3>Compare SKILL.md · {diffModal.title}</h3>
               </div>
-              {selectedProject && (
-                <div className="skills-toolbar-actions">
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={importingScope !== null}
-                    onClick={() => void handleImport('project')}
-                    title="Import a skill folder, SKILL.md, or .zip archive into this project"
-                  >
-                    <FolderPlus size={13} />
-                    {importingScope === 'project' ? 'Importing...' : 'Import to project'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn secondary small"
-                    onClick={() => void handleOpenFolder('project', selectedProject.path)}
-                    title="Open this project's .claude/skills folder"
-                  >
-                    <FolderOpen size={13} />
-                    Open folder
-                  </button>
+              <button
+                type="button"
+                className="settings-item-action"
+                aria-label="Close diff"
+                onClick={() => setDiffModal(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="skills-modal-body">
+              {diffModal.loading && <div className="skills-modal-status">Loading SKILL.md files…</div>}
+              {diffModal.error && <div className="skills-message error">{diffModal.error}</div>}
+              {!diffModal.loading && !diffModal.error && diffModal.data?.primary && diffModal.data?.other && sideBySideDiff && (
+                <div className="skills-diff-grid">
+                  <div className="skills-diff-pane">
+                    <div className="skills-diff-pane-head">
+                      <span className="provider-status-chip">{diffModal.data.primary.scope}</span>
+                      <span
+                        className="skills-path truncate"
+                        title={shortenHomePath(diffModal.data.primary.skillFile, homeDir)}
+                      >
+                        {shortenHomePath(diffModal.data.primary.skillFile, homeDir)}
+                      </span>
+                    </div>
+                    <pre className="skills-diff-pre">
+                      {sideBySideDiff.left.map((line, i) => (
+                        <div key={i} className={`skills-diff-line${line.changed ? ' changed' : ''}`}>
+                          <span className="skills-diff-ln">{i + 1}</span>
+                          <span className="skills-diff-text">{line.text || ' '}</span>
+                        </div>
+                      ))}
+                    </pre>
+                  </div>
+                  <div className="skills-diff-pane">
+                    <div className="skills-diff-pane-head">
+                      <span className="provider-status-chip">{diffModal.data.other.scope}</span>
+                      <span
+                        className="skills-path truncate"
+                        title={shortenHomePath(diffModal.data.other.skillFile, homeDir)}
+                      >
+                        {shortenHomePath(diffModal.data.other.skillFile, homeDir)}
+                      </span>
+                    </div>
+                    <pre className="skills-diff-pre">
+                      {sideBySideDiff.right.map((line, i) => (
+                        <div key={i} className={`skills-diff-line${line.changed ? ' changed' : ''}`}>
+                          <span className="skills-diff-ln">{i + 1}</span>
+                          <span className="skills-diff-text">{line.text || ' '}</span>
+                        </div>
+                      ))}
+                    </pre>
+                  </div>
                 </div>
               )}
             </div>
-
-            {projectSkillsReady && projectDirError && <div className="skills-message error">{projectDirError}</div>}
-
-            {!selectedProject && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">
-                    No project is currently open. Add a project in the sidebar to inspect or import project-scoped skills.
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {selectedProject && !projectSkillsReady && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">Reading project skills for {selectedProject.name}...</div>
-                </div>
-              </div>
-            )}
-
-            {selectedProject && projectSkillsReady && !loading && projectSkills.length === 0 && !projectDirError && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">
-                    No project skills in {selectedProject.name} yet. Import a skill to store it in{' '}
-                    <span className="skills-path">.claude/skills</span> and link it into{' '}
-                    <span className="skills-path">.agents/skills</span>.
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {selectedProject && projectSkillsReady && projectSkills.length > 0 && visibleProjectSkills.length === 0 && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">No project skill matches “{search.trim()}”.</div>
-                </div>
-              </div>
-            )}
-
-            {selectedProject && projectSkillsReady && visibleProjectSkills.length > 0 && (
-              <div className="skills-list">{visibleProjectSkills.map(renderSkillRow)}</div>
-            )}
           </div>
-        </>
+        </div>
       )}
-
-      {showUserGroup && (
-        <>
-          <div className="settings-group-label">User skills</div>
-          <div className="settings-group">
-            <div className="skills-toolbar skills-toolbar-compact">
-              <div className="skills-toolbar-main">
-                <div className="skills-toolbar-total skills-toolbar-subtitle">
-                  {loading && userSkills.length === 0
-                    ? 'Reading user skills...'
-                    : `${userSkills.length} user skill${userSkills.length === 1 ? '' : 's'} · ${userActiveCount} active`}
-                </div>
-                <div className="skills-toolbar-caption">
-                  Discovered from <span className="skills-path">{skillsPath}</span>,{' '}
-                  <span className="skills-path">~/.agents/skills</span>,{' '}
-                  <span className="skills-path">~/.gemini/config/skills</span>, and{' '}
-                  <span className="skills-path">~/.gemini/skills</span>. Imported skills are stored in{' '}
-                  <span className="skills-path">{skillsPath}</span> and linked for Antigravity and Codex.
-                </div>
-              </div>
-              <div className="skills-toolbar-actions">
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={importingScope !== null}
-                  onClick={() => void handleImport('user')}
-                  title="Import a skill folder, its SKILL.md, or a .zip archive into user skills"
-                >
-                  <FolderPlus size={13} />
-                  {importingScope === 'user' ? 'Importing...' : 'Import skill'}
-                </button>
-                <button
-                  type="button"
-                  className="btn secondary small"
-                  onClick={() => void handleOpenFolder('user')}
-                  title="Open your user skills folder"
-                >
-                  <FolderOpen size={13} />
-                  Open folder
-                </button>
-              </div>
-            </div>
-
-            {!loading && userSkills.length === 0 && !error && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">
-                    No user skills installed yet. Import a skill folder (or a .zip of one) to make it available across all
-                    projects.
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {userSkills.length > 0 && visibleUserSkills.length === 0 && (
-              <div className="setting-row">
-                <div className="setting-label">
-                  <div className="setting-label-desc">No user skill matches “{search.trim()}”.</div>
-                </div>
-              </div>
-            )}
-
-            {visibleUserSkills.length > 0 && (
-              <div className="skills-list">{visibleUserSkills.map(renderSkillRow)}</div>
-            )}
-          </div>
-        </>
-      )}
-    </>
+    </div>
   );
 });
 

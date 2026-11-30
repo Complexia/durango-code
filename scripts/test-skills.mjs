@@ -16,15 +16,25 @@ if (process.platform === 'win32') {
 const {
   agentsDisabledSkillsDirectory,
   agentsSkillsDirectory,
+  analyzeSkillDiagnostics,
   antigravityCliSkillsDirectory,
+  bundledSkillsSourceRoot,
+  collectSkillSources,
   deleteSkill,
   disabledSkillsDirectory,
+  enqueueSkillMutation,
+  estimateSkillPromptTokens,
+  extractArchive,
   geminiDisabledSkillsDirectory,
   geminiSkillsDirectory,
   geminiUserDisabledSkillsDirectory,
   geminiUserSkillsDirectory,
+  hashSkillTree,
   installBundledSkillsFrom,
   installSkillFrom,
+  isPathInside,
+  isRootRedirected,
+  isSafeSkillId,
   listSkills,
   locateSkillDirectory,
   managedSkillRoots,
@@ -32,10 +42,14 @@ const {
   openSkillsFolder,
   projectSkillRoots,
   replaceSymlinkInPlace,
+  resolveContainedSkillFile,
+  resolveScopeContext,
   revealSkill,
+  sanitizeSkillId,
   setSkillEnabled,
   skillPickerOptions,
   skillsDirectory,
+  updateBundledSkill,
 } = await import('../src/main/skills.js');
 const { app } = await import('electron');
 
@@ -1632,9 +1646,484 @@ try {
     const afterDisableList = await listSkills({ projectDir });
     const userRowAfter = afterDisableList.skills.find((s) => s.scope === 'user' && s.id === 'scope-shadow');
     assert.equal(userRowAfter.shadowedBy.length, 0, 'disabled project skill must no longer shadow user skill');
+
+    // 18. True independent per-provider enablement (Antigravity-only without Codex) — Project scope.
+    const projIsoClaude = path.join(projectDir, '.claude', 'skills', 'proj-iso');
+    const projIsoAgents = path.join(projectDir, '.agents', 'skills', 'proj-iso');
+    const projIsoGemini = path.join(projectDir, '.gemini', 'skills', 'proj-iso');
+    const projIsoClaudeDisabled = path.join(projectDir, '.claude', 'skills-disabled', 'proj-iso');
+    const projIsoAgentsDisabled = path.join(projectDir, '.agents', 'skills-disabled', 'proj-iso');
+    const projIsoGeminiDisabled = path.join(projectDir, '.gemini', 'skills-disabled', 'proj-iso');
+    await writeSkill(projIsoClaude, 'proj-iso', 'project isolation skill for provider testing');
+    await fs.mkdir(path.join(projectDir, '.agents', 'skills'), { recursive: true });
+    await fs.symlink(projIsoClaude, projIsoAgents);
+
+    // Global -> Antigravity only ({ claude: false, antigravity: true, codex: false }).
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-iso',
+        skillPath: projIsoClaude,
+        providers: { claude: false, antigravity: true, codex: false },
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    assert.equal(await lstatOrNull(projIsoClaude), null, 'project .claude/skills slot must be cleared');
+    assert.equal(await lstatOrNull(projIsoAgents), null, 'project .agents/skills slot must be parked to disable Codex');
+    assert.equal((await lstatOrNull(projIsoGemini))?.isDirectory(), true, 'canonical folder must promote to <project>/.gemini/skills');
+    assert.equal((await lstatOrNull(projIsoGemini))?.isSymbolicLink(), false);
+    assert.equal((await lstatOrNull(projIsoClaudeDisabled))?.isSymbolicLink(), true);
+    assert.equal((await lstatOrNull(projIsoAgentsDisabled))?.isSymbolicLink(), true);
+    assert.equal(await fs.realpath(projIsoClaudeDisabled), await fs.realpath(projIsoGemini));
+    assert.equal(await fs.realpath(projIsoAgentsDisabled), await fs.realpath(projIsoGemini));
+    for (const dir of [
+      path.join(projectDir, '.claude', 'skills'),
+      path.join(projectDir, '.claude', 'skills-disabled'),
+      path.join(projectDir, '.agents', 'skills'),
+      path.join(projectDir, '.agents', 'skills-disabled'),
+      path.join(projectDir, '.gemini', 'skills'),
+      path.join(projectDir, '.gemini', 'skills-disabled'),
+    ]) {
+      await assertNoDanglingSymlinksIn(dir);
+    }
+
+    let projIsoList = await listSkills({ projectDir });
+    let projIsoRow = projIsoList.skills.find((s) => s.scope === 'project' && s.id === 'proj-iso');
+    assert.ok(projIsoRow);
+    assert.equal(projIsoRow.providerStates.claude.enabled, false);
+    assert.equal(projIsoRow.providerStates.antigravity.enabled, true);
+    assert.equal(projIsoRow.providerStates.codex.enabled, false);
+
+    // Project Antigravity only -> Claude only.
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-iso',
+        skillPath: projIsoRow.path,
+        providers: { claude: true, antigravity: false, codex: false },
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    assert.equal((await lstatOrNull(projIsoClaude))?.isDirectory(), true);
+    assert.equal((await lstatOrNull(projIsoClaude))?.isSymbolicLink(), false);
+    assert.equal(await lstatOrNull(projIsoGemini), null);
+    assert.equal(await lstatOrNull(projIsoAgents), null);
+    assert.equal(await fs.realpath(projIsoGeminiDisabled), await fs.realpath(projIsoClaude));
+    assert.equal(await fs.realpath(projIsoAgentsDisabled), await fs.realpath(projIsoClaude));
+    projIsoList = await listSkills({ projectDir });
+    projIsoRow = projIsoList.skills.find((s) => s.scope === 'project' && s.id === 'proj-iso');
+    assert.equal(projIsoRow.providerStates.claude.enabled, true);
+    assert.equal(projIsoRow.providerStates.antigravity.enabled, false);
+    assert.equal(projIsoRow.providerStates.codex.enabled, false);
+
+    // Project Claude only -> All models -> Claude + Antigravity (without Codex).
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-iso',
+        skillPath: projIsoRow.path,
+        providers: { claude: true, antigravity: true, codex: true },
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    projIsoList = await listSkills({ projectDir });
+    projIsoRow = projIsoList.skills.find((s) => s.scope === 'project' && s.id === 'proj-iso');
+    assert.equal(projIsoRow.providerStates.claude.enabled, true);
+    assert.equal(projIsoRow.providerStates.antigravity.enabled, true);
+    assert.equal(projIsoRow.providerStates.codex.enabled, true);
+
+    assert.deepEqual(
+      await setSkillEnabled({
+        id: 'proj-iso',
+        skillPath: projIsoRow.path,
+        providers: { claude: true, antigravity: true, codex: false },
+        scope: 'project',
+        projectDir,
+      }),
+      { ok: true }
+    );
+    assert.equal(await lstatOrNull(projIsoAgents), null, 'Codex must be disabled by parking project .agents/skills');
+    assert.equal((await lstatOrNull(projIsoGemini))?.isSymbolicLink(), true, 'Antigravity stays active via project .gemini/skills');
+    projIsoList = await listSkills({ projectDir });
+    projIsoRow = projIsoList.skills.find((s) => s.scope === 'project' && s.id === 'proj-iso');
+    assert.equal(projIsoRow.providerStates.claude.enabled, true);
+    assert.equal(projIsoRow.providerStates.antigravity.enabled, true);
+    assert.equal(projIsoRow.providerStates.codex.enabled, false);
   } finally {
     await fs.rm(projectDir, { recursive: true, force: true });
   }
+
+  // 19. True independent per-provider enablement (Antigravity-only without Codex) — User scope.
+  const userIsoClaude = path.join(skillsDirectory(), 'user-iso');
+  const userIsoAgents = path.join(agentsSkillsDirectory(), 'user-iso');
+  const userIsoGemini = path.join(geminiUserSkillsDirectory(), 'user-iso');
+  const userIsoClaudeDisabled = path.join(disabledSkillsDirectory(), 'user-iso');
+  const userIsoAgentsDisabled = path.join(agentsDisabledSkillsDirectory(), 'user-iso');
+  const userIsoGeminiDisabled = path.join(geminiUserDisabledSkillsDirectory(), 'user-iso');
+  await writeSkill(userIsoClaude, 'user-iso', 'user isolation skill for provider transitions');
+  await fs.symlink(userIsoClaude, userIsoAgents);
+
+  // Global (claude + antigravity + codex) -> Antigravity only ({ claude: false, antigravity: true, codex: false }).
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'user-iso',
+      skillPath: userIsoClaude,
+      providers: { claude: false, antigravity: true, codex: false },
+    }),
+    { ok: true }
+  );
+  assert.equal(await lstatOrNull(userIsoClaude), null, '~/.claude/skills must be cleared');
+  assert.equal(await lstatOrNull(userIsoAgents), null, '~/.agents/skills must be parked so Codex is disabled');
+  assert.equal((await lstatOrNull(userIsoGemini))?.isDirectory(), true, 'canonical folder must promote to ~/.gemini/skills');
+  assert.equal((await lstatOrNull(userIsoGemini))?.isSymbolicLink(), false);
+  assert.equal((await lstatOrNull(userIsoClaudeDisabled))?.isSymbolicLink(), true);
+  assert.equal((await lstatOrNull(userIsoAgentsDisabled))?.isSymbolicLink(), true);
+  assert.equal(await fs.realpath(userIsoClaudeDisabled), await fs.realpath(userIsoGemini));
+  assert.equal(await fs.realpath(userIsoAgentsDisabled), await fs.realpath(userIsoGemini));
+  await assertNoDanglingSymlinksIn(skillsDirectory());
+  await assertNoDanglingSymlinksIn(disabledSkillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsSkillsDirectory());
+  await assertNoDanglingSymlinksIn(agentsDisabledSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiUserSkillsDirectory());
+  await assertNoDanglingSymlinksIn(geminiUserDisabledSkillsDirectory());
+
+  listed = await listSkills();
+  let userIsoRow = listed.skills.find((s) => s.scope === 'user' && s.id === 'user-iso');
+  assert.ok(userIsoRow);
+  assert.equal(userIsoRow.providerStates.claude.enabled, false);
+  assert.equal(userIsoRow.providerStates.antigravity.enabled, true);
+  assert.equal(userIsoRow.providerStates.codex.enabled, false);
+
+  // Idempotent re-apply of Antigravity only succeeds cleanly.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'user-iso',
+      skillPath: userIsoRow.path,
+      providers: { claude: false, antigravity: true, codex: false },
+    }),
+    { ok: true }
+  );
+
+  // Antigravity only -> Claude only ({ claude: true, antigravity: false, codex: false }).
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'user-iso',
+      skillPath: userIsoRow.path,
+      providers: { claude: true, antigravity: false, codex: false },
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(userIsoClaude))?.isDirectory(), true);
+  assert.equal((await lstatOrNull(userIsoClaude))?.isSymbolicLink(), false);
+  assert.equal(await lstatOrNull(userIsoAgents), null);
+  assert.equal(await lstatOrNull(userIsoGemini), null);
+  assert.equal(await fs.realpath(userIsoGeminiDisabled), await fs.realpath(userIsoClaude));
+  assert.equal(await fs.realpath(userIsoAgentsDisabled), await fs.realpath(userIsoClaude));
+  listed = await listSkills();
+  userIsoRow = listed.skills.find((s) => s.scope === 'user' && s.id === 'user-iso');
+  assert.equal(userIsoRow.providerStates.claude.enabled, true);
+  assert.equal(userIsoRow.providerStates.antigravity.enabled, false);
+  assert.equal(userIsoRow.providerStates.codex.enabled, false);
+
+  // Claude only -> All models ({ claude: true, antigravity: true, codex: true }).
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'user-iso',
+      skillPath: userIsoRow.path,
+      providers: { claude: true, antigravity: true, codex: true },
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(userIsoClaude))?.isDirectory(), true);
+  assert.equal((await lstatOrNull(userIsoAgents))?.isSymbolicLink(), true);
+  assert.equal(await fs.realpath(userIsoAgents), await fs.realpath(userIsoClaude));
+  listed = await listSkills();
+  userIsoRow = listed.skills.find((s) => s.scope === 'user' && s.id === 'user-iso');
+  assert.equal(userIsoRow.providerStates.claude.enabled, true);
+  assert.equal(userIsoRow.providerStates.antigravity.enabled, true);
+  assert.equal(userIsoRow.providerStates.codex.enabled, true);
+  assert.equal(userIsoRow.conflicts.length, 0);
+
+  // All models -> Claude + Antigravity ({ claude: true, antigravity: true, codex: false }).
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'user-iso',
+      skillPath: userIsoRow.path,
+      providers: { claude: true, antigravity: true, codex: false },
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(userIsoClaude))?.isDirectory(), true);
+  assert.equal(await lstatOrNull(userIsoAgents), null, '~/.agents/skills must be parked when Codex is OFF');
+  assert.equal((await lstatOrNull(userIsoGemini))?.isSymbolicLink(), true, '~/.gemini/skills must be active for Antigravity');
+  assert.equal(await fs.realpath(userIsoGemini), await fs.realpath(userIsoClaude));
+  listed = await listSkills();
+  userIsoRow = listed.skills.find((s) => s.scope === 'user' && s.id === 'user-iso');
+  assert.equal(userIsoRow.providerStates.claude.enabled, true);
+  assert.equal(userIsoRow.providerStates.antigravity.enabled, true);
+  assert.equal(userIsoRow.providerStates.codex.enabled, false);
+
+  // Direct Global (claude + agents, NO prior ~/.gemini/skills entry) -> Claude + Antigravity (codex: false).
+  const directCaClaude = path.join(skillsDirectory(), 'direct-ca');
+  const directCaAgents = path.join(agentsSkillsDirectory(), 'direct-ca');
+  const directCaGemini = path.join(geminiUserSkillsDirectory(), 'direct-ca');
+  await writeSkill(directCaClaude, 'direct-ca', 'direct claude + antigravity without codex');
+  await fs.symlink(directCaClaude, directCaAgents);
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'direct-ca',
+      skillPath: directCaClaude,
+      providers: { claude: true, antigravity: true, codex: false },
+    }),
+    { ok: true }
+  );
+  assert.equal(await lstatOrNull(directCaAgents), null);
+  assert.equal((await lstatOrNull(directCaGemini))?.isSymbolicLink(), true, 'must create ~/.gemini/skills symlink when .agents is parked');
+  assert.equal(await fs.realpath(directCaGemini), await fs.realpath(directCaClaude));
+  listed = await listSkills();
+  const directCaRow = listed.skills.find((s) => s.id === 'direct-ca');
+  assert.equal(directCaRow.providerStates.claude.enabled, true);
+  assert.equal(directCaRow.providerStates.antigravity.enabled, true);
+  assert.equal(directCaRow.providerStates.codex.enabled, false);
+
+  // Standalone ~/.gemini/skills canonical -> All models ({ claude: true, antigravity: true, codex: true }).
+  const gemToAllDir = path.join(geminiUserSkillsDirectory(), 'gem-to-all');
+  await writeSkill(gemToAllDir, 'gem-to-all', 'gemini canonical expanded to all models');
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'gem-to-all',
+      skillPath: gemToAllDir,
+      providers: { claude: true, antigravity: true, codex: true },
+    }),
+    { ok: true }
+  );
+  assert.equal((await lstatOrNull(path.join(skillsDirectory(), 'gem-to-all')))?.isSymbolicLink(), true);
+  assert.equal((await lstatOrNull(path.join(agentsSkillsDirectory(), 'gem-to-all')))?.isSymbolicLink(), true);
+  listed = await listSkills();
+  const gemToAllRow = listed.skills.find((s) => s.id === 'gem-to-all');
+  assert.equal(gemToAllRow.providerStates.claude.enabled, true);
+  assert.equal(gemToAllRow.providerStates.antigravity.enabled, true);
+  assert.equal(gemToAllRow.providerStates.codex.enabled, true);
+
+  // Explicit { antigravity: false, codex: true } continues to fail with error.
+  const badCodexOnly = await setSkillEnabled({
+    id: 'gem-to-all',
+    skillPath: gemToAllRow.path,
+    providers: { claude: false, antigravity: false, codex: true },
+  });
+  assert.equal(badCodexOnly.ok, false);
+
+  // 20. Bundled skills content hashing, auto-update, user-edit protection, and updateBundledSkill.
+  const bundledVRoot = path.join(testHome, 'bundled-v2-test');
+  const bundleAutoSrc = path.join(bundledVRoot, 'bundle-auto');
+  const bundleEditedSrc = path.join(bundledVRoot, 'bundle-edited');
+  const bundlePromotedSrc = path.join(bundledVRoot, 'bundle-promoted');
+  await writeSkill(bundleAutoSrc, 'bundle-auto', 'bundled auto update version one description');
+  await writeSkill(bundleEditedSrc, 'bundle-edited', 'bundled edited version one description');
+  await writeSkill(bundlePromotedSrc, 'bundle-promoted', 'bundled promoted version one description');
+
+  // Verify hashSkillTree is deterministic and ignores .DS_Store / dot-temp files.
+  const h1 = await hashSkillTree(bundleAutoSrc);
+  assert.ok(typeof h1 === 'string' && h1.length === 64, 'hashSkillTree should return a SHA-256 hex digest');
+  await fs.writeFile(path.join(bundleAutoSrc, '.DS_Store'), 'junk');
+  await fs.writeFile(path.join(bundleAutoSrc, '.scratch.tmp'), 'temp');
+  assert.equal(await hashSkillTree(bundleAutoSrc), h1, 'hashSkillTree must ignore .DS_Store and dot-temp files');
+  await fs.unlink(path.join(bundleAutoSrc, '.DS_Store'));
+  await fs.unlink(path.join(bundleAutoSrc, '.scratch.tmp'));
+
+  const freshBundleInstall = await installBundledSkillsFrom(bundledVRoot);
+  assert.deepEqual(freshBundleInstall.installed.sort(), ['bundle-auto', 'bundle-edited', 'bundle-promoted']);
+
+  // Check listSkills annotates bundled skills with isBundled: true, bundledUpdateAvailable: false.
+  let bundleList = await listSkills({ bundledSourceRoot: bundledVRoot });
+  assert.equal(bundleList.homeDir, os.homedir(), 'listSkills must include homeDir');
+  for (const bid of ['bundle-auto', 'bundle-edited', 'bundle-promoted']) {
+    const row = bundleList.skills.find((s) => s.id === bid);
+    assert.ok(row, `${bid} should appear in listSkills`);
+    assert.equal(row.isBundled, true);
+    assert.equal(row.bundledUpdateAvailable, false);
+  }
+
+  // Promote bundle-promoted to Antigravity-only (~/.gemini/skills) and locally edit bundle-edited.
+  assert.deepEqual(
+    await setSkillEnabled({
+      id: 'bundle-promoted',
+      skillPath: path.join(skillsDirectory(), 'bundle-promoted'),
+      providers: { claude: false, antigravity: true, codex: false },
+    }),
+    { ok: true }
+  );
+  await writeSkill(
+    path.join(skillsDirectory(), 'bundle-edited'),
+    'bundle-edited',
+    'user customized local edits that must not be clobbered'
+  );
+
+  // Disable bundle-auto so we also verify auto-update preserves disabled state & symlinks!
+  assert.deepEqual(await setSkillEnabled({ id: 'bundle-auto', enabled: false }), { ok: true });
+
+  // Ship v2 of all three bundled skills in bundledVRoot.
+  await writeSkill(bundleAutoSrc, 'bundle-auto', 'bundled auto update version TWO description');
+  await writeSkill(bundleEditedSrc, 'bundle-edited', 'bundled edited version TWO description');
+  await writeSkill(bundlePromotedSrc, 'bundle-promoted', 'bundled promoted version TWO description');
+
+  const autoUpdateResult = await installBundledSkillsFrom(bundledVRoot);
+  assert.deepEqual(
+    (autoUpdateResult.updated || []).sort(),
+    ['bundle-auto', 'bundle-promoted'],
+    'unmodified bundled skills (disabled or promoted) must auto-update'
+  );
+  assert.equal(
+    autoUpdateResult.skipped.includes('bundle-edited'),
+    true,
+    'user-modified bundled skill must NOT be clobbered by auto-update'
+  );
+  // bundle-auto stayed disabled and got v2 content!
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'bundle-auto')), null, 'disabled bundle-auto must stay disabled');
+  assert.match(
+    await fs.readFile(path.join(disabledSkillsDirectory(), 'bundle-auto', 'SKILL.md'), 'utf-8'),
+    /version TWO/
+  );
+  assert.equal(
+    await fs.realpath(path.join(agentsDisabledSkillsDirectory(), 'bundle-auto')),
+    await fs.realpath(path.join(disabledSkillsDirectory(), 'bundle-auto'))
+  );
+  // bundle-promoted stayed in ~/.gemini/skills (Antigravity-only) and got v2 content!
+  assert.match(
+    await fs.readFile(path.join(geminiUserSkillsDirectory(), 'bundle-promoted', 'SKILL.md'), 'utf-8'),
+    /version TWO/
+  );
+  assert.equal(await lstatOrNull(path.join(agentsSkillsDirectory(), 'bundle-promoted')), null);
+  // bundle-edited preserved user edits!
+  assert.match(
+    await fs.readFile(path.join(skillsDirectory(), 'bundle-edited', 'SKILL.md'), 'utf-8'),
+    /user customized local edits/
+  );
+
+  // listSkills should now report bundledUpdateAvailable: true ONLY for bundle-edited!
+  bundleList = await listSkills({ bundledSourceRoot: bundledVRoot });
+  assert.equal(bundleList.skills.find((s) => s.id === 'bundle-auto')?.bundledUpdateAvailable, false);
+  assert.equal(bundleList.skills.find((s) => s.id === 'bundle-promoted')?.bundledUpdateAvailable, false);
+  const editedRow = bundleList.skills.find((s) => s.id === 'bundle-edited');
+  assert.equal(editedRow?.isBundled, true);
+  assert.equal(editedRow?.bundledUpdateAvailable, true);
+
+  // Explicit one-click updateBundledSkill resets bundle-edited to v2!
+  const resetResult = await updateBundledSkill({ id: 'bundle-edited', sourceRoot: bundledVRoot });
+  assert.deepEqual(resetResult, { ok: true, id: 'bundle-edited' });
+  assert.match(
+    await fs.readFile(path.join(skillsDirectory(), 'bundle-edited', 'SKILL.md'), 'utf-8'),
+    /version TWO/
+  );
+  bundleList = await listSkills({ bundledSourceRoot: bundledVRoot });
+  assert.equal(bundleList.skills.find((s) => s.id === 'bundle-edited')?.bundledUpdateAvailable, false);
+
+  // Deleting a bundled skill prevents auto-reinstall, while explicit updateBundledSkill restores it fresh.
+  await deleteSkill({
+    id: 'bundle-edited',
+    skillPath: path.join(skillsDirectory(), 'bundle-edited'),
+    enabled: true,
+    confirm: false,
+  });
+  const afterDeleteBundled = await installBundledSkillsFrom(bundledVRoot);
+  assert.equal(afterDeleteBundled.installed.includes('bundle-edited'), false);
+  assert.equal(await lstatOrNull(path.join(skillsDirectory(), 'bundle-edited')), null);
+
+  const restoredBundled = await updateBundledSkill({ id: 'bundle-edited', sourceRoot: bundledVRoot });
+  assert.deepEqual(restoredBundled, { ok: true, id: 'bundle-edited' });
+  assert.match(
+    await fs.readFile(path.join(skillsDirectory(), 'bundle-edited', 'SKILL.md'), 'utf-8'),
+    /version TWO/
+  );
+
+  // 21. Diagnostics, promptTokens, usageMap, and exported helper verification.
+  const diagMissingDir = path.join(skillsDirectory(), 'diag-missing');
+  await fs.mkdir(diagMissingDir, { recursive: true });
+  await fs.writeFile(path.join(diagMissingDir, 'SKILL.md'), '# No frontmatter at all\nJust plain markdown.\n');
+
+  const diagShortDir = path.join(skillsDirectory(), 'diag-short');
+  await writeSkill(diagShortDir, 'diag-short', 'Too short');
+
+  const diagLongDir = path.join(skillsDirectory(), 'diag-long');
+  await writeSkill(diagLongDir, 'diag-long', 'x'.repeat(520));
+
+  const diagLargeDir = path.join(skillsDirectory(), 'diag-large');
+  await fs.mkdir(diagLargeDir, { recursive: true });
+  await fs.writeFile(
+    path.join(diagLargeDir, 'SKILL.md'),
+    `---\nname: diag-large\ndescription: A normal length description for a large skill file.\n---\n${'a'.repeat(34000)}\n`
+  );
+
+  const diagDanglingDisabled = path.join(disabledSkillsDirectory(), 'diag-dangling');
+  await writeSkill(diagDanglingDisabled, 'diag-dangling', 'A well-formed description for dangling check.');
+  const diagDanglingLink = path.join(geminiSkillsDirectory(), 'diag-dangling');
+  await fs.symlink(path.join(skillsDirectory(), 'diag-dangling'), diagDanglingLink);
+
+  const diagList = await listSkills({
+    bundledSourceRoot: bundledVRoot,
+    usageMap: {
+      'diag-short': { count: 7, lastUsedAt: '2026-11-30T12:00:00.000Z' },
+    },
+  });
+  assert.equal(diagList.ok, true);
+  assert.equal(diagList.homeDir, os.homedir());
+
+  const missingRow = diagList.skills.find((s) => s.id === 'diag-missing');
+  assert.ok(missingRow);
+  assert.equal(missingRow.promptTokens, estimateSkillPromptTokens('diag-missing', ''));
+  assert.ok(missingRow.diagnostics.some((d) => d.code === 'missing-frontmatter' && d.level === 'warning'));
+  assert.ok(missingRow.diagnostics.some((d) => d.code === 'missing-description' && d.level === 'warning'));
+
+  const shortRow = diagList.skills.find((s) => s.id === 'diag-short');
+  assert.ok(shortRow);
+  assert.equal(shortRow.promptTokens, estimateSkillPromptTokens('diag-short', 'Too short'));
+  assert.ok(shortRow.diagnostics.some((d) => d.code === 'short-description' && d.level === 'info'));
+  assert.equal(shortRow.usageCount, 7);
+  assert.equal(shortRow.lastUsedAt, '2026-11-30T12:00:00.000Z');
+
+  const longRow = diagList.skills.find((s) => s.id === 'diag-long');
+  assert.ok(longRow);
+  assert.ok(longRow.diagnostics.some((d) => d.code === 'long-description' && d.level === 'warning'));
+
+  const largeRow = diagList.skills.find((s) => s.id === 'diag-large');
+  assert.ok(largeRow);
+  assert.ok(largeRow.diagnostics.some((d) => d.code === 'large-skill-file' && d.level === 'warning'));
+
+  const danglingRow = diagList.skills.find((s) => s.id === 'diag-dangling');
+  assert.ok(danglingRow);
+  assert.ok(danglingRow.diagnostics.some((d) => d.code === 'dangling-symlink' && d.level === 'warning'));
+
+  // Direct unit check on analyzeSkillDiagnostics & estimateSkillPromptTokens & required exports.
+  assert.equal(estimateSkillPromptTokens('abc', '12345'), Math.ceil((3 + 5 + 24) / 4));
+  assert.deepEqual(
+    analyzeSkillDiagnostics('---\nname: ok\ndescription: A clear trigger description for this skill.\n---\nBody', {
+      name: 'ok',
+      description: 'A clear trigger description for this skill.',
+    }, 100, false),
+    []
+  );
+  for (const fn of [
+    enqueueSkillMutation,
+    resolveScopeContext,
+    isSafeSkillId,
+    sanitizeSkillId,
+    extractArchive,
+    collectSkillSources,
+    bundledSkillsSourceRoot,
+    updateBundledSkill,
+    hashSkillTree,
+    analyzeSkillDiagnostics,
+    estimateSkillPromptTokens,
+    resolveContainedSkillFile,
+    isPathInside,
+    isRootRedirected,
+  ]) {
+    assert.equal(typeof fn, 'function');
+  }
+  assert.equal(typeof bundledSkillsSourceRoot(), 'string');
 
   console.log('Skill management regression checks passed.');
 } finally {

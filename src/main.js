@@ -60,7 +60,8 @@ import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates,
 import { activeAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForPendingAgentShutdowns } from './main/run-registry.js';
 import { runShellCommand, spawnInShell, startShellPathSync } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
-import { deleteSkill, ensureBundledSkills, importSkills, listSkills, openSkillsFolder, revealSkill, setSkillEnabled } from './main/skills.js';
+import { ensureBundledSkills } from './main/skills.js';
+import { flushSkillUsage } from './main/skills-usage.js';
 import { listMcps, setMcpEnabled } from './main/mcps.js';
 import { addOrionMcp, cancelOrionMcpSignIn, listOrionMcps, reconnectOrionMcp, removeOrionMcp, reservedNicknames, resolveOrionMcpServerConnection, updateOrionMcp } from './main/orion-mcps.js';
 import { createAccountConnectors } from './main/account-connectors.js';
@@ -81,7 +82,7 @@ import { setBrowserManager } from './main/browser-tools.js';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
-import { configureRemoteControl, fetchRemoteThread, forwardAgentEventToRemote, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
+import { configureRemoteControl, fetchRemoteThread, forwardAgentEventToRemote, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
@@ -95,6 +96,7 @@ import { registerCloudIpc } from './main/ipc/cloud-ipc.js';
 import { registerDurangoIpc } from './main/ipc/durango-ipc.js';
 import { registerFsIpc } from './main/ipc/fs-ipc.js';
 import { registerRemoteIpc } from './main/ipc/remote-ipc.js';
+import { registerSkillsIpc } from './main/ipc/skills-ipc.js';
 import { registerWorkspacesIpc } from './main/ipc/workspaces-ipc.js';
 
 let hasCreatedWindow = false;
@@ -1369,8 +1371,8 @@ app.whenReady().then(async () => {
   bundledSkillsReady = deferredInitStarted.then(() =>
     ensureBundledSkills()
       .then((result) => {
-        if (result?.installed?.length || result?.mirrored) {
-          return refreshAntigravityAfterSkillChange();
+        if (result?.installed?.length || result?.updated?.length || result?.mirrored) {
+          return notifySkillChange();
         }
         return undefined;
       })
@@ -1418,6 +1420,9 @@ app.whenReady().then(async () => {
       threadGitState: (threadId) => remoteThreadGitState(threadId),
       listAgentQuestions: (threadId) => listAgentQuestions(threadId),
       hasPendingQuestions: (threadId) => listAgentQuestions(threadId).length > 0,
+      listSkillsForRemote: (input) => listSkillsForRemote(input),
+      setSkillEnabledForRemote: (input) => setSkillEnabledForRemote(input),
+      installSkillBundleForRemote: (input) => installSkillBundleForRemote(input),
       getAppVersion: () => app.getVersion(),
     }).catch((error) => console.error('Could not start remote control', error));
   });
@@ -1820,9 +1825,13 @@ const appShutdownError = () =>
     ? 'Durango Code is restarting to install an update.'
     : 'Durango Code is shutting down.';
 
+let stopSkillsWatcherRef = () => {};
+
 app.on('before-quit', () => {
   disposeAntigravityLogin();
   stopDurangoWorkspaceWatch();
+  stopSkillsWatcherRef();
+  void flushSkillUsage();
 });
 
 app.on('will-quit', (event) => {
@@ -2218,6 +2227,7 @@ const {
 
 const {
   listAgentQuestions,
+  refreshAllProvidersAfterSkillChange,
   refreshAntigravityAfterSkillChange,
   runOneShotForModelId,
 } = registerAgentTurnIpc({
@@ -2229,12 +2239,15 @@ const {
   completedCodexQuestions,
   disposeCodexGoalOpsForThread,
   disposeTitleGenerationsForThread,
-  getCodexBrowserIntegrationStatus,
+  getCodexBrowserIntegrationStatus: (...args) => getCodexBrowserIntegrationStatus(...args),
   getRemoteAntigravityHealthCollector: () => remoteAntigravityHealthCollector,
   titleGenerationsByThread,
   disposeTerminalSessionAndWait,
   invalidateTerminalSession,
 });
+
+const notifySkillChange = (projectDir) =>
+  (refreshAllProvidersAfterSkillChange ?? refreshAntigravityAfterSkillChange)(projectDir);
 
 const {
   installBundledCli,
@@ -3291,87 +3304,20 @@ const resolveRegisteredSkillProjectDir = async (projectDir, allowedProjectDirs) 
   return undefined;
 };
 
-ipcMain.handle('skills:list', async (_event, input) => {
-  await bundledSkillsReady;
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  return listSkills({ projectDir: input?.projectDir, allowedProjectDirs });
+const {
+  listSkillsForRemote,
+  setSkillEnabledForRemote,
+  installSkillBundleForRemote,
+  stopSkillsWatcher,
+} = registerSkillsIpc({
+  getBundledSkillsReady: () => bundledSkillsReady,
+  registeredSkillProjectDirs,
+  resolveRegisteredSkillProjectDir,
+  onSkillsMutated: notifySkillChange,
+  sendToAllWindows,
+  pushSkillToRemote,
 });
-
-ipcMain.handle('skills:import', async (event, input) => {
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  const result = await importSkills({
-    window: BrowserWindow.fromWebContents(event.sender),
-    paths: input?.paths,
-    scope: input?.scope,
-    projectDir: input?.projectDir,
-    allowedProjectDirs,
-  });
-  const mutated =
-    !result?.cancelled &&
-    Array.isArray(result?.results) &&
-    result.results.some((entry) => entry.status === 'imported' || entry.status === 'replaced');
-  if (mutated) {
-    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
-    void refreshAntigravityAfterSkillChange(validatedDir);
-  }
-  return result;
-});
-
-ipcMain.handle('skills:setEnabled', async (_event, input) => {
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  const result = await setSkillEnabled({
-    id: input?.id,
-    skillPath: input?.path,
-    enabled: input?.enabled,
-    provider: input?.provider,
-    providers: input?.providers,
-    scope: input?.scope,
-    projectDir: input?.projectDir,
-    allowedProjectDirs,
-    knownProjectDirs: allowedProjectDirs,
-  });
-  if (result?.ok) {
-    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
-    void refreshAntigravityAfterSkillChange(validatedDir);
-  }
-  return result;
-});
-
-ipcMain.handle('skills:delete', async (event, input) => {
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  const result = await deleteSkill({
-    window: BrowserWindow.fromWebContents(event.sender),
-    id: input?.id,
-    skillPath: input?.path,
-    enabled: input?.enabled,
-    confirm: input?.confirm !== false,
-    scope: input?.scope,
-    projectDir: input?.projectDir,
-    allowedProjectDirs,
-  });
-  if (result?.ok && !result?.cancelled) {
-    const validatedDir = await resolveRegisteredSkillProjectDir(input?.projectDir, allowedProjectDirs);
-    void refreshAntigravityAfterSkillChange(validatedDir);
-  }
-  return result;
-});
-
-ipcMain.handle('skills:reveal', async (_event, input) => {
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  return revealSkill({
-    id: input?.id,
-    skillPath: input?.path,
-    enabled: input?.enabled,
-    scope: input?.scope,
-    projectDir: input?.projectDir,
-    allowedProjectDirs,
-  });
-});
-
-ipcMain.handle('skills:openFolder', async (_event, input) => {
-  const allowedProjectDirs = await registeredSkillProjectDirs();
-  return openSkillsFolder({ scope: input?.scope, projectDir: input?.projectDir, allowedProjectDirs });
-});
+stopSkillsWatcherRef = stopSkillsWatcher;
 
 // --- MCP servers (Settings → Skills & MCPs) ----------------------------------
 

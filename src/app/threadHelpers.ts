@@ -137,7 +137,7 @@ export type ThreadTurnStartResult =
 
 // Which group of the composer's overflow menu is expanded, when the controls
 // row is too narrow to show them as separate chips. One at a time.
-export type ComposerMenuSection = 'agent' | 'access' | 'tasks' | null;
+export type ComposerMenuSection = 'agent' | 'access' | 'tasks' | 'skills' | null;
 
 // Width the composer controls need before they start colliding, estimated from
 // the labels they will render rather than measured: the collapsed row can't

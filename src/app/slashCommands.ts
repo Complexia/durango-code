@@ -7,8 +7,8 @@ import type { SlashCommandInfo } from '../types';
 
 export type SlashCommandCandidate = {
   command: SlashCommandInfo;
-  /** orion: handled by Orion itself; claude/antigravity: expanded CLI-side as prompt text. */
-  source: 'orion' | 'claude' | 'antigravity';
+  /** orion: handled by Orion itself; claude/antigravity/codex: expanded CLI-side as prompt text. */
+  source: 'orion' | 'claude' | 'antigravity' | 'codex';
 };
 
 type OrionSlashCommand = SlashCommandInfo & {
@@ -288,6 +288,13 @@ export const buildSlashCommandCandidates = (
       .sort(byName)
       .map((command) => ({ command, source: 'antigravity' as const }));
     return [...orion, ...antigravity];
+  }
+  if (context.providerId === 'codex') {
+    const codex = mergeCommandLists(liveCommands ?? [])
+      .filter((command) => !orionNames.has(command.name))
+      .sort(byName)
+      .map((command) => ({ command, source: 'codex' as const }));
+    return [...orion, ...codex];
   }
   if (!context.claudeBacked) return orion;
   // mergeCommandLists dedupes by name — lists from older caches may predate

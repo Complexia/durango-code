@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { approvalExplainPrompt, approvalExplainTruncated, parseApprovalExplanation } from '../approval-explainer.js';
 import { withClaudeEnv } from '../claude-env.js';
-import { claudeSdkSessions, discardClaudeBackgroundShellTasks, disposeClaudeSdkSession, disposeClaudeSdkSessionAndWait, interruptClaudeSdkRun, listClaudeSlashCommands, notifyClaudeSession, runClaudeSdkTurn, steerClaudeSdkRun } from '../claude-driver.js';
+import { claudeSdkSessions, discardClaudeBackgroundShellTasks, disposeClaudeSdkSession, disposeClaudeSdkSessionAndWait, interruptClaudeSdkRun, listClaudeSlashCommands, notifyClaudeSession, refreshClaudeAfterSkillChange, runClaudeSdkTurn, steerClaudeSdkRun } from '../claude-driver.js';
 import { unwatchUserActions, watchUserAction } from '../user-actions.js';
 import { answerSecretRequest, listPendingSecretRequests, redactSecrets } from '../secret-requests.js';
 import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContextArgs } from '../codex-config.js';
@@ -30,6 +30,8 @@ import { antigravitySessionManager } from '../antigravity-session-manager.js';
 import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-helpers.js';
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations } from '../antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from '../antigravity-skills.js';
+import { listSkills } from '../skills.js';
+import { extractSkillNameFromActivity, normalizeSkillUsageKey, recordSkillUsage } from '../skills-usage.js';
 import { createReasoningStream } from '../reasoning-stream.js';
 import { createKimiAcpDriver, handleKimiSubagentLine, kimiPlanModeOneShot, kimiStatsFromSessionDisk, watchKimiSubagentSpawns } from '../kimi-driver.js';
 import { sanitizeInitialActivities } from '../../subagent-reports.js';
@@ -54,6 +56,53 @@ import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteContro
 import { readThreadForAgent } from '../thread-reader.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from '../subagent-trackers.js';
 import { createGrokAcpDriver, grokStatsFromPromptMeta, grokSubagentUpdatesFile, handleGrokSubagentLine } from '../grok-driver.js';
+
+const BUILTIN_SLASH_COMMAND_NAMES = new Set([
+  'goal',
+  'review',
+  'btw',
+  'clear',
+  'model',
+  'compact',
+  'plan',
+  'help',
+  'status',
+  'logout',
+]);
+
+const discoverCodexSlashCommands = async (projectPath) => {
+  try {
+    const trimmedProject =
+      typeof projectPath === 'string' && projectPath.trim() ? projectPath.trim() : undefined;
+    const result = await listSkills({ projectDir: trimmedProject });
+    if (!result?.ok) return [];
+    // Project scope wins over user scope, matching Codex's `.agents/skills` precedence.
+    const ordered = [
+      ...(Array.isArray(result.projectSkills) ? result.projectSkills : []),
+      ...(Array.isArray(result.userSkills) ? result.userSkills : []),
+    ];
+    const seen = new Set();
+    const commands = [];
+    for (const skill of ordered) {
+      if (!skill || skill.readOnly || !skill.providerStates?.codex?.enabled) continue;
+      const rawName = String(skill.name || skill.id || '')
+        .replace(/^\/+/, '')
+        .trim();
+      if (!rawName) continue;
+      const normalized = rawName.toLowerCase();
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      commands.push({
+        name: rawName,
+        description: typeof skill.description === 'string' ? skill.description.trim() : '',
+        argumentHint: '',
+      });
+    }
+    return commands.sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+};
 
 export function registerAgentTurnIpc({
   accountConnectors,
@@ -94,9 +143,11 @@ export function registerAgentTurnIpc({
 
   const antigravityLiveSlashCommandsByProject = new Map(); // projectPath -> SlashCommandInfo[]
   const antigravityKnownSlashCommandProjects = new Set(); // projectPaths queried or pushed for Antigravity
+  const codexKnownSlashCommandProjects = new Set(); // projectPaths queried for Codex
   // Monotonic counter incremented on every skill mutation so retiring `agy acp`
   // turns or overlapping discovery promises cannot overwrite newer slash commands.
   let antigravitySkillsGeneration = 0;
+  let codexSkillsGeneration = 0;
   const ANTIGRAVITY_FALLBACK_SLASH_COMMANDS = [
     { name: 'compact', description: 'Compact conversation history to free context window', argumentHint: '' },
     { name: 'goal', description: 'Run a long-horizon goal autonomously', argumentHint: '<objective>' },
@@ -140,6 +191,42 @@ export function registerAgentTurnIpc({
     );
   };
 
+  const refreshCodexAfterSkillChange = async (extraProjectPath) => {
+    const generation = ++codexSkillsGeneration;
+    const projectPaths = new Set([...codexKnownSlashCommandProjects, '']);
+    if (typeof extraProjectPath === 'string' && extraProjectPath.trim()) {
+      projectPaths.add(extraProjectPath.trim());
+    }
+
+    const windows = BrowserWindow.getAllWindows().filter(
+      (win) => !win.isDestroyed() && !win.webContents.isDestroyed()
+    );
+    if (windows.length === 0) return;
+
+    await Promise.all(
+      [...projectPaths].map(async (projectPath) => {
+        const commands = await discoverCodexSlashCommands(projectPath || null);
+        if (generation !== codexSkillsGeneration) return;
+        for (const win of windows) {
+          if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+          win.webContents.send('agent:slashCommands', {
+            projectPath,
+            providerId: 'codex',
+            commands,
+          });
+        }
+      })
+    );
+  };
+
+  const refreshAllProvidersAfterSkillChange = async (extraProjectPath) => {
+    await Promise.allSettled([
+      refreshAntigravityAfterSkillChange(extraProjectPath),
+      refreshClaudeAfterSkillChange(extraProjectPath),
+      refreshCodexAfterSkillChange(extraProjectPath),
+    ]);
+  };
+
   ipcMain.handle('agent:listSlashCommands', async (event, input) => {
     const projectPath = typeof input?.projectPath === 'string' ? input.projectPath : null;
     if (input?.providerId === 'antigravity') {
@@ -158,6 +245,15 @@ export function registerAgentTurnIpc({
         ok: true,
         commands,
         source: live.length > 0 ? 'live' : 'cache',
+      };
+    }
+    if (input?.providerId === 'codex') {
+      if (projectPath) codexKnownSlashCommandProjects.add(projectPath);
+      const commands = await discoverCodexSlashCommands(projectPath);
+      return {
+        ok: true,
+        commands,
+        source: 'live',
       };
     }
     return listClaudeSlashCommands({
@@ -927,6 +1023,31 @@ export function registerAgentTurnIpc({
         }
       };
       const seenActivityKeys = new Set();
+      const recordedSkillActivityKeys = new Set();
+      const activitySkillsThisTurn = new Set();
+      const promptSkillRecorded = new Set();
+
+      // Detect explicit `/<skill>` prompts for Antigravity/Codex without slowing
+      // turn startup (Claude records skill invocations via its `Skill` tool call).
+      if (model.providerId === 'antigravity' || model.providerId === 'codex') {
+        const slashPromptMatch =
+          typeof input.prompt === 'string' ? input.prompt.trim().match(/^\/([a-zA-Z0-9_-]+)(?:\s|$)/) : null;
+        const candidateSlashName = slashPromptMatch ? normalizeSkillUsageKey(slashPromptMatch[1]) : '';
+        if (candidateSlashName && !BUILTIN_SLASH_COMMAND_NAMES.has(candidateSlashName)) {
+          void (async () => {
+            const discovered =
+              model.providerId === 'codex'
+                ? await discoverCodexSlashCommands(input.projectPath)
+                : await discoverAntigravitySkills({ cwd: input.projectPath }).catch(() => []);
+            const matched = discovered.find(
+              (entry) => normalizeSkillUsageKey(entry?.name) === candidateSlashName
+            );
+            if (!matched || activitySkillsThisTurn.has(candidateSlashName)) return;
+            promptSkillRecorded.add(candidateSlashName);
+            recordSkillUsage(matched.name, model.providerId);
+          })().catch(() => {});
+        }
+      }
       let sessionIdReported = false;
       let finalized = false;
       let exitFallbackTimer = null;
@@ -1115,6 +1236,21 @@ export function registerAgentTurnIpc({
           activity.type !== 'thought' &&
           activity.type !== 'plan' &&
           (!activity.key || !seenActivityKeys.has(activity.key));
+        const shouldCheckSkillUsage =
+          activity.type !== 'thought' &&
+          activity.type !== 'plan' &&
+          activity.type !== 'result' &&
+          (activity.key ? !recordedSkillActivityKeys.has(activity.key) : isNewStep);
+        if (shouldCheckSkillUsage) {
+          const skillName = extractSkillNameFromActivity(rawActivity);
+          if (skillName) {
+            if (activity.key) recordedSkillActivityKeys.add(activity.key);
+            activitySkillsThisTurn.add(skillName);
+            if (!promptSkillRecorded.delete(skillName)) {
+              recordSkillUsage(skillName, model.providerId);
+            }
+          }
+        }
         if (activity.key) seenActivityKeys.add(activity.key);
         if (isNewStep) reasoningStream.finishStep();
         emitAgentEvent(event.sender, {
@@ -2521,6 +2657,7 @@ export function registerAgentTurnIpc({
   return {
     listAgentQuestions,
     refreshAntigravityAfterSkillChange,
+    refreshAllProvidersAfterSkillChange,
     runOneShotForModelId,
   };
 }

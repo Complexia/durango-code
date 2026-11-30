@@ -1590,3 +1590,142 @@ export const fetchRemoteModels = async ({ machineId } = {}) => {
     return clientErrorResult(error);
   }
 };
+
+const SKILL_PUSH_TIMEOUT_MS = 30_000;
+
+/** A paired host's installed skills (its `skillsList` request). */
+export const listRemoteSkills = async (machineId, options) => {
+  const singleArg = machineId && typeof machineId === 'object' && options === undefined;
+  const opts = singleArg ? machineId : (options ?? {});
+  const targetMachineId = String(singleArg ? (machineId.machineId ?? '') : (machineId ?? ''));
+  const projectDir =
+    typeof opts?.projectDir === 'string' && opts.projectDir.trim() ? opts.projectDir.trim() : null;
+  try {
+    const response = await clientRequest(targetMachineId, {
+      t: 'skillsList',
+      ...(projectDir ? { projectDir } : {}),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(response, 'manage skills remotely') ??
+          response.error ??
+          'Could not list skills on that machine.',
+      };
+    }
+    const { t: _t, reqId: _reqId, ...rest } = response;
+    return {
+      ...rest,
+      ok: true,
+      skills: Array.isArray(response.skills) ? response.skills : [],
+      userSkills: Array.isArray(response.userSkills) ? response.userSkills : [],
+      projectSkills: Array.isArray(response.projectSkills) ? response.projectSkills : [],
+    };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/** Enable or disable a skill on a paired host (its `skillsSetEnabled` request). */
+export const setRemoteSkillEnabled = async (machineId, input) => {
+  const singleArg = machineId && typeof machineId === 'object' && input === undefined;
+  const opts = singleArg ? machineId : (input ?? {});
+  const targetMachineId = String(singleArg ? (machineId.machineId ?? '') : (machineId ?? ''));
+  const id = typeof opts?.id === 'string' ? opts.id.trim() : '';
+  if (!id) return { ok: false, error: 'Invalid skill id.' };
+  if (typeof opts?.enabled !== 'boolean') return { ok: false, error: 'Invalid enabled state.' };
+  const skillPath =
+    typeof opts?.path === 'string' && opts.path
+      ? opts.path
+      : typeof opts?.skillPath === 'string' && opts.skillPath
+        ? opts.skillPath
+        : undefined;
+  const provider = typeof opts?.provider === 'string' && opts.provider ? opts.provider : undefined;
+  const providers =
+    opts?.providers && typeof opts.providers === 'object' && !Array.isArray(opts.providers)
+      ? opts.providers
+      : undefined;
+  if (opts?.scope !== undefined && opts.scope !== null && opts.scope !== '' && opts.scope !== 'user' && opts.scope !== 'project') {
+    return { ok: false, error: 'Invalid skill scope.' };
+  }
+  const scope = opts?.scope === 'user' || opts?.scope === 'project' ? opts.scope : undefined;
+  const projectDir =
+    typeof opts?.projectDir === 'string' && opts.projectDir.trim() ? opts.projectDir.trim() : null;
+  try {
+    const response = await clientRequest(targetMachineId, {
+      t: 'skillsSetEnabled',
+      id,
+      ...(skillPath !== undefined ? { path: skillPath } : {}),
+      enabled: opts.enabled,
+      ...(provider !== undefined ? { provider } : {}),
+      ...(providers !== undefined ? { providers } : {}),
+      ...(scope !== undefined ? { scope } : {}),
+      ...(projectDir !== null ? { projectDir } : {}),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(response, 'manage skills remotely') ??
+          response.error ??
+          'Could not update the skill on that machine.',
+      };
+    }
+    const { t: _t, reqId: _reqId, ...rest } = response;
+    return { ...rest, ok: true };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/** Install a serialized skill bundle onto a paired host (its `skillsPush` request). */
+export const pushSkillToRemote = async (machineId, input) => {
+  const singleArg = machineId && typeof machineId === 'object' && input === undefined;
+  const opts = singleArg ? machineId : (input ?? {});
+  const targetMachineId = String(singleArg ? (machineId.machineId ?? '') : (machineId ?? ''));
+  const id = typeof opts?.id === 'string' ? opts.id.trim() : '';
+  if (!id) return { ok: false, error: 'Invalid skill id.' };
+  if (!Array.isArray(opts?.files) || opts.files.length === 0) {
+    return { ok: false, error: 'Skill bundle has no files.' };
+  }
+  if (opts?.scope !== undefined && opts.scope !== null && opts.scope !== '' && opts.scope !== 'user' && opts.scope !== 'project') {
+    return { ok: false, error: 'Invalid skill scope.' };
+  }
+  const scope = opts?.scope === 'project' ? 'project' : 'user';
+  const projectDir =
+    typeof opts?.projectDir === 'string' && opts.projectDir.trim() ? opts.projectDir.trim() : null;
+  const providers =
+    opts?.providers && typeof opts.providers === 'object' && !Array.isArray(opts.providers)
+      ? opts.providers
+      : undefined;
+  const overwrite = typeof opts?.overwrite === 'boolean' ? opts.overwrite : true;
+  try {
+    const response = await clientRequest(
+      targetMachineId,
+      {
+        t: 'skillsPush',
+        id,
+        files: opts.files,
+        scope,
+        ...(projectDir !== null ? { projectDir } : {}),
+        ...(providers !== undefined ? { providers } : {}),
+        overwrite,
+      },
+      SKILL_PUSH_TIMEOUT_MS
+    );
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(response, 'receive synced skills') ??
+          response.error ??
+          'Could not push the skill to that machine.',
+      };
+    }
+    const { t: _t, reqId: _reqId, ...rest } = response;
+    return { ...rest, ok: true };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};

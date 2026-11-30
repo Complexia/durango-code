@@ -98,7 +98,11 @@ import {
   evaluateStorageThreshold,
   nextAntigravityStorageStatusSeq,
 } from '../antigravity-storage-helpers.js';
-import type { AntigravityConversationsListResult } from '../types';
+import type {
+  AntigravityConversationsListResult,
+  SkillProviderId,
+  SkillScope,
+} from '../types';
 
 const CODEX_BROWSER_EXTENSION_URL =
   'https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg';
@@ -393,6 +397,14 @@ export type SettingsPageProps = {
     readOnly?: boolean;
     readOnlyReason?: string;
   }) => void;
+  /** Skills: open a thread prefilled with a skill-authoring prompt. */
+  onDraftSkillWithAgent?: (input: {
+    name?: string;
+    description?: string;
+    scope: SkillScope;
+    projectDir: string | null;
+    providers: Record<SkillProviderId, boolean>;
+  }) => void;
   /** Themes: a new thread with this prompt in its composer. */
   handleCustomizeWithAgent?: (prompt: string) => void;
   /** Themes: open the thread a theme was made in. */
@@ -489,6 +501,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     settingsTab,
     setSettingsTab,
     handleOpenSkillInEditor,
+    onDraftSkillWithAgent,
     handleCustomizeWithAgent,
     handleOpenThreadFromSettings,
     hasThread,
@@ -1847,7 +1860,11 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </button>
               </div>
               {skillsAndMcpsSubtab === 'skills' ? (
-                <SkillsSettings formatBytes={formatBytes} onOpenInEditor={handleOpenSkillInEditor} />
+                <SkillsSettings
+                  formatBytes={formatBytes}
+                  onOpenInEditor={handleOpenSkillInEditor}
+                  onDraftSkillWithAgent={onDraftSkillWithAgent}
+                />
               ) : (
                 <McpsSettings />
               )}

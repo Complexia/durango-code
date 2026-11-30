@@ -42,6 +42,7 @@ import {
   Copy,
   Download,
   PanelLeft,
+  Sparkles,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import {
@@ -100,6 +101,9 @@ import type {
   RemoteCommandRequest,
   RemoteControlState,
   RemoteMachineEntry,
+  SkillEntry,
+  SkillProviderId,
+  SkillScope,
 } from './types';
 import {
   inheritedSubagentResumeContext,
@@ -194,6 +198,7 @@ import { ProjectBadge } from './app/ProjectBadge';
 import DurangoWorkspaceControl from './app/DurangoWorkspaceControl';
 import { createFocusCooldown, isSameGitState } from './app/focusCooldown';
 import { TaskPickerPopover } from './app/TaskPickerPopover';
+import { ActiveSkillsPopover } from './app/ActiveSkillsPopover';
 import {
   Composer,
   useLatestCallback,
@@ -418,6 +423,73 @@ import { useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
 import { useBoardTasks } from './app/hooks/useBoardTasks';
 import { useRootFileDrop } from './app/hooks/useRootFileDrop';
 import { useSourceAndCloudActions } from './app/hooks/useSourceAndCloudActions';
+const slugifySkillName = (value?: string): string => {
+  const cleaned = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'my-skill';
+};
+
+const buildDraftSkillPrompt = (input: {
+  name?: string;
+  description?: string;
+  scope: SkillScope;
+  projectDir: string | null;
+  providers: Record<SkillProviderId, boolean>;
+}): string => {
+  const slug = slugifySkillName(input.name);
+  const displayName = input.name?.trim() || slug;
+  const basePrefix =
+    input.scope === 'project'
+      ? (input.projectDir?.replace(/[\\/]+$/, '') || '<project>')
+      : '~';
+
+  const targetPaths: string[] = [];
+  if (input.providers.claude) {
+    targetPaths.push(`${basePrefix}/.claude/skills/${slug}/SKILL.md`);
+  }
+  if (input.providers.codex) {
+    targetPaths.push(`${basePrefix}/.agents/skills/${slug}/SKILL.md`);
+  } else if (input.providers.antigravity) {
+    targetPaths.push(`${basePrefix}/.gemini/skills/${slug}/SKILL.md`);
+  }
+  if (targetPaths.length === 0) {
+    targetPaths.push(`${basePrefix}/.claude/skills/${slug}/SKILL.md`);
+  }
+
+  const enabledProviders: string[] = [];
+  if (input.providers.claude) enabledProviders.push('Claude');
+  if (input.providers.antigravity) enabledProviders.push('Antigravity');
+  if (input.providers.codex) enabledProviders.push('Codex');
+
+  const lines = [
+    `Draft a complete agent skill named "${displayName}" (${input.scope} scope${
+      enabledProviders.length > 0 ? `, enabled for ${enabledProviders.join(', ')}` : ''
+    }).`,
+  ];
+  if (input.description?.trim()) {
+    lines.push(`Description / goal: ${input.description.trim()}`);
+  }
+  if (targetPaths.length === 1) {
+    lines.push(`Target file: \`${targetPaths[0]}\``);
+  } else {
+    lines.push(`Primary file: \`${targetPaths[0]}\``);
+    lines.push(
+      `Also symlink the skill directory into: ${targetPaths
+        .slice(1)
+        .map((p) => `\`${p.replace(/\/SKILL\.md$/, '')}\``)
+        .join(', ')}`
+    );
+  }
+  lines.push(
+    '',
+    'Please create the `SKILL.md` with valid YAML frontmatter (`name` and a crisp, trigger-clear `description`), clear step-by-step instructions, concrete examples, and guardrails. Ask me if any workflow details are unclear before writing.'
+  );
+  return lines.join('\n');
+};
+
 const renderThreadCliBadge = (thread: Thread) =>
   isClaudeCodeCliModelId(thread.modelId) ? (
     <span className="thread-cli-badge" title="Claude Code CLI" aria-label="Claude Code CLI">
@@ -681,6 +753,9 @@ const App: React.FC = () => {
   const [antigravitySlashCommandsByProject, setAntigravitySlashCommandsByProject] = useState<
     Record<string, SlashCommandInfo[]>
   >({});
+  const [codexSlashCommandsByProject, setCodexSlashCommandsByProject] = useState<
+    Record<string, SlashCommandInfo[]>
+  >({});
   const [activeProviderTab, setActiveProviderTab] = useState<AgentProviderId>('grok');
   const [codexSettingsOpen, setCodexSettingsOpen] = useState(false);
   const [accessModeOpen, setAccessModeOpen] = useState(false);
@@ -883,6 +958,12 @@ const App: React.FC = () => {
   const utilityModelPickerRef = useRef<HTMLDivElement>(null);
   const taskPickerRef = useRef<HTMLDivElement>(null);
   const [taskPickerOpen, setTaskPickerOpen] = useState(false);
+  const skillsPickerRef = useRef<HTMLDivElement>(null);
+  const [skillsPopoverOpen, setSkillsPopoverOpen] = useState(false);
+  const [composerSkills, setComposerSkills] = useState<SkillEntry[]>([]);
+  const [composerSkillsLoading, setComposerSkillsLoading] = useState(false);
+  const composerSkillsSeqRef = useRef(0);
+  const selectedThreadProjectPathRef = useRef<string | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const codexSettingsRef = useRef<HTMLDivElement>(null);
   const accessModeRef = useRef<HTMLDivElement>(null);
@@ -1482,13 +1563,32 @@ const App: React.FC = () => {
       findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId ===
         'claude');
   const selectedThreadAntigravity = selectedAgentModel?.providerId === 'antigravity';
+  const selectedThreadCodex = selectedAgentModel?.providerId === 'codex';
+  const selectedThreadSkillProvider: SkillProviderId | null = selectedThreadClaudeBacked
+    ? 'claude'
+    : selectedThreadAntigravity
+      ? 'antigravity'
+      : selectedThreadCodex
+        ? 'codex'
+        : null;
+  const activeSkillsForThread = useMemo(() => {
+    if (!selectedThreadSkillProvider) return [];
+    return composerSkills.filter(
+      (skill) =>
+        !skill.readOnly &&
+        (skill.providerStates?.[selectedThreadSkillProvider]?.enabled ?? false)
+    );
+  }, [composerSkills, selectedThreadSkillProvider]);
+  const slashCommandsProjectKey = selectedThreadProjectPath ?? '';
   // The selected project's live command list for the Composer's slash menu
   // (null until reported; the menu falls back to a static list).
-  const selectedThreadSlashCommands = !selectedThreadProjectPath
-    ? null
+  const selectedThreadSlashCommands = selectedThreadCodex
+    ? (codexSlashCommandsByProject[slashCommandsProjectKey] ?? null)
     : selectedThreadAntigravity
-      ? (antigravitySlashCommandsByProject[selectedThreadProjectPath] ?? null)
-      : (slashCommandsByProject[selectedThreadProjectPath] ?? null);
+      ? (antigravitySlashCommandsByProject[slashCommandsProjectKey] ?? null)
+      : !selectedThreadProjectPath
+        ? null
+        : (slashCommandsByProject[selectedThreadProjectPath] ?? null);
   // Role-model options for Settings → Orchestration: every real model grouped
   // by provider. The Orion pseudo-model can't delegate to itself.
   const orchestrationModelGroups = useMemo(
@@ -2994,43 +3094,64 @@ const App: React.FC = () => {
     });
   }, [setThreadAgentSession]);
 
-  // Live slash-command lists pushed by Claude or Antigravity sessions.
+  // Live slash-command lists pushed by Claude, Antigravity, or Codex sessions.
   // Full replacement per project (kept separate per provider).
   useEffect(() => {
     if (!window.orion?.onSlashCommands) return undefined;
     return window.orion.onSlashCommands(({ projectPath, providerId, commands }) => {
+      const key = projectPath ?? '';
       if (providerId === 'antigravity') {
-        setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [projectPath]: commands }));
+        setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
+      } else if (providerId === 'codex') {
+        setCodexSlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
       } else {
-        setSlashCommandsByProject((prev) => ({ ...prev, [projectPath]: commands }));
+        setSlashCommandsByProject((prev) => ({ ...prev, [key]: commands }));
       }
     });
   }, []);
 
-  // Prefetch the project's command list when a Claude-backed or Antigravity
-  // thread is selected, so the first "/" keystroke shows real commands and
-  // discovered skills instead of only the static fallback.
+  // Prefetch the project's command list when a Claude-backed, Antigravity, or
+  // Codex thread is selected, so the first "/" keystroke shows real commands
+  // and discovered skills instead of only the static fallback.
   useEffect(() => {
-    if ((!selectedThreadClaudeBacked && !selectedThreadAntigravity) || !selectedThreadProjectPath || !selectedThreadId) {
+    if (
+      (!selectedThreadClaudeBacked && !selectedThreadAntigravity && !selectedThreadCodex) ||
+      !selectedThreadId
+    ) {
       return;
     }
-    const providerKey = selectedThreadAntigravity ? 'antigravity' : 'claude';
+    const providerKey = selectedThreadCodex
+      ? 'codex'
+      : selectedThreadAntigravity
+        ? 'antigravity'
+        : 'claude';
+    if (providerKey === 'claude' && !selectedThreadProjectPath) {
+      return;
+    }
+    const projectKey = selectedThreadProjectPath ?? '';
     const existing =
-      providerKey === 'antigravity'
-        ? antigravitySlashCommandsByProject[selectedThreadProjectPath]
-        : slashCommandsByProject[selectedThreadProjectPath];
+      providerKey === 'codex'
+        ? codexSlashCommandsByProject[projectKey]
+        : providerKey === 'antigravity'
+          ? antigravitySlashCommandsByProject[projectKey]
+          : slashCommandsByProject[projectKey];
     if (existing) return;
     let cancelled = false;
-    const projectPath = selectedThreadProjectPath;
     void window.orion
-      ?.listSlashCommands?.({ threadId: selectedThreadId, projectPath, providerId: providerKey })
+      ?.listSlashCommands?.({
+        threadId: selectedThreadId,
+        projectPath: selectedThreadProjectPath || null,
+        providerId: providerKey,
+      })
       .then((result) => {
         if (cancelled || !result?.ok || !result.commands) return;
         const commands = result.commands;
-        if (providerKey === 'antigravity') {
-          setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [projectPath]: commands }));
+        if (providerKey === 'codex') {
+          setCodexSlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
+        } else if (providerKey === 'antigravity') {
+          setAntigravitySlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
         } else {
-          setSlashCommandsByProject((prev) => ({ ...prev, [projectPath]: commands }));
+          setSlashCommandsByProject((prev) => ({ ...prev, [projectKey]: commands }));
         }
       })
       .catch(() => {});
@@ -3039,12 +3160,62 @@ const App: React.FC = () => {
     };
   }, [
     antigravitySlashCommandsByProject,
+    codexSlashCommandsByProject,
     selectedThreadAntigravity,
     selectedThreadClaudeBacked,
+    selectedThreadCodex,
     selectedThreadId,
     selectedThreadProjectPath,
     slashCommandsByProject,
   ]);
+
+  selectedThreadProjectPathRef.current = selectedThreadProjectPath ?? null;
+
+  const refreshComposerSkills = useCallback(async (projectDirOverride?: string | null) => {
+    if (!window.orion?.listSkills) {
+      setComposerSkills([]);
+      return;
+    }
+    const seq = ++composerSkillsSeqRef.current;
+    const projectDir =
+      projectDirOverride !== undefined ? projectDirOverride : selectedThreadProjectPathRef.current;
+    setComposerSkillsLoading(true);
+    try {
+      const result = await window.orion.listSkills(projectDir ? { projectDir } : undefined);
+      if (seq !== composerSkillsSeqRef.current) return;
+      if (result?.ok) {
+        setComposerSkills(result.skills ?? []);
+      }
+    } catch {
+      // Non-fatal: keep the last known skills snapshot.
+    } finally {
+      if (seq === composerSkillsSeqRef.current) {
+        setComposerSkillsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshComposerSkills(selectedThreadProjectPath ?? null);
+  }, [refreshComposerSkills, selectedThreadProjectPath]);
+
+  useEffect(() => {
+    if (!skillsPopoverOpen && composerMenuSection !== 'skills') return;
+    void refreshComposerSkills(selectedThreadProjectPath ?? null);
+  }, [composerMenuSection, refreshComposerSkills, selectedThreadProjectPath, skillsPopoverOpen]);
+
+  useEffect(() => {
+    if (!window.orion?.onSkillsChanged) return undefined;
+    return window.orion.onSkillsChanged(() => {
+      void refreshComposerSkills();
+    });
+  }, [refreshComposerSkills]);
+
+  useEffect(() => {
+    if (!selectedThreadSkillProvider) {
+      setSkillsPopoverOpen(false);
+    }
+  }, [selectedThreadSkillProvider]);
 
   // No default text-generation model and no usable pick: ask, once per launch,
   // as long as there is something installed to choose from.
@@ -3205,6 +3376,27 @@ const App: React.FC = () => {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [taskPickerOpen]);
+
+  useEffect(() => {
+    if (!skillsPopoverOpen) return undefined;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!skillsPickerRef.current?.contains(event.target as Node)) {
+        setSkillsPopoverOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSkillsPopoverOpen(false);
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [skillsPopoverOpen]);
 
   useEffect(() => {
     if (!codexSettingsOpen) return undefined;
@@ -9715,6 +9907,105 @@ const App: React.FC = () => {
     ]
   );
 
+  const openSkillsSettings = useCallback(() => {
+    setSkillsPopoverOpen(false);
+    setComposerMenuOpen(false);
+    setComposerMenuSection(null);
+    setSettingsTab('skills');
+    setSettingsOpen(true);
+  }, []);
+
+  const handleToggleComposerSkill = useCallback(
+    async (skill: SkillEntry, enabledForProvider: boolean) => {
+      if (!window.orion?.setSkillEnabled || !selectedThreadSkillProvider) return;
+      const prevClaude = Boolean(skill.providerStates?.claude?.enabled);
+      const prevAntigravity = Boolean(skill.providerStates?.antigravity?.enabled);
+      const prevCodex = Boolean(skill.providerStates?.codex?.enabled);
+
+      // Preserve every other provider's enabled state while honoring the shared
+      // `.agents/skills` constraint between Codex and Antigravity.
+      const nextProviders: Record<SkillProviderId, boolean> = {
+        claude: selectedThreadSkillProvider === 'claude' ? enabledForProvider : prevClaude,
+        antigravity:
+          selectedThreadSkillProvider === 'antigravity'
+            ? enabledForProvider
+            : selectedThreadSkillProvider === 'codex' && enabledForProvider
+              ? true
+              : prevAntigravity,
+        codex:
+          selectedThreadSkillProvider === 'codex'
+            ? enabledForProvider
+            : selectedThreadSkillProvider === 'antigravity' && !enabledForProvider
+              ? false
+              : prevCodex,
+      };
+
+      const targetProjectDir = skill.projectDir ?? selectedThreadProjectPath ?? null;
+      try {
+        const result = await window.orion.setSkillEnabled({
+          id: skill.id,
+          path: skill.path,
+          enabled: nextProviders.claude || nextProviders.antigravity || nextProviders.codex,
+          providers: nextProviders,
+          scope: skill.scope,
+          ...(skill.scope === 'project' ? { projectDir: targetProjectDir } : {}),
+        });
+        if (!result?.ok) {
+          toast.error(result?.error ?? `Could not update ${skill.name}.`);
+        }
+      } catch (caught) {
+        toast.error(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        await refreshComposerSkills(selectedThreadProjectPath ?? null);
+      }
+    },
+    [refreshComposerSkills, selectedThreadProjectPath, selectedThreadSkillProvider]
+  );
+
+  // Settings → Skills or Composer Skills popover: focus/create a thread in the
+  // target project and prefill a structured skill-authoring prompt.
+  const handleDraftSkillWithAgent = (input: {
+    name?: string;
+    description?: string;
+    scope: SkillScope;
+    projectDir: string | null;
+    providers: Record<SkillProviderId, boolean>;
+  }) => {
+    const matchedProject =
+      input.scope === 'project' && input.projectDir
+        ? projects.find((project) => project.path === input.projectDir)
+        : null;
+    const projectId =
+      matchedProject?.id ??
+      selectedThreadProject?.id ??
+      selectedProject?.id ??
+      defaultNewThreadProject?.id ??
+      noProject?.id ??
+      projects[0]?.id;
+    if (!projectId) {
+      toast.error('Add a project first');
+      return;
+    }
+    setSettingsOpen(false);
+    setSkillsPopoverOpen(false);
+    setComposerMenuOpen(false);
+    setComposerMenuSection(null);
+    const threadId = handleCreateThread(projectId);
+    if (!threadId) return;
+    const resolvedProjectDir =
+      input.projectDir ??
+      matchedProject?.path ??
+      (input.scope === 'project' ? selectedThreadProjectPath ?? null : null);
+    const prompt = buildDraftSkillPrompt({
+      ...input,
+      projectDir: resolvedProjectDir,
+    });
+    composerDraft.updateThreadDraft(threadId, (current) => ({
+      text: prompt,
+      attachments: current.attachments,
+    }));
+  };
+
   // Settings → Themes: a regular new thread, its composer filled
   // with the look the user described (theme-tools.js does the restyling).
   // Not tied to a project when the no-project space exists.
@@ -9737,6 +10028,7 @@ const App: React.FC = () => {
   const hasThread = (threadId: string) => useOrionStore.getState().threads.some((thread) => thread.id === threadId);
 
   const settingsPageModel: SettingsPageProps | null = settingsOpen ? {
+    onDraftSkillWithAgent: handleDraftSkillWithAgent,
     handleCustomizeWithAgent,
     handleOpenThreadFromSettings,
     hasThread,
@@ -10092,6 +10384,7 @@ const App: React.FC = () => {
     }
     widths.push(estimateChipWidth(selectedAccessModeLabel, 7.4, 60));
     if (!isTerminalThread) widths.push(34);
+    if (!isTerminalThread && selectedThreadSkillProvider) widths.push(34);
     widths.push(34); // File attachment picker.
     widths.push(36); // Send, or stop while a run is in flight.
     if (isSending && composerHasDraft) {
@@ -10113,6 +10406,7 @@ const App: React.FC = () => {
       setCodexSettingsOpen(false);
       setAccessModeOpen(false);
       setTaskPickerOpen(false);
+      setSkillsPopoverOpen(false);
     } else {
       setComposerMenuOpen(false);
       setComposerMenuSection(null);
@@ -11200,6 +11494,73 @@ const App: React.FC = () => {
                         )}
                       </div>
                     )}
+
+                    {!isTerminalThread && selectedThreadSkillProvider && (
+                      <div className="composer-menu-group">
+                        <button
+                          type="button"
+                          className={`composer-menu-row ${composerMenuSection === 'skills' ? 'open' : ''}`}
+                          onClick={() =>
+                            setComposerMenuSection((section) =>
+                              section === 'skills' ? null : 'skills'
+                            )
+                          }
+                          title={
+                            activeSkillsForThread.length > 0
+                              ? `${activeSkillsForThread.length} active ${activeSkillsForThread.length === 1 ? 'skill' : 'skills'}`
+                              : 'Active skills'
+                          }
+                        >
+                          <Sparkles size={14} />
+                          <span className="composer-menu-row-label">Skills</span>
+                          <span className="composer-menu-row-value">
+                            {activeSkillsForThread.length > 0
+                              ? `${activeSkillsForThread.length} active`
+                              : 'None'}
+                          </span>
+                          <ChevronDown
+                            size={13}
+                            className={`model-trigger-chevron ${
+                              composerMenuSection === 'skills' ? 'open' : ''
+                            }`}
+                          />
+                        </button>
+                        {composerMenuSection === 'skills' && (
+                          <div className="composer-menu-panel embedded-picker">
+                            <ActiveSkillsPopover
+                              providerId={selectedThreadSkillProvider}
+                              projectDir={selectedThreadProjectPath ?? null}
+                              projectName={
+                                selectedThreadProject && !isNoProjectId(selectedThreadProject.id)
+                                  ? selectedThreadProject.name
+                                  : null
+                              }
+                              skills={composerSkills}
+                              loading={composerSkillsLoading}
+                              onToggleSkill={handleToggleComposerSkill}
+                              onOpenSettings={openSkillsSettings}
+                              onDraftSkillWithAgent={() =>
+                                handleDraftSkillWithAgent({
+                                  scope: selectedThreadProjectPath ? 'project' : 'user',
+                                  projectDir: selectedThreadProjectPath ?? null,
+                                  providers: {
+                                    claude: selectedThreadSkillProvider === 'claude',
+                                    antigravity:
+                                      selectedThreadSkillProvider === 'antigravity' ||
+                                      selectedThreadSkillProvider === 'codex',
+                                    codex: selectedThreadSkillProvider === 'codex',
+                                  },
+                                })
+                              }
+                              onClose={() => {
+                                setComposerMenuOpen(false);
+                                setComposerMenuSection(null);
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>,
                   document.body
                 )}
@@ -11298,6 +11659,56 @@ const App: React.FC = () => {
                       authenticated={accountState.authenticated}
                       onSignIn={() => void handleStartAccountAuth()}
                       onPick={toggleTaskOnSelectedThread}
+                    />
+                  )}
+                </div>
+              )}
+
+              {!isTerminalThread && selectedThreadSkillProvider && (
+                <div className="task-picker-anchor" ref={skillsPickerRef}>
+                  <button
+                    type="button"
+                    className={`model-trigger task-link-trigger ${activeSkillsForThread.length > 0 ? 'linked' : ''}`}
+                    onClick={() => setSkillsPopoverOpen((open) => !open)}
+                    title={
+                      activeSkillsForThread.length > 0
+                        ? `${activeSkillsForThread.length} active ${activeSkillsForThread.length === 1 ? 'skill' : 'skills'}`
+                        : 'Active skills'
+                    }
+                    aria-label="Active skills"
+                  >
+                    <Sparkles size={14} />
+                    {activeSkillsForThread.length > 0 && (
+                      <span className="task-link-count">{activeSkillsForThread.length}</span>
+                    )}
+                  </button>
+                  {skillsPopoverOpen && (
+                    <ActiveSkillsPopover
+                      providerId={selectedThreadSkillProvider}
+                      projectDir={selectedThreadProjectPath ?? null}
+                      projectName={
+                        selectedThreadProject && !isNoProjectId(selectedThreadProject.id)
+                          ? selectedThreadProject.name
+                          : null
+                      }
+                      skills={composerSkills}
+                      loading={composerSkillsLoading}
+                      onToggleSkill={handleToggleComposerSkill}
+                      onOpenSettings={openSkillsSettings}
+                      onDraftSkillWithAgent={() =>
+                        handleDraftSkillWithAgent({
+                          scope: selectedThreadProjectPath ? 'project' : 'user',
+                          projectDir: selectedThreadProjectPath ?? null,
+                          providers: {
+                            claude: selectedThreadSkillProvider === 'claude',
+                            antigravity:
+                              selectedThreadSkillProvider === 'antigravity' ||
+                              selectedThreadSkillProvider === 'codex',
+                            codex: selectedThreadSkillProvider === 'codex',
+                          },
+                        })
+                      }
+                      onClose={() => setSkillsPopoverOpen(false)}
                     />
                   )}
                 </div>

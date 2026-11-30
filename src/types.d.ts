@@ -496,6 +496,69 @@ export type SkillConflictEntry = {
   reason: string;
 };
 
+export type SkillDiagnostic = {
+  level: 'warning' | 'info' | 'error';
+  code: string;
+  message: string;
+};
+
+export type SkillFileInfo = {
+  relPath: string;
+  size: number;
+  editable: boolean;
+};
+
+export type SkillContentResult = {
+  ok: boolean;
+  id?: string;
+  canonicalPath?: string;
+  skillFile?: string;
+  content?: string;
+  truncated?: boolean;
+  files?: SkillFileInfo[];
+  frontmatter?: Record<string, string>;
+  diagnostics?: SkillDiagnostic[];
+  promptTokens?: number;
+  error?: string;
+};
+
+export type SkillUrlPreviewEntry = {
+  id: string;
+  name: string;
+  description: string;
+  version: string | null;
+  files: number;
+  bytes: number;
+  diagnostics: SkillDiagnostic[];
+  promptTokens: number;
+};
+
+export type SkillUrlPreviewResult = {
+  ok: boolean;
+  sourceLabel?: string;
+  skills?: SkillUrlPreviewEntry[];
+  error?: string;
+};
+
+export type SkillConflictDiffPeer = {
+  id: string;
+  scope: SkillScope;
+  path: string;
+  skillFile: string;
+  content: string;
+  frontmatter: Record<string, string>;
+};
+
+export type SkillConflictDiffResult = {
+  ok: boolean;
+  action?: 'disable-shadowed' | 'read-diff';
+  id?: string;
+  provider?: SkillProviderId | null;
+  primary?: SkillConflictDiffPeer;
+  other?: SkillConflictDiffPeer;
+  error?: string;
+};
+
 export type SkillEntry = {
   /** Directory name; mutations also carry `path`, `scope`, and `projectDir` to identify entries exactly. */
   id: string;
@@ -531,6 +594,18 @@ export type SkillEntry = {
   shadows?: SkillShadowRef[];
   /** Structured conflict & shadowing metadata across roots and scopes. */
   conflicts?: SkillConflictEntry[];
+  /** Approximate prompt tokens injected per turn for this skill's name + description. */
+  promptTokens?: number;
+  /** Non-fatal quality/health diagnostics for this skill. */
+  diagnostics?: SkillDiagnostic[];
+  /** True when this user-scoped skill matches a Durango Code bundled skill. */
+  isBundled?: boolean;
+  /** True when the installed bundled skill differs from the current bundled version. */
+  bundledUpdateAvailable?: boolean;
+  /** Number of recorded agent invocations of this skill. */
+  usageCount?: number;
+  /** ISO timestamp of the most recent recorded invocation of this skill. */
+  lastUsedAt?: string | null;
   bytes: number;
   files: number;
   updatedAt: string | null;
@@ -550,6 +625,7 @@ export type SkillsListResult = {
   skills: SkillEntry[];
   userSkills?: SkillEntry[];
   projectSkills?: SkillEntry[];
+  homeDir?: string;
   projectDir?: string | null;
   projectDirError?: string;
   skillsPath: string;
@@ -2052,7 +2128,12 @@ type OrionCodexBrowserIntegrationStatus = {
       ) => () => void;
       listSkills: (input?: { projectDir?: string | null }) => Promise<SkillsListResult>;
       /** Omit `paths` to let the user pick folders, SKILL.md files, or .zip archives. */
-      importSkills: (input?: { paths?: string[]; scope?: SkillScope; projectDir?: string | null }) => Promise<{
+      importSkills: (input?: {
+        paths?: string[];
+        scope?: SkillScope;
+        projectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+      }) => Promise<{
         ok: boolean;
         cancelled?: boolean;
         results: SkillImportResult[];
@@ -2090,6 +2171,162 @@ type OrionCodexBrowserIntegrationStatus = {
       }) => Promise<{ ok: boolean; error?: string }>;
       openSkillsFolder: (input?: { scope?: SkillScope; projectDir?: string | null }) => Promise<{
         ok: boolean;
+        error?: string;
+      }>;
+      createSkill: (input: {
+        name: string;
+        id?: string;
+        description?: string;
+        instructions?: string;
+        version?: string;
+        scope?: SkillScope;
+        projectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+      }) => Promise<{
+        ok: boolean;
+        id?: string;
+        path?: string;
+        skillFile?: string;
+        warning?: string;
+        error?: string;
+      }>;
+      readSkillContent?: (input: {
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<SkillContentResult>;
+      readSkillFile?: (input: {
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        relPath: string;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{
+        ok: boolean;
+        relPath?: string;
+        path?: string;
+        content?: string;
+        size?: number;
+        truncated?: boolean;
+        error?: string;
+      }>;
+      saveSkillFile?: (input: {
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        relPath: string;
+        content: string;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{
+        ok: boolean;
+        relPath?: string;
+        path?: string;
+        frontmatter?: Record<string, string>;
+        diagnostics?: SkillDiagnostic[];
+        promptTokens?: number;
+        error?: string;
+      }>;
+      previewSkillUrl?: (input: { url: string }) => Promise<SkillUrlPreviewResult>;
+      importSkillFromUrl?: (input: {
+        url: string;
+        scope?: SkillScope;
+        projectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        selectedIds?: string[];
+        overwrite?: boolean;
+      }) => Promise<{
+        ok: boolean;
+        sourceLabel?: string;
+        results: SkillImportResult[];
+        error?: string;
+      }>;
+      copySkillToScope?: (input: {
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        fromScope: SkillScope;
+        toScope: SkillScope;
+        projectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        move?: boolean;
+        overwrite?: boolean;
+      }) => Promise<{
+        ok: boolean;
+        id?: string;
+        status?: 'imported' | 'replaced' | 'skipped' | 'error';
+        fromScope?: SkillScope;
+        toScope?: SkillScope;
+        moved?: boolean;
+        warning?: string;
+        error?: string;
+      }>;
+      exportSkillZip?: (input: {
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        id?: string;
+        outputPath?: string;
+        files?: number;
+        bytes?: number;
+        error?: string;
+      }>;
+      updateBundledSkill?: (input: { id: string }) => Promise<{
+        ok: boolean;
+        id?: string;
+        error?: string;
+      }>;
+      resolveSkillConflict?: (input: {
+        action: 'disable-shadowed' | 'read-diff';
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+        otherPath?: string;
+        otherScope?: SkillScope;
+        provider?: SkillProviderId;
+      }) => Promise<SkillConflictDiffResult>;
+      watchSkills?: (input?: { projectDir?: string | null }) => Promise<{
+        ok: boolean;
+        watching?: boolean;
+        projectDir?: string | null;
+        error?: string;
+      }>;
+      unwatchSkills?: () => Promise<{ ok: boolean; watching?: boolean }>;
+      onSkillsChanged?: (cb: (payload: { at: number }) => void) => () => void;
+      pushSkillToRemote?: (input: {
+        machineId: string;
+        id: string;
+        path?: string;
+        skillPath?: string;
+        enabled?: boolean;
+        scope?: SkillScope;
+        projectDir?: string | null;
+        targetScope?: SkillScope;
+        targetProjectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        overwrite?: boolean;
+      }) => Promise<{
+        ok: boolean;
+        id?: string;
+        status?: 'imported' | 'replaced' | 'skipped' | 'error';
+        totalBytes?: number;
+        warning?: string;
         error?: string;
       }>;
       listMcps: () => Promise<McpsListResult>;
@@ -3153,6 +3390,36 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       /** The threads of that machine shown here: their live streams come through. */
       remoteFollowThreads: (input: { machineId: string; threadIds: string[] }) => Promise<{ ok: boolean; error?: string }>;
+      remoteListSkills: (input: {
+        machineId: string;
+        projectDir?: string | null;
+      }) => Promise<SkillsListResult>;
+      remoteSetSkillEnabled: (input: {
+        machineId: string;
+        id: string;
+        path?: string;
+        enabled: boolean;
+        provider?: SkillProviderId;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        scope?: SkillScope;
+        projectDir?: string | null;
+      }) => Promise<{ ok: boolean; error?: string }>;
+      remotePushSkill: (input: {
+        machineId: string;
+        id: string;
+        files: Array<{ relPath: string; contentBase64: string }>;
+        scope?: SkillScope;
+        projectDir?: string | null;
+        providers?: Partial<Record<SkillProviderId, boolean>>;
+        overwrite?: boolean;
+      }) => Promise<{
+        ok: boolean;
+        id?: string;
+        status?: 'imported' | 'replaced' | 'skipped' | 'error';
+        totalBytes?: number;
+        warning?: string;
+        error?: string;
+      }>;
       /** The questions and approvals a paired machine's thread waits on there. */
       remoteListQuestions: (input: {
         machineId: string;
