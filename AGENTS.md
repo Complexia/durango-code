@@ -11,8 +11,8 @@ Electron desktop app (Electron Forge + Vite, React 19, Tailwind CSS, Zustand). U
 - **Main process:** `src/main.js` (app lifecycle, IPC handlers, agent run orchestration) delegates to domain modules in `src/main/*`.
 - **Preload bridge:** `src/preload.js` exposes the typed `window.orion` API via `contextBridge` (do not expose raw `ipcRenderer`).
 - **Renderer:** `src/App.tsx` (top-level shell, pane layout, turn coordination) + feature components/hooks in `src/app/*` and `src/app/themes/*`.
-- **State & shared contracts:** `src/store.ts` (Zustand store for settings, projects, threads, transcripts), `src/types.d.ts` (IPC & renderer types), `src/agentCatalog.ts` (built-in provider/model definitions), `src/index.css` (global styles).
-- **Large-file hygiene:** `src/main.js`, `src/App.tsx`, `src/store.ts`, and `src/app/BotsWorkspace.tsx` are multi-thousand-line hubs. Read targeted sections or jump straight to the domain modules below; put new logic in focused modules under `src/main/` or `src/app/`.
+- **State & shared contracts:** `src/store.ts` (Zustand store composed from `src/store/*`: `types.ts`, `defaults.ts`, `persistence.ts`, `settingsSlice.ts`, `projectsSlice.ts`, `threadsSlice.ts`, `transcriptSlice.ts`, `remoteMirrorsSlice.ts`, `uiLayoutSlice.ts`), `src/types.d.ts` (IPC & renderer types), `src/agentCatalog.ts` (built-in provider/model definitions), `src/index.css` (global styles).
+- **Large-file hygiene:** `src/main.js`, `src/App.tsx`, and `src/app/BotsWorkspace.tsx` are multi-thousand-line hubs. Read targeted sections or jump straight to the domain modules below; put new logic in focused modules under `src/main/` or `src/app/`.
 
 ## Domain Lookup
 
