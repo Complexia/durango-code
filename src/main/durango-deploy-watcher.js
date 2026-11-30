@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 //
 // Off by default ("Deploy changes landed elsewhere" in Settings → Durango).
 // While it is on and the user is signed in, every ~45 s it asks Durango
-// Source which deploy targets are pending (`GET /api/repos/:id/deploys`) for
+// Source which deploy targets are pending (`GET /api/repos/:id/deploys?compact=1`) for
 // the repositories of the user's projects that have a checkout here and a
 // durango.toml with at least one `deploy` command: one GET per repository per
 // interval while nothing is pending. When a target is pending, no deploy
@@ -64,13 +64,7 @@ const unquoteKey = (value) => {
   return text;
 };
 
-/**
- * The `[target.<name>]` tables of a durango.toml with a non-empty `deploy`
- * command. Only as much TOML as durango.toml's target tables use: a header
- * line, then `key = value` lines. A commented-out `# deploy = …` (a manual
- * target) does not count.
- */
-export const deployTargetsFromToml = (text) => {
+const targetKeysFromToml = (text, keyPattern) => {
   const targets = new Set();
   let current = null;
   for (const raw of String(text ?? '').split(/\r?\n/)) {
@@ -83,9 +77,9 @@ export const deployTargetsFromToml = (text) => {
       continue;
     }
     if (!current) continue;
-    const deploy = /^deploy\s*=\s*(.*)$/.exec(line);
-    if (!deploy) continue;
-    const value = deploy[1].trim();
+    const entry = keyPattern.exec(line);
+    if (!entry) continue;
+    const value = entry[1].trim();
     if (/^("""|''')/.test(value)) {
       targets.add(current);
       continue;
@@ -95,6 +89,20 @@ export const deployTargetsFromToml = (text) => {
   }
   return targets;
 };
+
+/**
+ * The `[target.<name>]` tables of a durango.toml with a non-empty `deploy`
+ * command. Only as much TOML as durango.toml's target tables use: a header
+ * line, then `key = value` lines. A commented-out `# deploy = …` (a manual
+ * target) does not count.
+ */
+export const deployTargetsFromToml = (text) => targetKeysFromToml(text, /^deploy\s*=\s*(.*)$/);
+
+/**
+ * The `[target.<name>]` tables of a durango.toml with a non-empty `verify`
+ * or `full` command (post-merge verification for green-gated targets).
+ */
+export const verifyTargetsFromToml = (text) => targetKeysFromToml(text, /^(?:verify|full)\s*=\s*(.*)$/);
 
 // --- Local checkout ------------------------------------------------------------------
 
@@ -130,12 +138,13 @@ export const inspectDeployProject = async (projectPath, { git = defaultGit, read
   }
   const deployTargets = deployTargetsFromToml(config);
   if (deployTargets.size === 0) return null;
+  const verifyTargets = verifyTargetsFromToml(config);
   let repoId = '';
   try {
     repoId = await git(checkout, ['config', '--local', 'orion.cloudrepoid']);
   } catch {}
   if (!repoId) return null;
-  return { repoId, checkout, deployTargets };
+  return { repoId, checkout, deployTargets, verifyTargets };
 };
 
 const durangoHome = (home) => path.join(home ?? os.homedir(), '.durango');
@@ -216,21 +225,22 @@ const createSourceGet = ({ readSession, baseUrl, fetchImpl = fetch, timeoutMs = 
     return data;
   };
 
-/** `GET /api/repos/:id/deploys` → `{ targets }`. The one request per repository per interval. */
+/** `GET /api/repos/:id/deploys?compact=1` → `{ targets }`. The one request per repository per interval. */
 export const createSourceDeploysFetcher = (options) => {
   const get = createSourceGet(options);
   return async (repoId, { signal } = {}) => {
-    const data = await get(`/api/repos/${encodeURIComponent(repoId)}/deploys`, { signal });
+    const data = await get(`/api/repos/${encodeURIComponent(repoId)}/deploys?compact=1`, { signal });
     return { targets: Array.isArray(data?.targets) ? data.targets : [] };
   };
 };
 
 /**
- * The targets that have a `deploy` command in durango.toml at the tip of the
- * default branch, as Durango Source reads it (`GET /api/repos/:id/source/config`):
- * what a runner can actually claim. Only asked when something is pending.
- * `{ oid, deployTargets: Set<string> }`; an empty set when the file is
- * missing or does not parse (a runner could not claim anything either).
+ * The targets that have a `deploy` command (or `verify`/`full` command) in
+ * durango.toml at the tip of the default branch, as Durango Source reads it
+ * (`GET /api/repos/:id/source/config`): what a runner can actually claim. Only
+ * asked when something is pending. `{ oid, deployTargets: Set<string>,
+ * verifyTargets: Set<string> }`; empty sets when the file is missing or does
+ * not parse (a runner could not claim anything either).
  */
 export const createSourceConfigFetcher = (options) => {
   const get = createSourceGet(options);
@@ -242,7 +252,16 @@ export const createSourceConfigFetcher = (options) => {
         .filter(([, target]) => typeof target?.deploy === 'string' && target.deploy.trim())
         .map(([name]) => name)
     );
-    return { oid: typeof data?.oid === 'string' ? data.oid : null, deployTargets };
+    const verifyTargets = new Set(
+      Object.entries(targets)
+        .filter(
+          ([, target]) =>
+            (typeof target?.verify === 'string' && target.verify.trim()) ||
+            (typeof target?.full === 'string' && target.full.trim())
+        )
+        .map(([name]) => name)
+    );
+    return { oid: typeof data?.oid === 'string' ? data.oid : null, deployTargets, verifyTargets };
   };
 };
 
@@ -251,21 +270,40 @@ export const createSourceConfigFetcher = (options) => {
 /**
  * What to do about one repository given its deploy targets from Durango
  * Source. `deployTargets`: the targets with a `deploy` command (null: every
- * pending target counts). `deploy`: pending deployable targets, and no deploy
- * holds any target of the repository (a runner that holds one, here or on
- * another Mac, also deploys the rest once their `after` targets settle).
+ * pending target counts). `verifyTargets`: the targets with a `verify` or
+ * `full` command (null: falls back to `deployTargets`). `deploy`: pending
+ * deployable or verifiable targets, and no deploy or verification holds any
+ * target of the repository (a runner that holds one, here or on another Mac,
+ * also handles the rest once their `after` targets settle).
  */
-export const pendingDeployWork = (targets, deployTargets) => {
+export const pendingDeployWork = (targets, deployTargets, verifyTargets = null) => {
   const list = Array.isArray(targets) ? targets.filter((target) => target && typeof target.target === 'string') : [];
+  const canDeploy = (target) =>
+    (target.pending === true || target.hotfixPending === true) && (!deployTargets || deployTargets.has(target.target));
+  const canVerify = (target) =>
+    (target.verifyPending === true || target.hotfixVerifyPending === true) &&
+    (verifyTargets ? verifyTargets.has(target.target) : !deployTargets || deployTargets.has(target.target));
   const pending = list
-    .filter((target) => target.pending === true && (!deployTargets || deployTargets.has(target.target)))
+    .filter((target) => canDeploy(target) || canVerify(target))
     .sort((left, right) => left.target.localeCompare(right.target));
-  const running = list.filter((target) => target.running === true).map((target) => target.target);
+  const running = list
+    .filter((target) => target.running === true || target.verifyRunning === true)
+    .map((target) => target.target);
   return {
     pending: pending.map((target) => target.target),
     running,
-    /** The work itself: which targets want which landing. */
-    signature: pending.map((target) => `${target.target}@${target.wantedAt ?? target.wantedOid ?? ''}`).join(','),
+    /** The work itself: which targets want which landing, hotfix, or rollback (and whether deploy or verify). */
+    signature: pending
+      .map((target) => {
+        const deploying = canDeploy(target);
+        const verifying = canVerify(target);
+        const hotfixId = target.hotfixRequestId || target.hotfixOid;
+        const hotfixKey = hotfixId ? `:hf=${hotfixId}` : '';
+        const rollbackKey = target.rollbackOid ? `:rb=${target.rollbackOid}` : '';
+        const suffix = verifying ? (deploying ? ':deploy+verify' : ':verify') : '';
+        return `${target.target}@${target.wantedAt ?? target.wantedOid ?? ''}${hotfixKey}${rollbackKey}${suffix}`;
+      })
+      .join(','),
     deploy: pending.length > 0 && running.length === 0,
   };
 };
@@ -413,19 +451,21 @@ export const createDeployWatcher = ({
         known.name = info.name;
         known.checkout = info.checkout;
         known.deployTargets = info.deployTargets;
+        known.verifyTargets = info.verifyTargets ?? null;
       } else {
         repos.set(repoId, {
           repoId,
           name: info.name,
           checkout: info.checkout,
           deployTargets: info.deployTargets,
+          verifyTargets: info.verifyTargets ?? null,
           pending: [],
           state: 'idle',
           error: null,
           startedAt: null,
           startSignature: null,
           startError: null,
-          /** { signature, at, deployTargets }: Source's deployable targets for that pending work. */
+          /** { signature, at, deployTargets, verifyTargets }: Source's runnable targets for that pending work. */
           config: null,
           pid: null,
           log: null,
@@ -439,37 +479,51 @@ export const createDeployWatcher = ({
   };
 
   /**
-   * Which pending targets a runner could deploy: Durango Source's config at
-   * main when available (a target added on main counts before this checkout
-   * has it; one that lost its `deploy` never starts runners), else the local
-   * durango.toml. Asked once per distinct pending work (and again after
-   * `reinspectMs` while that work stays pending, in case durango.toml changed
-   * without touching the target), so steady polling stays one request per
-   * repository and an idle repository never asks.
+   * Which pending targets a runner could deploy or verify: Durango Source's
+   * config at main when available (a target added on main counts before this
+   * checkout has it; one that lost its `deploy`/`verify` never starts
+   * runners), else the local durango.toml. Asked once per distinct pending
+   * work (and again after `reinspectMs` while that work stays pending, in case
+   * durango.toml changed without touching the target), so steady polling stays
+   * one request per repository and an idle repository never asks.
    */
   const deployableFor = async (repo, signature, signal) => {
-    if (!fetchConfig) return repo.deployTargets;
-    if (repo.config?.signature === signature && now() - repo.config.at < reinspectMs) return repo.config.deployTargets;
+    if (!fetchConfig) return { deployTargets: repo.deployTargets, verifyTargets: repo.verifyTargets ?? null };
+    if (repo.config?.signature === signature && now() - repo.config.at < reinspectMs) {
+      return { deployTargets: repo.config.deployTargets, verifyTargets: repo.config.verifyTargets };
+    }
     let deployTargets;
+    let verifyTargets;
     try {
-      ({ deployTargets } = await fetchConfig(repo.repoId, { signal }));
+      const fetched = await fetchConfig(repo.repoId, { signal });
+      deployTargets = fetched?.deployTargets;
+      verifyTargets = fetched?.verifyTargets;
     } catch (error) {
       // A Durango Source without the config endpoint: the local file decides.
       if (error?.status !== 404 || error?.code === 'repo_not_found') throw error;
       deployTargets = repo.deployTargets;
+      verifyTargets = repo.verifyTargets ?? null;
     }
-    repo.config = { signature, at: now(), deployTargets: deployTargets instanceof Set ? deployTargets : new Set() };
-    return repo.config.deployTargets;
+    repo.config = {
+      signature,
+      at: now(),
+      deployTargets: deployTargets instanceof Set ? deployTargets : new Set(),
+      verifyTargets: verifyTargets instanceof Set ? verifyTargets : null,
+    };
+    return { deployTargets: repo.config.deployTargets, verifyTargets: repo.config.verifyTargets };
   };
 
   const checkRepo = async (repo, signal, stillWanted) => {
     const { targets } = await fetchDeploys(repo.repoId, { signal });
-    const all = pendingDeployWork(targets, null);
+    const all = pendingDeployWork(targets, null, null);
     repo.pending = all.pending;
     repo.error = null;
     if (all.pending.length === 0) {
       repo.state = 'idle';
       repo.config = null;
+      repo.startSignature = null;
+      repo.startedAt = null;
+      repo.startError = null;
       return;
     }
     if (!all.deploy || (await isRunnerAlive(repo.repoId))) {
@@ -477,11 +531,15 @@ export const createDeployWatcher = ({
       return;
     }
     if (!stillWanted()) return;
-    const work = pendingDeployWork(targets, await deployableFor(repo, all.signature, signal));
+    const { deployTargets, verifyTargets } = await deployableFor(repo, all.signature, signal);
+    const work = pendingDeployWork(targets, deployTargets, verifyTargets);
     repo.pending = work.pending;
     if (work.pending.length === 0) {
-      // Pending on Source, but nothing main can deploy any more.
+      // Pending on Source, but nothing main can deploy or verify any more.
       repo.state = 'idle';
+      repo.startSignature = null;
+      repo.startedAt = null;
+      repo.startError = null;
       return;
     }
     if (repo.startSignature === work.signature && repo.startedAt !== null && now() - repo.startedAt < sameWorkRetryMs) {

@@ -23,6 +23,7 @@ import {
   normalizeDeployWatcherSettings,
   pendingDeployWork,
   startBundledDeployRunner,
+  verifyTargetsFromToml,
 } from '../src/main/durango-deploy-watcher.js';
 
 const execFileAsync = promisify(execFile);
@@ -219,7 +220,7 @@ await test('createSourceDeploysFetcher sends the desktop session and reports HTT
     const fetchDeploys = createSourceDeploysFetcher({ readSession: async () => session.value, baseUrl: () => base });
     const result = await fetchDeploys('repo_1');
     assert.deepEqual(result.targets, [{ target: 'app', pending: true, running: false }]);
-    assert.deepEqual(requests[0], { url: '/api/repos/repo_1/deploys', auth: 'Bearer desktop-session' });
+    assert.deepEqual(requests[0], { url: '/api/repos/repo_1/deploys?compact=1', auth: 'Bearer desktop-session' });
     await assert.rejects(fetchDeploys('missing'), (error) => error.status === 404 && error.code === 'repo_not_found');
     await assert.rejects(fetchDeploys('expired'), (error) => error.status === 401);
     session.value = null;
@@ -665,7 +666,7 @@ await test('startBundledDeployRunner re-checks before every step and right befor
   );
 });
 
-await test('createSourceConfigFetcher reads the deploy targets of durango.toml at main', async () => {
+await test('createSourceConfigFetcher reads the deploy and verify targets of durango.toml at main', async () => {
   const requests = [];
   const server = http.createServer((req, res) => {
     requests.push({ url: req.url, auth: req.headers.authorization });
@@ -678,7 +679,14 @@ await test('createSourceConfigFetcher reads the deploy targets of durango.toml a
               rev: 'main',
               oid: 'abc',
               present: true,
-              config: { targets: { api: { name: 'api', deploy: 'railway up' }, desktop: { name: 'desktop', deploy: null }, blank: { name: 'blank', deploy: '  ' } } },
+              config: {
+                targets: {
+                  api: { name: 'api', deploy: 'railway up', verify: 'bun test' },
+                  web: { name: 'web', deploy: null, full: 'bun run test:full' },
+                  desktop: { name: 'desktop', deploy: null, verify: null },
+                  blank: { name: 'blank', deploy: '  ', verify: ' ', full: '' },
+                },
+              },
               errors: [],
             }
       )
@@ -691,11 +699,275 @@ await test('createSourceConfigFetcher reads the deploy targets of durango.toml a
     const result = await fetchConfig('repo_1');
     assert.equal(result.oid, 'abc');
     assert.deepEqual([...result.deployTargets], ['api']);
+    assert.deepEqual([...result.verifyTargets].sort(), ['api', 'web']);
     assert.deepEqual(requests[0], { url: '/api/repos/repo_1/source/config', auth: 'Bearer desktop-session' });
-    assert.equal((await fetchConfig('empty')).deployTargets.size, 0, 'no durango.toml on main');
+    const empty = await fetchConfig('empty');
+    assert.equal(empty.deployTargets.size, 0, 'no durango.toml on main');
+    assert.equal(empty.verifyTargets.size, 0, 'no verify targets without durango.toml');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+await test('verifyTargetsFromToml keeps targets with verify or full commands', () => {
+  const toml = `
+[target.api]
+roots = ["api"]
+verify = "bun test"
+deploy = "railway up"
+
+[target.web]
+roots = ["web"]
+full = 'bun run test:full'
+deploy = "railway up"
+
+[target.commented]
+# verify = "bun test"
+# full = "bun test"
+
+[target.empty]
+verify = ""
+full = "   "
+
+[target.multi]
+verify = """
+bun test
+"""
+
+[secret.TOKEN]
+verify = "not a target"
+`;
+  assert.deepEqual([...verifyTargetsFromToml(toml)].sort(), ['api', 'multi', 'web']);
+  assert.equal(verifyTargetsFromToml('').size, 0);
+  assert.equal(verifyTargetsFromToml(null).size, 0);
+});
+
+await test('pendingDeployWork wakes on verifyPending, respects verifyRunning, and distinguishes verify vs deploy signatures', () => {
+  const deployable = new Set(['api', 'web']);
+  const verifiable = new Set(['api', 'shared']);
+  const wantedAt = '2026-11-29T10:00:00.000Z';
+
+  // Green-gated target lands: pending is false, verifyPending is true.
+  const verifyWork = pendingDeployWork(
+    [
+      { target: 'api', pending: false, running: false, verifyPending: true, verifyRunning: false, wantedAt },
+      { target: 'shared', pending: false, running: false, verifyPending: true, verifyRunning: false, wantedAt },
+      { target: 'web', pending: false, running: false, verifyPending: true, verifyRunning: false, wantedAt },
+    ],
+    deployable,
+    verifiable
+  );
+  assert.deepEqual(verifyWork.pending, ['api', 'shared'], 'only verifiable targets wake for verifyPending');
+  assert.equal(verifyWork.deploy, true);
+  assert.equal(verifyWork.signature, `api@${wantedAt}:verify,shared@${wantedAt}:verify`);
+
+  // Once verification passes, pending becomes true and verifyPending becomes false: signature changes.
+  const deployWork = pendingDeployWork(
+    [{ target: 'api', pending: true, running: false, verifyPending: false, verifyRunning: false, wantedAt }],
+    deployable,
+    verifiable
+  );
+  assert.deepEqual(deployWork.pending, ['api']);
+  assert.equal(deployWork.deploy, true);
+  assert.equal(deployWork.signature, `api@${wantedAt}`);
+  assert.notEqual(deployWork.signature, `api@${wantedAt}:verify`);
+
+  // Running verification blocks starting another runner.
+  const verifyHeld = pendingDeployWork(
+    [
+      { target: 'api', pending: false, running: false, verifyPending: true, verifyRunning: true, wantedAt },
+      { target: 'web', pending: true, running: false, verifyPending: false, verifyRunning: false, wantedAt },
+    ],
+    deployable,
+    verifiable
+  );
+  assert.equal(verifyHeld.deploy, false);
+  assert.deepEqual(verifyHeld.running, ['api']);
+
+  // Backwards compatibility: 2-arg call without verifyTargets falls back to deployTargets,
+  // and older servers omitting verifyPending/verifyRunning behave unchanged.
+  const twoArgVerify = pendingDeployWork(
+    [{ target: 'api', pending: false, running: false, verifyPending: true, wantedAt }],
+    deployable
+  );
+  assert.deepEqual(twoArgVerify.pending, ['api']);
+  assert.equal(twoArgVerify.deploy, true);
+  assert.equal(twoArgVerify.signature, `api@${wantedAt}:verify`);
+
+  const olderServer = pendingDeployWork([{ target: 'api', pending: true, running: false, wantedAt }], deployable);
+  assert.deepEqual(olderServer.pending, ['api']);
+  assert.equal(olderServer.deploy, true);
+  assert.equal(olderServer.signature, `api@${wantedAt}`);
+});
+
+await test('watcher wakes on green-gated verifyPending, waits while verifyRunning, and starts deploy after verify passes', async () => {
+  const wantedAt = '2026-11-29T10:00:00.000Z';
+  const { watcher, calls, world, enable } = harness({
+    fetchConfig: async (repoId) => {
+      calls.configs.push(repoId);
+      return { oid: 'tip', deployTargets: world.config, verifyTargets: world.verifyConfig };
+    },
+  });
+  world.verifyConfig = new Set(['api']);
+  world.targets.repo_1 = [{ target: 'api', pending: false, running: false, verifyPending: true, verifyRunning: false, wantedAt }];
+  watcher.accountChanged(true);
+  enable();
+
+  // Wakes immediately for pending verification on a green-gated target.
+  await waitFor(() => calls.starts.length === 1, 'runner start for pending verification');
+  assert.deepEqual(calls.starts[0], { repoId: 'repo_1', checkout: '/src/app', targets: ['api'] });
+
+  // While verifyRunning is true, no second runner is started.
+  world.targets.repo_1 = [{ target: 'api', pending: false, running: false, verifyPending: true, verifyRunning: true, wantedAt }];
+  let seen = calls.fetches.length;
+  await waitFor(() => calls.fetches.length >= seen + 3, 'checks during verifyRunning');
+  assert.equal(calls.starts.length, 1, 'no second runner while verifyRunning');
+  assert.equal(watcher.getState().repos[0].state, 'deploying');
+
+  // Verification succeeded and runner exited before deploying (same wantedAt, now pending: true):
+  // signature changed from :verify to deploy, so the watcher does not treat it as stalled.
+  world.targets.repo_1 = [{ target: 'api', pending: true, running: false, verifyPending: false, verifyRunning: false, wantedAt }];
+  await waitFor(() => calls.starts.length === 2, 'runner start after verifyPending -> pending transition');
+  assert.deepEqual(calls.starts[1], { repoId: 'repo_1', checkout: '/src/app', targets: ['api'] });
+  assert.equal(calls.notifications.length, 2);
+});
+
+await test('watcher stays backwards-compatible with older servers omitting verifyPending/verifyRunning', async () => {
+  const { watcher, calls, world, enable } = harness();
+  world.targets.repo_1 = [{ target: 'api', pending: true, running: false, wantedAt: '2026-11-29T10:00:00.000Z' }];
+  world.runnerTakesLock = true;
+  watcher.accountChanged(true);
+  enable();
+  await waitFor(() => calls.starts.length === 1, 'runner start for legacy target payload');
+  assert.deepEqual(calls.starts[0].targets, ['api']);
+});
+
+await test('pendingDeployWork includes hotfixPending/hotfixVerifyPending and distinguishes hotfix/rollback signatures at the same wantedAt', () => {
+  const deployable = new Set(['api', 'web']);
+  const verifiable = new Set(['api']);
+  const wantedAt = '2026-11-29T10:00:00.000Z';
+
+  // Absent/null hotfix & rollback fields preserve the exact legacy signature.
+  const baseline = pendingDeployWork(
+    [{ target: 'api', pending: true, running: false, wantedAt, hotfixRequestId: null, hotfixOid: null, rollbackOid: null }],
+    deployable,
+    verifiable
+  );
+  assert.equal(baseline.signature, `api@${wantedAt}`);
+
+  // hotfixPending wakes deployable targets and includes hotfixRequestId in signature.
+  const hf1 = pendingDeployWork(
+    [
+      { target: 'api', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_1', hotfixOid: 'aaa111', wantedAt },
+      { target: 'manual', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_1', wantedAt },
+    ],
+    deployable,
+    verifiable
+  );
+  assert.deepEqual(hf1.pending, ['api']);
+  assert.equal(hf1.deploy, true);
+  assert.equal(hf1.signature, `api@${wantedAt}:hf=hf_1`);
+
+  // A second hotfix at the same wantedAt gets a distinct signature.
+  const hf2 = pendingDeployWork(
+    [{ target: 'api', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_2', hotfixOid: 'bbb222', wantedAt }],
+    deployable,
+    verifiable
+  );
+  assert.equal(hf2.signature, `api@${wantedAt}:hf=hf_2`);
+  assert.notEqual(hf2.signature, hf1.signature);
+
+  // When hotfixRequestId is absent, hotfixOid differentiates signatures.
+  const hfOid1 = pendingDeployWork(
+    [{ target: 'api', pending: false, running: false, hotfixPending: true, hotfixOid: 'ccc333', wantedAt }],
+    deployable,
+    verifiable
+  );
+  const hfOid2 = pendingDeployWork(
+    [{ target: 'api', pending: false, running: false, hotfixPending: true, hotfixOid: 'ddd444', wantedAt }],
+    deployable,
+    verifiable
+  );
+  assert.equal(hfOid1.signature, `api@${wantedAt}:hf=ccc333`);
+  assert.equal(hfOid2.signature, `api@${wantedAt}:hf=ddd444`);
+  assert.notEqual(hfOid1.signature, hfOid2.signature);
+
+  // hotfixVerifyPending wakes verifiable targets with :verify (and :deploy+verify when deploy is also pending).
+  const hfVerify = pendingDeployWork(
+    [
+      { target: 'api', pending: false, running: false, hotfixVerifyPending: true, hotfixRequestId: 'hf_3', wantedAt },
+      { target: 'web', pending: false, running: false, hotfixVerifyPending: true, hotfixRequestId: 'hf_3', wantedAt },
+    ],
+    deployable,
+    verifiable
+  );
+  assert.deepEqual(hfVerify.pending, ['api'], 'only verifiable targets wake for hotfixVerifyPending');
+  assert.equal(hfVerify.signature, `api@${wantedAt}:hf=hf_3:verify`);
+
+  const hfBoth = pendingDeployWork(
+    [{ target: 'api', pending: false, running: false, hotfixPending: true, hotfixVerifyPending: true, hotfixRequestId: 'hf_3', wantedAt }],
+    deployable,
+    verifiable
+  );
+  assert.equal(hfBoth.signature, `api@${wantedAt}:hf=hf_3:deploy+verify`);
+
+  // Distinct rollbackOid values at the same wantedAt produce distinct signatures.
+  const rb1 = pendingDeployWork(
+    [{ target: 'api', pending: true, running: false, rollbackOid: 'oid_good_1', wantedAt }],
+    deployable,
+    verifiable
+  );
+  const rb2 = pendingDeployWork(
+    [{ target: 'api', pending: true, running: false, rollbackOid: 'oid_good_2', wantedAt }],
+    deployable,
+    verifiable
+  );
+  assert.equal(rb1.signature, `api@${wantedAt}:rb=oid_good_1`);
+  assert.equal(rb2.signature, `api@${wantedAt}:rb=oid_good_2`);
+  assert.notEqual(rb1.signature, rb2.signature);
+});
+
+await test('watcher clears startSignature on idle so back-to-back hotfixes and rollbacks start without hitting the 30m throttle', async () => {
+  const wantedAt = '2026-11-29T10:00:00.000Z';
+  const { watcher, calls, world, enable } = harness();
+  world.targets.repo_1 = [
+    { target: 'api', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_1', wantedAt },
+  ];
+  watcher.accountChanged(true);
+  enable();
+
+  // First hotfix starts immediately.
+  await waitFor(() => calls.starts.length === 1, 'first hotfix start');
+  assert.deepEqual(calls.starts[0].targets, ['api']);
+
+  // Second distinct hotfix arrives back-to-back at the same wantedAt: signature changed, starts immediately.
+  world.targets.repo_1 = [
+    { target: 'api', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_2', wantedAt },
+  ];
+  await waitFor(() => calls.starts.length === 2, 'second hotfix start at same wantedAt');
+
+  // Repository returns to idle (hotfix finished).
+  world.targets.repo_1 = [{ target: 'api', pending: false, running: false, hotfixPending: false, wantedAt }];
+  await waitFor(() => watcher.getState().repos[0]?.state === 'idle', 'repo returned to idle');
+  assert.equal(watcher.getState().repos[0].startedAt, null, 'startedAt cleared on idle');
+
+  // Even if the exact same signature reappears immediately (e.g. rollback/re-trigger after idle),
+  // clock did not advance at all yet it starts immediately without hitting the 30-minute stall throttle.
+  world.targets.repo_1 = [
+    { target: 'api', pending: false, running: false, hotfixPending: true, hotfixRequestId: 'hf_2', wantedAt },
+  ];
+  await waitFor(() => calls.starts.length === 3, 'immediate start after idle without 30m throttle');
+  assert.equal(calls.notifications.length, 3);
+
+  // Also verify clearing when work.pending.length === 0 (nothing main can deploy).
+  world.targets.repo_1 = [{ target: 'unconfigured', pending: true, running: false, wantedAt }];
+  await waitFor(() => watcher.getState().repos[0]?.state === 'idle', 'idle when no deployable targets');
+  assert.equal(watcher.getState().repos[0].startedAt, null);
+
+  world.targets.repo_1 = [{ target: 'api', pending: true, running: false, rollbackOid: 'rb_oid_1', wantedAt }];
+  await waitFor(() => calls.starts.length === 4, 'rollback starts immediately after non-deployable idle');
+  world.targets.repo_1 = [{ target: 'api', pending: true, running: false, rollbackOid: 'rb_oid_2', wantedAt }];
+  await waitFor(() => calls.starts.length === 5, 'second rollback starts immediately at same wantedAt');
 });
 
 await fs.rm(testRoot, { recursive: true, force: true });
