@@ -1,0 +1,1708 @@
+import crypto from 'node:crypto';
+import net from 'node:net';
+import {
+  MAX_FRAME_BYTES,
+  REMOTE_PROTOCOL_VERSION,
+  SecureChannel,
+  confirmationMac,
+  createEphemeralKeyPair,
+  deriveHandshakeKeys,
+  generatePairingCode,
+  handshakeTranscript,
+  macsEqual,
+  pairingCodeToPsk,
+} from '../remote-crypto.js';
+import { sanitizeRemoteAntigravityHealth } from '../../remote-antigravity-health.js';
+import { runExecCommand } from '../remote-exec.js';
+import { wrapTcpSocket } from '../remote-transport.js';
+import { optionalString } from '../lib/strings.js';
+import {
+  ENCRYPTED_FRAME_OVERHEAD_BYTES,
+  FAIL_LIMIT,
+  FAIL_WINDOW_MS,
+  HANDSHAKE_FRAME_BYTES,
+  HANDSHAKE_TIMEOUT_MS,
+  HOST_FEATURES,
+  MAX_INBOUND_CONNECTIONS,
+  MAX_INBOUND_PER_IP,
+  MAX_THREAD_TRANSFER_BYTES,
+  MAX_TURN_CONTEXT_CHARS,
+  PAIRING_MAX_ATTEMPTS,
+  PAIRING_TTL_MS,
+  REQUEST_TIMEOUT_MS,
+  RUN_TURN_TIMEOUT_MS,
+  THREAD_CHUNK_BYTES,
+  THREAD_SIDEBAR_STATE_KEYS,
+  THREAD_TRANSFER_TTL_MS,
+  WORKSPACE_EVENT_DEBOUNCE_MS,
+  checkHostFirewall,
+  hostAcceptingConnections,
+  lanAddresses,
+  localAddresses,
+  mutatePersistedState,
+  publishState,
+  readLocalAntigravityHealth,
+  refreshAccount,
+  remoteState,
+  requirePairingPersistence,
+  sanitizeAccessMode,
+  sanitizeClaudeContextWindow,
+  sanitizeCodexServiceTier,
+  sanitizeReasoningEffort,
+  sanitizeThreadSidebarState,
+  savePersistedState,
+} from './state.js';
+import {
+  discardResumableUploads,
+  discardUnfinishedUploads,
+  handleAttachmentRead,
+  handleAttachmentUpload,
+  handleUploadChunk,
+  handleUploadDiscard,
+  handleUploadOpen,
+  handleUploadStatus,
+  resolveUploadedAttachments,
+  settleUploadedAttachments,
+} from './host-uploads.js';
+
+// ---------------------------------------------------------------------------
+// Host side: TCP server, pairing, inbound sessions, renderer command bridge,
+// request dispatcher, and host → controller push events.
+
+const registerHandshakeFailure = (ip) => {
+  if (!ip) return;
+  const now = Date.now();
+  // Sweep expired entries so a rotating source range can't grow the map for
+  // the life of the process.
+  for (const [key, value] of remoteState.handshakeFailures) {
+    if (value.resetAt <= now) remoteState.handshakeFailures.delete(key);
+  }
+  const entry = remoteState.handshakeFailures.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    remoteState.handshakeFailures.set(ip, { count: 1, resetAt: now + FAIL_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+};
+
+const isRateLimited = (ip) => {
+  if (!ip) return false;
+  const entry = remoteState.handshakeFailures.get(ip);
+  if (!entry) return false;
+  if (entry.resetAt <= Date.now()) {
+    remoteState.handshakeFailures.delete(ip);
+    return false;
+  }
+  return entry.count >= FAIL_LIMIT;
+};
+
+// Resolves once the listener is up (or has failed) so a configure → pair
+// sequence never races the async bind.
+export const startServer = (port) =>
+  new Promise((resolve) => {
+    if (remoteState.shuttingDown) {
+      resolve();
+      return;
+    }
+    remoteState.listenError = null;
+    const createdServer = net.createServer((socket) =>
+      handleInboundConnection(wrapTcpSocket(socket), { ip: socket.remoteAddress ?? null })
+    );
+    remoteState.server = createdServer;
+    createdServer.maxConnections = MAX_INBOUND_CONNECTIONS;
+    createdServer.on('error', (error) => {
+      remoteState.listenError = error?.message ?? String(error);
+      remoteState.listening = false;
+      remoteState.listeningPort = null;
+      try {
+        createdServer.close();
+      } catch {}
+      if (remoteState.server === createdServer) remoteState.server = null;
+      publishState();
+      resolve();
+    });
+    createdServer.listen(port, () => {
+      // stopServer may have cleared the global reference while bind was still
+      // pending. Close this exact server rather than consulting that now-null
+      // reference, or it can survive shutdown as an orphan listener.
+      if (remoteState.shuttingDown || remoteState.server !== createdServer) {
+        try {
+          createdServer.close();
+        } catch {}
+        if (remoteState.server === createdServer) remoteState.server = null;
+        resolve();
+        return;
+      }
+      remoteState.listening = true;
+      remoteState.listeningPort = port;
+      remoteState.listenError = null;
+      publishState();
+      void checkHostFirewall(port);
+      resolve();
+    });
+  });
+
+export const stopServer = () => {
+  remoteState.hostAuthorizationGeneration += 1;
+  cancelPendingRendererCommands('Incoming remote control stopped.', { unclaimedOnly: true });
+  const activeServer = remoteState.server;
+  remoteState.server = null;
+  if (activeServer) {
+    try {
+      activeServer.close();
+    } catch {}
+  }
+  remoteState.listening = false;
+  remoteState.listeningPort = null;
+  // Every inbound connection, handshaking ones included — server.close() only
+  // stops new accepts, it does not touch sockets already open.
+  for (const session of [...remoteState.inboundConnections]) {
+    session.abortController?.abort(new Error('Incoming remote control stopped.'));
+    session.channel.destroy();
+  }
+  remoteState.inboundConnections.clear();
+  remoteState.hostSessions.clear();
+  cancelRemotePairing();
+};
+
+export const startRemotePairing = () => {
+  if (!remoteState.identity) {
+    return { ok: false, error: remoteState.stateError ?? 'Remote control is unavailable on this machine.' };
+  }
+  if (!hostAcceptingConnections()) {
+    return { ok: false, error: 'Enable remote control first.' };
+  }
+  if (!remoteState.currentUserId) {
+    return { ok: false, error: 'Sign in to your Durango account first.', needsAuth: true };
+  }
+  try {
+    requirePairingPersistence();
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+  cancelRemotePairing();
+  const code = generatePairingCode();
+  const nextPairing = {
+    code,
+    psk: pairingCodeToPsk(code),
+    expiresAt: Date.now() + PAIRING_TTL_MS,
+    attempts: 0,
+    timer: null,
+  };
+  nextPairing.timer = setTimeout(() => {
+    if (remoteState.pairing === nextPairing) cancelRemotePairing();
+  }, PAIRING_TTL_MS);
+  remoteState.pairing = nextPairing;
+  publishState();
+  return {
+    ok: true,
+    code,
+    expiresAt: new Date(remoteState.pairing.expiresAt).toISOString(),
+    addresses: localAddresses(),
+    port: remoteState.listeningPort,
+  };
+};
+
+export const cancelRemotePairing = ({ preserveSession = null } = {}) => {
+  if (remoteState.pairing?.timer) clearTimeout(remoteState.pairing.timer);
+  const hadPairing = Boolean(remoteState.pairing);
+  remoteState.pairing = null;
+  // Pairing proof verification belongs to the exact live code/session. Code
+  // cancellation, expiry, or replacement must stop stale Cloud work instead
+  // of merely making its eventual result unusable.
+  for (const session of [...remoteState.inboundConnections]) {
+    if (session === preserveSession || session.mode !== 'pair') continue;
+    session.abortController?.abort(new Error('The pairing code was cancelled.'));
+    session.channel.destroy(new Error('The pairing code was cancelled.'));
+  }
+  if (hadPairing) publishState();
+  return { ok: true };
+};
+
+export const revokeRemoteDevice = async ({ deviceId } = {}) => {
+  if (remoteState.shuttingDown) return { ok: false, error: 'Remote control is shutting down.' };
+  try {
+    requirePairingPersistence();
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+  const id = String(deviceId ?? '');
+  let outcome;
+  try {
+    outcome = await mutatePersistedState({
+      mutate: () => {
+        const nextDevices = remoteState.hostDevices.filter((device) => device.id !== id);
+        if (nextDevices.length === remoteState.hostDevices.length) {
+          return { changed: false, value: { found: false } };
+        }
+        remoteState.hostDevices = nextDevices;
+        return { value: { found: true } };
+      },
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+  if (!outcome.value?.found) return { ok: false, error: 'Device not found.' };
+  retireHostDeviceAuthorization(id, 'This controlling device was revoked.');
+  discardResumableUploads(id);
+  publishState();
+  return { ok: true };
+};
+
+const activePairing = () => {
+  if (!remoteState.pairing) return null;
+  if (remoteState.pairing.expiresAt <= Date.now()) {
+    cancelRemotePairing();
+    return null;
+  }
+  return remoteState.pairing;
+};
+
+/**
+ * Charge a failed code guess against the attempt cap. Only wrong-MAC failures
+ * count: a peer that merely opens a connection proves nothing, and counting
+ * those would let anyone on the network burn every code the user generates.
+ */
+const consumePairingAttempt = (challengedPsk) => {
+  // Only the code this connection actually challenged may be charged. Without
+  // the identity check, a socket that said hello during code A's window but
+  // confirmed after the user regenerated would burn code B instead.
+  if (!remoteState.pairing || !challengedPsk || challengedPsk !== remoteState.pairing.psk) return;
+  remoteState.pairing.attempts += 1;
+  if (remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS) cancelRemotePairing();
+};
+
+const isActivePairingChallenge = (session) =>
+  Boolean(
+    remoteState.pairing &&
+      remoteState.pairing.expiresAt > Date.now() &&
+      session.challengedPairingPsk &&
+      macsEqual(remoteState.pairing.psk, session.challengedPairingPsk)
+  );
+
+const validHello = (message) =>
+  message?.t === 'hello' &&
+  message.v === REMOTE_PROTOCOL_VERSION &&
+  (message.mode === 'pair' || message.mode === 'session') &&
+  typeof message.pub === 'string' &&
+  message.pub.length <= 256 &&
+  typeof message.nonce === 'string' &&
+  message.nonce.length <= 128 &&
+  (message.mode === 'pair' || (typeof message.deviceId === 'string' && message.deviceId.length <= 128));
+
+const inboundCountForIp = (ip) => {
+  let count = 0;
+  for (const session of remoteState.inboundConnections) {
+    if (session.ip === ip) count += 1;
+  }
+  return count;
+};
+
+/**
+ * The single inbound entry point, shared by accepted TCP sockets and relay
+ * streams. `transport` is whichever pipe carried the connection; nothing below
+ * this line knows or cares which, and no relay-supplied value influences
+ * authentication.
+ */
+export const handleInboundConnection = (transport, { ip = null } = {}) => {
+  if (
+    isRateLimited(ip) ||
+    remoteState.inboundConnections.size >= MAX_INBOUND_CONNECTIONS ||
+    inboundCountForIp(ip) >= MAX_INBOUND_PER_IP
+  ) {
+    transport.destroy();
+    return;
+  }
+  const channel = new SecureChannel(transport, { maxFrame: HANDSHAKE_FRAME_BYTES });
+  const session = {
+    channel,
+    abortController: new AbortController(),
+    ip,
+    transportKind: transport.kind ?? 'unknown',
+    mode: null,
+    deviceId: null,
+    device: null,
+    ready: false,
+    stage: 'hello',
+    eph: null,
+    helloRaw: null,
+    keys: null,
+    transcript: null,
+    authRealPsk: false,
+    challengedPairingPsk: null,
+    // Chunked thread pulls in progress, one per thread (threadId → transfer).
+    threadTransfers: new Map(),
+    // Attachments the controller uploaded in this session: uploadId → file.
+    uploads: new Map(),
+    // Shell commands running for this controller (exec): execId → AbortController.
+    execs: new Map(),
+  };
+  // A peer that opens a slot and then says nothing is as much of an abuse as a
+  // bad MAC — it just costs the attacker less. Count it, so repeat offenders
+  // hit the per-IP rate limit instead of holding the connection cap forever.
+  const handshakeTimer = setTimeout(() => {
+    registerHandshakeFailure(ip);
+    channel.destroy();
+  }, HANDSHAKE_TIMEOUT_MS);
+  remoteState.inboundConnections.add(session);
+
+  channel.onClose(() => {
+    clearTimeout(handshakeTimer);
+    clearThreadTransfer(session);
+    discardUnfinishedUploads(session);
+    session.abortController.abort(new Error('The remote session closed.'));
+    remoteState.inboundConnections.delete(session);
+    cancelPendingRendererCommands('The controlling device disconnected.', {
+      unclaimedOnly: true,
+      session,
+    });
+    if (remoteState.hostSessions.delete(session) && session.ready) publishState();
+  });
+
+  channel.onMessage((message, raw) => {
+    if (session.stage === 'hello') {
+      if (!validHello(message)) {
+        registerHandshakeFailure(ip);
+        channel.destroy();
+        return;
+      }
+      session.mode = message.mode;
+      session.helloRaw = Buffer.from(raw);
+      let psk = null;
+      if (message.mode === 'pair') {
+        const current = activePairing();
+        if (current) {
+          psk = current.psk;
+          session.authRealPsk = true;
+          // Remember which code this connection was challenged against, so a
+          // later failure charges that code and not its replacement.
+          session.challengedPairingPsk = current.psk;
+        }
+      } else {
+        session.deviceId = message.deviceId;
+        session.device = remoteState.hostDevices.find((device) => device.id === message.deviceId) ?? null;
+        if (session.device && remoteState.currentUserId && session.device.userId === remoteState.currentUserId) {
+          psk = Buffer.from(session.device.secret, 'base64');
+          session.authRealPsk = true;
+        }
+      }
+      // Unknown device / no active pairing: continue with a random PSK so the
+      // failure is indistinguishable from a wrong secret (no enumeration).
+      if (!psk) psk = crypto.randomBytes(32);
+
+      session.eph = createEphemeralKeyPair();
+      const peerPublicDer = Buffer.from(message.pub, 'base64');
+      const ackRaw = channel.send({
+        t: 'helloAck',
+        v: REMOTE_PROTOCOL_VERSION,
+        pub: session.eph.publicDer.toString('base64'),
+        nonce: crypto.randomBytes(16).toString('base64'),
+      });
+      if (!ackRaw) return;
+      session.transcript = handshakeTranscript(session.helloRaw, ackRaw);
+      try {
+        session.keys = deriveHandshakeKeys({
+          privateKey: session.eph.privateKey,
+          peerPublicDer,
+          psk,
+          transcript: session.transcript,
+          isClient: false,
+        });
+      } catch {
+        registerHandshakeFailure(ip);
+        channel.destroy();
+        return;
+      }
+      session.stage = 'confirm';
+      return;
+    }
+
+    if (session.stage === 'confirm') {
+      const expected = confirmationMac(session.keys.macKey, 'client', session.transcript);
+      let received = null;
+      try {
+        received = Buffer.from(String(message?.mac ?? ''), 'base64');
+      } catch {}
+      if (!session.authRealPsk || !received || !macsEqual(expected, received)) {
+        // A pairing attempt while this machine shows no code can never
+        // succeed and is what a controller pairing by code alone sends to
+        // each of the account's machines in turn (pairByCode): don't let it
+        // count toward the rate limit that relay connections share, or a few
+        // mistyped codes would lock this machine out of the relay. Pairing
+        // attempts against a live code, and session handshakes, still count.
+        const pairWithoutCode = session.mode === 'pair' && !session.challengedPairingPsk;
+        if (!pairWithoutCode) registerHandshakeFailure(ip);
+        // Charge the attempt cap only for a genuine guess at a live code:
+        // authRealPsk means a pairing was active when this connection said
+        // hello, so the host answered with the real code's PSK and the peer
+        // got it wrong. Without that condition, connections parked BEFORE the
+        // user ever pressed "Generate code" could burn the new code seconds
+        // after it appears.
+        if (session.mode === 'pair') consumePairingAttempt(session.challengedPairingPsk);
+        channel.destroy();
+        return;
+      }
+      // The PSK was chosen at hello; re-authorize against live state before
+      // promoting. A connection parked between hello and confirm must not
+      // survive a revoke, a sign-out, or the listener being turned off — none
+      // of which can reach a session that is not yet in hostSessions.
+      if (session.mode === 'session') {
+        const device = remoteState.hostDevices.find((candidate) => candidate.id === session.deviceId);
+        if (
+          !hostAcceptingConnections() ||
+          !remoteState.currentUserId ||
+          !device ||
+          device.userId !== remoteState.currentUserId
+        ) {
+          channel.destroy();
+          return;
+        }
+        session.device = device;
+      } else if (!hostAcceptingConnections() || !remoteState.currentUserId || !isActivePairingChallenge(session)) {
+        channel.destroy();
+        return;
+      }
+      channel.send({
+        t: 'confirm',
+        mac: confirmationMac(session.keys.macKey, 'server', session.transcript).toString('base64'),
+      });
+      channel.enableEncryption(session.keys);
+      // Authenticated: allow full-size frames (thread transcripts).
+      channel.setMaxFrame(MAX_FRAME_BYTES);
+      clearTimeout(handshakeTimer);
+      session.stage = session.mode === 'pair' ? 'pairing' : 'established';
+      if (session.mode === 'pair') {
+        // Same-account authorization is separate from possession of the
+        // pairing code. Bind the controller's short-lived Orion Cloud proof
+        // to this connection and this host so it cannot be replayed against a
+        // different pairing session or used as an account bearer credential.
+        session.accountChallenge = crypto.randomBytes(32).toString('base64url');
+        channel.send({
+          t: 'pairChallenge',
+          host: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
+          challenge: session.accountChallenge,
+        });
+      } else {
+        session.ready = true;
+        session.device.lastSeenAt = new Date().toISOString();
+        void savePersistedState().catch(() => {});
+        remoteState.hostSessions.add(session);
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
+        channel.send({
+          t: 'welcome',
+          machine: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
+          userId: remoteState.currentUserId,
+          appVersion: remoteState.deps.getAppVersion?.() ?? null,
+          features: HOST_FEATURES,
+          // Where this machine listens on its own networks: a controller that
+          // reached it through the relay tries these first next time.
+          lan:
+            remoteState.listening && remoteState.listeningPort
+              ? { port: remoteState.listeningPort, addresses: lanAddresses() }
+              : null,
+          ...(antigravityHealth ? { health: { antigravity: antigravityHealth } } : {}),
+        });
+        publishState();
+      }
+      return;
+    }
+
+    if (session.stage === 'pairing') {
+      void handlePairRequest(session, message);
+      return;
+    }
+
+    if (session.stage === 'established') {
+      void handleHostRequest(session, message);
+    }
+  });
+};
+
+const handlePairRequest = async (session, message) => {
+  const ownsPairingSession = () =>
+    remoteState.inboundConnections.has(session) &&
+    session.stage === 'pairing' &&
+    hostAcceptingConnections() &&
+    Boolean(remoteState.currentUserId) &&
+    isActivePairingChallenge(session);
+  const fail = (error) => {
+    if (!remoteState.inboundConnections.has(session)) return;
+    session.channel.send({ t: 'res', reqId: message?.reqId ?? null, ok: false, error });
+    session.channel.close();
+  };
+  if (message?.t !== 'pair') return fail('Unexpected message.');
+  const deviceId = String(message?.device?.id ?? '');
+  const deviceName = String(message?.device?.name ?? '').slice(0, 120) || 'Unknown device';
+  const accountProof = String(message?.accountProof ?? '');
+  if (!deviceId || deviceId.length > 128) return fail('Invalid device id.');
+  if (!accountProof || accountProof.length > 16_384 || !session.accountChallenge) {
+    return fail('The controller did not provide a valid Durango account proof.');
+  }
+  let controllerUserId = null;
+  try {
+    controllerUserId = await remoteState.deps.verifyRemotePairingProof({
+      proof: accountProof,
+      challenge: session.accountChallenge,
+      machineId: remoteState.identity.machineId,
+      signal: session.abortController.signal,
+    });
+  } catch {}
+  if (!ownsPairingSession()) return;
+  await refreshAccount();
+  if (!ownsPairingSession()) return;
+  if (!remoteState.currentUserId) return fail('The host is signed out.');
+  if (!controllerUserId || controllerUserId !== remoteState.currentUserId) {
+    return fail('Both machines must be signed in to the same Durango account.');
+  }
+  if (deviceId === remoteState.identity.machineId) return fail('A machine cannot pair with itself.');
+  try {
+    requirePairingPersistence();
+  } catch (error) {
+    return fail(error?.message ?? String(error));
+  }
+
+  const secret = crypto.randomBytes(32).toString('base64');
+  const pairingUserId = remoteState.currentUserId;
+  const stillOwnsPairing = () => ownsPairingSession() && remoteState.currentUserId === pairingUserId;
+  let outcome;
+  try {
+    outcome = await mutatePersistedState({
+      canStart: stillOwnsPairing,
+      canCommit: stillOwnsPairing,
+      mutate: () => {
+        remoteState.hostDevices = remoteState.hostDevices.filter((device) => device.id !== deviceId);
+        remoteState.hostDevices.push({
+          id: deviceId,
+          name: deviceName,
+          userId: pairingUserId,
+          secret,
+          pairedAt: new Date().toISOString(),
+          lastSeenAt: null,
+        });
+      },
+      // No await may separate the final ownership check, delivery of the
+      // credential, and retirement of the single-use code.
+      afterPersist: () => {
+        // The replacement is durable now. Retire every session and unclaimed
+        // renderer command authorized by the previous device secret before
+        // handing the new secret to this pairing connection.
+        retireHostDeviceAuthorization(deviceId, 'This controlling device was paired again.');
+        session.channel.send({
+          t: 'res',
+          reqId: message?.reqId ?? null,
+          ok: true,
+          host: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
+          userId: pairingUserId,
+          secret,
+        });
+        cancelRemotePairing({ preserveSession: session });
+        session.channel.close();
+      },
+    });
+  } catch (error) {
+    return fail(error?.message ?? String(error));
+  }
+  if (!outcome.committed) return;
+  publishState();
+};
+
+// Renderer command bridge (host side): remote runTurn/stopTurn are executed by
+// the host's renderer exactly like local user actions, so the host UI and
+// store stay authoritative. Same shape as the orchestration spawnRequest flow.
+const currentHostSessionDevice = (session) => {
+  const device = remoteState.hostDevices.find((candidate) => candidate.id === session?.deviceId);
+  if (
+    !remoteState.settings.enabled ||
+    !remoteState.settings.allowIncoming ||
+    !remoteState.currentUserId ||
+    !hostAcceptingConnections() ||
+    !session?.ready ||
+    session.channel?.closed ||
+    !remoteState.hostSessions.has(session) ||
+    !device ||
+    device !== session.device ||
+    device.userId !== remoteState.currentUserId
+  ) {
+    return null;
+  }
+  return device;
+};
+
+const hostDeviceAuthorizationGeneration = (deviceId) =>
+  remoteState.hostDeviceAuthorizationGenerations.get(deviceId) ?? 0;
+
+const pendingRendererCommandIsAuthorized = (pending) => {
+  const { authorization } = pending;
+  const device = currentHostSessionDevice(authorization?.session);
+  return Boolean(
+    device &&
+      authorization.hostGeneration === remoteState.hostAuthorizationGeneration &&
+      authorization.deviceGeneration === hostDeviceAuthorizationGeneration(device.id)
+  );
+};
+
+const settlePendingRendererCommand = (commandId, pending, result) => {
+  if (remoteState.pendingRendererCommands.get(commandId) !== pending) return false;
+  remoteState.pendingRendererCommands.delete(commandId);
+  clearTimeout(pending.timer);
+  pending.resolve(result);
+  return true;
+};
+
+export const cancelPendingRendererCommands = (
+  error,
+  { unclaimedOnly = false, session = null, deviceId = null } = {}
+) => {
+  for (const [commandId, pending] of remoteState.pendingRendererCommands) {
+    if (unclaimedOnly && pending.claimed) continue;
+    if (session && pending.authorization?.session !== session) continue;
+    if (deviceId && pending.authorization?.deviceId !== deviceId) continue;
+    settlePendingRendererCommand(commandId, pending, { ok: false, error });
+  }
+};
+
+export const notifyRemoteCommandRendererLost = () => {
+  cancelPendingRendererCommands(
+    'Open a Durango Code window on the host to run remote commands.',
+    { unclaimedOnly: true }
+  );
+};
+
+const retireHostDeviceAuthorization = (deviceId, reason) => {
+  remoteState.hostDeviceAuthorizationGenerations.set(
+    deviceId,
+    hostDeviceAuthorizationGeneration(deviceId) + 1
+  );
+  cancelPendingRendererCommands(reason, { unclaimedOnly: true, deviceId });
+  // Includes established sessions and connections parked between hello and
+  // confirm. Rotation/revocation retires the old credential everywhere.
+  for (const session of [...remoteState.inboundConnections]) {
+    if (session.deviceId === deviceId) session.channel.destroy(new Error(reason));
+  }
+};
+
+const requestRendererCommand = (command, timeoutMs, session, onClaim = null) => {
+  const device = currentHostSessionDevice(session);
+  if (!device) {
+    return Promise.resolve({ ok: false, error: 'The controlling device is no longer authorized.' });
+  }
+  const commandId = crypto.randomUUID();
+  const expiresAt = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const pending = remoteState.pendingRendererCommands.get(commandId);
+      if (pending) {
+        settlePendingRendererCommand(commandId, pending, {
+          ok: false,
+          error: 'The host did not respond in time.',
+        });
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    const pending = {
+      resolve,
+      timer,
+      claimed: false,
+      onClaim,
+      authorization: {
+        session,
+        deviceId: device.id,
+        hostGeneration: remoteState.hostAuthorizationGeneration,
+        deviceGeneration: hostDeviceAuthorizationGeneration(device.id),
+      },
+    };
+    remoteState.pendingRendererCommands.set(commandId, pending);
+    const delivered = remoteState.deps.dispatchRendererCommand({ commandId, expiresAt, command });
+    // On macOS the app remains alive after its last window closes. Reject
+    // immediately when broadcast had no renderer recipient instead of leaving
+    // the controller waiting for the command timeout.
+    if (delivered === 0 && remoteState.pendingRendererCommands.get(commandId) === pending) {
+      settlePendingRendererCommand(commandId, pending, {
+        ok: false,
+        error: 'Open a Durango Code window on the host to run remote commands.',
+      });
+    }
+  });
+};
+
+// A run command may spend most of its timeout downloading linked-task media or
+// preparing an embedded terminal. The renderer atomically claims ownership
+// immediately before it starts the actual turn. Once claimed, the startup
+// deadline can no longer report a timeout before that start; a shorter result
+// deadline still protects against a renderer disappearing mid-response.
+export const claimRemoteCommand = ({ commandId, threadId } = {}) => {
+  const pending = remoteState.pendingRendererCommands.get(commandId);
+  if (!pending || pending.claimed) return { ok: false };
+  if (!pendingRendererCommandIsAuthorized(pending)) {
+    settlePendingRendererCommand(commandId, pending, {
+      ok: false,
+      error: 'The controlling device is no longer authorized.',
+    });
+    return { ok: false };
+  }
+  pending.claimed = true;
+  clearTimeout(pending.timer);
+  const completionTimeoutMs = Number.isFinite(remoteState.deps?.rendererCommandCompletionTimeoutMs)
+    ? Math.max(1, remoteState.deps.rendererCommandCompletionTimeoutMs)
+    : REQUEST_TIMEOUT_MS;
+  pending.timer = setTimeout(() => {
+    if (remoteState.pendingRendererCommands.get(commandId) !== pending) return;
+    remoteState.pendingRendererCommands.delete(commandId);
+    pending.resolve({ ok: false, error: 'The host did not confirm the remote command in time.' });
+  }, completionTimeoutMs);
+  pending.timer.unref?.();
+  try {
+    pending.onClaim?.(completionTimeoutMs, typeof threadId === 'string' ? threadId : null);
+  } catch {}
+  return { ok: true };
+};
+
+export const resolveRemoteCommand = (payload) => {
+  const pending = remoteState.pendingRendererCommands.get(payload?.commandId);
+  if (!pending) return { ok: false };
+  settlePendingRendererCommand(payload.commandId, pending, {
+    ok: payload?.ok === true,
+    threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
+    projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,
+    error: typeof payload?.error === 'string' ? payload.error : undefined,
+  });
+  return { ok: true };
+};
+
+const buildSnapshot = async () => {
+  const state = (await remoteState.deps.readStoreState()) ?? {};
+  const threadIndex = remoteState.deps.readThreadsIndex
+    ? await remoteState.deps.readThreadsIndex()
+    : { entries: (await remoteState.deps.readThreadsFile())?.threads ?? [] };
+  const entries = Array.isArray(threadIndex?.entries) ? threadIndex.entries : [];
+  // A thread whose subagent waits on the user waits on the user: roll
+  // questions and actions up to the top-level thread a controller lists.
+  const rootOf = (() => {
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    return (id) => {
+      let current = id;
+      const seen = new Set();
+      for (;;) {
+        const parentId = parentIdOf(byId.get(current));
+        if (!parentId || seen.has(parentId) || !byId.has(parentId)) return current;
+        seen.add(current);
+        current = parentId;
+      }
+    };
+  })();
+  const waitingRoots = new Set();
+  const actionsByRoot = new Map();
+  for (const entry of entries) {
+    const shell = entry?.shell ?? entry;
+    if (!shell?.id || shell.remote) continue;
+    const root = rootOf(shell.id);
+    if (remoteState.deps.hasPendingQuestions?.(shell.id) === true) waitingRoots.add(root);
+    if (Array.isArray(shell.userActions) && shell.userActions.length > 0) {
+      if (!actionsByRoot.has(root)) actionsByRoot.set(root, []);
+      actionsByRoot.get(root).push(...shell.userActions.map((action) => ({ ...action, ownerThreadId: shell.id })));
+    }
+  }
+  const projects = [
+    ...(state.noProject ? [state.noProject] : []),
+    ...(Array.isArray(state.projects) ? state.projects : []),
+  ];
+  // Durango Source repository ids let a controller match these projects to
+  // its own checkouts of the same repositories.
+  const repoIds = remoteState.deps.projectRepoIds
+    ? await remoteState.deps.projectRepoIds(projects).catch(() => null)
+    : null;
+  return {
+    machine: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
+    capturedAt: new Date().toISOString(),
+    // Remote clients group threads by these entries. Include the scratch
+    // workspace on the wire without adding it to the host's saved projects.
+    projects: projects.map((project) => ({
+      id: project.id,
+      name: project.name,
+      path: project.path,
+      repoId: repoIds?.get?.(project.path) ?? null,
+    })),
+    threads: entries
+      .map((entry) => ({ shell: entry?.shell ?? entry, summary: entry?.summary ?? null, entry }))
+      // A thread that itself runs on another machine is that machine's to
+      // list: mirroring a mirror would loop between two paired machines.
+      .filter(({ shell }) => shell && typeof shell.id === 'string' && !shell.remote)
+      .map(({ shell, summary, entry }) => {
+        const base = {
+          id: shell.id,
+          projectId: shell.projectId,
+          parentThreadId: shell.parentThreadId ?? null,
+          subagent: Boolean(shell.subagent),
+          // Its type (Explore, general-purpose, …), for a controller's subagent switcher.
+          ...(typeof shell.subagent?.kind === 'string' && shell.subagent.kind
+            ? { subagentKind: shell.subagent.kind.slice(0, 200) }
+            : {}),
+          // Started by an agent on a paired machine: that machine lists it
+          // under the thread there instead of in its sidebar.
+          ...(typeof shell.spawnedBy?.machineId === 'string' && typeof shell.spawnedBy?.threadId === 'string'
+            ? { spawnedBy: { machineId: shell.spawnedBy.machineId, threadId: shell.spawnedBy.threadId } }
+            : {}),
+          title: shell.title,
+          status: shell.status,
+          modelId: shell.modelId,
+          createdAt: shell.createdAt,
+          updatedAt: entry.updatedAt ?? summary?.lastMessage?.ts ?? shell.messages?.at?.(-1)?.ts ?? shell.createdAt,
+          messageCount: Number.isSafeInteger(entry.messageCount)
+            ? entry.messageCount
+            : Number.isSafeInteger(summary?.messageCount)
+              ? summary.messageCount
+              : Array.isArray(shell.messages)
+                ? shell.messages.length
+                : 0,
+        };
+        // Subagent threads ride along for clients that show them under their
+        // parent (app.durango.sh, a desktop's subagent switcher); the details
+        // below are for listing threads in a controller's sidebar, which
+        // never lists them.
+        if (base.parentThreadId || base.subagent) return base;
+        const userActions = actionsByRoot.get(shell.id) ?? [];
+        return {
+          ...base,
+          ...(summary && typeof summary === 'object' ? { summary } : {}),
+          // What the thread (or a subagent of it) waits on the user for, so a
+          // controller's sidebar can say "Needs you" without opening it.
+          ...(userActions.length > 0 ? { userActions } : {}),
+          ...(waitingRoots.has(shell.id) ? { waitingOnQuestion: true } : {}),
+          // Where the thread sits in the sidebar there. A controller follows
+          // changes to these (settle, snooze, pin) and sends its own back
+          // (`threadState`), so both machines file the thread the same way.
+          settledAt: optionalString(shell.settledAt),
+          snoozedAt: optionalString(shell.snoozedAt),
+          pinnedAt: optionalString(shell.pinnedAt),
+          hiddenFromRecent: shell.hiddenFromRecent === true,
+          workspaceName: optionalString(shell.durangoWorkspace?.name),
+          ...(optionalString(shell.startedByBot) ? { startedByBot: optionalString(shell.startedByBot) } : {}),
+          ...(optionalString(shell.startedByBotId) ? { startedByBotId: optionalString(shell.startedByBotId) } : {}),
+          // What the controller's prompt box shows for the thread.
+          settings: Object.fromEntries(
+            [
+              'accessMode',
+              'codexReasoningEffort',
+              'codexServiceTier',
+              'claudeReasoningEffort',
+              'claudeContextWindow',
+              'grokReasoningEffort',
+              'museReasoningEffort',
+              'antigravityReasoningEffort',
+              'openCodeReasoningEffort',
+            ]
+              .filter((key) => typeof shell[key] === 'string')
+              .map((key) => [key, shell[key]])
+          ),
+        };
+      }),
+  };
+};
+
+// A frame larger than MAX_FRAME_BYTES ends the connection, so a host with
+// very many threads sends its snapshot without the listing details (counts
+// and times stay) rather than not at all.
+const SNAPSHOT_SOFT_LIMIT_BYTES = 6 * 1024 * 1024;
+const fitSnapshot = (snapshot) => {
+  if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= SNAPSHOT_SOFT_LIMIT_BYTES) return snapshot;
+  return {
+    ...snapshot,
+    threads: snapshot.threads.map(({ summary: _summary, settings: _settings, ...thread }) => thread),
+  };
+};
+
+// Kept in sync with src/app/remote-control-policy.ts (remoteThreadRuntime):
+// remote turns on Claude Code CLI terminal threads are rejected there, so the
+// model catalog must not offer that entry to remote controllers either.
+const REMOTE_UNSUPPORTED_MODEL_ID = 'claude:claude-code-cli';
+
+// Shape every entry explicitly: the discovered catalog is an internal object
+// (per-provider CLI details may grow fields) and must not be serialized
+// verbatim onto the wire.
+const buildModelCatalog = (models) =>
+  (Array.isArray(models) ? models : [])
+    .filter((model) => typeof model?.id === 'string' && model.id !== REMOTE_UNSUPPORTED_MODEL_ID)
+    .map((model) => ({
+      id: model.id,
+      providerId: String(model.providerId ?? ''),
+      providerLabel: String(model.providerLabel ?? ''),
+      label: String(model.label ?? ''),
+      slug: String(model.slug ?? ''),
+      ...(typeof model.shortcut === 'string' ? { shortcut: model.shortcut } : {}),
+      ...(model.favorite === true ? { favorite: true } : {}),
+      ...(Array.isArray(model.reasoningVariants)
+        ? { reasoningVariants: model.reasoningVariants.filter((value) => typeof value === 'string') }
+        : {}),
+      ...(typeof model.available === 'boolean' ? { available: model.available } : {}),
+      ...(typeof model.unavailableReason === 'string'
+        ? { unavailableReason: model.unavailableReason }
+        : {}),
+    }));
+
+// A controller may pull a few large threads at once (one per open pane), so
+// transfers are kept per thread, a few at most: the oldest goes first.
+const MAX_THREAD_TRANSFERS = 2;
+
+const dropThreadTransfer = (session, threadId) => {
+  const transfer = session.threadTransfers?.get(threadId);
+  if (!transfer) return;
+  clearTimeout(transfer.expiryTimer);
+  session.threadTransfers.delete(threadId);
+};
+
+const clearThreadTransfer = (session) => {
+  for (const threadId of [...(session.threadTransfers?.keys() ?? [])]) dropThreadTransfer(session, threadId);
+};
+
+const retainThreadTransfer = (session, threadId, serialized) => {
+  dropThreadTransfer(session, threadId);
+  while (session.threadTransfers.size >= MAX_THREAD_TRANSFERS) {
+    dropThreadTransfer(session, session.threadTransfers.keys().next().value);
+  }
+  const transfer = {
+    threadId,
+    serialized,
+    version: crypto.createHash('sha256').update(serialized).digest('base64url'),
+    expiryTimer: null,
+  };
+  transfer.expiryTimer = setTimeout(() => {
+    if (session.threadTransfers.get(threadId) === transfer) session.threadTransfers.delete(threadId);
+  }, THREAD_TRANSFER_TTL_MS);
+  transfer.expiryTimer.unref?.();
+  session.threadTransfers.set(threadId, transfer);
+  return transfer;
+};
+
+const indexEntries = async () => {
+  if (!remoteState.deps?.readThreadsIndex) return [];
+  try {
+    const index = await remoteState.deps.readThreadsIndex();
+    return Array.isArray(index?.entries) ? index.entries : [];
+  } catch {
+    return [];
+  }
+};
+
+const parentIdOf = (entry) => entry?.parentThreadId ?? entry?.shell?.parentThreadId ?? null;
+
+/** A thread's subagent threads here, at any depth. */
+const descendantThreadIds = async (threadId, entries = null) => {
+  const all = entries ?? (await indexEntries());
+  const children = new Map();
+  for (const entry of all) {
+    const parentId = parentIdOf(entry);
+    if (!parentId) continue;
+    if (!children.has(parentId)) children.set(parentId, []);
+    children.get(parentId).push(entry.id);
+  }
+  const found = [];
+  const queue = [threadId];
+  const seen = new Set(queue);
+  while (queue.length > 0 && found.length < 500) {
+    for (const child of children.get(queue.shift()) ?? []) {
+      if (seen.has(child)) continue;
+      seen.add(child);
+      found.push(child);
+      queue.push(child);
+    }
+  }
+  return found;
+};
+
+/**
+ * The actions a thread or any of its subagents waits on the user for here,
+ * each with the thread that asked (`ownerThreadId`): a controller shows them
+ * on the thread it lists (it doesn't list subagents).
+ */
+const pendingUserActionsOf = async (threadId, entries = null) => {
+  const all = entries ?? (await indexEntries());
+  const byId = new Map(all.map((entry) => [entry.id, entry]));
+  const ids = [threadId, ...(await descendantThreadIds(threadId, all))];
+  return ids.flatMap((id) => {
+    const actions = byId.get(id)?.shell?.userActions;
+    return Array.isArray(actions) ? actions.map((action) => ({ ...action, ownerThreadId: id })) : [];
+  });
+};
+
+// The stored version of a thread (its threads-index hash), so a controller
+// that already has it can skip the transfer.
+const storedThreadVersion = async (threadId) => {
+  if (!remoteState.deps?.readThreadsIndex) return null;
+  try {
+    const index = await remoteState.deps.readThreadsIndex();
+    const entry = (index?.entries ?? []).find((candidate) => candidate?.id === threadId);
+    return typeof entry?.hash === 'string' ? entry.hash : null;
+  } catch {
+    return null;
+  }
+};
+
+const threadResponseFitsFrame = (reqId, serialized) =>
+  Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ok: true, thread: null }), 'utf8') -
+    Buffer.byteLength('null', 'utf8') +
+    serialized.length +
+    ENCRYPTED_FRAME_OVERHEAD_BYTES <=
+  MAX_FRAME_BYTES;
+
+// Shell commands running at once for one controller.
+const MAX_EXECS_PER_SESSION = 16;
+
+const handleExec = async (session, message) => {
+  // The slot is taken before anything is awaited: the limit holds for
+  // requests that arrive together, and an execCancel that comes while the
+  // project is looked up still finds the command.
+  if (session.execs.size >= MAX_EXECS_PER_SESSION) {
+    return { ok: false, error: `${MAX_EXECS_PER_SESSION} commands are already running here for that machine.` };
+  }
+  const execId =
+    typeof message?.execId === 'string' && message.execId && message.execId.length <= 128
+      ? message.execId
+      : crypto.randomUUID();
+  if (session.execs.has(execId)) return { ok: false, error: 'A command with that id is already running.' };
+  const controller = new AbortController();
+  session.execs.set(execId, controller);
+  try {
+    // A project of this machine (its id, from the snapshot) is the base
+    // folder for a relative cwd.
+    let baseDir = null;
+    if (typeof message?.projectId === 'string' && message.projectId) {
+      const state = (await remoteState.deps.readStoreState()) ?? {};
+      const project = [
+        ...(state.noProject ? [state.noProject] : []),
+        ...(Array.isArray(state.projects) ? state.projects : []),
+      ].find((candidate) => candidate?.id === message.projectId);
+      if (!project?.path) return { ok: false, error: 'Project not found on this machine.' };
+      baseDir = project.path;
+    }
+    return await runExecCommand({
+      command: message?.command,
+      cwd: typeof message?.cwd === 'string' ? message.cwd.slice(0, 4096) : undefined,
+      baseDir,
+      stdin: typeof message?.stdin === 'string' ? message.stdin : undefined,
+      timeoutMs: Number(message?.timeoutMs),
+      signal: AbortSignal.any([controller.signal, session.abortController.signal]),
+      env: {
+        DURANGO_REMOTE_MACHINE: String(session.device?.name ?? 'Remote').slice(0, 120),
+      },
+    });
+  } finally {
+    if (session.execs.get(execId) === controller) session.execs.delete(execId);
+  }
+};
+
+const handleHostRequest = async (session, message) => {
+  if (!currentHostSessionDevice(session)) {
+    session.channel.destroy();
+    return;
+  }
+  const reqId =
+    typeof message?.reqId === 'string' && message.reqId.length <= 128 ? message.reqId : null;
+  const respond = (payload) => {
+    if (!session.channel.closed) session.channel.send({ t: 'res', reqId, ...payload });
+  };
+  const acknowledgeClaim = (completionTimeoutMs, threadId = null) => {
+    if (session.channel.closed) return;
+    const claimedThreadId =
+      typeof threadId === 'string' && threadId && threadId.length <= 128 ? threadId : null;
+    // The turn's thread streams to this controller from the start (it can't
+    // follow a new thread before it knows its id).
+    if (claimedThreadId && session.followedThreads && session.followedThreads.size < 128) {
+      session.followedThreads.add(claimedThreadId);
+    }
+    session.channel.send({
+      t: 'claimed',
+      reqId,
+      completionTimeoutMs,
+      ...(claimedThreadId ? { threadId: claimedThreadId } : {}),
+    });
+  };
+  try {
+    switch (message?.t) {
+      case 'ping': {
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
+        respond({
+          ok: true,
+          ...(antigravityHealth ? { health: { antigravity: antigravityHealth } } : {}),
+        });
+        return;
+      }
+      case 'health': {
+        const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
+        respond({
+          ok: true,
+          health: {
+            antigravity: antigravityHealth,
+          },
+        });
+        return;
+      }
+      case 'snapshot':
+        // Touch cached Antigravity health non-blockingly so periodic thread-snapshot
+        // polls kick off background TTL refreshes (pushing `hostHealth` once ready)
+        // without delaying the snapshot response.
+        readLocalAntigravityHealth({ triggerRefresh: true });
+        respond({ ok: true, snapshot: fitSnapshot(await buildSnapshot()) });
+        return;
+      case 'models':
+        respond({ ok: true, models: buildModelCatalog(await remoteState.deps.listAgentModels()) });
+        return;
+      case 'attachmentUpload':
+        respond(await handleAttachmentUpload(session, message));
+        return;
+      case 'attachmentRead':
+        respond(await handleAttachmentRead(message));
+        return;
+      case 'uploadOpen':
+        respond(await handleUploadOpen(session, message));
+        return;
+      case 'uploadChunk':
+        respond(await handleUploadChunk(session, message));
+        return;
+      case 'uploadStatus':
+        respond(handleUploadStatus(session, message));
+        return;
+      case 'uploadDiscard':
+        respond(handleUploadDiscard(session, message));
+        return;
+      case 'follow': {
+        // The threads this controller shows: their streams come through.
+        session.followedThreads = new Set(
+          (Array.isArray(message?.threadIds) ? message.threadIds : [])
+            .slice(0, 64)
+            .map((id) => String(id).slice(0, 128))
+        );
+        respond({ ok: true });
+        return;
+      }
+      case 'questions': {
+        // The questions and approvals a thread's agent (or one of its
+        // subagents) is waiting on here.
+        const threadId = String(message?.threadId ?? '');
+        const ids = [threadId, ...(await descendantThreadIds(threadId))];
+        const questions = remoteState.deps.listAgentQuestions
+          ? (await Promise.all(ids.map((id) => remoteState.deps.listAgentQuestions(id)))).flat()
+          : null;
+        if (!Array.isArray(questions)) {
+          respond({ ok: false, error: 'This machine cannot share agent questions. Update Durango Code on it.' });
+          return;
+        }
+        respond({ ok: true, questions });
+        return;
+      }
+      case 'answerQuestion': {
+        // Answered here exactly as this machine's own question card would.
+        const answers = message?.answers;
+        if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+          respond({ ok: false, error: 'Invalid answers.' });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'answerQuestion',
+            threadId: String(message?.threadId ?? ''),
+            runId: String(message?.runId ?? ''),
+            requestId:
+              typeof message?.requestId === 'number' ? message.requestId : String(message?.requestId ?? ''),
+            answers: Object.fromEntries(
+              Object.entries(answers)
+                .slice(0, 50)
+                .map(([key, values]) => [
+                  String(key).slice(0, 200),
+                  (Array.isArray(values) ? values : []).slice(0, 50).map((value) => String(value).slice(0, 20_000)),
+                ])
+            ),
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
+      case 'userAction': {
+        // Done, Reply, Dismiss or Watch on an action a thread here asked for.
+        const op = message?.op;
+        if (op !== 'done' && op !== 'reply' && op !== 'dismiss' && op !== 'watch' && op !== 'secret') {
+          respond({ ok: false, error: 'Invalid user action operation.' });
+          return;
+        }
+        // A request_secret card's answer: the value (or a decline), for this
+        // machine's agent, never stored on the controller.
+        const secretAnswer =
+          op !== 'secret'
+            ? null
+            : message?.secretAnswer?.type === 'save' && typeof message.secretAnswer.value === 'string'
+              ? { type: 'save', value: message.secretAnswer.value.slice(0, 100_000) }
+              : message?.secretAnswer?.type === 'decline'
+                ? { type: 'decline' }
+                : undefined;
+        if (secretAnswer === undefined) {
+          respond({ ok: false, error: 'Invalid secret answer.' });
+          return;
+        }
+        let attachments;
+        try {
+          attachments = resolveUploadedAttachments(session, message?.attachments);
+        } catch (error) {
+          respond({ ok: false, error: error?.message ?? String(error) });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'userAction',
+            threadId: String(message?.threadId ?? ''),
+            actionId: String(message?.actionId ?? ''),
+            op,
+            ...(op === 'reply' ? { reply: String(message?.reply ?? '').slice(0, 200_000), attachments } : {}),
+            ...(op === 'watch' ? { watching: message?.watching === true } : {}),
+            ...(secretAnswer ? { secretAnswer } : {}),
+            // A bot of the controller answering for the person (answer_thread_request):
+            // shown with the answer, and never a secret card's.
+            ...(op !== 'secret' &&
+            op !== 'watch' &&
+            typeof message?.answeredBy?.botName === 'string' &&
+            message.answeredBy.botName.trim()
+              ? { answeredBy: { botName: message.answeredBy.botName.trim().slice(0, 80) } }
+              : {}),
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        settleUploadedAttachments(session, attachments, result?.ok === true);
+        respond(result);
+        return;
+      }
+      case 'threadGit': {
+        // Where a thread works on this machine: its branch (and workspace),
+        // for the controller's prompt box.
+        if (typeof remoteState.deps?.threadGitState !== 'function') {
+          respond({ ok: false, error: 'This machine cannot report branches. Update Durango Code on it.' });
+          return;
+        }
+        respond(await remoteState.deps.threadGitState(String(message?.threadId ?? '')));
+        return;
+      }
+      case 'thread': {
+        const threadId = String(message?.threadId ?? '');
+        const isContinuation = message?.threadOffset !== undefined;
+        if (isContinuation) {
+          if (message?.threadChunking !== true) {
+            respond({
+              ok: false,
+              error: 'This thread is too large for this version of the controller. Update Durango Code and try again.',
+            });
+            return;
+          }
+          const transfer = session.threadTransfers.get(threadId);
+          if (
+            !transfer ||
+            transfer.threadId !== threadId ||
+            typeof message?.threadVersion !== 'string' ||
+            message.threadVersion !== transfer.version
+          ) {
+            respond({ ok: false, error: 'The thread transfer expired. Refresh and try again.' });
+            return;
+          }
+          const offset = Number(message.threadOffset);
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset >= transfer.serialized.length) {
+            respond({ ok: false, error: 'Invalid thread chunk offset.' });
+            return;
+          }
+          const end = Math.min(transfer.serialized.length, offset + THREAD_CHUNK_BYTES);
+          respond({
+            ok: true,
+            threadChunk: transfer.serialized.subarray(offset, end).toString('base64'),
+            threadOffset: offset,
+            nextThreadOffset: end < transfer.serialized.length ? end : null,
+            threadVersion: transfer.version,
+            threadBytes: transfer.serialized.length,
+          });
+          return;
+        }
+        // The controller's copy is current: nothing to send.
+        const storedVersion = await storedThreadVersion(threadId);
+        if (storedVersion && typeof message?.knownVersion === 'string' && message.knownVersion === storedVersion) {
+          respond({ ok: true, unchanged: true, storedVersion });
+          return;
+        }
+        let thread = null;
+        try {
+          if (remoteState.deps.readThreadById) {
+            thread = await remoteState.deps.readThreadById(threadId);
+          } else {
+            const threadsFile = await remoteState.deps.readThreadsFile({ threadId });
+            thread = (threadsFile?.threads ?? []).find((candidate) => candidate?.id === threadId) ?? null;
+          }
+        } catch {}
+        if (!thread) {
+          respond({ ok: false, error: 'Thread not found on the host (it may not be saved yet).' });
+          return;
+        }
+        const serialized = Buffer.from(JSON.stringify(thread), 'utf8');
+        if (serialized.length > MAX_THREAD_TRANSFER_BYTES) {
+          respond({ ok: false, error: 'This thread is too large to transfer safely.' });
+          return;
+        }
+        const pendingUserActions = await pendingUserActionsOf(threadId);
+        // Settled, snoozed and pinned, read with the status the thread
+        // carries: the controller records it like a listing's, so an older
+        // response never leaves the mirror filed differently for good.
+        const sidebarState = Object.fromEntries(
+          THREAD_SIDEBAR_STATE_KEYS.map((key) => [key, optionalString(thread[key])])
+        );
+        const directPayload = {
+          ok: true,
+          thread,
+          pendingUserActions,
+          sidebarState,
+          ...(storedVersion ? { storedVersion } : {}),
+        };
+        // Keep the original response shape for ordinary transcripts and older
+        // controllers. Oversized transcripts use a pull-based byte transfer:
+        // the controller requests the next chunk only after receiving this
+        // one, so the host never queues the entire transcript to a slow peer.
+        if (message?.threadOffset === undefined && threadResponseFitsFrame(reqId, serialized)) {
+          respond(directPayload);
+          return;
+        }
+        if (message?.threadChunking !== true) {
+          respond({
+            ok: false,
+            error: 'This thread is too large for this version of the controller. Update Durango Code and try again.',
+          });
+          return;
+        }
+        const transfer = retainThreadTransfer(session, threadId, serialized);
+        const end = Math.min(serialized.length, THREAD_CHUNK_BYTES);
+        respond({
+          ok: true,
+          threadChunk: serialized.subarray(0, end).toString('base64'),
+          threadOffset: 0,
+          nextThreadOffset: end < serialized.length ? end : null,
+          threadVersion: transfer.version,
+          threadBytes: serialized.length,
+          pendingUserActions,
+          sidebarState,
+          ...(storedVersion ? { storedVersion } : {}),
+        });
+        return;
+      }
+      case 'runTurn': {
+        const prompt = typeof message?.prompt === 'string' ? message.prompt.trim() : '';
+        const hasAttachments = Array.isArray(message?.attachments) && message.attachments.length > 0;
+        if (!prompt && !hasAttachments) {
+          respond({ ok: false, error: 'Empty prompt.' });
+          return;
+        }
+        let attachments;
+        try {
+          attachments = resolveUploadedAttachments(session, message?.attachments);
+        } catch (error) {
+          respond({ ok: false, error: error?.message ?? String(error) });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'runTurn',
+            prompt: prompt.slice(0, 200_000),
+            ...(attachments.length > 0 ? { attachments } : {}),
+            // Context the agent gets but the transcript doesn't show: the
+            // controller's copies of threads the prompt @-mentions that this
+            // machine can't read itself.
+            ...(typeof message?.context === 'string' && message.context.trim()
+              ? { context: message.context.slice(0, MAX_TURN_CONTEXT_CHARS) }
+              : {}),
+            threadId: typeof message?.threadId === 'string' ? message.threadId : undefined,
+            projectId: typeof message?.projectId === 'string' ? message.projectId : undefined,
+            modelId: typeof message?.modelId === 'string' ? message.modelId : undefined,
+            accessMode: sanitizeAccessMode(message?.accessMode),
+            reasoningEffort: sanitizeReasoningEffort(message?.reasoningEffort),
+            codexServiceTier: sanitizeCodexServiceTier(message?.codexServiceTier),
+            claudeContextWindow: sanitizeClaudeContextWindow(message?.claudeContextWindow),
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+            // An agent of the controller sent this turn (machine_run_agent).
+            // In a thread that agent created, its non-blocking questions go
+            // back to that agent in the reply, not to a card here (App.tsx).
+            ...(message?.fromAgent === true ? { fromAgent: true } : {}),
+            // A new thread an agent of the controller started (machine_run_agent):
+            // its subagent, listed back to that controller under the thread there.
+            ...(typeof message?.spawnedBy?.threadId === 'string' &&
+            message.spawnedBy.threadId &&
+            message.spawnedBy.threadId.length <= 200 &&
+            typeof message?.threadId !== 'string'
+              ? {
+                  spawnedBy: {
+                    machineId: session.deviceId,
+                    machineName: session.device?.name ?? 'Remote',
+                    threadId: message.spawnedBy.threadId,
+                  },
+                }
+              : {}),
+          },
+          Number.isFinite(remoteState.deps?.runTurnTimeoutMs)
+            ? Math.max(1, remoteState.deps.runTurnTimeoutMs)
+            : RUN_TURN_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        settleUploadedAttachments(session, attachments, result?.ok === true);
+        respond(result);
+        return;
+      }
+      case 'checkoutSource': {
+        // The controller wants to run in a Durango Source repository this
+        // machine may not have: clone it (main/source-checkout.js), add it as
+        // a project, and answer its project id for a following runTurn.
+        if (typeof remoteState.deps?.checkoutSourceProject !== 'function') {
+          respond({
+            ok: false,
+            error: 'This machine cannot check out Durango Source repositories. Update Durango Code on it.',
+          });
+          return;
+        }
+        const repoId = typeof message?.repoId === 'string' ? message.repoId : '';
+        const name = typeof message?.name === 'string' ? message.name.slice(0, 200) : null;
+        try {
+          const project = await remoteState.deps.checkoutSourceProject({ repoId, name });
+          respond({ ok: true, projectId: project.id, projectName: project.name, path: project.path });
+        } catch (error) {
+          respond({ ok: false, error: error?.message ?? String(error) });
+        }
+        return;
+      }
+      case 'steerTurn': {
+        // A message for the turn running here right now: delivered into it
+        // like this machine's own "Steer now", or refused (never queued here).
+        const prompt = typeof message?.prompt === 'string' ? message.prompt.trim() : '';
+        const hasAttachments = Array.isArray(message?.attachments) && message.attachments.length > 0;
+        if (!prompt && !hasAttachments) {
+          respond({ ok: false, error: 'Empty prompt.' });
+          return;
+        }
+        let attachments;
+        try {
+          attachments = resolveUploadedAttachments(session, message?.attachments);
+        } catch (error) {
+          respond({ ok: false, error: error?.message ?? String(error) });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'steerTurn',
+            threadId: String(message?.threadId ?? ''),
+            prompt: prompt.slice(0, 200_000),
+            ...(attachments.length > 0 ? { attachments } : {}),
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        settleUploadedAttachments(session, attachments, result?.ok === true);
+        respond(result);
+        return;
+      }
+      case 'exec': {
+        // A shell command (the controller's machine_exec agent tool). No
+        // renderer in the loop: it is not a turn. A paired controller can
+        // already start Full access turns here, so this grants nothing new.
+        respond(await handleExec(session, message));
+        return;
+      }
+      case 'execCancel': {
+        session.execs.get(String(message?.execId ?? ''))?.abort();
+        respond({ ok: true });
+        return;
+      }
+      case 'stopTurn': {
+        const result = await requestRendererCommand(
+          {
+            kind: 'stopTurn',
+            threadId: String(message?.threadId ?? ''),
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
+      case 'retryTurn': {
+        const threadId = String(message?.threadId ?? '').slice(0, 128);
+        const messageId = String(message?.messageId ?? '').slice(0, 128);
+        const mode = message?.mode === 'retry' ? 'retry' : message?.mode === 'continue' ? 'continue' : null;
+        if (!threadId || !messageId || !mode) {
+          respond({ ok: false, error: 'Invalid retry request.' });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'retryTurn',
+            threadId,
+            messageId,
+            mode,
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
+      case 'threadState': {
+        // Settle, snooze or pin (or undo one) on a controller's mirror of a
+        // thread here: this machine's sidebar files it the same way.
+        const sidebarState = sanitizeThreadSidebarState(message?.state);
+        if (!sidebarState) {
+          respond({ ok: false, error: 'Invalid thread state.' });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'threadState',
+            threadId: String(message?.threadId ?? '').slice(0, 128),
+            sidebarState,
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
+      default:
+        respond({ ok: false, error: 'Unsupported request.' });
+    }
+  } catch (error) {
+    respond({ ok: false, error: error?.message ?? String(error) });
+  }
+};
+
+// Host → controllers push events.
+const pushToControllers = (payload) => {
+  for (const session of remoteState.hostSessions) {
+    if (session.ready && !session.channel.closed) session.channel.send(payload);
+  }
+};
+
+// Turn events every controller gets whatever it follows: a run started or
+// ended, or a question asked or answered. The rest (streamed text, tool
+// activity) go only to controllers following that thread.
+const LIFECYCLE_EVENT_TYPES = new Set(['started', 'done', 'error', 'user-input']);
+
+/**
+ * Tap of agent turn events; forwarded so controllers can follow live runs.
+ * A controller that named the threads it follows (`follow`) gets the stream
+ * of those only; one that never did (app.durango.sh, older desktops) gets all.
+ */
+export const forwardAgentEventToRemote = (event) => {
+  const runId = typeof event?.runId === 'string' ? event.runId : null;
+  // Only the run's own thread writes into its message (subagent threads
+  // have messages of their own).
+  const tracked = runId ? remoteState.runOutputs.get(runId) : undefined;
+  const output = tracked && tracked.threadId === event?.threadId ? tracked : undefined;
+  const ended = event?.type === 'done' || event?.type === 'error';
+  if (ended && runId) remoteState.runOutputs.delete(runId);
+  // Numbered whether or not a controller is connected, so a controller
+  // that joins mid-run sees it did not get the message from its start.
+  const streamed = event?.type === 'chunk' || event?.type === 'activity';
+  const streamSeq = output && streamed ? output.seq++ : undefined;
+  if (remoteState.hostSessions.size === 0) return;
+  // The transcript message the run writes to here: a controller following
+  // the thread streams text and tool activity straight into its copy of it,
+  // as long as it got every one of them (streamSeq 0, 1, 2…).
+  const payload = {
+    t: 'event',
+    kind: 'turnEvent',
+    payload:
+      output && event?.threadId
+        ? { ...event, outputMessageId: output.messageId, ...(streamSeq !== undefined ? { streamSeq } : {}) }
+        : event,
+  };
+  const lifecycle = LIFECYCLE_EVENT_TYPES.has(event?.type);
+  let followedHere = false;
+  for (const session of remoteState.hostSessions) {
+    if (!session.ready || session.channel.closed) continue;
+    const followed = session.followedThreads;
+    const following = !followed || followed.has(event?.threadId) || followed.has(event?.parentThreadId);
+    if (!following && !lifecycle) continue;
+    if (following) followedHere = true;
+    session.channel.send(payload);
+  }
+  // Controllers read a finished run from the saved threads file, which a
+  // running thread only reaches every few seconds: save it now.
+  if (ended && followedHere && event?.threadId) remoteState.deps?.flushRendererThreads?.();
+};
+
+const MAX_TRACKED_RUN_OUTPUTS = 256;
+
+/** The renderer started run `runId` of thread `threadId` writing into message `messageId`. */
+export const noteAgentRunOutputMessage = (runId, messageId, threadId) => {
+  if (typeof runId !== 'string' || !runId || runId.length > 128) return;
+  if (typeof messageId !== 'string' || !messageId || messageId.length > 128) return;
+  if (typeof threadId !== 'string' || !threadId) return;
+  remoteState.runOutputs.delete(runId);
+  remoteState.runOutputs.set(runId, { messageId, threadId, seq: 0 });
+  // Runs that never report an end (failed starts) must not pile up.
+  while (remoteState.runOutputs.size > MAX_TRACKED_RUN_OUTPUTS) {
+    remoteState.runOutputs.delete(remoteState.runOutputs.keys().next().value);
+  }
+};
+
+/**
+ * The run may write elsewhere from now on (a steer can continue it in a new
+ * message): its events go out untagged, and controllers read the rest from
+ * this machine's saved copy.
+ */
+export const forgetAgentRunOutputMessage = (runId) => {
+  if (typeof runId === 'string') remoteState.runOutputs.delete(runId);
+};
+
+/** Store or threads file changed on disk — tell controllers to refresh. */
+export const notifyRemoteWorkspaceChanged = () => {
+  if (remoteState.hostSessions.size === 0) return;
+  if (remoteState.workspaceEventTimer) return;
+  remoteState.workspaceEventTimer = setTimeout(() => {
+    remoteState.workspaceEventTimer = null;
+    pushToControllers({ t: 'event', kind: 'workspaceChanged' });
+  }, WORKSPACE_EVENT_DEBOUNCE_MS);
+};
+
+/**
+ * Cached Antigravity health snapshot updated on this machine — refresh local
+ * remote:state (for local version-lag baseline) and push to any connected
+ * controllers so they pick up newly completed probes or plan/storage updates.
+ */
+export const notifyRemoteAntigravityHealthChanged = (snapshot = null) => {
+  if (remoteState.shuttingDown) return;
+  const sanitized =
+    snapshot !== null && snapshot !== undefined
+      ? sanitizeRemoteAntigravityHealth(snapshot)
+      : readLocalAntigravityHealth({ triggerRefresh: false });
+  publishState();
+  if (sanitized && remoteState.hostSessions.size > 0) {
+    pushToControllers({
+      t: 'event',
+      kind: 'hostHealth',
+      payload: { antigravity: sanitized },
+    });
+  }
+};

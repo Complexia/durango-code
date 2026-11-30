@@ -1,0 +1,102 @@
+// Remote control engine: lets a signed-in Orion instance be driven by other
+// paired instances on the same account (host side), and drive them (controller
+// side). Protocol and threat model documented in remote-crypto.js. Everything
+// here is inert until the renderer pushes enabled settings AND an account
+// session exists — signing out tears the server and every connection down
+// immediately.
+
+import { remoteState } from './state.js';
+import {
+  cancelPendingRendererCommands,
+  handleInboundConnection,
+  startServer,
+  stopServer,
+} from './host-server.js';
+import {
+  discardResumableUploads,
+  removeUnusedUploadFilesSync,
+} from './host-uploads.js';
+import {
+  clientRequest,
+  closeClientSession,
+  ensureClientSession,
+} from './controller-client.js';
+import {
+  bindControllerUploadTransport,
+  cancelHostUploadTransfers,
+} from './controller-uploads.js';
+
+// Wire cross-module lifecycle hooks once at module initialization.
+remoteState.hooks.startServer = startServer;
+remoteState.hooks.stopServer = stopServer;
+remoteState.hooks.handleInboundConnection = handleInboundConnection;
+remoteState.hooks.cancelPendingRendererCommands = cancelPendingRendererCommands;
+remoteState.hooks.discardResumableUploads = discardResumableUploads;
+remoteState.hooks.removeUnusedUploadFilesSync = removeUnusedUploadFilesSync;
+remoteState.hooks.closeClientSession = closeClientSession;
+remoteState.hooks.cancelHostUploadTransfers = cancelHostUploadTransfers;
+
+bindControllerUploadTransport({ ensureClientSession, clientRequest });
+
+export {
+  DEFAULT_REMOTE_PORT,
+  MAX_REMOTE_ATTACHMENT_BYTES,
+  PAIR_BY_CODE_MIN_VERSION,
+  THREAD_SIDEBAR_STATE_KEYS,
+  canControlRemoteMachines,
+  configureRemoteControl,
+  deregisterRelayMachine,
+  getRemoteControlState,
+  initRemoteControl,
+  migrateRemoteControlUserId,
+  notifyRemoteControlAccountChanged,
+  sanitizeThreadSidebarState,
+  shutdownRemoteControl,
+  ufwBlocksPort,
+  waitForRemoteControlPersistence,
+} from './state.js';
+
+export {
+  cancelRemotePairing,
+  claimRemoteCommand,
+  forgetAgentRunOutputMessage,
+  forwardAgentEventToRemote,
+  noteAgentRunOutputMessage,
+  notifyRemoteAntigravityHealthChanged,
+  notifyRemoteCommandRendererLost,
+  notifyRemoteWorkspaceChanged,
+  resolveRemoteCommand,
+  revokeRemoteDevice,
+  startRemotePairing,
+} from './host-server.js';
+
+export {
+  cancelRemoteAttachmentUpload,
+  fetchRemoteAttachment,
+  listRemoteAttachmentUploads,
+  prepareRemoteAttachmentUpload,
+} from './controller-uploads.js';
+
+export {
+  addRemoteEventListener,
+  answerRemoteQuestion,
+  canOfferCodeTo,
+  checkoutRemoteSource,
+  connectRemoteMachine,
+  disconnectRemoteMachine,
+  execOnRemoteMachine,
+  fetchRemoteModels,
+  fetchRemoteSnapshot,
+  fetchRemoteThread,
+  fetchRemoteThreadGit,
+  followRemoteThreads,
+  listRemoteQuestions,
+  pairWithRemoteHost,
+  remoteUserAction,
+  removeRemoteMachine,
+  retryRemoteTurn,
+  runRemoteTurn,
+  setRemoteThreadState,
+  steerRemoteTurn,
+  stopRemoteTurn,
+} from './controller-client.js';
