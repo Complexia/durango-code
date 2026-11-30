@@ -15,6 +15,7 @@ import {
 // --- normalizeMimeType & resolveAttachmentMimeType -------------------------
 
 assert.equal(normalizeMimeType('image/png; charset=binary'), 'image/png');
+assert.equal(normalizeMimeType('image/jpg'), 'image/jpeg');
 assert.equal(normalizeMimeType('  TEXT/PLAIN ; charset=utf-8  '), 'text/plain');
 assert.equal(normalizeMimeType('application/pdf; version=1.7'), 'application/pdf');
 assert.equal(normalizeMimeType(''), '');
@@ -97,9 +98,19 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-acp-blocks-'));
 
 try {
   // 1. Empty prompt with no attachments still emits one text block; empty prompt with image omits empty text block.
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const bmpBytes = Buffer.from([
+    0x42, 0x4d, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+    0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+  ]);
   assert.deepEqual(await buildAcpPromptBlocks('', []), [{ type: 'text', text: '' }]);
 
-  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const pngPath = path.join(dir, 'screen.png');
   await fs.writeFile(pngPath, pngBytes);
 
@@ -112,7 +123,7 @@ try {
   const subDir = path.join(dir, 'sub');
   await fs.mkdir(subDir);
   const bmpPath = path.join(dir, 'icon.bmp');
-  await fs.writeFile(bmpPath, Buffer.from([0x42, 0x4d, 0x00, 0x01]));
+  await fs.writeFile(bmpPath, bmpBytes);
   const nonNormalizedPng = path.join(subDir, '..', 'screen.png');
 
   const imageBlocks = await buildAcpPromptBlocks('Inspect these', [
@@ -124,8 +135,16 @@ try {
   assert.deepEqual(imageBlocks, [
     { type: 'text', text: 'Inspect these' },
     { type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' },
-    { type: 'image', data: Buffer.from([0x42, 0x4d, 0x00, 0x01]).toString('base64'), mimeType: 'image/bmp' },
+    { type: 'image', data: bmpBytes.toString('base64'), mimeType: 'image/bmp' },
   ]);
+
+  // Corrupt/truncated/empty images fail pre-flight rather than being sent to the provider.
+  const corruptPngPath = path.join(dir, 'corrupt.png');
+  await fs.writeFile(corruptPngPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  await assert.rejects(
+    buildAcpPromptBlocks('Inspect corrupt', [{ path: corruptPngPath, mimeType: 'image/png' }]),
+    (error) => error?.name === 'ImageValidationError' && /corrupt\.png/.test(error.message)
+  );
 
   const imagesDisabled = await buildAcpPromptBlocks(
     'No images',

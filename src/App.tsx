@@ -100,7 +100,7 @@ import type {
 import {
   inheritedSubagentResumeContext,
 } from './thread-branching';
-import { createThreadSteeringCoordinator } from './app/thread-steering';
+import { classifySteerTurnResult, createThreadSteeringCoordinator } from './app/thread-steering';
 import { setSourceAttachmentAccount } from './app/sourceAttachments';
 import { activityRanWorkspaceCommand, workspaceCommandsFromActivities } from './app/durangoWorkspaceCommand';
 import { Toaster, toast } from 'sonner';
@@ -1004,7 +1004,7 @@ const settleWaitingOnUserCaptions = (threadId: string) => {
 };
 
 /** How a steer ended: in the turn, queued for its end, handed back, or cancelled by Stop. */
-type SteerOutcome = 'steered' | 'queued' | 'unsteered' | 'cancelled';
+type SteerOutcome = 'steered' | 'queued' | 'unsteered' | 'cancelled' | 'rejected';
 
 const App: React.FC = () => {
   const {
@@ -10017,6 +10017,7 @@ const App: React.FC = () => {
     {
       queueFallback = true,
       beforeInject,
+      onValidationError,
     }: {
       /**
        * false: a message that can't go into the turn is handed back
@@ -10026,6 +10027,8 @@ const App: React.FC = () => {
       queueFallback?: boolean;
       /** Last gate before the message goes into the turn (a remote command's claim). */
       beforeInject?: () => Promise<boolean>;
+      /** Called when pre-flight validation rejects a steer attachment. */
+      onValidationError?: (message: string) => void;
     } = {}
   ): Promise<SteerOutcome> => {
     if (!promptText && attachments.length === 0) return 'cancelled';
@@ -10161,17 +10164,30 @@ const App: React.FC = () => {
       if (!(await beforeInject()) || cancelled()) return 'cancelled';
       if (activeRunsByThreadRef.current[threadId] !== target.runId) return queueForTurnEnd();
     }
-    let injected = false;
+    let steerResult: boolean | { ok: false; validationError: true; error: string } = false;
     try {
-      injected =
+      steerResult =
         (await window.orion?.steerAgentTurn?.(
           target.runId,
           prepared.agentPrompt,
           prepared.turnAttachments
-        )) === true;
+        )) ?? false;
     } catch {
-      injected = false;
+      steerResult = false;
     }
+    const classified = classifySteerTurnResult(steerResult);
+    if (classified.status === 'validation_error') {
+      // Pre-flight rejected an invalid attachment: surface the exact error
+      // immediately, restore the editable draft, keep the active turn running,
+      // and do NOT queue the bad attachment for end-of-turn retry.
+      if (queueFallback) {
+        toast.error(classified.error);
+        restoreComposerDraft(threadId, promptText, attachments);
+      }
+      onValidationError?.(classified.error);
+      return 'rejected';
+    }
+    const injected = classified.status === 'steered';
     if (cancelled()) {
       // Stopped while the push was landing. A paired controller's message
       // that did go in is delivered: say so (and show it), or that machine
@@ -11135,21 +11151,27 @@ const App: React.FC = () => {
         // The claim is the commit point, right before the message goes in:
         // a command that expired first never reaches the turn.
         let claimed = true;
+        let validationError: string | null = null;
         const outcome = await steeringCoordinatorRef.current.enqueue(threadId, (cancelled: () => boolean) =>
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
             beforeInject: async () => (claimed = await claimRemoteSideEffect(canPrepare, claimStart)),
+            onValidationError: (message) => {
+              validationError = message;
+            },
           })
         );
         if (outcome === 'steered') return { ok: true, threadId };
         return {
           ok: false,
           threadId,
-          error: !claimed
-            ? 'The steer expired or was cancelled.'
-            : outcome === 'cancelled'
-              ? 'The turn was stopped before the message reached it.'
-              : 'That turn cannot be steered.',
+          error: validationError
+            ? validationError
+            : !claimed
+              ? 'The steer expired or was cancelled.'
+              : outcome === 'cancelled'
+                ? 'The turn was stopped before the message reached it.'
+                : 'That turn cannot be steered.',
         };
       }
       if (command.kind === 'answerQuestion') {

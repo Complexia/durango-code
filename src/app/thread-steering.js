@@ -32,3 +32,18 @@ export const createThreadSteeringCoordinator = () => {
 
   return { cancel, enqueue };
 };
+
+export const classifySteerTurnResult = (result) => {
+  if (result === true) return { status: 'steered' };
+  if (
+    result &&
+    typeof result === 'object' &&
+    result.ok === false &&
+    result.validationError === true &&
+    typeof result.error === 'string' &&
+    result.error.trim().length > 0
+  ) {
+    return { status: 'validation_error', error: result.error };
+  }
+  return { status: 'unsteered' };
+};

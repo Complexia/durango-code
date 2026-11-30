@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { app } from 'electron';
 
 import {
@@ -34,7 +37,7 @@ import {
   steerCodexAppServerRun,
 } from '../src/main/codex-driver.js';
 import { commandForModel } from '../src/main/command-for-model.js';
-import { createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
+import { classifySteerTurnResult, createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
 
 const coordinator = createThreadSteeringCoordinator();
 const releaseFirst = {};
@@ -210,6 +213,29 @@ codexDriver.handleMessage({
   result: { turnId: 'codex-turn' },
 });
 assert.equal(await codexSteer, true, 'Codex must acknowledge a steer accepted by the active turn');
+
+// A corrupt image attachment in a live steer fails pre-flight asynchronously
+// without sending turn/steer over JSON-RPC or disturbing the active turn.
+{
+  const steerTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-steer-img-'));
+  try {
+    const badPng = path.join(steerTmp, 'corrupt.png');
+    await fs.writeFile(badPng, 'not a png');
+    const beforeCount = pendingCodexResponses.size;
+    await assert.rejects(
+      () => steerCodexAppServerRun('codex-run', 'inspect this', [{ path: badPng, mimeType: 'image/png' }]),
+      (error) => error?.name === 'ImageValidationError' && /corrupt\.png/.test(error.message)
+    );
+    assert.equal(pendingCodexResponses.size, beforeCount, 'Corrupt steer image must not emit turn/steer');
+    assert.equal(codexRunEnded, 0, 'Corrupt steer image must leave the running turn untouched');
+    assert.deepEqual(
+      classifySteerTurnResult({ ok: false, validationError: true, error: 'Cannot attach "corrupt.png": invalid.' }),
+      { status: 'validation_error', error: 'Cannot attach "corrupt.png": invalid.' }
+    );
+  } finally {
+    await fs.rm(steerTmp, { recursive: true, force: true });
+  }
+}
 
 const racingSteer = codexDriver.steer('too late');
 await Promise.resolve();

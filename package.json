@@ -29,6 +29,7 @@
     "test:antigravity-session-files": "node --no-warnings scripts/test-antigravity-session-files.mjs",
     "test:antigravity-skills-and-limits": "node --no-warnings scripts/test-antigravity-skills-and-limits.mjs",
     "test:acp-prompt-blocks": "node --no-warnings scripts/test-acp-prompt-blocks.mjs",
+    "test:image-validation": "node --no-warnings scripts/test-image-validation.mjs",
     "test:mcp-http-bridge": "node scripts/run-electron-test.mjs scripts/test-mcp-http-bridge.mjs",
     "refresh-usage-prices": "node --no-warnings scripts/refresh-usage-prices.mjs",
     "test:durango-workspaces": "node scripts/run-electron-test.mjs scripts/test-durango-workspaces.mjs",

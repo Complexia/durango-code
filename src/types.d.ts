@@ -2548,7 +2548,11 @@ type OrionCodexBrowserIntegrationStatus = {
        * typing while Claude Code works). False = no live mid-turn channel holds
        * this run — queue the message for end-of-turn dispatch instead.
        */
-      steerAgentTurn?: (runId: string, text: string, attachments?: Array<{ path: string; mimeType?: string }>) => Promise<boolean>;
+      steerAgentTurn?: (
+        runId: string,
+        text: string,
+        attachments?: Array<{ path: string; mimeType?: string }>
+      ) => Promise<boolean | { ok: false; validationError: true; error: string }>;
       getClaudeQuestions?: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;
       answerClaudeQuestions?: (runId: string, requestId: string | number, answers: Record<string, string[]>) => Promise<boolean>;
       getCodexQuestions?: (threadId: string) => Promise<import('./app/CodexQuestions').CodexQuestionRequest[]>;

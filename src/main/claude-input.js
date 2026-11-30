@@ -2,9 +2,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
+import {
+  DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+  ImageValidationError,
+  assertValidImageBuffer,
+  formatImageValidationFailure,
+  readBoundedFile,
+} from './image-validation.js';
 import { emitAgentEvent } from './events.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 import { approvalView } from './approval-explainer.js';
+
+export const CLAUDE_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
 
 // Preserve the original files for Read/crop tools while also delivering vision
 // inputs on the user turn, as Claude Code does for pasted images and PDFs.
@@ -23,13 +37,54 @@ export const claudeUserContent = async (text, attachments = []) => {
       continue;
     }
     const mime = resolveAttachmentMimeType(attachment, file);
-    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/pdf'].includes(mime)) continue;
+    const isImage = CLAUDE_IMAGE_MIME_TYPES.has(mime);
+    if (!isImage && mime !== 'application/pdf') continue;
     seen.add(file);
-    // Do not silently lose an attachment when a file disappeared after upload.
-    const data = (await fs.readFile(file)).toString('base64');
+    if (isImage) {
+      const fileName = attachment?.name || path.basename(file);
+      const read = await readBoundedFile(file, DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES);
+      if (!read.ok) {
+        if (read.reason === 'exceeds_max_bytes') {
+          const message = formatImageValidationFailure(fileName, 'too_large', {
+            declaredMimeType: mime,
+            maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+          });
+          throw new ImageValidationError(message, {
+            code: 'too_large',
+            fileName: path.basename(fileName),
+            declaredMimeType: mime,
+            reason: 'exceeds_max_bytes',
+          });
+        }
+        // Do not silently lose an attachment when a file disappeared after upload,
+        // and never expose the full local filesystem path in the error message.
+        const message = formatImageValidationFailure(fileName, 'unreadable', {
+          declaredMimeType: mime,
+        });
+        throw new ImageValidationError(message, {
+          code: 'unreadable',
+          fileName: path.basename(fileName),
+          declaredMimeType: mime,
+          reason: read.reason || 'unreadable',
+        });
+      }
+      const validated = await assertValidImageBuffer(read.buffer, {
+        fileName,
+        filePath: file,
+        mimeType: mime,
+        allowedMimeTypes: CLAUDE_IMAGE_MIME_TYPES,
+      });
+      content.push({
+        type: 'image',
+        source: { type: 'base64', media_type: validated.mimeType, data: read.buffer.toString('base64') },
+      });
+      continue;
+    }
+    // Do not silently lose a PDF attachment when a file disappeared after upload.
+    const raw = await fs.readFile(file);
     content.push({
-      type: mime === 'application/pdf' ? 'document' : 'image',
-      source: { type: 'base64', media_type: mime, data },
+      type: 'document',
+      source: { type: 'base64', media_type: mime, data: raw.toString('base64') },
     });
   }
   return content;

@@ -73,11 +73,21 @@ import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContex
 import { codexBrowserOptionsForIntegration, probeCodexBrowserIntegration } from './main/codex-browser-integration.js';
 import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { spawnCodexServerProcess } from './main/codex-server-process.js';
-import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun } from './main/codex-driver.js';
+import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun, CODEX_IMAGE_MIME_TYPES } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
 import { antigravityEnvForOptions, commandForModel, resolveAntigravityLayeredOptions } from './main/command-for-model.js';
 import { durangoAgentEnv } from './main/durango-agent-env.js';
 import { validateAgentWorkspace } from './main/agent-run-preflight.js';
+import { ACP_MAX_IMAGE_BYTES, NATIVE_IMAGE_MIME_TYPES, resolveAttachmentMimeType } from './main/acp-prompt-blocks.js';
+import { CLAUDE_IMAGE_MIME_TYPES } from './main/claude-input.js';
+import {
+  DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+  ImageValidationError,
+  SUPPORTED_IMAGE_MIME_TYPES,
+  validateAttachmentImages,
+  validateImageBuffer,
+  validateImageFile,
+} from './main/image-validation.js';
 import { captureGitChangeSnapshot, commandSucceeds, commitMessageForEntries, getCurrentGitBranch, getDetachedGitHead, getGitRoot, getGitStateForPath, getGitStatusMap, invalidateTreeGitStatusCache, readGitStatusEntries, summarizeChangedFiles, validateNewBranchName } from './main/git-utils.js';
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from './main/fx-driver.js';
 import { configureFxProvider, installFx, prepareFxLaunch, readFxConnections } from './main/fx-provider.js';
@@ -6239,7 +6249,21 @@ const saveAttachment = async (_event, input) => {
       }
     }
 
-    const safeFileName = `${id}-${ensureMediaExtension(originalName, mimeType)}`;
+    const resolvedMime = resolveAttachmentMimeType({ name: originalName, mimeType }, originalName);
+    let effectiveMimeType = mimeType || 'application/octet-stream';
+    if (SUPPORTED_IMAGE_MIME_TYPES.has(resolvedMime)) {
+      const validation = await validateImageBuffer(buffer, {
+        fileName: originalName,
+        mimeType: resolvedMime,
+        nativeImage,
+      });
+      if (!validation.ok) {
+        return { ok: false, error: validation.message };
+      }
+      effectiveMimeType = validation.mimeType;
+    }
+
+    const safeFileName = `${id}-${ensureMediaExtension(originalName, effectiveMimeType)}`;
     const filePath = path.join(attachmentDir, safeFileName);
     await fs.writeFile(filePath, buffer);
 
@@ -6249,7 +6273,7 @@ const saveAttachment = async (_event, input) => {
         id,
         name: originalName,
         path: filePath,
-        mimeType: mimeType || 'application/octet-stream',
+        mimeType: effectiveMimeType,
         size: buffer.byteLength,
       },
     };
@@ -7454,7 +7478,24 @@ const botAttachmentFiles = async (files) => {
     if (!stat?.isFile()) throw new Error(`Can't read ${path.basename(filePath)}.`);
     if (stat.size > BOT_ATTACHMENT_MAX_BYTES) throw new Error(`${path.basename(filePath)} is over 25 MB.`);
     const name = (typeof file?.name === 'string' && file.name.trim() ? file.name : path.basename(filePath)).slice(0, 200);
-    out.push({ path: filePath, name, size: stat.size, contentType: mimeTypeForPath(filePath) });
+    let contentType = mimeTypeForPath(filePath);
+    const resolvedImageMime = resolveAttachmentMimeType(
+      { name, mimeType: file?.mimeType ?? contentType },
+      filePath
+    );
+    if (SUPPORTED_IMAGE_MIME_TYPES.has(resolvedImageMime)) {
+      const validation = await validateImageFile(filePath, {
+        fileName: name,
+        mimeType: resolvedImageMime,
+        maxBytes: BOT_ATTACHMENT_MAX_BYTES,
+        rejectOversize: true,
+        requireExists: true,
+        nativeImage,
+      });
+      if (!validation.ok) throw new Error(validation.message);
+      if (validation.mimeType) contentType = validation.mimeType;
+    }
+    out.push({ path: filePath, name, size: stat.size, contentType });
   }
   return out;
 };
@@ -7489,6 +7530,15 @@ ipcMain.handle('bots:saveAttachment', async (_event, input) => {
   const bytes = Buffer.from(data, 'base64');
   if (!bytes.length || bytes.length > BOT_ATTACHMENT_MAX_BYTES) return { ok: false, error: 'That file is empty or over 25 MB.' };
   const name = (typeof input?.name === 'string' && input.name.trim() ? input.name.trim() : 'pasted').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').slice(0, 120);
+  const detectedContentType = resolveAttachmentMimeType({ name, mimeType: input?.mimeType }, name);
+  if (SUPPORTED_IMAGE_MIME_TYPES.has(detectedContentType)) {
+    const validation = await validateImageBuffer(bytes, {
+      fileName: name,
+      mimeType: detectedContentType,
+      nativeImage,
+    });
+    if (!validation.ok) return { ok: false, error: validation.message };
+  }
   const dir = path.join(app.getPath('temp'), 'durango-bot-attachments', crypto.randomUUID());
   await fs.mkdir(dir, { recursive: true });
   const filePath = path.join(dir, name);
@@ -7966,6 +8016,25 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
     const available = await checkCommandAvailable(model.command);
     if (!available) {
       return { ok: false, error: `${model.command} is not installed or not on PATH.` };
+    }
+
+    // Pre-flight image validation before resolving MCPs, spawning any provider
+    // CLI, or touching persistent sessions (Antigravity/Claude/Codex). A corrupt,
+    // truncated, empty, or disguised image fails cleanly up front instead of
+    // poisoning the active session or subsequent turns.
+    if (Array.isArray(input.attachments) && input.attachments.length > 0) {
+      const validationOptions = imageValidationOptionsForProvider(model.providerId);
+      try {
+        await validateAttachmentImages(input.attachments, {
+          ...validationOptions,
+          nativeImage,
+        });
+      } catch (error) {
+        if (error instanceof ImageValidationError) {
+          return { ok: false, error: error.message };
+        }
+        throw error;
+      }
     }
 
     // MCP servers connected to Orion: every enabled one plus any the thread
@@ -9378,17 +9447,72 @@ ipcMain.handle('agent:runTurn', async (event, input) => {
   }
 });
 
+const imageValidationOptionsForProvider = (providerId) => {
+  if (providerId === 'claude') {
+    return {
+      nativeImageMimeTypes: CLAUDE_IMAGE_MIME_TYPES,
+      maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+      rejectOversize: true,
+    };
+  }
+  if (providerId === 'codex') {
+    return {
+      nativeImageMimeTypes: CODEX_IMAGE_MIME_TYPES,
+      maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+      rejectOversize: true,
+    };
+  }
+  if (
+    providerId === 'antigravity' ||
+    providerId === 'kimi' ||
+    providerId === 'grok' ||
+    providerId === 'fx'
+  ) {
+    return {
+      nativeImageMimeTypes: NATIVE_IMAGE_MIME_TYPES,
+      maxBytes: ACP_MAX_IMAGE_BYTES,
+      rejectOversize: false,
+    };
+  }
+  return {
+    nativeImageMimeTypes: SUPPORTED_IMAGE_MIME_TYPES,
+    maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+    rejectOversize: false,
+  };
+};
+
+const steerImageValidationOptionsForRun = (runId) => {
+  if (codexSteerableRunDrivers.has(runId)) return imageValidationOptionsForProvider('codex');
+  if (fxSteerableRunDrivers.has(runId)) return imageValidationOptionsForProvider('fx');
+  if (antigravityRunDrivers.has(runId)) return imageValidationOptionsForProvider('antigravity');
+  return imageValidationOptionsForProvider('claude');
+};
+
 // Deliver a message into the provider's active turn. Codex has a native
 // turn/steer RPC, fx a steering session/prompt; Claude interrupts its
 // blocking SDK loop and immediately continues it. False preserves the message as an ordinary queued follow-up.
 ipcMain.handle('agent:steerTurn', async (_event, runId, text, attachments) => {
   if (typeof runId !== 'string' || typeof text !== 'string' || !text) return false;
-  // A steered turn may continue in a new transcript message.
-  forgetAgentRunOutputMessage(runId);
-  if (await steerCodexAppServerRun(runId, text, attachments)) return true;
-  if (await steerFxRun(runId, text, attachments)) return true;
-  if (await steerAntigravityRun(runId, text, attachments)) return true;
-  return await steerClaudeSdkRun(runId, text, attachments);
+  const validationOptions = steerImageValidationOptionsForRun(runId);
+  try {
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await validateAttachmentImages(attachments, {
+        ...validationOptions,
+        nativeImage,
+      });
+    }
+    // A steered turn may continue in a new transcript message.
+    forgetAgentRunOutputMessage(runId);
+    if (await steerCodexAppServerRun(runId, text, attachments)) return true;
+    if (await steerFxRun(runId, text, attachments)) return true;
+    if (await steerAntigravityRun(runId, text, attachments)) return true;
+    return await steerClaudeSdkRun(runId, text, attachments);
+  } catch (error) {
+    if (error instanceof ImageValidationError) {
+      return { ok: false, validationError: true, error: error.message };
+    }
+    throw error;
+  }
 });
 
 // A user action answered or seen done (user-actions.js): tell the agent

@@ -118,7 +118,11 @@ const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-grok-attach-'));
 try {
   const imgPath = path.join(tmpDir, 'shot.png');
   const pdfPath = path.join(tmpDir, 'spec.pdf');
-  await fs.writeFile(imgPath, Buffer.from([137, 80, 78, 71]));
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64'
+  );
+  await fs.writeFile(imgPath, validPng);
   await fs.writeFile(pdfPath, '%PDF-1.7');
   const attachedRequests = await runDriver('read-only', {
     attachments: [

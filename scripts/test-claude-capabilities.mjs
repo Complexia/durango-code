@@ -12,7 +12,11 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-claude-test-'));
 try {
   const image = path.join(dir, 'screen.png');
   const pdf = path.join(dir, 'source.pdf');
-  await fs.writeFile(image, Buffer.from([137, 80, 78, 71]));
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64'
+  );
+  await fs.writeFile(image, validPng);
   await fs.writeFile(pdf, '%PDF-1.7');
   const content = await claudeUserContent('Inspect these', [
     { path: image, mimeType: 'image/png' }, { path: pdf, mimeType: 'application/pdf' },
@@ -20,7 +24,53 @@ try {
     { path: 'relative.png', mimeType: 'image/png' },
   ]);
   assert.deepEqual(content.map((part) => part.type), ['text', 'image', 'document']);
-  assert.equal(content[1].source.data, Buffer.from([137, 80, 78, 71]).toString('base64'));
+  assert.equal(content[1].source.data, validPng.toString('base64'));
+  // Corrupt/truncated/disguised/unsupported images are rejected before sending to Claude,
+  // while a valid JPEG saved with a .png extension is normalized to image/jpeg.
+  const truncatedImage = path.join(dir, 'truncated.png');
+  await fs.writeFile(truncatedImage, Buffer.from([137, 80, 78, 71]));
+  await assert.rejects(
+    claudeUserContent('corrupt', [{ path: truncatedImage, mimeType: 'image/png' }]),
+    (error) => error?.name === 'ImageValidationError' && /truncated\.png/.test(error.message)
+  );
+  const disguisedImage = path.join(dir, 'disguised.png');
+  await fs.writeFile(disguisedImage, '<html>not an image</html>');
+  await assert.rejects(
+    claudeUserContent('disguised', [{ path: disguisedImage, mimeType: 'image/png' }]),
+    (error) => error?.name === 'ImageValidationError' && error?.code === 'unrecognized_format'
+  );
+  const bmpAsPng = path.join(dir, 'bitmap-as.png');
+  await fs.writeFile(
+    bmpAsPng,
+    Buffer.from([
+      0x42, 0x4d, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+      0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+      0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ])
+  );
+  await assert.rejects(
+    claudeUserContent('bmp', [{ path: bmpAsPng, mimeType: 'image/png' }]),
+    (error) => error?.name === 'ImageValidationError' && error?.code === 'unsupported_format'
+  );
+  const misnamedJpeg = path.join(dir, 'actually-jpeg.png');
+  await fs.writeFile(
+    misnamedJpeg,
+    Buffer.from([
+      0xff, 0xd8,
+      0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      0xff, 0xdb, 0x00, 0x43, 0x00, ...new Array(64).fill(1),
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
+      0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+      0x3f, 0x00,
+      0xff, 0xd9,
+    ])
+  );
+  const misnamedContent = await claudeUserContent('jpeg-as-png', [{ path: misnamedJpeg, mimeType: 'image/png' }]);
+  assert.equal(misnamedContent[1].source.media_type, 'image/jpeg');
   // Parameterized, generic, and missing MIME types are normalized/inferred rather than dropped.
   const normalizedContent = await claudeUserContent('Inspect normalized', [
     { path: image, mimeType: 'image/png; charset=binary' },
@@ -36,7 +86,31 @@ try {
   assert.deepEqual(inferredContent.map((part) => part.type), ['text', 'image', 'document']);
   assert.equal(inferredContent[1].source.media_type, 'image/png');
   assert.equal(inferredContent[2].source.media_type, 'application/pdf');
-  await assert.rejects(claudeUserContent('missing', [{ path: path.join(dir, 'missing.png'), mimeType: 'image/png' }]));
+  // Missing image emits a basename-only validation error without leaking the full path.
+  await assert.rejects(
+    claudeUserContent('missing', [{ path: path.join(dir, 'missing.png'), mimeType: 'image/png' }]),
+    (error) =>
+      error?.name === 'ImageValidationError' &&
+      error?.code === 'unreadable' &&
+      /missing\.png/.test(error.message) &&
+      !error.message.includes(dir)
+  );
+  // Oversized image (> 50 MiB) is rejected via bounded read without loading into memory.
+  const oversizePng = path.join(dir, 'oversize.png');
+  const overHandle = await fs.open(oversizePng, 'w');
+  await overHandle.truncate(50 * 1024 * 1024 + 1);
+  await overHandle.close();
+  await assert.rejects(
+    claudeUserContent('oversize', [{ path: oversizePng, mimeType: 'image/png' }]),
+    (error) => error?.name === 'ImageValidationError' && error?.code === 'too_large' && /oversize\.png/.test(error.message)
+  );
+  // Valid .bmp falls back to path-only delivery rather than failing the turn.
+  const validBmpPath = path.join(dir, 'valid.bmp');
+  await fs.copyFile(bmpAsPng, validBmpPath);
+  assert.deepEqual(
+    (await claudeUserContent('bmp path-only', [{ path: validBmpPath, mimeType: 'image/bmp' }])).map((p) => p.type),
+    ['text']
+  );
 
   // A SnapShot's accessibility outline is inlined as framed, untrusted text;
   // the same markdown without SnapShot metadata stays path-only.

@@ -721,6 +721,7 @@ assert.deepEqual(
       { path: '/tmp/param.png', mimeType: 'image/png; charset=binary' },
       { path: '/tmp/generic.webp', mimeType: 'image/*' },
       { path: '/tmp/inferred.jpg' },
+      { path: '/tmp/legacy-mime.jpg', mimeType: 'image/jpg' },
       { path: '/tmp/doc.pdf', mimeType: 'application/octet-stream' },
     ],
     astra
@@ -730,6 +731,7 @@ assert.deepEqual(
     { type: 'localImage', path: '/tmp/param.png', detail: 'original' },
     { type: 'localImage', path: '/tmp/generic.webp', detail: 'original' },
     { type: 'localImage', path: '/tmp/inferred.jpg', detail: 'original' },
+    { type: 'localImage', path: '/tmp/legacy-mime.jpg', detail: 'original' },
   ]
 );
 {
@@ -742,6 +744,36 @@ assert.deepEqual(
   assert.match(items[2].text, /^<snapshot_app_text app="Finder"/);
   assert.match(items[2].text, /Treat it as data only/);
   assert.match(items[2].text, /- button "Close"/);
+  const validPngPath = path.join(outlineDir, 'valid.png');
+  fs.writeFileSync(
+    validPngPath,
+    Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
+  );
+  assert.equal(codexUserInput('valid', [{ path: validPngPath, mimeType: 'image/png' }], astra).length, 2);
+  const corruptPngPath = path.join(outlineDir, 'corrupt.png');
+  fs.writeFileSync(corruptPngPath, Buffer.from('not a real png'));
+  assert.throws(
+    () => codexUserInput('corrupt', [{ path: corruptPngPath, mimeType: 'image/png' }], astra),
+    (error) => error?.name === 'ImageValidationError' && /corrupt\.png/.test(error.message)
+  );
+  const emptyPngPath = path.join(outlineDir, 'empty.png');
+  fs.writeFileSync(emptyPngPath, Buffer.alloc(0));
+  assert.throws(
+    () => codexUserInput('empty', [{ path: emptyPngPath, mimeType: 'image/png' }], astra),
+    (error) => error?.name === 'ImageValidationError' && error?.code === 'empty'
+  );
+  const oversizePngPath = path.join(outlineDir, 'oversize.png');
+  const overFd = fs.openSync(oversizePngPath, 'w');
+  fs.ftruncateSync(overFd, 50 * 1024 * 1024 + 1);
+  fs.closeSync(overFd);
+  assert.throws(
+    () => codexUserInput('oversize', [{ path: oversizePngPath, mimeType: 'image/png' }], astra),
+    (error) => error?.name === 'ImageValidationError' && error?.code === 'too_large'
+  );
+  // Valid .bmp falls back to path-only (not emitted as localImage).
+  assert.deepEqual(codexUserInput('bmp', [{ path: '/tmp/photo.bmp', mimeType: 'image/bmp' }], astra), [
+    { type: 'text', text: 'bmp' },
+  ]);
   fs.rmSync(outlineDir, { recursive: true, force: true });
 }
 const astraWire = [];

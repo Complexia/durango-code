@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  assertValidImageBuffer,
+  normalizeImageMimeType,
+  readBoundedFile,
+} from './image-validation.js';
 import { getMimeTypeForMediaPath } from './media.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 
@@ -9,7 +14,7 @@ export const ACP_MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 export const ACP_MAX_TEXT_BYTES = 128 * 1024;
 export const ACP_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
-const NATIVE_IMAGE_MIME_TYPES = new Set([
+export const NATIVE_IMAGE_MIME_TYPES = new Set([
   'image/bmp',
   'image/jpeg',
   'image/png',
@@ -148,10 +153,7 @@ const KNOWN_TEXT_EXTENSIONS = new Set(
     .map(([ext]) => ext)
 );
 
-export const normalizeMimeType = (value) => {
-  if (typeof value !== 'string') return '';
-  return value.split(';', 1)[0].trim().toLowerCase();
-};
+export const normalizeMimeType = (value) => normalizeImageMimeType(value);
 
 const isGenericMimeType = (mimeType) =>
   !mimeType || mimeType === 'application/octet-stream' || mimeType.endsWith('/*');
@@ -245,20 +247,25 @@ export const buildAcpPromptBlocks = async (
 
     if (NATIVE_IMAGE_MIME_TYPES.has(mimeType)) {
       if (caps.image === false) continue;
-      try {
-        const stat = await fs.stat(filePath);
-        if (!stat.isFile() || stat.size > ACP_MAX_IMAGE_BYTES || totalBytes + stat.size > ACP_MAX_TOTAL_BYTES) {
-          continue;
-        }
-        const data = await fs.readFile(filePath);
-        if (data.length > ACP_MAX_IMAGE_BYTES || totalBytes + data.length > ACP_MAX_TOTAL_BYTES) {
-          continue;
-        }
-        totalBytes += data.length;
-        blocks.push({ type: 'image', data: data.toString('base64'), mimeType });
-      } catch {
-        // Keep the local path in the prompt so the agent can still inspect it.
+      const remainingBytes = ACP_MAX_TOTAL_BYTES - totalBytes;
+      if (remainingBytes <= 0) continue;
+      const maxImageBytes = Math.min(ACP_MAX_IMAGE_BYTES, remainingBytes);
+      const fileName = attachment?.name || path.basename(filePath);
+      const read = await readBoundedFile(filePath, maxImageBytes);
+      if (!read.ok) {
+        // Missing, unreadable, non-regular, or over-cap images stay path-only
+        // so the agent can still inspect them on disk.
+        continue;
       }
+      const data = read.buffer;
+      const validated = await assertValidImageBuffer(data, {
+        fileName,
+        filePath,
+        mimeType,
+        allowedMimeTypes: NATIVE_IMAGE_MIME_TYPES,
+      });
+      totalBytes += data.length;
+      blocks.push({ type: 'image', data: data.toString('base64'), mimeType: validated.mimeType });
       continue;
     }
 

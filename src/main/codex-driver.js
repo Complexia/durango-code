@@ -16,6 +16,14 @@ import {
 } from './stream-adapters.js';
 import { validQuestionAnswers } from './codex-questions.js';
 import { resolveAttachmentMimeType } from './acp-prompt-blocks.js';
+import {
+  DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+  ImageValidationError,
+  assertValidImageBufferSync,
+  formatImageValidationFailure,
+  readBoundedFileSync,
+  validateAttachmentImages,
+} from './image-validation.js';
 import { extractMcpAppFromToolResult } from './mcp-apps.js';
 import { snapShotOutlinePromptText } from './snapshot-format.js';
 
@@ -76,11 +84,19 @@ export const codexAppServerConfig = (model, input) => {
   return config;
 };
 
+export const CODEX_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
 // Attach images as native vision inputs as well as retaining the file-path
 // references in the prompt. Keep screenshots at original detail for Astra.
-export const codexUserInput = (text, attachments, model) => {
+export const codexUserInput = (text, attachments, model, options = {}) => {
   const items = [{ type: 'text', text }];
   const seen = new Set();
+  const skipImageValidation = options?.skipImageValidation === true;
   for (const attachment of Array.isArray(attachments) ? attachments : []) {
     const filePath = attachment?.path;
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || seen.has(filePath)) continue;
@@ -98,8 +114,32 @@ export const codexUserInput = (text, attachments, model) => {
       continue;
     }
     const mimeType = resolveAttachmentMimeType(attachment, filePath);
-    if (!/^image\/(png|jpe?g|webp|gif)$/i.test(mimeType)) continue;
+    if (!CODEX_IMAGE_MIME_TYPES.has(mimeType)) continue;
     seen.add(filePath);
+    if (!skipImageValidation) {
+      const fileName = attachment?.name || path.basename(filePath);
+      const read = readBoundedFileSync(filePath, DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES);
+      if (read.ok) {
+        assertValidImageBufferSync(read.buffer, {
+          fileName,
+          filePath,
+          mimeType,
+          allowedMimeTypes: CODEX_IMAGE_MIME_TYPES,
+        });
+      } else if (read.reason === 'exceeds_max_bytes') {
+        const message = formatImageValidationFailure(fileName, 'too_large', {
+          declaredMimeType: mimeType,
+          maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+        });
+        throw new ImageValidationError(message, {
+          code: 'too_large',
+          fileName: path.basename(fileName),
+          declaredMimeType: mimeType,
+          reason: 'exceeds_max_bytes',
+        });
+      }
+      // Missing or unreadable files keep the existing path-through behavior.
+    }
     items.push({
       type: 'localImage',
       path: filePath,
@@ -537,12 +577,13 @@ export const createCodexAppServerDriver = ({
     }
   };
 
-  const userTurnParams = () => ({
+  const userTurnParams = (options = {}) => ({
     threadId,
     input: codexUserInput(
       `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp) })}${input.prompt}`,
       input.attachments,
-      model
+      model,
+      options
     ),
     effort: codexReasoningEffortForModel(model, input.codexReasoningEffort),
     serviceTier: input.codexServiceTier || defaultCodexServiceTier,
@@ -552,7 +593,14 @@ export const createCodexAppServerDriver = ({
     userTurnHadSubstantiveActivity = false;
     nativeCompactionObserved = false;
     lastTerminalTurnError = null;
-    const startedTurn = await request('turn/start', userTurnParams());
+    if (Array.isArray(input.attachments) && input.attachments.length > 0) {
+      await validateAttachmentImages(input.attachments, {
+        nativeImageMimeTypes: CODEX_IMAGE_MIME_TYPES,
+        maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+        rejectOversize: true,
+      });
+    }
+    const startedTurn = await request('turn/start', userTurnParams({ skipImageValidation: true }));
     if (startedTurn.error) return { ok: false, error: startedTurn.error };
     markActionAccepted();
     // When the thread is already busy, app-server folds this input into the
@@ -658,7 +706,7 @@ export const createCodexAppServerDriver = ({
             {
               type: 'message',
               role: 'user',
-              content: [{ type: 'input_text', text: userTurnParams().input[0].text }],
+              content: [{ type: 'input_text', text: userTurnParams({ skipImageValidation: true }).input[0].text }],
             },
           ],
         },
@@ -1141,11 +1189,20 @@ export const createCodexAppServerDriver = ({
   const steer = async (text, attachments) => {
     if (ended || !threadId || !activeTurnId || typeof text !== 'string' || !text) return false;
     const expectedTurnId = activeTurnId;
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await validateAttachmentImages(attachments, {
+        nativeImageMimeTypes: CODEX_IMAGE_MIME_TYPES,
+        maxBytes: DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES,
+        rejectOversize: true,
+      });
+      if (ended || !threadId || activeTurnId !== expectedTurnId) return false;
+    }
+    const input = codexUserInput(text, attachments, model, { skipImageValidation: true });
     try {
       const response = await request('turn/steer', {
         threadId,
         expectedTurnId,
-        input: codexUserInput(text, attachments, model),
+        input,
       });
       return (
         !response?.error &&
