@@ -361,540 +361,63 @@ import {
 } from './app/rootFileDrop';
 import { useBotRefLinks } from './app/botRefLinks';
 import { BotsTabLoading, loadBotsWorkspace } from './app/SidebarModeHeader';
-// Remote control is opt-in and rarely on screen; keep its view out of the
-// startup chunk like the settings page.
-
-const normalizeRepositoryPath = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '');
-
-// Stable empty list so the memoized sidebar doesn't re-render while remote
-// control is off (a fresh [] every render would defeat React.memo).
-const EMPTY_REMOTE_MACHINES: RemoteMachineEntry[] = [];
-const EMPTY_THREAD_IDS: string[] = [];
-
-/** A thread and its subagent threads at any depth. */
-const threadFamilyIds = (threads: Thread[], rootId: string) => {
-  const ids = [rootId];
-  for (let index = 0; index < ids.length && ids.length < 500; index += 1) {
-    for (const thread of threads) {
-      if (thread.parentThreadId === ids[index] && !ids.includes(thread.id)) ids.push(thread.id);
-    }
-  }
-  return ids;
-};
-
-// A thread's loaded transcript messages (undefined while it isn't loaded;
-// ensureThreadTranscript loads it).
-const loadedMessages = (threadId: string): Message[] | undefined =>
-  useOrionStore.getState().transcripts[threadId]?.messages;
-
-// How long a thread's queue waits after a queued message couldn't start.
-const QUEUE_RETRY_DELAY_MS = 30_000;
-// How long a steer another machine took stays shown from here at most, if
-// that machine's copy of the thread never shows it.
-const REMOTE_STEER_ECHO_TIMEOUT_MS = 60_000;
-
-const TRANSCRIPT_UNAVAILABLE_ERROR =
-  "This thread's transcript could not be read from disk, so nothing was sent. Try again in a moment.";
-
-// A thread's transcript messages, loading them first when needed. Null when
-// the thread is gone or its stored transcript can't be read: callers must
-// not build context (or start work) from a transcript they don't have.
-const loadThreadMessages = async (threadId: string): Promise<Message[] | null> => {
-  try {
-    return (await ensureThreadTranscript(threadId))?.messages ?? null;
-  } catch (error) {
-    console.warn(`Could not load the transcript of thread ${threadId}`, error);
-    return null;
-  }
-};
-
-// The chat's placeholders for a composer send still in its preflight
-// (pendingTurns): what startTurnForThreadUnlocked will add, as far as the
-// composer knows it. None when there is nothing to show yet.
-const pendingTurnPlaceholders = (
-  thread: Thread,
-  promptText: string,
-  attachments: FileAttachment[],
-  linkedTasks: LinkedBoardTask[]
-): PendingTurn | null => {
-  const content = promptText || (attachments.length > 0 ? 'Attached file' : '');
-  if (!content && linkedTasks.length === 0) return null;
-  const sentAt = new Date().toISOString();
-  return {
-    userMessage: {
-      id: crypto.randomUUID(),
-      ts: sentAt,
-      role: 'user',
-      content,
-      attachments: [...linkedTaskAttachments(linkedTasks), ...attachments],
-      ...(linkedTasks.length > 0
-        ? {
-            linkedTasks: linkedTasks.map((task) => ({
-              id: task.id,
-              title: task.title,
-              description: task.description,
-            })),
-          }
-        : {}),
-    },
-    runMessage: {
-      id: crypto.randomUUID(),
-      ts: sentAt,
-      role: 'agent',
-      content: '',
-      kind: 'agent-run',
-      status: 'running',
-      statusText: "I'm working on this now.",
-      startedAt: sentAt,
-      activities: [],
-      ...(thread.modelId ? { modelId: thread.modelId } : {}),
-    },
-  };
-};
-
-const dispatchedModelIdForProvider = (
-  thread: Thread,
-  providerId: string,
-  preferredMessageId?: string
-) => {
-  const messages = loadedMessages(thread.id) ?? [];
-  const matchesProvider = (message: Message) =>
-    message.kind === 'agent-run' && message.modelId?.split(':', 1)[0] === providerId;
-  const preferred = preferredMessageId
-    ? messages.find((message) => message.id === preferredMessageId)
-    : undefined;
-  if (preferred && matchesProvider(preferred)) return preferred.modelId;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (matchesProvider(messages[index])) return messages[index].modelId;
-  }
-  return undefined;
-};
-
-const qualifyProviderModelId = (providerId: string, modelId?: string) => {
-  if (!modelId) return undefined;
-  return modelId.includes(':') ? modelId : `${providerId}:${modelId}`;
-};
-
-const formatBytes = (bytes: number | null | undefined) => {
-  if (bytes == null || !Number.isFinite(bytes)) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  return `${value >= 100 || unitIndex === 0 ? Math.round(value) : value.toFixed(1)} ${units[unitIndex]}`;
-};
-
-const THREADS_VISIBLE_LIMIT = 5;
-// Sidebar v2's first-switch settle covers the threads from before this launch.
-const APP_LAUNCHED_AT = Date.now();
-
-type AgentRunStartupResult = { ok: boolean; runId?: string; error?: string };
-type ThreadTurnStartResult =
-  | { ok: false; error?: string }
-  | { ok: true; startup: Promise<AgentRunStartupResult> };
-
-// Which group of the composer's overflow menu is expanded, when the controls
-// row is too narrow to show them as separate chips. One at a time.
-type ComposerMenuSection = 'agent' | 'access' | 'tasks' | null;
-
-// Width the composer controls need before they start colliding, estimated from
-// the labels they will render rather than measured: the collapsed row can't
-// measure the expanded one, and re-measuring after each switch would oscillate.
-// Deliberately generous — a chip that just fits looks cramped anyway.
-const estimateChipWidth = (label: string, perChar: number, fixed: number) =>
-  Math.ceil(label.length * perChar) + fixed;
-
-// Default order for Orion's hidden text-generation turns (thread titles,
-// commit messages, PR descriptions) when the user hasn't picked a model in
-// Settings. There is deliberately no further fallback: with neither model
-// usable, the user is asked to pick one (TextGenerationModelPrompt).
-const UTILITY_MODEL_PREFERENCE = ['codex:gpt-6-luna', 'claude:claude-haiku-5-5'];
-
-type ReasoningOption = { value: string; label: string };
-
-const reasoningOptionsForModel = (model: AgentModel | null | undefined): ReasoningOption[] => {
-  const toOptions = (options: Array<{ value: string; label: string }>) =>
-    options.map(({ value, label }) => ({ value, label }));
-  if (!model) return [];
-  if (model.providerId === 'codex') return toOptions(codexReasoningOptionsForModel(model));
-  if (model.providerId === 'claude') return toOptions(claudeReasoningOptionsForModel(model));
-  if (model.providerId === 'grok') return toOptions(grokReasoningOptionsForModel(model));
-  if (model.providerId === 'muse') return toOptions(museReasoningOptionsForModel(model));
-  if (model.providerId === 'antigravity') return toOptions(antigravityReasoningOptionsForModel(model));
-  if (model.providerId === 'opencode') return toOptions(openCodeReasoningOptionsForModel(model));
-  return [];
-};
-
-const defaultReasoningEffortForModel = (model: AgentModel | null | undefined): string | null => {
-  if (!model) return null;
-  if (model.providerId === 'codex') return getEffectiveCodexReasoningEffort(model, undefined);
-  if (model.providerId === 'claude') return getEffectiveClaudeReasoningEffort(model, undefined);
-  if (model.providerId === 'grok') return getEffectiveGrokReasoningEffort(model, undefined);
-  if (model.providerId === 'muse') return getEffectiveMuseReasoningEffort(model, undefined);
-  if (model.providerId === 'antigravity') return getEffectiveAntigravityReasoningEffort(model, undefined) ?? null;
-  if (model.providerId === 'opencode') return getEffectiveOpenCodeReasoningEffort(model, undefined);
-  return null;
-};
-
-type ThreadReasoningPatch = Partial<
-  Pick<
-    Thread,
-    | 'codexReasoningEffort'
-    | 'claudeReasoningEffort'
-    | 'grokReasoningEffort'
-    | 'museReasoningEffort'
-    | 'antigravityReasoningEffort'
-    | 'openCodeReasoningEffort'
-  >
->;
-
-const threadReasoningPatchForModel = (
-  model: AgentModel | null | undefined,
-  effort: string | null
-): ThreadReasoningPatch => {
-  if (!model || !effort) return {};
-  if (model.providerId === 'codex') return { codexReasoningEffort: effort as CodexReasoningEffort };
-  if (model.providerId === 'claude') return { claudeReasoningEffort: effort as ClaudeReasoningEffort };
-  if (model.providerId === 'grok') return { grokReasoningEffort: effort as GrokReasoningEffort };
-  if (model.providerId === 'muse') return { museReasoningEffort: effort as MuseReasoningEffort };
-  if (model.providerId === 'antigravity') {
-    return { antigravityReasoningEffort: effort as AntigravityReasoningEffort };
-  }
-  if (model.providerId === 'opencode') return { openCodeReasoningEffort: effort };
-  return {};
-};
-
-const legacyAntigravityEffortForThread = (
-  thread: Pick<Thread, 'modelId' | 'antigravityReasoningEffort'> | null | undefined,
-  model: AgentModel | undefined
-): AntigravityReasoningEffort | undefined => {
-  if (thread?.antigravityReasoningEffort) return thread.antigravityReasoningEffort;
-  if (!thread || !model || model.providerId !== 'antigravity' || thread.modelId === model.id) return undefined;
-  const resolved = resolveAntigravityModelAndEffort([model], thread.modelId);
-  return resolved && resolved.model.id === model.id ? resolved.effort : undefined;
-};
-
-// Orion Cloud builds on Railway, which takes minutes; poll until the app row
-// settles, then give up so a build that never reports back stops costing
-// requests for the rest of the session.
-const CLOUD_DEPLOY_POLL_INTERVAL_MS = 4000;
-// Match the packaged app update scheduler so both update banners stay fresh.
-const PROVIDER_UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000;
-const PROVIDER_UPDATE_BOOT_DELAY_MS = 15_000;
-const CLOUD_FOCUS_COOLDOWN_MS = 15_000;
-const CLOUD_DEPLOY_POLL_TIMEOUT_MS = 20 * 60 * 1000;
-
-const cloudAppHost = (url: string) => {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
-};
-
-/** Plan and usage settings on whichever Durango this desktop talks to. */
-const cloudBillingUrl = (repoWebUrl: string | null | undefined) => {
-  try {
-    return new URL('/settings?tab=usage', repoWebUrl ?? 'https://durango.sh').toString();
-  } catch {
-    return 'https://durango.sh/settings?tab=usage';
-  }
-};
-
-// Threads with a Durango workspace (docs/workspaces.md) run their agent
-// processes inside it instead of the project directory.
-// Where a thread's agent runs: the workspace the app made for it, else the
-// project. A workspace the agent made itself mid-thread is not a run
-// directory — the thread's sessions were recorded in the project directory.
-const threadWorkingDir = (
-  thread: Pick<Thread, 'durangoWorkspace' | 'durangoWorkspaces'> | undefined,
-  project: Project
-) => {
-  const managed = managedThreadDurangoWorkspace(thread);
-  return managed ? managed.workingDir : project.path;
-};
-
-/** The finished-workspace sweep (sweepDurangoWorkspaces): soon after launch, then every few hours. */
-const WORKSPACE_SWEEP_FIRST_MS = 3 * 60_000;
-const WORKSPACE_SWEEP_EVERY_MS = 3 * 60 * 60_000;
-/** A workspace whose change merged or was abandoned goes once its threads have been quiet this long. */
-const WORKSPACE_SWEEP_GRACE_MS = 60 * 60_000;
-/** A workspace with no change and no edits goes after this many idle days. */
-const WORKSPACE_SWEEP_IDLE_DAYS = 3;
-
-/**
- * Threads whose workspace directory is gone (the agent ran `ws rm`, or it was
- * removed outside the app) stop pointing at it, so the composer shows the
- * remaining workspaces or the project's own branch again. An adopted workspace
- * was never the run directory, so it is simply detached; a primary workspace
- * the app made held the thread's sessions, so they go too and the next message
- * starts over, as after Remove workspace. Those wait while an agent is still
- * running inside it.
- */
-const releaseMissingDurangoWorkspaces = async (paths?: string[]) => {
-  const filterSet = paths ? new Set(paths.map(normalizeWorkspacePath)) : null;
-  const tracked = [
-    ...new Set(
-      useOrionStore
-        .getState()
-        .threads.flatMap((thread) => threadDurangoWorkspaces(thread).map((ws) => ws.path))
-    ),
-  ].filter((workspacePath) => !filterSet || filterSet.has(normalizeWorkspacePath(workspacePath)));
-  if (tracked.length === 0 || !window.orion?.missingDurangoWorkspaces) return;
-  const missing = await window.orion.missingDurangoWorkspaces({ paths: tracked }).catch(() => []);
-  if (missing.length === 0) return;
-  const removedAt = new Date().toISOString();
-  let released = false;
-  for (const missingPath of missing) {
-    const missingKey = normalizeWorkspacePath(missingPath);
-    const state = useOrionStore.getState();
-    const sharing = state.threads.filter((thread) =>
-      threadDurangoWorkspaces(thread).some((ws) => normalizeWorkspacePath(ws.path) === missingKey)
-    );
-    if (
-      sharing.some((thread) => {
-        if (thread.status !== 'running') return false;
-        const managed = managedThreadDurangoWorkspace(thread);
-        return Boolean(managed && normalizeWorkspacePath(managed.path) === missingKey);
-      })
-    ) {
-      continue;
-    }
-    for (const thread of sharing) {
-      const detached = detachThreadDurangoWorkspace(thread, missingPath);
-      if (!detached.changed) continue;
-      released = true;
-      if (!detached.removedWasPrimaryNonAdopted) {
-        state.updateThread(thread.id, {
-          durangoWorkspace: detached.durangoWorkspace,
-          durangoWorkspaces: detached.durangoWorkspaces,
-        });
-        continue;
-      }
-      void window.orion.disposeAgentThread?.(thread.id);
-      state.updateThread(thread.id, {
-        durangoWorkspace: detached.durangoWorkspace,
-        durangoWorkspaces: detached.durangoWorkspaces,
-        durangoWorkspaceRemovedAt: removedAt,
-        agentSessionIds: undefined,
-        pendingForkProviders: undefined,
-      });
-    }
-  }
-  if (released) await flushOrionThreadsSave();
-};
-
-/**
- * Agents create one or more workspaces when they start real work (the
- * durango-workspaces skill, parallel subagents, or swarms) and remove them once
- * landed. After each `ws new` / `ws rm` and at the end of a turn, the thread
- * reconciles both the shell commands run during the turn AND any registry
- * entries in `~/.durango/workspaces.json` tagged with `threadId`, appending all
- * discovered workspaces to `durangoWorkspaces` rather than discarding earlier
- * ones; any gone workspace is released.
- */
-const syncAgentWorkspace = async (threadId: string, messageId: string, turnOver: boolean) => {
-  const state = useOrionStore.getState();
-  const thread = findThread(state.threads, threadId);
-  if (!thread) return;
-  const project = findProjectById(state, thread.projectId);
-  const projectPath = project && !isNoProjectId(project.id) ? project.path : undefined;
-
-  const message = state.transcripts[threadId]?.messages.find((candidate) => candidate.id === messageId);
-  const commands = workspaceCommandsFromActivities(message?.activities ?? [], turnOver);
-  // Keep every workspace created in the turn that was not later removed in the same turn.
-  const activeCreatedNames: string[] = [];
-  const activeSet = new Set<string>();
-  for (const cmd of commands) {
-    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(cmd.name)) continue;
-    if (cmd.action === 'new') {
-      if (!activeSet.has(cmd.name)) {
-        activeSet.add(cmd.name);
-        activeCreatedNames.push(cmd.name);
-      }
-    } else if (cmd.action === 'rm') {
-      activeSet.delete(cmd.name);
-      const idx = activeCreatedNames.indexOf(cmd.name);
-      if (idx >= 0) activeCreatedNames.splice(idx, 1);
-    }
-  }
-
-  const discovered: ThreadDurangoWorkspace[] = [];
-  if (projectPath && window.orion?.findDurangoWorkspace && activeCreatedNames.length > 0) {
-    const existingNames = new Set(threadDurangoWorkspaces(thread).map((ws) => ws.name));
-    const toLookup = activeCreatedNames.filter((name) => !existingNames.has(name));
-    const foundList = await Promise.all(
-      toLookup.map((name) =>
-        window.orion!.findDurangoWorkspace!({ projectPath, name }).catch(() => null)
-      )
-    );
-    for (const found of foundList) {
-      if (found?.ok && found.workspace) {
-        discovered.push({ ...found.workspace, adopted: true });
-      }
-    }
-  }
-
-  if (window.orion?.listThreadDurangoWorkspaces) {
-    const byThread = await window.orion
-      .listThreadDurangoWorkspaces({ threadId, projectPath })
-      .catch(() => null);
-    if (byThread?.ok && Array.isArray(byThread.workspaces)) {
-      for (const ws of byThread.workspaces) {
-        discovered.push({ ...ws, adopted: true });
-      }
-    }
-  }
-
-  if (discovered.length > 0) {
-    const latestThread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-    if (latestThread) {
-      const existing = threadDurangoWorkspaces(latestThread);
-      const merged = mergeThreadDurangoWorkspaces(existing, discovered);
-      const changed =
-        merged.length !== existing.length ||
-        merged.some((ws, idx) => normalizeWorkspacePath(ws.path) !== normalizeWorkspacePath(existing[idx]?.path ?? ''));
-      if (changed) {
-        const primary = latestThread.durangoWorkspace ?? merged[0] ?? undefined;
-        useOrionStore.getState().updateThread(threadId, {
-          durangoWorkspace: primary,
-          durangoWorkspaces: merged,
-        });
-      }
-    }
-  }
-
-  const allPaths = threadDurangoWorkspaces(
-    useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)
-  ).map((ws) => ws.path);
-  if (allPaths.length > 0) await releaseMissingDurangoWorkspaces(allPaths);
-};
-
-const getStoredThreadTitle = (threadId: string) =>
-  useOrionStore.getState().threads.find((thread) => thread.id === threadId)?.title;
-
-// Provider-native ids are not necessarily globally unique (Kimi uses values
-// such as agent-0 per session). Reload recovery may search nested descendants,
-// but it must never escape the Orion thread whose run emitted the event.
-const descendantThreadIds = (threads: Thread[], rootThreadId: string): Set<string> => {
-  const ids = new Set<string>([rootThreadId]);
-  let foundChild = true;
-  while (foundChild) {
-    foundChild = false;
-    for (const thread of threads) {
-      if (thread.parentThreadId && ids.has(thread.parentThreadId) && !ids.has(thread.id)) {
-        ids.add(thread.id);
-        foundChild = true;
-      }
-    }
-  }
-  return ids;
-};
-
-// Keep the shell/sidebar subscription independent from transcript payloads.
-// A token chunk replaces a Thread object, but none of these metadata fields,
-// so useShallow keeps App asleep while ChatTranscript handles the update.
-const threadShellSignatureCache = new WeakMap<Thread, string>();
-const threadShellSignature = (thread: Thread): string => {
-  const cached = threadShellSignatureCache.get(thread);
-  if (cached !== undefined) return cached;
-
-  const lastMessage = thread.summary.lastMessage;
-  const queuedIds = thread.queuedMessages?.map((message) => message.id).join(',') ?? '';
-  const signature = [
-    thread.id,
-    thread.projectId,
-    thread.title,
-    thread.status,
-    thread.modelId,
-    thread.accessMode,
-    thread.codexReasoningEffort,
-    thread.codexServiceTier,
-    thread.claudeReasoningEffort,
-    thread.claudeContextWindow,
-    thread.grokReasoningEffort,
-    thread.museReasoningEffort,
-    thread.antigravityReasoningEffort,
-    thread.openCodeReasoningEffort,
-    thread.createdAt,
-    thread.hiddenFromRecent ? '1' : '0',
-    thread.pinnedAt,
-    thread.unpinnedAt,
-    // Drives the sidebar's finished-but-unopened dot, and clearing it on open
-    // changes nothing else — so the shell has to wake for it.
-    thread.finishedUnseenAt,
-    // Sidebar v2 lists and row tints.
-    thread.snoozedAt,
-    thread.settledAt,
-    thread.wokeAt,
-    thread.wokeReason,
-    thread.importedUnseen ? '1' : '0',
-    thread.parentThreadId,
-    thread.branchedFromThreadId,
-    thread.spawnId,
-    thread.terminalActivityAt,
-    thread.summary.messageCount,
-    thread.summary.workingSince,
-    thread.summary.workedMs,
-    lastMessage?.id,
-    lastMessage?.ts,
-    lastMessage?.status,
-    lastMessage?.completedAt,
-    queuedIds,
-    JSON.stringify(thread.agentSessionIds ?? null),
-    JSON.stringify(thread.pendingForkProviders ?? null),
-    JSON.stringify(thread.subagent ?? null),
-    JSON.stringify(thread.inheritedSubagent ?? null),
-    JSON.stringify(thread.goal ?? null),
-    JSON.stringify(thread.linkedTasks ?? null),
-    // The machine it runs on (prompt box picker, sidebar label).
-    JSON.stringify(thread.remote ?? null),
-    // Pinned user actions (request_user_action) and their row tint.
-    JSON.stringify(thread.userActions ?? null),
-    // Composer chips for @-attached MCP servers.
-    (thread.mcpServerIds ?? []).join(','),
-    // The header's workspace pill and run directory; an agent can attach its
-    // own workspace when a turn ends, after every other field has settled.
-    JSON.stringify(thread.durangoWorkspace ?? null),
-    JSON.stringify(thread.durangoWorkspaces ?? null),
-    thread.durangoWorkspaceRemovedAt,
-  ].join('\u0000');
-  threadShellSignatureCache.set(thread, signature);
-  return signature;
-};
-
-// The signatures of every shell, recomputed only when `threads` changes:
-// zustand runs this selector on every store update, including each streamed
-// chunk, which no longer touches `threads`.
-let signaturesThreads: Thread[] | null = null;
-let signatures: string[] = [];
-const selectThreadShellSignatures = (state: { threads: Thread[] }) => {
-  if (state.threads !== signaturesThreads) {
-    signaturesThreads = state.threads;
-    signatures = state.threads.map(threadShellSignature);
-  }
-  return signatures;
-};
-
-const formatCheckedTime = (iso: string): string => {
-  try {
-    const then = new Date(iso).getTime();
-    const mins = Math.max(0, Math.floor((Date.now() - then) / 60000));
-    if (mins < 1) return 'just now';
-    if (mins === 1) return '1m ago';
-    if (mins < 60) return `${mins}m ago`;
-    const hrs = Math.floor(mins / 60);
-    if (hrs < 24) return `${hrs}h ago`;
-    return `${Math.floor(hrs / 24)}d ago`;
-  } catch {
-    return 'recently';
-  }
-};
-
+import {
+  normalizeRepositoryPath,
+  EMPTY_REMOTE_MACHINES,
+  EMPTY_THREAD_IDS,
+  threadFamilyIds,
+  loadedMessages,
+  QUEUE_RETRY_DELAY_MS,
+  TRANSCRIPT_UNAVAILABLE_ERROR,
+  loadThreadMessages,
+  pendingTurnPlaceholders,
+  formatBytes,
+  THREADS_VISIBLE_LIMIT,
+  APP_LAUNCHED_AT,
+  type ThreadTurnStartResult,
+  type ComposerMenuSection,
+  estimateChipWidth,
+  threadWorkingDir,
+  WORKSPACE_SWEEP_FIRST_MS,
+  WORKSPACE_SWEEP_EVERY_MS,
+  WORKSPACE_SWEEP_GRACE_MS,
+  WORKSPACE_SWEEP_IDLE_DAYS,
+  releaseMissingDurangoWorkspaces,
+  syncAgentWorkspace,
+  getStoredThreadTitle,
+  descendantThreadIds,
+  selectThreadShellSignatures,
+  formatCheckedTime,
+  fetchDurangoProfileMemoryBlock,
+  waitingOnBackgroundStatusText,
+  waitingOnUserStatusText,
+  threadRequestsForBots,
+  botFollowUpReplyText,
+  settleWaitingOnUserCaptions,
+  type SteerOutcome,
+} from './app/threadHelpers';
+import {
+  UTILITY_MODEL_PREFERENCE,
+  reasoningOptionsForModel,
+  defaultReasoningEffortForModel,
+  type ThreadReasoningPatch,
+  threadReasoningPatchForModel,
+  legacyAntigravityEffortForThread,
+  dispatchedModelIdForProvider,
+  qualifyProviderModelId,
+} from './app/modelReasoning';
+import {
+  createAnswerAsyncQuestion,
+  createEnsureThreadDurangoWorkspace,
+  createExplainApproval,
+  createRecordSteeredMessage,
+  createStampBotThreadTurn,
+  createSteerHelpers,
+} from './app/turnController';
+import { useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
+import { useBoardTasks } from './app/hooks/useBoardTasks';
+import { useRootFileDrop } from './app/hooks/useRootFileDrop';
+import { useSourceAndCloudActions } from './app/hooks/useSourceAndCloudActions';
 const renderThreadCliBadge = (thread: Thread) =>
   isClaudeCodeCliModelId(thread.modelId) ? (
     <span className="thread-cli-badge" title="Claude Code CLI" aria-label="Claude Code CLI">
@@ -940,100 +463,6 @@ const renderThreadStatusDot = (thread: Thread) => {
     />
   );
 };
-
-// "[Durango memory]" block for a fresh agent session when the user opted in
-// (Settings → Durango). Main caches the recall for 10 minutes; a slow or
-// unreachable Durango never holds a turn back for more than a few seconds.
-const DURANGO_PROFILE_MEMORY_WAIT_MS = 4_000;
-const fetchDurangoProfileMemoryBlock = async (): Promise<string> => {
-  if (!window.orion?.durangoProfileMemory) return '';
-  try {
-    const result = await Promise.race([
-      window.orion.durangoProfileMemory(),
-      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), DURANGO_PROFILE_MEMORY_WAIT_MS)),
-    ]);
-    return result?.ok ? result.block : '';
-  } catch {
-    return '';
-  }
-};
-
-// Caption for a turn that ended while the harness still owns live background
-// tasks (subagents, workflows, backgrounded shell commands). Task descriptions
-// come from the driver's done event; naming them lets the user tell a genuine
-// wait from e.g. a dev server that will never exit. The store's restart
-// migration matches this caption by pattern — keep the two in sync.
-const waitingOnBackgroundStatusText = (tasks: string[]): string => {
-  const clip = (text: string) => (text.length > 80 ? `${text.slice(0, 79)}…` : text);
-  if (tasks.length === 1) return `Waiting on background task: ${clip(tasks[0])}…`;
-  const shown = tasks.slice(0, 2).map(clip).join(', ');
-  const more = tasks.length - 2;
-  return `Waiting on ${tasks.length} background tasks: ${shown}${more > 0 ? ` (+${more} more)` : ''}…`;
-};
-
-// Caption of a turn that ended with actions still pending on the user
-// (request_user_action), from the thread or its subagents: the agent stopped
-// on purpose and is re-invoked once they are answered. Back to "Finished."
-// when the last one is.
-const WAITING_ON_USER_PREFIX = 'Waiting on you: ';
-const waitingOnUserStatusText = (threadId: string): string | undefined => {
-  const pending = pendingUserActions(useOrionStore.getState().threads, threadId);
-  if (pending.length === 0) return undefined;
-  const first = pending[0].action.replace(/\s+/g, ' ').trim();
-  const clipped = first.length > 80 ? `${first.slice(0, 79)}…` : first;
-  return `${WAITING_ON_USER_PREFIX}${clipped}${pending.length > 1 ? ` (+${pending.length - 1} more)` : ''}`;
-};
-/**
- * The "Needs you" requests a bot may answer for the user on a thread (its
- * subagents' too, as its card shows them), and the secret ones it may not.
- */
-const threadRequestsForBots = (threads: Thread[], threadId: string) => {
-  const pending = pendingUserActions(threads, threadId);
-  return {
-    requests: pending
-      .filter((action) => !action.secret)
-      .map((action) => ({
-        id: action.id,
-        action: action.action,
-        ...(action.url ? { url: action.url } : {}),
-        ...(action.threadId !== threadId ? { threadId: action.threadId } : {}),
-      })),
-    secretIds: pending.filter((action) => action.secret).map((action) => action.id),
-  };
-};
-// A bot's follow-up prompt asks for a report back (bot-replies.js); as the
-// reply to a request, no report is owed, so that ask goes.
-const botFollowUpReplyText = (prompt: string) =>
-  prompt.replace(/\n\n\(From the bot "[^"\n]*": end with a concise report of the outcome;[\s\S]*\)\s*$/, '').trim();
-// Pending actions count a thread's subagents, so the caption can sit on any
-// ancestor of the thread whose action went: settle each one up the chain.
-const settleWaitingOnUserCaptions = (threadId: string) => {
-  const state = useOrionStore.getState();
-  const seen = new Set<string>();
-  let thread = state.threads.find((candidate) => candidate.id === threadId);
-  while (thread && !seen.has(thread.id)) {
-    seen.add(thread.id);
-    if (pendingUserActions(state.threads, thread.id).length > 0) return;
-    // Only a thread whose last turn finished can carry the caption.
-    if (thread.summary.lastAgentRun?.status === 'done') {
-      state.updateThreadTranscript(thread.id, (transcript) => {
-        const lastRun = [...transcript.messages].reverse().find((message) => message.role === 'agent');
-        if (lastRun?.status !== 'done' || !lastRun.statusText?.startsWith(WAITING_ON_USER_PREFIX)) return transcript;
-        return {
-          ...transcript,
-          messages: transcript.messages.map((message) =>
-            message.id === lastRun.id ? { ...message, statusText: 'Finished.' } : message
-          ),
-        };
-      });
-    }
-    const parentId = thread.parentThreadId;
-    thread = parentId ? state.threads.find((candidate) => candidate.id === parentId) : undefined;
-  }
-};
-
-/** How a steer ended: in the turn, queued for its end, handed back, or cancelled by Stop. */
-type SteerOutcome = 'steered' | 'queued' | 'unsteered' | 'cancelled' | 'rejected';
 
 const App: React.FC = () => {
   const {
@@ -1190,7 +619,6 @@ const App: React.FC = () => {
   // Claude turn still waiting on background agents) — invisible to the
   // runningAgentCount-based refresh below, but its files are on disk.
   const [treeTurnRefreshTick, setTreeTurnRefreshTick] = useState(0);
-  const [draggingFiles, setDraggingFiles] = useState(false);
   // One agent run may be active per thread; runs in other threads are
   // independent, so starting/stopping one never blocks the rest.
   const [activeRunsByThread, setActiveRunsByThread] = useState<Record<string, string>>({});
@@ -1276,21 +704,6 @@ const App: React.FC = () => {
   const [openWithApps, setOpenWithApps] = useState<Array<{ id: string; name: string; icon: string | null }>>([]);
   const [openWithOpen, setOpenWithOpen] = useState(false);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
-  const [gitState, setGitState] = useState<GitRepoState | null>(null);
-  const [gitLoading, setGitLoading] = useState(false);
-  const [gitBusy, setGitBusy] = useState(false);
-  const [cloudState, setCloudState] = useState<OrionCloudState | null>(null);
-  const [cloudBusy, setCloudBusy] = useState(false);
-  // Orion Cloud apps we've heard about since launch, keyed by working dir: a
-  // deploy we just queued, a redeploy a push kicked off, and every poll while a
-  // build runs. cloudState carries the server's copy on each refresh, so this
-  // only has to hold what is fresher than the last refresh.
-  const [cloudAppsByDir, setCloudAppsByDir] = useState<Record<string, OrionCloudApp | null>>({});
-  const [cloudDeployingDir, setCloudDeployingDir] = useState<string | null>(null);
-  // Dirs whose in-flight build the user is waiting on, so only a deploy they
-  // started toasts when it settles.
-  const cloudDeployWatchRef = useRef<Set<string>>(new Set());
-  const cloudDeployPollStartRef = useRef<Record<string, number>>({});
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
   // The shell bar's thread title rename ("shell:<id>").
@@ -1323,44 +736,12 @@ const App: React.FC = () => {
     },
     []
   );
-  // Shell-wide guard: the workspace project/branch pickers and cloud actions
-  // stand down while any repository work is in flight.
-  const repositoryOperationBusy = gitBusy || cloudBusy;
-  useEffect(() => {
-    if (!repositoryOperationBusy) return;
-    setProjectPickerOpen(false);
-    setBranchPickerOpen(false);
-  }, [repositoryOperationBusy]);
-  const [providerUpdateState, setProviderUpdateState] = useState<ProviderUpdateState | null>(null);
-  const [providerUpdatesChecking, setProviderUpdatesChecking] = useState(false);
-  const [providerUpdatesRunning, setProviderUpdatesRunning] = useState(false);
-  const [providerUpdateProgress, setProviderUpdateProgress] = useState<ProviderUpdateProgress | null>(null);
-  const providerUpdateInvocationRef = useRef(false);
-  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
-  const [appUpdateBusy, setAppUpdateBusy] = useState(false);
-  const [restartToUpdateConfirmOpen, setRestartToUpdateConfirmOpen] = useState(false);
-  const [whatsNew, setWhatsNew] = useState<WhatsNewState | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('account');
-  const [authenticatingProviderId, setAuthenticatingProviderId] = useState<string | null>(null);
   // "Edit" on an earlier user message: its text is in the composer, and the
   // next send from that thread replaces it and everything after it.
   const [editingMessages, setEditingMessages] = useState<
     Record<string, { messageId: string; previousDraft: { text: string; attachments: FileAttachment[] } }>
   >({});
-  const [accountState, setAccountState] = useState<OrionAccountState>({
-    authenticated: false,
-    user: null,
-    expiresAt: null,
-  });
-  const [accountLoading, setAccountLoading] = useState(true);
-  // Durango Source images in Markdown load as this account (./app/sourceAttachments.ts).
-  const sourceAttachmentAccount = accountState.authenticated ? accountState.user?.id ?? null : null;
-  useEffect(() => setSourceAttachmentAccount(sourceAttachmentAccount), [sourceAttachmentAccount]);
-  // Bot replies' change and thread links: orion://thread/<id> from durango.sh, titles per account (./app/botRefs.tsx).
-  useBotRefLinks(sourceAttachmentAccount);
-  const [accountBusy, setAccountBusy] = useState(false);
-  const [computerUsePerms, setComputerUsePerms] = useState<OrionComputerUsePermissions | null>(null);
-  const [computerUseBusyKind, setComputerUseBusyKind] = useState<OrionComputerUsePermissionKind | null>(null);
   const [revealedProviderEmails, setRevealedProviderEmails] = useState<Record<string, boolean>>({});
   const [revealedAccountIdentity, setRevealedAccountIdentity] = useState<string | null>(null);
   const [expandedProviderOptions, setExpandedProviderOptions] = useState<Record<string, boolean>>({});
@@ -1460,11 +841,6 @@ const App: React.FC = () => {
     },
     []
   );
-  // In-flight snapshot refreshes, keyed by `${threadId} ${taskId}`.
-  const linkedTaskRefreshesRef = useRef(new Map<string, Promise<void>>());
-  // Shared unlink requests prevent the picker and composer chip from issuing
-  // competing mutations for the same thread/task pair.
-  const linkedTaskUnlinksRef = useRef(new Map<string, Promise<boolean>>());
   const pendingTurnStartsRef = useRef(new Set<string>());
   // Threads on another machine stopped here while their turn was still
   // starting there: stopped there once the start completes.
@@ -1476,7 +852,6 @@ const App: React.FC = () => {
   const cancelPendingSteers = useCallback((threadIds: Iterable<string>) => {
     steeringCoordinatorRef.current.cancel(threadIds);
   }, []);
-  const dragDepth = useRef(0);
   // Each pane scrolls its own transcript, so the DOM refs and the pinned/offset
   // bookkeeping are per thread rather than per shell. Entries are plain objects
   // created on demand — no hooks — so a pane opening mid-render is fine.
@@ -2015,6 +1390,69 @@ const App: React.FC = () => {
     [enabledProviderIdsKey]
   );
   const enabledProviderIdSet = useMemo(() => new Set(enabledProviderIds), [enabledProviderIds]);
+
+  const refreshAgentModels = useCallback(async (force = false) => {
+    if (!window.orion?.listAgentModels) return;
+    try {
+      const models = await window.orion.listAgentModels({ force });
+      if (models.length > 0) {
+        setAgentModels(withResolvedModelDescriptions(models));
+        setAgentModelsLoaded(true);
+      }
+    } catch {
+      // The fallback catalog remains usable when the bridge is unavailable.
+    }
+  }, []);
+
+  const {
+    storeHydrated,
+    providerUpdateState,
+    providerUpdatesChecking,
+    providerUpdatesRunning,
+    providerUpdateProgress,
+    appUpdateState,
+    appUpdateBusy,
+    restartToUpdateConfirmOpen,
+    whatsNew,
+    authenticatingProviderId,
+    providerAuthCodePrompt,
+    setProviderAuthCodePrompt,
+    accountState,
+    accountLoading,
+    accountBusy,
+    computerUsePerms,
+    computerUseBusyKind,
+    workspaceSyncStatus,
+    showWorkspaceSyncConsentPrompt,
+    declineWorkspaceSyncConsent,
+    acceptWorkspaceSyncConsent,
+    terminalDurangoMemoryBlock,
+    handleWorkspaceSyncNow,
+    refreshProviderUpdates,
+    handleRequestComputerUsePermission,
+    handleOpenChromeDebugSetup,
+    handleUpdateProviders,
+    handleCancelProviderUpdate,
+    handleAppUpdateClick,
+    cancelRestartToUpdate,
+    confirmRestartToUpdate,
+    dismissWhatsNew,
+    handleStartAccountAuth,
+    handleSignOutAccount,
+    handleAuthenticateProvider,
+  } = useAppLifecycleAndAuth({
+    enabledProviderIds,
+    settingsOpen,
+    settingsTab,
+    workspacePath,
+    projects,
+    workspaceSyncSettings,
+    setWorkspacePath,
+    setNoProjectPath,
+    setWorkspaceSyncSettings,
+    setTypedDraftThreadIds,
+    refreshAgentModels,
+  });
   const visibleAgentModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return agentModels.filter((model) => {
@@ -3544,96 +2982,6 @@ const App: React.FC = () => {
     [activeRunsByThread, clearActiveRun, disposeThreadRuntime, removeProject]
   );
 
-  const refreshAgentModels = useCallback(async (force = false) => {
-    if (!window.orion?.listAgentModels) return;
-    try {
-      const models = await window.orion.listAgentModels({ force });
-      if (models.length > 0) {
-        setAgentModels(withResolvedModelDescriptions(models));
-        setAgentModelsLoaded(true);
-      }
-    } catch {
-      // The fallback catalog remains usable when the bridge is unavailable.
-    }
-  }, []);
-
-  const providerUpdatesCheckedOnceRef = useRef(false);
-  const providerUpdatesCheckingRef = useRef(false);
-  const providerUpdatesSeqRef = useRef(0);
-  const refreshProviderUpdates = useCallback(async () => {
-    if (!window.orion?.checkProviderUpdates) return;
-    const seq = ++providerUpdatesSeqRef.current;
-    providerUpdatesCheckingRef.current = true;
-    setProviderUpdatesChecking(true);
-    try {
-      const nextState = await window.orion.checkProviderUpdates({ enabledProviderIds });
-      if (seq !== providerUpdatesSeqRef.current) return;
-      providerUpdatesCheckedOnceRef.current = true;
-      setProviderUpdateState(nextState);
-    } catch {
-      if (seq !== providerUpdatesSeqRef.current) return;
-      setProviderUpdateState(null);
-    } finally {
-      if (seq === providerUpdatesSeqRef.current) {
-        providerUpdatesCheckingRef.current = false;
-        setProviderUpdatesChecking(false);
-      }
-    }
-  }, [enabledProviderIds]);
-
-  useEffect(() => {
-    void refreshAgentModels();
-  }, [refreshAgentModels]);
-
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      void refreshProviderUpdates();
-    }, PROVIDER_UPDATE_CHECK_INTERVAL_MS);
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [refreshProviderUpdates]);
-
-  // Background discovery refreshes the main-process catalog; pick up the
-  // cached result whenever it changes.
-  useEffect(() => {
-    if (!window.orion?.onAgentModelsChanged) return undefined;
-    return window.orion.onAgentModelsChanged(() => {
-      void refreshAgentModels();
-    });
-  }, [refreshAgentModels]);
-
-  useEffect(() => {
-    let active = true;
-    void window.orion?.getActiveProviderUpdate?.().then(
-      (progress) => {
-        if (!active || !progress) return;
-        setProviderUpdateProgress(progress);
-        setProviderUpdatesRunning(
-          providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
-        );
-      },
-      () => {}
-    );
-    if (!window.orion?.onProviderUpdateProgress) {
-      return () => {
-        active = false;
-      };
-    }
-    const unsubscribe = window.orion.onProviderUpdateProgress((progress) => {
-      if (!active) return;
-      setProviderUpdateProgress(progress);
-      setProviderUpdatesRunning(
-        providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
-      );
-    });
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
   // Claude Code CLI terminal threads: main discovers the live CLI session id
   // from claude's on-disk session store (the interactive TUI ignores
   // --session-id) and pushes it here. Stored on the thread so later spawns
@@ -3698,188 +3046,6 @@ const App: React.FC = () => {
     slashCommandsByProject,
   ]);
 
-  useEffect(() => {
-    let mounted = true;
-
-    void window.orion?.getAppUpdateState?.().then((state) => {
-      if (mounted) setAppUpdateState(state);
-    });
-    void window.orion?.getWhatsNew?.().then((state) => {
-      if (mounted) setWhatsNew(state);
-    });
-
-    const unsubscribe = window.orion?.onAppUpdateState?.((state) => {
-      setAppUpdateState(state);
-      setAppUpdateBusy(false);
-    });
-
-    // Automatic checks stay silent when they fail: right after login Orion is
-    // usually running before the network is, and a failed check is not an
-    // update failure. The main process retries on its own schedule.
-    void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
-
-    // Connectivity returning is the earliest moment a startup check can
-    // succeed; re-check right away instead of waiting out the retry delay.
-    const handleOnline = () => {
-      void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
-    };
-    window.addEventListener('online', handleOnline);
-
-    return () => {
-      mounted = false;
-      unsubscribe?.();
-      window.removeEventListener('online', handleOnline);
-    };
-  }, []);
-
-  useEffect(() => {
-    let mounted = true;
-
-    void window.orion
-      ?.getAccountSession?.()
-      .then((state) => {
-        if (mounted) setAccountState(state);
-      })
-      .catch(() => {
-        if (mounted) {
-          setAccountState({
-            authenticated: false,
-            user: null,
-            expiresAt: null,
-          });
-        }
-      })
-      .finally(() => {
-        if (mounted) setAccountLoading(false);
-      });
-
-    const unsubscribe = window.orion?.onAccountChanged?.((state) => {
-      setAccountState(state);
-      setAccountLoading(false);
-      setAccountBusy(false);
-    });
-
-    return () => {
-      mounted = false;
-      unsubscribe?.();
-    };
-  }, []);
-
-  // Workspace sync engine lives in main; push the opt-in settings to it on
-  // hydration and every change, and mirror its status for the settings panel.
-  const [workspaceSyncStatus, setWorkspaceSyncStatus] = useState<WorkspaceSyncStatus | null>(null);
-  const [storeHydrated, setStoreHydrated] = useState(() => useOrionStore.persist.hasHydrated());
-  useEffect(() => {
-    if (useOrionStore.persist.hasHydrated()) {
-      setStoreHydrated(true);
-      return;
-    }
-    return useOrionStore.persist.onFinishHydration(() => setStoreHydrated(true));
-  }, []);
-  useEffect(() => {
-    // Runs after the hydrated frame commits: the real sidebar is underneath.
-    if (storeHydrated) removeBootSkeleton();
-  }, [storeHydrated]);
-  // Defer the initial provider update check until after store hydration and
-  // startup settle (so disabled providers are skipped and boot I/O is not
-  // crowded). Subsequent changes to enabled providers refresh immediately.
-  useEffect(() => {
-    if (!storeHydrated) return undefined;
-    if (providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) {
-      void refreshProviderUpdates();
-      return undefined;
-    }
-    const timer = window.setTimeout(() => {
-      if (!providerUpdatesCheckedOnceRef.current && !providerUpdatesCheckingRef.current) {
-        void refreshProviderUpdates();
-      }
-    }, PROVIDER_UPDATE_BOOT_DELAY_MS);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [storeHydrated, refreshProviderUpdates]);
-  // Opening Settings → Providers before the boot delay fires (or after an
-  // initial failure) checks right away.
-  useEffect(() => {
-    if (!storeHydrated || providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) return;
-    if (settingsOpen && settingsTab === 'providers') void refreshProviderUpdates();
-  }, [storeHydrated, settingsOpen, settingsTab, refreshProviderUpdates]);
-  // Re-check models and provider updates after sign-in completes, gated on
-  // `storeHydrated` so `refreshProviderUpdates` always captures post-hydration
-  // `enabledProviderIds`.
-  useEffect(() => {
-    if (!window.orion?.onProviderAuthenticated) return undefined;
-    return window.orion.onProviderAuthenticated(() => {
-      void refreshAgentModels(true);
-      if (storeHydrated) void refreshProviderUpdates();
-    });
-  }, [refreshAgentModels, refreshProviderUpdates, storeHydrated]);
-  // Drafts saved by the last session list their threads again, like ones
-  // typed into this session.
-  useEffect(() => {
-    if (!storeHydrated) return;
-    const savedDraftIds = Object.keys(useOrionStore.getState().composerDrafts);
-    if (savedDraftIds.length > 0) setTypedDraftThreadIds((prev) => new Set([...prev, ...savedDraftIds]));
-  }, [storeHydrated]);
-  useEffect(() => {
-    // Wait for hydration before pushing settings so main always receives the
-    // migrated persisted preferences rather than pre-hydration state.
-    if (!storeHydrated) return;
-    void window.orion?.workspaceSyncConfigure?.(useOrionStore.getState().workspaceSyncSettings);
-  }, [storeHydrated, workspaceSyncSettings]);
-  // Durango Tasks backend and Durango Chat dispatch live in main; push the
-  // settings and the project list (for machine registration) on hydration
-  // and on every change. The signature keeps unrelated project edits (icons,
-  // ordering) from re-registering the machine.
-  const durangoSettingsForMain = useOrionStore((state) => state.durangoSettings);
-  const dispatchProjectsSignature = useMemo(
-    () => JSON.stringify(projects.map((project) => [project.id, project.name, project.path])),
-    [projects]
-  );
-  useEffect(() => {
-    if (!storeHydrated || !window.orion?.durangoConfigure) return;
-    const state = useOrionStore.getState();
-    const settings = { ...defaultDurangoSettings, ...state.durangoSettings };
-    void window.orion
-      .durangoConfigure({
-        useDurangoTasks: settings.useDurangoTasks !== false,
-        dispatch: { ...defaultDurangoDispatchSettings, ...settings.dispatch },
-        deployWatcher: { ...defaultDurangoDeployWatcherSettings, ...settings.deployWatcher },
-        bots: { ...defaultDurangoBotsSettings, ...settings.bots },
-        projects: dispatchProjectsPayload(state.projects),
-      })
-      .catch(() => {});
-  }, [storeHydrated, durangoSettingsForMain, dispatchProjectsSignature]);
-  // One-time opt-in consent prompt once signed in (workspaceSyncConsent.ts).
-  const showWorkspaceSyncConsentPrompt =
-    storeHydrated &&
-    !accountLoading &&
-    shouldShowWorkspaceSyncConsentPrompt(workspaceSyncSettings, accountState.authenticated);
-  const declineWorkspaceSyncConsent = useCallback(() => {
-    setWorkspaceSyncSettings({
-      enabled: false,
-      syncCode: false,
-      consentVersion: WORKSPACE_SYNC_CONSENT_VERSION,
-      consentNoticeSeen: true,
-    });
-  }, [setWorkspaceSyncSettings]);
-  const acceptWorkspaceSyncConsent = useCallback(
-    ({ syncCode }: { syncCode: boolean }) => {
-      setWorkspaceSyncSettings({
-        enabled: true,
-        syncCode,
-        consentVersion: WORKSPACE_SYNC_CONSENT_VERSION,
-        consentNoticeSeen: true,
-      });
-      toast.success(
-        syncCode
-          ? 'Sharing coding work and code sync are on. Change anytime in Settings → Durango.'
-          : 'Sharing coding work with Durango is on. Change anytime in Settings → Durango.'
-      );
-    },
-    [setWorkspaceSyncSettings]
-  );
-
   // No default text-generation model and no usable pick: ask, once per launch,
   // as long as there is something installed to choose from.
   const showTextGenerationModelPrompt =
@@ -3892,35 +3058,6 @@ const App: React.FC = () => {
     utilityCandidateModels.some(
       (model) => model.available !== false && enabledProviderIdSet.has(model.providerId)
     );
-  // Claude Code CLI terminals take instructions once, at launch: keep the
-  // opted-in "[Durango memory]" block ready for them (main caches the recall).
-  const includeDurangoProfileMemory = useOrionStore(
-    (state) => state.durangoSettings?.includeProfileMemory === true
-  );
-  const [terminalDurangoMemoryBlock, setTerminalDurangoMemoryBlock] = useState('');
-  useEffect(() => {
-    if (!includeDurangoProfileMemory || !accountState.authenticated) {
-      setTerminalDurangoMemoryBlock('');
-      return;
-    }
-    let active = true;
-    void fetchDurangoProfileMemoryBlock().then((block) => {
-      if (active) setTerminalDurangoMemoryBlock(block);
-    });
-    return () => {
-      active = false;
-    };
-  }, [includeDurangoProfileMemory, accountState.authenticated, accountState.user?.id]);
-  useEffect(() => {
-    const unsubscribe = window.orion?.onWorkspaceSyncState?.((state) => {
-      setWorkspaceSyncStatus(state);
-    });
-    return () => unsubscribe?.();
-  }, []);
-  const handleWorkspaceSyncNow = useCallback(() => {
-    void window.orion?.workspaceSyncNow?.();
-  }, []);
-
   // Remote control engine lives in main; push the persisted opt-in settings on
   // hydration and every change, and mirror its state for the prompt box's
   // machine picker (the settings tab keeps its own subscription while mounted).
@@ -4128,405 +3265,46 @@ const App: React.FC = () => {
     setRevealedAccountIdentity(null);
   }, [settingsOpen, accountIdentity]);
 
-  // Poll while the Computer Use tab is visible so grants toggled over in
-  // System Settings show up without a manual refresh.
-  useEffect(() => {
-    if (!settingsOpen || settingsTab !== 'computer-use') return undefined;
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const state = await window.orion.getComputerUsePermissions();
-        if (!cancelled) setComputerUsePerms(state);
-      } catch {
-        // main process unavailable; leave the last known state in place
-      }
-    };
-    void refresh();
-    const interval = window.setInterval(() => {
-      void refresh();
-    }, 3000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [settingsOpen, settingsTab]);
-
-  const handleRequestComputerUsePermission = useCallback(async (kind: OrionComputerUsePermissionKind) => {
-    setComputerUseBusyKind(kind);
-    try {
-      const result = await window.orion.requestComputerUsePermission(kind);
-      if (result.state) setComputerUsePerms(result.state);
-      if (!result.ok && result.error) toast.error(result.error);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not request the permission.');
-    } finally {
-      setComputerUseBusyKind(null);
-    }
-  }, []);
-
-  const handleOpenChromeDebugSetup = useCallback(async () => {
-    try {
-      const result = await window.orion.openChromeDebugSetup();
-      if (result.ok) {
-        toast.success('Opened Chrome — the setup link is also on your clipboard.');
-      } else if (result.error) {
-        toast.error(result.error);
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not open Chrome.');
-    }
-  }, []);
-
-  // Reads race: a status scan of the previously active project (large repos
-  // take seconds) can resolve after the fast read for the project the user
-  // just switched to, and would overwrite the pill and picker with the wrong
-  // repository's branches. Only the latest request may write state.
-  const gitRefreshSeqRef = useRef(0);
-  const gitRefreshInFlightRef = useRef(false);
-  const gitFocusCooldownRef = useRef(createFocusCooldown());
-  const lastGitStateRef = useRef<GitRepoState | null>(null);
-  const refreshGitState = useCallback(async (): Promise<boolean> => {
-    const projectPath = activeWorkingDir;
-    const seq = ++gitRefreshSeqRef.current;
-    gitFocusCooldownRef.current.mark();
-    if (!projectPath || !window.orion?.getGitState) {
-      gitRefreshInFlightRef.current = false;
-      const changed = lastGitStateRef.current !== null;
-      lastGitStateRef.current = null;
-      setGitState(null);
-      setGitLoading(false);
-      return changed;
-    }
-
-    gitRefreshInFlightRef.current = true;
-    setGitLoading(true);
-    try {
-      const state = await window.orion.getGitState(projectPath);
-      if (seq !== gitRefreshSeqRef.current) return false;
-      // Preserve reference equality when nothing changed so effects keyed on
-      // `gitState` (notably `refreshCloudState`) do not cascade on every focus.
-      const changed = !isSameGitState(lastGitStateRef.current, state);
-      if (changed) {
-        lastGitStateRef.current = state;
-        setGitState(state);
-      }
-      return changed;
-    } catch (error) {
-      if (seq !== gitRefreshSeqRef.current) return false;
-      const errorState = {
-        ok: false,
-        branches: [],
-        hasUncommittedChanges: false,
-        error: error instanceof Error ? error.message : 'Unable to read git state',
-      };
-      const changed = !isSameGitState(lastGitStateRef.current, errorState);
-      if (changed) {
-        lastGitStateRef.current = errorState;
-        setGitState(errorState);
-      }
-      return changed;
-    } finally {
-      if (seq === gitRefreshSeqRef.current) {
-        gitRefreshInFlightRef.current = false;
-        setGitLoading(false);
-      }
-    }
-  }, [activeWorkingDir]);
-
-  useEffect(() => {
-    gitFocusCooldownRef.current.reset();
-    lastGitStateRef.current = null;
-    void refreshGitState();
-  }, [refreshGitState]);
-
-  // Same stale-response race as refreshGitState: only the latest request may
-  // write, so a slow read for the previous project can't repaint the cloud
-  // pill after a project switch.
-  const cloudRefreshSeqRef = useRef(0);
-  const cloudRefreshInFlightRef = useRef(false);
-  const cloudFocusCooldownRef = useRef(createFocusCooldown(CLOUD_FOCUS_COOLDOWN_MS));
-  const refreshCloudState = useCallback(async () => {
-    const projectPath = activeWorkingDir;
-    const seq = ++cloudRefreshSeqRef.current;
-    cloudFocusCooldownRef.current.mark();
-    if (!projectPath || !window.orion?.getCloudState) {
-      cloudRefreshInFlightRef.current = false;
-      setCloudState(null);
-      return;
-    }
-
-    cloudRefreshInFlightRef.current = true;
-    try {
-      const state = await window.orion.getCloudState(projectPath);
-      if (seq !== cloudRefreshSeqRef.current) return;
-      setCloudState(state);
-    } catch (error) {
-      if (seq !== cloudRefreshSeqRef.current) return;
-      setCloudState({
-        ok: false,
-        error: error instanceof Error ? error.message : 'Unable to read Durango Cloud state',
-      });
-    } finally {
-      if (seq === cloudRefreshSeqRef.current) {
-        cloudRefreshInFlightRef.current = false;
-      }
-    }
-  }, [activeWorkingDir]);
-
-  useEffect(() => {
-    cloudFocusCooldownRef.current.reset();
-  }, [activeWorkingDir]);
-
-  // Cloud state depends on both the account session and local git state
-  // (each git action can change what is ahead/behind the cloud copy).
-  useEffect(() => {
-    void refreshCloudState();
-  }, [refreshCloudState, accountState.authenticated, gitState]);
-
-  // An agent can switch branches, commit/push, or deploy during a turn;
-  // re-read git state when the turn ends, and refresh cloud state even if
-  // local git summary fields didn't change (e.g. deploy or commit+push in one turn).
   const selectedThreadRunning = selectedThread?.status === 'running';
-  const prevRunningStateRef = useRef({ running: selectedThreadRunning, dir: activeWorkingDir });
-  useEffect(() => {
-    const prev = prevRunningStateRef.current;
-    prevRunningStateRef.current = { running: selectedThreadRunning, dir: activeWorkingDir };
-    if (prev.running && !selectedThreadRunning && prev.dir === activeWorkingDir) {
-      void refreshGitState().then((changed) => {
-        if (!changed) void refreshCloudState();
-      });
-    }
-  }, [activeWorkingDir, refreshCloudState, refreshGitState, selectedThreadRunning]);
-
-  // A checkout or remote push outside the app doesn't notify us; re-read git
-  // state on focus (leading + trailing 5s cooldown so quick terminal round-trips
-  // are never dropped). If git summary fields didn't change, still refresh
-  // cloud state on a 15s cooldown so remote pushes/deploys and local commits
-  // without an upstream don't go stale.
-  useEffect(() => {
-    const isVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
-    const onFocus = () => {
-      gitFocusCooldownRef.current.trigger(
-        () => {
-          void refreshGitState().then((changed) => {
-            if (changed || !isVisible()) return;
-            cloudFocusCooldownRef.current.trigger(
-              () => {
-                if (isVisible()) void refreshCloudState();
-              },
-              { isBusy: () => cloudRefreshInFlightRef.current }
-            );
-          });
-        },
-        { isBusy: () => gitRefreshInFlightRef.current }
-      );
-    };
-    window.addEventListener('focus', onFocus);
-    return () => {
-      gitFocusCooldownRef.current.cancel();
-      cloudFocusCooldownRef.current.cancel();
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [refreshCloudState, refreshGitState]);
-
-  // The Orion Cloud app for the active project: whatever we've learned since
-  // the last cloud-state refresh wins, because a deploy queued a second ago is
-  // newer than the state that was read before it.
-  const cloudApp = useMemo<OrionCloudApp | null>(() => {
-    if (!activeWorkingDir) return null;
-    return activeWorkingDir in cloudAppsByDir
-      ? cloudAppsByDir[activeWorkingDir]
-      : (cloudState?.app ?? null);
-  }, [activeWorkingDir, cloudAppsByDir, cloudState?.app]);
-
-  const recordCloudApp = useCallback((projectPath: string, app: OrionCloudApp | null) => {
-    // Every poll returns a fresh object; only re-render when it says something
-    // different, so a slow build doesn't repaint the shell every four seconds.
-    setCloudAppsByDir((current) => {
-      const previous = current[projectPath];
-      if (
-        previous?.status === app?.status &&
-        previous?.url === app?.url &&
-        previous?.error === app?.error
-      ) {
-        return current;
-      }
-      return { ...current, [projectPath]: app };
-    });
-    if (!app || !cloudDeployWatchRef.current.has(projectPath)) return;
-    if (app.status === 'deployed') {
-      cloudDeployWatchRef.current.delete(projectPath);
-      toast.success(`Live at ${cloudAppHost(app.url)}`, {
-        action: {
-          label: 'Open app',
-          onClick: () => void window.orion?.openExternalUrl?.(app.url),
-        },
-      });
-    } else if (app.status === 'failed') {
-      cloudDeployWatchRef.current.delete(projectPath);
-      toast.error(app.error ?? 'Durango Cloud could not build this app.');
-    }
-  }, []);
-
-  // While a build is queued or running, poll for the app row until it settles.
-  // Keyed off the status alone so a fresh poll result doesn't restart the timer.
-  useEffect(() => {
-    const projectPath = activeWorkingDir;
-    if (!projectPath || !window.orion?.getCloudAppState) return undefined;
-    const status = cloudApp?.status;
-    if (status !== 'queued' && status !== 'building') {
-      delete cloudDeployPollStartRef.current[projectPath];
-      return undefined;
-    }
-    const startedAt = cloudDeployPollStartRef.current[projectPath] ?? Date.now();
-    cloudDeployPollStartRef.current[projectPath] = startedAt;
-
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      if (Date.now() - startedAt > CLOUD_DEPLOY_POLL_TIMEOUT_MS) {
-        window.clearInterval(timer);
-        cloudDeployWatchRef.current.delete(projectPath);
-        return;
-      }
-      void window.orion
-        ?.getCloudAppState?.(projectPath)
-        .then((result) => {
-          if (cancelled || !result.ok) return;
-          recordCloudApp(projectPath, result.app ?? null);
-        })
-        .catch(() => {
-          // A single failed poll is not worth surfacing; the next tick retries.
-        });
-    }, CLOUD_DEPLOY_POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeWorkingDir, cloudApp?.status, recordCloudApp]);
-
-  const handleUpdateProviders = useCallback(async () => {
-    if (!window.orion?.updateProviders || providerUpdatesRunning) return;
-
-    providerUpdateInvocationRef.current = true;
-    setProviderUpdateProgress(null);
-    setProviderUpdatesRunning(true);
-    try {
-      const result = await window.orion.updateProviders({ enabledProviderIds });
-      setProviderUpdateState(result.state);
-      await refreshAgentModels(true);
-
-      if (result.cancelled) {
-        toast.info('Provider updates cancelled');
-        void refreshProviderUpdates();
-      } else if (result.ok) {
-        toast.success('Provider CLIs updated');
-      } else {
-        toast.error(result.error ?? 'Some provider updates failed');
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not update provider CLIs');
-    } finally {
-      providerUpdateInvocationRef.current = false;
-      setProviderUpdatesRunning(false);
-    }
-  }, [enabledProviderIds, providerUpdatesRunning, refreshAgentModels, refreshProviderUpdates]);
-
-  const handleCancelProviderUpdate = useCallback(async () => {
-    if (!window.orion?.cancelProviderUpdate || !providerUpdateProgress) return;
-    try {
-      const result = await window.orion.cancelProviderUpdate(providerUpdateProgress.operationId);
-      if (!result.ok) toast.error(result.error ?? 'Could not stop the provider update');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not stop the provider update');
-    }
-  }, [providerUpdateProgress]);
-
-  const handleAppUpdateClick = useCallback(async () => {
-    if (!appUpdateState || appUpdateBusy) return;
-    if (
-      appUpdateState.status === 'downloading' ||
-      appUpdateState.status === 'checking' ||
-      appUpdateState.status === 'restarting'
-    ) {
-      return;
-    }
-
-    // Restarting interrupts every running agent; RestartToUpdateDialog asks
-    // first and calls confirmRestartToUpdate.
-    if (appUpdateState.status === 'downloaded') {
-      setRestartToUpdateConfirmOpen(true);
-      return;
-    }
-
-    setAppUpdateBusy(true);
-    try {
-      if (appUpdateState.status === 'available') {
-        await window.orion?.downloadAppUpdate?.();
-        return;
-      }
-
-      await window.orion?.checkForAppUpdate?.({ force: true });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not update Durango Code');
-      setAppUpdateBusy(false);
-    }
-  }, [appUpdateBusy, appUpdateState]);
-
-  const cancelRestartToUpdate = useCallback(() => setRestartToUpdateConfirmOpen(false), []);
-  const confirmRestartToUpdate = useCallback(async () => {
-    setRestartToUpdateConfirmOpen(false);
-    setAppUpdateBusy(true);
-    try {
-      // Stays busy on success: the app is on its way out. Only a restart that
-      // could not go through hands the button back.
-      const result = await window.orion?.restartToUpdate?.();
-      if (result && result.ok === false) {
-        toast.error(result.error ?? 'Could not restart to update');
-        setAppUpdateBusy(false);
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not update Durango Code');
-      setAppUpdateBusy(false);
-    }
-  }, []);
-
-  const dismissWhatsNew = useCallback(() => {
-    setWhatsNew((current) => (current ? { ...current, unseen: false } : current));
-    void window.orion?.dismissWhatsNew?.().catch(() => {});
-  }, []);
-
-  const handleStartAccountAuth = useCallback(async () => {
-    if (!window.orion?.startAccountAuth || accountBusy) return;
-
-    setAccountBusy(true);
-    try {
-      const result = await window.orion.startAccountAuth();
-      if (!result.ok) {
-        toast.error(result.error ?? 'Could not start Durango sign-in');
-        setAccountBusy(false);
-      } else {
-        toast.info('Continue sign in in your browser');
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not start Durango sign-in');
-      setAccountBusy(false);
-    }
-  }, [accountBusy]);
-
-  const handleSignOutAccount = useCallback(async () => {
-    if (!window.orion?.signOutAccount || accountBusy) return;
-
-    setAccountBusy(true);
-    try {
-      setAccountState(await window.orion.signOutAccount());
-      toast.success('Signed out of your Durango account');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not sign out');
-    } finally {
-      setAccountBusy(false);
-    }
-  }, [accountBusy]);
+  const {
+    gitState,
+    gitLoading,
+    gitBusy,
+    cloudState,
+    cloudBusy,
+    cloudApp,
+    cloudDeployingDir,
+    repositoryOperationBusy,
+    refreshGitState,
+    refreshCloudState,
+    recordCloudApp,
+    handleCheckoutBranch,
+    handleCreateBranch,
+    handleCommitAndPush,
+    handleChangeSourceControlToOrion,
+    handleAuthorizeGithubMirror,
+    handleCloudPull,
+    handleOpenCloudApp,
+    handleCloudDeploy,
+  } = useSourceAndCloudActions({
+    activeWorkingDir,
+    activeThreadProject,
+    activeDurangoWorkspace,
+    selectedThreadRunning,
+    accountState,
+    deploymentSettings,
+    resolvedDeploymentModelId,
+    deploymentThreadReasoningPatch,
+    resolveUtilityTurn,
+    createThread,
+    updateThread,
+    setActiveTab,
+    setSettingsTab,
+    setSettingsOpen,
+    setProjectPickerOpen,
+    setBranchPickerOpen,
+    startTurnForThreadRef,
+  });
 
   // "Edit" on an earlier user message: its text (and attachments) go back
   // to the composer; sendMessage cuts the transcript when it's sent.
@@ -4571,51 +3349,6 @@ const App: React.FC = () => {
       requestAnimationFrame(() => composerDraft.focus());
     },
     [composerDraft, removeQueuedThreadMessage]
-  );
-
-  // A sign-in that ends on a page showing a code to paste back (Antigravity).
-  const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<{
-    providerId: string;
-    attemptId?: string;
-    url: string;
-    headless?: boolean;
-    noDisplay?: boolean;
-    ssh?: boolean;
-  } | null>(null);
-
-  const handleAuthenticateProvider = useCallback(
-    async (providerId: string, methodId?: string, opts?: { headless?: boolean }) => {
-      if (!window.orion?.authenticateProvider || authenticatingProviderId) return;
-
-      setAuthenticatingProviderId(providerId);
-      try {
-        const authOptions =
-          methodId || opts?.headless
-            ? { ...(methodId ? { methodId } : {}), ...(opts?.headless ? { headless: true } : {}) }
-            : undefined;
-        const result = await window.orion.authenticateProvider(providerId, authOptions);
-        if (result.ok && result.codeRequired && result.url) {
-          setProviderAuthCodePrompt({
-            providerId,
-            attemptId: result.attemptId,
-            url: result.url,
-            headless: result.headless,
-            noDisplay: result.noDisplay,
-            ssh: result.ssh,
-          });
-        } else if (result.ok) {
-          if (methodId) toast.success('Signed in');
-          else toast.info('Authentication started');
-        } else {
-          toast.error(result.error ?? 'Could not start authentication');
-        }
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Could not start authentication');
-      } finally {
-        setAuthenticatingProviderId(null);
-      }
-    },
-    [authenticatingProviderId]
   );
 
   useEffect(() => {
@@ -4713,91 +3446,15 @@ const App: React.FC = () => {
   };
 
   // --- Linked board tasks (Orion web kanban) -----------------------------------
-
-  // Forget one card locally (the web side unlinked or deleted it, or the user
-  // unlinked it here). `undefined` rather than an empty array once the last one
-  // goes, so a thread that never linked anything looks the same as one that
-  // unlinked everything.
-  // Replace one card in place, keeping its position in the list.
-  const updateLinkedTask = useCallback(
-    (threadId: string, taskId: string, next: LinkedBoardTask) => {
-      const thread = useOrionStore.getState().threads.find((t) => t.id === threadId);
-      const linkedTasks = thread?.linkedTasks;
-      if (!linkedTasks?.some((task) => task.id === taskId)) return;
-      updateThread(threadId, {
-        linkedTasks: linkedTasks.map((task) => (task.id === taskId ? next : task)),
-      });
-    },
-    [updateThread]
-  );
-
-  const dropLinkedTask = useCallback(
-    (threadId: string, taskId: string) => {
-      const thread = useOrionStore.getState().threads.find((t) => t.id === threadId);
-      const remaining = (thread?.linkedTasks ?? []).filter((task) => task.id !== taskId);
-      if (remaining.length === (thread?.linkedTasks?.length ?? 0)) return;
-      updateThread(threadId, {
-        linkedTasks: remaining.length > 0 ? remaining : undefined,
-      });
-    },
-    [updateThread]
-  );
-
-  // Rename a linked card's id in place (legacy board id → Durango Tasks id).
-  const migrateLinkedTaskId = useCallback(
-    (threadId: string, fromId: string, toId: string) => {
-      const thread = useOrionStore.getState().threads.find((t) => t.id === threadId);
-      const linkedTasks = thread?.linkedTasks;
-      if (!linkedTasks?.some((task) => task.id === fromId)) return;
-      updateThread(threadId, {
-        linkedTasks: linkedTasks.some((task) => task.id === toId)
-          ? linkedTasks.filter((task) => task.id !== fromId)
-          : linkedTasks.map((task) => (task.id === fromId ? { ...task, id: toId } : task)),
-      });
-    },
-    [updateThread]
-  );
-
-  // Push a status to the thread's injected cards by default, or just `taskIds`
-  // when the action targets one chip (e.g. "mark done"). Pending cards have
-  // not been sent to the agent and must not inherit the active run's lifecycle.
-  const pushLinkedTaskStatus = useCallback(
-    (threadId: string, status: 'running' | 'finished' | 'done' | 'error', notes?: string, taskIds?: string[]) => {
-      const thread = useOrionStore.getState().threads.find((t) => t.id === threadId);
-      const linkedTasks = thread?.linkedTasks ?? [];
-      const targets = taskIds
-        ? linkedTasks.filter((task) => taskIds.includes(task.id))
-        : linkedTasks.filter((task) => task.injected);
-      if (targets.length === 0 || !window.orion?.updateBoardTaskThreadStatus) return;
-      const targetIds = new Set(targets.map((task) => task.id));
-      updateThread(threadId, {
-        linkedTasks: linkedTasks.map((task) => (targetIds.has(task.id) ? { ...task, lastStatus: status } : task)),
-      });
-      for (const linked of targets) {
-        void window.orion
-          .updateBoardTaskThreadStatus({
-            taskId: linked.id,
-            threadId,
-            status,
-            notes,
-          })
-          .then((result) => {
-            if (result.ok) {
-              // Durango Tasks resolves pre-migration board ids but always
-              // answers with the task's Durango id: adopt it.
-              const nextId = result.task?.id;
-              if (nextId && nextId !== linked.id) migrateLinkedTaskId(threadId, linked.id, nextId);
-              return;
-            }
-            if (!result.stale) return;
-            // The card was unlinked or relinked on the web — drop our side.
-            dropLinkedTask(threadId, linked.id);
-          })
-          .catch(() => {});
-      }
-    },
-    [dropLinkedTask, migrateLinkedTaskId, updateThread]
-  );
+  const {
+    dropLinkedTask,
+    pushLinkedTaskStatus,
+    unlinkTaskFromThread,
+    markLinkedTaskDone,
+    toggleTaskOnSelectedThread,
+    refreshLinkedTaskSnapshot,
+    refreshLinkedTasksBeforeDispatch,
+  } = useBoardTasks({ updateThread });
 
   // Desktop notification when a thread finishes. Suppressed while the user is
   // already looking at that thread in any visible pane. Sound rides on the OS
@@ -4905,163 +3562,6 @@ const App: React.FC = () => {
       offExit?.();
     };
   }, [notifyThreadFinished, pushLinkedTaskStatus, updateThread]);
-
-  const unlinkTaskFromThread = useCallback(
-    async (threadId: string, taskId: string): Promise<boolean> => {
-      const thread = useOrionStore.getState().threads.find((t) => t.id === threadId);
-      if (!thread?.linkedTasks?.some((task) => task.id === taskId)) return true;
-
-      const key = `${threadId}:${taskId}`;
-      const existing = linkedTaskUnlinksRef.current.get(key);
-      if (existing) return existing;
-
-      const unlink = (async () => {
-        if (!window.orion?.unlinkBoardTask) {
-          toast.error('Durango Tasks are unavailable in this build.');
-          return false;
-        }
-        try {
-          const result = await window.orion.unlinkBoardTask({
-            taskId,
-            threadId,
-          });
-          if (!result.ok && !result.stale) {
-            toast.error(result.error ?? 'Could not unlink the task');
-            return false;
-          }
-          dropLinkedTask(threadId, taskId);
-          return true;
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : 'Could not unlink the task');
-          return false;
-        }
-      })();
-      linkedTaskUnlinksRef.current.set(key, unlink);
-      try {
-        return await unlink;
-      } finally {
-        if (linkedTaskUnlinksRef.current.get(key) === unlink) {
-          linkedTaskUnlinksRef.current.delete(key);
-        }
-      }
-    },
-    [dropLinkedTask]
-  );
-
-  const markLinkedTaskDone = useCallback(
-    (threadId: string, taskId: string) => {
-      pushLinkedTaskStatus(threadId, 'done', undefined, [taskId]);
-      toast.success('Task moved to Done in Durango Tasks');
-    },
-    [pushLinkedTaskStatus]
-  );
-
-  // Picking a task in the popover links it; picking one that is already linked
-  // unlinks it, so the popover doubles as the multi-select list.
-  const toggleTaskOnSelectedThread = useCallback(
-    async (task: OrionBoardTask) => {
-      const state = useOrionStore.getState();
-      const thread = state.threads.find((t) => t.id === state.selectedThreadId);
-      if (!thread) return;
-      const linkedTasks = thread.linkedTasks ?? [];
-      // Threads linked before the Durango Tasks switch hold the task's old
-      // board id (Durango returns it as `legacyId`).
-      const alreadyLinked = linkedTasks.find(
-        (linked) => linked.id === task.id || (task.legacyId != null && linked.id === task.legacyId)
-      );
-      if (alreadyLinked) {
-        await unlinkTaskFromThread(thread.id, alreadyLinked.id);
-        return;
-      }
-      if (!window.orion?.linkBoardTask) return;
-      const project = findProjectById(state, thread.projectId);
-      // A fresh, untitled thread adopts the first task's title.
-      const adoptTitle = linkedTasks.length === 0 && thread.summary.messageCount === 0 && isDefaultTitle(thread.title);
-
-      const result = await window.orion.linkBoardTask({
-        taskId: task.id,
-        threadId: thread.id,
-        threadTitle: adoptTitle ? task.title : thread.title,
-        projectName: project?.name,
-      });
-      if (!result.ok) {
-        toast.error(result.error ?? 'Could not link the task');
-        return;
-      }
-      const linkedTask = linkedTaskFromBoardTask(result.task ?? task);
-      // Re-read: the link round-trip is async, so the list may have moved.
-      const current = useOrionStore.getState().threads.find((t) => t.id === thread.id)?.linkedTasks ?? [];
-      updateThread(thread.id, {
-        linkedTasks: current.some((linked) => linked.id === linkedTask.id) ? current : [...current, linkedTask],
-        ...(adoptTitle ? { title: task.title } : {}),
-      });
-      const unavailableCount = linkedTask.attachments?.filter((attachment) => !attachment.path).length ?? 0;
-      if (unavailableCount > 0) {
-        toast.warning(
-          `${unavailableCount} task attachment${unavailableCount === 1 ? '' : 's'} could not be downloaded.`
-        );
-      }
-    },
-    [unlinkTaskFromThread, updateThread]
-  );
-
-  // Refresh and locally download the linked-task snapshot (and detect web-side
-  // unlink or deletion) whenever a thread whose context has not been injected
-  // is selected, so the agent gets current text and attachments.
-  const refreshLinkedTaskSnapshot = useCallback(
-    (threadId: string, linked: LinkedBoardTask): Promise<void> => {
-      if (!window.orion?.getBoardTask) return Promise.resolve();
-
-      const key = `${threadId}:${linked.id}`;
-      const existing = linkedTaskRefreshesRef.current.get(key);
-      if (existing) return existing;
-
-      const refresh = window.orion
-        .getBoardTask(linked.id)
-        .then((result) => {
-          const current = useOrionStore
-            .getState()
-            .threads.find((thread) => thread.id === threadId)
-            ?.linkedTasks?.find((task) => task.id === linked.id);
-          if (!current || current.injected) return;
-
-          if (!result.ok) {
-            if (result.stale) dropLinkedTask(threadId, linked.id);
-            return;
-          }
-
-          const fresh = result.task;
-          if (!fresh || fresh.linked?.threadId !== threadId) {
-            dropLinkedTask(threadId, linked.id);
-            return;
-          }
-          updateLinkedTask(threadId, linked.id, {
-            ...linkedTaskFromBoardTask(fresh),
-            lastStatus: current.lastStatus,
-          });
-        })
-        .catch(() => {});
-      const sharedRefresh = refresh.finally(() => {
-        if (linkedTaskRefreshesRef.current.get(key) === sharedRefresh) {
-          linkedTaskRefreshesRef.current.delete(key);
-        }
-      });
-      linkedTaskRefreshesRef.current.set(key, sharedRefresh);
-      return sharedRefresh;
-    },
-    [dropLinkedTask, updateLinkedTask]
-  );
-
-  const refreshLinkedTasksBeforeDispatch = useCallback(
-    async (threadId: string) => {
-      const pending = (
-        useOrionStore.getState().threads.find((thread) => thread.id === threadId)?.linkedTasks ?? []
-      ).filter((task) => !task.injected);
-      if (pending.length === 0) return;
-      await Promise.all(pending.map((task) => refreshLinkedTaskSnapshot(threadId, task)));
-    },
-    [refreshLinkedTaskSnapshot]
-  );
 
   // Cards linked but not yet sent to the agent: the ones the composer shows as
   // removable chips and the next turn will inject.
@@ -5867,42 +4367,6 @@ const App: React.FC = () => {
   // Runs and /btw asides the previous session left going are cleaned up
   // when their transcript loads (store.ts restoreTranscriptFromPreviousRun).
 
-  // Resolve (and create) the scratch directory No project agents run in.
-  useEffect(() => {
-    let cancelled = false;
-    let started = false;
-    let unsubscribeHydration = () => {};
-    const prepare = () => {
-      unsubscribeHydration();
-      if (cancelled || started) return;
-      started = true;
-      window.orion
-        ?.getNoProjectDir?.()
-        .then((dir) => {
-          if (!cancelled && dir) setNoProjectPath(dir);
-        })
-        .catch((error) => console.error('Could not prepare the No project directory', error));
-    };
-    // This store mutation also schedules persistence. Wait for the real
-    // projects/settings before saving, including when transcript loading is slow.
-    if (useOrionStore.persist.hasHydrated()) prepare();
-    else {
-      unsubscribeHydration = useOrionStore.persist.onFinishHydration(prepare);
-      if (useOrionStore.persist.hasHydrated()) prepare();
-    }
-    return () => {
-      cancelled = true;
-      unsubscribeHydration();
-    };
-  }, [setNoProjectPath]);
-
-  // Sync workspace with first project if none set
-  useEffect(() => {
-    if (!workspacePath && projects.length > 0) {
-      setWorkspacePath(projects[0].path);
-    }
-  }, [workspacePath, projects, setWorkspacePath]);
-
   // Add a project. Keep this stable because it crosses the memoized transcript
   // boundary and App also renders on every composer edit.
   // Add a project: the folder the user typed in the project picker (`path`,
@@ -6251,368 +4715,6 @@ const App: React.FC = () => {
     [canChangeSelectedThreadProject, repositoryOperationBusy, selectProject, selectedThreadId, updateThread]
   );
 
-  const handleCheckoutBranch = async (branchName: string) => {
-    if (!activeWorkingDir || !window.orion?.checkoutGitBranch || repositoryOperationBusy) return;
-    if (gitState?.hasUncommittedChanges) {
-      toast.error('Commit or discard local changes before checking out another branch');
-      return;
-    }
-
-    setGitBusy(true);
-    try {
-      const result = await window.orion.checkoutGitBranch({
-        projectPath: activeWorkingDir,
-        branchName,
-      });
-      if (result.ok) {
-        toast.success(`Checked out ${branchName}`);
-        setBranchPickerOpen(false);
-        await refreshGitState();
-      } else {
-        toast.error(result.error ?? `Could not check out ${branchName}`);
-      }
-    } finally {
-      setGitBusy(false);
-    }
-  };
-
-  const handleCreateBranch = async (branchName: string) => {
-    if (!activeWorkingDir || !window.orion?.checkoutGitBranch || repositoryOperationBusy) return;
-
-    const normalized = branchName.trim();
-    if (!normalized) return;
-
-    setGitBusy(true);
-    try {
-      const result = await window.orion.checkoutGitBranch({
-        projectPath: activeWorkingDir,
-        branchName: normalized,
-        create: true,
-      });
-      if (result.ok) {
-        toast.success(`Created ${normalized}`);
-        setBranchPickerOpen(false);
-        await refreshGitState();
-      } else {
-        toast.error(result.error ?? `Could not create ${normalized}`);
-      }
-    } finally {
-      setGitBusy(false);
-    }
-  };
-
-  const handleCommitAndPush = async () => {
-    if (!activeWorkingDir || !window.orion?.commitAndPush || repositoryOperationBusy) return;
-
-    setGitBusy(true);
-    try {
-      const result = await window.orion.commitAndPush({
-        projectPath: activeWorkingDir,
-        // The text-generation model, so navbar commits get a
-        // written message instead of "Update 5 files".
-        ...resolveUtilityTurn(),
-      });
-      if (result.ok) {
-        const branch = result.branch ?? gitState?.currentBranch ?? 'branch';
-        if (result.alreadyUpToDate) {
-          toast.info(`Already up to date on ${branch}`);
-        } else if (result.committed === false) {
-          toast.success(`Pushed ${branch}`, {
-            description: 'Existing local commits are now on the remote.',
-          });
-        } else {
-          toast.success(`Committed and pushed ${branch}`, {
-            description: result.message?.split('\n')[0],
-          });
-        }
-        if (result.mirrorWarning) toast.warning(result.mirrorWarning);
-        if (!(await refreshGitState())) await refreshCloudState();
-      } else {
-        toast.error(result.error ?? 'Commit and push failed', {
-          ...(result.errorDetail ? { description: result.errorDetail } : {}),
-          duration: 8000,
-        });
-      }
-    } finally {
-      setGitBusy(false);
-    }
-  };
-
-  const handleChangeSourceControlToOrion = async () => {
-    if (!activeWorkingDir || !window.orion?.changeSourceControlToOrion || repositoryOperationBusy) return;
-
-    if (!accountState.authenticated) {
-      toast.info('Sign in to your Durango account to use Durango Cloud source control.');
-      setSettingsTab('account');
-      setSettingsOpen(true);
-      return;
-    }
-
-    setCloudBusy(true);
-    try {
-      const result = await window.orion.changeSourceControlToOrion({ projectPath: activeWorkingDir });
-      if (result.ok) {
-        const mirror = result.mirror;
-        const authorizationUrl = mirror?.authorizationUrl;
-        const mirrorDescription =
-          mirror?.status === 'active' && mirror.delivery === 'cloud'
-            ? 'GitHub is mirrored continuously by Durango Cloud.'
-            : mirror?.status === 'authorization_required'
-              ? [
-                  'Authorize GitHub to keep this mirror in sync when Durango Code is closed.',
-                  result.mirrorWarning,
-                ]
-                  .filter(Boolean)
-                  .join(' ')
-              : result.mirrorWarning ??
-                (result.githubMirrorUrl ? 'GitHub is preserved as a read-only mirror.' : undefined);
-        toast.success(
-          gitState?.sourceProvider === 'github'
-            ? 'Source control changed to Durango Cloud'
-            : `Pushed ${activeThreadProject?.name ?? 'project'} to Durango Cloud`,
-          result.githubMirrorUrl
-            ? {
-                description: mirrorDescription,
-                ...(mirror?.status === 'authorization_required' && authorizationUrl
-                  ? {
-                      action: {
-                        label: 'Authorize GitHub',
-                        onClick: () => void window.orion?.openExternalUrl?.(authorizationUrl),
-                      },
-                    }
-                  : {}),
-              }
-            : undefined
-        );
-        await refreshGitState();
-        await refreshCloudState();
-      } else if (result.needsAuth) {
-        toast.error(result.error ?? 'Sign in first.');
-        setSettingsTab('account');
-        setSettingsOpen(true);
-      } else {
-        toast.error(result.error ?? 'Could not change source control to Durango Cloud');
-      }
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleAuthorizeGithubMirror = async () => {
-    if (!activeWorkingDir || !window.orion?.authorizeGithubMirror || repositoryOperationBusy) return;
-    setCloudBusy(true);
-    try {
-      const result = await window.orion.authorizeGithubMirror(activeWorkingDir);
-      if (!result.ok) {
-        if (result.needsAuth) {
-          setSettingsTab('account');
-          setSettingsOpen(true);
-        }
-        toast.error(result.error ?? 'Could not start GitHub authorization');
-        return;
-      }
-      const authorizationUrl = result.mirror?.authorizationUrl;
-      if (!authorizationUrl) {
-        toast.error('Durango Cloud did not return a GitHub authorization link.');
-        return;
-      }
-      await window.orion.openExternalUrl?.(authorizationUrl);
-      toast.info('Finish authorizing the GitHub App in your browser.');
-      await refreshCloudState();
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleCloudPull = async () => {
-    if (!activeWorkingDir || !window.orion?.pullFromCloud || repositoryOperationBusy) return;
-
-    setCloudBusy(true);
-    try {
-      const result = await window.orion.pullFromCloud(activeWorkingDir);
-      if (!result.ok) {
-        toast.error(result.error ?? 'Pull from Durango Cloud failed');
-      } else {
-        const merge = result.merge;
-        if (merge?.status === 'fast-forwarded' || merge?.status === 'checked-out') {
-          toast.success('Pulled latest changes from Durango Cloud');
-        } else if (merge?.status === 'up-to-date') {
-          toast.info('Already up to date with Durango Cloud');
-        } else if (merge?.status === 'diverged') {
-          toast.info(merge.hint ?? 'Local and cloud history diverged — merge manually.');
-        } else if (merge?.status === 'ff-failed' || merge?.status === 'unborn-dirty') {
-          toast.info(merge.error ?? merge.hint ?? 'Fetched, but could not update your branch.');
-        } else if (merge?.status === 'local-ahead') {
-          toast.info('Fetched — your branch is ahead of Durango Cloud. Push when ready.');
-        } else {
-          toast.success('Fetched from Durango Cloud');
-        }
-        if (result.mirrorWarning) toast.warning(result.mirrorWarning);
-      }
-      await refreshGitState();
-      await refreshCloudState();
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleOpenCloudApp = useCallback(() => {
-    const projectPath = activeWorkingDir;
-    if (!projectPath || !window.orion?.openCloudAppInBrowser) return;
-    void window.orion.openCloudAppInBrowser(projectPath).then((result) => {
-      if (!result.ok) toast.error(result.error ?? 'Could not open the deployed app.');
-    });
-  }, [activeWorkingDir]);
-
-  // Complex apps don't deploy themselves: hand the job to a visible agent
-  // thread that works out the build with orion-cli while the user watches.
-  const startAgentDeploy = useCallback(
-    (reasons: string[]) => {
-      const projectId = activeThreadProject?.id;
-      if (!projectId || isNoProjectId(projectId)) {
-        toast.error('Open a project before deploying.');
-        return;
-      }
-      const reasonText = reasons.length
-        ? reasons.join('; ')
-        : 'you asked for every deploy to go through the deployment agent';
-      const prompt = [
-        'Deploy this app to Durango Cloud. Use the Durango Code CLI: run `durango-code deploy` from the',
-        'appropriate app directory (Durango Code puts `durango-code` on your PATH; run `durango-code --help`',
-        'first to see usage; authenticate with `durango-code login` if prompted — tell me if login is',
-        'required, since it opens a browser).',
-        `This project was detected as non-trivial to deploy because: ${reasonText}.`,
-        'If the working tree has uncommitted changes, review and commit the intended deployable work',
-        'before deploying, while preserving unrelated user changes.',
-        'Figure out the right way to deploy it (correct subdirectory for monorepos, build',
-        'configuration, etc.), run the deploy, verify it succeeds, and report the live URL.',
-      ].join(' ');
-
-      // Deploying pushes commits, installs a CLI, and talks to Orion Cloud over
-      // the network, so anything less than full access stalls on the first step.
-      const threadId = createThread(projectId, 'Deploy to Durango Cloud', {
-        ...(resolvedDeploymentModelId ? { modelId: resolvedDeploymentModelId } : {}),
-        accessMode: 'full-access',
-        // Keep the thread in the same directory the Deploy button acted on:
-        // the selected thread's Durango workspace, or the project itself.
-        // A fresh thread can start inside a workspace the agent made itself.
-        durangoWorkspace: activeDurangoWorkspace ? { ...activeDurangoWorkspace, adopted: undefined } : null,
-      });
-      updateThread(threadId, deploymentThreadReasoningPatch);
-      setActiveTab('agents');
-      const start = startTurnForThreadRef.current?.(threadId, prompt, []);
-      void start?.then(
-        async (result) => {
-          if (result.ok === false) {
-            toast.error(result.error ?? 'Could not start the deployment agent');
-            return;
-          }
-          try {
-            const startup = await result.startup;
-            if (!startup.ok) toast.error(startup.error ?? 'Could not start the deployment agent');
-          } catch (error) {
-            toast.error(error instanceof Error ? error.message : 'Could not start the deployment agent');
-          }
-        },
-        (error) => toast.error(error instanceof Error ? error.message : 'Could not start the deployment agent')
-      );
-      toast.info('Deploying with the deployment agent', {
-        description: `Detected as non-trivial to deploy: ${reasonText}.`,
-      });
-    },
-    [
-      activeDurangoWorkspace,
-      activeThreadProject?.id,
-      createThread,
-      deploymentThreadReasoningPatch,
-      resolvedDeploymentModelId,
-      setActiveTab,
-      updateThread,
-    ]
-  );
-
-  const handleCloudDeploy = async () => {
-    const projectPath = activeWorkingDir;
-    if (!projectPath || !window.orion?.deployToCloud || cloudDeployingDir) return;
-    if (!accountState.authenticated) {
-      toast.info('Sign in to your Durango account to deploy this project.');
-      setSettingsTab('account');
-      setSettingsOpen(true);
-      return;
-    }
-
-    setCloudDeployingDir(projectPath);
-    // A deploy pushes, so it holds the same lock as push/pull/publish.
-    setCloudBusy(true);
-    try {
-      // A precheck that can't run (no git root, unreadable tree) shouldn't block
-      // a deploy — the direct path reports the server's own error instead.
-      const precheck = await window.orion.precheckCloudDeploy?.(projectPath);
-      const simple = precheck?.ok ? precheck.simple !== false : true;
-      if (!simple || deploymentSettings.preferAgentDeploys) {
-        startAgentDeploy(precheck?.reasons ?? []);
-        return;
-      }
-
-      // Deploying builds whatever the cloud repo holds, so an unpublished
-      // project has to be published (which pushes) before it can deploy.
-      const publishFirst = async () => {
-        const published = await window.orion?.publishToCloud?.({ projectPath });
-        if (published?.ok) {
-          await refreshCloudState();
-          return true;
-        }
-        if (published?.needsAuth) {
-          toast.error(published.error ?? 'Sign in first.');
-          setSettingsTab('account');
-          setSettingsOpen(true);
-        } else {
-          toast.error(published?.error ?? 'Could not publish this project to Durango Cloud');
-        }
-        return false;
-      };
-
-      if (!cloudState?.linked && !(await publishFirst())) return;
-
-      let result = await window.orion.deployToCloud(projectPath);
-      if (!result.ok && result.needsPublish) {
-        if (!(await publishFirst())) return;
-        result = await window.orion.deployToCloud(projectPath);
-      }
-
-      if (!result.ok) {
-        if (result.needsAuth) {
-          toast.error(result.error ?? 'Sign in first.');
-          setSettingsTab('account');
-          setSettingsOpen(true);
-        } else if (result.limitReached || result.upgradeRequired) {
-          toast.error(result.error ?? 'Your plan does not allow another Durango Cloud app.', {
-            action: {
-              label: 'Upgrade',
-              onClick: () => void window.orion?.openExternalUrl?.(cloudBillingUrl(cloudState?.webUrl)),
-            },
-          });
-        } else {
-          toast.error(result.error ?? 'Deploy to Durango Cloud failed');
-        }
-        return;
-      }
-
-      const app = result.app ?? null;
-      cloudDeployWatchRef.current.add(projectPath);
-      recordCloudApp(projectPath, app);
-      if (app && app.status !== 'deployed' && app.status !== 'failed') {
-        toast.info(`Building ${cloudAppHost(app.url)}…`, {
-          description: 'Durango Cloud is building your app. This usually takes a few minutes.',
-        });
-      }
-      await refreshCloudState();
-    } finally {
-      setCloudBusy(false);
-      setCloudDeployingDir(null);
-    }
-  };
-
   // Create new thread for a project
   const handleCreateThread = (projectId: string) => {
     // Prevent spamming empty threads: if selected thread for this project is empty and nothing typed, do nothing.
@@ -6742,140 +4844,25 @@ const App: React.FC = () => {
     return useOrionStore.persist.onFinishHydration(push);
   }, [snapShotSettings]);
 
-  const botFileDropHandler = useBotFileDropHandler();
-  const canAttachToVisibleThread =
-    Boolean(selectedThread) &&
-    (paneThreadIds.length === 0 || paneThreadIds.includes(selectedThread!.id)) &&
-    !isNativeSubagentThread &&
-    !selectedThreadWorkspaceUnavailable;
-
-  const resolveCurrentRootFileDropTarget = useCallback(
-    () =>
-      resolveRootFileDropTarget({
-        settingsOpen,
-        activeTab,
-        botsTabOpen,
-        sidebarV3View,
-        hasModalOpen: hasOpenModalDialog(),
-        canAttachToThread: canAttachToVisibleThread,
-        hasBotDropHandler: Boolean(getBotFileDropHandler()),
-      }),
-    [activeTab, botsTabOpen, canAttachToVisibleThread, settingsOpen, sidebarV3View]
-  );
-
-  const rootFileDropTarget = resolveRootFileDropTarget({
+  const {
+    draggingFiles,
+    rootFileDropTarget,
+    rootFileDropLabel,
+    handleRootDragEnter,
+    handleRootDragOver,
+    handleRootDragLeave,
+    handleRootDrop,
+  } = useRootFileDrop({
     settingsOpen,
     activeTab,
     botsTabOpen,
     sidebarV3View,
-    hasModalOpen: false,
-    canAttachToThread: canAttachToVisibleThread,
-    hasBotDropHandler: Boolean(botFileDropHandler),
+    selectedThread,
+    paneThreadIds,
+    isNativeSubagentThread,
+    selectedThreadWorkspaceUnavailable,
+    attachFilesToThread,
   });
-  const rootFileDropLabel = rootFileDropOverlayLabel(rootFileDropTarget, botFileDropHandler?.botName);
-
-  useEffect(() => {
-    if (!draggingFiles) return undefined;
-    const clear = () => {
-      dragDepth.current = 0;
-      setDraggingFiles(false);
-    };
-    if (rootFileDropTarget === 'none' || hasOpenModalDialog()) {
-      clear();
-      return undefined;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') clear();
-    };
-    window.addEventListener('dragend', clear);
-    window.addEventListener('blur', clear);
-    window.addEventListener('pointermove', clear, true);
-    window.addEventListener('mousedown', clear, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    let observer: MutationObserver | null = null;
-    if (typeof MutationObserver !== 'undefined' && document.body) {
-      observer = new MutationObserver(() => {
-        if (hasOpenModalDialog()) clear();
-      });
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['aria-modal', 'open'],
-      });
-    }
-    return () => {
-      window.removeEventListener('dragend', clear);
-      window.removeEventListener('blur', clear);
-      window.removeEventListener('pointermove', clear, true);
-      window.removeEventListener('mousedown', clear, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      observer?.disconnect();
-    };
-  }, [draggingFiles, rootFileDropTarget]);
-
-  const handleRootDragEnter = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      if (!hasFileDrag(event.dataTransfer)) return;
-      if (resolveCurrentRootFileDropTarget() === 'none') return;
-      event.preventDefault();
-      dragDepth.current += 1;
-      setDraggingFiles(true);
-    },
-    [resolveCurrentRootFileDropTarget]
-  );
-
-  const handleRootDragOver = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      if (!hasFileDrag(event.dataTransfer)) return;
-      if (resolveCurrentRootFileDropTarget() === 'none') {
-        if (dragDepth.current !== 0) {
-          dragDepth.current = 0;
-          setDraggingFiles(false);
-        }
-        return;
-      }
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'copy';
-    },
-    [resolveCurrentRootFileDropTarget]
-  );
-
-  const handleRootDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    const nextTarget = event.relatedTarget as Node | null;
-    if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
-      dragDepth.current = 0;
-      setDraggingFiles(false);
-      return;
-    }
-    if (!hasFileDrag(event.dataTransfer)) return;
-    if (dragDepth.current === 0) return;
-    dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) {
-      setDraggingFiles(false);
-    }
-  }, []);
-
-  const handleRootDrop = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      if (!hasFileDrag(event.dataTransfer)) return;
-      dragDepth.current = 0;
-      setDraggingFiles(false);
-      // Taken by a drop target of its own (a Needs you reply, or the bot composer itself).
-      if (event.defaultPrevented) return;
-      event.preventDefault();
-      if (event.dataTransfer.files.length === 0) return;
-      const target = resolveCurrentRootFileDropTarget();
-      if (target === 'bot') {
-        void getBotFileDropHandler()?.onDrop(event.dataTransfer.files);
-        return;
-      }
-      if (target === 'thread' && selectedThread) {
-        void attachFilesToThread(selectedThread.id, event.dataTransfer.files);
-      }
-    },
-    [attachFilesToThread, resolveCurrentRootFileDropTarget, selectedThread]
-  );
 
   // Durango workspaces (docs/workspaces.md). A thread that has never run gets
   // its own workspace when its project is in a Durango repository (a
@@ -6883,81 +4870,7 @@ const App: React.FC = () => {
   // already ran keep the directory their sessions were recorded in; branches
   // and subagents were given their source's workspace (or none) when created.
   const ensureThreadDurangoWorkspace = useCallback(
-    async (threadId: string, seed: string): Promise<{ ok: true } | { ok: false; error: string }> => {
-      const state = useOrionStore.getState();
-      const thread = state.threads.find((candidate) => candidate.id === threadId);
-      if (!thread) return { ok: false, error: 'Thread no longer exists' };
-      if (
-        managedThreadDurangoWorkspace(thread) !== undefined ||
-        state.durangoWorkspaceSettings?.enabled === false ||
-        thread.parentThreadId ||
-        thread.branchedFromThreadId ||
-        Object.values(thread.agentSessionIds ?? {}).some(Boolean) ||
-        // A thread whose workspace was removed starts over in a new one.
-        (!thread.durangoWorkspaceRemovedAt && Boolean(thread.summary.lastAgentRun))
-      ) {
-        return { ok: true };
-      }
-      const project = findProjectById(state, thread.projectId);
-      if (!project || isNoProjectId(project.id) || !window.orion?.createDurangoWorkspace) return { ok: true };
-      const inspection = await window.orion
-        .inspectDurangoWorkspaceProject?.({ projectPath: project.path })
-        .catch(() => null);
-      if (!inspection?.eligible) return { ok: true };
-
-      markWorkspaceThreads('setup', [threadId], true);
-      try {
-        const name = durangoWorkspaceName(seed || (isDefaultTitle(thread.title) ? '' : thread.title));
-        const result = await window.orion.createDurangoWorkspace({ projectPath: project.path, name, threadId });
-        if (!result.ok || !result.workspace) {
-          return {
-            ok: false,
-            error:
-              `Could not create a Durango workspace: ${result.error ?? 'unknown error'}. ` +
-              'Turn off automatic workspaces in Settings → Workspaces to work in the project directory.',
-          };
-        }
-        const workspace = result.workspace;
-        const liveThread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-        if (!liveThread) {
-          // Deleted while the workspace was being made: nothing can use it.
-          void window.orion.removeDurangoWorkspace?.({
-            name: workspace.name,
-            repo: workspace.repo,
-            path: workspace.path,
-            force: true,
-            expectedPath: workspace.path,
-            expectedCreatedAt: workspace.createdAt || undefined,
-          });
-          return { ok: false, error: 'Thread no longer exists' };
-        }
-        const existingWorkspaces = threadDurangoWorkspaces(liveThread);
-        const mergedWorkspaces =
-          existingWorkspaces.length > 0 ? mergeThreadDurangoWorkspaces([workspace], existingWorkspaces) : undefined;
-        updateThread(threadId, {
-          durangoWorkspace: workspace,
-          ...(mergedWorkspaces ? { durangoWorkspaces: mergedWorkspaces } : {}),
-        });
-        // Record it before the agent starts, so a crash can never leave a
-        // session in the workspace that the thread does not know about.
-        await flushOrionThreadsSave();
-        const failedClones = result.failedClones ?? [];
-        const hints = result.hints ?? [];
-        if (failedClones.length > 0 || hints.length > 0) {
-          toast.warning(`Workspace ${workspace.name} may need its dependencies installed`, {
-            description: hints.join('; ') || failedClones.join(', '),
-          });
-        }
-        return { ok: true };
-      } catch (error) {
-        return {
-          ok: false,
-          error: `Could not create a Durango workspace: ${error instanceof Error ? error.message : String(error)}`,
-        };
-      } finally {
-        markWorkspaceThreads('setup', [threadId], false);
-      }
-    },
+    createEnsureThreadDurangoWorkspace({ markWorkspaceThreads, updateThread }),
     [markWorkspaceThreads, updateThread]
   );
 
@@ -6967,35 +4880,7 @@ const App: React.FC = () => {
   // report back to that bot's inbox. Bot-dispatched turns pass `null` and
   // continuations keep the current chain's tracker, so nothing double-reports.
   const stampBotThreadTurn = useCallback(
-    (
-      threadId: string,
-      promptText: string,
-      triggerOpt?: { trigger: 'person' | 'ship_button' | 'external'; changeId?: string; surface?: string } | null
-    ) => {
-      if (triggerOpt === null || continuationTurnsRef.current.has(threadId)) return;
-      const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-      if (!current || !botThreadOwner(current)) return;
-      const loaded = loadedMessages(threadId);
-      const runOffset = loaded
-        ? loaded.filter((message) => message.role === 'agent' && message.kind === 'agent-run').length
-        : current.summary.agentRunCount;
-      const trigger = triggerOpt?.trigger ?? 'person';
-      const surface = triggerOpt?.surface ?? (trigger === 'person' ? 'desktop' : undefined);
-      const changeId = triggerOpt?.changeId;
-      const promptPreview =
-        trigger !== 'ship_button' ? promptText.replace(/\s+/g, ' ').trim().slice(0, 240) || undefined : undefined;
-      updateThread(
-        threadId,
-        stampNextBotThreadTurn(current, {
-          runOffset,
-          trigger,
-          ...(changeId ? { changeId } : {}),
-          ...(surface ? { surface } : {}),
-          ...(promptPreview ? { promptPreview } : {}),
-          startedAt: new Date().toISOString(),
-        })
-      );
-    },
+    createStampBotThreadTurn({ continuationTurnsRef, updateThread }),
     [updateThread]
   );
 
@@ -10049,259 +7934,38 @@ const App: React.FC = () => {
       ? Boolean(selectedThread?.remote?.threadId && window.orion?.remoteSteerTurn)
       : !!window.orion?.steerAgentTurn);
 
-  const steerTargetForThread = (threadId: string) => {
-    const runId = activeRunsByThreadRef.current[threadId];
-    const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-    const tracked = runId ? activeRunMetaRef.current.get(runId) : undefined;
-    const canSteer =
-      Boolean(runId) &&
-      Boolean(thread) &&
-      resolveActiveRunSteerSupport({
-        trackedRun: tracked,
-        threadModelId: thread?.modelId ?? defaultAgentModelId,
-        findModel: (id) => findAgentModel(agentModels, id),
-      });
-    const activeModelId = runId
-      ? resolveActiveRunModelId({
-          trackedRunModelId: tracked?.modelId ?? runOutputMessages.current.get(runId)?.modelId,
-          threadModelId: thread?.modelId ?? defaultAgentModelId,
-        })
-      : undefined;
-    const agentModel = activeModelId ? findAgentModel(agentModels, activeModelId) : undefined;
-    if (!runId || !thread || !agentModel || !canSteer || !window.orion?.steerAgentTurn) {
-      return null;
-    }
-    return { runId, agentModel };
-  };
-  // A thread on another machine (remote control) is steered there: its turn
-  // runs on that machine, so there is no local run to push into.
-  const remoteSteerTarget = (threadId: string) => {
-    const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
-    const remote = thread?.remote;
-    if (!thread || !remote?.threadId || thread.status !== 'running' || !window.orion?.remoteSteerTurn) return null;
-    const canSteer = resolveActiveRunSteerSupport({
-      remoteActive: remoteActiveRunsRef.current.get(threadId),
-      runningMessageModelId: runningAgentMessageModelId(threadId),
-      remoteHostModelId: remote.hostSettings?.modelId,
-      remoteRunning: true,
-      threadModelId: thread.modelId ?? defaultAgentModelId,
-      findModel: (id) => findAgentModel(agentModels, id),
-    });
-    if (!canSteer) return null;
-    return { machineId: remote.machineId, machineName: remote.machineName, threadId: remote.threadId };
-  };
+  const { steerTargetForThread, remoteSteerTarget, steerRemoteThread } = createSteerHelpers({
+    activeRunsByThreadRef,
+    activeRunMetaRef,
+    remoteActiveRunsRef,
+    runOutputMessages,
+    agentModels,
+    runningAgentMessageModelId,
+    pendingRemoteSteersRef,
+    removeQueuedThreadMessage,
+    restoreComposerDraft,
+    updateThread,
+    pinThreadToBottom,
+    steeringCoordinatorRef,
+    remoteThreadSyncRef,
+    setQueueRetryTick,
+  });
   const canSteerNow = () =>
     !!selectedThreadId && !!(steerTargetForThread(selectedThreadId) ?? remoteSteerTarget(selectedThreadId));
 
-  // Steer a remote thread's running turn. The message stays this machine's
-  // until that machine has put it into the turn: anything it refuses goes
-  // back into the queue here (and sends when the turn ends, as an
-  // unsteerable local turn's would), or to the composer after a Stop.
-  // Serialized per thread with the steering coordinator, so steers arrive in
-  // the order they were made, and the queue holds its end-of-turn send while
-  // one is on its way.
-  const steerRemoteThread = (
-    threadId: string,
-    promptText: string,
-    attachments: FileAttachment[],
-    queuedId?: string
-  ): Promise<void> => {
-    const store = useOrionStore.getState();
-    const queue = store.threads.find((candidate) => candidate.id === threadId)?.queuedMessages ?? [];
-    const index = queuedId ? queue.findIndex((queued) => queued.id === queuedId) : queue.length;
-    const message = queuedId ? queue[index] : { id: crypto.randomUUID(), text: promptText, attachments };
-    if (!message) return Promise.resolve();
-    // What followed it, to go back in front of (an index would drift while
-    // other steers are out of the queue too).
-    const followers = queue.slice(index + 1).map((queued) => queued.id);
-    // Shown at once as a steered message that is sending, in the same update
-    // that takes it out of the queue (or the composer): it stays on screen
-    // until that machine's copy of it replaces it (pendingRemoteSteers).
-    const steerContent = remoteSteerContent(message.text, message.attachments ?? []);
-    pendingRemoteSteers.add(threadId, {
-      id: message.id,
-      content: steerContent,
-      attachments: message.attachments ?? [],
-      ts: new Date().toISOString(),
-      state: 'sending',
-      earlierIds: steeredMessageIds(useOrionStore.getState().transcripts[threadId]?.messages, steerContent),
-    });
-    if (queuedId) removeQueuedThreadMessage(threadId, queuedId);
-    const pending = pendingRemoteSteersRef.current;
-    pending.set(threadId, (pending.get(threadId) ?? 0) + 1);
-    const restore = (cancelled: boolean) => {
-      // Back where it came from, in the same update: the text never leaves
-      // the screen.
-      pendingRemoteSteers.remove(threadId, message.id);
-      if (cancelled) {
-        // Stopped meanwhile: like the rest of the queue at Stop, back to
-        // the composer rather than out to that machine as a new turn.
-        restoreComposerDraft(threadId, message.text, message.attachments ?? []);
-        return;
-      }
-      const current =
-        useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.queuedMessages ?? [];
-      if (current.some((queued) => queued.id === message.id)) return;
-      const before = current.findIndex((queued) => followers.includes(queued.id));
-      const next = [...current];
-      next.splice(before === -1 ? next.length : before, 0, message);
-      updateThread(threadId, { queuedMessages: next });
-    };
-    pinThreadToBottom(threadId);
-    return steeringCoordinatorRef.current
-      .enqueue(threadId, async (cancelled: () => boolean) => {
-        if (cancelled()) return restore(true);
-        const target = remoteSteerTarget(threadId);
-        if (!target || !window.orion?.remoteSteerTurn) return restore(false);
-        const result = await window.orion
-          .remoteSteerTurn({
-            machineId: target.machineId,
-            threadId: target.threadId,
-            prompt: message.text,
-            attachments: message.attachments ?? [],
-          })
-          .catch((error: unknown) => ({ ok: false, error: error instanceof Error ? error.message : undefined }));
-        if (result?.ok) {
-          // In the turn there: shown as sent until the mirror has that
-          // machine's copy, which then takes its place. A copy that never
-          // shows it (an older machine) doesn't leave it up for good.
-          pendingRemoteSteers.markSent(threadId, message.id);
-          remoteThreadSyncRef.current?.refreshSoon(threadId, { force: true });
-          window.setTimeout(() => pendingRemoteSteers.remove(threadId, message.id), REMOTE_STEER_ECHO_TIMEOUT_MS);
-          return;
-        }
-        restore(cancelled());
-        if (!cancelled()) {
-          toast.info(
-            `Couldn't steer the turn on ${target.machineName}${result?.error ? ` (${result.error})` : ''} — the message will send when it ends.`
-          );
-        }
-      })
-      .finally(() => {
-        const count = (pending.get(threadId) ?? 1) - 1;
-        if (count > 0) pending.set(threadId, count);
-        else pending.delete(threadId);
-        // Let the queue send what it held back.
-        setQueueRetryTick((tick) => tick + 1);
-      });
-  };
-
-  const recordSteeredMessage = (
-    threadId: string,
-    runId: string,
-    prepared: { userContent: string; tasksToInject: LinkedBoardTask[]; turnAttachments: FileAttachment[] }
-  ) => {
-    // Delivered into the live turn: record the fully prepared instruction in
-    // the transcript and consume the linked-task context exactly once.
-    pinThreadToBottom(threadId);
-    // Split the transcript at the steer point. The run streams into one
-    // agent-run bubble, so appending the user message alone would leave it
-    // pinned under a bubble that keeps growing above it (and the composer's
-    // "Starting agent..." placeholder showing for a run already in flight).
-    // Close out the current bubble first; after the user message lands below,
-    // retarget the run's output to a fresh bubble so the rest of the turn
-    // renders in reading order. The transcript still draws the parts and the
-    // message as one run (AgentRunGroup in chat.tsx): one header, nothing
-    // folded until the run ends. A bubble with no output yet moves below the
-    // steered message instead — closing it would leave an empty zero-second
-    // "Response" above the steer point. (Steering a retained background run
-    // hits this: the driver opens a fresh turn and its `started {background}`
-    // event can create the tracked bubble before this IPC reply resolves.)
-    flushChunkBuffers();
-    const trackedRun = runOutputMessages.current.get(runId);
-    const splitRun = trackedRun && trackedRun.threadId === threadId ? trackedRun : undefined;
-    const splitMessage = splitRun
-      ? loadedMessages(threadId)?.find((message) => message.id === splitRun.messageId)
-      : undefined;
-    const moveSplitMessage =
-      !!splitMessage &&
-      splitMessage.content.length === 0 &&
-      (splitMessage.activities?.length ?? 0) === 0;
-    // A steer doesn't interrupt: a command or subagent still running keeps
-    // going after the message, so its row moves below it with the rest of
-    // the run (its keyed updates land in the continuation bubble).
-    const carriedActivities =
-      splitMessage && !moveSplitMessage
-        ? (splitMessage.activities ?? []).filter(
-            (activity) =>
-              activity.type !== 'plan' &&
-              Boolean(activity.key) &&
-              (activity.status === 'running' || activity.status === 'waiting')
-          )
-        : [];
-    if (splitMessage && !moveSplitMessage) {
-      updateThreadMessage(threadId, splitMessage.id, {
-        status: 'done',
-        completedAt: new Date().toISOString(),
-        statusText: STEERED_RUN_CAPTION,
-        ...(carriedActivities.length > 0
-          ? {
-              activities: (splitMessage.activities ?? []).filter(
-                (activity) => !carriedActivities.includes(activity)
-              ),
-            }
-          : {}),
-      });
-    }
-    if (prepared.tasksToInject.length > 0) {
-      const injectedIds = new Set(prepared.tasksToInject.map((task) => task.id));
-      const currentLinkedTasks =
-        useOrionStore.getState().threads.find((thread) => thread.id === threadId)?.linkedTasks ?? [];
-      updateThread(threadId, {
-        linkedTasks: currentLinkedTasks.map((task) =>
-          injectedIds.has(task.id) ? { ...task, injected: true } : task
-        ),
-      });
-      pushLinkedTaskStatus(threadId, 'running');
-    }
-    addMessageToThread(threadId, {
-      role: 'user',
-      content: prepared.userContent,
-      attachments: prepared.turnAttachments,
-      steer: true,
-      ...(prepared.tasksToInject.length > 0
-        ? {
-            linkedTasks: prepared.tasksToInject.map((task) => ({
-              id: task.id,
-              title: task.title,
-              description: task.description,
-            })),
-          }
-        : {}),
-    });
-    if (splitMessage && moveSplitMessage) {
-      // Same run, same bubble — it just hasn't streamed anything yet, so
-      // repositioning it below the steered message keeps reading order
-      // without leaving an empty closed bubble behind. No retarget needed.
-      useOrionStore.getState().updateThreadTranscript(threadId, (transcript) => {
-        const bubble = transcript.messages.find((message) => message.id === splitMessage.id);
-        if (!bubble) return transcript;
-        return {
-          ...transcript,
-          messages: [...transcript.messages.filter((message) => message.id !== bubble.id), bubble],
-        };
-      });
-    } else if (splitMessage) {
-      const continuationMessageId = addMessageToThread(threadId, {
-        role: 'agent',
-        content: '',
-        kind: 'agent-run',
-        status: 'running',
-        statusText: "I'm working on this now.",
-        startedAt: new Date().toISOString(),
-        // The rest of the same run, after the steer.
-        continuation: true,
-        activities: carriedActivities.map((activity) => ({ ...activity, contentOffset: 0 })),
-        ...(splitMessage.command ? { command: splitMessage.command } : {}),
-        ...(splitMessage.modelId ? { modelId: splitMessage.modelId } : {}),
-      });
-      runOutputMessages.current.set(runId, {
-        threadId,
-        messageId: continuationMessageId,
-        modelId: splitMessage.modelId ?? trackedRun?.modelId,
-      });
-    }
-  };
+  const recordSteeredMessage = createRecordSteeredMessage({
+    pinThreadToBottom,
+    flushChunkBuffers,
+    runOutputMessages,
+    getThreads: () => useOrionStore.getState().threads,
+    getLoadedMessages: loadedMessages,
+    updateThreadMessage,
+    updateThread,
+    updateThreadTranscript: (threadId, updater) =>
+      useOrionStore.getState().updateThreadTranscript(threadId, updater),
+    pushLinkedTaskStatus,
+    addMessageToThread,
+  });
 
   const performSteerWithContent = async (
     threadId: string,
@@ -10526,42 +8190,16 @@ const App: React.FC = () => {
 
   // The approval card's "What it will do": a hidden turn on the
   // text-generation model. Without one, the card shows the call as is.
-  const explainApproval: ExplainApproval | undefined =
-    window.orion?.explainApproval && resolveUtilityTurn().modelId
-      ? (approval, key) => {
-          const turn = resolveUtilityTurn();
-          const thread = selectedThread;
-          if (!turn.modelId || !thread) return Promise.resolve(null);
-          return (
-            window.orion?.explainApproval?.({
-              key,
-              threadId: thread.id,
-              approval,
-              modelId: turn.modelId,
-              reasoningEffort: turn.reasoningEffort,
-              // A remote thread's folder is on its own machine.
-              projectPath: thread.remote ? undefined : (activeWorkingDir ?? undefined),
-            }) ?? Promise.resolve(null)
-          );
-        }
-      : undefined;
+  const explainApproval: ExplainApproval | undefined = createExplainApproval({
+    resolveUtilityTurn,
+    selectedThread,
+    activeWorkingDir,
+  });
 
-  const answerAsyncQuestion = (
-    request: CodexQuestionRequest,
-    answers: Record<string, string[]>
-  ): Promise<boolean> => steeringCoordinatorRef.current.enqueue(request.threadId, async (cancelled) => {
-    if (cancelled()) return false;
-    const text = asyncAnswerText(request, answers);
-    const accepted = await window.orion?.answerCodexQuestions?.(request.runId, request.requestId, answers, text);
-    if (cancelled() || !accepted) return false;
-    if (accepted === 'delivered') {
-      recordSteeredMessage(request.threadId, request.runId, { userContent: text, tasksToInject: [], turnAttachments: [] });
-    } else {
-      // Keep the original cancellation identity through fallback preparation
-      // and dispatch. Re-enqueueing here would capture a post-Stop generation.
-      await performSteerWithContent(request.threadId, text, [], cancelled);
-    }
-    return !cancelled();
+  const answerAsyncQuestion = createAnswerAsyncQuestion({
+    steeringCoordinatorRef,
+    recordSteeredMessage,
+    performSteerWithContent,
   });
 
   // Composer ⚡ / ⌘⏎: steer with the current draft.

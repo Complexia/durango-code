@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { asyncAnswerText, type CodexQuestionRequest } from '../src/app/CodexQuestions';
 import { createThreadSteeringCoordinator } from '../src/app/thread-steering.js';
+import {
+  createAnswerAsyncQuestion,
+  createRecordSteeredMessage,
+  type RunOutputMessageEntry,
+} from '../src/app/turnController';
 import { createCompletedCodexQuestions } from '../src/main/codex-questions.js';
 
 const request = (question: string): CodexQuestionRequest => ({
@@ -18,25 +22,27 @@ assert.equal(asyncAnswerText(multiple, { 0: ['B'], 1: ['Mac', 'Linux'] }), 'Whic
 
 // Execute the renderer's shared recording path with a live run, then with a
 // run that completed before acknowledgement. Neither case may resend input.
-const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-const recordSource = appSource.slice(appSource.indexOf('  const recordSteeredMessage = ('), appSource.indexOf('  const performSteerWithContent = async ('));
-const recordCode = new Bun.Transpiler({ loader: 'tsx' }).transformSync(recordSource);
 for (const running of [true, false]) {
   const thread: any = { id: 'thread', messages: [{ id: 'agent', role: 'agent', content: 'Working', status: running ? 'running' : 'done' }], linkedTasks: [] };
-  const tracked = new Map(running ? [['run', { threadId: 'thread', messageId: 'agent' }]] : []);
+  const tracked = new Map<string, RunOutputMessageEntry>(running ? [['run', { threadId: 'thread', messageId: 'agent' }]] : []);
   let nextId = 0;
-  const record = new Function('pinThreadToBottom', 'flushChunkBuffers', 'runOutputMessages', 'useOrionStore', 'loadedMessages', 'STEERED_RUN_CAPTION', 'updateThreadMessage', 'updateThread', 'pushLinkedTaskStatus', 'addMessageToThread', `${recordCode}\nreturn recordSteeredMessage;`)(
-    () => {}, () => {}, { current: tracked }, { getState: () => ({ threads: [thread] }) },
-    (id: string) => (id === thread.id ? thread.messages : undefined),
-    'Steered',
-    (_threadId: string, id: string, patch: object) => Object.assign(thread.messages.find((message: any) => message.id === id), patch),
-    (_threadId: string, patch: object) => Object.assign(thread, patch), () => {},
-    (_threadId: string, message: object) => {
+  const record = createRecordSteeredMessage({
+    pinThreadToBottom: () => {},
+    flushChunkBuffers: () => {},
+    runOutputMessages: { current: tracked },
+    getThreads: () => [thread],
+    getLoadedMessages: (id: string) => (id === thread.id ? thread.messages : undefined),
+    steeredRunCaption: 'Steered',
+    updateThreadMessage: (_threadId: string, id: string, patch: object) => Object.assign(thread.messages.find((message: any) => message.id === id), patch),
+    updateThread: (_threadId: string, patch: object) => Object.assign(thread, patch),
+    updateThreadTranscript: () => {},
+    pushLinkedTaskStatus: () => {},
+    addMessageToThread: (_threadId: string, message: object) => {
       const id = `new-${++nextId}`;
       thread.messages.push({ id, ...message });
       return id;
     },
-  );
+  });
   record('thread', 'run', { userContent: 'Which design?\nB', tasksToInject: [], turnAttachments: [] });
   assert.equal(thread.messages.filter((message: any) => message.role === 'user').length, 1);
   assert.equal(thread.messages[1].content, 'Which design?\nB');
@@ -46,14 +52,18 @@ for (const running of [true, false]) {
   else assert.equal(tracked.size, 0, 'a late acknowledgement cannot resurrect a finished run');
 }
 
-const answerStart = appSource.indexOf('  const answerAsyncQuestion = (');
-const answerEnd = appSource.indexOf('  // Composer ⚡ / ⌘⏎', answerStart);
-assert.ok(answerStart >= 0 && answerEnd > answerStart);
-const answerCode = new Bun.Transpiler({ loader: 'tsx' }).transformSync(appSource.slice(answerStart, answerEnd));
-const makeAnswer = (coordinator: any, send: (...args: any[]) => any, record: (...args: any[]) => any, followUp: (...args: any[]) => any) =>
-  new Function('steeringCoordinatorRef', 'window', 'asyncAnswerText', 'recordSteeredMessage', 'performSteerWithContent', `${answerCode}\nreturn answerAsyncQuestion;`)(
-    { current: coordinator }, { orion: { answerCodexQuestions: send } }, asyncAnswerText, record, followUp,
-  );
+const makeAnswer = (
+  coordinator: ReturnType<typeof createThreadSteeringCoordinator>,
+  send: (runId: string, requestId: string, answers: Record<string, string[]>, text?: string) => Promise<boolean | 'delivered'>,
+  record: (...args: any[]) => any,
+  followUp: (...args: any[]) => any
+) =>
+  createAnswerAsyncQuestion({
+    steeringCoordinatorRef: { current: coordinator },
+    answerCodexQuestions: send,
+    recordSteeredMessage: record,
+    performSteerWithContent: followUp,
+  });
 
 for (const stop of [false, true]) {
   for (const delivered of [false, true]) {

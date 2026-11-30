@@ -1,0 +1,692 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { toast } from 'sonner';
+import {
+  useOrionStore,
+  defaultDurangoBotsSettings,
+  defaultDurangoDeployWatcherSettings,
+  defaultDurangoDispatchSettings,
+  defaultDurangoSettings,
+  type Project,
+  type WorkspaceSyncSettings,
+} from '../../store';
+import type {
+  AppUpdateState,
+  OrionAccountState,
+  ProviderUpdateProgress,
+  ProviderUpdateState,
+  SettingsTab,
+  WhatsNewState,
+  WorkspaceSyncStatus,
+} from '../appTypes';
+import { removeBootSkeleton } from '../bootSkeleton';
+import { useBotRefLinks } from '../botRefLinks';
+import { dispatchProjectsPayload } from '../durangoDispatch';
+import { setSourceAttachmentAccount } from '../sourceAttachments';
+import {
+  fetchDurangoProfileMemoryBlock,
+  PROVIDER_UPDATE_BOOT_DELAY_MS,
+  PROVIDER_UPDATE_CHECK_INTERVAL_MS,
+} from '../threadHelpers';
+import {
+  shouldShowWorkspaceSyncConsentPrompt,
+  WORKSPACE_SYNC_CONSENT_VERSION,
+} from '../workspaceSyncConsent';
+
+export type ProviderAuthCodePromptState = {
+  providerId: string;
+  attemptId?: string;
+  url: string;
+  headless?: boolean;
+  noDisplay?: boolean;
+  ssh?: boolean;
+};
+
+/**
+ * Resolve (and create) the scratch directory No project agents run in, waiting
+ * for persisted store hydration first so startup never writes an unhydrated
+ * default store over existing user data.
+ */
+export function bindNoProjectDirectoryAfterHydration(
+  store: {
+    persist: {
+      hasHydrated: () => boolean;
+      onFinishHydration: (fn: () => void) => () => void;
+    };
+  },
+  setNoProjectPath: (dir: string) => void
+): () => void {
+  let cancelled = false;
+  let started = false;
+  let unsubscribeHydration = () => {};
+  const prepare = () => {
+    unsubscribeHydration();
+    if (cancelled || started) return;
+    started = true;
+    window.orion
+      ?.getNoProjectDir?.()
+      .then((dir) => {
+        if (!cancelled && dir) setNoProjectPath(dir);
+      })
+      .catch((error) => console.error('Could not prepare the No project directory', error));
+  };
+  // This store mutation also schedules persistence. Wait for the real
+  // projects/settings before saving, including when transcript loading is slow.
+  if (store.persist.hasHydrated()) prepare();
+  else {
+    unsubscribeHydration = store.persist.onFinishHydration(prepare);
+    if (store.persist.hasHydrated()) prepare();
+  }
+  return () => {
+    cancelled = true;
+    unsubscribeHydration();
+  };
+}
+
+export interface UseAppLifecycleAndAuthParams {
+  enabledProviderIds: string[];
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  workspacePath: string | null;
+  projects: Project[];
+  workspaceSyncSettings: WorkspaceSyncSettings;
+  setWorkspacePath: (path: string | null) => void;
+  setNoProjectPath: (path: string) => void;
+  setWorkspaceSyncSettings: (patch: Partial<WorkspaceSyncSettings>) => void;
+  setTypedDraftThreadIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  refreshAgentModels: (force?: boolean) => Promise<void>;
+}
+
+export function useAppLifecycleAndAuth({
+  enabledProviderIds,
+  settingsOpen,
+  settingsTab,
+  workspacePath,
+  projects,
+  workspaceSyncSettings,
+  setWorkspacePath,
+  setNoProjectPath,
+  setWorkspaceSyncSettings,
+  setTypedDraftThreadIds,
+  refreshAgentModels,
+}: UseAppLifecycleAndAuthParams) {
+  const [providerUpdateState, setProviderUpdateState] = useState<ProviderUpdateState | null>(null);
+  const [providerUpdatesChecking, setProviderUpdatesChecking] = useState(false);
+  const [providerUpdatesRunning, setProviderUpdatesRunning] = useState(false);
+  const [providerUpdateProgress, setProviderUpdateProgress] = useState<ProviderUpdateProgress | null>(null);
+  const providerUpdateInvocationRef = useRef(false);
+
+  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
+  const [appUpdateBusy, setAppUpdateBusy] = useState(false);
+  const [restartToUpdateConfirmOpen, setRestartToUpdateConfirmOpen] = useState(false);
+  const [whatsNew, setWhatsNew] = useState<WhatsNewState | null>(null);
+
+  const [authenticatingProviderId, setAuthenticatingProviderId] = useState<string | null>(null);
+  // A sign-in that ends on a page showing a code to paste back (Antigravity).
+  const [providerAuthCodePrompt, setProviderAuthCodePrompt] = useState<ProviderAuthCodePromptState | null>(null);
+
+  const [accountState, setAccountState] = useState<OrionAccountState>({
+    authenticated: false,
+    user: null,
+    expiresAt: null,
+  });
+  const [accountLoading, setAccountLoading] = useState(true);
+  const [accountBusy, setAccountBusy] = useState(false);
+
+  // Durango Source images in Markdown load as this account (./app/sourceAttachments.ts).
+  const sourceAttachmentAccount = accountState.authenticated ? accountState.user?.id ?? null : null;
+  useEffect(() => setSourceAttachmentAccount(sourceAttachmentAccount), [sourceAttachmentAccount]);
+  // Bot replies' change and thread links: orion://thread/<id> from durango.sh, titles per account (./app/botRefs.tsx).
+  useBotRefLinks(sourceAttachmentAccount);
+
+  const [computerUsePerms, setComputerUsePerms] = useState<OrionComputerUsePermissions | null>(null);
+  const [computerUseBusyKind, setComputerUseBusyKind] = useState<OrionComputerUsePermissionKind | null>(null);
+  const [workspaceSyncStatus, setWorkspaceSyncStatus] = useState<WorkspaceSyncStatus | null>(null);
+
+  const [storeHydrated, setStoreHydrated] = useState(() => useOrionStore.persist.hasHydrated());
+  useEffect(() => {
+    if (useOrionStore.persist.hasHydrated()) {
+      setStoreHydrated(true);
+      return;
+    }
+    return useOrionStore.persist.onFinishHydration(() => setStoreHydrated(true));
+  }, []);
+  useEffect(() => {
+    // Runs after the hydrated frame commits: the real sidebar is underneath.
+    if (storeHydrated) removeBootSkeleton();
+  }, [storeHydrated]);
+
+  const providerUpdatesCheckedOnceRef = useRef(false);
+  const providerUpdatesCheckingRef = useRef(false);
+  const providerUpdatesSeqRef = useRef(0);
+  const refreshProviderUpdates = useCallback(async () => {
+    if (!window.orion?.checkProviderUpdates) return;
+    const seq = ++providerUpdatesSeqRef.current;
+    providerUpdatesCheckingRef.current = true;
+    setProviderUpdatesChecking(true);
+    try {
+      const nextState = await window.orion.checkProviderUpdates({ enabledProviderIds });
+      if (seq !== providerUpdatesSeqRef.current) return;
+      providerUpdatesCheckedOnceRef.current = true;
+      setProviderUpdateState(nextState);
+    } catch {
+      if (seq !== providerUpdatesSeqRef.current) return;
+      setProviderUpdateState(null);
+    } finally {
+      if (seq === providerUpdatesSeqRef.current) {
+        providerUpdatesCheckingRef.current = false;
+        setProviderUpdatesChecking(false);
+      }
+    }
+  }, [enabledProviderIds]);
+
+  useEffect(() => {
+    void refreshAgentModels();
+  }, [refreshAgentModels]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void refreshProviderUpdates();
+    }, PROVIDER_UPDATE_CHECK_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [refreshProviderUpdates]);
+
+  // Background discovery refreshes the main-process catalog; pick up the
+  // cached result whenever it changes.
+  useEffect(() => {
+    if (!window.orion?.onAgentModelsChanged) return undefined;
+    return window.orion.onAgentModelsChanged(() => {
+      void refreshAgentModels();
+    });
+  }, [refreshAgentModels]);
+
+  useEffect(() => {
+    let active = true;
+    void window.orion?.getActiveProviderUpdate?.().then(
+      (progress) => {
+        if (!active || !progress) return;
+        setProviderUpdateProgress(progress);
+        setProviderUpdatesRunning(
+          providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
+        );
+      },
+      () => {}
+    );
+    if (!window.orion?.onProviderUpdateProgress) {
+      return () => {
+        active = false;
+      };
+    }
+    const unsubscribe = window.orion.onProviderUpdateProgress((progress) => {
+      if (!active) return;
+      setProviderUpdateProgress(progress);
+      setProviderUpdatesRunning(
+        providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
+      );
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+
+    void window.orion?.getAppUpdateState?.().then((state) => {
+      if (mounted) setAppUpdateState(state);
+    });
+    void window.orion?.getWhatsNew?.().then((state) => {
+      if (mounted) setWhatsNew(state);
+    });
+
+    const unsubscribe = window.orion?.onAppUpdateState?.((state) => {
+      setAppUpdateState(state);
+      setAppUpdateBusy(false);
+    });
+
+    // Automatic checks stay silent when they fail: right after login Orion is
+    // usually running before the network is, and a failed check is not an
+    // update failure. The main process retries on its own schedule.
+    void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
+
+    // Connectivity returning is the earliest moment a startup check can
+    // succeed; re-check right away instead of waiting out the retry delay.
+    const handleOnline = () => {
+      void window.orion?.checkForAppUpdate?.({ background: true }).catch(() => {});
+    };
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      mounted = false;
+      unsubscribe?.();
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+
+    void window.orion
+      ?.getAccountSession?.()
+      .then((state) => {
+        if (mounted) setAccountState(state);
+      })
+      .catch(() => {
+        if (mounted) {
+          setAccountState({
+            authenticated: false,
+            user: null,
+            expiresAt: null,
+          });
+        }
+      })
+      .finally(() => {
+        if (mounted) setAccountLoading(false);
+      });
+
+    const unsubscribe = window.orion?.onAccountChanged?.((state) => {
+      setAccountState(state);
+      setAccountLoading(false);
+      setAccountBusy(false);
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  // Defer the initial provider update check until after store hydration and
+  // startup settle (so disabled providers are skipped and boot I/O is not
+  // crowded). Subsequent changes to enabled providers refresh immediately.
+  useEffect(() => {
+    if (!storeHydrated) return undefined;
+    if (providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) {
+      void refreshProviderUpdates();
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      if (!providerUpdatesCheckedOnceRef.current && !providerUpdatesCheckingRef.current) {
+        void refreshProviderUpdates();
+      }
+    }, PROVIDER_UPDATE_BOOT_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [storeHydrated, refreshProviderUpdates]);
+
+  // Opening Settings → Providers before the boot delay fires (or after an
+  // initial failure) checks right away.
+  useEffect(() => {
+    if (!storeHydrated || providerUpdatesCheckedOnceRef.current || providerUpdatesCheckingRef.current) return;
+    if (settingsOpen && settingsTab === 'providers') void refreshProviderUpdates();
+  }, [storeHydrated, settingsOpen, settingsTab, refreshProviderUpdates]);
+
+  // Re-check models and provider updates after sign-in completes, gated on
+  // `storeHydrated` so `refreshProviderUpdates` always captures post-hydration
+  // `enabledProviderIds`.
+  useEffect(() => {
+    if (!window.orion?.onProviderAuthenticated) return undefined;
+    return window.orion.onProviderAuthenticated(() => {
+      void refreshAgentModels(true);
+      if (storeHydrated) void refreshProviderUpdates();
+    });
+  }, [refreshAgentModels, refreshProviderUpdates, storeHydrated]);
+
+  // Drafts saved by the last session list their threads again, like ones
+  // typed into this session.
+  useEffect(() => {
+    if (!storeHydrated) return;
+    const savedDraftIds = Object.keys(useOrionStore.getState().composerDrafts);
+    if (savedDraftIds.length > 0) setTypedDraftThreadIds((prev) => new Set([...prev, ...savedDraftIds]));
+  }, [setTypedDraftThreadIds, storeHydrated]);
+
+  useEffect(() => {
+    // Wait for hydration before pushing settings so main always receives the
+    // migrated persisted preferences rather than pre-hydration state.
+    if (!storeHydrated) return;
+    void window.orion?.workspaceSyncConfigure?.(useOrionStore.getState().workspaceSyncSettings);
+  }, [storeHydrated, workspaceSyncSettings]);
+
+  // Durango Tasks backend and Durango Chat dispatch live in main; push the
+  // settings and the project list (for machine registration) on hydration
+  // and on every change. The signature keeps unrelated project edits (icons,
+  // ordering) from re-registering the machine.
+  const durangoSettingsForMain = useOrionStore((state) => state.durangoSettings);
+  const dispatchProjectsSignature = useMemo(
+    () => JSON.stringify(projects.map((project) => [project.id, project.name, project.path])),
+    [projects]
+  );
+  useEffect(() => {
+    if (!storeHydrated || !window.orion?.durangoConfigure) return;
+    const state = useOrionStore.getState();
+    const settings = { ...defaultDurangoSettings, ...state.durangoSettings };
+    void window.orion
+      .durangoConfigure({
+        useDurangoTasks: settings.useDurangoTasks !== false,
+        dispatch: { ...defaultDurangoDispatchSettings, ...settings.dispatch },
+        deployWatcher: { ...defaultDurangoDeployWatcherSettings, ...settings.deployWatcher },
+        bots: { ...defaultDurangoBotsSettings, ...settings.bots },
+        projects: dispatchProjectsPayload(state.projects),
+      })
+      .catch(() => {});
+  }, [storeHydrated, durangoSettingsForMain, dispatchProjectsSignature]);
+
+  // One-time opt-in consent prompt once signed in (workspaceSyncConsent.ts).
+  const showWorkspaceSyncConsentPrompt =
+    storeHydrated &&
+    !accountLoading &&
+    shouldShowWorkspaceSyncConsentPrompt(workspaceSyncSettings, accountState.authenticated);
+  const declineWorkspaceSyncConsent = useCallback(() => {
+    setWorkspaceSyncSettings({
+      enabled: false,
+      syncCode: false,
+      consentVersion: WORKSPACE_SYNC_CONSENT_VERSION,
+      consentNoticeSeen: true,
+    });
+  }, [setWorkspaceSyncSettings]);
+  const acceptWorkspaceSyncConsent = useCallback(
+    ({ syncCode }: { syncCode: boolean }) => {
+      setWorkspaceSyncSettings({
+        enabled: true,
+        syncCode,
+        consentVersion: WORKSPACE_SYNC_CONSENT_VERSION,
+        consentNoticeSeen: true,
+      });
+      toast.success(
+        syncCode
+          ? 'Sharing coding work and code sync are on. Change anytime in Settings → Durango.'
+          : 'Sharing coding work with Durango is on. Change anytime in Settings → Durango.'
+      );
+    },
+    [setWorkspaceSyncSettings]
+  );
+
+  // Claude Code CLI terminals take instructions once, at launch: keep the
+  // opted-in "[Durango memory]" block ready for them (main caches the recall).
+  const includeDurangoProfileMemory = useOrionStore(
+    (state) => state.durangoSettings?.includeProfileMemory === true
+  );
+  const [terminalDurangoMemoryBlock, setTerminalDurangoMemoryBlock] = useState('');
+  useEffect(() => {
+    if (!includeDurangoProfileMemory || !accountState.authenticated) {
+      setTerminalDurangoMemoryBlock('');
+      return;
+    }
+    let active = true;
+    void fetchDurangoProfileMemoryBlock().then((block) => {
+      if (active) setTerminalDurangoMemoryBlock(block);
+    });
+    return () => {
+      active = false;
+    };
+  }, [includeDurangoProfileMemory, accountState.authenticated, accountState.user?.id]);
+
+  useEffect(() => {
+    const unsubscribe = window.orion?.onWorkspaceSyncState?.((state) => {
+      setWorkspaceSyncStatus(state);
+    });
+    return () => unsubscribe?.();
+  }, []);
+  const handleWorkspaceSyncNow = useCallback(() => {
+    void window.orion?.workspaceSyncNow?.();
+  }, []);
+
+  // Poll while the Computer Use tab is visible so grants toggled over in
+  // System Settings show up without a manual refresh.
+  useEffect(() => {
+    if (!settingsOpen || settingsTab !== 'computer-use') return undefined;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const state = await window.orion.getComputerUsePermissions();
+        if (!cancelled) setComputerUsePerms(state);
+      } catch {
+        // main process unavailable; leave the last known state in place
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => {
+      void refresh();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [settingsOpen, settingsTab]);
+
+  const handleRequestComputerUsePermission = useCallback(async (kind: OrionComputerUsePermissionKind) => {
+    setComputerUseBusyKind(kind);
+    try {
+      const result = await window.orion.requestComputerUsePermission(kind);
+      if (result.state) setComputerUsePerms(result.state);
+      if (!result.ok && result.error) toast.error(result.error);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not request the permission.');
+    } finally {
+      setComputerUseBusyKind(null);
+    }
+  }, []);
+
+  const handleOpenChromeDebugSetup = useCallback(async () => {
+    try {
+      const result = await window.orion.openChromeDebugSetup();
+      if (result.ok) {
+        toast.success('Opened Chrome — the setup link is also on your clipboard.');
+      } else if (result.error) {
+        toast.error(result.error);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not open Chrome.');
+    }
+  }, []);
+
+  const handleUpdateProviders = useCallback(async () => {
+    if (!window.orion?.updateProviders || providerUpdatesRunning) return;
+
+    providerUpdateInvocationRef.current = true;
+    setProviderUpdateProgress(null);
+    setProviderUpdatesRunning(true);
+    try {
+      const result = await window.orion.updateProviders({ enabledProviderIds });
+      setProviderUpdateState(result.state);
+      await refreshAgentModels(true);
+
+      if (result.cancelled) {
+        toast.info('Provider updates cancelled');
+        void refreshProviderUpdates();
+      } else if (result.ok) {
+        toast.success('Provider CLIs updated');
+      } else {
+        toast.error(result.error ?? 'Some provider updates failed');
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not update provider CLIs');
+    } finally {
+      providerUpdateInvocationRef.current = false;
+      setProviderUpdatesRunning(false);
+    }
+  }, [enabledProviderIds, providerUpdatesRunning, refreshAgentModels, refreshProviderUpdates]);
+
+  const handleCancelProviderUpdate = useCallback(async () => {
+    if (!window.orion?.cancelProviderUpdate || !providerUpdateProgress) return;
+    try {
+      const result = await window.orion.cancelProviderUpdate(providerUpdateProgress.operationId);
+      if (!result.ok) toast.error(result.error ?? 'Could not stop the provider update');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not stop the provider update');
+    }
+  }, [providerUpdateProgress]);
+
+  const handleAppUpdateClick = useCallback(async () => {
+    if (!appUpdateState || appUpdateBusy) return;
+    if (
+      appUpdateState.status === 'downloading' ||
+      appUpdateState.status === 'checking' ||
+      appUpdateState.status === 'restarting'
+    ) {
+      return;
+    }
+
+    // Restarting interrupts every running agent; RestartToUpdateDialog asks
+    // first and calls confirmRestartToUpdate.
+    if (appUpdateState.status === 'downloaded') {
+      setRestartToUpdateConfirmOpen(true);
+      return;
+    }
+
+    setAppUpdateBusy(true);
+    try {
+      if (appUpdateState.status === 'available') {
+        await window.orion?.downloadAppUpdate?.();
+        return;
+      }
+
+      await window.orion?.checkForAppUpdate?.({ force: true });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not update Durango Code');
+      setAppUpdateBusy(false);
+    }
+  }, [appUpdateBusy, appUpdateState]);
+
+  const cancelRestartToUpdate = useCallback(() => setRestartToUpdateConfirmOpen(false), []);
+  const confirmRestartToUpdate = useCallback(async () => {
+    setRestartToUpdateConfirmOpen(false);
+    setAppUpdateBusy(true);
+    try {
+      // Stays busy on success: the app is on its way out. Only a restart that
+      // could not go through hands the button back.
+      const result = await window.orion?.restartToUpdate?.();
+      if (result && result.ok === false) {
+        toast.error(result.error ?? 'Could not restart to update');
+        setAppUpdateBusy(false);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not update Durango Code');
+      setAppUpdateBusy(false);
+    }
+  }, []);
+
+  const dismissWhatsNew = useCallback(() => {
+    setWhatsNew((current) => (current ? { ...current, unseen: false } : current));
+    void window.orion?.dismissWhatsNew?.().catch(() => {});
+  }, []);
+
+  const handleStartAccountAuth = useCallback(async () => {
+    if (!window.orion?.startAccountAuth || accountBusy) return;
+
+    setAccountBusy(true);
+    try {
+      const result = await window.orion.startAccountAuth();
+      if (!result.ok) {
+        toast.error(result.error ?? 'Could not start Durango sign-in');
+        setAccountBusy(false);
+      } else {
+        toast.info('Continue sign in in your browser');
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not start Durango sign-in');
+      setAccountBusy(false);
+    }
+  }, [accountBusy]);
+
+  const handleSignOutAccount = useCallback(async () => {
+    if (!window.orion?.signOutAccount || accountBusy) return;
+
+    setAccountBusy(true);
+    try {
+      setAccountState(await window.orion.signOutAccount());
+      toast.success('Signed out of your Durango account');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not sign out');
+    } finally {
+      setAccountBusy(false);
+    }
+  }, [accountBusy]);
+
+  const handleAuthenticateProvider = useCallback(
+    async (providerId: string, methodId?: string, opts?: { headless?: boolean }) => {
+      if (!window.orion?.authenticateProvider || authenticatingProviderId) return;
+
+      setAuthenticatingProviderId(providerId);
+      try {
+        const authOptions =
+          methodId || opts?.headless
+            ? { ...(methodId ? { methodId } : {}), ...(opts?.headless ? { headless: true } : {}) }
+            : undefined;
+        const result = await window.orion.authenticateProvider(providerId, authOptions);
+        if (result.ok && result.codeRequired && result.url) {
+          setProviderAuthCodePrompt({
+            providerId,
+            attemptId: result.attemptId,
+            url: result.url,
+            headless: result.headless,
+            noDisplay: result.noDisplay,
+            ssh: result.ssh,
+          });
+        } else if (result.ok) {
+          if (methodId) toast.success('Signed in');
+          else toast.info('Authentication started');
+        } else {
+          toast.error(result.error ?? 'Could not start authentication');
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Could not start authentication');
+      } finally {
+        setAuthenticatingProviderId(null);
+      }
+    },
+    [authenticatingProviderId]
+  );
+
+  // Resolve (and create) the scratch directory No project agents run in.
+  useEffect(() => bindNoProjectDirectoryAfterHydration(useOrionStore, setNoProjectPath), [setNoProjectPath]);
+
+  // Sync workspace with first project if none set
+  useEffect(() => {
+    if (!workspacePath && projects.length > 0) {
+      setWorkspacePath(projects[0].path);
+    }
+  }, [workspacePath, projects, setWorkspacePath]);
+
+  return {
+    storeHydrated,
+    providerUpdateState,
+    providerUpdatesChecking,
+    providerUpdatesRunning,
+    providerUpdateProgress,
+    appUpdateState,
+    appUpdateBusy,
+    restartToUpdateConfirmOpen,
+    whatsNew,
+    authenticatingProviderId,
+    providerAuthCodePrompt,
+    setProviderAuthCodePrompt,
+    accountState,
+    accountLoading,
+    accountBusy,
+    computerUsePerms,
+    computerUseBusyKind,
+    workspaceSyncStatus,
+    showWorkspaceSyncConsentPrompt,
+    declineWorkspaceSyncConsent,
+    acceptWorkspaceSyncConsent,
+    terminalDurangoMemoryBlock,
+    handleWorkspaceSyncNow,
+    refreshProviderUpdates,
+    handleRequestComputerUsePermission,
+    handleOpenChromeDebugSetup,
+    handleUpdateProviders,
+    handleCancelProviderUpdate,
+    handleAppUpdateClick,
+    cancelRestartToUpdate,
+    confirmRestartToUpdate,
+    dismissWhatsNew,
+    handleStartAccountAuth,
+    handleSignOutAccount,
+    handleAuthenticateProvider,
+  };
+}

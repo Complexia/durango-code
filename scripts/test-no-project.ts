@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const [appSource, workspaceSource] = await Promise.all([
-  readFile(new URL('../src/App.tsx', import.meta.url), 'utf8'),
-  readFile(new URL('../src/app/CodeWorkspace.tsx', import.meta.url), 'utf8'),
-]);
+const workspaceSource = await readFile(new URL('../src/app/CodeWorkspace.tsx', import.meta.url), 'utf8');
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -55,23 +52,14 @@ Object.assign(globalThis, {
 });
 const { useOrionStore, flushOrionStoreSave, findProjectById, isNoProjectId, NO_PROJECT_ID } =
   await import('../src/store');
+const { bindNoProjectDirectoryAfterHydration } =
+  await import('../src/app/hooks/useAppLifecycleAndAuth');
 await headRequested.promise;
 
 // Execute the actual startup effect with the real persisted store. Keeping
 // hydration pending beyond the save debounce reproduces the former data loss.
-const effectSection = appSource.slice(
-  appSource.indexOf('// Resolve (and create) the scratch directory No project agents run in.'),
-  appSource.indexOf('// Sync workspace with first project if none set')
-);
-assert.ok(effectSection.includes('useEffect('));
-const effectCallback = effectSection.slice(
-  effectSection.indexOf('useEffect(') + 'useEffect('.length,
-  effectSection.lastIndexOf(', [setNoProjectPath]')
-);
-const mount = new Function(
-  'useOrionStore', 'setNoProjectPath',
-  new Bun.Transpiler({ loader: 'tsx' }).transformSync(`const effect = ${effectCallback};`) + '\nreturn effect;'
-)(useOrionStore, useOrionStore.getState().setNoProjectPath);
+const mount = () =>
+  bindNoProjectDirectoryAfterHydration(useOrionStore, useOrionStore.getState().setNoProjectPath);
 
 // Strict Mode's first mount is disposed before hydration; only its replacement
 // may initialize the scratch workspace.
