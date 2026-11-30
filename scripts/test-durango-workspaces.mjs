@@ -525,7 +525,7 @@ try {
   assert.equal(recordedCliCalls[0][recordedCliCalls[0].indexOf('--target') + 1], 'app-web,multi-pkg');
   assert.equal(recordedCliCalls[1].includes('--target'), false, 'second attempt omits --target');
 
-  // Real bundled CLI (0.13.0) also falls back cleanly when --target is inferred.
+  // Real bundled CLI (0.14.0+) supports inferred --target cleanly.
   const realTargetWs1 = await workspaces.createDurangoWorkspace({
     projectPath: path.join(repo, 'app'),
     name: 'm4-worker-1',
@@ -581,7 +581,7 @@ try {
     'includeSizes:true hydrates apparent sizeBytes'
   );
 
-  // --- M5: syncDurangoWorkspace (mock success/conflict + real 0.13.0 unsupported) --
+  // --- M5: syncDurangoWorkspace (mock success/conflict/unsupported + real 0.14.0+) --
   const syncOk = await workspaces.syncDurangoWorkspace({
     path: realTargetWs1.workspace.path,
     name: 'm4-worker-1',
@@ -616,11 +616,26 @@ try {
   assert.equal(syncConflict.conflict, true);
   assert.deepEqual(syncConflict.conflictFiles, ['app/index.js']);
 
-  // Against the real bundled CLI (< 0.14.0): returns unsupported:true cleanly.
+  // Against the real bundled CLI (>= 0.14.0): ws sync runs end-to-end cleanly.
+  const syncReal = await workspaces.syncDurangoWorkspace({
+    path: realTargetWs1.workspace.path,
+    name: 'm4-worker-1',
+    repo,
+  });
+  assert.equal(syncReal.ok, true, `expected ok:true on bundled 0.14.0 CLI, got ${JSON.stringify(syncReal)}`);
+  assert.equal(syncReal.upToDate, true, `expected upToDate:true on fresh workspace, got ${JSON.stringify(syncReal)}`);
+
+  // Against an older CLI (< 0.14.0): returns unsupported:true cleanly.
   const syncUnsupported = await workspaces.syncDurangoWorkspace({
     path: realTargetWs1.workspace.path,
     name: 'm4-worker-1',
     repo,
+    cliRunner: async () => ({
+      code: 1,
+      stdout: '',
+      stderr: "Unknown ws command: sync\n",
+      json: null,
+    }),
   });
   assert.equal(syncUnsupported.ok, false);
   assert.equal(syncUnsupported.unsupported, true, `expected unsupported:true, got ${JSON.stringify(syncUnsupported)}`);
