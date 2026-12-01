@@ -189,14 +189,14 @@ const searchChatsTool = {
 
 const readChatTool = {
   name: 'read_chat',
-  description: `Read messages of one Durango Chat conversation by chatId — use it for chats the user @-mentioned (the [Durango chat mentions] block carries the ids) or ones found with search_chats. Returns the newest page by default; pass the returned cursor to page further. ${DURANGO_USER_DATA_NOTE}`,
+  description: `Read messages of one Durango Chat conversation by chatId, @chat token, or durango.sh chat URL. Use it for chats the user @-mentioned (the [Durango chat mentions] block carries the ids), pasted a durango.sh/chats/...?thread=... or /c/... link to, or found with search_chats. Returns the newest page by default; pass the returned cursor to page further. ${DURANGO_USER_DATA_NOTE}`,
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: 'object',
     properties: {
       chatId: {
         type: 'string',
-        description: 'Durango chat id — from the [Durango chat mentions] block, an @chat token, or search_chats',
+        description: 'Durango chat id, @chat token, or durango.sh chat URL (from the [Durango chat mentions] block, search_chats, or a pasted /chats/...?thread=... or /c/... link)',
       },
       cursor: {
         type: 'string',

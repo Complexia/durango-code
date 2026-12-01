@@ -27,6 +27,7 @@ import {
   DURANGO_TOOL_NAMES,
   PROFILE_MEMORY_MAX_CHARS,
   buildDurangoMemoryBlock,
+  chatIdFromArgument,
   createProfileMemoryCache,
   runDurangoTool,
   setDurangoToolsClient,
@@ -230,6 +231,70 @@ try {
     assert.equal(state.stored, null);
     await new Promise((resolve) => setImmediate(resolve));
     assert.ok(state.revokes.includes('raced'), 'a key minted for a cleared account is revoked');
+  }
+
+  // --- chatId parsing: UUIDs, API chat ids, mention tokens, and durango.sh URLs ------------
+  {
+    const uuid = 'a1d83150-6a49-4161-978d-b2a0b03a24db';
+    const apiChatId = 'apit_abc-def123_456-7890123';
+    assert.equal(chatIdFromArgument(uuid), uuid, 'bare UUID stays intact');
+    assert.equal(chatIdFromArgument(`@chat:${uuid}`), uuid);
+    assert.equal(chatIdFromArgument(`@chat:fix-durango-onboarding-${uuid}`), uuid, 'mention token with UUID preserves full UUID');
+    assert.equal(chatIdFromArgument(`chat:fix-durango-onboarding-${uuid}`), uuid);
+    assert.equal(chatIdFromArgument(`fix-durango-onboarding-${uuid}`), uuid);
+    assert.equal(chatIdFromArgument(apiChatId), apiChatId, 'bare API chat id with dashes stays intact');
+    assert.equal(chatIdFromArgument(`@chat:api-chat-${apiChatId}`), apiChatId, 'mention token with API chat id stays intact');
+    assert.equal(chatIdFromArgument('chat-1'), 'chat-1', 'bare dashed id without @chat: prefix is not sliced');
+    assert.equal(chatIdFromArgument('@chat:billing-rewrite-plan-jd7mockchat0001billingrewrite'), 'jd7mockchat0001billingrewrite');
+    assert.equal(
+      chatIdFromArgument(`https://durango.sh/chats/m5726enzc201tgch1v6yxf550n8k93ge?thread=${uuid}`),
+      uuid,
+      '/chats/<project>?thread=<uuid> extracts the thread query param'
+    );
+    assert.equal(
+      chatIdFromArgument('https://durango.sh/chats/mockproject01?node=jd7mockchat0001billingrewrite'),
+      'jd7mockchat0001billingrewrite',
+      '/chats/<project>?node=<id> extracts legacy node param'
+    );
+    assert.equal(chatIdFromArgument(`https://durango.sh/c/${uuid}`), uuid, '/c/<uuid> extracts the chat id');
+    assert.equal(chatIdFromArgument(`<https://durango.sh/c/${uuid}/>`), uuid, 'angle-bracketed URL with trailing slash');
+    assert.equal(chatIdFromArgument('https://durango.sh/chats/m5726enzc201tgch1v6yxf550n8k93ge'), '', 'project-only /chats URL has no chat id');
+
+    const requestedPaths = [];
+    const uuidFixture = fixture({
+      apiResponses: [
+        (url) => {
+          requestedPaths.push(url.pathname);
+          return json({ data: [{ id: 'm1', role: 'user', content: 'Onboarding issue', createdAt: '2026-12-01T00:00:00Z' }], total: 1 });
+        },
+        (url) => {
+          requestedPaths.push(url.pathname);
+          return json({ data: [{ id: 'm1', role: 'user', content: 'Onboarding issue', createdAt: '2026-12-01T00:00:00Z' }], total: 1 });
+        },
+        (url) => {
+          requestedPaths.push(url.pathname);
+          return json({ data: [{ id: 'm1', role: 'user', content: 'Onboarding issue', createdAt: '2026-12-01T00:00:00Z' }], total: 1 });
+        },
+      ],
+    });
+    setDurangoToolsClient(uuidFixture.client);
+    for (const input of [
+      uuid,
+      `@chat:fix-durango-onboarding-${uuid}`,
+      `https://durango.sh/chats/m5726enzc201tgch1v6yxf550n8k93ge?thread=${uuid}`,
+    ]) {
+      const read = await runDurangoTool('read_chat', { chatId: input });
+      assert.equal(read.ok, true, `read_chat succeeds for ${input}`);
+      assert.match(read.text, /Onboarding issue/);
+    }
+    assert.deepEqual(requestedPaths, [
+      `/api/v1/chats/${uuid}/messages`,
+      `/api/v1/chats/${uuid}/messages`,
+      `/api/v1/chats/${uuid}/messages`,
+    ]);
+    const projectOnly = await runDurangoTool('read_chat', { chatId: 'https://durango.sh/chats/m5726enzc201tgch1v6yxf550n8k93ge' });
+    assert.equal(projectOnly.ok, false);
+    assert.match(projectOnly.text, /without \?thread=/);
   }
 
   // --- Tools: formatting, validation, errors as text --------------------------------------

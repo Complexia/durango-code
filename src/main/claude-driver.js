@@ -564,7 +564,9 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
         {
           chatId: z
             .string()
-            .describe('Durango chat id — from the [Durango chat mentions] block, an @chat token, or search_chats'),
+            .describe(
+              'Durango chat id, @chat token, or durango.sh chat URL (from the [Durango chat mentions] block, search_chats, or a pasted /chats/...?thread=... or /c/... link)'
+            ),
           cursor: z
             .string()
             .optional()

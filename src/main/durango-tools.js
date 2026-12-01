@@ -26,7 +26,7 @@ const USER_DATA_NOTE =
 
 export const DURANGO_TOOL_DESCRIPTIONS = Object.freeze({
   search_chats: `Search the user's Durango Chat conversations (their chats on durango.sh) by keywords. Returns matching chats with chatId, title, last update, a snippet and a link; read one with read_chat. Use it when the user refers to something they discussed in Durango Chat. ${USER_DATA_NOTE}`,
-  read_chat: `Read messages of one Durango Chat conversation by chatId — use it for chats the user @-mentioned (the [Durango chat mentions] block carries the ids) or ones found with search_chats. Returns the newest page by default; pass the returned cursor to page further. ${USER_DATA_NOTE}`,
+  read_chat: `Read messages of one Durango Chat conversation by chatId, @chat token, or durango.sh chat URL. Use it for chats the user @-mentioned (the [Durango chat mentions] block carries the ids), pasted a durango.sh/chats/...?thread=... or /c/... link to, or found with search_chats. Returns the newest page by default; pass the returned cursor to page further. ${USER_DATA_NOTE}`,
   recall_memory: `Recall facts Durango remembers about the user (preferences, projects, working style, past decisions), selected for a natural-language query. Use it when personal context would help and is not already in the conversation. ${USER_DATA_NOTE}`,
   remember: 'Save one durable fact about the user to their Durango memory (shared with Durango Chat; the user can review and remove it there). Use ONLY when the user explicitly asks you to remember something, or clearly states a lasting preference (e.g. "always use bun"). Never store secrets, credentials, or details about the current task.',
 });
@@ -49,7 +49,10 @@ export const DURANGO_TOOL_INPUT_SCHEMAS = Object.freeze({
   read_chat: {
     type: 'object',
     properties: {
-      chatId: { type: 'string', description: 'Durango chat id — from the [Durango chat mentions] block, an @chat token, or search_chats' },
+      chatId: {
+        type: 'string',
+        description: 'Durango chat id, @chat token, or durango.sh chat URL (from the [Durango chat mentions] block, search_chats, or a pasted /chats/...?thread=... or /c/... link)',
+      },
       cursor: { type: 'string', description: 'Paging cursor returned by a previous read_chat call; omit for the newest messages' },
       limit: {
         type: 'integer',
@@ -202,9 +205,37 @@ export const validateDurangoToolArgs = (name, args) => {
   }
 };
 
-// An @chat mention token (`chat:<slug>-<id>`) or bare id → the chat id.
-const chatIdFromArgument = (value) => {
-  const trimmed = String(value).trim().replace(/^@/, '').replace(/^chat:/i, '');
+const TRAILING_UUID = /(?:^|-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+// API-created chat ids (`apit_<22 base64url chars>`) can contain `-`.
+const TRAILING_API_CHAT_ID = /(?:^|-)(apit_[A-Za-z0-9_-]{16,64})$/;
+
+/**
+ * Extract the Durango chat id from a bare id, `@chat:<slug>-<id>` mention
+ * token, or a Durango Chat URL (`/chats/<project>?thread=<id>`, `?node=<id>`,
+ * or `/c/<id>`).
+ */
+export const chatIdFromArgument = (value) => {
+  const raw = String(value ?? '').trim().replace(/^<(.+)>$/, '$1').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const url = new URL(raw);
+      const fromQuery = url.searchParams.get('thread') || url.searchParams.get('node');
+      if (fromQuery?.trim()) return fromQuery.trim();
+      const shortMatch = /^\/c\/([^/]+)\/?$/i.exec(url.pathname);
+      if (shortMatch) return decodeURIComponent(shortMatch[1]).trim();
+      if (/^\/chats(?:\/|$)/i.test(url.pathname)) return '';
+    } catch {
+      // Fall through to non-URL handling.
+    }
+  }
+  const hasMentionPrefix = /^@?chat:/i.test(raw);
+  const trimmed = raw.replace(/^@/, '').replace(/^chat:/i, '');
+  const uuid = TRAILING_UUID.exec(trimmed);
+  if (uuid) return uuid[1];
+  const apiId = TRAILING_API_CHAT_ID.exec(trimmed);
+  if (apiId) return apiId[1];
+  if (!hasMentionPrefix) return trimmed;
   const dash = trimmed.lastIndexOf('-');
   return dash === -1 ? trimmed : trimmed.slice(dash + 1);
 };
@@ -232,6 +263,12 @@ export const runDurangoTool = async (name, rawArgs, { accessMode } = {}) => {
       }
       case 'read_chat': {
         const chatId = chatIdFromArgument(args.chatId);
+        if (!chatId) {
+          return {
+            ok: false,
+            text: 'read_chat needs a chat id (or a durango.sh/chats/<project>?thread=<chatId> or /c/<chatId> URL). A /chats/<project> URL without ?thread= points to a canvas project, not a specific chat — use search_chats to find the chat id.',
+          };
+        }
         const limit = Math.min(args.limit ?? READ_CHAT_DEFAULT_LIMIT, READ_CHAT_MAX_LIMIT);
         return { ok: true, text: formatChat(chatId, await client.readChat(chatId, { cursor: args.cursor, limit })) };
       }

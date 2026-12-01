@@ -47,12 +47,15 @@ export const chatMentionToken = (chat: DurangoChatRef) => {
 export const chatReferencePattern = /(?<![A-Za-z0-9._/-])@chat:([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)/g;
 
 const TRAILING_UUID = /(?:^|-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+// API-created chat ids (`apit_<22 base64url chars>`) can contain `-`.
+const TRAILING_API_CHAT_ID = /(?:^|-)(apit_[A-Za-z0-9_-]{16,64})$/;
 
 /**
  * Chat id for a reference. Durango chat ids are canvas node ids: UUIDs
- * (crypto.randomUUID) or, for old chats, dash-free base36 strings. A known
- * chat whose id the ref ends with wins; otherwise a trailing UUID is the id;
- * otherwise the segment after the last `-`.
+ * (crypto.randomUUID), API-created ids (`apit_<22 base64url chars>`), or, for
+ * old chats, dash-free base36 strings. A known chat whose id the ref ends with
+ * wins; otherwise a trailing UUID or API id is the id; otherwise the segment
+ * after the last `-`.
  */
 export const chatIdFromReference = (reference: string, knownChats: DurangoChatRef[] = []) => {
   const ref = reference.trim();
@@ -63,6 +66,8 @@ export const chatIdFromReference = (reference: string, knownChats: DurangoChatRe
   if (known) return known.id;
   const uuid = TRAILING_UUID.exec(ref);
   if (uuid) return uuid[1];
+  const apiId = TRAILING_API_CHAT_ID.exec(ref);
+  if (apiId) return apiId[1];
   const dash = ref.lastIndexOf('-');
   const id = dash === -1 ? ref : ref.slice(dash + 1);
   return id || null;

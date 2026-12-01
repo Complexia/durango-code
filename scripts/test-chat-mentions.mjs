@@ -40,6 +40,9 @@ assert.equal(chatIdFromReference(billing.id), billing.id, 'a bare id resolves to
   const uuid = '3f2a9c1e-7b4d-4e8a-9c2f-0d1e2f3a4b5c';
   assert.equal(chatIdFromReference(`futuremail-bug-${uuid}`), uuid, 'an unknown UUID chat id survives slug parsing');
   assert.equal(chatIdFromReference(uuid), uuid, 'a bare UUID resolves to itself');
+  const apiChatId = 'apit_abc-def123_456-7890123';
+  assert.equal(chatIdFromReference(`api-chat-${apiChatId}`), apiChatId, 'an API chat id with dashes survives slug parsing');
+  assert.equal(chatIdFromReference(apiChatId), apiChatId, 'a bare API chat id resolves to itself');
 }
 // A retitled chat (different slug) still resolves by id.
 assert.equal(chatIdFromReference(`old-title-${billing.id}`), billing.id);
