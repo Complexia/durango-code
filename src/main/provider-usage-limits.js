@@ -1,9 +1,10 @@
-// Plan limits read live from the providers' own quota endpoints, with the
-// sign-in their CLI already stored (Settings → Usage). Claude Code, Codex and
-// Grok Build are queried directly; Claude and Codex also keep local fallbacks
-// from SDK rate_limit_event messages (usage-limits.js) and Codex session logs
-// (usage-stats.js). Nothing is refreshed or written: an expired token reads as
-// "run a turn to renew it".
+// Plan limits read live from the providers' own quota endpoints or CLIs, with
+// the sign-in their CLI already stored (Settings → Usage). Claude Code and
+// Codex query their endpoints directly (keeping local fallbacks from SDK
+// rate_limit_event messages in usage-limits.js and Codex session logs in
+// usage-stats.js). Grok Build queries `grok usage --json` (which handles both
+// unified Cursor logins and automatic token refresh) and falls back to x.ai's
+// billing endpoint on older/shell-route installs.
 //
 // Antigravity is deliberately absent. Google exposes no quota API to other
 // apps (agy's ACP server has no usage method), its only quota endpoints are
@@ -16,16 +17,29 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveCommandPath } from './shell-env.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const GROK_CLI_TIMEOUT_MS = 20_000;
 const CACHE_MS = 60_000;
 
-const execText = (command, args) =>
+const execCommand = (command, args, timeoutMs = 8000) =>
   new Promise((resolve) => {
-    execFile(command, args, { timeout: 8000, maxBuffer: 1 << 20 }, (error, stdout) =>
-      resolve(error ? null : String(stdout || '').trim())
+    execFile(command, args, { timeout: timeoutMs, maxBuffer: 1 << 20 }, (error, stdout, stderr) =>
+      resolve({
+        ok: !error,
+        stdout: String(stdout || '').trim(),
+        stderr: String(stderr || '').trim(),
+        error: error || null,
+        timedOut: Boolean(error && (error.killed || error.code === 'ETIMEDOUT')),
+      })
     );
   });
+
+const execText = async (command, args, timeoutMs = 8000) => {
+  const result = await execCommand(command, args, timeoutMs);
+  return result.ok ? result.stdout : null;
+};
 
 const fetchJson = async (url, init) => {
   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
@@ -235,6 +249,86 @@ export const readClaudeLimits = async () => {
 // --- Grok --------------------------------------------------------------------
 
 const GROK_AUTH_KEYS = ['https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828', 'https://accounts.x.ai/sign-in'];
+const GROK_CURSOR_AUTH_KEY = 'cursor::session';
+const GROK_EXPIRED_DETAIL = "Grok's sign-in has expired. Re-authenticate Grok in Settings → Providers, then refresh.";
+
+const formatUsdCents = (cents) =>
+  typeof cents === 'number' && Number.isFinite(cents)
+    ? (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : null;
+
+const grokExtraFromPayAsYouGo = (payAsYouGo) => {
+  if (!payAsYouGo || typeof payAsYouGo !== 'object') return null;
+  const mode = String(payAsYouGo.mode || '').trim();
+  const used = formatUsdCents(payAsYouGo.usedCents);
+  const limit = formatUsdCents(payAsYouGo.limitCents);
+  if (mode === 'limited') {
+    if (used && limit) return `Pay-as-you-go: ${used} of ${limit}`;
+    if (used) return `Pay-as-you-go: ${used} used`;
+    return 'Pay-as-you-go enabled';
+  }
+  if (mode === 'unlimited') {
+    if (used && payAsYouGo.usedCents > 0) return `Pay-as-you-go: ${used} used (unlimited)`;
+    return 'Pay-as-you-go: unlimited';
+  }
+  if (mode === 'noPersonalLimit') {
+    if (used && payAsYouGo.usedCents > 0) return `Pay-as-you-go: ${used} used`;
+    return 'Pay-as-you-go enabled';
+  }
+  return null;
+};
+
+/** `grok usage --json` → normalized live limits report (supports unified Cursor & x.ai accounts). */
+export const grokLimitsFromCliUsage = (body) => {
+  if (!body || typeof body !== 'object') return null;
+  const status = String(body.status || '').trim();
+  if (status === 'managedByTeam') {
+    return { status: 'unavailable', detail: 'Grok usage limits are managed by your team.' };
+  }
+  if (status === 'apiKey' || status === 'modelEndpoint') {
+    return { status: 'unavailable', detail: 'Grok uses an API key or custom model endpoint here, which has no plan limits.' };
+  }
+  if (status === 'noBillingData') {
+    return { status: 'unavailable', detail: 'Grok reported no billing data for this account.' };
+  }
+  if (status !== 'ok') return null;
+
+  const plan = typeof body.plan === 'string' && body.plan.trim() ? body.plan.trim() : null;
+  const extra = grokExtraFromPayAsYouGo(body.payAsYouGo);
+  const period = String(body.period || '').trim().toLowerCase();
+  const label = period === 'weekly' ? 'Weekly' : period === 'monthly' ? 'Monthly' : 'Subscription';
+  const windowMinutes = period === 'weekly' ? 10080 : null;
+  const resetsAt =
+    isoTime(body.resetsAt) ??
+    (typeof body.resetsAtMs === 'number' && Number.isFinite(body.resetsAtMs) ? body.resetsAtMs : null);
+  const used =
+    typeof body.usedPercent === 'number' && Number.isFinite(body.usedPercent)
+      ? clampPercent(body.usedPercent)
+      : null;
+  const partialFailure =
+    typeof body.partialFailure === 'string' && body.partialFailure.trim() ? body.partialFailure.trim() : null;
+  if (used === null && partialFailure) {
+    return { status: 'error', detail: partialFailure, ...(plan ? { plan } : {}) };
+  }
+  const windows =
+    used === null
+      ? []
+      : [
+          {
+            id: 'subscription',
+            label,
+            usedPercent: used,
+            resetsAt,
+            windowMinutes,
+          },
+        ];
+  return {
+    status: 'ok',
+    windows,
+    ...(plan ? { plan } : {}),
+    ...(extra ? { extra } : {}),
+  };
+};
 
 /** The billing response's one window: the current credit period. */
 export const grokWindowsFromBilling = (body) => {
@@ -263,23 +357,118 @@ export const grokWindowsFromBilling = (body) => {
   ];
 };
 
-export const readGrokLimits = async () => {
-  if (process.env.XAI_API_KEY) return { status: 'unavailable', detail: 'Grok uses an API key here (XAI_API_KEY), which has no plan limits.' };
-  const home = process.env.GROK_HOME || path.join(os.homedir(), '.grok');
-  let auth = null;
+const isUsableGrokSessionEntry = (value) =>
+  Boolean(value && typeof value === 'object' && value.auth_mode !== 'api_key' && typeof value.key === 'string' && value.key);
+
+const readGrokAuth = async (home, env) => {
   try {
-    auth = JSON.parse(process.env.GROK_AUTH || (await fs.readFile(path.join(home, 'auth.json'), 'utf8')));
+    const raw = env.GROK_AUTH || (await fs.readFile(path.join(home, 'auth.json'), 'utf8'));
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
+    return null;
+  }
+};
+
+const findLegacyGrokEntry = (auth) =>
+  GROK_AUTH_KEYS.map((key) => auth?.[key]).find((value) => isUsableGrokSessionEntry(value)) ?? null;
+
+const cleanGrokCliError = (text) =>
+  String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean)
+    ?.replace(/^Error:\s*/i, '') ?? '';
+
+export const readGrokLimits = async ({
+  env = process.env,
+  home = env.GROK_HOME || path.join(os.homedir(), '.grok'),
+  resolveGrokBin = () => resolveCommandPath('grok'),
+  runCli = execCommand,
+  fetchBilling = fetchJson,
+} = {}) => {
+  const auth = await readGrokAuth(home, env);
+  const legacyEntry = findLegacyGrokEntry(auth);
+  const hasCursorSession = isUsableGrokSessionEntry(auth?.[GROK_CURSOR_AUTH_KEY]);
+  const hasAnySession = Boolean(
+    hasCursorSession ||
+      legacyEntry ||
+      (auth && Object.values(auth).some((value) => isUsableGrokSessionEntry(value)))
+  );
+
+  if (!hasAnySession && !env.GROK_AUTH_PROVIDER_COMMAND) {
+    if (env.XAI_API_KEY) {
+      return { status: 'unavailable', detail: 'Grok uses an API key here (XAI_API_KEY), which has no plan limits.' };
+    }
     return { status: 'signed-out', detail: 'Sign in to Grok Build to see its limits.' };
   }
-  const entry = GROK_AUTH_KEYS.map((key) => auth?.[key]).find((value) => value && value.auth_mode !== 'api_key' && typeof value.key === 'string');
-  if (!entry) return { status: 'signed-out', detail: 'Sign in to Grok Build with your grok.com account to see its limits.' };
-  try {
-    const response = await fetchJson('https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
-      headers: { Authorization: `Bearer ${entry.key}` },
+
+  // Prefer `grok usage --json` so unified Cursor logins (stored under
+  // `cursor::session`) and automatic token refreshes are handled by Grok Build
+  // itself instead of hitting the legacy x.ai billing proxy with a stale token.
+  const grokBin = await resolveGrokBin();
+  if (grokBin) {
+    const cli = await runCli(grokBin, ['usage', '--json'], GROK_CLI_TIMEOUT_MS);
+    if (cli?.stdout) {
+      try {
+        const report = grokLimitsFromCliUsage(JSON.parse(cli.stdout));
+        if (report) return report;
+      } catch {}
+    }
+    const output = [cli?.stderr, cli?.stdout].filter(Boolean).join('\n').trim();
+    const unsupportedCli =
+      /can't show your plan's usage here yet|can't report usage yet|unrecognized subcommand|unexpected argument|unknown option|found argument ['"]--json['"]/i.test(
+        output
+      );
+    const authExpired = /not signed in|unauthenticated|login required|sign in required|expired/i.test(output);
+
+    if (authExpired && (hasCursorSession || !legacyEntry)) {
+      return hasAnySession
+        ? { status: 'expired', detail: GROK_EXPIRED_DETAIL }
+        : { status: 'signed-out', detail: 'Sign in to Grok Build to see its limits.' };
+    }
+    if (!unsupportedCli && (hasCursorSession || !legacyEntry)) {
+      if (cli?.timedOut) {
+        return { status: 'error', detail: 'Timed out reading Grok Build limits. Try refreshing again.' };
+      }
+      return {
+        status: 'error',
+        detail: cleanGrokCliError(output) || cli?.error?.message || 'Failed to read Grok Build limits.',
+      };
+    }
+    if (unsupportedCli && !legacyEntry) {
+      return {
+        status: 'unavailable',
+        detail: cleanGrokCliError(output) || 'Update Grok Build to read plan limits for this account.',
+      };
+    }
+  }
+
+  if (!legacyEntry) {
+    if (hasCursorSession) {
+      return { status: 'unavailable', detail: 'Install or update Grok Build to read plan limits for this account.' };
+    }
+    return { status: 'signed-out', detail: 'Sign in to Grok Build with your grok.com account to see its limits.' };
+  }
+
+  const fetchLegacyBilling = (key) =>
+    fetchBilling('https://cli-chat-proxy.grok.com/v1/billing?format=credits', {
+      headers: { Authorization: `Bearer ${key}` },
     });
+
+  try {
+    let response = await fetchLegacyBilling(legacyEntry.key);
+    // On the legacy x.ai shell route, let the CLI refresh an expired OIDC
+    // access token via its stored refresh_token without requiring a full turn.
+    if (response.status === 401 && grokBin && !env.GROK_AUTH && typeof legacyEntry.refresh_token === 'string' && legacyEntry.refresh_token) {
+      await runCli(grokBin, ['whoami'], REQUEST_TIMEOUT_MS);
+      const refreshedEntry = findLegacyGrokEntry(await readGrokAuth(home, env));
+      if (refreshedEntry && refreshedEntry.key !== legacyEntry.key) {
+        response = await fetchLegacyBilling(refreshedEntry.key);
+      }
+    }
     if (response.status === 401) {
-      return { status: 'expired', detail: "Grok's sign-in has expired. Run a Grok turn to renew it, then refresh." };
+      return { status: 'expired', detail: GROK_EXPIRED_DETAIL };
     }
     if (!response.ok) {
       const message = typeof response.body?.error === 'string' ? response.body.error : response.body?.error?.message;

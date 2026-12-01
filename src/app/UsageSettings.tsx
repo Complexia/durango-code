@@ -745,8 +745,9 @@ const PlanLimitsSection = ({
             <div className="usage-card-title">
               <GrokBrandIcon size={15} />
               <span>Grok Build</span>
+              {live?.grok?.plan && <span className="usage-pill">{live.grok.plan}</span>}
               <InfoTip align="end">
-                Read live from grok.com with Grok Build&apos;s own sign-in: the share of this period&apos;s subscription credits used.
+                Read live with Grok Build&apos;s own sign-in: the share of this period&apos;s subscription credits used.
               </InfoTip>
               <span className="usage-card-meta">
                 {liveLoading.grok
@@ -849,6 +850,14 @@ const UsageSettings = React.memo(function UsageSettings({
 
   React.useEffect(() => {
     void loadLive(false);
+    const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
+      if (LIVE_LIMIT_PROVIDERS.includes(event.providerId)) {
+        void loadLive(true, [event.providerId]);
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
   }, [loadLive]);
 
   React.useEffect(() => {

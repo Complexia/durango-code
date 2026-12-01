@@ -7,7 +7,12 @@ import path from 'node:path';
 import { buildUsageReport, createUsageStore, latestCodexLimits } from '../src/main/usage-stats.js';
 import { priceUsage, pricesForModel } from '../src/main/usage-pricing.js';
 import { claudeRateLimits, configureUsageLimits, recordClaudeRateLimit } from '../src/main/usage-limits.js';
-import { claudeWindowsFromOAuthUsage, codexLimitsFromWhamUsage } from '../src/main/provider-usage-limits.js';
+import {
+  claudeWindowsFromOAuthUsage,
+  codexLimitsFromWhamUsage,
+  grokLimitsFromCliUsage,
+  readGrokLimits,
+} from '../src/main/provider-usage-limits.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'usage-stats-'));
 const roots = {
@@ -433,6 +438,184 @@ assert.deepEqual(codexWham.value.primary, { used_percent: 12, window_minutes: 30
 assert.deepEqual(codexWham.value.secondary, { used_percent: 3, window_minutes: 10080, resets_at: 1795649183 });
 assert.equal(codexWham.value.additional[0].label, 'Code review');
 assert.equal(codexWham.value.credits.balance, '75000.00');
+
+// Grok CLI usage parsing (`grok usage --json`) and fallback behavior.
+const grokCliOk = grokLimitsFromCliUsage({
+  status: 'ok',
+  plan: 'Ultra',
+  period: 'weekly',
+  usedPercent: 0.91,
+  resetsAt: '2026-12-06T06:57:08Z',
+  payAsYouGo: { mode: 'unlimited', usedCents: 0 },
+  partialFailure: null,
+});
+assert.equal(grokCliOk.status, 'ok');
+assert.equal(grokCliOk.plan, 'Ultra');
+assert.equal(grokCliOk.extra, 'Pay-as-you-go: unlimited');
+assert.deepEqual(grokCliOk.windows, [
+  {
+    id: 'subscription',
+    label: 'Weekly',
+    usedPercent: 0.91,
+    resetsAt: Date.parse('2026-12-06T06:57:08Z'),
+    windowMinutes: 10080,
+  },
+]);
+assert.equal(
+  grokLimitsFromCliUsage({
+    status: 'ok',
+    plan: 'Super',
+    period: 'monthly',
+    usedPercent: 42,
+    payAsYouGo: { mode: 'limited', usedCents: 1250, limitCents: 5000 },
+  }).extra,
+  'Pay-as-you-go: $12.50 of $50.00'
+);
+assert.equal(grokLimitsFromCliUsage({ status: 'managedByTeam' }).status, 'unavailable');
+assert.equal(grokLimitsFromCliUsage({ status: 'modelEndpoint' }).status, 'unavailable');
+assert.equal(grokLimitsFromCliUsage({ status: 'apiKey' }).status, 'unavailable');
+assert.equal(grokLimitsFromCliUsage({ status: 'noBillingData' }).status, 'unavailable');
+
+// 1. Unified Cursor login alongside a stale expired x.ai entry uses `grok usage --json`.
+const grokHomeCursor = path.join(root, 'grok-home-cursor');
+await fs.mkdir(grokHomeCursor, { recursive: true });
+await fs.writeFile(
+  path.join(grokHomeCursor, 'auth.json'),
+  JSON.stringify({
+    'cursor::session': { key: 'cursor-jwt', auth_mode: 'oidc', oidc_issuer: 'https://cursor.com' },
+    'https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828': {
+      key: 'expired-xai-jwt',
+      auth_mode: 'oidc',
+      expires_at: '2026-11-30T19:23:32Z',
+    },
+  })
+);
+let billingFetched = false;
+const cursorLimits = await readGrokLimits({
+  env: {},
+  home: grokHomeCursor,
+  resolveGrokBin: async () => '/usr/local/bin/grok',
+  runCli: async (_bin, args) => {
+    assert.deepEqual(args, ['usage', '--json']);
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        status: 'ok',
+        plan: 'Ultra',
+        period: 'weekly',
+        usedPercent: 12.5,
+        resetsAt: '2026-12-06T06:57:08Z',
+        payAsYouGo: { mode: 'unlimited', usedCents: 0 },
+      }),
+      stderr: '',
+    };
+  },
+  fetchBilling: async () => {
+    billingFetched = true;
+    return { status: 401, ok: false, body: null };
+  },
+});
+assert.equal(billingFetched, false, 'cursor session must not hit legacy x.ai billing proxy');
+assert.equal(cursorLimits.status, 'ok');
+assert.equal(cursorLimits.plan, 'Ultra');
+assert.equal(cursorLimits.windows[0].usedPercent, 12.5);
+
+// 2. Shell-route fallback refreshes an expired x.ai token via `grok whoami` before retrying billing.
+const grokHomeLegacy = path.join(root, 'grok-home-legacy');
+await fs.mkdir(grokHomeLegacy, { recursive: true });
+const legacyKey = 'https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828';
+await fs.writeFile(
+  path.join(grokHomeLegacy, 'auth.json'),
+  JSON.stringify({ [legacyKey]: { key: 'stale-token', refresh_token: 'rt-1', auth_mode: 'oidc' } })
+);
+const cliCalls = [];
+const billingAuthHeaders = [];
+const refreshedLimits = await readGrokLimits({
+  env: {},
+  home: grokHomeLegacy,
+  resolveGrokBin: async () => '/usr/local/bin/grok',
+  runCli: async (_bin, args) => {
+    cliCalls.push(args);
+    if (args[0] === 'usage') {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: "Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead.",
+      };
+    }
+    if (args[0] === 'whoami') {
+      await fs.writeFile(
+        path.join(grokHomeLegacy, 'auth.json'),
+        JSON.stringify({ [legacyKey]: { key: 'fresh-token', refresh_token: 'rt-2', auth_mode: 'oidc' } })
+      );
+      return { ok: true, stdout: '✓ Logged in', stderr: '' };
+    }
+    return { ok: false, stdout: '', stderr: '' };
+  },
+  fetchBilling: async (_url, init) => {
+    billingAuthHeaders.push(init.headers.Authorization);
+    if (init.headers.Authorization === 'Bearer stale-token') {
+      return { status: 401, ok: false, body: { error: 'expired' } };
+    }
+    return {
+      status: 200,
+      ok: true,
+      body: {
+        config: {
+          creditUsagePercent: 25,
+          currentPeriod: {
+            type: 'USAGE_PERIOD_TYPE_WEEKLY',
+            start: '2026-11-30T00:00:00Z',
+            end: '2026-12-07T00:00:00Z',
+          },
+        },
+      },
+    };
+  },
+});
+assert.deepEqual(cliCalls, [['usage', '--json'], ['whoami']]);
+assert.deepEqual(billingAuthHeaders, ['Bearer stale-token', 'Bearer fresh-token']);
+assert.equal(refreshedLimits.status, 'ok');
+assert.equal(refreshedLimits.windows[0].usedPercent, 25);
+
+// 3. Expired Cursor session points users to Settings → Providers instead of running a turn.
+const expiredCursor = await readGrokLimits({
+  env: {},
+  home: grokHomeCursor,
+  resolveGrokBin: async () => '/usr/local/bin/grok',
+  runCli: async () => ({
+    ok: false,
+    stdout: '',
+    stderr: 'Error: Not signed in. Run `grok login` to authenticate.',
+  }),
+  fetchBilling: async () => {
+    throw new Error('should not call legacy billing for cursor session');
+  },
+});
+assert.equal(expiredCursor.status, 'expired');
+assert.match(expiredCursor.detail, /Settings → Providers/);
+
+// 4. Signed-out and API-key-only states return immediately without spawning `grok`.
+let spawnedWhenSignedOut = false;
+const signedOut = await readGrokLimits({
+  env: {},
+  home: path.join(root, 'grok-home-missing'),
+  resolveGrokBin: async () => {
+    spawnedWhenSignedOut = true;
+    return '/usr/local/bin/grok';
+  },
+});
+assert.equal(signedOut.status, 'signed-out');
+assert.equal(spawnedWhenSignedOut, false);
+
+const apiKeyOnly = await readGrokLimits({
+  env: { XAI_API_KEY: 'xai-test' },
+  home: path.join(root, 'grok-home-missing'),
+  resolveGrokBin: async () => {
+    throw new Error('should not spawn grok when only XAI_API_KEY is set');
+  },
+});
+assert.equal(apiKeyOnly.status, 'unavailable');
 
 await fs.rm(root, { recursive: true, force: true });
 console.log('usage stats: ok');

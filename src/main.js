@@ -3032,6 +3032,7 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
         void antigravitySessionManager.disposeAll();
       }
       invalidateAgentModelsCache();
+      clearProviderUsageLimitsCache([providerId]);
       if (!sender.isDestroyed()) {
         sender.send('providers:authenticated', { providerId });
       }
@@ -3075,6 +3076,9 @@ ipcMain.handle('providers:cancelAuth', (event, input) => {
 
 ipcMain.handle('providers:logout', async (_event, providerId) => {
   const result = await logoutProviderTool(providerId);
+  if (result.ok) {
+    clearProviderUsageLimitsCache([providerId]);
+  }
   if (result.ok && providerId === 'antigravity') {
     clearCachedAntigravityAcpInfo({ keepAuthCapabilities: true });
     clearDiscoveredProviderModels('antigravity');
