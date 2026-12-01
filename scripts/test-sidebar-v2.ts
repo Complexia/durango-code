@@ -21,6 +21,8 @@ const {
   formatWorkedDuration,
   mergeAttentionSince,
   pendingUserActions,
+  sidebarDateGroup,
+  sidebarThreadDateGroup,
   sidebarV2ThreadLists,
   subagentQuestionSources,
   threadSidebarTone,
@@ -437,6 +439,45 @@ assert.equal(
   const clamped = adjustSplitRatios([0.5, 0.5], 0, 0.9, 0.18);
   assert.ok(Math.abs(clamped[0] - 0.82) < 1e-9);
   assert.ok(Math.abs(clamped[1] - 0.18) < 1e-9);
+}
+
+// Sidebar date range separators: local calendar days, monotonic with Recent & Settled sort order.
+{
+  const refNow = new Date(2026, 9, 30, 9, 0).getTime();
+  const localMs = (day: number, hour = 12) => new Date(2026, 9, day, hour).getTime();
+  const localIso = (day: number, hour = 12) => new Date(localMs(day, hour)).toISOString();
+
+  assert.equal(sidebarDateGroup(localMs(30, 0), refNow), 'Today');
+  assert.equal(sidebarDateGroup(localMs(31, 12), refNow), 'Today', 'clock-skewed future times bucket as Today');
+  assert.equal(sidebarDateGroup(localMs(29, 23), refNow), 'Yesterday');
+  assert.equal(sidebarDateGroup(localMs(28, 12), refNow), 'Past 7 days');
+  assert.equal(sidebarDateGroup(localMs(24, 0), refNow), 'Past 7 days');
+  assert.equal(sidebarDateGroup(localMs(23, 23), refNow), 'Earlier');
+  assert.equal(sidebarDateGroup(Number.NaN, refNow), 'Earlier');
+
+  const todayThread = make('dg-today', { createdAt: localIso(30, 8), messages: [] });
+  const yesterdayThread = make('dg-yesterday', { createdAt: localIso(29, 15), messages: [] });
+  const weekThread = make('dg-week', { createdAt: localIso(25, 10), messages: [] });
+  const earlierThread = make('dg-earlier', { createdAt: localIso(10, 10), messages: [] });
+  const settledYesterday = make('dg-settled', {
+    createdAt: localIso(10, 10),
+    settledAt: localIso(29, 18),
+    messages: [],
+  });
+
+  assert.equal(sidebarThreadDateGroup('recent', todayThread, undefined, refNow), 'Today');
+  assert.equal(sidebarThreadDateGroup('recent', yesterdayThread, undefined, refNow), 'Yesterday');
+  assert.equal(sidebarThreadDateGroup('recent', weekThread, undefined, refNow), 'Past 7 days');
+  assert.equal(sidebarThreadDateGroup('recent', earlierThread, undefined, refNow), 'Earlier');
+  assert.equal(
+    sidebarThreadDateGroup('recent', earlierThread, localMs(30, 8), refNow),
+    'Today',
+    'attention timestamp matches recent sort order so headers stay monotonic'
+  );
+  assert.equal(sidebarThreadDateGroup('settled', settledYesterday, undefined, refNow), 'Yesterday');
+  assert.equal(sidebarThreadDateGroup('pinned', todayThread, undefined, refNow), null);
+  assert.equal(sidebarThreadDateGroup('working', todayThread, undefined, refNow), null);
+  assert.equal(sidebarThreadDateGroup('snoozed', todayThread, undefined, refNow), null);
 }
 
 console.log('sidebar v2 tests passed');

@@ -6,6 +6,42 @@ import { getThreadActivityTime } from './time';
 
 export type SidebarV2View = 'pinned' | 'working' | 'recent' | 'snoozed' | 'settled';
 export type SidebarV2ViewsSettings = Record<SidebarV2View, boolean>;
+export type SidebarDateGroup = 'Today' | 'Yesterday' | 'Past 7 days' | 'Earlier';
+
+/**
+ * The sidebar's recency bucket for a thread, by local calendar day.
+ */
+export const sidebarDateGroup = (timestampMs: number, now = Date.now()): SidebarDateGroup => {
+  if (!Number.isFinite(timestampMs)) return 'Earlier';
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const day = new Date(timestampMs);
+  day.setHours(0, 0, 0, 0);
+  const age = Math.round((today.getTime() - day.getTime()) / 86_400_000);
+  if (age <= 0) return 'Today';
+  if (age === 1) return 'Yesterday';
+  if (age < 7) return 'Past 7 days';
+  return 'Earlier';
+};
+
+/**
+ * Date range separator label for a thread inside a sidebar view, or null for
+ * views that are not grouped by date (Pinned, Working, Snoozed). Uses each
+ * view's sort timestamp so headers stay monotonic down the list.
+ */
+export const sidebarThreadDateGroup = (
+  view: SidebarV2View,
+  thread: Thread,
+  attentionSince?: number,
+  now = Date.now()
+): SidebarDateGroup | null => {
+  if (view === 'recent') return sidebarDateGroup(sidebarV2RecentRank(thread, attentionSince), now);
+  if (view === 'settled') {
+    const settledMs = thread.settledAt ? Date.parse(thread.settledAt) : NaN;
+    return sidebarDateGroup(Number.isFinite(settledMs) ? settledMs : getThreadActivityTime(thread).getTime(), now);
+  }
+  return null;
+};
 
 /**
  * How a sidebar v2 row is tinted: yellow while the thread needs the user (a

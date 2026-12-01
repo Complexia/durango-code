@@ -36,8 +36,10 @@ import {
   countSidebarThreadsStatus,
   filterSidebarThreads,
   formatWorkedDuration,
+  sidebarThreadDateGroup,
   threadSidebarTone,
   threadWorkedMs,
+  type SidebarDateGroup,
   type SidebarV2Lists,
   type SidebarV2View,
   type SidebarV2ViewsSettings,
@@ -1034,6 +1036,37 @@ const ThreadStatusLabel: React.FC<{ thread: Thread; tone: ReturnType<typeof thre
   return null;
 };
 
+const localDayKey = (now: number) => {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+};
+
+// Re-bucket sidebar date separators when the local calendar day rolls over
+// (either across midnight while open or when waking from sleep).
+const useLocalDayNow = () => {
+  const [dayNow, setDayNow] = useState(() => Date.now());
+  useEffect(() => {
+    const sync = () => {
+      const current = Date.now();
+      setDayNow((prev) => (localDayKey(prev) === localDayKey(current) ? prev : current));
+    };
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1).getTime();
+    const timer = window.setTimeout(sync, Math.max(1000, nextMidnight - now.getTime()));
+    const onVisibility = () => {
+      if (!document.hidden) sync();
+    };
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [dayNow]);
+  return dayNow;
+};
+
 export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
   const { selectThread, openThreadInSplit, setActiveTab } = model.actions;
   const {
@@ -1060,6 +1093,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     storageKey: AGENTS_SIDEBAR_STORAGE_KEY,
     label: 'Agents sidebar',
   });
+  const dayNow = useLocalDayNow();
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [projectFilterId, setProjectFilterId] = useState<string | null>(null);
@@ -1256,6 +1290,8 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
           const threads = filteredThreadsByView[view];
           const limit = limits[view];
           const showHeader = shownViews.length > 1 || view !== 'recent';
+          const visibleThreads = threads.slice(0, limit);
+          let previousDateGroup: SidebarDateGroup | null = null;
           return (
             <section key={view} className="mb-2" aria-label={VIEW_LABELS[view]}>
               {showHeader && (
@@ -1270,21 +1306,39 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
                 </div>
               ) : (
                 <div className="flex flex-col gap-px">
-                  {threads.slice(0, limit).map((thread) => (
-                    <ThreadRow
-                      key={thread.id}
-                      thread={thread}
-                      view={view}
-                      project={projectsById.get(thread.projectId)}
-                      selected={selectedThreadId === thread.id}
-                      inSplit={paneThreadIds.length > 1 && paneThreadIds.includes(thread.id)}
-                      needsAttention={attentionThreadIds.has(thread.id)}
-                      renaming={renamingId === thread.id}
-                      actions={actions}
-                      onStartRename={setRenamingId}
-                      onEndRename={endRename}
-                    />
-                  ))}
+                  {visibleThreads.map((thread, index) => {
+                    const dateGroup = sidebarThreadDateGroup(view, thread, attentionThreadIds.get(thread.id), dayNow);
+                    const showDateHeader = dateGroup !== null && dateGroup !== previousDateGroup;
+                    previousDateGroup = dateGroup;
+                    return (
+                      <React.Fragment key={thread.id}>
+                        {showDateHeader && (
+                          <div
+                            role="separator"
+                            aria-label={dateGroup}
+                            className={`flex select-none items-center gap-2 px-4 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-neutral-500 ${
+                              index === 0 ? (showHeader ? 'pt-1' : 'pt-1.5') : 'pt-3'
+                            }`}
+                          >
+                            <span className="shrink-0">{dateGroup}</span>
+                            <span className="h-px flex-1 bg-[var(--border-subtle)]" aria-hidden />
+                          </div>
+                        )}
+                        <ThreadRow
+                          thread={thread}
+                          view={view}
+                          project={projectsById.get(thread.projectId)}
+                          selected={selectedThreadId === thread.id}
+                          inSplit={paneThreadIds.length > 1 && paneThreadIds.includes(thread.id)}
+                          needsAttention={attentionThreadIds.has(thread.id)}
+                          renaming={renamingId === thread.id}
+                          actions={actions}
+                          onStartRename={setRenamingId}
+                          onEndRename={endRename}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
                 </div>
               )}
               {threads.length > limit && (
