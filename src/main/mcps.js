@@ -1,7 +1,7 @@
 import { app } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
+import { execFileAsync, guardShellCommandForMise, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
 
 const settingsFileName = 'mcp-settings.json';
 const reservedServerNames = new Set(['orion']);
@@ -140,7 +140,8 @@ export const readConfiguredMcps = async (options = {}) => {
           maxBuffer: 8 * 1024 * 1024,
         });
       }
-      return execFileAsync(options.shell || loginShell, ['-lc', script], {
+      const shell = options.shell || loginShell;
+      return execFileAsync(shell, ['-lc', guardShellCommandForMise(script, { shell })], {
         env,
         cwd: shellCwd,
         timeout: 15000,

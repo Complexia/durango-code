@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readConfiguredMcps, readMcpOverrides } from './mcps.js';
 import { addOrionMcpForOperation, nicknamePattern, readOrionMcpRegistryForMatching, reservedNicknames, withMcpBearerToken, withOrionMcpConnection } from './orion-mcps.js';
-import { execFileAsync, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
+import { execFileAsync, guardShellCommandForMise, loginShell, shellQuote, shellPathSyncPromise, spawnSpecForArgv } from './shell-env.js';
 import { withClaudeEnv } from './claude-env.js';
 import { parseExtraArgs } from './models.js';
 
@@ -645,7 +645,9 @@ export const assertOpenCodeMcpNamesAvailable = async (servers, options = {}) => 
     } else {
       const command = openCodeArgv.map(shellQuote).join(' ');
       const shellCommand = directory ? `cd -- ${shellQuote(directory)} && ${command}` : command;
-      ({ stdout } = await (options.run || execFileAsync)(options.shell || loginShell, ['-lc', shellCommand], {
+      const shell = options.shell || loginShell;
+      const commandToRun = options.run ? shellCommand : guardShellCommandForMise(shellCommand, { shell });
+      ({ stdout } = await (options.run || execFileAsync)(shell, ['-lc', commandToRun], {
         cwd: options.cwd,
         env: openCodeEnv,
         timeout: 15_000,

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { killAgentChild } from './run-registry.js';
-import { spawnInShell } from './shell-env.js';
+import { spawnInShell, trackActiveProbeChild } from './shell-env.js';
 import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
 
@@ -531,9 +531,13 @@ const withAntigravityAcpClient = async (
   let capturedSessionId = null;
   let deadlineTimer = null;
   let closeProbeSession = null;
+  let unregisterProbe = () => {};
 
   try {
     child = spawnProcess({ cwd: tempCwd, env });
+    if (spawnProcess === defaultSpawnProbe && child) {
+      unregisterProbe = trackActiveProbeChild(child);
+    }
     const pending = new Map();
     let nextId = 1;
     let closed = false;
@@ -619,6 +623,7 @@ const withAntigravityAcpClient = async (
   } catch (error) {
     return { ok: false, error: error?.message || 'Antigravity ACP call failed.' };
   } finally {
+    unregisterProbe();
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (closeProbeSession) {
       await closeProbeSession().catch(() => {});

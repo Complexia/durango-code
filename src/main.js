@@ -58,7 +58,7 @@ import { configureAgentModelsCache, clearDiscoveredProviderModels, getAgentModel
 import { appProtocol, attachmentProtocol, getAccountSessionFilePath, getAttachmentDirectoryPath, getStorageFilePath, getSyncLedgerFilePath, storageFileName, threadsDirectoryName, threadsFileName } from './main/paths.js';
 import { authenticateProviderTool, cancelAntigravityLogin, checkProviderUpdates, disposeAntigravityLogin, getAntigravityProviderInfo, logoutProviderTool, submitAntigravityLoginCode, getProcessErrorMessage, normalizeEnabledProviderIds, providerAuthenticationGenerations, providerUpdaterConfigs, updateProviderTool, waitForProviderAuthentication } from './main/provider-updates.js';
 import { activeAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForPendingAgentShutdowns } from './main/run-registry.js';
-import { runShellCommand, spawnInShell, startShellPathSync } from './main/shell-env.js';
+import { disposeActiveProbeProcesses, runShellCommand, spawnInShell, startShellPathSync, waitForPendingProbeShutdowns } from './main/shell-env.js';
 import { initDevices, registerDeviceIpc, shutdownDevices } from './main/devices/device-ipc.js';
 import { ensureBundledSkills } from './main/skills.js';
 import { flushSkillUsage } from './main/skills-usage.js';
@@ -1790,6 +1790,7 @@ const disposeForQuit = (reason = 'quit') => {
   disposeAllTitleGenerations();
   cancelActiveProviderUpdate();
   disposeAntigravityLogin();
+  void disposeActiveProbeProcesses();
   stopAllDurangoWorkspaceServers();
   stopDurangoWorkspaceWatch();
   // Ends agent-device sessions and stops its daemon; simulators keep running.
@@ -1817,6 +1818,7 @@ const disposeForQuit = (reason = 'quit') => {
 const waitForPendingQuitWork = () =>
   Promise.all([
     waitForPendingAgentShutdowns(),
+    waitForPendingProbeShutdowns(),
     waitForProviderUpdateShutdown(),
     waitForRemoteControlPersistence(),
     // agent-device sessions and daemon (bounded; never rejects).
@@ -1833,6 +1835,7 @@ let stopSkillsWatcherRef = () => {};
 
 app.on('before-quit', () => {
   disposeAntigravityLogin();
+  void disposeActiveProbeProcesses();
   stopDurangoWorkspaceWatch();
   stopSkillsWatcherRef();
   void flushSkillUsage();

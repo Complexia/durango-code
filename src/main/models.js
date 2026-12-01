@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { checkCommandAvailable, execFileAsync, shellPathSyncPromise } from './shell-env.js';
+import { checkCommandAvailable, execFileAsync, resolveCommandPath, shellPathSyncPromise } from './shell-env.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
 
@@ -886,11 +886,12 @@ export const parseCursorModelsOutput = (output) => {
 };
 
 export const listCursorAgentModels = async () => {
-  if (!(await checkCommandAvailable('cursor-agent'))) return [];
+  const binary = await resolveCommandPath('cursor-agent');
+  if (!binary) return [];
 
   for (const args of [['--list-models'], ['models']]) {
     try {
-      const { stdout, stderr } = await execFileAsync('cursor-agent', args, {
+      const { stdout, stderr } = await execFileAsync(binary, args, {
         timeout: 15000,
         env: {
           ...process.env,
@@ -916,9 +917,10 @@ export const kimiFavoriteModelAliases = new Set(['kimi-code/k3.1-pro', 'kimi-cod
 // models plus any custom providers the user imported). Aliases double as
 // model slugs: they are what `-m` and the ACP model config option accept.
 export const listKimiModels = async () => {
-  if (!(await checkCommandAvailable('kimi'))) return [];
+  const binary = await resolveCommandPath('kimi');
+  if (!binary) return [];
   try {
-    const { stdout } = await execFileAsync('kimi', ['provider', 'list', '--json'], {
+    const { stdout } = await execFileAsync(binary, ['provider', 'list', '--json'], {
       timeout: 15000,
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
     });
@@ -973,7 +975,8 @@ export const parseAntigravityModelsOutput = (output) => {
 };
 
 export const listAntigravityModels = async () => {
-  if (!(await checkCommandAvailable('agy'))) return [];
+  const binary = await resolveCommandPath('agy');
+  if (!binary) return [];
   // Prefer live ACP `configOptions` probing so each model gets its exact
   // `thought_level` tiers directly from `agy acp`; fall back to `agy models`
   // text parsing if probing returns nothing (older CLI or transient failure).
@@ -984,7 +987,7 @@ export const listAntigravityModels = async () => {
     if (probed.length > 0) return probed;
   } catch {}
   try {
-    const { stdout } = await execFileAsync('agy', ['models'], {
+    const { stdout } = await execFileAsync(binary, ['models'], {
       timeout: 20000,
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
     });
@@ -1327,10 +1330,11 @@ export const parseOpenCodeModelsOutput = (output) => {
 };
 
 export const listOpenCodeModels = async () => {
-  if (!(await checkCommandAvailable('opencode'))) return [];
+  const binary = await resolveCommandPath('opencode');
+  if (!binary) return [];
   for (const args of [['models', '--verbose'], ['models']]) {
     try {
-      const { stdout } = await execFileAsync('opencode', args, {
+      const { stdout } = await execFileAsync(binary, args, {
         timeout: 20000,
         maxBuffer: 8 * 1024 * 1024,
         env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },

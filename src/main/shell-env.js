@@ -1,10 +1,199 @@
 import { constants as fsConstants, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
+import {
+  disposeActiveProbeProcesses,
+  execFileInProcessGroup,
+  getActiveProbeCount,
+  isProcessGroupAlive,
+  terminateProcessGroup,
+  trackActiveProbeChild,
+  waitForPendingProbeShutdowns,
+} from './probe-process.js';
 
-export const execFileAsync = promisify(execFile);
+export {
+  disposeActiveProbeProcesses,
+  getActiveProbeCount,
+  isProcessGroupAlive,
+  terminateProcessGroup,
+  trackActiveProbeChild,
+  waitForPendingProbeShutdowns,
+};
+
+const MISE_PATH_DIR_PATTERN = /(?:^|\/)mise\/(?:installs|shims)(?:\/|$)/i;
+const MISE_WRAPPER_MAX_BYTES = 8192;
+const MISE_LAZY_WRAPPER_EXEC_PATTERN = /\bexec\b[^\n]*\bmise\s+(?:x|exec)\b/;
+const POSIX_SH_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash']);
+
+const normalizePosixDir = (dir) => {
+  const value = String(dir || '').trim();
+  if (!value) return '';
+  const cleaned = value.replace(/\/+$/, '');
+  return cleaned || '/';
+};
+
+export const isMisePathDir = (dir) =>
+  typeof dir === 'string' && MISE_PATH_DIR_PATTERN.test(normalizePosixDir(dir));
+
+export const isMiseLazyWrapper = async (filePath) => {
+  if (process.platform === 'win32' || typeof filePath !== 'string' || !filePath) return false;
+  try {
+    const stats = await fs.stat(filePath);
+    if (!stats.isFile() || stats.size <= 0 || stats.size > MISE_WRAPPER_MAX_BYTES) return false;
+    const content = await fs.readFile(filePath, 'utf8');
+    if (!content.startsWith('#!')) return false;
+    return MISE_LAZY_WRAPPER_EXEC_PATTERN.test(content);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Prevents `mise` lazy-install wrappers (e.g. `~/.local/bin/<tool>` calling
+ * `exec mise x <tool> -- <tool>`) from self-recursing when their directory was
+ * prepended ahead of `mise/installs` or `mise/shims` in `PATH`.
+ */
+export const sanitizePathForMiseWrappers = (
+  pathValue,
+  { homeDir = os.homedir(), wrapperDirs = [], platform = process.platform } = {}
+) => {
+  if (platform === 'win32' || typeof pathValue !== 'string' || !pathValue) {
+    return pathValue;
+  }
+  const entries = pathValue.split(':').filter(Boolean);
+  if (entries.length === 0) return pathValue;
+
+  const candidateWrapperDirs = new Set();
+  if (homeDir) {
+    candidateWrapperDirs.add(normalizePosixDir(path.posix.join(homeDir, '.local', 'bin')));
+  }
+  const explicitWrapperDirs = new Set();
+  for (const dir of Array.isArray(wrapperDirs) ? wrapperDirs : []) {
+    const normalized = normalizePosixDir(dir);
+    if (normalized) {
+      candidateWrapperDirs.add(normalized);
+      explicitWrapperDirs.add(normalized);
+    }
+  }
+
+  let lastMiseIndex = -1;
+  for (let index = 0; index < entries.length; index += 1) {
+    if (isMisePathDir(entries[index])) lastMiseIndex = index;
+  }
+
+  if (lastMiseIndex === -1) {
+    // No mise directories on PATH yet: only demote directories that we know
+    // contain an active mise lazy-install wrapper being invoked directly.
+    if (explicitWrapperDirs.size === 0) return pathValue;
+    const kept = [];
+    const demoted = [];
+    const seenDemoted = new Set();
+    for (const entry of entries) {
+      const normalized = normalizePosixDir(entry);
+      if (explicitWrapperDirs.has(normalized)) {
+        if (!seenDemoted.has(normalized)) {
+          seenDemoted.add(normalized);
+          demoted.push(entry);
+        }
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (demoted.length === 0) return pathValue;
+    return [...kept, ...demoted].join(':');
+  }
+
+  // Move any wrapper directory appearing before `lastMiseIndex` to immediately
+  // after `lastMiseIndex`, preserving relative order of every other entry.
+  const movedBeforeMise = [];
+  const seenMoved = new Set();
+  let changed = false;
+  const result = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const normalized = normalizePosixDir(entry);
+    if (index < lastMiseIndex && candidateWrapperDirs.has(normalized)) {
+      changed = true;
+      if (!seenMoved.has(normalized)) {
+        seenMoved.add(normalized);
+        movedBeforeMise.push(entry);
+      }
+      continue;
+    }
+    if (index > lastMiseIndex && seenMoved.has(normalized)) {
+      continue;
+    }
+    result.push(entry);
+    if (index === lastMiseIndex && movedBeforeMise.length > 0) {
+      result.push(...movedBeforeMise);
+    }
+  }
+  return changed ? result.join(':') : pathValue;
+};
+
+export const sanitizeEnvForMiseWrappers = (env, options = {}) => {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32' || !env || typeof env !== 'object') return env;
+  const rawPath = env.PATH;
+  if (typeof rawPath !== 'string' || !rawPath) return env;
+  const nextPath = sanitizePathForMiseWrappers(rawPath, options);
+  if (nextPath === rawPath) return env;
+  return { ...env, PATH: nextPath };
+};
+
+// Login shells (`bash -lc` / `zsh -lc`) re-source ~/.bash_profile / ~/.zprofile,
+// which may re-prepend `$HOME/.local/bin` ahead of `mise/shims`. Demote it
+// inline using pure POSIX parameter expansion (no zsh word-splitting) before
+// running the command.
+const POSIX_MISE_PATH_GUARD =
+  'case ":$PATH:" in *":$HOME/.local/bin:"*"/mise/"*|*":$HOME/.local/bin/:"*"/mise/"*) ' +
+  '_o_r="$PATH:"; _o_p=""; while [ -n "$_o_r" ]; do _o_d="${_o_r%%:*}"; _o_r="${_o_r#*:}"; ' +
+  'case "$_o_d" in "$HOME/.local/bin"|"$HOME/.local/bin/"|"") ;; *) _o_p="${_o_p:+$_o_p:}$_o_d" ;; esac; ' +
+  'done; PATH="${_o_p:+$_o_p:}$HOME/.local/bin"; export PATH; unset _o_r _o_p _o_d ;; esac';
+
+export const guardShellCommandForMise = (
+  command,
+  { shell = loginShell, platform = process.platform } = {}
+) => {
+  if (platform === 'win32') return command;
+  const shellName = path.basename(String(shell || '')).toLowerCase();
+  if (!POSIX_SH_SHELLS.has(shellName)) return command;
+  return `${POSIX_MISE_PATH_GUARD}; ${command}`;
+};
+
+const prepareProbeSpawn = async ({ file, env, sanitizeMisePath, shell }) => {
+  if (process.platform === 'win32' || !sanitizeMisePath) {
+    return { file, env };
+  }
+  let resolvedFile = file;
+  const wrapperDirs = [];
+  if (!shell) {
+    const hasSlash = resolvedFile.includes('/');
+    if (hasSlash) {
+      if (path.posix.isAbsolute(resolvedFile) && (await isMiseLazyWrapper(resolvedFile))) {
+        wrapperDirs.push(path.posix.dirname(resolvedFile));
+      }
+    } else if (resolvedFile && !/\s/.test(resolvedFile)) {
+      const found = await findExecutableInPath(resolvedFile, env, process.platform);
+      if (found) {
+        resolvedFile = found;
+        if (await isMiseLazyWrapper(found)) {
+          wrapperDirs.push(path.posix.dirname(found));
+        }
+      }
+    }
+  }
+
+  const nextEnv = sanitizeEnvForMiseWrappers(env, { wrapperDirs });
+  return { file: resolvedFile, env: nextEnv };
+};
+
+export const execFileAsync = (file, argsOrOptions, maybeOptions) =>
+  execFileInProcessGroup(file, argsOrOptions, maybeOptions, {
+    prepareSpawn: prepareProbeSpawn,
+  });
 
 export const resolveLoginShell = ({
   platform = process.platform,
@@ -89,8 +278,11 @@ export const spawnSpecForArgv = (
 
 export const spawnInShell = (argv, options = {}, spawnImpl = spawn) => {
   const { shell: customShell, ...restOptions } = options ?? {};
+  const sanitizedOptions = restOptions.env
+    ? { ...restOptions, env: sanitizeEnvForMiseWrappers(restOptions.env) }
+    : restOptions;
   const spec = spawnSpecForArgv(argv, { shell: customShell });
-  return spawnImpl(spec.command, spec.args, { ...spec.options, ...restOptions });
+  return spawnImpl(spec.command, spec.args, { ...spec.options, ...sanitizedOptions });
 };
 
 export const LINUX_TERMINALS = Object.freeze([
@@ -222,7 +414,7 @@ export const syncPathFromUserShell = async () => {
     ]
       .filter(Boolean)
       .join(':');
-    process.env.PATH = merged;
+    process.env.PATH = sanitizePathForMiseWrappers(merged);
     shellPathSynced = true;
     return true;
   } finally {
@@ -230,18 +422,23 @@ export const syncPathFromUserShell = async () => {
   }
 };
 
-export const runShellCommand = async (command, timeout = 30000, env = {}) => {
-  const spec = shellInvocationForCommand(command);
+export const runShellCommand = async (command, timeout = 30000, env = {}, options = {}) => {
+  const { shell: customShell, ...restOptions } = options ?? {};
+  const shell = customShell || loginShell;
+  const guardedCommand = guardShellCommandForMise(command, { shell });
+  const spec = shellInvocationForCommand(guardedCommand, { shell });
+  const mergedEnv = sanitizeEnvForMiseWrappers({
+    ...process.env,
+    FORCE_COLOR: '0',
+    NO_COLOR: '1',
+    ...env,
+  });
   const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
     ...spec.options,
+    ...restOptions,
     timeout,
-    env: {
-      ...process.env,
-      FORCE_COLOR: '0',
-      NO_COLOR: '1',
-      ...env,
-    },
-    maxBuffer: 1024 * 1024 * 8,
+    env: mergedEnv,
+    maxBuffer: restOptions.maxBuffer ?? 1024 * 1024 * 8,
   });
   return { stdout: stdout || '', stderr: stderr || '' };
 };
@@ -315,7 +512,8 @@ export const findExecutableInPath = async (
   command,
   env = process.env,
   platform = process.platform,
-  checkExecutable = isExecutableFile
+  checkExecutable = isExecutableFile,
+  options = {}
 ) => {
   if (typeof command !== 'string') return null;
   const trimmed = command.trim();
@@ -339,18 +537,49 @@ export const findExecutableInPath = async (
 
   const rawPath = (isWin ? envValue(env, 'PATH') : env?.PATH) || '';
   const delimiter = isWin ? ';' : ':';
+  const dirs = [];
   const seen = new Set();
   for (const rawDir of String(rawPath).split(delimiter)) {
     const dir = isWin ? rawDir.trim().replace(/^"(.*)"$/, '$1') : rawDir;
     if (!dir || !pathMod.isAbsolute(dir) || seen.has(dir)) continue;
     seen.add(dir);
+    dirs.push(dir);
+  }
+
+  let lastMiseIndex = -1;
+  if (!isWin) {
+    for (let index = 0; index < dirs.length; index += 1) {
+      if (isMisePathDir(dirs[index])) lastMiseIndex = index;
+    }
+  }
+
+  const checkMiseWrapper =
+    options?.checkMiseWrapper ??
+    (!isWin && lastMiseIndex >= 0 && checkExecutable === isExecutableFile
+      ? isMiseLazyWrapper
+      : null);
+
+  let miseWrapperFallback = null;
+  for (let index = 0; index < dirs.length; index += 1) {
+    const dir = dirs[index];
     const base = pathMod.join(dir, trimmed);
     const candidates = isWin ? windowsCandidates(base, env) : [base];
     for (const candidate of candidates) {
-      if (await checkExecutable(candidate, platform)) return candidate;
+      if (!(await checkExecutable(candidate, platform))) continue;
+      if (miseWrapperFallback) {
+        if (isMisePathDir(dir)) return candidate;
+        continue;
+      }
+      if (checkMiseWrapper && index < lastMiseIndex && !isMisePathDir(dir)) {
+        if (await checkMiseWrapper(candidate)) {
+          miseWrapperFallback = candidate;
+          continue;
+        }
+      }
+      return candidate;
     }
   }
-  return null;
+  return miseWrapperFallback;
 };
 
 export const resolveCommandPath = (command) => {

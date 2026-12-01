@@ -275,9 +275,11 @@ export const FX_INSTALL_SCRIPT_URL = 'https://fx.sh/setup.sh';
 // shells it spawns (macOS path_helper keeps inherited PATH entries). The
 // installer also adds its directory to the user's shell rc for terminals.
 const addToProcessPath = (directory) => {
-  const entries = String(process.env.PATH || '').split(path.delimiter);
+  const entries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
   if (!entries.includes(directory)) {
-    process.env.PATH = [directory, ...entries.filter(Boolean)].join(path.delimiter);
+    // Append rather than prepend so freshly installed ~/.local/bin binaries are
+    // resolvable without shadowing mise shims/installs ahead of ~/.local/bin.
+    process.env.PATH = [...entries, directory].join(path.delimiter);
   }
   commandPathCache.delete(FX_COMMAND);
 };

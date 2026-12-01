@@ -10,7 +10,7 @@ import {
   isSafeAntigravitySessionId,
 } from './antigravity-session-files.js';
 import { killAgentChild } from './run-registry.js';
-import { resolveCommandPath } from './shell-env.js';
+import { resolveCommandPath, trackActiveProbeChild } from './shell-env.js';
 import {
   activityFromCandidate,
   clampToolText,
@@ -1023,7 +1023,10 @@ export const listAntigravityAcpSessions = async ({
     pending.clear();
   };
 
+  let unregisterProbe = () => {};
+
   const cleanup = async () => {
+    unregisterProbe();
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -1045,7 +1048,11 @@ export const listAntigravityAcpSessions = async ({
     child = spawnFn(agyBin, ['acp'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+      ...(spawnFn === spawn && process.platform !== 'win32' ? { detached: true } : {}),
     });
+    if (spawnFn === spawn && child) {
+      unregisterProbe = trackActiveProbeChild(child);
+    }
   } catch (error) {
     return {
       ok: false,

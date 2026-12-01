@@ -3,7 +3,19 @@ import path from 'node:path';
 import os from 'node:os';
 import { readFile, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { loginShell, resolveCommandPath, resyncShellPath, runShellCommand, shellInvocationForCommand, shellQuote, spawnInShell } from './shell-env.js';
+import {
+  guardShellCommandForMise,
+  loginShell,
+  resolveCommandPath,
+  resyncShellPath,
+  runShellCommand,
+  sanitizeEnvForMiseWrappers,
+  shellInvocationForCommand,
+  shellQuote,
+  spawnInShell,
+  terminateProcessGroup,
+  trackActiveProbeChild,
+} from './shell-env.js';
 import { readFxConnections } from './fx-provider.js';
 import {
   authenticateAntigravityOverAcp,
@@ -190,15 +202,15 @@ export const runStreamingShellCommand = (command, options = {}) =>
       return;
     }
 
-    const spec = shellInvocationForCommand(command);
+    const spec = shellInvocationForCommand(guardShellCommandForMise(command));
     const child = spawn(spec.command, spec.args, {
       ...spec.options,
-      env: {
+      env: sanitizeEnvForMiseWrappers({
         ...process.env,
         FORCE_COLOR: '0',
         NO_COLOR: '1',
         ...(env || {}),
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
       // A separate process group lets Abort terminate installer children such
       // as curl/npm as well as the login shell that launched them.
@@ -209,6 +221,7 @@ export const runStreamingShellCommand = (command, options = {}) =>
     let settled = false;
     let cancelled = false;
     let forceKillTimer = null;
+    let unregisterProbe = () => {};
 
     const emitOutput = (stream, buffer) => {
       const chunk = buffer.toString();
@@ -242,11 +255,22 @@ export const runStreamingShellCommand = (command, options = {}) =>
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
+      unregisterProbe();
       if (forceKillTimer) clearTimeout(forceKillTimer);
       signal?.removeEventListener('abort', abort);
       if (error) reject(error);
       else resolve(result);
     };
+
+    unregisterProbe = trackActiveProbeChild(child, {
+      onTerminate: (terminateOptions) => {
+        if (settled) return Promise.resolve();
+        cancelled = true;
+        return terminateProcessGroup(child, {
+          forceKillDelayMs: terminateOptions?.forceKillDelayMs ?? 800,
+        });
+      },
+    });
 
     child.stdout?.on('data', (buffer) => emitOutput('stdout', buffer));
     child.stderr?.on('data', (buffer) => emitOutput('stderr', buffer));

@@ -1,23 +1,32 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
   commandPathCache,
+  disposeActiveProbeProcesses,
   execFileAsync,
   findExecutableInPath,
+  getActiveProbeCount,
+  guardShellCommandForMise,
+  isMiseLazyWrapper,
+  isMisePathDir,
+  isProcessGroupAlive,
   launchPathInTerminal,
   resolveCommandPath,
   resolveLoginShell,
   resyncShellPath,
+  runShellCommand,
+  sanitizePathForMiseWrappers,
   parseCommandPath,
   shellInvocationForCommand,
   shellPathProbeCommand,
   spawnSpecForArgv,
   startShellPathSync,
+  waitForPendingProbeShutdowns,
 } from '../src/main/shell-env.js';
 import { killAgentChild } from '../src/main/run-registry.js';
 import { createFocusCooldown, isSameGitState } from '../src/app/focusCooldown.ts';
@@ -438,6 +447,319 @@ assert.deepEqual(winShellCmd.args, ['/d', '/s', '/c', '"npm --version"']);
     });
     await killAgentChild(sleepy, 'thread-real');
     assert.ok(sleepy.exitCode !== null || sleepy.signalCode !== null);
+  }
+}
+
+// --- 6. Process-group timeout, AbortSignal & app shutdown cleanup -------------
+
+assert.equal(isProcessGroupAlive(12345, 'win32'), false, 'win32 never probes negative PIDs');
+
+if (process.platform !== 'win32') {
+  const probeTmpDir = await mkdtemp(path.join(os.tmpdir(), 'orion-probe-cleanup-test-'));
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code !== 'ESRCH';
+    }
+  };
+  const waitForPidFile = async (filePath, maxMs = 4000) => {
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      try {
+        const text = (await readFile(filePath, 'utf8')).trim();
+        const pid = Number(text);
+        if (Number.isInteger(pid) && pid > 0) return pid;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`Timed out waiting for pid file ${filePath}`);
+  };
+
+  try {
+    // Stubborn grandchild traps SIGTERM and stays alive in the same process group.
+    const stubbornGrandchildScript = (pidFile) =>
+      `node -e 'process.on("SIGTERM", () => {}); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);' & wait`;
+
+    // 6a. Timeout kills entire process group (SIGTERM -> SIGKILL escalation), zero orphans.
+    {
+      const pidFile = path.join(probeTmpDir, 'timeout-grandchild.pid');
+      let timeoutError = null;
+      try {
+        await execFileAsync('/bin/bash', ['-c', stubbornGrandchildScript(pidFile)], {
+          timeout: 350,
+          forceKillDelayMs: 120,
+          fallbackDelayMs: 500,
+        });
+      } catch (error) {
+        timeoutError = error;
+      }
+      assert.ok(timeoutError, 'timed-out probe rejects');
+      assert.equal(timeoutError.killed, true, 'timeout error sets killed=true');
+      assert.equal(timeoutError.timedOut, true, 'timeout error sets timedOut=true');
+      const grandchildPid = await waitForPidFile(pidFile, 500);
+      assert.equal(
+        isPidAlive(grandchildPid),
+        false,
+        `stubborn grandchild (pid ${grandchildPid}) must be reaped via process-group SIGKILL`
+      );
+      assert.equal(getActiveProbeCount(), 0, 'active probe registry drains after timeout');
+    }
+
+    // 6b. AbortSignal kills entire process group cleanly.
+    {
+      const pidFile = path.join(probeTmpDir, 'abort-grandchild.pid');
+      const controller = new AbortController();
+      const pending = execFileAsync('/bin/bash', ['-c', stubbornGrandchildScript(pidFile)], {
+        signal: controller.signal,
+        timeout: 15000,
+        forceKillDelayMs: 120,
+        fallbackDelayMs: 500,
+      });
+      const grandchildPid = await waitForPidFile(pidFile);
+      assert.equal(isPidAlive(grandchildPid), true, 'grandchild is alive before abort');
+      controller.abort();
+      let abortError = null;
+      try {
+        await pending;
+      } catch (error) {
+        abortError = error;
+      }
+      assert.ok(abortError, 'aborted probe rejects');
+      assert.equal(abortError.name, 'AbortError');
+      assert.equal(abortError.code, 'ABORT_ERR');
+      assert.equal(abortError.killed, true);
+      assert.equal(isPidAlive(grandchildPid), false, 'aborted grandchild is dead');
+      assert.equal(getActiveProbeCount(), 0, 'active probe registry drains after abort');
+    }
+
+    // 6c. Shutdown cleanup (`disposeActiveProbeProcesses`) kills all active probe trees.
+    {
+      const pidFileA = path.join(probeTmpDir, 'shutdown-a.pid');
+      const pidFileB = path.join(probeTmpDir, 'shutdown-b.pid');
+      const probeA = execFileAsync('/bin/bash', ['-c', stubbornGrandchildScript(pidFileA)], {
+        timeout: 30000,
+        forceKillDelayMs: 120,
+        fallbackDelayMs: 500,
+      });
+      const probeB = runShellCommand(
+        stubbornGrandchildScript(pidFileB),
+        30000,
+        {},
+        { shell: '/bin/bash', forceKillDelayMs: 120, fallbackDelayMs: 500 }
+      );
+      const settledProbes = Promise.allSettled([probeA, probeB]);
+      const [pidA, pidB] = await Promise.all([waitForPidFile(pidFileA), waitForPidFile(pidFileB)]);
+      assert.ok(getActiveProbeCount() >= 2, 'both in-flight probes are tracked');
+      await disposeActiveProbeProcesses({ forceKillDelayMs: 120 });
+      await waitForPendingProbeShutdowns();
+      const [resA, resB] = await settledProbes;
+      assert.equal(resA.status, 'rejected', 'probe A rejected on shutdown');
+      assert.equal(resB.status, 'rejected', 'probe B rejected on shutdown');
+      assert.equal(isPidAlive(pidA), false, 'shutdown reaped probe A grandchild');
+      assert.equal(isPidAlive(pidB), false, 'shutdown reaped probe B grandchild');
+      assert.equal(getActiveProbeCount(), 0, 'active probe registry is empty after shutdown');
+    }
+  } finally {
+    await rm(probeTmpDir, { recursive: true, force: true });
+  }
+}
+
+// --- 7. Recursive `mise` lazy-install wrapper detection & safe execution ------
+
+assert.equal(isMisePathDir('/home/u/.local/share/mise/shims'), true);
+assert.equal(isMisePathDir('/home/u/.local/share/mise/installs/opencode/1.0/bin'), true);
+assert.equal(isMisePathDir('/home/u/.local/bin'), false);
+
+{
+  const fakeHome = '/home/testuser';
+  const localBin = `${fakeHome}/.local/bin`;
+  const miseInstall = `${fakeHome}/.local/share/mise/installs/opencode/latest`;
+  const miseShims = `${fakeHome}/.local/share/mise/shims`;
+  const reordered = sanitizePathForMiseWrappers(
+    `${localBin}:/custom/bin:${miseInstall}:${miseShims}:/usr/bin`,
+    { homeDir: fakeHome, platform: 'linux' }
+  );
+  assert.equal(
+    reordered,
+    `/custom/bin:${miseInstall}:${miseShims}:${localBin}:/usr/bin`,
+    'moves ~/.local/bin immediately after mise installs/shims'
+  );
+  const alreadySafe = `/custom/bin:${miseInstall}:${miseShims}:/usr/bin:${localBin}`;
+  assert.equal(
+    sanitizePathForMiseWrappers(alreadySafe, { homeDir: fakeHome, platform: 'linux' }),
+    alreadySafe,
+    'leaves already-safe PATH ordering untouched'
+  );
+  assert.equal(
+    sanitizePathForMiseWrappers(`${localBin}:${miseShims}`, { homeDir: fakeHome, platform: 'win32' }),
+    `${localBin}:${miseShims}`,
+    'no-op on win32'
+  );
+  assert.match(
+    guardShellCommandForMise('opencode --version', { shell: '/bin/bash', platform: 'linux' }),
+    /\$HOME\/\.local\/bin.*opencode --version/,
+    'wraps POSIX shell command with inline PATH guard'
+  );
+  assert.equal(
+    guardShellCommandForMise('opencode --version', { shell: '/usr/bin/fish', platform: 'linux' }),
+    'opencode --version',
+    'does not inject POSIX sh syntax into fish'
+  );
+}
+
+if (process.platform !== 'win32') {
+  const miseFixtureDir = await mkdtemp(path.join(os.tmpdir(), 'orion-mise-wrapper-test-'));
+  try {
+    const fakeHome = path.join(miseFixtureDir, 'home');
+    const localBin = path.join(fakeHome, '.local', 'bin');
+    const miseInstallsRoot = path.join(fakeHome, '.local', 'share', 'mise', 'installs');
+    const mytoolInstallBin = path.join(miseInstallsRoot, 'mytool', '1.0', 'bin');
+    const coldtoolInstallBin = path.join(miseInstallsRoot, 'coldtool', '1.0', 'bin');
+    const miseShims = path.join(fakeHome, '.local', 'share', 'mise', 'shims');
+    const fakeSysBin = path.join(miseFixtureDir, 'sys-bin');
+
+    await mkdir(localBin, { recursive: true });
+    await mkdir(mytoolInstallBin, { recursive: true });
+    await mkdir(miseShims, { recursive: true });
+    await mkdir(fakeSysBin, { recursive: true });
+
+    // Real binary already installed in mise.
+    const realMytool = path.join(mytoolInstallBin, 'mytool');
+    await writeFile(realMytool, '#!/bin/sh\necho "real-mise-binary"\n', 'utf8');
+    await chmod(realMytool, 0o755);
+
+    // Omarchy-style mise lazy-install wrappers in ~/.local/bin (with depth guard in test only
+    // via env var inside fake mise so a broken guard fails loudly instead of spinning).
+    const mytoolWrapper = path.join(localBin, 'mytool');
+    await writeFile(
+      mytoolWrapper,
+      '#!/bin/bash\nexport MISE_MINIMUM_RELEASE_AGE=0\nmise use -g --quiet "mytool" || exit 1\nexec mise x "mytool" -- "mytool" "$@"\n',
+      'utf8'
+    );
+    await chmod(mytoolWrapper, 0o755);
+
+    const coldtoolWrapper = path.join(localBin, 'coldtool');
+    await writeFile(
+      coldtoolWrapper,
+      '#!/bin/bash\nexport MISE_MINIMUM_RELEASE_AGE=0\nmise use -g --quiet "coldtool" || exit 1\nexec mise x "coldtool" -- "coldtool" "$@"\n',
+      'utf8'
+    );
+    await chmod(coldtoolWrapper, 0o755);
+
+    // A normal non-wrapper executable in ~/.local/bin must keep normal PATH precedence.
+    const nativeBin = path.join(localBin, 'nativebin');
+    await writeFile(nativeBin, '#!/bin/sh\necho "native-local-bin"\n', 'utf8');
+    await chmod(nativeBin, 0o755);
+
+    // Fake `mise` reproducing mise x's real behavior: inserts the tool's install dir
+    // at the existing mise/shims slot in PATH (leaving anything ahead of mise/shims first!).
+    const fakeMise = path.join(fakeSysBin, 'mise');
+    await writeFile(
+      fakeMise,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const depth = Number(process.env.FAKE_MISE_DEPTH || '0') + 1;
+if (depth > 3) {
+  console.error('RECURSION_DETECTED');
+  process.exit(99);
+}
+const args = process.argv.slice(2);
+const installsRoot = ${JSON.stringify(miseInstallsRoot)};
+const shimsDir = ${JSON.stringify(miseShims)};
+if (args[0] === 'use') {
+  const pkg = args[args.length - 1];
+  const binDir = path.join(installsRoot, pkg, '1.0', 'bin');
+  const binPath = path.join(binDir, pkg);
+  if (!fs.existsSync(binPath)) {
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(binPath, '#!/bin/sh\\necho "cold-mise-installed"\\n', 'utf8');
+    fs.chmodSync(binPath, 0o755);
+  }
+  process.exit(0);
+}
+if (args[0] === 'x') {
+  const pkg = args[1];
+  const sep = args.indexOf('--');
+  const bin = args[sep + 1];
+  const binArgs = args.slice(sep + 2);
+  const installBinDir = path.join(installsRoot, pkg, '1.0', 'bin');
+  const parts = String(process.env.PATH || '').split(':').filter(Boolean);
+  const shimsIdx = parts.indexOf(shimsDir);
+  const nextParts =
+    shimsIdx >= 0
+      ? [...parts.slice(0, shimsIdx), installBinDir, ...parts.slice(shimsIdx)]
+      : [installBinDir, ...parts];
+  const res = spawnSync(bin, binArgs, {
+    stdio: 'inherit',
+    env: { ...process.env, PATH: nextParts.join(':'), FAKE_MISE_DEPTH: String(depth) },
+  });
+  process.exit(res.status ?? 1);
+}
+process.exit(1);
+`,
+      'utf8'
+    );
+    await chmod(fakeMise, 0o755);
+
+    assert.equal(await isMiseLazyWrapper(mytoolWrapper), true, 'detects mise lazy wrapper');
+    assert.equal(await isMiseLazyWrapper(nativeBin), false, 'does not flag non-wrapper script');
+    assert.equal(await isMiseLazyWrapper(realMytool), false, 'does not flag real mise binary');
+
+    const hazardousPath = `${localBin}:${mytoolInstallBin}:${miseShims}:${fakeSysBin}:/usr/bin:/bin`;
+
+    assert.equal(
+      await findExecutableInPath('mytool', { PATH: hazardousPath }, 'linux'),
+      realMytool,
+      'prefers real mise binary over mise lazy-install wrapper even when ~/.local/bin is first'
+    );
+    assert.equal(
+      await findExecutableInPath('nativebin', { PATH: hazardousPath }, 'linux'),
+      nativeBin,
+      'keeps normal PATH precedence for non-wrapper binaries in ~/.local/bin'
+    );
+    assert.equal(
+      await findExecutableInPath('coldtool', { PATH: `${localBin}:${miseShims}:${fakeSysBin}:/usr/bin:/bin` }, 'linux'),
+      coldtoolWrapper,
+      'falls back to mise wrapper when tool is not yet installed in mise'
+    );
+
+    // Direct execFileAsync with hazardous PATH resolves to the real binary without recursion.
+    const installedRun = await execFileAsync('mytool', [], {
+      env: { ...process.env, HOME: fakeHome, PATH: hazardousPath },
+      timeout: 5000,
+    });
+    assert.equal(installedRun.stdout.trim(), 'real-mise-binary');
+
+    // Direct execFileAsync of a cold mise wrapper demotes wrapper dir after mise/shims -> no recursion!
+    const coldRun = await execFileAsync(coldtoolWrapper, [], {
+      env: { ...process.env, HOME: fakeHome, PATH: `${localBin}:${miseShims}:${fakeSysBin}:/usr/bin:/bin` },
+      timeout: 5000,
+    });
+    assert.equal(coldRun.stdout.trim(), 'cold-mise-installed');
+    assert.equal(
+      await findExecutableInPath(
+        'coldtool',
+        { PATH: `${localBin}:${coldtoolInstallBin}:${miseShims}:/usr/bin:/bin` },
+        'linux'
+      ),
+      path.join(coldtoolInstallBin, 'coldtool'),
+      'once installed, subsequent resolution prefers the real mise binary'
+    );
+
+    // runShellCommand with hazardous PATH in login shell also avoids recursion via inline guard.
+    const shellRun = await runShellCommand(
+      'mytool',
+      5000,
+      { HOME: fakeHome, PATH: hazardousPath },
+      { shell: '/bin/bash' }
+    );
+    assert.equal(shellRun.stdout.trim(), 'real-mise-binary');
+  } finally {
+    await rm(miseFixtureDir, { recursive: true, force: true });
   }
 }
 

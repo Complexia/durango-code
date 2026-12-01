@@ -13,28 +13,38 @@
 // Google for Antigravity: Settings → Usage says the limits aren't shared, and
 // token history still comes from agy's local session files (usage-stats.js).
 
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveCommandPath } from './shell-env.js';
+import { execFileAsync, resolveCommandPath } from './shell-env.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const GROK_CLI_TIMEOUT_MS = 20_000;
 const CACHE_MS = 60_000;
 
-const execCommand = (command, args, timeoutMs = 8000) =>
-  new Promise((resolve) => {
-    execFile(command, args, { timeout: timeoutMs, maxBuffer: 1 << 20 }, (error, stdout, stderr) =>
-      resolve({
-        ok: !error,
-        stdout: String(stdout || '').trim(),
-        stderr: String(stderr || '').trim(),
-        error: error || null,
-        timedOut: Boolean(error && (error.killed || error.code === 'ETIMEDOUT')),
-      })
-    );
-  });
+const execCommand = async (command, args, timeoutMs = 8000) => {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, {
+      timeout: timeoutMs,
+      maxBuffer: 1 << 20,
+    });
+    return {
+      ok: true,
+      stdout: String(stdout || '').trim(),
+      stderr: String(stderr || '').trim(),
+      error: null,
+      timedOut: false,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      stdout: String(error?.stdout || '').trim(),
+      stderr: String(error?.stderr || '').trim(),
+      error,
+      timedOut: Boolean(error && (error.timedOut || error.killed || error.code === 'ETIMEDOUT')),
+    };
+  }
+};
 
 const execText = async (command, args, timeoutMs = 8000) => {
   const result = await execCommand(command, args, timeoutMs);

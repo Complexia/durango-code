@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { execFileAsync } from './shell-env.js';
 
 // Deploy watcher: deploys changes that were landed somewhere other than this
 // Mac (the web Land button, the Durango MCP, an AI client, another machine).
@@ -106,7 +105,6 @@ export const verifyTargetsFromToml = (text) => targetKeysFromToml(text, /^(?:ver
 
 // --- Local checkout ------------------------------------------------------------------
 
-const execFileAsync = promisify(execFile);
 const defaultGit = async (cwd, args) =>
   (await execFileAsync('git', ['-C', cwd, ...args], { timeout: 15_000 })).stdout.trim();
 
