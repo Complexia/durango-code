@@ -442,6 +442,7 @@ export type SettingsPageProps = {
   refreshProviderUpdates: () => Promise<void>;
   handleUpdateProviders: () => Promise<void>;
   handleCancelProviderUpdate: () => Promise<void>;
+  handleDismissProviderUpdateProgress: () => void;
   handleAppUpdateClick: () => Promise<void>;
   handleRequestComputerUsePermission: (kind: OrionComputerUsePermissionKind) => Promise<void>;
   handleOpenChromeDebugSetup: () => Promise<void>;
@@ -537,6 +538,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     refreshProviderUpdates,
     handleUpdateProviders,
     handleCancelProviderUpdate,
+    handleDismissProviderUpdateProgress,
     handleAppUpdateClick,
     handleRequestComputerUsePermission,
     handleOpenChromeDebugSetup,
@@ -1370,7 +1372,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   )}
                 </div>
               </div>
-              {(providerUpdatesRunning || providerUpdateProgress) && (
+              {(providerUpdatesRunning ||
+                (providerUpdateProgress &&
+                  providerUpdateProgress.status !== 'completed' &&
+                  providerUpdateProgress.status !== 'cancelled')) && (
                 <section
                   className={`provider-update-progress-card ${providerUpdateProgress?.status ?? 'running'}`}
                 >
@@ -1387,7 +1392,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         </span>
                       </div>
                     </div>
-                    {providerUpdateCancellable && (
+                    {providerUpdateCancellable ? (
                       <button
                         type="button"
                         className="provider-update-abort"
@@ -1399,24 +1404,38 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         <Square size={11} fill="currentColor" />
                         {providerUpdateProgress?.status === 'cancelling' ? 'Stopping…' : 'Abort update'}
                       </button>
+                    ) : (
+                      !providerUpdatesRunning && (
+                        <button
+                          type="button"
+                          className="provider-update-dismiss"
+                          aria-label="Dismiss update status"
+                          title="Dismiss"
+                          onClick={handleDismissProviderUpdateProgress}
+                        >
+                          <X size={13} />
+                        </button>
+                      )
                     )}
                   </div>
-                  <div
-                    className={`provider-update-progress-track${providerProgressPercent === null && providerUpdateActive ? ' indeterminate' : ''}`}
-                    role="progressbar"
-                    aria-label="Provider download progress"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    {...(providerProgressPercent !== null ? { 'aria-valuenow': providerProgressPercent } : {})}
-                  >
-                    <span
-                      style={
-                        providerProgressPercent !== null
-                          ? { width: `${providerProgressPercent}%` }
-                          : undefined
-                      }
-                    />
-                  </div>
+                  {providerUpdateProgress?.status !== 'failed' && (
+                    <div
+                      className={`provider-update-progress-track${providerProgressPercent === null && providerUpdateActive ? ' indeterminate' : ''}`}
+                      role="progressbar"
+                      aria-label="Provider download progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      {...(providerProgressPercent !== null ? { 'aria-valuenow': providerProgressPercent } : {})}
+                    >
+                      <span
+                        style={
+                          providerProgressPercent !== null
+                            ? { width: `${providerProgressPercent}%` }
+                            : undefined
+                        }
+                      />
+                    </div>
+                  )}
                   <div className="provider-update-progress-meta">
                     <span>{providerBatchProgress ?? 'Preparing update'}</span>
                     <span>

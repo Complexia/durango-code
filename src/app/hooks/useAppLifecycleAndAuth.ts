@@ -207,6 +207,7 @@ export function useAppLifecycleAndAuth({
     void window.orion?.getActiveProviderUpdate?.().then(
       (progress) => {
         if (!active || !progress) return;
+        if (progress.status === 'completed' || progress.status === 'cancelled') return;
         setProviderUpdateProgress(progress);
         setProviderUpdatesRunning(
           providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
@@ -221,6 +222,12 @@ export function useAppLifecycleAndAuth({
     }
     const unsubscribe = window.orion.onProviderUpdateProgress((progress) => {
       if (!active) return;
+      const shouldAutoClear = progress.status === 'completed' || progress.status === 'cancelled';
+      if (shouldAutoClear && !providerUpdateInvocationRef.current) {
+        setProviderUpdateProgress(null);
+        setProviderUpdatesRunning(false);
+        return;
+      }
       setProviderUpdateProgress(progress);
       setProviderUpdatesRunning(
         providerUpdateInvocationRef.current || progress.status === 'running' || progress.status === 'cancelling'
@@ -490,15 +497,18 @@ export function useAppLifecycleAndAuth({
     providerUpdateInvocationRef.current = true;
     setProviderUpdateProgress(null);
     setProviderUpdatesRunning(true);
+    let clearProgressOnFinish = false;
     try {
       const result = await window.orion.updateProviders({ enabledProviderIds });
       setProviderUpdateState(result.state);
       await refreshAgentModels(true);
 
       if (result.cancelled) {
+        clearProgressOnFinish = true;
         toast.info('Provider updates cancelled');
         void refreshProviderUpdates();
       } else if (result.ok) {
+        clearProgressOnFinish = true;
         toast.success('Provider CLIs updated');
       } else {
         toast.error(result.error ?? 'Some provider updates failed');
@@ -508,8 +518,15 @@ export function useAppLifecycleAndAuth({
     } finally {
       providerUpdateInvocationRef.current = false;
       setProviderUpdatesRunning(false);
+      if (clearProgressOnFinish) {
+        setProviderUpdateProgress(null);
+      }
     }
   }, [enabledProviderIds, providerUpdatesRunning, refreshAgentModels, refreshProviderUpdates]);
+
+  const handleDismissProviderUpdateProgress = useCallback(() => {
+    setProviderUpdateProgress(null);
+  }, []);
 
   const handleCancelProviderUpdate = useCallback(async () => {
     if (!window.orion?.cancelProviderUpdate || !providerUpdateProgress) return;
@@ -681,6 +698,7 @@ export function useAppLifecycleAndAuth({
     handleOpenChromeDebugSetup,
     handleUpdateProviders,
     handleCancelProviderUpdate,
+    handleDismissProviderUpdateProgress,
     handleAppUpdateClick,
     cancelRestartToUpdate,
     confirmRestartToUpdate,

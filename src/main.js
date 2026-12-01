@@ -161,7 +161,6 @@ const disposeAllTitleGenerations = () => {
 const PROVIDER_UPDATE_PROGRESS_OUTPUT_LIMIT = 24_000;
 const PROVIDER_UPDATE_PROGRESS_INTERVAL_MS = 100;
 let activeProviderUpdate = null;
-let lastProviderUpdateProgress = null;
 const providerUpdateOutputTail = (current, chunk) => {
   const combined = `${current || ''}${chunk || ''}`;
   return combined.length > PROVIDER_UPDATE_PROGRESS_OUTPUT_LIMIT
@@ -193,7 +192,6 @@ const publishProviderUpdateProgress = (operation, patch) => {
     updatedAt: new Date().toISOString(),
   };
   operation.lastProgress = progress;
-  lastProviderUpdateProgress = progress;
   sendToAllWindows('providers:updateProgress', progress);
   return progress;
 };
@@ -2750,7 +2748,7 @@ ipcMain.handle('app:relaunch', () => {
 ipcMain.handle('providers:checkUpdates', async (_event, input) => checkProviderUpdates(input));
 
 ipcMain.handle('providers:getActiveUpdate', () =>
-  activeProviderUpdate?.lastProgress ?? lastProviderUpdateProgress
+  activeProviderUpdate?.lastProgress ?? null
 );
 
 ipcMain.handle('providers:cancelUpdate', (_event, operationId) => {
