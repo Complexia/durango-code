@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { MessageCircle, MessageSquare } from 'lucide-react';
 import { toast } from 'sonner';
 import { type Thread, useOrionStore } from '../store';
-import { imageFileNamePattern, isLocalFilePath, localMediaSrc, videoFileNamePattern } from './attachments';
+import { imageFileNamePattern, isLocalFilePath, localMediaSrc, remoteMediaSrc, videoFileNamePattern } from './attachments';
 import { handleLightboxImageClick } from './imageLightbox';
 import { sourceAttachmentSrc, useSourceAttachmentAccount } from './sourceAttachments';
 import { resolveThreadReference, threadReferencePattern } from './promptContext';
@@ -44,20 +44,28 @@ export const MarkdownMedia: React.FC<{
   'data-path-preview'?: unknown;
 }> = ({ src, alt, title, 'data-path-preview': pathPreview }) => {
   const baseDirs = useContext(MarkdownBaseDirContext);
+  const remoteTarget = useContext(MarkdownRemoteContext);
   const sourceAccount = useSourceAttachmentAccount();
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   if (!src) return null;
-  // A preview of a path the agent only mentioned disappears when the file
-  // isn't there; an image the agent embedded keeps its broken-image marker.
-  if (failed) return null;
-  const isPathPreview = pathPreview !== undefined;
-  const handleError = isPathPreview ? () => setFailed(true) : undefined;
 
   // Durango Source description images load through the main process with
-  // the device's repository token (./sourceAttachments.ts).
+  // the device's repository token (./sourceAttachments.ts). Local/relative
+  // paths inside a remote thread or remote markdown preview fetch on demand
+  // from that paired host via orion-attachment://remote/media.
   const resolvedSrc =
     sourceAttachmentSrc(src, sourceAccount) ??
-    (/^(https?|data|blob|orion-attachment|orion-source-attachment):/i.test(src) ? src : localMediaSrc(src, baseDirs));
+    (/^(https?|data|blob|orion-attachment|orion-source-attachment):/i.test(src)
+      ? src
+      : remoteTarget
+        ? remoteMediaSrc(src, remoteTarget, remoteTarget.threadId ? [] : baseDirs)
+        : localMediaSrc(src, baseDirs));
+
+  // A preview of a path the agent only mentioned disappears when the file
+  // isn't there; an image the agent embedded keeps its broken-image marker.
+  if (failedSrc === resolvedSrc) return null;
+  const isPathPreview = pathPreview !== undefined;
+  const handleError = isPathPreview ? () => setFailedSrc(resolvedSrc) : undefined;
 
   if (videoFileNamePattern.test(src)) {
     return (

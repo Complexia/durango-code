@@ -140,6 +140,25 @@ export const localMediaSrc = (src: string, baseDirs: string[]) => {
   return toProtocolUrl(baseDirs.map((dir) => `${dir.replace(/[\\/]+$/, '')}/${relativePath}`));
 };
 
+// Route a markdown media src emitted inside a remote thread (or an already-open
+// remote markdown preview) through the main process so it is fetched on demand
+// from that paired host over LAN or Relay and cached locally.
+export const remoteMediaSrc = (
+  src: string,
+  target: { machineId: string; threadId?: string; projectId?: string },
+  baseDirs: string[] = []
+) => {
+  const params = new URLSearchParams();
+  params.set('machineId', target.machineId);
+  params.set('href', src);
+  if (target.threadId) params.set('threadId', target.threadId);
+  if (target.projectId) params.set('projectId', target.projectId);
+  for (const dir of baseDirs) {
+    if (dir) params.append('baseDir', dir);
+  }
+  return `orion-attachment://remote/media?${params.toString()}`;
+};
+
 // SnapShot files say what they are, so every provider (including those that
 // only get paths) knows the outline describes the captured image.
 export const attachmentPromptLabel = (attachment: FileAttachment) => {

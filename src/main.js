@@ -82,7 +82,7 @@ import { setBrowserManager } from './main/browser-tools.js';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
-import { configureRemoteControl, fetchRemoteThread, forwardAgentEventToRemote, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
+import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
@@ -1356,7 +1356,13 @@ app.whenReady().then(async () => {
 
   protocol.handle(
     attachmentProtocol,
-    createAttachmentProtocolHandler({ getAttachmentDirectoryPath })
+    createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath,
+      resolveRemoteMedia: async (input) => {
+        await remoteControlReady;
+        return fetchRemoteLinkedMedia(input);
+      },
+    })
   );
 
   // Expose deferred promises immediately so any IPC handler invoked while the

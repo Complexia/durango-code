@@ -78,6 +78,7 @@ export {
   cancelRemoteAttachmentUpload,
   fetchRemoteAttachment,
   fetchRemoteLinkedFile,
+  fetchRemoteLinkedMedia,
   listRemoteAttachmentUploads,
   prepareRemoteAttachmentUpload,
 } from './controller-uploads.js';

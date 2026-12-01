@@ -30,47 +30,88 @@ const responseSecurityHeaders = (isSvg) => ({
  * Protocol handler for `orion-attachment://` requests.
  * Canonicalizes paths via `fs.realpath` so symlinks inside the attachment
  * directory cannot escape to arbitrary files, attaches sandbox/nosniff headers,
- * and prevents framing `.svg` documents.
+ * and prevents framing `.svg` documents. When `url.hostname === 'remote'`,
+ * fetches media on demand from the paired remote host into the local cache.
  */
-export const createAttachmentProtocolHandler = ({ getAttachmentDirectoryPath }) => async (request) => {
+export const createAttachmentProtocolHandler = ({
+  getAttachmentDirectoryPath,
+  resolveRemoteMedia,
+}) => async (request) => {
   try {
     const url = new URL(request.url);
-    // The renderer may pass several `path` candidates for one media
-    // reference (e.g. a relative markdown path resolved against the project
-    // dir and against the grok session dir) — serve the first that exists.
-    const requestedPaths = url.searchParams.getAll('path');
-    const attachmentDir = path.resolve(getAttachmentDirectoryPath());
-    const canonicalAttachmentDir = await fs.realpath(attachmentDir).catch(() => attachmentDir);
-    const candidatePaths = requestedPaths.length
-      ? requestedPaths.map((requestedPath) =>
-          path.resolve(
-            /^~[\\/]/.test(requestedPath)
-              ? path.join(os.homedir(), requestedPath.slice(2))
-              : requestedPath
-          )
-        )
-      : [
-          path.resolve(
-            attachmentDir,
-            path.basename(decodeURIComponent(url.pathname.replace(/^\/+/, '')))
-          ),
-        ];
-
     let filePath = null;
     let stats = null;
-    for (const candidate of candidatePaths) {
-      const canonicalCandidate = await fs.realpath(candidate).catch(() => null);
-      if (!canonicalCandidate) continue;
-      const isSavedAttachment = isInsideDirectory(canonicalCandidate, canonicalAttachmentDir);
-      const isMediaPreview = mediaPreviewExtensions.has(
-        path.extname(canonicalCandidate).toLowerCase()
-      );
-      if (!isSavedAttachment && !isMediaPreview) continue;
-      const candidateStats = await fs.stat(canonicalCandidate).catch(() => null);
-      if (candidateStats?.isFile()) {
-        filePath = canonicalCandidate;
-        stats = candidateStats;
-        break;
+
+    if (url.hostname === 'remote') {
+      if (typeof resolveRemoteMedia === 'function') {
+        const machineId = url.searchParams.get('machineId')?.trim() ?? '';
+        const href = url.searchParams.get('href')?.trim() ?? '';
+        const threadId = url.searchParams.get('threadId')?.trim() ?? '';
+        const projectId = url.searchParams.get('projectId')?.trim() ?? '';
+        const baseDirs = url.searchParams
+          .getAll('baseDir')
+          .map((dir) => dir.trim())
+          .filter(Boolean);
+        if (machineId && href) {
+          const resolved = await resolveRemoteMedia({
+            machineId,
+            href,
+            ...(threadId ? { threadId } : {}),
+            ...(projectId ? { projectId } : {}),
+            ...(baseDirs.length ? { baseDirs } : {}),
+            allowStaleCache: Boolean(request.headers.get('range')),
+          });
+          if (resolved?.ok && resolved.localPath) {
+            const canonicalCandidate = await fs.realpath(resolved.localPath).catch(() => null);
+            const isMediaPreview =
+              canonicalCandidate &&
+              mediaPreviewExtensions.has(path.extname(canonicalCandidate).toLowerCase());
+            if (canonicalCandidate && isMediaPreview) {
+              const candidateStats = await fs.stat(canonicalCandidate).catch(() => null);
+              if (candidateStats?.isFile()) {
+                filePath = canonicalCandidate;
+                stats = candidateStats;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // The renderer may pass several `path` candidates for one media
+      // reference (e.g. a relative markdown path resolved against the project
+      // dir and against the grok session dir) — serve the first that exists.
+      const requestedPaths = url.searchParams.getAll('path');
+      const attachmentDir = path.resolve(getAttachmentDirectoryPath());
+      const canonicalAttachmentDir = await fs.realpath(attachmentDir).catch(() => attachmentDir);
+      const candidatePaths = requestedPaths.length
+        ? requestedPaths.map((requestedPath) =>
+            path.resolve(
+              /^~[\\/]/.test(requestedPath)
+                ? path.join(os.homedir(), requestedPath.slice(2))
+                : requestedPath
+            )
+          )
+        : [
+            path.resolve(
+              attachmentDir,
+              path.basename(decodeURIComponent(url.pathname.replace(/^\/+/, '')))
+            ),
+          ];
+
+      for (const candidate of candidatePaths) {
+        const canonicalCandidate = await fs.realpath(candidate).catch(() => null);
+        if (!canonicalCandidate) continue;
+        const isSavedAttachment = isInsideDirectory(canonicalCandidate, canonicalAttachmentDir);
+        const isMediaPreview = mediaPreviewExtensions.has(
+          path.extname(canonicalCandidate).toLowerCase()
+        );
+        if (!isSavedAttachment && !isMediaPreview) continue;
+        const candidateStats = await fs.stat(canonicalCandidate).catch(() => null);
+        if (candidateStats?.isFile()) {
+          filePath = canonicalCandidate;
+          stats = candidateStats;
+          break;
+        }
       }
     }
     if (!filePath) {

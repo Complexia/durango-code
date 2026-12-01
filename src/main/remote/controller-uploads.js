@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { sanitizeAttachmentName } from '../media.js';
+import { mediaPreviewExtensions, sanitizeAttachmentName } from '../media.js';
 import { sleep } from '../lib/async.js';
 import {
   ATTACHMENT_CHUNK_BYTES,
@@ -32,6 +32,31 @@ import { writeFully } from './host-uploads.js';
 // they accept. Progress goes to the renderer as `remote:uploadProgress`.
 
 const UPLOAD_PROGRESS_INTERVAL_MS = 250;
+const REMOTE_MEDIA_CACHE_TTL_MS = 15_000;
+const MAX_REMOTE_MEDIA_CACHE_ENTRIES = 512;
+
+const remoteMediaCache = new Map();
+const remoteMediaInFlight = new Map();
+
+const clearRemoteMediaCache = (machineId = null) => {
+  if (!machineId) {
+    remoteMediaCache.clear();
+    return;
+  }
+  for (const [key, entry] of remoteMediaCache.entries()) {
+    if (entry.machineId === machineId) remoteMediaCache.delete(key);
+  }
+};
+
+const rememberRemoteMedia = (key, machineId, localPath) => {
+  remoteMediaCache.delete(key);
+  remoteMediaCache.set(key, { machineId, localPath, fetchedAt: Date.now() });
+  while (remoteMediaCache.size > MAX_REMOTE_MEDIA_CACHE_ENTRIES) {
+    const oldestKey = remoteMediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    remoteMediaCache.delete(oldestKey);
+  }
+};
 
 /** A refusal from the host (or a problem with the file): retrying won't help. */
 class UploadRefusal extends Error {}
@@ -553,6 +578,7 @@ export const settleHostUploads = (uploads, { ok, error } = {}) => {
 
 /** Abort transfers (all, or one machine's), e.g. when a machine is removed. */
 export const cancelHostUploadTransfers = (reason, machineId = null) => {
+  clearRemoteMediaCache(machineId);
   for (const transfer of [...remoteState.hostUploadTransfers.values()]) {
     if (machineId && transfer.machineId !== machineId) continue;
     remoteState.hostUploadTransfers.delete(transfer.key);
@@ -692,8 +718,9 @@ export const fetchRemoteAttachment = async ({ machineId, path: hostPath } = {}) 
 /**
  * Fetch a linked file on demand from a paired host (resolving relative paths
  * against that host's thread workspace/project/artifact directories). Text
- * files return UTF-8 content directly; binary preview files (PDF/video) are
- * written to the local remote attachment cache so the Code tab can preview them.
+ * files return UTF-8 content directly; binary preview files (PDF/video, or
+ * any media file when `media: true`) are written to the local remote
+ * attachment cache so the Code tab and inline markdown previews can load them.
  */
 export const fetchRemoteLinkedFile = async ({
   machineId,
@@ -701,6 +728,7 @@ export const fetchRemoteLinkedFile = async ({
   threadId,
   projectId,
   baseDirs,
+  media = false,
 } = {}) => {
   try {
     const targetMachineId = String(machineId ?? '');
@@ -713,15 +741,22 @@ export const fetchRemoteLinkedFile = async ({
     const cleanBaseDirs = Array.isArray(baseDirs)
       ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
       : [];
+    const mediaOnly = media === true;
 
-    const first = await clientRequestRef(targetMachineId, {
-      t: 'linkedFileRead',
-      href: requestedHref,
-      ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
-      ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
-      ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
-      offset: 0,
-    });
+    let first;
+    try {
+      first = await clientRequestRef(targetMachineId, {
+        t: 'linkedFileRead',
+        href: requestedHref,
+        ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
+        ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+        ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
+        ...(mediaOnly ? { media: true } : {}),
+        offset: 0,
+      });
+    } catch (error) {
+      return { ...clientErrorResult(error), transportError: true };
+    }
     if (!first.ok) {
       const error =
         first.error === 'Unsupported request.'
@@ -734,7 +769,10 @@ export const fetchRemoteLinkedFile = async ({
     if (!resolvedPath || !Number.isSafeInteger(first.size) || first.size < 0 || first.offset !== 0) {
       throw new Error('The host sent an invalid linked file.');
     }
-    const preview = first.preview === true;
+    if (mediaOnly && !mediaPreviewExtensions.has(path.extname(resolvedPath).toLowerCase())) {
+      return { ok: false, error: 'That file is not a previewable media file.' };
+    }
+    const preview = mediaOnly || first.preview === true;
     const size = first.size;
     const maxBytes = preview ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
     if (size > maxBytes) {
@@ -760,11 +798,16 @@ export const fetchRemoteLinkedFile = async ({
         if (nextOffset !== offset || firstChunk.length === 0 || offset >= size) {
           throw new Error('The host sent an invalid linked file.');
         }
-        const response = await clientRequestRef(targetMachineId, {
-          t: 'linkedFileRead',
-          href: resolvedPath,
-          offset,
-        });
+        let response;
+        try {
+          response = await clientRequestRef(targetMachineId, {
+            t: 'linkedFileRead',
+            href: resolvedPath,
+            offset,
+          });
+        } catch (error) {
+          return { ...clientErrorResult(error), transportError: true };
+        }
         if (!response.ok) {
           return { ok: false, error: response.error ?? 'Could not finish reading the linked file.' };
         }
@@ -821,11 +864,17 @@ export const fetchRemoteLinkedFile = async ({
         if (nextOffset !== offset || offset === 0 || offset >= size) {
           throw new Error('The host sent an invalid linked file.');
         }
-        const response = await clientRequestRef(targetMachineId, {
-          t: 'linkedFileRead',
-          href: resolvedPath,
-          offset,
-        });
+        let response;
+        try {
+          response = await clientRequestRef(targetMachineId, {
+            t: 'linkedFileRead',
+            href: resolvedPath,
+            ...(mediaOnly ? { media: true } : {}),
+            offset,
+          });
+        } catch (error) {
+          return { ...clientErrorResult(error), transportError: true };
+        }
         if (!response.ok) {
           return { ok: false, error: response.error ?? 'Could not finish fetching the linked file.' };
         }
@@ -854,4 +903,89 @@ export const fetchRemoteLinkedFile = async ({
   } catch (error) {
     return clientErrorResult(error);
   }
+};
+
+/**
+ * Fetch and cache an inline media file (image/video) referenced in a remote
+ * thread or remote markdown preview, deduplicating concurrent requests and
+ * serving warm/Range hits directly from the local attachment cache.
+ */
+export const fetchRemoteLinkedMedia = async ({
+  machineId,
+  href,
+  threadId = '',
+  projectId = '',
+  baseDirs = [],
+  allowStaleCache = false,
+  cacheTtlMs = REMOTE_MEDIA_CACHE_TTL_MS,
+} = {}) => {
+  const targetMachineId = String(machineId ?? '').trim();
+  const requestedHref = String(href ?? '').trim();
+  if (!targetMachineId || !requestedHref) {
+    return { ok: false, error: 'The linked media file could not be found.' };
+  }
+  const cleanThreadId = typeof threadId === 'string' ? threadId.trim() : '';
+  const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+  const cleanBaseDirs = Array.isArray(baseDirs)
+    ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
+    : [];
+  const cacheKey = JSON.stringify([
+    targetMachineId,
+    requestedHref,
+    cleanThreadId,
+    cleanProjectId,
+    cleanBaseDirs,
+  ]);
+
+  const cached = remoteMediaCache.get(cacheKey);
+  if (cached && (allowStaleCache || Date.now() - cached.fetchedAt < cacheTtlMs)) {
+    const exists = await fs
+      .access(cached.localPath)
+      .then(() => true)
+      .catch(() => false);
+    if (exists) {
+      return { ok: true, localPath: cached.localPath };
+    }
+    remoteMediaCache.delete(cacheKey);
+  }
+
+  const inFlight = remoteMediaInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    const result = await fetchRemoteLinkedFile({
+      machineId: targetMachineId,
+      href: requestedHref,
+      ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
+      ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+      ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
+      media: true,
+    });
+    if (result.ok && result.localPreviewPath) {
+      rememberRemoteMedia(cacheKey, targetMachineId, result.localPreviewPath);
+      return { ok: true, localPath: result.localPreviewPath, path: result.path };
+    }
+    // If the host is temporarily unreachable, fall back to a previously cached
+    // copy on disk so already-viewed screenshots keep rendering offline.
+    if (result.transportError && cached?.localPath) {
+      const exists = await fs
+        .access(cached.localPath)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        return { ok: true, localPath: cached.localPath };
+      }
+    }
+    if (!result.transportError) {
+      remoteMediaCache.delete(cacheKey);
+    }
+    return { ok: false, error: result.error ?? 'Could not fetch remote media.' };
+  })().finally(() => {
+    if (remoteMediaInFlight.get(cacheKey) === task) {
+      remoteMediaInFlight.delete(cacheKey);
+    }
+  });
+
+  remoteMediaInFlight.set(cacheKey, task);
+  return task;
 };

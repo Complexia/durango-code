@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 import {
   attachmentKindLabel,
@@ -6,7 +8,13 @@ import {
   isHeicFile,
   isImageFile,
   isVideoFile,
+  remoteMediaSrc,
 } from '../src/app/attachments';
+import {
+  MarkdownBaseDirContext,
+  MarkdownMedia,
+  MarkdownRemoteContext,
+} from '../src/app/markdown';
 import {
   codeFilePreviewSrc,
   isPdfFilePath,
@@ -118,5 +126,66 @@ assert.equal(useImageLightbox.getState().index, 0, 'stepping past the end wraps'
 useImageLightbox.getState().close();
 assert.deepEqual(useImageLightbox.getState().images, []);
 assert.equal(useImageLightbox.getState().index, 0);
+
+// Remote inline markdown media routing.
+const remoteUrl = new URL(
+  remoteMediaSrc(
+    '/home/user/shots/sidebar 1.png',
+    { machineId: 'machine-omarchy', threadId: 'thread-42', projectId: 'proj-7' },
+    ['/home/user/repo/docs']
+  )
+);
+assert.equal(remoteUrl.protocol, 'orion-attachment:');
+assert.equal(remoteUrl.hostname, 'remote');
+assert.equal(remoteUrl.pathname, '/media');
+assert.equal(remoteUrl.searchParams.get('machineId'), 'machine-omarchy');
+assert.equal(remoteUrl.searchParams.get('href'), '/home/user/shots/sidebar 1.png');
+assert.equal(remoteUrl.searchParams.get('threadId'), 'thread-42');
+assert.equal(remoteUrl.searchParams.get('projectId'), 'proj-7');
+assert.deepEqual(remoteUrl.searchParams.getAll('baseDir'), ['/home/user/repo/docs']);
+
+const threadRemoteHtml = renderToStaticMarkup(
+  <MarkdownRemoteContext.Provider
+    value={{
+      machineId: 'machine-omarchy',
+      machineName: 'omarchy',
+      threadId: 'thread-42',
+      projectId: 'proj-7',
+    }}
+  >
+    <MarkdownBaseDirContext.Provider value={['/Users/local-mac/repo']}>
+      <MarkdownMedia src="/home/omarchy/shot.png" alt="Remote shot" />
+    </MarkdownBaseDirContext.Provider>
+  </MarkdownRemoteContext.Provider>
+);
+assert.match(threadRemoteHtml, /src="orion-attachment:\/\/remote\/media\?/);
+assert.match(threadRemoteHtml, /machineId=machine-omarchy/);
+assert.match(threadRemoteHtml, /threadId=thread-42/);
+assert.doesNotMatch(
+  threadRemoteHtml,
+  /local-mac/,
+  'Remote threads must not forward the controller machine local baseDirs'
+);
+
+const codePreviewRemoteHtml = renderToStaticMarkup(
+  <MarkdownRemoteContext.Provider
+    value={{ machineId: 'machine-omarchy', machineName: 'omarchy' }}
+  >
+    <MarkdownBaseDirContext.Provider value={['/home/omarchy/repo/docs']}>
+      <MarkdownMedia src="./diagram.png" alt="Remote doc diagram" />
+    </MarkdownBaseDirContext.Provider>
+  </MarkdownRemoteContext.Provider>
+);
+assert.match(codePreviewRemoteHtml, /src="orion-attachment:\/\/remote\/media\?/);
+assert.match(codePreviewRemoteHtml, /baseDir=%2Fhome%2Fomarchy%2Frepo%2Fdocs/);
+
+const webImageInRemoteHtml = renderToStaticMarkup(
+  <MarkdownRemoteContext.Provider
+    value={{ machineId: 'machine-omarchy', machineName: 'omarchy', threadId: 'thread-42' }}
+  >
+    <MarkdownMedia src="https://example.com/pic.png" alt="Web pic" />
+  </MarkdownRemoteContext.Provider>
+);
+assert.match(webImageInRemoteHtml, /src="https:\/\/example\.com\/pic\.png"/);
 
 console.log('Attachment tests passed.');

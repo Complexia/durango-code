@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { linkedFileCandidates } from '../linked-navigation.js';
+import { mediaPreviewExtensions } from '../media.js';
 import {
   ATTACHMENT_CHUNK_BYTES,
   MAX_MIRRORED_ATTACHMENT_BYTES,
@@ -15,6 +16,9 @@ const SAFE_SESSION_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 const isPreviewLinkedFilePath = (filePath) =>
   Boolean(filePath && /\.(pdf|mp4|webm|mov|m4v|ogv|mkv|avi)$/i.test(filePath));
+
+const isMediaLinkedFilePath = (filePath) =>
+  Boolean(filePath && mediaPreviewExtensions.has(path.extname(filePath).toLowerCase()));
 
 const antigravityBrainRoot = (homeDir) => {
   const configured = typeof process.env.ANTIGRAVITY_CLI_HOME === 'string'
@@ -139,22 +143,31 @@ export const handleLinkedFileRead = async (message) => {
     return { ok: false, error: 'The linked file could not be found on that machine.' };
   }
 
+  const mediaOnly = message?.media === true;
+
   for (const candidate of candidates) {
     let handle = null;
     try {
+      if (mediaOnly) {
+        if (!isMediaLinkedFilePath(candidate)) continue;
+        const canonicalCandidate = await fs.realpath(candidate).catch(() => null);
+        if (!canonicalCandidate || !isMediaLinkedFilePath(canonicalCandidate)) continue;
+      }
       handle = await fs.open(candidate, 'r');
       const stats = await handle.stat();
       if (!stats.isFile()) continue;
 
       const preview = isPreviewLinkedFilePath(candidate);
-      const maxBytes = preview ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
+      const maxBytes =
+        preview || mediaOnly ? MAX_MIRRORED_ATTACHMENT_BYTES : MAX_REMOTE_LINKED_TEXT_BYTES;
       if (stats.size > maxBytes) {
         return {
           ok: false,
           tooLarge: true,
-          error: preview
-            ? 'The linked file is too large to preview remotely.'
-            : 'The linked file is too large to open remotely.',
+          error:
+            preview || mediaOnly
+              ? 'The linked file is too large to preview remotely.'
+              : 'The linked file is too large to open remotely.',
         };
       }
       if (offset > stats.size) {
