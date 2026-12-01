@@ -313,7 +313,9 @@ export const ProviderAuthPrompt: React.FC<{
   return (
     <div className="agent-error agent-auth-error">
       <span>
-        {label} is logged out. Authenticate, then send your message again.
+        {providerId === 'claude'
+          ? 'Claude Code CLI is logged out (signing into the Claude desktop app is separate). Authenticate, then send your message again.'
+          : `${label} is logged out. Authenticate, then send your message again.`}
       </span>
       <button
         type="button"

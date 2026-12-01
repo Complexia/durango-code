@@ -40,6 +40,7 @@ export const codexAppServerConfig = (model, input) => {
   const options =
     input.providerOptions && typeof input.providerOptions === 'object' ? input.providerOptions : {};
   const config = {
+    ...(model?.slug ? { model: model.slug } : {}),
     model_reasoning_effort: codexReasoningEffortForModel(model, input.codexReasoningEffort),
     // Same override as the exec paths: 5.6 models default summaries to none.
     model_reasoning_summary: 'detailed',
@@ -178,6 +179,59 @@ const codexErrorInfoSummary = (error) => {
   const label = kind.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
   const status = Number(value?.httpStatusCode);
   return Number.isFinite(status) && status > 0 ? `${label} (HTTP ${status})` : label;
+};
+
+const parseCodexJsonError = (value) => {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(text);
+    const inner = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+    const message = typeof inner?.message === 'string' ? inner.message.trim() : '';
+    const code = typeof inner?.code === 'string' ? inner.code : '';
+    const subreason = typeof inner?.subreason === 'string' ? inner.subreason : '';
+    if (!message && !code && !subreason) return null;
+    return { message, code, subreason };
+  } catch {
+    return null;
+  }
+};
+
+export const isCodexModelCatalogError = (errorOrMessage) => {
+  const raw =
+    typeof errorOrMessage === 'string'
+      ? errorOrMessage
+      : typeof errorOrMessage?.message === 'string'
+        ? errorOrMessage.message
+        : '';
+  if (!raw) return false;
+  const parsed = parseCodexJsonError(raw);
+  if (
+    parsed &&
+    (parsed.subreason === 'model_not_in_accessible_catalog' || parsed.code === 'model_not_found')
+  ) {
+    return true;
+  }
+  return /model_not_in_accessible_catalog|not supported when using codex with a chatgpt account|\bmodel_not_found\b/i.test(
+    raw
+  );
+};
+
+export const formatCodexErrorMessage = (errorOrMessage) => {
+  const raw =
+    typeof errorOrMessage === 'string'
+      ? errorOrMessage.trim()
+      : typeof errorOrMessage?.message === 'string'
+        ? errorOrMessage.message.trim()
+        : '';
+  if (!raw) return '';
+  const parsed = parseCodexJsonError(raw);
+  const cleanMessage = parsed?.message || raw;
+  if (isCodexModelCatalogError(raw)) {
+    const hint = 'Pick another Codex model or update the Codex CLI in Settings → Providers.';
+    return cleanMessage.includes('Settings → Providers') ? cleanMessage : `${cleanMessage} ${hint}`;
+  }
+  return cleanMessage;
 };
 
 export const codexErrorDetail = (error) =>
@@ -541,9 +595,9 @@ export const createCodexAppServerDriver = ({
     clearContinuationTimer();
     resolveRecoveryCompaction?.(false);
     resolveRecoveryCompaction = null;
-    callbacks.onFatal(
-      typeof error === 'string' ? error : error?.message ?? 'Codex app-server protocol error.'
-    );
+    const rawError =
+      typeof error === 'string' ? error : error?.message ?? 'Codex app-server protocol error.';
+    callbacks.onFatal(formatCodexErrorMessage(rawError) || rawError);
   };
 
   const armContinuationTimer = () => {
@@ -579,6 +633,10 @@ export const createCodexAppServerDriver = ({
 
   const userTurnParams = (options = {}) => ({
     threadId,
+    // Always send the selected model on turn/start so resuming a thread still
+    // loaded in the persistent app-server (including after a failed turn or a
+    // mid-thread model switch) never keeps firing the previous model slug.
+    ...(model?.slug ? { model: model.slug } : {}),
     input: codexUserInput(
       `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp) })}${input.prompt}`,
       input.attachments,
@@ -626,9 +684,12 @@ export const createCodexAppServerDriver = ({
   const finishFailedTurn = (turn, fallbackError) => {
     if (ended) return;
     const error = turn.error ?? fallbackError;
-    const errorText = (err) =>
-      (typeof err?.message === 'string' && err.message.trim() ? err.message : '') ||
-      codexErrorDetail(err);
+    const errorText = (err) => {
+      const raw =
+        (typeof err?.message === 'string' && err.message.trim() ? err.message : '') ||
+        codexErrorDetail(err);
+      return formatCodexErrorMessage(raw) || raw;
+    };
     const message =
       errorText(error) ||
       (error !== fallbackError ? errorText(fallbackError) : '') ||

@@ -31,6 +31,10 @@ import {
   shouldShowWorkspaceSyncConsentPrompt,
   WORKSPACE_SYNC_CONSENT_VERSION,
 } from '../workspaceSyncConsent';
+import {
+  collectInitialWorkspacePaths,
+  planInitialWorkspaceRecovery,
+} from '../workspaceRecovery';
 
 export type ProviderAuthCodePromptState = {
   providerId: string;
@@ -662,15 +666,73 @@ export function useAppLifecycleAndAuth({
   // Resolve (and create) the scratch directory No project agents run in.
   useEffect(() => bindNoProjectDirectoryAfterHydration(useOrionStore, setNoProjectPath), [setNoProjectPath]);
 
-  // Sync workspace with first project if none set
+  const [missingProjectPaths, setMissingProjectPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const startupWorkspaceCheckedRef = useRef(false);
+  const noProjectReadyPath = useOrionStore((state) => state.noProject?.path ?? null);
+
+  // Once hydrated and the No project scratch directory is known, verify the
+  // initial workspace/project directories exist on disk so a new or returning
+  // user never starts bound to a deleted folder.
+  useEffect(() => {
+    if (!storeHydrated || !noProjectReadyPath || startupWorkspaceCheckedRef.current) return;
+    if (!window.orion?.checkDirectoriesExist) return;
+    startupWorkspaceCheckedRef.current = true;
+    let cancelled = false;
+    const state = useOrionStore.getState();
+    const selectedThread = state.threads.find((thread) => thread.id === state.selectedThreadId) ?? null;
+    const candidatePaths = collectInitialWorkspacePaths({
+      projects: state.projects,
+      workspacePath: state.workspacePath,
+      selectedThread,
+    });
+    if (candidatePaths.length === 0) return;
+    void window.orion
+      .checkDirectoriesExist(candidatePaths)
+      .then((existingDirs) => {
+        if (cancelled || !existingDirs || typeof existingDirs !== 'object') return;
+        const fresh = useOrionStore.getState();
+        const freshSelectedThread =
+          fresh.threads.find((thread) => thread.id === fresh.selectedThreadId) ?? null;
+        const plan = planInitialWorkspaceRecovery({
+          projects: fresh.projects,
+          noProject: fresh.noProject,
+          workspacePath: fresh.workspacePath,
+          selectedProjectId: fresh.selectedProjectId,
+          selectedThread: freshSelectedThread,
+          existingDirs,
+        });
+        setMissingProjectPaths(new Set(plan.missingProjectPaths));
+        if (plan.threadPatch) {
+          fresh.updateThread(plan.threadPatch.threadId, plan.threadPatch.patch);
+        }
+        if (
+          plan.selectedProjectId !== undefined &&
+          plan.selectedProjectId !== fresh.selectedProjectId &&
+          (plan.threadPatch || !fresh.selectedThreadId)
+        ) {
+          fresh.selectProject(plan.selectedProjectId);
+        }
+        if (plan.workspacePath !== undefined && plan.workspacePath !== fresh.workspacePath) {
+          setWorkspacePath(plan.workspacePath);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [storeHydrated, noProjectReadyPath, setWorkspacePath]);
+
+  // Sync workspace with first existing project if none set.
   useEffect(() => {
     if (!workspacePath && projects.length > 0) {
-      setWorkspacePath(projects[0].path);
+      const candidate = projects.find((project) => !missingProjectPaths.has(project.path));
+      if (candidate) setWorkspacePath(candidate.path);
     }
-  }, [workspacePath, projects, setWorkspacePath]);
+  }, [workspacePath, projects, missingProjectPaths, setWorkspacePath]);
 
   return {
     storeHydrated,
+    missingProjectPaths,
     providerUpdateState,
     providerUpdatesChecking,
     providerUpdatesRunning,

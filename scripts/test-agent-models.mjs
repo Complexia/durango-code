@@ -14,6 +14,7 @@ import {
   claudeModelsFromCatalog,
   claudeOneMillionContextModels,
   clearDiscoveredProviderModels,
+  codexModelsFromAppServerList,
   codexModelsFromCache,
   codexReasoningEffortForModel,
   configureAgentModelsCache,
@@ -21,6 +22,7 @@ import {
   groupAntigravityModelRows,
   grokModelsFromCache,
   invalidateAgentModelsCache,
+  listCodexModels,
   onAgentModelsChanged,
   cursorFrontierModelSlugs,
   cursorFallbackModels,
@@ -1026,6 +1028,76 @@ assert.equal(
   );
   assert.equal(agyLegacyAcpWithDesc[0]?.id, 'antigravity:gemini-4-neon');
   assert.equal(agyLegacyAcpWithDesc[0]?.description, 'Legacy ACP Neon desc');
+
+  // Codex live `model/list` parsing and cache-vs-live fallback behavior.
+  const liveCodex = codexModelsFromAppServerList({
+    data: [
+      {
+        id: 'gpt-5.6-sol',
+        model: 'gpt-5.6-sol',
+        displayName: 'GPT-5.6-Sol',
+        description: 'Fast coding model',
+        hidden: false,
+        isDefault: false,
+        defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }],
+      },
+      {
+        id: 'gpt-6.1-sol',
+        model: 'gpt-6.1-sol',
+        displayName: 'GPT-6.1-Sol',
+        description: 'Default ChatGPT-supported model',
+        hidden: false,
+        isDefault: true,
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
+      },
+      {
+        id: 'hidden-model',
+        model: 'hidden-model',
+        displayName: 'Hidden',
+        hidden: true,
+        isDefault: false,
+      },
+    ],
+  });
+  assert.deepEqual(
+    liveCodex.map((m) => ({ id: m.id, label: m.label, efforts: m.reasoningEfforts })),
+    [
+      { id: 'codex:gpt-6.1-sol', label: 'GPT-6.1 Sol', efforts: ['medium', 'high'] },
+      { id: 'codex:gpt-5.6-sol', label: 'GPT-5.6 Sol', efforts: ['low', 'medium'] },
+    ],
+    'codexModelsFromAppServerList must place isDefault first, filter hidden rows, and space variant labels'
+  );
+
+  let probeCount = 0;
+  const fromEmptyCache = await listCodexModels({
+    fresh: false,
+    checkAvailable: async () => true,
+    readCache: async () => {
+      throw new Error('ENOENT');
+    },
+    probeLive: async () => {
+      probeCount += 1;
+      return liveCodex;
+    },
+  });
+  assert.equal(probeCount, 1, 'missing models_cache.json must fall back to live model/list probe');
+  assert.equal(fromEmptyCache[0]?.slug, 'gpt-6.1-sol');
+
+  const fromFreshProbe = await listCodexModels({
+    fresh: true,
+    checkAvailable: async () => true,
+    readCache: async () => ({
+      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', priority: 1 }],
+    }),
+    probeLive: async () => {
+      probeCount += 1;
+      return liveCodex;
+    },
+  });
+  assert.equal(probeCount, 2, 'fresh discovery must prefer live model/list over stale models_cache.json');
+  assert.equal(fromFreshProbe[0]?.slug, 'gpt-6.1-sol');
 }
 
 console.log('Agent model discovery and cache tests passed.');

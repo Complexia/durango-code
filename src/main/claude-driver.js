@@ -92,7 +92,7 @@ export const loadZod = () => {
 // Prefer an up-to-date user CLI; an older install must not shadow the bundled
 // runtime and prevent Fable 5.1 or current SDK controls from working.
 export const supportsClaudeSdkRuntime = (version) => {
-  const match = String(version).match(/^(\d+)\.(\d+)\.(\d+)/);
+  const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)/);
   if (!match) return false;
   const [major, minor, patch] = match.slice(1).map(Number);
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 261)));
@@ -105,6 +105,9 @@ export const bundledClaudeBinary = () => {
   return existsSync(binary) ? binary : null;
 };
 export let claudeBinaryPromise = null;
+export const invalidateClaudeBinaryCache = () => {
+  claudeBinaryPromise = null;
+};
 export const resolveClaudeBinary = () => {
   claudeBinaryPromise ??= (async () => {
     const binary = await resolveCommandPath('claude');

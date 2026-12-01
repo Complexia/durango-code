@@ -294,6 +294,7 @@ import {
   WORKSPACE_SYNC_CONSENT_VERSION,
   shouldShowWorkspaceSyncConsentPrompt,
 } from './app/workspaceSyncConsent';
+import { isMissingWorkspaceError } from './app/workspaceRecovery';
 import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
@@ -1487,6 +1488,7 @@ const App: React.FC = () => {
 
   const {
     storeHydrated,
+    missingProjectPaths,
     providerUpdateState,
     providerUpdatesChecking,
     providerUpdatesRunning,
@@ -4826,10 +4828,22 @@ const App: React.FC = () => {
   }, []);
 
   const handleNewAgent = () => {
-    // The new agent starts where the most recent thread ran; the project
-    // picker in the new thread changes it.
-    const projectId =
-      findProjectById({ projects, noProject }, latestThreadProjectId)?.id ?? defaultNewThreadProject?.id;
+    // The new agent starts where the most recent thread ran (skipping projects
+    // whose directory is known to be missing on disk); the project picker in
+    // the new thread changes it.
+    const latestProject = findProjectById({ projects, noProject }, latestThreadProjectId);
+    const usableLatest =
+      latestProject && (isNoProjectId(latestProject.id) || !missingProjectPaths.has(latestProject.path))
+        ? latestProject
+        : null;
+    const usableDefault =
+      defaultNewThreadProject &&
+      (isNoProjectId(defaultNewThreadProject.id) || !missingProjectPaths.has(defaultNewThreadProject.path))
+        ? defaultNewThreadProject
+        : (projects.find((project) => !missingProjectPaths.has(project.path)) ??
+            noProject ??
+            defaultNewThreadProject);
+    const projectId = usableLatest?.id ?? usableDefault?.id;
     if (!projectId) {
       void handleAddProject();
       return;
@@ -8040,7 +8054,31 @@ const App: React.FC = () => {
     composerDraft.setStarting(submittedThreadId, false);
     if (!result.ok) {
       restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
-      toast.error(result.error);
+      if (isMissingWorkspaceError(result.error) && noProject) {
+        const failedThread = findThread(useOrionStore.getState().threads, submittedThreadId);
+        const canRebindToNoProject = Boolean(
+          failedThread &&
+            failedThread.summary.messageCount === 0 &&
+            !failedThread.durangoWorkspace &&
+            !Object.values(failedThread.agentSessionIds ?? {}).some(Boolean)
+        );
+        toast.error(result.error, {
+          action: canRebindToNoProject
+            ? {
+                label: 'Switch to No project',
+                onClick: () => {
+                  updateThread(submittedThreadId, { projectId: noProject.id });
+                  selectProject(noProject.id);
+                },
+              }
+            : {
+                label: 'New No project chat',
+                onClick: () => openNewAgentIn(noProject.id),
+              },
+        });
+      } else {
+        toast.error(result.error);
+      }
       return;
     }
     setModelPickerOpen(false);

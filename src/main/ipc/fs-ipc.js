@@ -38,6 +38,22 @@ export function registerFsIpc({
   ipcMain.handle('fs:resolveProjectDirectory', (_event, inputPath, options) =>
     resolveProjectDirectory(inputPath, { create: options?.create === true })
   );
+  ipcMain.handle('fs:checkDirectoriesExist', async (_event, rawPaths) => {
+    const paths = Array.isArray(rawPaths)
+      ? [...new Set(rawPaths.filter((p) => typeof p === 'string' && p.trim()))].slice(0, 200)
+      : [];
+    const entries = await Promise.all(
+      paths.map(async (dirPath) => {
+        try {
+          const stat = await fs.stat(dirPath);
+          return [dirPath, stat.isDirectory()];
+        } catch {
+          return [dirPath, false];
+        }
+      })
+    );
+    return Object.fromEntries(entries);
+  });
 
   // Agents started without a project run in an Orion-owned scratch directory.
   ipcMain.handle('app:getNoProjectDir', async () => {

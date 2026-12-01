@@ -14,10 +14,10 @@ import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContex
 import { codexBrowserOptionsForIntegration } from '../codex-browser-integration.js';
 import { codexAppServerManager } from '../codex-app-server-manager.js';
 import { spawnCodexServerProcess } from '../codex-server-process.js';
-import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, runCodexGoalOp, steerCodexAppServerRun, CODEX_IMAGE_MIME_TYPES } from '../codex-driver.js';
+import { codexGoalRunDrivers, codexSteerableRunDrivers, createCodexAppServerDriver, isCodexModelCatalogError, runCodexGoalOp, steerCodexAppServerRun, CODEX_IMAGE_MIME_TYPES } from '../codex-driver.js';
 import { antigravityEnvForOptions, commandForModel, resolveAntigravityLayeredOptions } from '../command-for-model.js';
 import { durangoAgentEnv } from '../durango-agent-env.js';
-import { validateAgentWorkspace } from '../agent-run-preflight.js';
+import { NO_PROJECT_ID, prepareAgentWorkspace } from '../agent-run-preflight.js';
 import { ACP_MAX_IMAGE_BYTES, NATIVE_IMAGE_MIME_TYPES } from '../acp-prompt-blocks.js';
 import { CLAUDE_IMAGE_MIME_TYPES } from '../claude-input.js';
 import { DEFAULT_PREFLIGHT_MAX_IMAGE_BYTES, ImageValidationError, SUPPORTED_IMAGE_MIME_TYPES, validateAttachmentImages } from '../image-validation.js';
@@ -39,7 +39,7 @@ import { ackSubagentReports, discardSubagentReports, handleSubagentResult, handl
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from '../thread-reader-routing.js';
 import { titleFromResponseText, utilityReplyFromOutput } from '../utility-reply.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
+import { clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
 import { getNoProjectDirectoryPath } from '../paths.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, waitForAgentThreadShutdowns } from '../run-registry.js';
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
@@ -348,18 +348,27 @@ export function registerAgentTurnIpc({
     }
     let turnStarted = false;
     try {
-      if (!input?.threadId || !input?.projectPath || !input?.prompt || !input?.modelId) {
+      if (
+        !input?.threadId ||
+        !input?.prompt ||
+        !input?.modelId ||
+        (!input?.projectPath && input?.projectId !== NO_PROJECT_ID)
+      ) {
         return { ok: false, error: 'Missing threadId, projectPath, prompt, or modelId.' };
       }
-      // The No project scratch directory is Orion's own; recreate it if it was
-      // cleaned up rather than failing the chat.
-      if (path.resolve(input.projectPath) === getNoProjectDirectoryPath()) {
-        await fs.mkdir(input.projectPath, { recursive: true });
-      }
+      // The No project scratch directory is Orion's own; normalize stale
+      // persisted paths and recreate it if cleaned up rather than failing.
+      const preparedWorkspace = await prepareAgentWorkspace({
+        projectId: input.projectId,
+        projectPath: input.projectPath,
+        noProjectDir: getNoProjectDirectoryPath(),
+      });
       await getBundledSkillsReady();
-      const workspaceError = await validateAgentWorkspace(input.projectPath);
-      if (workspaceError) {
-        return { ok: false, error: workspaceError };
+      if (!preparedWorkspace.ok) {
+        return { ok: false, error: preparedWorkspace.error };
+      }
+      if (preparedWorkspace.projectPath !== input.projectPath) {
+        input = { ...input, projectPath: preparedWorkspace.projectPath };
       }
 
       // A newly opened window can submit a turn while startup cleanup is still
@@ -1367,6 +1376,11 @@ export function registerAgentTurnIpc({
                 : '';
           fatalError = text || null;
           fatalMeta = meta && typeof meta === 'object' ? meta : null;
+          if (model.providerId === 'codex' && isCodexModelCatalogError(text)) {
+            clearDiscoveredProviderModels('codex');
+            invalidateAgentModelsCache();
+            void getAgentModels({ fresh: true }).catch(() => {});
+          }
           // Non-persistent Antigravity runs send bounded `session/close` inside
           // finalizeRun before killing the child so `--process-per-session` workers
           // exit cleanly.

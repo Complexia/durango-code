@@ -417,7 +417,7 @@ export const createCodexBotHarness = ({
       model: model.slug,
       sandbox: 'danger-full-access',
       approvalPolicy: 'never',
-      config,
+      config: { ...(model?.slug ? { model: model.slug } : {}), ...config },
       ...(instructions ? { developerInstructions: instructions } : {}),
     };
     if (resumeSessionId) {
@@ -446,7 +446,12 @@ export const createCodexBotHarness = ({
         const done = new Promise((resolve) => {
           turnWaiter = resolve;
         });
-        const started = await peer.request('turn/start', { threadId, input: input(text), ...(effort ? { effort } : {}) });
+        const started = await peer.request('turn/start', {
+          threadId,
+          ...(model?.slug ? { model: model.slug } : {}),
+          input: input(text),
+          ...(effort ? { effort } : {}),
+        });
         if (started.error) {
           turnWaiter = null;
           return { ok: false, error: errorText(started.error) };

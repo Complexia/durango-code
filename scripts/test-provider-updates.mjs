@@ -37,6 +37,8 @@ import {
   isNativeClaudeInstall,
   miseToolForPath,
   miseUpgradeCommand,
+  parseJsonFromOutput,
+  parseProviderAuthStatusOutput,
   providerUpdaterConfigs,
   readClaudeUpdateChannel,
   readCliVersion,
@@ -1353,6 +1355,28 @@ exit 0
     const src = await readFile(new URL(rel, import.meta.url), 'utf8');
     assert.doesNotMatch(src, /<select\b/i, `${rel} must use custom SelectMenu instead of native <select>`);
   }
+  // Claude auth status parsing: multi-line JSON with shell chatter / stderr warnings
+  // must remain authenticated, and logged-out JSON with non-zero exit must classify
+  // cleanly as unauthenticated rather than "Status unavailable".
+  const noisyLoggedInStdout = `Welcome from .zprofile\n{\n  "loggedIn": true,\n  "authMethod": "claude.ai",\n  "email": "user@example.com"\n}\n`;
+  assert.equal(parseJsonFromOutput(noisyLoggedInStdout)?.loggedIn, true);
+  const claudeLoggedIn = parseProviderAuthStatusOutput(claudeConfig, {
+    stdout: noisyLoggedInStdout,
+    stderr: 'Warning: some shell notice',
+  });
+  assert.equal(claudeLoggedIn.authenticated, true);
+  assert.equal(claudeLoggedIn.status, 'authenticated');
+  assert.equal(claudeLoggedIn.detail, 'user@example.com');
+
+  const claudeLoggedOutExit1 = parseProviderAuthStatusOutput(claudeConfig, {
+    stdout: '{\n  "loggedIn": false,\n  "authMethod": "none"\n}\n',
+    stderr: '',
+    failed: true,
+    errorMessage: 'Command failed with exit code 1',
+  });
+  assert.equal(claudeLoggedOutExit1.authenticated, false);
+  assert.equal(claudeLoggedOutExit1.status, 'unauthenticated');
+  assert.equal(claudeLoggedOutExit1.label, 'Not authenticated');
 }
 
 console.log('Provider update regression tests passed.');

@@ -27,7 +27,7 @@ import { spawn } from 'node:child_process';
 import { getWhatsNew, markWhatsNewSeen } from './main/whats-new.js';
 import { relaunchApp } from './main/linux-relaunch.js';
 import { appUpdateDownloadedVersion, appUpdateState, checkForAppUpdate, getAppIconPath, initializeAppUpdater, installDownloadedLinuxUpdate, invalidateAppUpdateDownload, publishAppUpdateState, scheduleAppUpdateChecks, waitForAppUpdateStagedForInstall } from './main/app-updater.js';
-import { claudeSdkSessions, disposeAllClaudeSdkSessions } from './main/claude-driver.js';
+import { claudeSdkSessions, disposeAllClaudeSdkSessions, invalidateClaudeBinaryCache } from './main/claude-driver.js';
 import { unwatchUserActions } from './main/user-actions.js';
 import { redactSecrets, startSecretFileSweeps } from './main/secret-requests.js';
 import { devServerUrlForPort, killDevServers, listDevServers } from './main/dev-servers.js';
@@ -1540,6 +1540,13 @@ app.whenReady().then(async () => {
           clearDiscoveredProviderModels('antigravity');
           void antigravitySessionManager.disposeAll();
         }
+        if (providerIds.includes('codex')) {
+          clearDiscoveredProviderModels('codex');
+          void codexAppServerManager.recycle();
+        }
+        if (providerIds.includes('claude')) {
+          invalidateClaudeBinaryCache();
+        }
         invalidateAgentModelsCache();
         clearProviderUsageLimitsCache(providerIds);
         getAgentModels({ fresh: true }).catch(() => {});
@@ -2935,6 +2942,12 @@ ipcMain.handle('providers:updateAll', async (_event, input = {}) => {
     }
 
     const cancelled = operation.controller.signal.aborted || results.some((result) => result.cancelled);
+    const updatedProviderIds = new Set(results.filter((result) => result.ok).map((result) => result.id));
+    if (updatedProviderIds.has('claude')) invalidateClaudeBinaryCache();
+    if (updatedProviderIds.has('codex')) {
+      clearDiscoveredProviderModels('codex');
+      void codexAppServerManager.recycle();
+    }
     invalidateAgentModelsCache();
     const state = cancelled ? checkedState : await checkProviderUpdates(input);
     const failed = results.filter((result) => !result.ok && !result.cancelled);
@@ -3040,11 +3053,16 @@ ipcMain.handle('providers:authenticate', async (event, input) => {
         clearDiscoveredProviderModels('antigravity');
         void antigravitySessionManager.disposeAll();
       }
+      if (providerId === 'codex') {
+        clearDiscoveredProviderModels('codex');
+        void codexAppServerManager.recycle();
+      }
+      if (providerId === 'claude') {
+        invalidateClaudeBinaryCache();
+      }
       invalidateAgentModelsCache();
       clearProviderUsageLimitsCache([providerId]);
-      if (!sender.isDestroyed()) {
-        sender.send('providers:authenticated', { providerId });
-      }
+      sendToAllWindows('providers:authenticated', { providerId });
     });
   }
   return safeResult;

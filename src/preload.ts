@@ -88,6 +88,7 @@ const orionApi: OrionBridgeApi = {
   browseDirectories: (requestedPath) => ipcRenderer.invoke(IPC_CHANNELS.fs.browseDirectories, requestedPath),
   resolveProjectDirectory: (inputPath, options) =>
     ipcRenderer.invoke(IPC_CHANNELS.fs.resolveProjectDirectory, inputPath, options),
+  checkDirectoriesExist: (paths) => ipcRenderer.invoke(IPC_CHANNELS.fs.checkDirectoriesExist, paths),
   getNoProjectDir: () => ipcRenderer.invoke(IPC_CHANNELS.fs.getNoProjectDir),
 
   // File system

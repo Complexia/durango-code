@@ -12,6 +12,8 @@ import {
   codexErrorDetail,
   codexStatsFromTokenUsage,
   createCodexAppServerDriver,
+  formatCodexErrorMessage,
+  isCodexModelCatalogError,
   isRecoverableCodexContextError,
 } from '../src/main/codex-driver.js';
 import { commandForModel } from '../src/main/command-for-model.js';
@@ -126,6 +128,16 @@ assert.deepEqual(
   requests.map((request) => request.method),
   ['initialize', 'thread/resume', 'turn/start'],
   'Orion must delegate the initial compaction decision to turn/start'
+);
+assert.equal(
+  requests[1].params.config.model,
+  model.slug,
+  'codexAppServerConfig must override $CODEX_HOME/config.toml model'
+);
+assert.equal(
+  requests[2].params.model,
+  model.slug,
+  'turn/start must send the selected model so resuming a loaded thread applies model switches'
 );
 driver.handleMessage({
   jsonrpc: '2.0',
@@ -1482,6 +1494,9 @@ await astraDriver.dispose();
     const runMainFatalWiring = (invoke) => {
       const emitted = [];
       let killed = 0;
+      const clearedProviders = [];
+      let catalogInvalidated = 0;
+      let catalogFreshRefreshes = 0;
       const harness = new Function(
         'event',
         'runId',
@@ -1501,6 +1516,10 @@ await astraDriver.dispose();
         'antigravityRunDrivers',
         'subagentTracker',
         'finishReasoningActivity',
+        'isCodexModelCatalogError',
+        'clearDiscoveredProviderModels',
+        'invalidateAgentModelsCache',
+        'getAgentModels',
         `
         let stderr = '';
         let stdoutSeen = false;
@@ -1548,9 +1567,24 @@ await astraDriver.dispose();
         new Map(),
         new Map(),
         { dispose: () => {} },
-        () => {}
+        () => {},
+        isCodexModelCatalogError,
+        (providerId) => clearedProviders.push(providerId),
+        () => {
+          catalogInvalidated += 1;
+        },
+        async (opts) => {
+          if (opts?.fresh) catalogFreshRefreshes += 1;
+          return [];
+        }
       );
-      return Promise.resolve(invoke(harness)).then(() => ({ emitted, killed }));
+      return Promise.resolve(invoke(harness)).then(() => ({
+        emitted,
+        killed,
+        clearedProviders,
+        catalogInvalidated,
+        catalogFreshRefreshes,
+      }));
     };
 
     const fromOnFatal = await runMainFatalWiring(async ({ callbacks }) => {
@@ -1566,6 +1600,17 @@ await astraDriver.dispose();
     const fatalEvent = fromOnFatal.emitted.find((ev) => ev.type === 'error');
     assert.equal(fatalEvent?.exitCode, 1);
     assert.equal(fatalEvent?.error, 'Rate limit exceeded');
+    assert.equal(fromOnFatal.catalogFreshRefreshes, 0);
+
+    const fromCatalogFatal = await runMainFatalWiring(async ({ callbacks }) => {
+      callbacks.onFatal(
+        "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account. Pick another Codex model or update the Codex CLI in Settings → Providers."
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(fromCatalogFatal.clearedProviders, ['codex']);
+    assert.equal(fromCatalogFatal.catalogInvalidated, 1);
+    assert.equal(fromCatalogFatal.catalogFreshRefreshes, 1);
     assert.equal(fatalEvent?.providerId, 'codex');
     assert.equal(fatalEvent?.retryable, true);
     assert.equal(fatalEvent?.resumeWith, 'continue');
@@ -1628,6 +1673,24 @@ for (const reason of [
   assert.deepEqual(sessionIds, [], 'the renderer must retain the original native session id');
   await resumeDriver.dispose();
 }
+
+// Codex catalog errors wrapped in raw JSON must surface clean, actionable copy.
+const catalogRawError = JSON.stringify({
+  type: 'error',
+  status: 400,
+  error: {
+    type: 'invalid_request_error',
+    message: "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
+    code: 'model_not_found',
+    subreason: 'model_not_in_accessible_catalog',
+  },
+});
+assert.equal(isCodexModelCatalogError(catalogRawError), true);
+assert.equal(isCodexModelCatalogError('network timeout'), false);
+const formattedCatalogError = formatCodexErrorMessage(catalogRawError);
+assert.match(formattedCatalogError, /The 'gpt-6\.2-sol' model is not supported/);
+assert.match(formattedCatalogError, /Settings → Providers/);
+assert.doesNotMatch(formattedCatalogError, /"subreason"/);
 
 console.log('Codex native compaction, Astra capabilities, resume preservation, and context recovery lifecycle tests passed.');
 app.quit();

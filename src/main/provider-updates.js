@@ -4,6 +4,7 @@ import os from 'node:os';
 import { readFile, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import {
+  execFileAsync,
   guardShellCommandForMise,
   loginShell,
   resolveCommandPath,
@@ -507,12 +508,51 @@ export const parseAntigravityModelRows = (output) =>
     .filter((line) => /^[A-Za-z0-9][\w.\-/]*\t+\S/.test(line.trim()));
 
 export const parseJsonFromOutput = (output) => {
-  const text = String(output || '').trim();
+  const text = String(output || '')
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .trim();
   if (!text) return null;
 
   try {
     return JSON.parse(text);
   } catch {}
+
+  // Extract balanced JSON objects (including multi-line pretty-printed output
+  // such as `claude auth status` when shell profile chatter or warnings share
+  // the stream), preferring the last complete object.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+  const objects = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        objects.push(text.slice(start, index + 1));
+        start = -1;
+      }
+    }
+  }
+  for (let index = objects.length - 1; index >= 0; index -= 1) {
+    try {
+      return JSON.parse(objects[index]);
+    } catch {}
+  }
 
   const jsonLine = text
     .split(/\r?\n/)
@@ -592,8 +632,150 @@ export const getFxAuthStatus = async () => {
   };
 };
 
+export const parseProviderAuthStatusOutput = (
+  config,
+  { stdout = '', stderr = '', failed = false, errorMessage = '' } = {}
+) => {
+  const output = `${stdout}\n${stderr}`.trim() || String(errorMessage || '').trim();
+  // Prefer parsing stdout alone before combining with stderr so warnings on
+  // stderr never corrupt clean JSON output (e.g. `claude auth status`).
+  const parsed = parseJsonFromOutput(stdout) ?? parseJsonFromOutput(output);
+  const lowerOutput = output.toLowerCase();
+
+  if (config.id === 'claude') {
+    if (parsed && typeof parsed.loggedIn === 'boolean') {
+      const authenticated = parsed.loggedIn === true;
+      return {
+        authenticated,
+        status: authenticated ? 'authenticated' : 'unauthenticated',
+        label: authenticated ? 'Authenticated' : 'Not authenticated',
+        detail: authenticated
+          ? parsed.email || parsed.authMethod || 'Authenticated'
+          : 'Not signed in to Claude Code CLI.',
+      };
+    }
+    const explicitlyLoggedOut =
+      /not logged|not authenticated|unauth|login required|sign in required|"loggedIn"\s*:\s*false/i.test(
+        output
+      );
+    const explicitlyLoggedIn =
+      !explicitlyLoggedOut &&
+      /logged in|authenticated|"loggedIn"\s*:\s*true/i.test(output);
+    if (explicitlyLoggedIn || explicitlyLoggedOut || !failed) {
+      return {
+        authenticated: explicitlyLoggedIn,
+        status: explicitlyLoggedIn ? 'authenticated' : 'unauthenticated',
+        label: explicitlyLoggedIn ? 'Authenticated' : 'Not authenticated',
+        detail: parsed?.email || parsed?.authMethod || output,
+      };
+    }
+  }
+
+  if (failed) {
+    const message = String(errorMessage || output).trim();
+    const unauthenticated = /unauth|not logged|not authenticated|login required|sign in required/i.test(
+      message
+    );
+    return {
+      authenticated: unauthenticated ? false : null,
+      status: unauthenticated ? 'unauthenticated' : 'error',
+      label: unauthenticated ? 'Not authenticated' : 'Status unavailable',
+      detail: message,
+    };
+  }
+
+  if (config.id === 'codex') {
+    const authenticated = /logged in/i.test(output) && !/not logged in/i.test(output);
+    return {
+      authenticated,
+      status: authenticated ? 'authenticated' : 'unauthenticated',
+      label: authenticated ? 'Authenticated' : 'Not authenticated',
+      detail: output,
+    };
+  }
+
+  if (config.id === 'cursor') {
+    const authenticated = parsed
+      ? parsed.isAuthenticated === true || parsed.status === 'authenticated'
+      : /authenticated|logged in/i.test(output) && !/not authenticated|not logged/i.test(output);
+    return {
+      authenticated,
+      status: authenticated ? 'authenticated' : 'unauthenticated',
+      label: authenticated ? 'Authenticated' : 'Not authenticated',
+      detail: parsed?.message || parsed?.status || output,
+    };
+  }
+
+  if (config.id === 'grok') {
+    const authenticated =
+      /logged in|available models|default model/i.test(output) &&
+      !/not logged|unauthenticated|login required|sign in required/i.test(output);
+    return {
+      authenticated,
+      status: authenticated ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
+      label: authenticated ? 'Authenticated' : 'Not authenticated',
+      detail: output.split(/\r?\n/).find((line) => line.trim()) || output,
+    };
+  }
+
+  if (config.id === 'kimi') {
+    // `kimi provider list` prints the managed provider row (source=oauth)
+    // and the default model when the CLI is configured and logged in.
+    const authenticated =
+      /source=oauth|default model/i.test(output) &&
+      !/not logged|login required|unauthenticated|authentication required/i.test(output);
+    return {
+      authenticated,
+      status: authenticated ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
+      label: authenticated ? 'Authenticated' : 'Not authenticated',
+      detail: output.split(/\r?\n/).find((line) => line.trim()) || output,
+    };
+  }
+
+  if (config.id === 'antigravity') {
+    const rows = parseAntigravityModelRows(output);
+    const ready = rows.length > 0;
+    return {
+      authenticated: ready,
+      status: ready ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
+      label: ready ? 'Signed in' : 'Not signed in',
+      detail: ready
+        ? `Signed in — ${rows.length} model${rows.length === 1 ? '' : 's'} available`
+        : output.split(/\r?\n/).find((line) => line.trim() && !/^Fetching/i.test(line)) || output,
+    };
+  }
+
+  if (config.id === 'opencode') {
+    const models = output
+      .replace(/\u001b\[[0-9;]*m/g, '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._:/-]*$/i.test(line));
+    const ready = models.length > 0;
+    return {
+      authenticated: ready,
+      status: ready ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
+      label: ready ? 'Ready' : 'No models available',
+      detail: ready
+        ? `Ready — ${models.length} model${models.length === 1 ? '' : 's'} available`
+        : output,
+    };
+  }
+
+  const authenticated =
+    /authenticated|logged in|signed in/i.test(output) &&
+    !/not authenticated|not logged|signed out/i.test(output);
+  return {
+    authenticated,
+    status: authenticated ? 'authenticated' : 'unknown',
+    label: authenticated ? 'Authenticated' : 'Unknown',
+    detail: output,
+  };
+};
+
 export const getProviderAuthStatus = async (config) => {
-  if (!(await resolveCommandPath(config.command))) {
+  const commandPath = await resolveCommandPath(config.command);
+  if (!commandPath) {
     return {
       authenticated: false,
       status: 'missing',
@@ -620,120 +802,23 @@ export const getProviderAuthStatus = async (config) => {
   }
 
   try {
-    const command = [config.command, ...config.statusCommand].map(shellQuote).join(' ');
-    const { stdout, stderr } = await runShellCommand(command, 15000);
-    const output = `${stdout}\n${stderr}`.trim();
-    const parsed = parseJsonFromOutput(output);
-    const lowerOutput = output.toLowerCase();
-
-    if (config.id === 'codex') {
-      const authenticated = /logged in/i.test(output) && !/not logged in/i.test(output);
-      return {
-        authenticated,
-        status: authenticated ? 'authenticated' : 'unauthenticated',
-        label: authenticated ? 'Authenticated' : 'Not authenticated',
-        detail: output,
-      };
-    }
-
-    if (config.id === 'claude') {
-      const authenticated = parsed
-        ? parsed.loggedIn === true
-        : /logged in|authenticated/i.test(output) && !/not logged/i.test(output);
-      return {
-        authenticated,
-        status: authenticated ? 'authenticated' : 'unauthenticated',
-        label: authenticated ? 'Authenticated' : 'Not authenticated',
-        detail: parsed?.email || parsed?.authMethod || output,
-      };
-    }
-
-    if (config.id === 'cursor') {
-      const authenticated = parsed
-        ? parsed.isAuthenticated === true || parsed.status === 'authenticated'
-        : /authenticated|logged in/i.test(output) && !/not authenticated|not logged/i.test(output);
-      return {
-        authenticated,
-        status: authenticated ? 'authenticated' : 'unauthenticated',
-        label: authenticated ? 'Authenticated' : 'Not authenticated',
-        detail: parsed?.message || parsed?.status || output,
-      };
-    }
-
-    if (config.id === 'grok') {
-      const authenticated =
-        /logged in|available models|default model/i.test(output) &&
-        !/not logged|unauthenticated|login required|sign in required/i.test(output);
-      return {
-        authenticated,
-        status: authenticated ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
-        label: authenticated ? 'Authenticated' : 'Not authenticated',
-        detail: output.split(/\r?\n/).find((line) => line.trim()) || output,
-      };
-    }
-
-    if (config.id === 'kimi') {
-      // `kimi provider list` prints the managed provider row (source=oauth)
-      // and the default model when the CLI is configured and logged in.
-      const authenticated =
-        /source=oauth|default model/i.test(output) &&
-        !/not logged|login required|unauthenticated|authentication required/i.test(output);
-      return {
-        authenticated,
-        status: authenticated ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
-        label: authenticated ? 'Authenticated' : 'Not authenticated',
-        detail: output.split(/\r?\n/).find((line) => line.trim()) || output,
-      };
-    }
-
-    if (config.id === 'antigravity') {
-      const rows = parseAntigravityModelRows(output);
-      const ready = rows.length > 0;
-      return {
-        authenticated: ready,
-        status: ready ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
-        label: ready ? 'Signed in' : 'Not signed in',
-        detail: ready
-          ? `Signed in — ${rows.length} model${rows.length === 1 ? '' : 's'} available`
-          : output.split(/\r?\n/).find((line) => line.trim() && !/^Fetching/i.test(line)) || output,
-      };
-    }
-
-    if (config.id === 'opencode') {
-      const models = output
-        .replace(/\u001b\[[0-9;]*m/g, '')
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._:/-]*$/i.test(line));
-      const ready = models.length > 0;
-      return {
-        authenticated: ready,
-        status: ready ? 'authenticated' : lowerOutput ? 'unauthenticated' : 'unknown',
-        label: ready ? 'Ready' : 'No models available',
-        detail: ready
-          ? `Ready — ${models.length} model${models.length === 1 ? '' : 's'} available`
-          : output,
-      };
-    }
-
-    const authenticated =
-      /authenticated|logged in|signed in/i.test(output) &&
-      !/not authenticated|not logged|signed out/i.test(output);
-    return {
-      authenticated,
-      status: authenticated ? 'authenticated' : 'unknown',
-      label: authenticated ? 'Authenticated' : 'Unknown',
-      detail: output,
-    };
+    // Run the resolved Claude binary directly on POSIX so shell profile noise
+    // (`~/.zprofile` / `~/.zshrc`) cannot mix into `claude auth status` JSON.
+    const { stdout, stderr } =
+      config.id === 'claude' && process.platform !== 'win32'
+        ? await execFileAsync(commandPath, config.statusCommand, {
+            timeout: 15000,
+            env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+          })
+        : await runShellCommand([config.command, ...config.statusCommand].map(shellQuote).join(' '), 15000);
+    return parseProviderAuthStatusOutput(config, { stdout, stderr });
   } catch (error) {
-    const message = getProcessErrorMessage(error);
-    const unauthenticated = /unauth|not logged|login required|sign in required/i.test(message);
-    return {
-      authenticated: unauthenticated ? false : null,
-      status: unauthenticated ? 'unauthenticated' : 'error',
-      label: unauthenticated ? 'Not authenticated' : 'Status unavailable',
-      detail: message,
-    };
+    return parseProviderAuthStatusOutput(config, {
+      stdout: typeof error?.stdout === 'string' ? error.stdout : '',
+      stderr: typeof error?.stderr === 'string' ? error.stderr : '',
+      failed: true,
+      errorMessage: getProcessErrorMessage(error),
+    });
   }
 };
 

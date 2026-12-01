@@ -1844,6 +1844,8 @@ type OrionCodexBrowserIntegrationStatus = {
         inputPath: string,
         options?: { create?: boolean }
       ) => Promise<{ ok: true; path: string; created: boolean } | { ok: false; error: string }>;
+      /** Checks which candidate paths currently exist as directories on disk. */
+      checkDirectoriesExist: (paths: string[]) => Promise<Record<string, boolean>>;
       /** Creates (if needed) and returns the working directory for agents run without a project. */
       getNoProjectDir: () => Promise<string>;
       readDirectory: (dirPath: string) => Promise<Array<{

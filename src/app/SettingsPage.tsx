@@ -1488,7 +1488,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                           ? raw
                           : `Authenticated as ${raw}`;
                   } else if (status?.auth?.authenticated === false) {
-                    subtitle = 'Available – Installed and ready, but authentication could not be verified.';
+                    subtitle =
+                      provider.id === 'claude'
+                        ? 'Not signed in – Claude Code CLI uses a separate sign-in from the Claude desktop app.'
+                        : 'Available – Installed and ready, but authentication could not be verified.';
                   } else if (status?.installed) {
                     subtitle = 'Available – Installed and ready.';
                   } else {

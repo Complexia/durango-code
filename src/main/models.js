@@ -4,6 +4,7 @@ import path from 'node:path';
 import { checkCommandAvailable, execFileAsync, resolveCommandPath, shellPathSyncPromise } from './shell-env.js';
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
+import { codexAppServerManager } from './codex-app-server-manager.js';
 
 export const normalizeModelDescription = (value) => {
   if (typeof value !== 'string') return undefined;
@@ -1135,13 +1136,159 @@ export const codexModelsFromCache = (cache) => {
     });
 };
 
-export const listCodexModels = async () => {
-  if (!(await checkCommandAvailable('codex'))) return [];
+export const codexModelsFromAppServerList = (response) => {
+  const rows = Array.isArray(response?.data) ? response.data : [];
+  const seen = new Set();
+  const mapped = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || row.hidden === true) continue;
+    const slug = String(row.model || row.id || '').trim();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    const reasoningEfforts = effortValues(row.supportedReasoningEfforts, 'reasoningEffort');
+    const description = normalizeModelDescription(row.description);
+    mapped.push({
+      isDefault: row.isDefault === true,
+      model: {
+        id: `codex:${slug}`,
+        providerId: 'codex',
+        providerLabel: 'Codex',
+        label: codexModelLabel(row.displayName, slug),
+        slug,
+        command: 'codex',
+        ...(description ? { description } : {}),
+        ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+        ...(typeof row.defaultReasoningEffort === 'string' && row.defaultReasoningEffort
+          ? { defaultReasoningEffort: row.defaultReasoningEffort }
+          : {}),
+      },
+    });
+  }
+  const defaultIndex = mapped.findIndex((entry) => entry.isDefault);
+  if (defaultIndex > 0) {
+    const [defaultEntry] = mapped.splice(defaultIndex, 1);
+    mapped.unshift(defaultEntry);
+  }
+  return mapped.map((entry) => entry.model);
+};
+
+export const probeCodexModelsOverAppServer = async ({
+  acquireServer = () => codexAppServerManager.acquire(),
+  timeoutMs = 5000,
+} = {}) => {
+  let lease = null;
   try {
-    return codexModelsFromCache(await readJsonFile(codexModelsCachePath()));
+    lease = await acquireServer();
+    const child = lease?.child;
+    if (!child?.stdin || !child?.stdout) return [];
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let buffer = '';
+      let nextId = 1;
+      const pending = new Map();
+
+      const finish = (models) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.stdout?.off?.('data', onData);
+        child.off?.('exit', onExit);
+        child.off?.('close', onExit);
+        resolve(models);
+      };
+
+      const sendRequest = (method, params) =>
+        new Promise((resolveReq) => {
+          const id = nextId++;
+          pending.set(id, resolveReq);
+          try {
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+          } catch {
+            pending.delete(id);
+            resolveReq({ error: 'write_failed' });
+          }
+        });
+
+      const onData = (chunk) => {
+        buffer += chunk.toString();
+        let nl;
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg?.id !== undefined && pending.has(msg.id)) {
+            const resolver = pending.get(msg.id);
+            pending.delete(msg.id);
+            resolver(msg);
+          }
+        }
+      };
+
+      const onExit = () => finish([]);
+      const timer = setTimeout(() => finish([]), Math.max(500, timeoutMs));
+      timer.unref?.();
+
+      child.stdout.on('data', onData);
+      child.once?.('exit', onExit);
+      child.once?.('close', onExit);
+
+      void (async () => {
+        const init = await sendRequest('initialize', {
+          clientInfo: { name: 'orion', title: 'Durango Code', version: '0.0.0' },
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        });
+        if (settled || init?.error) return finish([]);
+        try {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
+        } catch {
+          return finish([]);
+        }
+        const listed = await sendRequest('model/list', { includeHidden: false });
+        if (settled || listed?.error) return finish([]);
+        finish(codexModelsFromAppServerList(listed?.result));
+      })();
+    });
   } catch {
     return [];
+  } finally {
+    try {
+      lease?.release?.();
+    } catch {}
   }
+};
+
+export const listCodexModels = async ({
+  fresh = false,
+  checkAvailable = checkCommandAvailable,
+  readCache = () => readJsonFile(codexModelsCachePath()),
+  probeLive = probeCodexModelsOverAppServer,
+} = {}) => {
+  if (!(await checkAvailable('codex'))) return [];
+  const readCached = async () => {
+    try {
+      return codexModelsFromCache(await readCache());
+    } catch {
+      return [];
+    }
+  };
+  if (fresh) {
+    const live = await probeLive().catch(() => []);
+    if (live.length > 0) return live;
+    return readCached();
+  }
+  const cached = await readCached();
+  if (cached.length > 0) return cached;
+  // First-time users who signed into Codex without running its TUI yet have no
+  // models_cache.json; query `model/list` so they get their account's catalog
+  // rather than a static fallback that may include unsupported slugs.
+  return probeLive().catch(() => []);
 };
 
 // Grok Build caches the account's model catalog (what `grok models` prints)
@@ -1399,7 +1546,7 @@ export const buildAgentModels = (providerBlocks) =>
     agentModels
   );
 
-export const discoverAgentModels = async (discoverers = agentModelDiscoverers) => {
+export const discoverAgentModels = async (discoverers = agentModelDiscoverers, options = {}) => {
   // Finder-launched builds start with launchd's minimal PATH. The renderer can
   // request models as soon as its window loads, so do not let that first
   // request cache fallback catalogs before the interactive-shell PATH arrives.
@@ -1408,7 +1555,7 @@ export const discoverAgentModels = async (discoverers = agentModelDiscoverers) =
     await Promise.all(
       Object.entries(discoverers).map(async ([providerId, discover]) => [
         providerId,
-        await discover().catch(() => []),
+        await discover(options).catch(() => []),
       ])
     )
   );
@@ -1584,10 +1731,10 @@ export const clearDiscoveredProviderModels = (providerIds) => {
   }
 };
 
-const refreshAgentModels = () => {
+const refreshAgentModels = ({ fresh = false } = {}) => {
   if (agentModelsDiscoveryPromise) return agentModelsDiscoveryPromise;
   const cacheGeneration = agentModelsCacheGeneration;
-  const discovery = discoverAgentModels(activeAgentModelDiscoverers).then((blocks) => {
+  const discovery = discoverAgentModels(activeAgentModelDiscoverers, { fresh }).then((blocks) => {
     const providers = { ...discoveredProviderModels };
     for (const [providerId, block] of Object.entries(blocks)) {
       if (block.length > 0) providers[providerId] = block;
@@ -1625,7 +1772,7 @@ export const getAgentModels = async ({ fresh = false } = {}) => {
     }
     return cachedAgentModels;
   }
-  return refreshAgentModels();
+  return refreshAgentModels({ fresh });
 };
 
 const probeCommandAvailability = async (commands) => {

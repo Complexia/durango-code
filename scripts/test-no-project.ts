@@ -123,3 +123,95 @@ for (const [selectedId, scratch, expected] of [
   );
 }
 console.log('No project hydration, cancellation, and Code workspace regressions passed.');
+
+// Initial workspace recovery & No-project turn preflight regressions.
+const { planInitialWorkspaceRecovery, isMissingWorkspaceError } = await import('../src/app/workspaceRecovery');
+const { isNoProjectPath, prepareAgentWorkspace } = await import('../src/main/agent-run-preflight.js');
+
+assert.equal(isNoProjectPath('/var/folders/x/chats/', '/private/var/folders/x/chats', 'darwin'), true);
+assert.equal(isNoProjectPath('/tmp/other', '/tmp/chats', 'darwin'), false);
+
+// Stale or empty No-project path must normalize to the live scratch dir and recreate it.
+const createdDirs: string[] = [];
+const preparedStaleNoProject = await prepareAgentWorkspace({
+  projectId: NO_PROJECT_ID,
+  projectPath: '/old-machine/chats',
+  noProjectDir: '/this-machine/chats',
+  mkdir: async (dir) => {
+    createdDirs.push(String(dir));
+  },
+  stat: async (dir) => ({ isDirectory: () => String(dir) === '/this-machine/chats' }),
+});
+assert.deepEqual(preparedStaleNoProject, { ok: true, projectPath: '/this-machine/chats' });
+assert.deepEqual(createdDirs, ['/this-machine/chats']);
+
+const preparedMissingProject = await prepareAgentWorkspace({
+  projectId: 'proj-1',
+  projectPath: '/gone/repo',
+  noProjectDir: '/this-machine/chats',
+  stat: async () => {
+    const err = new Error('ENOENT') as NodeJS.ErrnoException;
+    err.code = 'ENOENT';
+    throw err;
+  },
+});
+assert.equal(preparedMissingProject.ok, false);
+assert.equal(isMissingWorkspaceError(preparedMissingProject.ok ? '' : preparedMissingProject.error), true);
+
+// Startup reconciliation: an untouched empty thread on a deleted project falls back to No project
+// (or the next existing project), while a thread with message history is preserved.
+const deadProject = { id: 'p-dead', name: 'Deleted', path: '/Users/new/deleted-repo' };
+const liveProject = { id: 'p-live', name: 'Live', path: '/Users/new/live-repo' };
+const scratchProject = { id: NO_PROJECT_ID, name: 'No project', path: '/this-machine/chats' };
+const emptyThreadOnDead = {
+  id: 't-empty',
+  projectId: deadProject.id,
+  title: 'Thread 17:38',
+  modelId: 'codex:gpt-6.1-sol',
+  createdAt: '2026-12-01T00:00:00Z',
+  status: 'idle' as const,
+  summary: { messageCount: 0 },
+};
+const fallbackToNoProjectPlan = planInitialWorkspaceRecovery({
+  projects: [deadProject],
+  noProject: scratchProject,
+  workspacePath: deadProject.path,
+  selectedProjectId: deadProject.id,
+  selectedThread: emptyThreadOnDead as any,
+  existingDirs: { [deadProject.path]: false },
+});
+assert.deepEqual(fallbackToNoProjectPlan.missingProjectPaths, [deadProject.path]);
+assert.equal(fallbackToNoProjectPlan.workspacePath, null);
+assert.equal(fallbackToNoProjectPlan.selectedProjectId, NO_PROJECT_ID);
+assert.deepEqual(fallbackToNoProjectPlan.threadPatch, {
+  threadId: 't-empty',
+  patch: { projectId: NO_PROJECT_ID },
+});
+
+const fallbackToLiveProjectPlan = planInitialWorkspaceRecovery({
+  projects: [deadProject, liveProject],
+  noProject: scratchProject,
+  workspacePath: deadProject.path,
+  selectedProjectId: deadProject.id,
+  selectedThread: emptyThreadOnDead as any,
+  existingDirs: { [deadProject.path]: false, [liveProject.path]: true },
+});
+assert.equal(fallbackToLiveProjectPlan.workspacePath, liveProject.path);
+assert.equal(fallbackToLiveProjectPlan.selectedProjectId, liveProject.id);
+assert.deepEqual(fallbackToLiveProjectPlan.threadPatch, {
+  threadId: 't-empty',
+  patch: { projectId: liveProject.id },
+});
+
+const historyThreadOnDead = { ...emptyThreadOnDead, id: 't-history', summary: { messageCount: 2 } };
+const preserveHistoryPlan = planInitialWorkspaceRecovery({
+  projects: [deadProject],
+  noProject: scratchProject,
+  workspacePath: deadProject.path,
+  selectedProjectId: deadProject.id,
+  selectedThread: historyThreadOnDead as any,
+  existingDirs: { [deadProject.path]: false },
+});
+assert.equal(preserveHistoryPlan.threadPatch, undefined, 'threads with history must not be silently rebound');
+
+console.log('Initial workspace recovery and preflight regressions passed.');

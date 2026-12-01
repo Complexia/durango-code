@@ -62,6 +62,7 @@ export const IPC_CHANNELS = {
     openDirectory: 'dialog:openDirectory',
     browseDirectories: 'fs:browseDirectories',
     resolveProjectDirectory: 'fs:resolveProjectDirectory',
+    checkDirectoriesExist: 'fs:checkDirectoriesExist',
     getNoProjectDir: 'app:getNoProjectDir',
     readDirectory: 'fs:readDirectory',
     listFiles: 'fs:listFiles',
