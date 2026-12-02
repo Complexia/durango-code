@@ -487,11 +487,6 @@
   animation: message-in 320ms var(--ease-out) both;
 }
 
-.message:not(.running) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
-
 .message-copy-btn {
   position: absolute;
   bottom: 2px;

@@ -939,17 +939,26 @@ const App: React.FC = () => {
     paneChatRefsRef.current.set(threadId, created);
     return created;
   }, []);
+  // Per-thread transcript positions, owned here so they survive ChatTranscript
+  // unmounting (Code tab) and are shared by every thread the switcher can reach.
+  const chatScrollPositionsRef = useRef(new Map<string, ChatScrollPosition>());
   // Sending or receiving in a thread sticks its transcript to the bottom. Any
   // pane showing that thread follows along, not just the focused one.
   const pinThreadToBottom = useCallback(
     (threadId: string) => {
       paneChatRefs(threadId).chatPinnedRef.current = true;
+      const saved = chatScrollPositionsRef.current.get(threadId);
+      if (saved && !saved.pinned) {
+        chatScrollPositionsRef.current.set(threadId, {
+          top: saved.top,
+          pinned: true,
+          windowStartId: null,
+          anchor: null,
+        });
+      }
     },
     [paneChatRefs]
   );
-  // Per-thread transcript positions, owned here so they survive ChatTranscript
-  // unmounting (Code tab) and are shared by every thread the switcher can reach.
-  const chatScrollPositionsRef = useRef(new Map<string, ChatScrollPosition>());
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const utilityModelPickerRef = useRef<HTMLDivElement>(null);
   const taskPickerRef = useRef<HTMLDivElement>(null);

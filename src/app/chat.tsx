@@ -38,6 +38,14 @@ import {
   extractTurnOutline,
   findTranscriptMatches,
 } from './transcriptSearch';
+import {
+  captureScrollAnchor,
+  isProgrammaticScrollMatch,
+  resolveRestoredScrollTop,
+  resolveTranscriptWindowStart,
+  type ChatScrollAnchor,
+  type ChatScrollPosition,
+} from './chatScroll';
 
 export const CopyMessageButton: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
   const [copied, setCopied] = useState(false);
@@ -1036,13 +1044,7 @@ export const AgentsWelcome: React.FC<{
   );
 };
 
-/** A thread's last transcript position: raw offset plus whether it sat at the end. */
-export type ChatScrollPosition = {
-  top: number;
-  pinned: boolean;
-  /** First message the transcript rendered (see the transcript window below); null = the latest few. */
-  windowStartId?: string | null;
-};
+export type { ChatScrollAnchor, ChatScrollPosition };
 
 /**
  * Long threads only mount their latest messages: rendering every agent run's
@@ -1391,15 +1393,19 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     windowState.threadId === threadId
       ? windowState.startId
       : (chatScrollPositionsRef.current.get(threadId)?.windowStartId ?? null);
+  const savedAnchorMessageId = chatScrollPositionsRef.current.get(threadId)?.anchor?.messageId ?? null;
   // A start whose message is gone (removed, or a transcript reloaded without
-  // it) falls back to the latest window, as if none had been set.
-  const { windowStart, windowStartId } = useMemo(() => {
-    if (requestedWindowStartId) {
-      const index = messages.findIndex((message) => message.id === requestedWindowStartId);
-      if (index >= 0) return { windowStart: index, windowStartId: requestedWindowStartId };
-    }
-    return { windowStart: Math.max(0, messages.length - TRANSCRIPT_WINDOW_INITIAL), windowStartId: null };
-  }, [messages, requestedWindowStartId]);
+  // it) falls back to the latest window, while still keeping a saved anchor in range.
+  const { windowStart, windowStartId } = useMemo(
+    () =>
+      resolveTranscriptWindowStart(
+        messages,
+        requestedWindowStartId,
+        savedAnchorMessageId,
+        TRANSCRIPT_WINDOW_INITIAL
+      ),
+    [messages, requestedWindowStartId, savedAnchorMessageId]
+  );
   const transcriptItems = useMemo(
     () => groupTranscriptRuns(messages, windowStart),
     [messages, windowStart]
@@ -1444,6 +1450,20 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const outlineRef = useRef<HTMLDivElement | null>(null);
   const pendingJumpMessageIdRef = useRef<string | null>(null);
+  const chatContentRef = useRef<HTMLDivElement | null>(null);
+  const programmaticScrollTopRef = useRef<number | null>(null);
+  const restoreActiveRef = useRef(false);
+  const cancelRestoreRef = useRef<(() => void) | null>(null);
+  const jumpingToBottomRef = useRef(false);
+
+  const scrollInstant = useCallback((element: HTMLDivElement, top: number) => {
+    const before = element.scrollTop;
+    element.scrollTo({ top, behavior: 'instant' });
+    const after = element.scrollTop;
+    if (Math.abs(after - before) > 0.5) {
+      programmaticScrollTopRef.current = after;
+    }
+  }, []);
 
   const transcriptSearch = useMemo(
     () => (findOpen && findQuery.trim() ? findTranscriptMatches(messages, findQuery) : { matches: [], totalOccurrences: 0 }),
@@ -1481,6 +1501,8 @@ export const ChatTranscript = React.memo(function ChatTranscript({
 
   const scrollToMessageById = useCallback(
     (messageId: string, messageIndex: number) => {
+      cancelRestoreRef.current?.();
+      jumpingToBottomRef.current = false;
       const { messages: all, windowStart: start } = windowRef.current;
       const expandedStartId = computeExpandedWindowStartId(all, start, messageIndex);
       if (expandedStartId) {
@@ -1596,12 +1618,20 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   }, [outlineOpen]);
 
   const jumpToBottom = useCallback(() => {
+    cancelRestoreRef.current?.();
     chatPinnedRef.current = true;
     setIsScrolledUp(false);
     setHasUnreadWhileScrolledUp(false);
     const element = chatScrollRef.current;
+    const shrinkingWindow = windowRef.current.windowStartId !== null;
     if (element) {
-      element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+      if (shrinkingWindow) {
+        jumpingToBottomRef.current = false;
+        scrollInstant(element, element.scrollHeight);
+      } else {
+        jumpingToBottomRef.current = true;
+        element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+      }
     } else {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
@@ -1610,15 +1640,38 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       top: element?.scrollHeight ?? saved?.top ?? 0,
       pinned: true,
       windowStartId: null,
+      anchor: null,
     });
     setWindowStartId(null);
-  }, [chatEndRef, chatPinnedRef, chatScrollPositionsRef, chatScrollRef, setWindowStartId, threadId]);
+  }, [chatEndRef, chatPinnedRef, chatScrollPositionsRef, chatScrollRef, scrollInstant, setWindowStartId, threadId]);
 
   const handleChatScroll = useCallback(() => {
     const element = chatScrollRef.current;
     if (!element) return;
-    const wasPinned = chatPinnedRef.current;
+
+    // Programmatic scrollTo (restore, prepend anchor, instant auto-scroll)
+    // dispatches an async scroll event; ignore it so clamped or unsettled
+    // intermediate positions never overwrite the saved target.
+    if (isProgrammaticScrollMatch(element.scrollTop, programmaticScrollTopRef.current)) {
+      programmaticScrollTopRef.current = null;
+      return;
+    }
+    programmaticScrollTopRef.current = null;
+
     const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+    if (jumpingToBottomRef.current) {
+      if (distanceFromBottom < 80) {
+        jumpingToBottomRef.current = false;
+      } else {
+        chatScrollTopRef.current = element.scrollTop;
+        return;
+      }
+    }
+
+    // Any genuine non-programmatic scroll ends a mount-restore settle pass.
+    cancelRestoreRef.current?.();
+
+    const wasPinned = chatPinnedRef.current;
     chatPinnedRef.current = distanceFromBottom < 80;
     const nextScrolledUp = !chatPinnedRef.current && element.scrollHeight > element.clientHeight + 120;
     setIsScrolledUp((current) => (current === nextScrolledUp ? current : nextScrolledUp));
@@ -1652,6 +1705,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       top: element.scrollTop,
       pinned: chatPinnedRef.current,
       windowStartId: nextStartId,
+      anchor: chatPinnedRef.current ? null : captureScrollAnchor(element),
     });
     setWindowStartId(nextStartId);
   }, [
@@ -1664,65 +1718,163 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     threadId,
   ]);
 
-  // The subagent switcher swaps transcripts inside the *same* scroll container,
-  // so the browser has nothing to restore: main came back pinned to whatever
-  // offset the (much shorter) subagent transcript allowed, which reads as
-  // "scrolled all the way back up". Each thread's last position is remembered on
-  // scroll and re-applied here whenever the rendered thread changes — including
-  // on remount, e.g. after a trip through the Code tab. Threads never visited
-  // default to pinned, so a freshly opened thread still opens at the latest
-  // message. A transcript that was still loading when the thread opened
-  // (evicted, opened from elsewhere) gets the same restore once it arrives:
-  // until then only a placeholder is on screen.
-  const transcriptLoaded = Boolean(transcript);
+  // Each thread's last position (and topmost visible message anchor) is
+  // remembered on scroll and re-applied whenever the rendered thread changes —
+  // including on remount after switching threads or visiting the Code tab.
+  // Threads never visited default to pinned at the latest message. A transcript
+  // still loading (evicted, or remote copy in flight) restores once ready.
+  const transcriptReady = Boolean(transcript) && !awaitingRemoteCopy;
   useLayoutEffect(() => {
-    if (!transcriptLoaded) return undefined;
+    if (!transcriptReady) return undefined;
     const saved = chatScrollPositionsRef.current.get(threadId);
-    chatPinnedRef.current = saved?.pinned ?? true;
-    chatScrollTopRef.current = saved?.top ?? 0;
+    const target: ChatScrollPosition = saved
+      ? {
+          top: saved.top,
+          pinned: saved.pinned,
+          windowStartId: saved.windowStartId ?? null,
+          anchor: saved.anchor ?? null,
+        }
+      : {
+          top: 0,
+          pinned: true,
+          windowStartId: null,
+          anchor: null,
+        };
+
+    chatPinnedRef.current = target.pinned;
+    chatScrollTopRef.current = target.top;
     prependAnchorRef.current = null;
+    jumpingToBottomRef.current = false;
     setWindowState((current) =>
-      current.threadId === threadId ? current : { threadId, startId: saved?.windowStartId ?? null }
+      current.threadId === threadId ? current : { threadId, startId: target.windowStartId ?? null }
     );
 
+    let active = true;
+    restoreActiveRef.current = true;
+    let frame: number | null = null;
+    let settleTimer: number | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+
+    const stopRestore = () => {
+      if (!active) return;
+      active = false;
+      restoreActiveRef.current = false;
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+    };
+    cancelRestoreRef.current = stopRestore;
+
     const applyPosition = () => {
+      if (!active) return;
       const element = chatScrollRef.current;
       if (!element) return;
-      element.scrollTo({
-        top: chatPinnedRef.current ? element.scrollHeight : chatScrollTopRef.current,
-        behavior: 'instant',
-      });
+      const nextTop = resolveRestoredScrollTop(element, target);
+      scrollInstant(element, nextTop);
+      chatPinnedRef.current = target.pinned;
+      chatScrollTopRef.current = element.scrollTop;
       const nextScrolledUp =
-        !chatPinnedRef.current && element.scrollHeight > element.clientHeight + 120;
+        !target.pinned && element.scrollHeight > element.clientHeight + 120;
       setIsScrolledUp(nextScrolledUp);
     };
 
     applyPosition();
-    // Markdown, code blocks and images can settle a frame late and shift the
-    // transcript out from under the restored offset; re-apply once they have.
-    const frame = requestAnimationFrame(applyPosition);
-    return () => cancelAnimationFrame(frame);
-  }, [chatPinnedRef, chatScrollPositionsRef, chatScrollRef, chatScrollTopRef, threadId, transcriptLoaded]);
+    // Markdown, code blocks, Mermaid diagrams, lazy visuals, and images can
+    // settle after mount and shift the transcript out from under the restored
+    // offset; re-apply while layout settles, stopping immediately on user input.
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      applyPosition();
+    });
+    const contentEl = chatContentRef.current;
+    if (contentEl && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        applyPosition();
+      });
+      resizeObserver.observe(contentEl);
+    }
+    settleTimer = window.setTimeout(stopRestore, 400);
+
+    const scrollEl = chatScrollRef.current;
+    const onUserScrollIntent = () => {
+      programmaticScrollTopRef.current = null;
+      jumpingToBottomRef.current = false;
+      stopRestore();
+    };
+    if (scrollEl) {
+      scrollEl.addEventListener('wheel', onUserScrollIntent, { passive: true });
+      scrollEl.addEventListener('pointerdown', onUserScrollIntent, { passive: true });
+      scrollEl.addEventListener('touchstart', onUserScrollIntent, { passive: true });
+    }
+
+    return () => {
+      const wasRestoring = restoreActiveRef.current;
+      stopRestore();
+      if (cancelRestoreRef.current === stopRestore) {
+        cancelRestoreRef.current = null;
+      }
+      if (scrollEl) {
+        scrollEl.removeEventListener('wheel', onUserScrollIntent);
+        scrollEl.removeEventListener('pointerdown', onUserScrollIntent);
+        scrollEl.removeEventListener('touchstart', onUserScrollIntent);
+      }
+      // Snapshot the settled position on unmount (e.g. if content height shifted
+      // without a scroll event), without clobbering the saved target if we
+      // unmounted mid-restore or while hidden.
+      if (!wasRestoring && scrollEl && scrollEl.clientHeight > 0 && !jumpingToBottomRef.current) {
+        const pinned = chatPinnedRef.current;
+        const { messages: all, windowStart: start, windowStartId: startId } = windowRef.current;
+        const existing = chatScrollPositionsRef.current.get(threadId);
+        chatScrollPositionsRef.current.set(threadId, {
+          top: scrollEl.scrollTop,
+          pinned,
+          windowStartId: pinned
+            ? null
+            : (startId ?? existing?.windowStartId ?? all[start]?.id ?? null),
+          anchor: pinned ? null : captureScrollAnchor(scrollEl),
+        });
+      }
+    };
+  }, [chatPinnedRef, chatScrollPositionsRef, chatScrollRef, chatScrollTopRef, scrollInstant, threadId, transcriptReady]);
 
   // An earlier page was added above: move the scroll offset by however far
   // that pushed the content being read, so it stays put. (A pinned transcript
-  // just stays at the bottom.)
+  // just stays at the bottom, including when a window shrinks back to latest.)
   useLayoutEffect(() => {
     const anchor = prependAnchorRef.current;
-    if (!anchor) return;
     prependAnchorRef.current = null;
     const element = chatScrollRef.current;
     if (!element) return;
-    if (chatPinnedRef.current) {
-      element.scrollTo({ top: element.scrollHeight, behavior: 'instant' });
-    } else if (anchor.node.isConnected) {
-      const delta = anchor.node.getBoundingClientRect().top - anchor.top;
-      if (Math.abs(delta) >= 1) element.scrollTo({ top: element.scrollTop + delta, behavior: 'instant' });
+    if (anchor) {
+      if (chatPinnedRef.current) {
+        scrollInstant(element, element.scrollHeight);
+      } else if (anchor.node.isConnected) {
+        const delta = anchor.node.getBoundingClientRect().top - anchor.top;
+        if (Math.abs(delta) >= 1) scrollInstant(element, element.scrollTop + delta);
+      }
+      chatScrollTopRef.current = element.scrollTop;
+      const saved = chatScrollPositionsRef.current.get(threadId);
+      if (saved) {
+        chatScrollPositionsRef.current.set(threadId, {
+          ...saved,
+          top: element.scrollTop,
+          anchor: chatPinnedRef.current ? null : captureScrollAnchor(element),
+        });
+      }
+      return;
     }
-    chatScrollTopRef.current = element.scrollTop;
-    const saved = chatScrollPositionsRef.current.get(threadId);
-    if (saved) chatScrollPositionsRef.current.set(threadId, { ...saved, top: element.scrollTop });
-  }, [chatPinnedRef, chatScrollPositionsRef, chatScrollRef, chatScrollTopRef, threadId, windowStart]);
+    if (chatPinnedRef.current) {
+      scrollInstant(element, element.scrollHeight);
+      chatScrollTopRef.current = element.scrollTop;
+    }
+  }, [chatPinnedRef, chatScrollPositionsRef, chatScrollRef, chatScrollTopRef, scrollInstant, threadId, windowStart]);
 
   const autoScrollRafRef = useRef<number | null>(null);
   useEffect(
@@ -1742,7 +1894,12 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         autoScrollRafRef.current = null;
         if (!chatPinnedRef.current) return;
         const scrollEl = chatScrollRef.current;
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        if (scrollEl) {
+          // Use explicit behavior:'instant' so CSS scroll-behavior:smooth on
+          // .chat-scroll does not animate streaming chunks and falsely unpin.
+          scrollInstant(scrollEl, scrollEl.scrollHeight);
+          chatScrollTopRef.current = scrollEl.scrollTop;
+        }
       });
     }
     // Pinned again by a send after reading back: let a window grown by
@@ -1754,11 +1911,13 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   }, [
     chatPinnedRef,
     chatScrollRef,
+    chatScrollTopRef,
     isSending,
     messages,
     thread?.queuedMessages,
     remoteSteers,
     btwExchanges,
+    scrollInstant,
     setWindowStartId,
   ]);
 
@@ -2019,7 +2178,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
         <OpenFileInCodeContext.Provider value={onOpenFileInCode ?? null}>
         <MarkdownRemoteContext.Provider value={remoteLinkedFileTarget}>
         <MarkdownBaseDirContext.Provider value={mediaBaseDirs}>
-          <div className="chat-container">
+          <div ref={chatContentRef} className="chat-container">
             {awaitingRemoteCopy && (
               <div
                 className={`chat-remote-loading${remoteMachineUnreachable ? ' unreachable' : ''}`}
