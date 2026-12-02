@@ -79,7 +79,7 @@ const SecretRequestCard = ({
             <span className="min-w-0 truncate">{secret.label}</span>
           </div>
           {secret.reason.trim() && (
-            <div className="mt-0.5 text-[12.5px] leading-snug text-[var(--text-secondary)] [&_.markdown-content]:text-[12.5px] [&_.markdown-content>:first-child]:mt-0 [&_.markdown-content>:last-child]:mb-0">
+            <div className="mt-0.5 break-words text-[12.5px] leading-snug text-[var(--text-secondary)] [&_.markdown-content]:text-[12.5px] [&_.markdown-content>:first-child]:mt-0 [&_.markdown-content>:last-child]:mb-0">
               <MarkdownContent content={secret.reason} />
             </div>
           )}
@@ -102,8 +102,8 @@ const SecretRequestCard = ({
           </button>
         )}
       </div>
-      <div className="mt-2 flex items-center gap-1.5">
-        <div className="relative min-w-0 flex-1">
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <div className="relative min-w-[160px] flex-1">
           <input
             type={revealed ? 'text' : 'password'}
             value={value}
@@ -138,24 +138,26 @@ const SecretRequestCard = ({
             {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
           </button>
         </div>
-        <button
-          type="submit"
-          disabled={busy || Boolean(unavailable) || !value.trim()}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-300 px-2.5 py-1.5 text-[12px] font-medium text-neutral-950 hover:bg-amber-200 disabled:opacity-40 disabled:hover:bg-amber-300"
-        >
-          {busy ? <LoaderCircle size={12} className="animate-spin" /> : <Lock size={12} />}
-          Save
-        </button>
-        <button
-          type="button"
-          title="Tell the agent to go on without it"
-          disabled={busy}
-          onClick={() => void answer({ type: 'decline' })}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/15 px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-white/[0.06] disabled:opacity-40"
-        >
-          <X size={12} />
-          Decline
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="submit"
+            disabled={busy || Boolean(unavailable) || !value.trim()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-300 px-2.5 py-1.5 text-[12px] font-medium text-neutral-950 hover:bg-amber-200 disabled:opacity-40 disabled:hover:bg-amber-300"
+          >
+            {busy ? <LoaderCircle size={12} className="animate-spin" /> : <Lock size={12} />}
+            Save
+          </button>
+          <button
+            type="button"
+            title="Tell the agent to go on without it"
+            disabled={busy}
+            onClick={() => void answer({ type: 'decline' })}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/15 px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-white/[0.06] disabled:opacity-40"
+          >
+            <X size={12} />
+            Decline
+          </button>
+        </div>
       </div>
       {error ? (
         <div role="alert" className="mt-1 text-[11.5px] text-red-300">
@@ -332,7 +334,7 @@ export const UserActionCards = React.memo(function UserActionCards({
     <div
       role="status"
       aria-label="Needs you"
-      className="mx-auto mb-2.5 max-h-[min(40vh,360px)] max-w-[var(--chat-column-width)] overflow-auto rounded-xl border border-amber-400/30 bg-amber-400/[0.07] px-3.5 py-2.5"
+      className="mx-auto mb-2.5 max-h-[min(40vh,360px)] w-full min-w-0 max-w-[var(--chat-column-width)] overflow-auto rounded-xl border border-amber-400/30 bg-amber-400/[0.07] px-3.5 py-2.5"
     >
       <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-amber-300">
         <Hand size={13} className="shrink-0" />
@@ -375,8 +377,8 @@ export const UserActionCards = React.memo(function UserActionCards({
               void addFiles(key, Array.from(event.dataTransfer.files));
             }}
           >
-            <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1 [&_.markdown-content]:text-[13.5px] [&_.markdown-content>:first-child]:mt-0 [&_.markdown-content>:last-child]:mb-0">
+            <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+              <div className="min-w-[200px] flex-1 break-words [&_.markdown-content]:text-[13.5px] [&_.markdown-content>:first-child]:mt-0 [&_.markdown-content>:last-child]:mb-0">
                 <MarkdownContent content={action.action} />
                 {source
                   ? source(action)
@@ -417,7 +419,7 @@ export const UserActionCards = React.memo(function UserActionCards({
                   </div>
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 pt-0.5">
                 {action.url && (
                   <button
                     type="button"

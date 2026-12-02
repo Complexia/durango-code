@@ -889,7 +889,7 @@ export const BotPane = React.memo(function BotPane({
           <div className="relative min-h-0 flex-1">
           <div
             ref={scrollRef}
-            className="h-full overflow-y-auto"
+            className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]"
             onScroll={(event) => {
               const element = event.currentTarget;
               stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
@@ -897,7 +897,7 @@ export const BotPane = React.memo(function BotPane({
               if (stick.current) settle();
             }}
           >
-            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-5 pb-6 pt-5">
+            <div className="mx-auto flex w-full max-w-[776px] flex-col gap-4 px-2 pb-6 pt-5">
               {thread.messages.length === 0 && pending.length === 0 && !working && (
                 <div className="mt-16 text-center text-[13px] leading-relaxed text-neutral-500">
                   Text {bot.name} like a person: send as many messages as you like.

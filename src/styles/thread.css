@@ -163,6 +163,8 @@
 
 .pane-attention-area {
   flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
   padding: 8px 32px 12px;
   position: relative;
   z-index: 2;
@@ -254,11 +256,14 @@
 }
 
 .thread-pane.split .chat-container {
-  padding: 16px 12px 10px;
+  /* 4px side padding + 8px scrollbar-gutter on both edges = 12px, matching
+     .thread-pane.split .pane-attention-area and .chat-input-area. */
+  padding: 16px 4px 10px;
+  max-width: calc(var(--chat-column-width) + 8px);
   gap: 12px;
 }
 
-.thread-pane.split .message {
+.thread-pane.split .message:not(.agent-run) {
   max-width: 92%;
 }
 
@@ -455,15 +460,19 @@
   flex: 1;
   overflow-y: auto;
   scroll-behavior: smooth;
+  scrollbar-gutter: stable both-edges;
 }
 
 .chat-container {
   min-height: 100%;
-  padding: 24px 32px 12px;
+  /* 24px side padding + 8px scrollbar-gutter on both edges = 32px, matching
+     .pane-attention-area and .chat-input-area so transcript content, user
+     action cards, subagent switcher, and composer align on one column. */
+  padding: 24px 24px 12px;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: var(--chat-column-width);
+  max-width: calc(var(--chat-column-width) + 48px);
   margin: 0 auto;
   width: 100%;
 }
