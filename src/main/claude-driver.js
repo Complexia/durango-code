@@ -200,10 +200,10 @@ export const CLAUDE_VISUALS_TIP = [
 const SPAWN_SUBAGENT_EFFORT_DESCRIPTION =
   'Reasoning effort for the subagent, e.g. "low", "medium", "high", "xhigh" or "max" (the levels the model supports in its effort picker). Omit to keep the default: the effort this thread last used for that provider.';
 
-// In-process MCP server offered to every Claude SDK session (not only
-// orchestrator ones — @-mentions can request delegation from any thread).
-// The tool asks the renderer to spawn a subthread on another model and
-// blocks until the subagent's final report arrives.
+// In-process MCP server offered to every Claude SDK session so any thread can
+// delegate to another model (via @-mentions or direct subagent spawns). The
+// tool asks the renderer to spawn a subthread on another model and blocks
+// until the subagent's final report arrives.
 export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, session) =>
   createSdkMcpServer({
     name: 'orion',
@@ -211,7 +211,7 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
     tools: [
       tool(
         'spawn_subagent',
-        'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to specialized models (computer use, exploration, implementation, image/video generation) or to a model the user asks for, whether by @-mention or by name ("review this with gpt-6.1-sol"). Prefer it to running that model\'s CLI yourself.',
+        'Spawn a Durango Code subagent on a specific model to perform a task. Blocks until the subagent finishes and returns its final report. Safe to call multiple times in one message — parallel calls run their subagents concurrently. Use for delegating work to another model or to a model the user asks for, whether by @-mention or by name ("review this with gpt-6.1-sol"). Prefer it to running that model\'s CLI yourself.',
         {
           model: z.string().describe('Target model: model id (e.g. "codex:gpt-5.6-sol"), slug, or label'),
           prompt: z
@@ -221,7 +221,7 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
           role: z
             .string()
             .optional()
-            .describe('Orchestration role this delegation fulfils: computerUse | exploring | implementation | imageVideoGen'),
+            .describe('Optional short role label describing the subagent\'s focus (e.g. "reviewer", "researcher", "implementation")'),
           effort: z
             .string()
             .optional()

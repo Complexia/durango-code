@@ -18,7 +18,7 @@ type OrionSlashCommand = SlashCommandInfo & {
 
 export type SlashCommandContext = {
   providerId: string | null;
-  /** Thread resolves to a Claude SDK session (claude provider, or Orion orchestrator on a Claude main driver). */
+  /** Thread runs on the Claude SDK provider. */
   claudeBacked: boolean;
   /** Embedded Claude Code CLI (PTY) thread — text is delivered verbatim to the TUI. */
   isTerminal: boolean;

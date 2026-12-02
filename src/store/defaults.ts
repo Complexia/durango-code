@@ -24,9 +24,9 @@ import type {
   DurangoDispatchSettings,
   DurangoSettings,
   DurangoWorkspaceSettings,
+  InstructionsSettings,
   Message,
   NotificationSettings,
-  OrchestrationSettings,
   OrionState,
   PaneSelection,
   PaneUpdate,
@@ -223,14 +223,7 @@ export const defaultProviderSettings: ProviderSettings = {
   opencode: { enabled: true },
 };
 
-export const defaultOrchestrationSettings: OrchestrationSettings = {
-  models: {
-    mainDriver: 'claude:claude-fable-5-1',
-    computerUse: 'codex:gpt-6.1-sol',
-    exploring: 'claude:claude-haiku-5-5',
-    implementation: 'codex:gpt-6.1-sol',
-    imageVideoGen: 'grok:grok-4.7',
-  },
+export const defaultInstructionsSettings: InstructionsSettings = {
   generalInstructions: '',
   providerInstructions: {},
   modelInstructions: {},

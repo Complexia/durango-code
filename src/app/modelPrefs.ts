@@ -1,5 +1,4 @@
 import {
-  isOrionModelId,
   providerFollowUpSupport,
   type AgentModel,
   type AgentProviderId,
@@ -12,9 +11,9 @@ export type ActiveRunTracking = {
   threadId: string;
   /** Resolved provider model id executing the run (e.g. 'claude:claude-opus-5-5'). */
   modelId?: string | null;
-  /** Thread model id at dispatch (may be 'orion:orchestrator' while modelId is the driver). */
+  /** Thread model id at dispatch. */
   dispatchModelId?: string | null;
-  /** Captured steering capability at dispatch (respects Orion's queue-only policy). */
+  /** Captured steering capability at dispatch. */
   steerSupported?: boolean;
   /** True only for Codex /goal runs started by startGoalRunForThread. */
   isCodexGoal?: boolean;
@@ -44,10 +43,9 @@ export const resolveActiveRunModelId = (options: {
 };
 
 /**
- * Whether an active turn can be steered mid-run. Respects Orion's explicit
- * queue-only policy (even when its resolved main driver supports steering),
- * retains tracked state during Claude background-wait, and pins remote mirror
- * steering to the active run's model rather than mutable hostSettings.
+ * Whether an active turn can be steered mid-run. Retains tracked state during
+ * Claude background-wait, and pins remote mirror steering to the active run's
+ * model rather than mutable hostSettings.
  */
 export const resolveActiveRunSteerSupport = (options: {
   trackedRun?: Pick<ActiveRunTracking, 'modelId' | 'dispatchModelId' | 'steerSupported'> | null;
@@ -58,17 +56,11 @@ export const resolveActiveRunSteerSupport = (options: {
   threadModelId?: string | null;
   findModel: (modelId: string) => Pick<AgentModel, 'providerId'> | undefined;
 }): boolean => {
-  if (options.trackedRun) {
-    if (typeof options.trackedRun.steerSupported === 'boolean') return options.trackedRun.steerSupported;
-    if (options.trackedRun.dispatchModelId && isOrionModelId(options.trackedRun.dispatchModelId)) {
-      return false;
-    }
+  if (options.trackedRun && typeof options.trackedRun.steerSupported === 'boolean') {
+    return options.trackedRun.steerSupported;
   }
-  if (options.remoteRunning && options.remoteActive) {
-    if (typeof options.remoteActive.steerSupported === 'boolean') return options.remoteActive.steerSupported;
-    if (options.remoteActive.dispatchModelId && isOrionModelId(options.remoteActive.dispatchModelId)) {
-      return false;
-    }
+  if (options.remoteRunning && options.remoteActive && typeof options.remoteActive.steerSupported === 'boolean') {
+    return options.remoteActive.steerSupported;
   }
   const activeModelId = resolveActiveRunModelId({
     trackedRunModelId: options.trackedRun?.modelId,
@@ -78,7 +70,7 @@ export const resolveActiveRunSteerSupport = (options: {
     remoteRunning: options.remoteRunning,
     threadModelId: options.threadModelId,
   });
-  if (!activeModelId || isOrionModelId(activeModelId)) return false;
+  if (!activeModelId) return false;
   const model = options.findModel(activeModelId);
   return Boolean(model && providerFollowUpSupport[model.providerId as AgentProviderId]?.steer === true);
 };

@@ -606,16 +606,6 @@ export const claudeCodeCliModel = {
 };
 
 export const agentModels = [
-  // Pseudo-model: the renderer resolves it to the configured main-driver
-  // model (and attaches an `orchestration` payload) before agent:runTurn.
-  // No `command` — agent:listModels reports it as always available.
-  {
-    id: 'orion:orchestrator',
-    providerId: 'orion',
-    providerLabel: 'Durango Code',
-    label: 'Durango Code',
-    slug: 'orion',
-  },
   {
     id: 'grok:grok-4.7',
     providerId: 'grok',
@@ -1819,7 +1809,7 @@ export const listAgentModelsWithAvailability = async ({ fresh = false } = {}) =>
   }
 
   return models.map(({ command, ...model }) => {
-    // Pseudo-models (Orion orchestrator) have no CLI to probe.
+    // Models without a CLI command require no PATH probe.
     if (!command) return { ...model, available: true };
     const available = availability.get(command) === true;
     return {

@@ -1,9 +1,8 @@
 import {
   type FileAttachment,
+  type InstructionsSettings,
   type LinkedBoardTask,
   type Message,
-  type OrchestrationRoleId,
-  type OrchestrationSettings,
   type ProviderId,
   type Thread,
   type ThreadDurangoWorkspace,
@@ -202,48 +201,6 @@ export const buildEditedThreadContext = (messages: Message[], reason: 'edited' |
   ].join('\n');
 };
 
-// Human labels for the Orion orchestrator's delegation roles — shared by the
-// Settings → Orchestration tab and the orchestration payload/prompt so the
-// names the user configures are the names the orchestrator sees.
-export const orchestrationRoleMeta: Array<{
-  id: OrchestrationRoleId;
-  label: string;
-  desc: string;
-  /** How the role is named inside the [Orion orchestration] prompt block. */
-  promptLabel: string;
-}> = [
-  {
-    id: 'mainDriver',
-    label: 'Main driver',
-    desc: 'Coordinates the work, talks to you, and delegates to the other models',
-    promptLabel: 'main driver',
-  },
-  {
-    id: 'computerUse',
-    label: 'Computer use',
-    desc: 'Desktop control and GUI automation tasks',
-    promptLabel: 'computer use',
-  },
-  {
-    id: 'exploring',
-    label: 'Exploring',
-    desc: 'Codebase exploration, research, and read-only investigation',
-    promptLabel: 'exploring',
-  },
-  {
-    id: 'implementation',
-    label: 'Implementation',
-    desc: 'Code changes and implementation work',
-    promptLabel: 'implementation',
-  },
-  {
-    id: 'imageVideoGen',
-    label: 'Image / video generation',
-    desc: 'Generating images, video, and other media assets',
-    promptLabel: 'image/video generation',
-  },
-];
-
 export const accessModeOptions: Array<{
   value: 'read-only' | 'workspace-write' | 'full-access';
   label: string;
@@ -263,45 +220,41 @@ export const antigravityAccessModeOptions: Array<{
   { value: 'full-access', label: 'Full access' },
 ];
 
-// Context block prepended to every orchestrated turn. main.js writes managed
-// CLAUDE.md/AGENTS.md sections that tell the agent orchestration applies when
-// the prompt contains exactly this [Orion orchestration] marker.
-export const buildOrchestrationContext = (
-  roles: Array<{ role: string; modelLabel: string; slug: string }>,
-  generalInstructions: string,
-  accessMode: 'read-only' | 'workspace-write' | 'auto' | 'full-access'
-) => {
-  const roleSummary = orchestrationRoleMeta
-    .filter((meta) => meta.id !== 'mainDriver')
-    .map((meta) => {
-      const entry = roles.find((role) => role.role === meta.id);
-      return entry ? `${meta.promptLabel} → ${entry.modelLabel} (${entry.slug})` : null;
-    })
-    .filter(Boolean)
-    .join('; ');
-  const lines = [
-    '[Orion orchestration]',
-    'You are the Durango Code orchestrator (main driver). Delegate specialized work to the configured role models and integrate their results; see the "Durango Code Orchestration" section of CLAUDE.md / AGENTS.md for delegation mechanics.',
-    `Roles: ${roleSummary}.`,
-    'Prefer the spawn_subagent tool when available; otherwise run the provider CLIs directly. Report progress and the integrated final result yourself.',
-  ];
-  if (accessMode === 'read-only') {
-    lines.push(
-      'Access mode: Read only. Every delegated CLI must remain read-only: codex uses `--sandbox read-only`; claude uses `--permission-mode plan`; cursor uses `--mode plan --sandbox enabled`; grok uses `--permission-mode plan`. Never use bypass, force, auto-approve, or browser-control flags. Kimi may only be delegated through the `spawn_subagent` tool, whose child inherits this access mode; never invoke kimi prompt mode directly because it auto-approves every tool and cannot be made read-only. The same holds for Antigravity (`agy`): delegate it only through `spawn_subagent`.'
-    );
-  } else if (accessMode === 'workspace-write' || accessMode === 'auto') {
-    lines.push(
-      'Access mode: Workspace write. Delegated CLIs must remain sandboxed to the workspace: codex uses `--sandbox workspace-write`; claude uses `--permission-mode acceptEdits`; cursor uses `--sandbox enabled --force`; grok uses `--permission-mode acceptEdits`. Do not disable a sandbox or use unrestricted bypass flags. Kimi may only be delegated through the `spawn_subagent` tool, whose child inherits this access mode; never invoke kimi prompt mode directly because it auto-approves every tool and cannot be sandboxed. The same holds for Antigravity (`agy`): delegate it only through `spawn_subagent`.'
-    );
-  } else {
-    lines.push(
-      'Access mode: Full access. Delegated CLIs may use their explicit bypass/full-access flags.'
-    );
+/**
+ * Formats an optional freeform subagent `role` (e.g. "code_reviewer",
+ * "computerUse", "QA Engineer") into a clean display label for fallback child
+ * thread titles.
+ */
+export const formatSubagentRoleLabel = (role: string | null | undefined): string | null => {
+  const trimmed = role?.trim();
+  if (!trimmed) return null;
+  if (/\s/.test(trimmed)) {
+    const normalized = trimmed.replace(/\s+/g, ' ');
+    return normalized.charAt(0).toUpperCase() + normalized.slice(1);
   }
-  const trimmedInstructions = generalInstructions.trim();
-  if (trimmedInstructions) lines.push(trimmedInstructions);
-  lines.push('[/Orion orchestration]');
-  return lines.join('\n');
+  const words = trimmed
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return null;
+  const formatted = words
+    .map((word) => (/^[A-Z0-9]{2,}$/.test(word) ? word : word.toLowerCase()))
+    .join(' ');
+  return formatted.charAt(0).toUpperCase() + formatted.slice(1);
+};
+
+export const buildSubagentThreadTitle = (
+  request: { title?: string | null; role?: string | null; prompt: string },
+  modelLabel: string
+): string => {
+  const explicitTitle = request.title?.trim();
+  if (explicitTitle) return explicitTitle;
+  const promptSlice = request.prompt.trim().slice(0, 44);
+  const roleLabel = formatSubagentRoleLabel(request.role);
+  return roleLabel ? `${roleLabel}: ${promptSlice}` : `${modelLabel}: ${promptSlice}`;
 };
 
 export type ScopedInstructionsTarget = {
@@ -325,7 +278,7 @@ export type ResolvedScopedInstructions = {
  */
 export const resolveScopedInstructions = (
   settings:
-    | Pick<OrchestrationSettings, 'generalInstructions' | 'providerInstructions' | 'modelInstructions'>
+    | Pick<InstructionsSettings, 'generalInstructions' | 'providerInstructions' | 'modelInstructions'>
     | undefined,
   target?: ScopedInstructionsTarget | null
 ): ResolvedScopedInstructions => {
@@ -371,12 +324,10 @@ export const formatScopedInstructionsBody = (resolved: ResolvedScopedInstruction
   return sections.join('\n\n');
 };
 
-// Context block prepended to every agent turn started from Orion, whatever
+// Context block prepended to every agent turn started from Durango Code, whatever
 // model the thread runs on — the user's standing instructions act like a
-// global/per-provider/per-model CLAUDE.md scoped to Orion, without touching
-// on-disk files that the same CLIs would read when launched outside Orion.
-// Orchestrated turns skip this block: the [Orion orchestration] block already
-// carries the same resolved instructions.
+// global/per-provider/per-model CLAUDE.md scoped to Durango Code, without touching
+// on-disk files that the same CLIs would read when launched outside Durango Code.
 export const buildGeneralInstructionsContext = (
   instructions: string | ResolvedScopedInstructions
 ) => {
@@ -477,8 +428,6 @@ const matchSpans = (text: string, pattern: RegExp) =>
 export const parseModelMentions = (text: string, models: AgentModel[]): ModelMention[] => {
   const found: Array<{ mention: ModelMention; spans: Array<[number, number]> }> = [];
   for (const model of models) {
-    // The Orion orchestrator is not a delegation target — "@orion" is never a mention.
-    if (model.providerId === 'orion') continue;
     const token = modelMentionToken(model, models);
     const tagged = matchSpans(
       text,

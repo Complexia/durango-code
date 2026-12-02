@@ -1,6 +1,11 @@
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { PersistStorage, StorageValue } from 'zustand/middleware';
-import { agentModelSuccessors } from '../agentCatalog';
+import {
+  agentModelSuccessors,
+  agentProviders,
+  claudeCodeCliModelId,
+  defaultAgentModelId,
+} from '../agentCatalog';
 import {
   sameThreadSummary,
   summarizeThreadMessages,
@@ -10,7 +15,6 @@ import { migrateWorkspaceSyncSettings } from '../app/workspaceSyncConsent';
 import type {
   LinkedBoardTask,
   Message,
-  OrchestrationSettings,
   OrionState,
   ProviderId,
   Thread,
@@ -27,8 +31,8 @@ import {
   defaultDurangoDispatchSettings,
   defaultDurangoSettings,
   defaultDurangoWorkspaceSettings,
+  defaultInstructionsSettings,
   defaultNotificationSettings,
-  defaultOrchestrationSettings,
   defaultProviderSettings,
   defaultRemoteControlSettings,
   defaultSidebarV2Settings,
@@ -615,9 +619,9 @@ const PERSISTED_SOURCE_KEYS = [
   'durangoSettings',
   'durangoWorkspaceSettings',
   'expandedProjects',
+  'instructionsSettings',
   'noProject',
   'notificationSettings',
-  'orchestrationSettings',
   'paneThreadIds',
   'projects',
   'providerSettings',
@@ -689,18 +693,14 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...defaultProviderSettings,
     ...state.providerSettings,
   },
-  orchestrationSettings: {
-    ...defaultOrchestrationSettings,
-    ...state.orchestrationSettings,
-    models: {
-      ...defaultOrchestrationSettings.models,
-      ...state.orchestrationSettings?.models,
-    },
+  instructionsSettings: {
+    ...defaultInstructionsSettings,
+    ...state.instructionsSettings,
     providerInstructions: {
-      ...state.orchestrationSettings?.providerInstructions,
+      ...state.instructionsSettings?.providerInstructions,
     },
     modelInstructions: {
-      ...state.orchestrationSettings?.modelInstructions,
+      ...state.instructionsSettings?.modelInstructions,
     },
   },
   notificationSettings: {
@@ -725,11 +725,24 @@ export const persistedSettingsOf = (state: OrionState) => {
 export const mergePersistedState = (persisted: unknown, current: OrionState): OrionState => {
   const merged = { ...current, ...(persisted as Partial<OrionState>) };
   // Retired features whose persisted state may linger in older stores:
-  // Rifts (replaced by Durango workspaces) and Epics.
+  // Rifts (replaced by Durango workspaces), Epics, and Fable-style orchestration.
+  const legacyOrchestration = (
+    persisted as
+      | {
+          orchestrationSettings?: {
+            models?: { mainDriver?: unknown };
+            generalInstructions?: unknown;
+            providerInstructions?: unknown;
+            modelInstructions?: unknown;
+          };
+        }
+      | undefined
+  )?.orchestrationSettings;
   delete (merged as { riftsSettings?: unknown }).riftsSettings;
   delete (merged as { epics?: unknown }).epics;
   delete (merged as { selectedEpicId?: unknown }).selectedEpicId;
   delete (merged as { epicsSettings?: unknown }).epicsSettings;
+  delete (merged as { orchestrationSettings?: unknown }).orchestrationSettings;
   const persistedWorkspaceSettings = (persisted as Partial<OrionState> | undefined)?.durangoWorkspaceSettings;
   merged.durangoWorkspaceSettings =
     persistedWorkspaceSettings && (persistedWorkspaceSettings.version ?? 1) < 2
@@ -797,44 +810,65 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     ...(typeof legacyCommitModelId === 'string' && legacyCommitModelId ? { modelId: legacyCommitModelId } : {}),
     ...(persisted as Partial<OrionState>)?.textGenerationSettings,
   };
-  // Role and text-generation picks persisted on a retired model move to that
-  // model's successor.
+  // Scoped instructions and text-generation picks persisted on a retired model
+  // move to that model's successor. Standing instructions also carry over from
+  // legacy orchestrationSettings when upgrading from older stores.
   const upgradeModelId = (id: string) => agentModelSuccessors[id] ?? id;
-  const rawProviderInstructions = merged.orchestrationSettings?.providerInstructions;
+  const knownProviderIds = new Set<string>(agentProviders.map((provider) => provider.id));
+  const isLegacyOrionModelId = (id: unknown): boolean =>
+    typeof id === 'string' && (id === 'orion:orchestrator' || id.startsWith('orion:'));
+  const persistedInstructions = (persisted as Partial<OrionState> | undefined)?.instructionsSettings;
+  const rawInstructions = persistedInstructions ?? legacyOrchestration;
+  const rawProviderInstructions = rawInstructions?.providerInstructions;
   const providerInstructions: Partial<Record<ProviderId, string>> = {};
   if (rawProviderInstructions && typeof rawProviderInstructions === 'object') {
     for (const [providerId, text] of Object.entries(rawProviderInstructions)) {
-      if (typeof text === 'string' && text) {
+      if (typeof text === 'string' && text && knownProviderIds.has(providerId)) {
         providerInstructions[providerId as ProviderId] = text;
       }
     }
   }
-  const rawModelInstructions = merged.orchestrationSettings?.modelInstructions;
+  const rawModelInstructions = rawInstructions?.modelInstructions;
   const modelInstructions: Record<string, string> = {};
   if (rawModelInstructions && typeof rawModelInstructions === 'object') {
     for (const [id, text] of Object.entries(rawModelInstructions)) {
-      if (typeof text !== 'string' || !text) continue;
+      if (typeof text !== 'string' || !text || isLegacyOrionModelId(id)) continue;
       const targetId = upgradeModelId(id);
       if (!(targetId in modelInstructions) || id === targetId) {
         modelInstructions[targetId] = text;
       }
     }
   }
-  merged.orchestrationSettings = {
-    ...defaultOrchestrationSettings,
-    ...merged.orchestrationSettings,
-    models: Object.fromEntries(
-      Object.entries({
-        ...defaultOrchestrationSettings.models,
-        ...merged.orchestrationSettings?.models,
-      }).map(([role, id]) => [role, upgradeModelId(id)])
-    ) as OrchestrationSettings['models'],
+  merged.instructionsSettings = {
+    generalInstructions:
+      typeof rawInstructions?.generalInstructions === 'string'
+        ? rawInstructions.generalInstructions
+        : defaultInstructionsSettings.generalInstructions,
     providerInstructions,
     modelInstructions,
   };
   if (merged.textGenerationSettings.modelId) {
-    merged.textGenerationSettings.modelId = upgradeModelId(merged.textGenerationSettings.modelId);
+    merged.textGenerationSettings.modelId = isLegacyOrionModelId(merged.textGenerationSettings.modelId)
+      ? null
+      : upgradeModelId(merged.textGenerationSettings.modelId);
   }
+  // Legacy persisted threads targeting the removed 'orion:orchestrator'
+  // pseudo-model migrate to the user's previously configured mainDriver (when
+  // still valid) or defaultAgentModelId so historical threads remain readable
+  // and resumable.
+  const resolveLegacyOrchestratorFallbackModelId = (rawMainDriver: unknown): string => {
+    if (typeof rawMainDriver !== 'string') return defaultAgentModelId;
+    const trimmed = rawMainDriver.trim();
+    if (!trimmed || isLegacyOrionModelId(trimmed)) return defaultAgentModelId;
+    const upgraded = upgradeModelId(trimmed);
+    if (isLegacyOrionModelId(upgraded) || upgraded === claudeCodeCliModelId) return defaultAgentModelId;
+    const colonIndex = upgraded.indexOf(':');
+    if (colonIndex <= 0 || colonIndex >= upgraded.length - 1) return defaultAgentModelId;
+    return knownProviderIds.has(upgraded.slice(0, colonIndex)) ? upgraded : defaultAgentModelId;
+  };
+  const legacyOrchestratorFallbackModelId = resolveLegacyOrchestratorFallbackModelId(
+    legacyOrchestration?.models?.mainDriver
+  );
   // Threads arrive as shells with the panes' transcripts (thread
   // storage), or whole from a store written before threads moved out of
   // it; split those. Then clean up the previous session's runs
@@ -845,9 +879,18 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
   };
   merged.threads = (Array.isArray(merged.threads) ? merged.threads : []).map((thread) => {
     const record = thread as Thread & Partial<ThreadTranscript>;
-    if (!Array.isArray(record.messages)) return restoreShellFromPreviousRun(thread);
-    transcripts[record.id] = transcriptOfRecord(record as ThreadRecord);
-    return restoreShellFromPreviousRun(shellOfRecord(record as ThreadRecord));
+    let shell: Thread;
+    if (!Array.isArray(record.messages)) {
+      shell = restoreShellFromPreviousRun(thread);
+    } else {
+      transcripts[record.id] = transcriptOfRecord(record as ThreadRecord);
+      shell = restoreShellFromPreviousRun(shellOfRecord(record as ThreadRecord));
+    }
+    if (isLegacyOrionModelId(shell.modelId)) {
+      dirtyShells.add(shell.id);
+      return { ...shell, modelId: legacyOrchestratorFallbackModelId };
+    }
+    return shell;
   });
   const liveIds = new Set(merged.threads.map((thread) => thread.id));
   for (const id of Object.keys(transcripts)) {

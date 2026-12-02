@@ -14,7 +14,6 @@ Merge plan: Phase 2.2 in the epic's `durango-merge-plan.md` and `contracts.md`
 | DMG | Title `Durango Code Installer`. The background has no brand mark, so it is unchanged. |
 | Window, `index.html`, About panel, macOS app menu | `Durango Code` ("About / Hide / Quit Durango Code"). |
 | Copy | "Durango Code" for the app, "Durango Cloud" for Orion Cloud, "Durango account" for the account, and "Sign in to your Durango account". |
-| Orchestrator pseudo-model label | `Durango Code` (the id `orion:orchestrator` and slug `orion` are unchanged). |
 | Web origin (packaged default for `DURANGO_URL` / `ORION_WEB_URL`) | `https://durango.sh` (was `https://code.durango.sh` until the Durango Code web app merged into durango.sh). Dev uses `http://localhost:3000`. |
 | Update feed (default for `ORION_UPDATE_FEED_URL`) | `https://durango.sh/api/update/macos`. |
 | MCP OAuth client metadata | `client_name: "Durango Code"`, `client_uri: "https://durango.sh"`. |
@@ -53,13 +52,12 @@ Changing any of these breaks installed users, transcripts or other services.
   - The persist key `orion-storage`.
 - **Code ids:**
   - `window.orion` and the IPC channel names.
-  - `orion:orchestrator` and `orion:no-project`.
+  - `orion:no-project` (and legacy `orion:orchestrator` threads are migrated on hydration).
   - Internal component and function names (`OrionBrandIcon`, `getOrionWebUrl`, …).
 - **Git:** config keys `orion.*`, the Rift branch namespace `orion/...`, `orion-local/...` preserved refs, and the `# Orion Rift metadata` exclude line.
 - **Agents:**
   - The MCP server name `orion` (`mcp__orion__*`) and its tool names.
-  - The `<!-- ORION:ORCHESTRATION:START/END -->` markers.
-  - Prompt context tags such as `[Orion orchestration]`, `[Orion thread context]` and `[Orion general instructions]`. The managed CLAUDE.md block and prompts refer to these as functional markers.
+  - Prompt context tags such as `[Orion thread context]` and `[Orion general instructions]`.
   - Codex `clientInfo.name: 'orion'` (the title is now "Durango Code").
 - **Environment variables:** `ORION_*`.
 - **Fallback email:** the git author email fallback `orion@users.noreply.orioncode.xyz`.

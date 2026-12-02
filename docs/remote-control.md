@@ -340,7 +340,7 @@ time per controller, and is killed with its process group at its timeout, on
 access over the wire. Turns are executed by the *host's own
 renderer* through the same code path as a local user action
 (`remote:commandRequest` → renderer → `remote:commandResult`, mirroring the
-orchestration subagent bridge). Main dispatches only after that renderer has
+subagent bridge). Main dispatches only after that renderer has
 explicitly installed its listener; startup and reload clear readiness. The
 host's UI and store therefore stay authoritative and every remote action shows
 up locally.

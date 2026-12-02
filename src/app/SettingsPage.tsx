@@ -7,6 +7,7 @@ import {
   Cloud,
   Columns2,
   Copy,
+  FileText,
   FlaskConical,
   FolderGit2,
   LogIn,
@@ -25,7 +26,6 @@ import {
   Square,
   SquareArrowOutUpRight,
   UserRound,
-  Workflow,
   X,
 } from 'lucide-react';
 import {
@@ -37,9 +37,8 @@ import {
   MAX_THREAD_PANES,
   type BrowserUseMode,
   type DeploymentSettings,
+  type InstructionsSettings,
   type NotificationSettings,
-  type OrchestrationRoleId,
-  type OrchestrationSettings,
   type ProviderId,
   type ProviderRuntimeOptions,
   type ProviderSettings,
@@ -51,8 +50,6 @@ import {
 } from '../store';
 import {
   agentProviders,
-  claudeCodeCliModelId,
-  defaultAgentModelId,
   providerOptionDefs,
   type AgentModel,
   type AgentProvider,
@@ -61,8 +58,6 @@ import {
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { SelectMenu } from './SelectMenu';
 import { InstructionsSetting } from './InstructionsSetting';
-import { RoleModelPicker } from './RoleModelPicker';
-import { resolveOrionMainDriverModel } from './orionDriver';
 import { BuiltinBrowserSettings } from './BrowserSettings';
 import { AntigravityProviderPanel, type AntigravityPanelInfo } from './AntigravityProviderPanel';
 import { FxConnectionsPanel } from './FxConnectionsPanel';
@@ -79,7 +74,6 @@ import WorkspacesSettings from './WorkspacesSettings';
 import RemoteControlSettings from './RemoteControlSettings';
 
 const UsageSettings = React.lazy(() => import('./UsageSettings'));
-import { orchestrationRoleMeta } from './promptContext';
 import type {
   AppUpdateState,
   OrionAccountState,
@@ -238,10 +232,10 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         ],
       },
       {
-        id: 'orchestration',
-        label: 'Orchestration',
-        Icon: Workflow,
-        keywords: ['subagents', 'roles', 'main driver', 'instructions', 'system prompt', 'delegation'],
+        id: 'instructions',
+        label: 'Instructions',
+        Icon: FileText,
+        keywords: ['instructions', 'system prompt', 'global', 'provider', 'model', 'standing instructions'],
       },
       {
         id: 'skills',
@@ -355,10 +349,9 @@ export type SettingsPageProps = {
   providerSettings: ProviderSettings;
   setProviderEnabled: (id: ProviderId, enabled: boolean) => void;
   setProviderOptions: (id: ProviderId, options: Partial<ProviderRuntimeOptions>) => void;
-  setOrchestrationRoleModel: (role: OrchestrationRoleId, modelId: string) => void;
-  setOrchestrationGeneralInstructions: (text: string) => void;
-  setOrchestrationProviderInstructions: (providerId: ProviderId, text: string) => void;
-  setOrchestrationModelInstructions: (modelId: string, text: string) => void;
+  setGeneralInstructions: (text: string) => void;
+  setProviderInstructions: (providerId: ProviderId, text: string) => void;
+  setModelInstructions: (modelId: string, text: string) => void;
   workspaceSyncSettings: WorkspaceSyncSettings;
   setWorkspaceSyncSettings: (updates: Partial<WorkspaceSyncSettings>) => void;
   remoteControlSettings: RemoteControlSettingsValue;
@@ -423,8 +416,8 @@ export type SettingsPageProps = {
   setExpandedProviderOptions: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   utilityModelPickerRef: React.RefObject<HTMLDivElement | null>;
   normalizedProviderSettings: ProviderSettings;
-  normalizedOrchestrationSettings: OrchestrationSettings;
-  orchestrationModelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
+  normalizedInstructionsSettings: InstructionsSettings;
+  agentModelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
   instructionModelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
   providerStatusById: Map<string, ProviderUpdateItem>;
   accountName: string;
@@ -467,10 +460,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     providerSettings,
     setProviderEnabled,
     setProviderOptions,
-    setOrchestrationRoleModel,
-    setOrchestrationGeneralInstructions,
-    setOrchestrationProviderInstructions,
-    setOrchestrationModelInstructions,
+    setGeneralInstructions,
+    setProviderInstructions,
+    setModelInstructions,
     workspaceSyncSettings,
     setWorkspaceSyncSettings,
     remoteControlSettings,
@@ -519,8 +511,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     setExpandedProviderOptions,
     utilityModelPickerRef,
     normalizedProviderSettings,
-    normalizedOrchestrationSettings,
-    orchestrationModelGroups,
+    normalizedInstructionsSettings,
+    agentModelGroups,
     instructionModelGroups,
     providerStatusById,
     accountName,
@@ -548,19 +540,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     formatCheckedTime,
     formatBytes,
   } = props;
-  const orchestrationRoleModels = React.useMemo(
-    () => orchestrationModelGroups.flatMap((group) => group.models),
-    [orchestrationModelGroups]
-  );
   const antigravityModels = React.useMemo(
-    () => orchestrationModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
-    [orchestrationModelGroups]
-  );
-  const effectiveMainDriver = resolveOrionMainDriverModel(
-    orchestrationRoleModels,
-    normalizedOrchestrationSettings.models.mainDriver,
-    defaultAgentModelId,
-    claudeCodeCliModelId
+    () => agentModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
+    [agentModelGroups]
   );
   const [computerUseSubtab, setComputerUseSubtab] = React.useState<'permissions' | 'browser-use' | 'snapshot'>(
     'permissions'
@@ -901,7 +883,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
           {settingsTab === 'remote-control' && 'REMOTE CONTROL'}
           {settingsTab === 'general' && 'GENERAL'}
           {settingsTab === 'providers' && 'PROVIDERS'}
-          {settingsTab === 'orchestration' && 'ORCHESTRATION'}
+          {settingsTab === 'instructions' && 'INSTRUCTIONS'}
           {settingsTab === 'skills' && 'SKILLS & MCPS'}
           {settingsTab === 'split-view' && 'SPLIT VIEW'}
           {settingsTab === 'computer-use' && 'COMPUTER USE'}
@@ -1134,7 +1116,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
               <DurangoProfileMemorySetting authenticated={accountState.authenticated} />
               <DurangoDispatchSettings
                 authenticated={accountState.authenticated}
-                modelGroups={orchestrationModelGroups}
+                modelGroups={agentModelGroups}
               />
               <DurangoBotsSetting />
               <DurangoDeployWatcherSetting authenticated={accountState.authenticated} />
@@ -1458,9 +1440,6 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 </section>
               )}
               {agentProviders
-                // Orion is a pseudo-provider (the orchestrator), not an
-                // installable CLI — no row in Providers.
-                .filter((provider) => provider.id !== 'orion')
                 .map((provider) => {
                   const Icon = provider.icon;
                   const status = providerStatusById.get(provider.id);
@@ -1812,49 +1791,24 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
             </>
           )}
 
-          {settingsTab === 'orchestration' && (
+          {settingsTab === 'instructions' && (
             <>
               <div className="setting-row">
                 <div className="setting-label">
-                  <div className="settings-panel-title">Orchestration</div>
+                  <div className="settings-panel-title">Instructions</div>
                   <div className="settings-muted">
-                    Pick “Durango Code” as a thread’s model and Fable-style orchestration kicks in: the main driver model
-                    coordinates the work, talks to you, and delegates to the role models below via subagents.
+                    Standing guidance applied to turns run through Durango Code — global instructions apply to all
+                    models, while provider and model instructions layer on top.
                   </div>
                 </div>
               </div>
 
-              {orchestrationRoleMeta.map((role) => {
-                // Show the model each role actually runs on: a saved model
-                // that is no longer listed falls back the same way turns do
-                // (main driver → default model; other roles → main driver).
-                const configuredId = normalizedOrchestrationSettings.models[role.id];
-                const effectiveId =
-                  role.id !== 'mainDriver' && orchestrationRoleModels.some((model) => model.id === configuredId)
-                    ? configuredId
-                    : (effectiveMainDriver?.id ?? configuredId);
-                return (
-                  <div className="setting-row" key={role.id}>
-                    <div className="setting-label">
-                      <div className="setting-label-title">{role.label}</div>
-                      <div className="setting-label-desc">{role.desc}</div>
-                    </div>
-                    <RoleModelPicker
-                      label={role.label}
-                      modelGroups={orchestrationModelGroups}
-                      value={effectiveId}
-                      onChange={(modelId) => setOrchestrationRoleModel(role.id, modelId)}
-                    />
-                  </div>
-                );
-              })}
-
               <InstructionsSetting
-                settings={normalizedOrchestrationSettings}
+                settings={normalizedInstructionsSettings}
                 modelGroups={instructionModelGroups}
-                onChangeGlobal={setOrchestrationGeneralInstructions}
-                onChangeProvider={setOrchestrationProviderInstructions}
-                onChangeModel={setOrchestrationModelInstructions}
+                onChangeGlobal={setGeneralInstructions}
+                onChangeProvider={setProviderInstructions}
+                onChangeModel={setModelInstructions}
               />
             </>
           )}

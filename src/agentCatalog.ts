@@ -8,12 +8,10 @@ import {
   KimiBrandIcon,
   MuseBrandIcon,
   OpenCodeBrandIcon,
-  OrionBrandIcon,
   type ProviderIconComponent,
 } from './providerIcons';
 
 export type AgentProviderId =
-  | 'orion'
   | 'grok'
   | 'codex'
   | 'claude'
@@ -461,8 +459,6 @@ const extraArgsOption = (command: string): ProviderOptionDef => ({
 // Harness capabilities surfaced per provider. Everything here maps directly
 // onto a CLI flag or config override in main.js's commandForModel.
 export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = {
-  // The Orion orchestrator is a pseudo-model, not a CLI harness — no options.
-  orion: [],
   claude: [
     {
       key: 'allowedTools',
@@ -639,8 +635,6 @@ export const providerOptionDefs: Record<AgentProviderId, ProviderOptionDef[]> = 
 // follow-up cannot reach the running turn — it queues and sends when that
 // turn finishes. Steer must never kill the running process; that is Stop's job.
 export const providerFollowUpSupport: Record<AgentProviderId, { queue: boolean; steer: boolean }> = {
-  // Steering an orchestrated thread would bypass the driver resolution.
-  orion: { queue: true, steer: false },
   grok: { queue: true, steer: false },
   codex: { queue: true, steer: true },
   claude: { queue: true, steer: true },
@@ -653,7 +647,6 @@ export const providerFollowUpSupport: Record<AgentProviderId, { queue: boolean; 
 };
 
 export const agentProviders: AgentProvider[] = [
-  { id: 'orion', label: 'Durango Code', icon: OrionBrandIcon },
   { id: 'grok', label: 'Grok', icon: GrokBrandIcon },
   { id: 'codex', label: 'Codex', icon: CodexBrandIcon },
   { id: 'claude', label: 'Claude', icon: ClaudeBrandIcon },
@@ -680,10 +673,6 @@ export const normalizeModelDescription = (value: unknown): string | undefined =>
  * Live provider-discovered descriptions always take precedence over this map.
  */
 export const builtinModelDescriptions: Record<string, string> = {
-  // Durango Code orchestrator
-  'orion:orchestrator':
-    'Routes turns through your configured main driver and role-specific subagent models from Settings → Orchestration.',
-
   // Antigravity
   'antigravity:gemini-4-neon':
     'Flagship Gemini 4 model for complex coding, architecture, and deep multi-step reasoning.',
@@ -805,14 +794,6 @@ export const withResolvedModelDescriptions = <T extends AgentModel>(models: read
   });
 
 const rawFallbackAgentModels: AgentModel[] = [
-  {
-    id: 'orion:orchestrator',
-    providerId: 'orion',
-    providerLabel: 'Durango Code',
-    label: 'Durango Code',
-    slug: 'orion',
-    favorite: true,
-  },
   {
     id: 'grok:grok-4.7',
     providerId: 'grok',
@@ -1234,10 +1215,6 @@ export const fallbackAgentModels: AgentModel[] = withResolvedModelDescriptions(r
 
 export const defaultAgentModelId = 'grok:grok-4.7';
 
-// The Orion pseudo-model: not a CLI harness, resolved by the renderer into
-// the per-role models configured in Settings → Orchestration.
-export const orionOrchestratorModelId = 'orion:orchestrator';
-
 // Claude Code CLI pseudo-model: the thread hosts the interactive `claude` TUI
 // in an embedded terminal instead of the chat transcript. Turns never go
 // through agent:runTurn — the composer feeds straight into the PTY.
@@ -1245,9 +1222,6 @@ export const claudeCodeCliModelId = 'claude:claude-code-cli';
 
 export const isClaudeCodeCliModelId = (modelId: string | undefined | null): boolean =>
   modelId === claudeCodeCliModelId;
-
-export const isOrionModelId = (modelId: string | undefined | null): boolean =>
-  modelId === orionOrchestratorModelId || (modelId ?? '').startsWith('orion:');
 
 // Retired models with a direct successor in the catalog. Saved threads and
 // settings that still name one resolve to its successor instead of the

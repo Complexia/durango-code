@@ -9,10 +9,10 @@ import {
 
 let slashPrompt = '/review 42';
 slashPrompt = addPromptContext(slashPrompt, 'linked task context', true);
-slashPrompt = addPromptContext(slashPrompt, '[Orion orchestration]', true);
+slashPrompt = addPromptContext(slashPrompt, '[Orion general instructions]', true);
 assert.equal(
   slashPrompt,
-  '/review 42\n\nlinked task context\n\n[Orion orchestration]',
+  '/review 42\n\nlinked task context\n\n[Orion general instructions]',
   'Claude context must follow a slash command so the CLI can expand it'
 );
 assert.equal(

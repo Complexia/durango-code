@@ -2,16 +2,23 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-import { agentProviders, fallbackAgentModels, type AgentModel } from '../src/agentCatalog';
+import {
+  agentProviders,
+  defaultAgentModelId,
+  fallbackAgentModels,
+  findAgentModel,
+  type AgentModel,
+} from '../src/agentCatalog';
 import {
   buildGeneralInstructionsContext,
-  buildOrchestrationContext,
+  buildSubagentThreadTitle,
   formatScopedInstructionsBody,
+  formatSubagentRoleLabel,
   resolveScopedInstructions,
 } from '../src/app/promptContext';
 import { InstructionsSetting } from '../src/app/InstructionsSetting';
-import { RoleModelPicker } from '../src/app/RoleModelPicker';
-import { defaultOrchestrationSettings, useOrionStore, type OrchestrationSettings } from '../src/store';
+import { defaultInstructionsSettings, useOrionStore, type InstructionsSettings } from '../src/store';
+import { mergePersistedState } from '../src/store/persistence';
 
 const neon: AgentModel = {
   id: 'antigravity:gemini-4-neon',
@@ -39,13 +46,13 @@ const claudeOpus: AgentModel = {
 
 // 1. Empty settings produce nothing.
 assert.equal(
-  buildGeneralInstructionsContext(resolveScopedInstructions(defaultOrchestrationSettings, neon)),
+  buildGeneralInstructionsContext(resolveScopedInstructions(defaultInstructionsSettings, neon)),
   ''
 );
 
 // 2. Global-only keeps the exact historical wording with no extra headers.
-const globalOnly: OrchestrationSettings = {
-  ...defaultOrchestrationSettings,
+const globalOnly: InstructionsSettings = {
+  ...defaultInstructionsSettings,
   generalInstructions: 'Use bun instead of npm.',
 };
 const globalResolved = resolveScopedInstructions(globalOnly, neon);
@@ -58,8 +65,8 @@ assert.doesNotMatch(globalContext, /\[Provider instructions|\[Model instructions
 assert.equal(buildGeneralInstructionsContext('Use bun instead of npm.'), globalContext);
 
 // 4. Provider + model instructions layer cleanly on top of global.
-const layered: OrchestrationSettings = {
-  ...defaultOrchestrationSettings,
+const layered: InstructionsSettings = {
+  ...defaultInstructionsSettings,
   generalInstructions: 'Use bun.',
   providerInstructions: {
     antigravity: 'Keep summaries concise.',
@@ -100,8 +107,8 @@ assert.equal(
 );
 
 // 7. Model-only (without global or provider) still emits a valid context block.
-const modelOnly: OrchestrationSettings = {
-  ...defaultOrchestrationSettings,
+const modelOnly: InstructionsSettings = {
+  ...defaultInstructionsSettings,
   generalInstructions: '   ',
   providerInstructions: { antigravity: '  ' },
   modelInstructions: { 'antigravity:gemini-4-neon': 'High-level recap only.' },
@@ -111,14 +118,25 @@ assert.match(modelOnlyContext, /^\[Orion general instructions\]/);
 assert.match(modelOnlyContext, /\[Model instructions — Gemini 4 Neon\]\nHigh-level recap only\./);
 assert.doesNotMatch(modelOnlyContext, /\[Provider instructions/);
 
-// 8. Orchestration context includes the formatted layered instructions body.
-const orchContext = buildOrchestrationContext(
-  [{ role: 'implementation', modelLabel: 'GPT-6.1 Sol', slug: 'gpt-6.1-sol' }],
-  opusBody,
-  'full-access'
+// 8. Subagent fallback titles format freeform roles cleanly without orchestrationRoleMeta.
+assert.equal(formatSubagentRoleLabel('reviewer'), 'Reviewer');
+assert.equal(formatSubagentRoleLabel('code_reviewer'), 'Code reviewer');
+assert.equal(formatSubagentRoleLabel('code-review'), 'Code review');
+assert.equal(formatSubagentRoleLabel('computerUse'), 'Computer use');
+assert.equal(formatSubagentRoleLabel('QA Engineer'), 'QA Engineer');
+assert.equal(formatSubagentRoleLabel('   '), null);
+assert.equal(
+  buildSubagentThreadTitle({ title: 'Audit auth flow', role: 'reviewer', prompt: 'Check auth' }, 'GPT-6.1 Sol'),
+  'Audit auth flow'
 );
-assert.match(orchContext, /Use bun\./);
-assert.match(orchContext, /\[Provider instructions — Claude\]\nPrefer small diffs\./);
+assert.equal(
+  buildSubagentThreadTitle({ role: 'code_reviewer', prompt: 'Check the diff for regressions' }, 'GPT-6.1 Sol'),
+  'Code reviewer: Check the diff for regressions'
+);
+assert.equal(
+  buildSubagentThreadTitle({ prompt: 'Investigate flaky tests' }, 'GPT-6.1 Sol'),
+  'GPT-6.1 Sol: Investigate flaky tests'
+);
 
 // 9. UI renders without any native <select> element and shows configured scope pills.
 const modelGroups = agentProviders
@@ -152,7 +170,7 @@ assert.match(markup, /Use bun\./);
 // listed with the Claude models and its saved text resolves for terminal runs.
 const cliModel = fallbackAgentModels.find((model) => model.id === 'claude:claude-code-cli');
 assert.ok(cliModel, 'Claude Code CLI model is in the catalog');
-const withCli: OrchestrationSettings = {
+const withCli: InstructionsSettings = {
   ...layered,
   modelInstructions: { ...layered.modelInstructions, 'claude:claude-code-cli': 'Terminal only.' },
 };
@@ -177,40 +195,154 @@ const cliBody = formatScopedInstructionsBody(
 );
 assert.match(cliBody, /\[Model instructions — Claude Code CLI\]\nTerminal only\./);
 
-// 9c. Orchestration role pickers use the shared model picker, not <select>.
-const roleMarkup = renderToStaticMarkup(
-  <RoleModelPicker label="Main driver" modelGroups={modelGroups} value="claude:claude-opus-5-5" onChange={() => {}} />
-);
-assert.doesNotMatch(roleMarkup, /<select\b/i);
-assert.match(roleMarkup, /Claude Opus 5\.5/);
-
 // 10. Store actions update and prune scoped instructions without clobbering sibling scopes.
 const store = useOrionStore.getState();
-store.setOrchestrationGeneralInstructions('Use bun.');
-store.setOrchestrationProviderInstructions('antigravity', 'Be brief.');
-store.setOrchestrationModelInstructions('antigravity:gemini-4-neon', 'Skip function names.');
+store.setGeneralInstructions('Use bun.');
+store.setProviderInstructions('antigravity', 'Be brief.');
+store.setModelInstructions('antigravity:gemini-4-neon', 'Skip function names.');
 
-let next = useOrionStore.getState().orchestrationSettings;
+let next = useOrionStore.getState().instructionsSettings;
 assert.equal(next.generalInstructions, 'Use bun.');
 assert.equal(next.providerInstructions?.antigravity, 'Be brief.');
 assert.equal(next.modelInstructions?.['antigravity:gemini-4-neon'], 'Skip function names.');
 
 // Clearing a provider/model scope removes its key while leaving other scopes intact.
-store.setOrchestrationProviderInstructions('antigravity', '');
-next = useOrionStore.getState().orchestrationSettings;
+store.setProviderInstructions('antigravity', '');
+next = useOrionStore.getState().instructionsSettings;
 assert.equal('antigravity' in (next.providerInstructions ?? {}), false);
 assert.equal(next.generalInstructions, 'Use bun.');
 assert.equal(next.modelInstructions?.['antigravity:gemini-4-neon'], 'Skip function names.');
 
-store.setOrchestrationModelInstructions('antigravity:gemini-4-neon', '');
-next = useOrionStore.getState().orchestrationSettings;
+store.setModelInstructions('antigravity:gemini-4-neon', '');
+next = useOrionStore.getState().instructionsSettings;
 assert.equal('antigravity:gemini-4-neon' in (next.modelInstructions ?? {}), false);
 assert.equal(next.generalInstructions, 'Use bun.');
 
-// Changing an orchestration role model preserves scoped instructions.
-store.setOrchestrationProviderInstructions('claude', 'Prefer concise answers.');
-store.setOrchestrationRoleModel('exploring', 'claude:claude-haiku-5-5');
-next = useOrionStore.getState().orchestrationSettings;
-assert.equal(next.providerInstructions?.claude, 'Prefer concise answers.');
+// 11. Hydrating a legacy store migrates orchestrationSettings instructions and
+// retires legacy 'orion:orchestrator' threads gracefully without data loss.
+const baseState = useOrionStore.getState();
+const legacyHydrated = mergePersistedState(
+  {
+    orchestrationSettings: {
+      models: {
+        mainDriver: 'claude:claude-opus-5-5',
+        computerUse: 'codex:gpt-6.1-sol',
+        exploring: 'claude:claude-haiku-5-5',
+        implementation: 'codex:gpt-6.1-sol',
+        imageVideoGen: 'grok:grok-4.7',
+      },
+      generalInstructions: 'Always verify with tests.',
+      providerInstructions: {
+        claude: 'Keep patches focused.',
+        orion: 'Should be dropped.',
+      },
+      modelInstructions: {
+        'claude:claude-sonnet-5': 'Retired id upgrades to successor.',
+        'antigravity:gemini-4-neon': 'Keep recaps short.',
+        'orion:orchestrator': 'Should be dropped.',
+      },
+    },
+    threads: [
+      {
+        id: 't-legacy-orch',
+        projectId: 'p1',
+        title: 'Old orchestrator thread',
+        status: 'idle',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        modelId: 'orion:orchestrator',
+        messages: [],
+      },
+      {
+        id: 't-normal',
+        projectId: 'p1',
+        title: 'Normal thread',
+        status: 'idle',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        modelId: 'codex:gpt-6.1-sol',
+        messages: [],
+      },
+    ],
+  },
+  baseState
+);
+
+assert.equal('orchestrationSettings' in legacyHydrated, false, 'legacy orchestrationSettings key is removed on hydration');
+assert.equal(legacyHydrated.instructionsSettings.generalInstructions, 'Always verify with tests.');
+assert.deepEqual(legacyHydrated.instructionsSettings.providerInstructions, {
+  claude: 'Keep patches focused.',
+});
+assert.deepEqual(legacyHydrated.instructionsSettings.modelInstructions, {
+  'claude:claude-sonnet-5-5': 'Retired id upgrades to successor.',
+  'antigravity:gemini-4-neon': 'Keep recaps short.',
+});
+assert.equal(
+  legacyHydrated.threads.find((t) => t.id === 't-legacy-orch')?.modelId,
+  'claude:claude-opus-5-5',
+  'legacy orion:orchestrator thread migrates to previously saved mainDriver'
+);
+assert.equal(
+  legacyHydrated.threads.find((t) => t.id === 't-normal')?.modelId,
+  'codex:gpt-6.1-sol',
+  'non-orchestrator threads keep their modelId untouched'
+);
+
+// 11b. Retired mainDriver upgrades to its successor; invalid/missing mainDriver falls back to defaultAgentModelId.
+const retiredDriverHydrated = mergePersistedState(
+  {
+    orchestrationSettings: {
+      models: { mainDriver: 'claude:claude-sonnet-5' },
+      generalInstructions: '',
+    },
+    threads: [
+      {
+        id: 't-retired-driver',
+        projectId: 'p1',
+        title: 'Retired main driver',
+        status: 'idle',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        modelId: 'orion:orchestrator',
+        messages: [],
+      },
+    ],
+  },
+  baseState
+);
+assert.equal(
+  retiredDriverHydrated.threads.find((t) => t.id === 't-retired-driver')?.modelId,
+  'claude:claude-sonnet-5-5'
+);
+
+for (const badMainDriver of [undefined, 'orion:orchestrator', 'claude:claude-code-cli', 'unknown:model']) {
+  const fallbackHydrated = mergePersistedState(
+    {
+      ...(badMainDriver !== undefined ? { orchestrationSettings: { models: { mainDriver: badMainDriver } } } : {}),
+      threads: [
+        {
+          id: 't-fallback',
+          projectId: 'p1',
+          title: 'Fallback thread',
+          status: 'idle',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          modelId: 'orion:orchestrator',
+          messages: [],
+        },
+      ],
+    },
+    baseState
+  );
+  assert.equal(
+    fallbackHydrated.threads.find((t) => t.id === 't-fallback')?.modelId,
+    defaultAgentModelId,
+    `invalid mainDriver (${String(badMainDriver)}) falls back to defaultAgentModelId`
+  );
+}
+
+// 11c. Runtime model lookup also falls back cleanly for any unmigrated 'orion:orchestrator' id.
+assert.equal(
+  fallbackAgentModels.some((model) => model.id === 'orion:orchestrator'),
+  false,
+  'orion:orchestrator is removed from the fallback catalog'
+);
+assert.equal(findAgentModel(fallbackAgentModels, 'orion:orchestrator')?.id, defaultAgentModelId);
 
 console.log('scoped instructions tests passed');

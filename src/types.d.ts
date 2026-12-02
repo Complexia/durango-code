@@ -984,9 +984,9 @@ export type DevServerKillOutcome = {
   error?: string;
 };
 
-// A running orchestrator agent asked main to spawn a subagent; the renderer
-// resolves the model fuzzily (id, slug, or label), creates a child thread,
-// runs it, and reports back via reportSubagentResult.
+// A running agent asked main to spawn a subagent; the renderer resolves the
+// model fuzzily (id, slug, or label), creates a child thread, runs it, and
+// reports back via reportSubagentResult.
 export type SubagentSpawnRequest = {
   spawnId: string;
   threadId: string;      // driver thread id
@@ -999,10 +999,10 @@ export type SubagentSpawnRequest = {
   effort?: string;       // reasoning effort value or label — renderer validates per model
 };
 
-// A running orchestrator agent asked main to stop one of its spawned
-// subagents; the renderer matches the target among the driver's running
-// children (by model and/or title, or the single running one when neither is
-// given) and reports back via reportSubagentStopResult.
+// A running agent asked main to stop one of its spawned subagents; the
+// renderer matches the target among the driver's running children (by model
+// and/or title, or the single running one when neither is given) and reports
+// back via reportSubagentStopResult.
 export type SubagentStopRequest = {
   stopId: string;
   threadId: string;      // driver thread id
@@ -2808,12 +2808,6 @@ type OrionCodexBrowserIntegrationStatus = {
           agent?: string;
           additionalDirectories?: string[];
           replaceAdditionalDirectories?: boolean;
-        };
-        /** Set when the thread runs the Orion pseudo-model: the roles it may delegate to. */
-        orchestration?: {
-          isOrchestrator: boolean;
-          roles: Array<{ role: string; roleLabel: string; modelId: string; providerId: string; slug: string; modelLabel: string }>;
-          generalInstructions: string;
         };
         /** @-mentioned models the agent may delegate to directly. */
         mentions?: Array<{ modelId: string; providerId: string; slug: string; label: string }>;

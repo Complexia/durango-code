@@ -86,20 +86,20 @@ assert.equal(
   'idle thread uses the thread model id'
 );
 
-// Orion orchestrated thread stays queue-only (steer === false) even when its
-// resolved main driver (Claude) supports steering!
+// A non-steerable tracked run stays queue-only even if the user already
+// switched the next-turn picker to a steerable provider like Claude.
 assert.equal(
   resolveActiveRunSteerSupport({
     trackedRun: {
-      modelId: 'claude:claude-opus-5-5',
-      dispatchModelId: 'orion:orchestrator',
+      modelId: 'grok:grok-4',
+      dispatchModelId: 'grok:grok-4',
       steerSupported: false,
     },
     threadModelId: 'claude:claude-opus-5-5',
     findModel,
   }),
   false,
-  'Orion orchestrated runs stay queue-only even when resolved driver supports steering'
+  'non-steerable run stays queue-only after switching picker to a steerable provider'
 );
 assert.equal(
   resolveActiveRunSteerSupport({

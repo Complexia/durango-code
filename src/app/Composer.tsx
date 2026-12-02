@@ -428,8 +428,7 @@ export const Composer = React.memo(function Composer({
   // Composer @-mention candidates. Root level (no mode picked yet) offers the
   // Model / Thread kinds; typing there filters models directly so the
   // pre-thread-mentions muscle memory keeps working. Model mode: models on
-  // enabled providers, 'orion' excluded (work can't be delegated to the
-  // orchestrator itself); an empty query shows the favorites (or everything).
+  // enabled providers; an empty query shows the favorites (or everything).
   // Thread mode: every thread in "Recent agents" order, searched with the same
   // scoring as the sidebar's thread search, lazy-loaded a page at a time
   // (threadMatchTotal reports the full match count so scrolling knows when to
@@ -547,7 +546,6 @@ export const Composer = React.memo(function Composer({
 
     const base = agentModels.filter(
       (model) =>
-        model.providerId !== 'orion' &&
         // The Claude Code CLI pseudo-model is an interactive terminal, not a
         // delegable harness.
         model.id !== claudeCodeCliModelId &&

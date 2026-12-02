@@ -44,7 +44,6 @@ import { getNoProjectDirectoryPath } from '../paths.js';
 import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, waitForAgentThreadShutdowns } from '../run-registry.js';
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from '../stream-adapters.js';
-import { syncOrchestrationInstructionFiles } from '../orchestration-files.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
 import { claudeOrionMcpServers, resolveOrionMcpsForRun } from '../orion-mcps.js';
 import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcps.js';
@@ -399,12 +398,6 @@ export function registerAgentTurnIpc({
         input = { ...input, providerOptions: checkedOptions.normalized };
       }
 
-      // Safety net: the renderer resolves the Orion pseudo-model to its
-      // configured main-driver model before ever calling runTurn.
-      if (model.providerId === 'orion' || input.modelId === 'orion:orchestrator') {
-        return { ok: false, error: 'Durango Code orchestrator was not resolved to a driver model' };
-      }
-
       // Safety net: Claude Code CLI threads run in an embedded terminal
       // (terminal:* IPC), never as one-shot turns — its slug is not a model.
       if (input.modelId === 'claude:claude-code-cli') {
@@ -475,22 +468,6 @@ export function registerAgentTurnIpc({
         });
       }
 
-      // Capture before Orion's own managed-file writes so they remain visible
-      // in the run's changed-files summary. Read only must not mutate the
-      // project at all, so it relies solely on the injected prompt context.
-      const shouldSyncOrchestrationFiles =
-        input.orchestration?.isOrchestrator && input.accessMode !== 'read-only';
-      const orchestrationSnapshot = shouldSyncOrchestrationFiles
-        ? await captureGitChangeSnapshot(input.projectPath)
-        : undefined;
-      if (shouldSyncOrchestrationFiles) {
-        try {
-          await syncOrchestrationInstructionFiles(input.projectPath, input.orchestration);
-        } catch (error) {
-          console.warn('agent:runTurn: syncing orchestration instruction files failed', error);
-        }
-      }
-
       // Claude turns run on a persistent Agent SDK session (one CLI process per
       // thread) so background subagents and their task notifications survive
       // turn boundaries. `/btw` asides must not touch the thread's live
@@ -507,16 +484,12 @@ export function registerAgentTurnIpc({
           },
           model,
           runId,
-          initialSnapshot: orchestrationSnapshot,
         });
         if (claudeResult?.ok) turnStarted = true;
         return claudeResult;
       }
 
-      const beforeSnapshot =
-        orchestrationSnapshot === undefined
-          ? await captureGitChangeSnapshot(input.projectPath)
-          : orchestrationSnapshot;
+      const beforeSnapshot = await captureGitChangeSnapshot(input.projectPath);
       const jsonMode = sendsJsonEvents(model.providerId);
       const adapter = jsonAdapterForProvider(model.providerId);
       const REASONING_EMIT_INTERVAL_MS = 150;

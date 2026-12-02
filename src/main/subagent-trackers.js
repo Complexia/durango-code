@@ -145,10 +145,9 @@ export const createSubagentTracker = ({
   const emit = (event) => {
     const sender = getSender();
     if (!sender || sender.isDestroyed()) return;
-    // The renderer cannot infer this from the Orion thread model: orchestrator
-    // threads intentionally retain `orion:orchestrator` while the configured
-    // provider owns the turn. Stamp the tracker provider onto every lifecycle,
-    // transcript, and activity event so they all bind to the same child.
+    // Stamp the tracker provider onto every lifecycle, transcript, and
+    // activity event so they all bind to the same child regardless of any
+    // mid-turn thread model changes.
     emitEvent(sender, { runId: getRunId(), threadId, ...event, providerId });
   };
 

@@ -54,7 +54,7 @@ import {
   flushOrionThreadsSave,
   holdThreadTranscript,
   defaultProviderSettings,
-  defaultOrchestrationSettings,
+  defaultInstructionsSettings,
   defaultNotificationSettings,
   defaultDurangoSettings,
   defaultDurangoDispatchSettings,
@@ -77,7 +77,6 @@ import {
   type FileAttachment,
   type LinkedBoardTask,
   type Message,
-  type OrchestrationRoleId,
   type Project,
   type ProviderId,
   type SidebarV2Settings,
@@ -151,7 +150,6 @@ import {
   fallbackAgentModels,
   findAgentModel,
   isClaudeCodeCliModelId,
-  isOrionModelId,
   providerFollowUpSupport,
   resolveAntigravityModelAndEffort,
   withResolvedModelDescriptions,
@@ -258,7 +256,6 @@ import {
   validateBtwSessionContext,
   type ActiveRunTracking,
 } from './app/modelPrefs';
-import { resolveOrionMainDriverModel } from './app/orionDriver';
 import {
   accessModeOptions,
   antigravityAccessModeOptions,
@@ -266,16 +263,15 @@ import {
   buildGeneralInstructionsContext,
   buildLinkedTaskContext,
   buildModelMentionsContext,
-  buildOrchestrationContext,
   buildReviewThreadContext,
   buildEditedThreadContext,
   buildRemoteThreadMentionsContext,
+  buildSubagentThreadTitle,
   buildThreadMentionsContext,
   formatScopedInstructionsBody,
   linkedTaskFromBoardTask,
   linkedTaskAttachments,
   linkedTaskStatusLabel,
-  orchestrationRoleMeta,
   parseModelMentions,
   parseThreadMentions,
   resolveScopedInstructions,
@@ -589,11 +585,10 @@ const App: React.FC = () => {
     providerSettings,
     setProviderEnabled,
     setProviderOptions,
-    orchestrationSettings,
-    setOrchestrationRoleModel,
-    setOrchestrationGeneralInstructions,
-    setOrchestrationProviderInstructions,
-    setOrchestrationModelInstructions,
+    instructionsSettings,
+    setGeneralInstructions,
+    setProviderInstructions,
+    setModelInstructions,
     notificationSettings,
     setNotificationSettings,
     textGenerationSettings,
@@ -656,11 +651,10 @@ const App: React.FC = () => {
       providerSettings: state.providerSettings,
       setProviderEnabled: state.setProviderEnabled,
       setProviderOptions: state.setProviderOptions,
-      orchestrationSettings: state.orchestrationSettings,
-      setOrchestrationRoleModel: state.setOrchestrationRoleModel,
-      setOrchestrationGeneralInstructions: state.setOrchestrationGeneralInstructions,
-      setOrchestrationProviderInstructions: state.setOrchestrationProviderInstructions,
-      setOrchestrationModelInstructions: state.setOrchestrationModelInstructions,
+      instructionsSettings: state.instructionsSettings,
+      setGeneralInstructions: state.setGeneralInstructions,
+      setProviderInstructions: state.setProviderInstructions,
+      setModelInstructions: state.setModelInstructions,
       notificationSettings: state.notificationSettings,
       setNotificationSettings: state.setNotificationSettings,
       textGenerationSettings: state.textGenerationSettings,
@@ -1412,35 +1406,20 @@ const App: React.FC = () => {
     }),
     [providerSettings]
   );
-  // Persisted stores from before orchestration shipped may lack the field, so
-  // merge over the defaults before reading any role model.
-  const normalizedOrchestrationSettings = useMemo(
+  const normalizedInstructionsSettings = useMemo(
     () => ({
-      ...defaultOrchestrationSettings,
-      ...orchestrationSettings,
-      models: {
-        ...defaultOrchestrationSettings.models,
-        ...orchestrationSettings?.models,
-      },
+      ...defaultInstructionsSettings,
+      ...instructionsSettings,
       providerInstructions: {
-        ...orchestrationSettings?.providerInstructions,
+        ...instructionsSettings?.providerInstructions,
       },
       modelInstructions: {
-        ...orchestrationSettings?.modelInstructions,
+        ...instructionsSettings?.modelInstructions,
       },
     }),
-    [orchestrationSettings]
+    [instructionsSettings]
   );
-  const threadReaderModel = useMemo(() => {
-    if (selectedAgentModel?.providerId !== 'orion') return selectedAgentModel;
-    return resolveOrionMainDriverModel(
-      agentModels,
-      normalizedOrchestrationSettings.models.mainDriver,
-      defaultAgentModelId,
-      claudeCodeCliModelId
-    );
-  }, [agentModels, normalizedOrchestrationSettings.models.mainDriver, selectedAgentModel]);
-  const threadReaderProviderId = isTerminalThread ? null : (threadReaderModel?.providerId ?? null);
+  const threadReaderProviderId = isTerminalThread ? null : (selectedAgentModel?.providerId ?? null);
   useEffect(() => {
     let active = true;
     if (!threadReaderProviderId || !window.orion?.supportsThreadReader) {
@@ -1464,9 +1443,7 @@ const App: React.FC = () => {
   const canReferenceThreads = hasThreadReaderSupport(threadReaderProviderId, threadReaderSupport);
   const enabledProviderIdsKey = agentProviders
     .map((provider) => provider.id)
-    // 'orion' has no providerSettings entry (it's a pseudo-provider, not a
-    // CLI); it is always enabled.
-    .filter((id) => id === 'orion' || normalizedProviderSettings[id as ProviderId]?.enabled !== false)
+    .filter((id) => normalizedProviderSettings[id as ProviderId]?.enabled !== false)
     .join(',');
   const enabledProviderIds = useMemo(
     () => (enabledProviderIdsKey ? enabledProviderIdsKey.split(',') : []),
@@ -1558,14 +1535,8 @@ const App: React.FC = () => {
     () => agentModels.find((model) => model.id === claudeCodeCliModelId),
     [agentModels]
   );
-  // Whether the selected thread resolves to a Claude SDK session — directly
-  // (claude provider) or via an Orion orchestrator whose main driver is
-  // Claude. Gates the slash-command menu, /btw hint, and /clear dispatch.
-  const selectedThreadClaudeBacked =
-    selectedAgentModel?.providerId === 'claude' ||
-    ((selectedAgentModel?.providerId === 'orion' || isOrionModelId(selectedThread?.modelId ?? '')) &&
-      findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId ===
-        'claude');
+  // Gates the Claude slash-command menu, /btw hint, and /clear dispatch.
+  const selectedThreadClaudeBacked = selectedAgentModel?.providerId === 'claude';
   const selectedThreadAntigravity = selectedAgentModel?.providerId === 'antigravity';
   const selectedThreadCodex = selectedAgentModel?.providerId === 'codex';
   const selectedThreadSkillProvider: SkillProviderId | null = selectedThreadClaudeBacked
@@ -1593,12 +1564,11 @@ const App: React.FC = () => {
       : !selectedThreadProjectPath
         ? null
         : (slashCommandsByProject[selectedThreadProjectPath] ?? null);
-  // Role-model options for Settings → Orchestration: every real model grouped
-  // by provider. The Orion pseudo-model can't delegate to itself.
-  const orchestrationModelGroups = useMemo(
+  // Model options for Settings pickers (e.g. Dispatch, Antigravity): every real
+  // non-terminal model grouped by provider.
+  const agentModelGroups = useMemo(
     () =>
       agentProviders
-        .filter((provider) => provider.id !== 'orion')
         .map((provider) => ({
           provider,
           models: agentModels.filter((model) => model.providerId === provider.id && model.id !== claudeCodeCliModelId),
@@ -1606,12 +1576,10 @@ const App: React.FC = () => {
         .filter((group) => group.models.length > 0),
     [agentModels]
   );
-  // Settings → Orchestration → Instructions can also target the Claude Code
-  // CLI terminal, which the role pickers leave out.
+  // Settings → Instructions can also target the Claude Code CLI terminal.
   const instructionModelGroups = useMemo(
     () =>
       agentProviders
-        .filter((provider) => provider.id !== 'orion')
         .map((provider) => ({
           provider,
           models: agentModels.filter((model) => model.providerId === provider.id),
@@ -2449,14 +2417,14 @@ const App: React.FC = () => {
     }
   }, [activeWorkspaceUnavailable, activeWorkingDir, activeTab, setActiveTab]);
 
-  // Models eligible for the hidden text-generation turns. Orion can't delegate
-  // to itself, the Claude Code CLI pseudo-model is an interactive terminal, and
-  // OpenCode's non-interactive command has no mode Orion can pin to read-only —
-  // hidden turns there fail closed in main, so it is never offered.
+  // Models eligible for the hidden text-generation turns. The Claude Code CLI
+  // pseudo-model is an interactive terminal, and OpenCode's non-interactive
+  // command has no mode Durango Code can pin to read-only — hidden turns there
+  // fail closed in main, so it is never offered.
   const utilityCandidateModels = useMemo(
     () =>
       agentModels.filter(
-        (model) => !isOrionModelId(model.id) && model.id !== claudeCodeCliModelId && model.providerId !== 'opencode'
+        (model) => model.id !== claudeCodeCliModelId && model.providerId !== 'opencode'
       ),
     [agentModels]
   );
@@ -2464,7 +2432,6 @@ const App: React.FC = () => {
     () =>
       agentProviders.filter(
         (provider) =>
-          provider.id !== 'orion' &&
           enabledProviderIdSet.has(provider.id) &&
           utilityCandidateModels.some((model) => model.providerId === provider.id)
       ),
@@ -3935,7 +3902,7 @@ const App: React.FC = () => {
             status: 'error',
             completedAt: new Date().toISOString(),
             error: event.error,
-            authProviderId: asideLoggedOut && event.providerId !== 'orion' ? event.providerId : undefined,
+            authProviderId: asideLoggedOut ? event.providerId : undefined,
           });
           btwRuns.current.delete(event.runId);
         }
@@ -4268,14 +4235,13 @@ const App: React.FC = () => {
           const previousRunId = activeRunsByThreadRef.current[event.threadId];
           const previousMeta = previousRunId ? activeRunMetaRef.current.get(previousRunId) : undefined;
           const dispatchModelId = previousMeta?.dispatchModelId ?? thread.modelId;
-          const isOrionBg = isOrionModelId(dispatchModelId);
           activeRunMetaRef.current.set(event.runId, {
             threadId: event.threadId,
             modelId: backgroundModelId ?? previousMeta?.modelId,
             dispatchModelId,
             steerSupported:
               previousMeta?.steerSupported ??
-              (!isOrionBg && providerFollowUpSupport.claude?.steer === true),
+              providerFollowUpSupport.claude?.steer === true,
           });
           setActiveRunsByThread((current) => ({
             ...current,
@@ -4491,9 +4457,7 @@ const App: React.FC = () => {
           trackedRunModelId: activeRunMetaRef.current.get(event.runId)?.modelId ?? tracked.modelId,
           threadModelId: errorThread?.modelId,
         });
-        const rawAuthProviderId = looksLoggedOut ? (event.providerId ?? activeRunModelId?.split(':')[0]) : undefined;
-        // The Orion pseudo-provider has no CLI of its own to authenticate.
-        const authProviderId = rawAuthProviderId === 'orion' ? undefined : rawAuthProviderId;
+        const authProviderId = looksLoggedOut ? (event.providerId ?? activeRunModelId?.split(':')[0]) : undefined;
         updateThreadMessage(tracked.threadId, tracked.messageId, {
           status: 'error',
           completedAt: new Date().toISOString(),
@@ -5158,68 +5122,9 @@ const App: React.FC = () => {
       if (!threadAfterWorkspace) return { ok: false, error: 'Thread no longer exists' };
       thread = threadAfterWorkspace;
       const workingDir = threadWorkingDir(thread, project);
-      let model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+      const model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
       const dispatchModelId = thread.modelId ?? defaultAgentModelId;
       if (!model) return { ok: false, error: 'Select an agent model first' };
-
-      // Orion pseudo-model: resolve the configured main driver EARLY and
-      // replace `model` with it, so every downstream use (enabled/available
-      // checks, session ids, reasoning params, provider options) applies to
-      // the real provider. thread.modelId stays 'orion:orchestrator'.
-      let orchestration:
-        | {
-            isOrchestrator: boolean;
-            roles: Array<{
-              role: string;
-              roleLabel: string;
-              modelId: string;
-              providerId: string;
-              slug: string;
-              modelLabel: string;
-            }>;
-            generalInstructions: string;
-          }
-        | undefined;
-      if (model.providerId === 'orion' || isOrionModelId(thread.modelId)) {
-        const roleModels = {
-          ...defaultOrchestrationSettings.models,
-          ...state.orchestrationSettings?.models,
-        };
-        const generalInstructions =
-          state.orchestrationSettings?.generalInstructions ?? defaultOrchestrationSettings.generalInstructions;
-        const driverModel = resolveOrionMainDriverModel(
-          agentModels,
-          roleModels.mainDriver,
-          defaultAgentModelId,
-          claudeCodeCliModelId
-        );
-        if (!driverModel || driverModel.providerId === 'orion' || driverModel.id === claudeCodeCliModelId) {
-          return {
-            ok: false,
-            error: 'Pick a main driver model in Settings → Orchestration',
-          };
-        }
-        const roles = orchestrationRoleMeta.map((meta) => {
-          const configuredRoleModel = agentModels.find((candidate) => candidate.id === roleModels[meta.id]);
-          const roleModel =
-            meta.id === 'mainDriver' ||
-            !configuredRoleModel ||
-            configuredRoleModel.providerId === 'orion' ||
-            configuredRoleModel.id === claudeCodeCliModelId
-              ? driverModel
-              : configuredRoleModel;
-          return {
-            role: meta.id,
-            roleLabel: meta.label,
-            modelId: roleModel.id,
-            providerId: roleModel.providerId,
-            slug: roleModel.slug,
-            modelLabel: roleModel.label,
-          };
-        });
-        orchestration = { isOrchestrator: true, roles, generalInstructions };
-        model = driverModel;
-      }
 
       // Embedded Claude Code owns a persistent PTY and must never reach the
       // one-shot agent IPC below. Keep this guard ahead of every transcript
@@ -5228,12 +5133,6 @@ const App: React.FC = () => {
         return { ok: false, error: 'Claude Code CLI threads use the embedded terminal runtime.' };
       }
 
-      if (model.providerId === 'orion') {
-        return {
-          ok: false,
-          error: 'Pick a main driver model in Settings → Orchestration',
-        };
-      }
       const providerId: ProviderId = model.providerId;
 
       if (normalizedProviderSettings[providerId]?.enabled === false) {
@@ -5393,12 +5292,12 @@ const App: React.FC = () => {
       if (thread.durangoWorkspace && !thread.agentSessionIds?.[providerId]) {
         addAgentContext(buildDurangoWorkspaceContext(thread.durangoWorkspace));
       }
-      const scopedInstructions = resolveScopedInstructions(state.orchestrationSettings, model);
+      const scopedInstructions = resolveScopedInstructions(state.instructionsSettings, model);
       // For Antigravity, send standing instructions + fresh-session Durango
       // memory via native `_meta.antigravity.systemPrompt.append` (with automatic
       // fallback to prompt prepending inside the driver if the runtime is older
       // or the session is resumed).
-      const useAntigravitySystemPromptAppend = model.providerId === 'antigravity' && !orchestration;
+      const useAntigravitySystemPromptAppend = model.providerId === 'antigravity';
       let antigravitySystemPromptAppend = '';
       if (useAntigravitySystemPromptAppend) {
         const parts = [
@@ -5407,24 +5306,12 @@ const App: React.FC = () => {
         ].filter((part): part is string => Boolean(part && part.trim()));
         antigravitySystemPromptAppend = parts.join('\n\n');
       } else {
-        // Sits just below the general/orchestration instructions block.
+        // Sits just below the general instructions block.
         addAgentContext(durangoMemoryBlock);
-        if (orchestration) {
-          // Added last: ordinary prompts retain orchestration-first ordering;
-          // slash commands retain the command at byte zero and put context after it.
-          const orchestrationContext = buildOrchestrationContext(
-            orchestration.roles,
-            formatScopedInstructionsBody(scopedInstructions),
-            thread.accessMode ?? 'full-access'
-          );
-          addAgentContext(orchestrationContext);
-        } else {
-          // The user's standing instructions bind every model run through Orion,
-          // layering global, provider-specific, and model-specific guidance.
-          // Orchestrated turns already carry them in the block above. Added last
-          // so the block sits topmost on ordinary prompts.
-          addAgentContext(buildGeneralInstructionsContext(scopedInstructions));
-        }
+        // The user's standing instructions bind every model run through Durango Code,
+        // layering global, provider-specific, and model-specific guidance. Added last
+        // so the block sits topmost on ordinary prompts.
+        addAgentContext(buildGeneralInstructionsContext(scopedInstructions));
       }
 
       // Auto-generate a relevant thread title from the first user message (like Codex / T3 Code)
@@ -5521,10 +5408,7 @@ const App: React.FC = () => {
         threadId,
         modelId: model.id,
         dispatchModelId,
-        steerSupported:
-          !orchestration &&
-          !isOrionModelId(dispatchModelId) &&
-          providerFollowUpSupport[model.providerId]?.steer === true,
+        steerSupported: providerFollowUpSupport[model.providerId]?.steer === true,
       };
       runOutputMessages.current.set(runId, { threadId, messageId, modelId: model.id });
       activeRunMetaRef.current.set(runId, runMeta);
@@ -5611,7 +5495,6 @@ const App: React.FC = () => {
         ...(mentionedThreads.length > 0 ? { hasThreadMentions: true } : {}),
         ...(mentionedChats.length > 0 ? { hasChatMentions: true } : {}),
         ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
-        ...(orchestration ? { orchestration } : {}),
         // A turn an agent sent in a thread it created reports to that agent.
         ...(turnReportsToAgent(thread, fromAgent) ? { spawnedSubagent: true } : {}),
       })
@@ -5973,20 +5856,14 @@ const App: React.FC = () => {
         models.find((m) => m.slug.toLowerCase().includes(wantedLower) || m.label.toLowerCase().includes(wantedLower));
       if (!model) {
         const available = models
-          .filter((m) => m.providerId !== 'orion')
           .slice(0, 10)
           .map((m) => m.slug)
           .join(', ');
         report(false, `Unknown model "${request.model}". Available: ${available}`);
         return;
       }
-      if (model.providerId === 'orion' || model.id === claudeCodeCliModelId) {
-        report(
-          false,
-          model.providerId === 'orion'
-            ? 'Cannot spawn a subagent on the Durango Code orchestrator itself'
-            : 'Claude Code CLI is an interactive terminal and cannot run as a subagent'
-        );
+      if (model.id === claudeCodeCliModelId) {
+        report(false, 'Claude Code CLI is an interactive terminal and cannot run as a subagent');
         return;
       }
 
@@ -6015,10 +5892,7 @@ const App: React.FC = () => {
         reasoningPatch = threadReasoningPatchForModel(model, option.value);
       }
 
-      const promptSlice = request.prompt.trim().slice(0, 44);
-      const roleMeta = orchestrationRoleMeta.find((meta) => meta.id === request.role);
-      const title =
-        request.title || (roleMeta ? `${roleMeta.label}: ${promptSlice}` : `${model.label}: ${promptSlice}`);
+      const title = buildSubagentThreadTitle(request, model.label);
 
       // Background spawn: never touch the user's selection (thread or
       // project).
@@ -6222,14 +6096,14 @@ const App: React.FC = () => {
         runOutputMessages.current.delete(runId);
         clearActiveRun(runId);
         if (tracked) {
-          appendToThreadMessage(tracked.threadId, tracked.messageId, '\n\nStopped by the orchestrator.');
+          appendToThreadMessage(tracked.threadId, tracked.messageId, '\n\nStopped by the parent agent.');
           updateThreadMessage(tracked.threadId, tracked.messageId, {
             status: 'stopped',
             completedAt: new Date().toISOString(),
-            statusText: 'Stopped by the orchestrator.',
+            statusText: 'Stopped by the parent agent.',
           });
         } else {
-          markUntrackedRunStopped(runThreadId, 'Stopped by the orchestrator.');
+          markUntrackedRunStopped(runThreadId, 'Stopped by the parent agent.');
         }
       }
       for (const stoppedThread of stoppedThreads) {
@@ -6260,7 +6134,7 @@ const App: React.FC = () => {
           spawnId,
           ok: false,
           stopped: true,
-          result: 'Subagent run was stopped by the orchestrator.',
+          result: 'Subagent run was stopped by the parent agent.',
         });
       }
       report(true, `Stopped subagent ${targets.map(describe).join(', ')}.`);
@@ -6357,18 +6231,8 @@ const App: React.FC = () => {
         return { ok: false, error: 'This thread’s Durango workspace is not available' };
       }
       const workingDir = threadWorkingDir(thread, project);
-      let model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
+      const model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
       const dispatchModelId = thread.modelId ?? defaultAgentModelId;
-      // Orion threads run on their configured main-driver model. Resolve the
-      // pseudo-model here just as startTurnForThread does so a Claude-backed
-      // orchestrator can fork its live Claude session for /btw.
-      if (model?.providerId === 'orion' || isOrionModelId(thread.modelId)) {
-        const roleModels = {
-          ...defaultOrchestrationSettings.models,
-          ...state.orchestrationSettings?.models,
-        };
-        model = findAgentModel(agentModels, roleModels.mainDriver);
-      }
       if (!model) return { ok: false, error: 'Select an agent model first' };
       if (model.providerId !== 'claude') {
         return {
@@ -7588,11 +7452,7 @@ const App: React.FC = () => {
           remoteActiveRunsRef.current.set(threadId, {
             modelId: thread.modelId,
             dispatchModelId: thread.modelId,
-            steerSupported: Boolean(
-              agentModel &&
-                !isOrionModelId(thread.modelId) &&
-                providerFollowUpSupport[agentModel.providerId]?.steer === true
-            ),
+            steerSupported: Boolean(agentModel && providerFollowUpSupport[agentModel.providerId]?.steer === true),
           });
         }
         updateThread(threadId, {
@@ -8093,9 +7953,6 @@ const App: React.FC = () => {
   // Claude at its next tool call, or as the turn's continuation under the
   // same visible run id). Stop is the only interrupt. If the run can't take
   // it, the message falls back to the ordinary end-of-turn queue.
-  // Optional chain: 'orion' has no follow-up-support entry (steering an
-  // orchestrated thread would bypass the driver resolution), so treat it as
-  // unsupported instead of crashing mid-run.
   // Keep remoteActiveRunsRef pinned to each running remote mirror's initial
   // active model/steer state so mid-turn edits to thread.modelId or mutable
   // hostSettings never shift steering capability mid-run.
@@ -8119,9 +7976,7 @@ const App: React.FC = () => {
       remoteActiveRunsRef.current.set(thread.id, {
         modelId,
         dispatchModelId,
-        steerSupported: Boolean(
-          model && !isOrionModelId(dispatchModelId) && providerFollowUpSupport[model.providerId]?.steer === true
-        ),
+        steerSupported: Boolean(model && providerFollowUpSupport[model.providerId]?.steer === true),
       });
     }
     for (const id of [...remoteActiveRunsRef.current.keys()]) {
@@ -8314,11 +8169,9 @@ const App: React.FC = () => {
       if (tasksToInject.length > 0) {
         addAgentContext(buildLinkedTaskContext(tasksToInject, Boolean(agentPrompt)));
       }
-      if (target.agentModel.providerId !== 'orion') {
-        addAgentContext(
-          inheritedSubagentResumeContext(thread, threadMessages, target.agentModel.providerId)
-        );
-      }
+      addAgentContext(
+        inheritedSubagentResumeContext(thread, threadMessages, target.agentModel.providerId)
+      );
       const mentionedModels = promptText ? parseModelMentions(promptText, agentModels) : [];
       if (mentionedModels.length > 0) {
         addAgentContext(buildModelMentionsContext(mentionedModels));
@@ -10082,10 +9935,9 @@ const App: React.FC = () => {
     providerSettings,
     setProviderEnabled,
     setProviderOptions,
-    setOrchestrationRoleModel,
-    setOrchestrationGeneralInstructions,
-    setOrchestrationProviderInstructions,
-    setOrchestrationModelInstructions,
+    setGeneralInstructions,
+    setProviderInstructions,
+    setModelInstructions,
     workspaceSyncSettings,
     setWorkspaceSyncSettings,
     remoteControlSettings,
@@ -10131,8 +9983,8 @@ const App: React.FC = () => {
     setExpandedProviderOptions,
     utilityModelPickerRef,
     normalizedProviderSettings,
-    normalizedOrchestrationSettings,
-    orchestrationModelGroups,
+    normalizedInstructionsSettings,
+    agentModelGroups,
     instructionModelGroups,
     providerStatusById,
     accountName,
@@ -11118,12 +10970,8 @@ const App: React.FC = () => {
     () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
     [gitState?.branches]
   );
-  // Whether /btw can run: local Claude, directly or as an Orion main driver.
-  const btwAvailable =
-    !selectedThread?.remote &&
-    (selectedAgentModel?.providerId === 'claude' ||
-      (isOrionModelId(selectedThread?.modelId ?? '') &&
-        findAgentModel(agentModels, normalizedOrchestrationSettings.models.mainDriver)?.providerId === 'claude'));
+  // Whether /btw can run: local Claude sessions.
+  const btwAvailable = !selectedThread?.remote && selectedAgentModel?.providerId === 'claude';
 
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
@@ -11865,7 +11713,7 @@ const App: React.FC = () => {
                             forkSession={pane.thread.pendingForkProviders?.includes('claude')}
                             generalInstructions={[
                               formatScopedInstructionsBody(
-                                resolveScopedInstructions(normalizedOrchestrationSettings, {
+                                resolveScopedInstructions(normalizedInstructionsSettings, {
                                   id: claudeCodeCliModelId,
                                   providerId: 'claude',
                                   providerLabel: 'Claude',

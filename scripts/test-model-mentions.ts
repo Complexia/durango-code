@@ -11,7 +11,6 @@ import { buildModelMentionsContext, parseModelMentions } from '../src/app/prompt
 const model = (id: string, providerLabel: string, label: string, slug: string) =>
   ({ id, providerId: id.split(':')[0], providerLabel, label, slug }) as AgentModel;
 const models = [
-  model('orion:orchestrator', 'Durango Code', 'Durango Code', 'orion'),
   model('codex:gpt-6.1-sol', 'Codex', 'GPT-6.1 Sol', 'gpt-6.1-sol'),
   model('codex:gpt-6-sol', 'Codex', 'GPT-6 Sol', 'gpt-6-sol'),
   model('grok:grok-4.7', 'Grok', 'Grok 4.7', 'grok-4.7'),

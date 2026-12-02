@@ -463,8 +463,8 @@ export type Message = {
   stats?: TurnTokenStats;
   /**
    * Model the turn was dispatched with ("<providerId>:<slug>"), stamped when
-   * the run starts. Thread.modelId is mutable (and lies for orchestrator
-   * threads), so per-message attribution needs this frozen copy.
+   * the run starts. Thread.modelId is mutable, so per-message attribution
+   * needs this frozen copy.
    */
   modelId?: string;
   /**
@@ -1081,19 +1081,8 @@ export type ProviderSettings = Record<
   { enabled: boolean; options?: ProviderRuntimeOptions }
 >;
 
-// Roles the Orion orchestrator pseudo-model delegates to. Each maps to an
-// AgentModel id picked in Settings → Orchestration.
-export type OrchestrationRoleId =
-  | 'mainDriver'
-  | 'computerUse'
-  | 'exploring'
-  | 'implementation'
-  | 'imageVideoGen';
-
-export type OrchestrationSettings = {
-  /** AgentModel id per role, e.g. 'claude:claude-fable-5'. */
-  models: Record<OrchestrationRoleId, string>;
-  /** Standing instructions injected into every agent run started from Orion. */
+export type InstructionsSettings = {
+  /** Standing instructions injected into every agent run started from Durango Code. */
   generalInstructions: string;
   /** Standing instructions layered onto every model of a provider (keyed by ProviderId). */
   providerInstructions?: Partial<Record<ProviderId, string>>;
@@ -1207,7 +1196,7 @@ export interface OrionState {
   // UI
   expandedProjects: string[];
   providerSettings: ProviderSettings;
-  orchestrationSettings: OrchestrationSettings;
+  instructionsSettings: InstructionsSettings;
   notificationSettings: NotificationSettings;
   textGenerationSettings: TextGenerationSettings;
 
@@ -1216,10 +1205,9 @@ export interface OrionState {
   setSettingsOpen: (open: boolean) => void;
   setProviderEnabled: (id: ProviderId, enabled: boolean) => void;
   setProviderOptions: (id: ProviderId, options: Partial<ProviderRuntimeOptions>) => void;
-  setOrchestrationRoleModel: (role: OrchestrationRoleId, modelId: string) => void;
-  setOrchestrationGeneralInstructions: (text: string) => void;
-  setOrchestrationProviderInstructions: (providerId: ProviderId, text: string) => void;
-  setOrchestrationModelInstructions: (modelId: string, text: string) => void;
+  setGeneralInstructions: (text: string) => void;
+  setProviderInstructions: (providerId: ProviderId, text: string) => void;
+  setModelInstructions: (modelId: string, text: string) => void;
   setNotificationSettings: (updates: Partial<NotificationSettings>) => void;
   setTextGenerationSettings: (updates: Partial<TextGenerationSettings>) => void;
   setThreadAgentSession: (threadId: string, providerId: ProviderId, sessionId: string) => void;

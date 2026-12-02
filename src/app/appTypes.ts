@@ -181,7 +181,7 @@ export type SettingsTab =
   | 'remote-control'
   | 'general'
   | 'providers'
-  | 'orchestration'
+  | 'instructions'
   | 'skills'
   | 'split-view'
   | 'computer-use'

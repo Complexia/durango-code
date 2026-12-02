@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Globe } from 'lucide-react';
 import { agentProviders, type AgentModel, type AgentProvider, type AgentProviderId } from '../agentCatalog';
-import type { OrchestrationSettings, ProviderId } from '../store';
+import type { InstructionsSettings, ProviderId } from '../store';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { isInsideModelInfoTooltip } from './modelInfoTooltip';
 
@@ -11,7 +11,7 @@ export type InstructionScope =
   | { kind: 'model'; modelId: string };
 
 export type InstructionsSettingProps = {
-  settings: OrchestrationSettings;
+  settings: InstructionsSettings;
   /** Every model instructions can target, grouped by provider (includes the Claude Code CLI). */
   modelGroups: Array<{ provider: AgentProvider; models: AgentModel[] }>;
   onChangeGlobal: (text: string) => void;
@@ -91,7 +91,7 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
     for (const [id, text] of Object.entries(settings.providerInstructions ?? {})) {
       if (hasText(text)) withRows.add(id);
     }
-    return agentProviders.filter((provider) => provider.id !== 'orion' && withRows.has(provider.id));
+    return agentProviders.filter((provider) => withRows.has(provider.id));
   }, [models, settings.providerInstructions]);
 
   const markedModelIds = useMemo(

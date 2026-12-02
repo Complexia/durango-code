@@ -5,8 +5,8 @@ import {
   defaultDeploymentSettings,
   defaultDurangoSettings,
   defaultDurangoWorkspaceSettings,
+  defaultInstructionsSettings,
   defaultNotificationSettings,
-  defaultOrchestrationSettings,
   defaultProviderSettings,
   defaultRemoteControlSettings,
   defaultSidebarV2Settings,
@@ -36,15 +36,14 @@ export type SettingsSlice = Pick<
   | 'browserSettings'
   | 'appearanceSettings'
   | 'providerSettings'
-  | 'orchestrationSettings'
+  | 'instructionsSettings'
   | 'notificationSettings'
   | 'textGenerationSettings'
   | 'setProviderEnabled'
   | 'setProviderOptions'
-  | 'setOrchestrationRoleModel'
-  | 'setOrchestrationGeneralInstructions'
-  | 'setOrchestrationProviderInstructions'
-  | 'setOrchestrationModelInstructions'
+  | 'setGeneralInstructions'
+  | 'setProviderInstructions'
+  | 'setModelInstructions'
   | 'setNotificationSettings'
   | 'setTextGenerationSettings'
   | 'setBrowserSettings'
@@ -75,7 +74,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   browserSettings: defaultBrowserSettings,
   appearanceSettings: defaultAppearanceSettings,
   providerSettings: defaultProviderSettings,
-  orchestrationSettings: defaultOrchestrationSettings,
+  instructionsSettings: defaultInstructionsSettings,
   notificationSettings: defaultNotificationSettings,
   textGenerationSettings: defaultTextGenerationSettings,
 
@@ -103,74 +102,49 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
       };
     }),
 
-  setOrchestrationRoleModel: (role, modelId) =>
+  setGeneralInstructions: (text) =>
     set((state) => ({
-      orchestrationSettings: {
-        ...defaultOrchestrationSettings,
-        ...state.orchestrationSettings,
-        models: {
-          ...defaultOrchestrationSettings.models,
-          ...state.orchestrationSettings?.models,
-          [role]: modelId,
-        },
-      },
-    })),
-
-  setOrchestrationGeneralInstructions: (text) =>
-    set((state) => ({
-      orchestrationSettings: {
-        ...defaultOrchestrationSettings,
-        ...state.orchestrationSettings,
-        models: {
-          ...defaultOrchestrationSettings.models,
-          ...state.orchestrationSettings?.models,
-        },
+      instructionsSettings: {
+        ...defaultInstructionsSettings,
+        ...state.instructionsSettings,
         providerInstructions: {
-          ...state.orchestrationSettings?.providerInstructions,
+          ...state.instructionsSettings?.providerInstructions,
         },
         modelInstructions: {
-          ...state.orchestrationSettings?.modelInstructions,
+          ...state.instructionsSettings?.modelInstructions,
         },
         generalInstructions: text,
       },
     })),
 
-  setOrchestrationProviderInstructions: (providerId, text) =>
+  setProviderInstructions: (providerId, text) =>
     set((state) => {
-      const next = { ...state.orchestrationSettings?.providerInstructions };
+      const next = { ...state.instructionsSettings?.providerInstructions };
       if (text) next[providerId] = text;
       else delete next[providerId];
       return {
-        orchestrationSettings: {
-          ...defaultOrchestrationSettings,
-          ...state.orchestrationSettings,
-          models: {
-            ...defaultOrchestrationSettings.models,
-            ...state.orchestrationSettings?.models,
-          },
+        instructionsSettings: {
+          ...defaultInstructionsSettings,
+          ...state.instructionsSettings,
           providerInstructions: next,
           modelInstructions: {
-            ...state.orchestrationSettings?.modelInstructions,
+            ...state.instructionsSettings?.modelInstructions,
           },
         },
       };
     }),
 
-  setOrchestrationModelInstructions: (modelId, text) =>
+  setModelInstructions: (modelId, text) =>
     set((state) => {
-      const next = { ...state.orchestrationSettings?.modelInstructions };
+      const next = { ...state.instructionsSettings?.modelInstructions };
       if (text) next[modelId] = text;
       else delete next[modelId];
       return {
-        orchestrationSettings: {
-          ...defaultOrchestrationSettings,
-          ...state.orchestrationSettings,
-          models: {
-            ...defaultOrchestrationSettings.models,
-            ...state.orchestrationSettings?.models,
-          },
+        instructionsSettings: {
+          ...defaultInstructionsSettings,
+          ...state.instructionsSettings,
           providerInstructions: {
-            ...state.orchestrationSettings?.providerInstructions,
+            ...state.instructionsSettings?.providerInstructions,
           },
           modelInstructions: next,
         },
