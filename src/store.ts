@@ -56,6 +56,7 @@ export {
   threadSidebarStateOf,
   transcriptOfRecord,
   UI_SCALE_OPTIONS,
+  zoomFactorForUiScale,
 } from './store/defaults';
 export {
   allThreadsLoaded,

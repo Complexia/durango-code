@@ -6,6 +6,14 @@ import {
   type ThreadSummary,
 } from '../thread-shell.js';
 import { defaultWorkspaceSyncConsentSettings } from '../app/workspaceSyncConsent';
+import {
+  APPEARANCE_SETTINGS_VERSION,
+  BASE_UI_ZOOM_FACTOR,
+  DEFAULT_UI_SCALE,
+  migrateAppearanceSettings,
+  UI_SCALE_OPTIONS,
+  zoomFactorForUiScale,
+} from '../shared/ui-scale';
 import type {
   AntigravityScopeOverrides,
   AppearanceSettings,
@@ -113,10 +121,11 @@ export const withoutSidebarSwitch = <T extends object>(value: T | undefined): Om
   return rest;
 };
 
-export const UI_SCALE_OPTIONS = [1, 1.1, 1.2, 1.3] as const;
+export { BASE_UI_ZOOM_FACTOR, migrateAppearanceSettings, UI_SCALE_OPTIONS, zoomFactorForUiScale };
 
 export const defaultAppearanceSettings: AppearanceSettings = {
-  uiScale: 1.1,
+  uiScale: DEFAULT_UI_SCALE,
+  version: APPEARANCE_SETTINGS_VERSION,
 };
 
 export const defaultSidebarV2Settings: SidebarV2Settings = {

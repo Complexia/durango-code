@@ -91,6 +91,7 @@
     "test:mcp-apps-runtime": "node scripts/run-electron-test.mjs scripts/test-mcp-apps-runtime.mjs",
     "test:steered-runs": "bun scripts/test-steered-runs.tsx",
     "test:ui-themes": "node --no-warnings scripts/test-ui-themes.mjs",
+    "test:ui-scale": "bun scripts/test-ui-scale.ts",
     "test:theme-community": "node --no-warnings scripts/test-theme-community.mjs",
     "test:t3-themes": "node --no-warnings scripts/test-t3-themes.mjs",
     "test:link-navigation": "bun scripts/test-link-navigation.mjs",

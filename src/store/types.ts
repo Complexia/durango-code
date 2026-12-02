@@ -126,8 +126,10 @@ export type SidebarV3Settings = {
 
 /** Settings → Cosmetics. */
 export type AppearanceSettings = {
-  /** Zoom factor for the whole window (text, icons and spacing alike). */
+  /** Relative scale for the whole window (1 = 100% default, applied on top of BASE_UI_ZOOM_FACTOR). */
   uiScale: number;
+  /** Schema version (v2 rebased 100% onto the 1.2x window zoom baseline). */
+  version?: number;
 };
 
 /**

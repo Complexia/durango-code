@@ -40,6 +40,7 @@ import {
   isAgentsPanelVisible,
   MAX_THREAD_PANES,
   mergeSnapShotSettings,
+  migrateAppearanceSettings,
   pruneSavedViews,
   replaceThreadAt,
   sameIds,
@@ -751,7 +752,9 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     ...merged.deploymentSettings,
   };
   merged.snapShotSettings = mergeSnapShotSettings(merged.snapShotSettings);
-  merged.appearanceSettings = { ...defaultAppearanceSettings, ...merged.appearanceSettings };
+  merged.appearanceSettings = migrateAppearanceSettings(
+    (persisted as Partial<OrionState> | undefined)?.appearanceSettings
+  );
   merged.browserSettings = { ...defaultBrowserSettings, ...merged.browserSettings };
   // Threads | Bots replaced the Sidebar v2 / v3 switches in Settings →
   // Experimental: a store with v3 on opens on Bots, and the switches'

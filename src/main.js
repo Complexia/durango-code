@@ -16,7 +16,8 @@ import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
 import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL } from './main/web-origin.js';
 import { migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent.ts';
-import { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webFrameMain } from 'electron';
+import { BASE_UI_ZOOM_FACTOR, migrateAppearanceSettings, zoomFactorForUiScale } from './shared/ui-scale.ts';
+import { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webContents, webFrameMain } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
@@ -1151,6 +1152,9 @@ const createWindow = () => {
     ...macWindowChrome,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      // Start at the rebased 100% zoom factor so the first paint matches
+      // defaultAppearanceSettings without a post-mount zoom jump.
+      zoomFactor: BASE_UI_ZOOM_FACTOR,
       // Electron disables Chromium plugins by default; its built-in PDF
       // viewer needs them in order to render Code-tab PDF iframes.
       plugins: true,
@@ -1173,18 +1177,25 @@ const createWindow = () => {
     }
     return { action: 'deny' };
   });
+  const currentAppBaseZoomFactor = () => {
+    const appearance = migrateAppearanceSettings(persistedStoreStateCache?.state?.appearanceSettings);
+    return zoomFactorForUiScale(appearance.uiScale);
+  };
   // Cmd/Ctrl+Alt+Shift+0 always returns to the stock look, even when a theme's
-  // CSS hides Settings (ui-themes-store.js).
+  // CSS hides Settings (ui-themes-store.js). On non-macOS (which uses Electron's
+  // default menu), intercept Ctrl+0 so Actual Size resets to the rebased 100%.
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (
-      input.type === 'keyDown' &&
-      input.alt &&
-      input.shift &&
-      (input.meta || input.control) &&
-      (input.code === 'Digit0' || input.code === 'Numpad0')
-    ) {
+    if (input.type !== 'keyDown') return;
+    const isZero = input.code === 'Digit0' || input.code === 'Numpad0';
+    if (!isZero) return;
+    if (input.alt && input.shift && (input.meta || input.control)) {
       event.preventDefault();
       void setActiveTheme(null).catch(() => {});
+      return;
+    }
+    if (process.platform !== 'darwin' && input.control && !input.meta && !input.alt && !input.shift) {
+      event.preventDefault();
+      mainWindow.webContents.setZoomFactor(currentAppBaseZoomFactor());
     }
   });
   // show_html visuals (about:srcdoc frames) may never navigate: that would
@@ -1475,7 +1486,34 @@ app.whenReady().then(async () => {
         },
         { role: 'fileMenu' },
         { role: 'editMenu' },
-        { role: 'viewMenu' },
+        {
+          label: 'View',
+          submenu: [
+            { role: 'reload' },
+            { role: 'forceReload' },
+            { role: 'toggleDevTools' },
+            { type: 'separator' },
+            {
+              label: 'Actual Size',
+              accelerator: 'CmdOrCtrl+0',
+              click: (_item, focusedWindow) => {
+                const focused = webContents.getFocusedWebContents() ?? focusedWindow?.webContents;
+                if (!focused || focused.isDestroyed()) return;
+                const owner = BrowserWindow.fromWebContents(focused);
+                if (owner && owner.webContents === focused) {
+                  const appearance = migrateAppearanceSettings(persistedStoreStateCache?.state?.appearanceSettings);
+                  focused.setZoomFactor(zoomFactorForUiScale(appearance.uiScale));
+                } else {
+                  focused.setZoomLevel(0);
+                }
+              },
+            },
+            { role: 'zoomIn' },
+            { role: 'zoomOut' },
+            { type: 'separator' },
+            { role: 'togglefullscreen' },
+          ],
+        },
         { role: 'windowMenu' },
         { role: 'help', submenu: [] },
       ])

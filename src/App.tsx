@@ -62,6 +62,7 @@ import {
   defaultDurangoDeployWatcherSettings,
   defaultSidebarV2Settings,
   defaultAppearanceSettings,
+  zoomFactorForUiScale,
   findProjectById,
   isAgentsPanelVisible,
   isNoProjectId,
@@ -1740,10 +1741,10 @@ const App: React.FC = () => {
 
   const runningAgentCount = useMemo(() => threads.filter((t) => t.status === 'running').length, [threads]);
 
-  // Settings → Cosmetics → Text size zooms the whole window.
+  // Settings → Cosmetics → Text size zooms the whole window relative to the 100% baseline.
   const uiScale = useOrionStore((state) => state.appearanceSettings?.uiScale ?? defaultAppearanceSettings.uiScale);
   useEffect(() => {
-    window.orion?.setZoomFactor?.(uiScale);
+    window.orion?.setZoomFactor?.(zoomFactorForUiScale(uiScale));
   }, [uiScale]);
   // The Threads tab (sidebar v2): flat Pinned / Recent / Snoozed / Settled
   // lists, and the threads waiting on a question or approval.
