@@ -32,6 +32,7 @@ import {
   READ_ONLY_BROWSER_TOOL_NAMES,
   browserModeFor,
   builtinBrowserTips,
+  disposeBrowserReplAll,
   hasBuiltinBrowser,
   isChromeExtensionAllowed,
   runBrowserTool,
@@ -39,6 +40,12 @@ import {
   setChromeBridge,
   signedInBrowserFor,
 } from '../src/main/browser-tools.js';
+import {
+  buildSnapshot,
+  clean as cleanSnapshotText,
+  diffSnapshot,
+  formatCompactTabUrl,
+} from '../src/main/browser/snapshot.js';
 import { claudeBrowserSetting, codexBrowserUseMode, universalProviderBrowserSetting } from '../src/shared/browser-mode.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig } from '../src/main/codex-config.js';
 import { BROWSER_READ_TOOL_NAMES, isPreapprovedOrionTool } from '../src/main/thread-reader-routing.js';
@@ -989,6 +996,11 @@ try {
               }
             } else if (method === 'Runtime.evaluate') {
               const expr = String(params?.expression || '');
+              if (expr.includes('devicePixelRatio')) {
+                reply({ result: { type: 'number', value: 2 } });
+                idx = clientBuf.indexOf('\n');
+                continue;
+              }
               const annMatch = expr.match(/__durango_annotate_[0-9a-f]+__/);
               if (annMatch) {
                 if (expr.includes('appendChild')) annotateOverlayInjectedId = annMatch[0];
@@ -1014,7 +1026,7 @@ try {
 
       // Authenticate + hello
       sendToBridge({ event: 'auth', token: bridge.authToken });
-      sendToBridge({ event: 'hello', profileId, tabs: [...mockTabs.values()] });
+      sendToBridge({ event: 'hello', version: '1.0.0', profileId, tabs: [...mockTabs.values()] });
       await sleep(50);
       return { client, sendToBridge, receivedEvents };
     };
@@ -1288,6 +1300,8 @@ try {
     assert.ok(annotateOverlayInjectedId && /^__durango_annotate_[0-9a-f]+__$/.test(annotateOverlayInjectedId), 'unique random annotate overlay ID used');
     assert.equal(annotateOverlayRemovedId, annotateOverlayInjectedId, 'exact random annotate overlay ID removed in finally');
     assert.equal(scrollIntoViewCallsDuringAnnotate, 0, 'annotate snapshot never calls scrollIntoView');
+    const shotCdp = cdpLog.findLast((c) => c.method === 'Page.captureScreenshot');
+    assert.ok(shotCdp?.params?.clip && shotCdp.params.clip.scale < 1, 'Retina Chrome screenshot requests GPU-downscaled clip');
 
     // Click matched OOPIF ref -> coordinates include iframe offset (100+40=140, 200+40=240)
     const stripeRef = snap.text.match(/button "Pay with Stripe" \[ref=(e\d+)\]/)?.[1];
@@ -1375,6 +1389,111 @@ try {
       /1 MiB native messaging limit/
     );
 
+    // 5b. Privacy-safe browser_status URL compaction + extension version-sync detection + browser_repl end-to-end
+    {
+      const oauthUrl =
+        'https://auth.example.com/oauth/callback?code=eyJhbGciOiJSUzI1NiJ9.supersecretjwtpayload1234567890123456789012345678901234567890&state=csrf12345&tab=main';
+      assert.equal(formatCompactTabUrl('https://mail.example.com/inbox'), 'https://mail.example.com/inbox');
+      const compactOauth = formatCompactTabUrl(oauthUrl);
+      assert.ok(compactOauth.length <= 140, 'compact URL bounded to <= 140 chars');
+      assert.doesNotMatch(compactOauth, /supersecretjwtpayload/, 'sensitive OAuth code param redacted');
+      assert.doesNotMatch(compactOauth, /csrf12345/, 'OAuth state param redacted');
+
+      // Snapshot zero-width cleaning, interactive_only/query filtering, and compact diffs
+      assert.equal(cleanSnapshotText('\u200b Skip\uFEFF to  content '), 'Skip to content');
+      const largeNodes = [
+        { nodeId: '1', role: { value: 'RootWebArea' }, childIds: Array.from({ length: 18 }, (_, i) => String(i + 2)), backendDOMNodeId: 1 },
+        ...Array.from({ length: 16 }, (_, i) => ({
+          nodeId: String(i + 2),
+          parentId: '1',
+          role: { value: 'paragraph' },
+          name: { value: `Paragraph line ${i + 1}` },
+          backendDOMNodeId: i + 2,
+        })),
+        { nodeId: '18', parentId: '1', role: { value: 'button' }, name: { value: 'Exit sandbox' }, backendDOMNodeId: 18 },
+        { nodeId: '19', parentId: '1', role: { value: 'button' }, name: { value: 'Create secret key' }, backendDOMNodeId: 19 },
+      ];
+      let nextRefId = 1;
+      const alloc = () => `e${nextRefId++}`;
+      const filteredSnap = buildSnapshot({
+        tabId: 'c2',
+        url: 'https://dash.example.com/keys',
+        title: 'Keys',
+        nodes: largeNodes,
+        allocateRef: alloc,
+        interactiveOnly: true,
+        query: 'exit',
+      });
+      assert.match(filteredSnap.text, /button "Exit sandbox"/);
+      assert.doesNotMatch(filteredSnap.text, /Paragraph line 1/);
+      assert.doesNotMatch(filteredSnap.text, /Create secret key/);
+
+      const prevFull = buildSnapshot({
+        tabId: 'c2',
+        url: 'https://dash.example.com/keys',
+        title: 'Keys',
+        nodes: largeNodes,
+        allocateRef: (id) => `e${id}`,
+      });
+      const nextFull = buildSnapshot({
+        tabId: 'c2',
+        url: 'https://dash.example.com/keys',
+        title: 'Keys',
+        nodes: [
+          { ...largeNodes[0], childIds: [...largeNodes[0].childIds, '20'] },
+          ...largeNodes.slice(1),
+          { nodeId: '20', parentId: '1', role: { value: 'alertdialog' }, name: { value: 'Get live account' }, backendDOMNodeId: 20 },
+        ],
+        allocateRef: (id) => `e${id}`,
+      });
+      const diffed = diffSnapshot(prevFull, nextFull);
+      assert.ok(diffed && diffed.isDiff, 'same-document large page produces compact diff');
+      assert.match(diffed.text, /\(diff: \+1\/-0 lines/);
+      assert.match(diffed.text, /\+ - alertdialog "Get live account"/);
+
+      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.1.0')
+      const extStatus = getChromeExtensionStatus({
+        userDataDir: path.join(testRoot, 'userData'),
+        bridge,
+        extensionDir: path.resolve('extensions', 'chrome'),
+      });
+      assert.equal(extStatus.extensionVersion, '1.0.0');
+      assert.equal(extStatus.expectedExtensionVersion, '1.1.0');
+      assert.equal(extStatus.extensionOutdated, true);
+      assert.match(extStatus.detail, /reload extension/i);
+
+      // browser_repl end-to-end: multi-step flow + persistent state + sandbox hardening + read-only block
+      const replRo = await runBrowserTool('browser_repl', { code: 'return 1' }, { threadId: 'thread-a', accessMode: 'read-only', browserMode: 'durango-chrome' });
+      assert.equal(replRo.ok, false);
+      assert.match(replRo.text, /Read only/i);
+
+      const repl1 = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const snap = await page.snapshot();
+            const count = snap.refs.length;
+            const sandboxCheck = typeof process === 'undefined' && typeof require === 'undefined';
+            return { count, sandboxCheck, tab: page.tab };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(repl1.ok, true, repl1.text);
+      assert.match(repl1.text, /"sandboxCheck": true/);
+      assert.match(repl1.text, /"tab": "c2"/);
+
+      const repl2 = await runBrowserTool(
+        'browser_repl',
+        { code: 'return { persistedCount: count };' },
+        CHROME_CTX
+      );
+      assert.equal(repl2.ok, true, repl2.text);
+      assert.match(repl2.text, /"persistedCount":/);
+      await disposeBrowserReplAll();
+    }
+
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
     closeShouldError = true;
     const failedClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
@@ -1399,7 +1518,7 @@ try {
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
       assert.equal(isPreapprovedOrionTool(readTool, 'read-only'), true, `${readTool} allowed in read-only`);
     }
-    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill']) {
+    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill', 'browser_repl']) {
       assert.ok(BROWSER_TOOL_NAMES.includes(mutTool), `${mutTool} in BROWSER_TOOL_NAMES`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'read-only'), false, `${mutTool} blocked in read-only`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);
@@ -1460,6 +1579,7 @@ try {
 
   console.log('Chrome bridge & unified browser security/reliability regression tests passed.');
 } finally {
+  await disposeBrowserReplAll();
   setChromeBridge(null);
   setBrowserManager(null);
   await fs.rm(testRoot, { recursive: true, force: true });

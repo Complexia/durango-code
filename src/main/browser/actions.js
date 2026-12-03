@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { beginRefGeneration, resolveRef } from './policy.js';
-import { buildSnapshot } from './snapshot.js';
+import { buildSnapshot, diffSnapshot } from './snapshot.js';
 
 const isInsidePath = (child, parent) => {
   const relative = path.relative(parent, child);
@@ -262,7 +262,10 @@ const maskedNodeIds = async (tab, sessionId = null) => {
   return ids;
 };
 
-export const snapshotTab = async (tab, { maxChars, notes = [], preserveRefs = false } = {}) => {
+export const snapshotTab = async (
+  tab,
+  { maxChars, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false } = {}
+) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
   const extraFrames = [];
@@ -483,7 +486,10 @@ export const snapshotTab = async (tab, { maxChars, notes = [], preserveRefs = fa
 
   tab.oopifOwnerNodes = oopifOwnerNodes;
   const allocateRef = beginRefGeneration(tab.refs, { preserveExisting: preserveRefs });
-  return buildSnapshot({
+  const normalizedQuery = typeof query === 'string' ? query : '';
+  const isUnfiltered = !interactiveOnly && !normalizedQuery.trim();
+  const prevSnapshot = diff && isUnfiltered ? tab.lastSnapshot : null;
+  const snapshot = buildSnapshot({
     tabId: tab.id,
     url: getTabUrl(tab),
     title: getTabTitle(tab),
@@ -494,7 +500,19 @@ export const snapshotTab = async (tab, { maxChars, notes = [], preserveRefs = fa
     allocateRef,
     maxChars,
     notes,
+    interactiveOnly: Boolean(interactiveOnly),
+    query: normalizedQuery,
   });
+  if (isUnfiltered) {
+    tab.lastSnapshot = snapshot;
+  }
+  if (prevSnapshot) {
+    const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
+    if (diffed) {
+      return { ...snapshot, text: diffed.text, isDiff: true, unchanged: Boolean(diffed.unchanged) };
+    }
+  }
+  return snapshot;
 };
 
 // ---- Element helpers ---------------------------------------------------------
@@ -886,17 +904,137 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
   void movePromise;
 };
 
-// After an action that may navigate, give the page a moment to start and
-// settle so the reply reflects where it ended up.
-const settleAfterAction = async (tab, maxMs = 3_000) => {
-  await sleep(80);
-  if (!isTabLoading(tab)) return;
+// In-page bounded DOM-settle check for SPA transitions (modals, wizard steps,
+// async fetches, spinners) that do not trigger full document navigations.
+// Resolves at 60ms on static/already-settled clicks; waits for 110ms of DOM
+// quietness (no mutations and no aria-busy="true" / visible progressbar) when
+// active, strictly capped at 700ms so ticking clocks/animations never stall.
+const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
+  const root = document.documentElement || document.body;
+  if (!root || typeof MutationObserver !== 'function') {
+    resolve(false);
+    return;
+  }
+  const isBusy = () => {
+    try {
+      const busyNodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
+      for (const node of busyNodes) {
+        if (node.getAttribute('aria-busy') === 'true') return true;
+        const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+          if (!style || (style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0')) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  };
+  let settled = false;
+  let mutated = false;
+  let quietTimer = null;
+  let initialTimer = null;
+  let busyPoll = null;
+  let maxTimer = null;
+  let observer = null;
+
+  const done = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(quietTimer);
+    clearTimeout(initialTimer);
+    clearTimeout(maxTimer);
+    clearInterval(busyPoll);
+    try { observer && observer.disconnect(); } catch {}
+    resolve(result);
+  };
+
+  const scheduleQuiet = () => {
+    clearTimeout(quietTimer);
+    if (busyPoll) {
+      clearInterval(busyPoll);
+      busyPoll = null;
+    }
+    quietTimer = setTimeout(() => {
+      if (!isBusy()) {
+        done(true);
+      } else {
+        busyPoll = setInterval(() => {
+          if (!isBusy()) {
+            clearInterval(busyPoll);
+            busyPoll = null;
+            scheduleQuiet();
+          }
+        }, 50);
+      }
+    }, 110);
+  };
+
+  observer = new MutationObserver(() => {
+    mutated = true;
+    clearTimeout(initialTimer);
+    scheduleQuiet();
+  });
+  try {
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-busy', 'aria-expanded', 'aria-hidden', 'disabled', 'open', 'data-state', 'hidden'],
+    });
+  } catch {
+    done(false);
+    return;
+  }
+
+  maxTimer = setTimeout(() => done(mutated), 700);
+
+  if (isBusy()) {
+    mutated = true;
+    scheduleQuiet();
+  } else {
+    initialTimer = setTimeout(() => {
+      if (!mutated && !isBusy()) {
+        done(false);
+      } else {
+        scheduleQuiet();
+      }
+    }, 60);
+  }
+})`;
+
+const waitForTabLoad = async (tab, maxMs) => {
   if (typeof tab.waitForLoadSettle === 'function') {
     await tab.waitForLoadSettle(maxMs);
     return;
   }
   const started = Date.now();
-  while (isTabLoading(tab) && Date.now() - started < maxMs) await sleep(50);
+  while (isTabLoading(tab) && !tab.dialog && Date.now() - started < maxMs) await sleep(50);
+};
+
+// After an action that may navigate or trigger an SPA transition, give the page
+// a brief bounded window to start and settle so the reply reflects the new state.
+const settleAfterAction = async (tab, maxMs = 3_000, { waitForSpa = true } = {}) => {
+  await sleep(50);
+  if (tab.dialog) return;
+  if (isTabLoading(tab)) {
+    await waitForTabLoad(tab, maxMs);
+    return;
+  }
+  if (waitForSpa && !tab.dialog && tab.cdp?.send) {
+    await tab.cdp
+      .send(
+        'Runtime.evaluate',
+        { expression: SPA_SETTLE_SCRIPT, awaitPromise: true, returnByValue: true, timeout: 900 },
+        1_100
+      )
+      .catch(() => {});
+    if (tab.dialog) return;
+    if (isTabLoading(tab)) {
+      await waitForTabLoad(tab, maxMs);
+    }
+  }
 };
 
 export const clickAction = async (tab, args) => {
@@ -1327,7 +1465,49 @@ export const typeAction = async (tab, args) => {
 
 const SELECT_OPTIONS = `function (values) {
   const el = this;
-  if (el.tagName !== 'SELECT') return { ok: false, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '' };
+  if (el.tagName !== 'SELECT') {
+    const tag = (el.tagName || '').toLowerCase();
+    const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+    const haspopup = (el.getAttribute && el.getAttribute('aria-haspopup') || '').trim().toLowerCase();
+    const ariaExpanded = el.getAttribute ? el.getAttribute('aria-expanded') : null;
+    const ariaControls = (el.getAttribute && el.getAttribute('aria-controls') || '').trim();
+    const ariaOwns = (el.getAttribute && el.getAttribute('aria-owns') || '').trim();
+    const isCustomDropdown =
+      role === 'combobox' ||
+      role === 'listbox' ||
+      haspopup === 'listbox' ||
+      haspopup === 'menu' ||
+      haspopup === 'true' ||
+      (Boolean(ariaControls) && ariaExpanded !== null) ||
+      ((tag === 'button' || tag === 'div' || tag === 'input') && ariaExpanded !== null);
+    if (isCustomDropdown) {
+      const disabled = Boolean(el.disabled) || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+      if (disabled) return { ok: false, disabled: true, isCustomDropdown: true, tag, role };
+      const controlIds = (ariaControls + ' ' + ariaOwns).trim().split(/\\s+/).filter(Boolean);
+      const blockedInput = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden'];
+      const isEditableTrigger =
+        Boolean(el.isContentEditable) ||
+        tag === 'textarea' ||
+        (tag === 'input' && !blockedInput.includes((el.type || '').toLowerCase()));
+      const multiselectable =
+        (el.getAttribute && el.getAttribute('aria-multiselectable') === 'true') ||
+        controlIds.some((id) => {
+          const target = document.getElementById(id);
+          return Boolean(target && target.getAttribute('aria-multiselectable') === 'true');
+        });
+      return {
+        ok: false,
+        isCustomDropdown: true,
+        tag,
+        role,
+        expanded: ariaExpanded === 'true' || (role === 'listbox' && ariaExpanded !== 'false'),
+        controlIds,
+        isEditableTrigger,
+        multiselectable,
+      };
+    }
+    return { ok: false, tag, role };
+  }
   if (el.disabled) return { ok: false, disabled: true };
   const wanted = values.map((value) => String(value).trim());
   const matched = [];
@@ -1349,6 +1529,394 @@ const SELECT_OPTIONS = `function (values) {
   };
 }`;
 
+const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
+  const OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+  const norm = (value) => String(value ?? '').replace(/\\s+/g, ' ').trim();
+  const getActiveElement = () => {
+    let active = document.activeElement;
+    const seen = new Set();
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && !seen.has(active.shadowRoot)) {
+      seen.add(active.shadowRoot);
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  };
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1 || el.disabled || el.readOnly) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (el.isContentEditable || tag === 'textarea') return true;
+    if (tag === 'input') {
+      const blocked = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden'];
+      return !blocked.includes((el.type || '').toLowerCase());
+    }
+    return false;
+  };
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    if (el.disabled || el.hasAttribute('hidden')) return false;
+    if (el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-hidden') === 'true') return false;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width < 1 || rect.height < 1) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+  const collectInRoot = (root, out, seenNodes, seenRoots) => {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    try {
+      if (root.nodeType === 1 && root.matches && root.matches(OPTION_SELECTOR) && !seenNodes.has(root)) {
+        seenNodes.add(root);
+        out.push(root);
+      }
+    } catch {}
+    if (root.querySelectorAll) {
+      try {
+        for (const match of root.querySelectorAll(OPTION_SELECTOR)) {
+          if (!seenNodes.has(match)) {
+            seenNodes.add(match);
+            out.push(match);
+          }
+        }
+      } catch {}
+      try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let cur = walker.nextNode();
+        while (cur) {
+          if (cur.shadowRoot) collectInRoot(cur.shadowRoot, out, seenNodes, seenRoots);
+          cur = walker.nextNode();
+        }
+      } catch {}
+    }
+  };
+
+  let rawOptions = [];
+  const scopedContainers = [];
+  if (Array.isArray(controlIds) && controlIds.length > 0) {
+    const seenNodes = new Set();
+    const seenRoots = new Set();
+    for (const id of controlIds) {
+      const container = document.getElementById(id);
+      if (container) {
+        scopedContainers.push(container);
+        collectInRoot(container, rawOptions, seenNodes, seenRoots);
+      }
+    }
+  }
+  let candidates = rawOptions.filter(isVisible);
+  if (candidates.length === 0) {
+    rawOptions = [];
+    collectInRoot(document.documentElement || document.body, rawOptions, new Set(), new Set());
+    candidates = rawOptions.filter(isVisible);
+  }
+
+  const entries = candidates.map((el) => {
+    const text = norm(el.innerText || el.textContent || '');
+    const ariaLabel = norm(el.getAttribute('aria-label') || '');
+    const dataValue = norm(el.getAttribute('data-value') || '');
+    const valueAttr = norm(el.getAttribute('value') || '');
+    const display = text || ariaLabel || dataValue || valueAttr;
+    const keys = [text, ariaLabel, dataValue, valueAttr].filter(Boolean);
+    return { el, display, keys };
+  });
+
+  const available = entries.slice(0, 50).map((entry) => entry.display).filter(Boolean);
+  const wanted = (Array.isArray(wantedList) ? wantedList : []).map((v) => norm(v).toLowerCase()).filter(Boolean);
+
+  let hit = null;
+  for (const w of wanted) {
+    hit = entries.find((entry) => entry.keys.some((k) => k.toLowerCase() === w));
+    if (hit) break;
+  }
+  if (!hit) {
+    for (const w of wanted) {
+      hit = entries.find((entry) => entry.keys.some((k) => k.toLowerCase().includes(w)));
+      if (hit) break;
+    }
+  }
+
+  let multiselectable = false;
+  const checkMulti = (node) => Boolean(node && node.getAttribute && node.getAttribute('aria-multiselectable') === 'true');
+  for (const container of scopedContainers) {
+    if (checkMulti(container)) multiselectable = true;
+  }
+  if (!multiselectable && hit) {
+    const lb = hit.el.closest ? hit.el.closest('[role="listbox"], [role="menu"]') : null;
+    if (checkMulti(lb)) multiselectable = true;
+  }
+
+  if (hit) {
+    try { hit.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+    const rect = hit.el.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+    const visLeft = vw > 0 ? Math.max(0, rect.left) : rect.left;
+    const visRight = vw > 0 ? Math.min(vw, rect.right) : rect.right;
+    const visTop = vh > 0 ? Math.max(0, rect.top) : rect.top;
+    const visBottom = vh > 0 ? Math.min(vh, rect.bottom) : rect.bottom;
+    const cx = visRight - visLeft >= 1 ? (visLeft + visRight) / 2 : (rect.left + rect.right) / 2;
+    const cy = visBottom - visTop >= 1 ? (visTop + visBottom) / 2 : (rect.top + rect.bottom) / 2;
+    return {
+      matched: { x: Math.round(cx), y: Math.round(cy), label: hit.display },
+      available,
+      optionCount: entries.length,
+      searchableInput: false,
+      multiselectable,
+    };
+  }
+
+  let searchableInput = isEditable(getActiveElement());
+  if (!searchableInput) {
+    const searchRoots = scopedContainers.length > 0
+      ? scopedContainers
+      : Array.from(document.querySelectorAll('[role="listbox"], [role="combobox"], [role="menu"], [role="dialog"]'));
+    for (const root of searchRoots) {
+      if (isEditable(root) && isVisible(root)) { searchableInput = true; break; }
+      const inputs = root.querySelectorAll ? root.querySelectorAll('input, textarea, [contenteditable="true"]') : [];
+      for (const inp of inputs) {
+        if (isEditable(inp) && isVisible(inp)) { searchableInput = true; break; }
+      }
+      if (searchableInput) break;
+    }
+  }
+
+  return {
+    matched: null,
+    available,
+    optionCount: entries.length,
+    searchableInput,
+    multiselectable,
+  };
+}`;
+
+const FOCUS_SEARCH_INPUT = `function (controlIds) {
+  const getActiveElement = () => {
+    let active = document.activeElement;
+    const seen = new Set();
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && !seen.has(active.shadowRoot)) {
+      seen.add(active.shadowRoot);
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  };
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1 || el.disabled || el.readOnly) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (el.isContentEditable || tag === 'textarea') return true;
+    if (tag === 'input') {
+      const blocked = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden'];
+      return !blocked.includes((el.type || '').toLowerCase());
+    }
+    return false;
+  };
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width < 1 || rect.height < 1) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+  const active = getActiveElement();
+  let target = isEditable(active) ? active : null;
+  if (!target) {
+    const searchRoots = [];
+    for (const id of Array.isArray(controlIds) ? controlIds : []) {
+      const el = document.getElementById(id);
+      if (el) searchRoots.push(el);
+    }
+    if (searchRoots.length === 0) {
+      searchRoots.push(...document.querySelectorAll('[role="listbox"], [role="combobox"], [role="menu"], [role="dialog"]'));
+    }
+    for (const root of searchRoots) {
+      if (isEditable(root) && isVisible(root)) { target = root; break; }
+      const inputs = root.querySelectorAll ? root.querySelectorAll('input, textarea, [contenteditable="true"]') : [];
+      for (const inp of inputs) {
+        if (isEditable(inp) && isVisible(inp)) { target = inp; break; }
+      }
+      if (target) break;
+    }
+  }
+  if (!target) return { ok: false, hadValue: false };
+  target.focus();
+  let hadValue = false;
+  if ('value' in target && typeof target.value === 'string') {
+    hadValue = target.value.length > 0;
+    if (typeof target.select === 'function') target.select();
+  } else {
+    hadValue = (target.textContent || '').length > 0;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } catch {}
+  }
+  return { ok: true, hadValue };
+}`;
+
+const insertTextIntoFocused = async (tab, text, clearExisting = false) => {
+  tab.markAgentInput?.();
+  if (hasWebContents(tab)) {
+    const wc = tab.view.webContents;
+    if (text) {
+      await wc.insertText(text);
+    } else if (clearExisting) {
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+    }
+  } else {
+    if (clearExisting) {
+      await pressKey(tab, 'Backspace');
+    }
+    if (text) {
+      await tab.cdp.send('Input.insertText', { text });
+    }
+  }
+};
+
+const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized, result }) => {
+  await tab.ensureAwake?.();
+  let controlIds = Array.isArray(result.controlIds) ? result.controlIds : [];
+
+  const openTrigger = async () => {
+    const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
+    await dispatchClick(tab, point);
+    if (controlIds.length === 0) {
+      const refreshed = await callOn(
+        tab,
+        objectId,
+        `function () {
+          const ids = ((this.getAttribute('aria-controls') || '') + ' ' + (this.getAttribute('aria-owns') || '')).trim();
+          return ids ? ids.split(/\\s+/).filter(Boolean) : [];
+        }`,
+        [],
+        sessionId,
+        1_000
+      ).catch(() => []);
+      if (Array.isArray(refreshed) && refreshed.length > 0) controlIds = refreshed;
+    }
+  };
+
+  if (!result.expanded) {
+    await openTrigger();
+  }
+
+  const findOption = async (wantedList) => {
+    const { result: evalRes } = await sendCdp(
+      tab,
+      'Runtime.evaluate',
+      {
+        expression: `(${FIND_CUSTOM_OPTION})(${JSON.stringify(wantedList)}, ${JSON.stringify(controlIds)})`,
+        returnByValue: true,
+      },
+      2_000,
+      sessionId
+    );
+    return evalRes?.value ?? { matched: null, available: [], optionCount: 0, searchableInput: false, multiselectable: false };
+  };
+
+  const pollForOptions = async (wantedList, maxWaitMs = 500) => {
+    const started = Date.now();
+    let last = await findOption(wantedList);
+    while (!last.matched && last.optionCount === 0 && Date.now() - started < maxWaitMs) {
+      if (tab.dialog) break;
+      await sleep(50);
+      last = await findOption(wantedList);
+    }
+    return last;
+  };
+
+  const typeAndRefind = async (wantedStr) => {
+    let prep = null;
+    try {
+      const { result: focusRes } = await sendCdp(
+        tab,
+        'Runtime.evaluate',
+        {
+          expression: `(${FOCUS_SEARCH_INPUT})(${JSON.stringify(controlIds)})`,
+          returnByValue: true,
+        },
+        2_000,
+        sessionId
+      );
+      prep = focusRes?.value ?? null;
+    } catch {}
+    if (!prep?.ok && result.isEditableTrigger) {
+      const triggerCheck = await callOn(tab, objectId, EDITABLE_CHECK, [true], sessionId, 1_500).catch(() => null);
+      if (triggerCheck?.ok) prep = { ok: true, hadValue: true };
+    }
+    if (!prep?.ok) return null;
+    await insertTextIntoFocused(tab, wantedStr, Boolean(prep.hadValue));
+    await sleep(150);
+    return pollForOptions([wantedStr], 250);
+  };
+
+  const clickMatched = async (matched) => {
+    const offset = await oopifOffsetFor(tab, sessionId, { scrollIntoView: false });
+    if (!offset) {
+      throw new Error(`Could not resolve viewport bounds of cross-origin iframe containing ${ref}. Take a new browser_snapshot.`);
+    }
+    await dispatchClick(tab, {
+      x: Math.round(matched.x + offset.x),
+      y: Math.round(matched.y + offset.y),
+    });
+  };
+
+  const wantedStrings = normalized.map((value) => String(value).trim()).filter(Boolean);
+  if (wantedStrings.length === 0) {
+    throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
+  }
+
+  let probe = await pollForOptions(wantedStrings, 500);
+  const isMulti = Boolean(result.multiselectable || probe.multiselectable);
+
+  if (wantedStrings.length === 1 || !isMulti) {
+    if (!probe.matched && (probe.searchableInput || result.isEditableTrigger)) {
+      const searched = await typeAndRefind(wantedStrings[0]);
+      if (searched) probe = searched;
+    }
+    if (!probe.matched) {
+      throw new Error(
+        `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(probe.available ?? [])}.`
+      );
+    }
+    await clickMatched(probe.matched);
+    return [probe.matched.label];
+  }
+
+  const selectedLabels = [];
+  let lastAvailable = probe.available ?? [];
+  for (let index = 0; index < wantedStrings.length; index += 1) {
+    if (tab.dialog) break;
+    const item = wantedStrings[index];
+    let res = index === 0 ? await findOption([item]) : await pollForOptions([item], 250);
+    if (!res.matched && res.optionCount === 0 && !result.expanded) {
+      await openTrigger();
+      res = await pollForOptions([item], 500);
+    }
+    if (!res.matched && (res.searchableInput || result.isEditableTrigger)) {
+      const searched = await typeAndRefind(item);
+      if (searched) res = searched;
+    }
+    if (res.available?.length) lastAvailable = res.available;
+    if (res.matched) {
+      await clickMatched(res.matched);
+      selectedLabels.push(res.matched.label);
+      if (index < wantedStrings.length - 1) await sleep(40);
+    }
+  }
+  if (selectedLabels.length === 0) {
+    throw new Error(
+      `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(lastAvailable)}.`
+    );
+  }
+  return selectedLabels;
+};
+
 const selectFieldOptions = async (tab, { ref, values }) => {
   const normalized = Array.isArray(values) ? values : values !== undefined ? [values] : [];
   if (normalized.length === 0) throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
@@ -1357,10 +1925,16 @@ const selectFieldOptions = async (tab, { ref, values }) => {
   tab.markAgentInput?.();
   const result = await callOn(tab, objectId, SELECT_OPTIONS, [normalized], sessionId);
   if (!result?.ok) {
+    if (result?.disabled) {
+      throw new Error(
+        result?.isCustomDropdown ? `Element ${ref} is disabled.` : `The <select> ${ref} is disabled.`
+      );
+    }
+    if (result?.isCustomDropdown) {
+      return selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+    }
     throw new Error(
-      result?.disabled
-        ? `The <select> ${ref} is disabled.`
-        : `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
+      `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
     );
   }
   if (result.matched.length === 0) {
@@ -1829,11 +2403,39 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
     }
 
     // Pure CDP path (Chrome extension tabs, and fallback when capturePage fails/stalls).
-    const shot = await tab.cdp.send(
-      'Page.captureScreenshot',
-      { format: 'jpeg', quality: 70 },
-      hasWebContents(tab) ? 5_000 : undefined
-    );
+    let clip = null;
+    if (!hasWebContents(tab)) {
+      const [metrics, dprRes] = await Promise.all([
+        tab.cdp.send('Page.getLayoutMetrics', {}, 1_000).catch(() => null),
+        tab.cdp
+          .send('Runtime.evaluate', { expression: 'window.devicePixelRatio || 1', returnByValue: true }, 1_000)
+          .catch(() => null),
+      ]);
+      const vp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport;
+      const vw = Number(vp?.clientWidth);
+      const vh = Number(vp?.clientHeight);
+      const rawDpr =
+        typeof dprRes?.result?.value === 'number' ? dprRes.result.value : Number(dprRes?.result?.value);
+      const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
+      if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+        const scale = Math.min(1, SCREENSHOT_MAX_WIDTH / (vw * dpr));
+        if (scale < 0.99) {
+          const vx = Number.isFinite(vp?.pageX) ? Math.max(0, vp.pageX) : 0;
+          const vy = Number.isFinite(vp?.pageY) ? Math.max(0, vp.pageY) : 0;
+          clip = { x: vx, y: vy, width: vw, height: vh, scale };
+        }
+      }
+    }
+    const cdpTimeout = hasWebContents(tab) ? 5_000 : undefined;
+    let shot = null;
+    if (clip) {
+      shot = await tab.cdp
+        .send('Page.captureScreenshot', { format: 'jpeg', quality: 70, clip }, cdpTimeout)
+        .catch(() => null);
+    }
+    if (!shot?.data) {
+      shot = await tab.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 70 }, cdpTimeout);
+    }
     const data = String(shot?.data ?? '');
     if (!data) throw new Error('The page has not painted yet; try again in a moment.');
     const jpeg = Buffer.from(data, 'base64');

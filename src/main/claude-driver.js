@@ -849,7 +849,7 @@ export const claudeBrowserTools = (tool, z, session) =>
       definition.name,
       definition.description,
       shape,
-      async ({ [CLAUDE_BROWSER_AGENT_ARG]: agentId, ...args }) =>
+      async ({ [CLAUDE_BROWSER_AGENT_ARG]: agentId, ...args }, extra) =>
         durangoToolResultWithImages(
           await runBrowserTool(definition.name, args, {
             threadId: session.threadId,
@@ -858,6 +858,7 @@ export const claudeBrowserTools = (tool, z, session) =>
             accessMode: session.accessMode,
             browserMode: session.browserMode,
             signedInBrowser: signedInBrowserFor(session.browserMode),
+            signal: extra?.signal instanceof AbortSignal ? extra.signal : undefined,
           })
         ),
       definition.readOnly ? { annotations: { readOnlyHint: true } } : undefined

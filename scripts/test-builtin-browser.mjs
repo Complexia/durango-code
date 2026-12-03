@@ -418,6 +418,15 @@ try {
       <button id="later" onclick="setTimeout(() => document.getElementById('status').textContent = 'ready later', 300)">Later</button>
       <button id="opener" onclick="window.open('/two')">Popup</button>
       <div style="position:relative;height:40px"><button id="hidden-btn">Under</button><div style="position:absolute;inset:0;background:red">cover</div></div>
+      <div id="custom-dd">
+        <button type="button" id="tier-trigger" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="tier-list" onclick="const l=document.getElementById('tier-list'); const open=l.style.display==='none'; l.style.display=open?'block':'none'; this.setAttribute('aria-expanded', String(open));">Choose tier</button>
+        <div id="tier-list" role="listbox" style="display:none">
+          <div role="option" data-value="starter" onclick="document.getElementById('status').textContent='tier:starter'; document.getElementById('tier-list').style.display='none'; document.getElementById('tier-trigger').setAttribute('aria-expanded','false');">Starter Tier</div>
+          <div role="option" data-value="scale" onclick="document.getElementById('status').textContent='tier:scale'; document.getElementById('tier-list').style.display='none'; document.getElementById('tier-trigger').setAttribute('aria-expanded','false');">Scale Tier</div>
+        </div>
+      </div>
+      <button type="button" id="spa-modal-btn" onclick="const host=document.getElementById('spa-host'); host.setAttribute('aria-busy','true'); setTimeout(() => { host.removeAttribute('aria-busy'); host.innerHTML='<div role=dialog aria-modal=true><h2>Async Ready</h2><button type=button>Confirm Async</button></div>'; }, 120);">Open Async Modal</button>
+      <div id="spa-host"></div>
       <script>document.getElementById('plan').addEventListener('change', (e) => document.getElementById('status').textContent = 'plan:' + e.target.value)</script>`,
     '/two': '<!doctype html><title>Page two</title><h1>Second page</h1>',
     // Counts 10ms timer ticks: full rate while a hidden tab is awake, ~1/s once it sleeps.
@@ -561,10 +570,10 @@ try {
     assert.match(snap.text, /- heading "Hello browser" \[ref=e\d+\] \[level=1\]/);
     assert.doesNotMatch(snap.text, /hunter2/);
 
-    // Click by ref (returns inline snapshot with preserved refs; snapshot: false omits it).
+    // Click by ref (returns inline snapshot or compact diff; snapshot: false omits it).
     const clickedPress = await run('browser_click', { ref: refOf(snap.text, /button "Press me"/) });
     assert.equal(clickedPress.ok, true, clickedPress.text);
-    assert.match(clickedPress.text, /- button "Press me" \[ref=e\d+\]/, 'browser_click returns inline snapshot by default');
+    assert.match(clickedPress.text, /Tab t1 ·/, 'browser_click returns inline snapshot/diff by default');
     assert.equal(await status(), 'clicked');
     const clickedNoSnap = await run('browser_click', { ref: refOf(snap.text, /button "Press me"/), snapshot: false });
     assert.equal(clickedNoSnap.ok, true);
@@ -622,12 +631,34 @@ try {
       assert.match(filled.text, /Filled 2 fields in tab t1/);
       assert.match(filled.text, /=the secret/);
       assert.doesNotMatch(filled.text, /batch-secret@x\.dev/, 'secret ref scrubbed from browser_fill reply and inline snapshot');
-      assert.match(filled.text, /- heading "Hello browser"/, 'browser_fill returns inline snapshot');
+      assert.match(filled.text, /Tab t1 ·/, 'browser_fill returns inline snapshot/diff');
+      assert.match(filled.text, /submitted:\[secret\]/, 'inline snapshot/diff reflects submitted form with scrubbed secret');
       assert.equal(
         (await run('browser_evaluate', { expression: "document.getElementById('email').value === 'batch-secret@x.dev'" })).text,
         'true',
         'browser_fill wrote resolved secret to input'
       );
+    }
+
+    // Custom ARIA combobox/listbox selection via browser_select (1 call!) + filtered snapshot + SPA settle
+    {
+      const filteredSnap = await run('browser_snapshot', { interactive_only: true, query: 'Choose tier' });
+      assert.equal(filteredSnap.ok, true, filteredSnap.text);
+      assert.match(filteredSnap.text, /combobox .*Choose tier/);
+      const tierRef = refOf(filteredSnap.text, /combobox .*Choose tier/);
+      const picked = await run('browser_select', { ref: tierRef, values: ['Scale Tier'] });
+      assert.equal(picked.ok, true, picked.text);
+      assert.equal(await status(), 'tier:scale', 'browser_select picked custom ARIA listbox option');
+
+      // SPA DOM-mutation settle: async modal rendered at 120ms is already in click's inline snapshot!
+      snap = await run('browser_snapshot');
+      const modalClick = await run('browser_click', { ref: refOf(snap.text, /button "Open Async Modal"/) });
+      assert.equal(modalClick.ok, true, modalClick.text);
+      assert.match(modalClick.text, /Async Ready/, 'SPA settle waited for async modal before inline snapshot');
+      assert.match(modalClick.text, /button "Confirm Async"/);
+      // Clear the modal so subsequent tests see clean page state
+      await run('browser_evaluate', { expression: "document.getElementById('spa-host').innerHTML = ''; 1" });
+      snap = await run('browser_snapshot');
     }
 
     // A covered element is refused with what covers it.

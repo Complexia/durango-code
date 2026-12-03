@@ -195,6 +195,18 @@ export const chromeExtensionDirectory = ({
   return isPackaged && resourcesPath ? path.join(resourcesPath, 'chrome') : dev;
 };
 
+/** Reads the trimmed `version` string from an unpacked Chrome extension's manifest.json. */
+export const readChromeExtensionManifestVersion = (extensionDir) => {
+  if (!extensionDir || typeof extensionDir !== 'string') return null;
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(path.join(extensionDir, 'manifest.json'), 'utf8'));
+    const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+    return version || null;
+  } catch {
+    return null;
+  }
+};
+
 const directoriesMatch = async (sourceDir, targetDir) => {
   try {
     const entries = await fs.readdir(sourceDir, { withFileTypes: true });
@@ -478,6 +490,7 @@ export const getChromeExtensionStatus = ({
   env = process.env,
   bridge = null,
   extensionDir = '',
+  expectedExtensionVersion = null,
   manifestDirs = null,
   runRegQuery = null,
 } = {}) => {
@@ -516,13 +529,26 @@ export const getChromeExtensionStatus = ({
   const nativeHostInstalled = installedManifestPaths.length > 0;
   const bridgeStatus = bridge?.status?.() ?? {
     connected: false,
+    extensionVersion: null,
     tabCount: 0,
     agentTabCount: 0,
     sharedTabCount: 0,
   };
   const connected = Boolean(bridgeStatus.connected);
+  const expected =
+    (typeof expectedExtensionVersion === 'string' && expectedExtensionVersion.trim()
+      ? expectedExtensionVersion.trim()
+      : null) || (extensionDir ? readChromeExtensionManifestVersion(extensionDir) : null);
+  const actual =
+    typeof bridgeStatus.extensionVersion === 'string' && bridgeStatus.extensionVersion.trim()
+      ? bridgeStatus.extensionVersion.trim()
+      : null;
+  const extensionOutdated = Boolean(connected && actual && expected && actual !== expected);
+  const tabCountLabel = `${bridgeStatus.tabCount} open tab${bridgeStatus.tabCount === 1 ? '' : 's'}`;
   const detail = connected
-    ? `Connected to Chrome (${bridgeStatus.tabCount} open tab${bridgeStatus.tabCount === 1 ? '' : 's'})`
+    ? extensionOutdated
+      ? `Connected to Chrome (v${actual} — reload extension in chrome://extensions to update to v${expected}; ${tabCountLabel})`
+      : `Connected to Chrome (${tabCountLabel})`
     : nativeHostInstalled
       ? 'Native host installed — load the Durango Chrome Extension in Chrome to connect.'
       : 'Click Install Native Host, then load the Durango Chrome Extension in Chrome.';
@@ -533,6 +559,9 @@ export const getChromeExtensionStatus = ({
     nativeHostPaths: installedManifestPaths,
     extensionId: DURANGO_CHROME_EXTENSION_ID,
     extensionDir,
+    extensionVersion: actual,
+    expectedExtensionVersion: expected,
+    extensionOutdated,
     tabCount: bridgeStatus.tabCount ?? 0,
     agentTabCount: bridgeStatus.agentTabCount ?? 0,
     sharedTabCount: bridgeStatus.sharedTabCount ?? 0,
@@ -563,6 +592,7 @@ export const createChromeBridge = ({
   let server = null;
   let activeSocket = null;
   let activeProfileId = null;
+  let connectedExtensionVersion = null;
   let nextRpcId = 1;
   let nextTabNumber = 1;
   let parents = new Map();
@@ -636,6 +666,7 @@ export const createChromeBridge = ({
     return {
       connected: isConnected(),
       profileId: activeProfileId,
+      extensionVersion: connectedExtensionVersion,
       tabCount: all.length,
       agentTabCount: all.filter((tab) => tab.openedBy === 'agent').length,
       sharedTabCount: all.filter((tab) => tab.openedBy === 'user' && tab.sharedByUser).length,
@@ -1292,10 +1323,13 @@ export const createChromeBridge = ({
           ? message.profileId.trim()
           : activeProfileId || 'default';
       activeProfileId = profileId;
+      connectedExtensionVersion =
+        typeof message.version === 'string' && message.version.trim() ? message.version.trim() : null;
       syncTabs(message.tabs, { profileId });
       try {
         activeSocket?.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId })}\n`);
       } catch {}
+      scheduleState();
       return;
     }
 
@@ -1506,6 +1540,7 @@ export const createChromeBridge = ({
       const previous = activeSocket;
       snapshotTabsForReconnect(activeProfileId);
       activeSocket = null;
+      connectedExtensionVersion = null;
       rejectAllPending('Replaced by a newer Chrome extension connection.');
       try {
         previous.destroy();
@@ -1514,6 +1549,10 @@ export const createChromeBridge = ({
 
     activeSocket = socket;
     activeProfileId = incomingProfileId;
+    connectedExtensionVersion =
+      typeof helloMessage.version === 'string' && helloMessage.version.trim()
+        ? helloMessage.version.trim()
+        : null;
     syncTabs(helloMessage.tabs, { profileId: incomingProfileId });
     try {
       socket.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId: incomingProfileId })}\n`);
@@ -1621,6 +1660,7 @@ export const createChromeBridge = ({
         snapshotTabsForReconnect(activeProfileId);
         activeSocket = null;
         activeProfileId = null;
+        connectedExtensionVersion = null;
         rejectAllPending('The Durango Chrome Extension disconnected.');
         for (const tab of [...tabs.values()]) {
           removeTabRecord(tab);
@@ -1667,6 +1707,7 @@ export const createChromeBridge = ({
     chromeToDurangoId.clear();
     disconnectedTabRegistry.clear();
     activeProfileId = null;
+    connectedExtensionVersion = null;
     if (activeSocket) {
       try {
         activeSocket.destroy();

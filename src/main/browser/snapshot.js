@@ -46,6 +46,60 @@ const TRANSPARENT_ROLES = new Set([
 // Document roots: the header already names the page.
 const DOCUMENT_ROLES = new Set(['RootWebArea', 'WebArea']);
 const BOOLEAN_PROPS = ['focused', 'disabled', 'required', 'selected', 'readonly', 'modal', 'multiselectable'];
+const INVISIBLE_CHARS_RE = /[\u200B-\u200D\uFEFF\u00AD\u2060]/g;
+
+const INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'listbox',
+  'option',
+  'checkbox',
+  'radio',
+  'switch',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'slider',
+  'spinbutton',
+  'treeitem',
+  'dialog',
+  'alertdialog',
+  'heading',
+  'input',
+  'select',
+  'textarea',
+]);
+
+const CONTEXT_ROLES = new Set([
+  'dialog',
+  'alertdialog',
+  'navigation',
+  'main',
+  'form',
+  'region',
+  'tablist',
+  'toolbar',
+  'menu',
+  'menubar',
+  'listbox',
+  'table',
+  'list',
+  'iframe',
+  'article',
+  'banner',
+  'complementary',
+  'sectionheader',
+]);
+
+const INTERACTIVE_TEXT_PARENT_ROLES = new Set(['dialog', 'alertdialog', 'heading']);
+
+const SENSITIVE_QUERY_KEY_RE =
+  /^(?:code|token|access_token|id_token|refresh_token|state|sig|signature|key|api_?key|secret|auth|jwt|session|session_?id|nonce|password|passwd|pwd|credential|oauth_.*)$/i;
+const OPAQUE_TOKEN_VALUE_RE = /^[A-Za-z0-9._~+/=-]{60,}$/;
 
 export const clampSnapshotMaxChars = (value) => {
   const number = Number(value);
@@ -53,8 +107,11 @@ export const clampSnapshotMaxChars = (value) => {
   return Math.min(SNAPSHOT_MAX_MAX_CHARS, Math.max(SNAPSHOT_MIN_MAX_CHARS, Math.round(number)));
 };
 
-const clean = (value, max = NAME_MAX) => {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+export const clean = (value, max = NAME_MAX) => {
+  const text = String(value ?? '')
+    .replace(INVISIBLE_CHARS_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
@@ -89,6 +146,63 @@ const describeProps = (node, props, masked) => {
   return parts;
 };
 
+const itemMatchesQuery = (item, tokens) => {
+  const haystack =
+    item.text !== undefined
+      ? `text ${item.text}`.toLowerCase()
+      : `${item.role} ${item.name} ${item.props.join(' ')}`.toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+};
+
+const markQueryMatched = (item) =>
+  item.text !== undefined
+    ? { ...item, queryMatched: true }
+    : { ...item, queryMatched: true, children: item.children.map(markQueryMatched) };
+
+const filterByQuery = (items, tokens) => {
+  const out = [];
+  for (const item of items) {
+    if (itemMatchesQuery(item, tokens)) {
+      out.push(markQueryMatched(item));
+      continue;
+    }
+    if (item.children?.length) {
+      const matchedChildren = filterByQuery(item.children, tokens);
+      if (matchedChildren.length > 0) {
+        out.push({ ...item, children: matchedChildren });
+      }
+    }
+  }
+  return out;
+};
+
+const filterInteractive = (items, parentRole = null) => {
+  const out = [];
+  for (const item of items) {
+    if (item.text !== undefined) {
+      if ((parentRole && INTERACTIVE_TEXT_PARENT_ROLES.has(parentRole)) || item.queryMatched) {
+        out.push(item);
+      }
+      continue;
+    }
+    const roleLower = String(item.role || '').toLowerCase();
+    const isInteractive = INTERACTIVE_ROLES.has(roleLower);
+    const isContext = CONTEXT_ROLES.has(roleLower);
+    const nextParentRole = isInteractive ? roleLower : null;
+    const filteredChildren = filterInteractive(item.children ?? [], nextParentRole);
+    if (isInteractive) {
+      out.push({ ...item, children: filteredChildren });
+    } else if (isContext) {
+      if (filteredChildren.length > 0) {
+        out.push({ ...item, children: filteredChildren });
+      }
+    } else if (filteredChildren.length > 0) {
+      out.push(...filteredChildren);
+    }
+  }
+  return out;
+};
+
 /**
  * @param {object} input
  * @param {string} input.tabId
@@ -100,7 +214,9 @@ const describeProps = (node, props, masked) => {
  * @param {(backendNodeId: number) => string} input.allocateRef
  * @param {number} [input.maxChars]
  * @param {string[]} [input.notes]       extra lines under the header (e.g. an open dialog)
- * @returns {{ text: string, refCount: number, lineCount: number, truncatedLines: number }}
+ * @param {boolean} [input.interactiveOnly] keep only interactive controls and their ancestor context containers
+ * @param {string} [input.query]         case-insensitive multi-token search filter
+ * @returns {{ text: string, refCount: number, lineCount: number, truncatedLines: number, url: string, title: string, lines: string[], header: string[] }}
  */
 export const buildSnapshot = ({
   tabId,
@@ -113,6 +229,8 @@ export const buildSnapshot = ({
   allocateRef,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
   notes = [],
+  interactiveOnly = false,
+  query = '',
 }) => {
   let refCount = 0;
 
@@ -199,6 +317,29 @@ export const buildSnapshot = ({
     return merged;
   };
 
+  // Build the full tree first so refs are allocated in consistent document order
+  // and stay registered even when the serialized output is filtered.
+  const allItems = [...buildTree(nodes)];
+  for (const extra of extraFrames ?? []) {
+    if (!extra || !Array.isArray(extra.nodes) || extra.nodes.length === 0) continue;
+    const children = buildTree(extra.nodes, extra.sessionId ?? null, extra.maskedNodeIds ?? new Set(), {
+      allowRefs: extra.allowRefs === true,
+      childFramesMap: extra.frames ?? null,
+    });
+    if (children.length === 0) continue;
+    allItems.push({ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children });
+  }
+
+  const queryRaw = typeof query === 'string' ? query : '';
+  const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let visibleItems = allItems;
+  if (queryTokens.length > 0) {
+    visibleItems = filterByQuery(visibleItems, queryTokens);
+  }
+  if (interactiveOnly === true) {
+    visibleItems = filterInteractive(visibleItems, null);
+  }
+
   const lines = [];
   const serialize = (items, depth) => {
     const indent = '  '.repeat(depth);
@@ -215,22 +356,18 @@ export const buildSnapshot = ({
       serialize(item.children, depth + 1);
     }
   };
-  serialize(buildTree(nodes), 0);
-  for (const extra of extraFrames ?? []) {
-    if (!extra || !Array.isArray(extra.nodes) || extra.nodes.length === 0) continue;
-    const children = buildTree(extra.nodes, extra.sessionId ?? null, extra.maskedNodeIds ?? new Set(), {
-      allowRefs: extra.allowRefs === true,
-      childFramesMap: extra.frames ?? null,
-    });
-    if (children.length === 0) continue;
-    serialize(
-      [{ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children }],
-      0
+  serialize(visibleItems, 0);
+
+  const resolvedUrl = url || 'about:blank';
+  const cleanTitle = clean(title) || '';
+  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)}`, ...notes];
+  if (lines.length === 0) {
+    lines.push(
+      queryTokens.length > 0
+        ? `- (no elements matched query ${JSON.stringify(queryRaw)})`
+        : '- (the page has no accessible content yet)'
     );
   }
-
-  const header = [`Tab ${tabId} · ${url || 'about:blank'} · ${JSON.stringify(clean(title) || '')}`, ...notes];
-  if (lines.length === 0) lines.push('- (the page has no accessible content yet)');
 
   const budget = clampSnapshotMaxChars(maxChars);
   let used = header.join('\n').length;
@@ -245,5 +382,196 @@ export const buildSnapshot = ({
   if (truncatedLines > 0) {
     output.push(`… ${truncatedLines} more lines (pass a larger max_chars, up to ${SNAPSHOT_MAX_MAX_CHARS}, to see them)`);
   }
-  return { text: output.join('\n'), refCount, lineCount: lines.length, truncatedLines };
+  return {
+    text: output.join('\n'),
+    refCount,
+    lineCount: lines.length,
+    truncatedLines,
+    url: resolvedUrl,
+    title: cleanTitle,
+    lines,
+    header,
+  };
+};
+
+const sameDocumentBase = (u1, u2) => {
+  if (u1 === u2) return true;
+  if (!u1 || !u2) return false;
+  try {
+    const a = new URL(String(u1));
+    const b = new URL(String(u2));
+    return a.protocol === b.protocol && a.origin === b.origin && a.pathname === b.pathname;
+  } catch {
+    return false;
+  }
+};
+
+const indentDepth = (line) => {
+  const match = /^( *)/.exec(line);
+  return match ? match[1].length : 0;
+};
+
+/**
+ * Computes a compact tree-aware diff between two snapshots of the same document.
+ * Returns `null` when a full snapshot is clearer or smaller.
+ */
+export const diffSnapshot = (prev, next, { maxChars } = {}) => {
+  if (!prev || !next || !Array.isArray(prev.lines) || !Array.isArray(next.lines)) return null;
+  if (!sameDocumentBase(prev.url, next.url)) return null;
+  if (prev.lines.length < 15) return null;
+
+  const prevCounts = new Map();
+  for (const line of prev.lines) {
+    prevCounts.set(line, (prevCounts.get(line) ?? 0) + 1);
+  }
+
+  const addedLines = [];
+  for (let i = 0; i < next.lines.length; i += 1) {
+    const line = next.lines[i];
+    const remaining = prevCounts.get(line) ?? 0;
+    if (remaining > 0) {
+      prevCounts.set(line, remaining - 1);
+    } else {
+      addedLines.push({ index: i, line });
+    }
+  }
+
+  let removedCount = 0;
+  for (const count of prevCounts.values()) removedCount += count;
+
+  const nextHeader =
+    Array.isArray(next.header) && next.header.length > 0
+      ? next.header
+      : [String(next.text ?? '').split('\n')[0] || `Tab · ${next.url || 'about:blank'} · ${JSON.stringify(next.title || '')}`];
+
+  if (addedLines.length === 0 && removedCount === 0 && (prev.title ?? '') === (next.title ?? '')) {
+    return {
+      isDiff: true,
+      unchanged: true,
+      addedCount: 0,
+      removedCount: 0,
+      text: `${nextHeader.join('\n')}\n(no visible accessibility changes; existing refs stay valid)`,
+    };
+  }
+
+  if (addedLines.length > 80) return null;
+
+  const addedIndexSet = new Set(addedLines.map((entry) => entry.index));
+  const includedIndexSet = new Set(addedIndexSet);
+  for (const { index } of addedLines) {
+    let targetDepth = indentDepth(next.lines[index]);
+    for (let j = index - 1; j >= 0 && targetDepth > 0; j -= 1) {
+      const depth = indentDepth(next.lines[j]);
+      if (depth < targetDepth) {
+        includedIndexSet.add(j);
+        targetDepth = depth;
+      }
+    }
+  }
+
+  const sortedIndices = [...includedIndexSet].sort((a, b) => a - b);
+  const diffLines = sortedIndices.map((idx) =>
+    addedIndexSet.has(idx) ? `+ ${next.lines[idx]}` : `  ${next.lines[idx]}`
+  );
+
+  const diffHeader = [
+    `${nextHeader[0]} (diff: +${addedLines.length}/-${removedCount} lines; existing refs stay valid)`,
+    ...nextHeader.slice(1),
+  ];
+
+  const budget = clampSnapshotMaxChars(maxChars);
+  let used = diffHeader.join('\n').length;
+  let kept = 0;
+  for (const line of diffLines) {
+    if (used + 1 + line.length > budget) break;
+    used += 1 + line.length;
+    kept += 1;
+  }
+  const truncatedDiff = diffLines.length - kept;
+  const output = [...diffHeader, ...diffLines.slice(0, kept)];
+  if (truncatedDiff > 0) {
+    output.push(`… ${truncatedDiff} more diff lines`);
+  }
+  const diffText = output.join('\n');
+  const fullLength = typeof next.text === 'string' ? next.text.length : next.lines.join('\n').length;
+  if (diffText.length >= Math.min(budget, fullLength) * 0.7) return null;
+
+  return {
+    isDiff: true,
+    unchanged: false,
+    addedCount: addedLines.length,
+    removedCount,
+    text: diffText,
+  };
+};
+
+const shouldRedactQueryEntry = (key, value) =>
+  SENSITIVE_QUERY_KEY_RE.test(key) || (value.length > 60 && OPAQUE_TOKEN_VALUE_RE.test(value));
+
+/**
+ * Formats a tab URL compactly for `browser_status`, redacting sensitive OAuth/JWT
+ * query tokens and bounding total length so huge callback URLs never bloat output.
+ */
+export const formatCompactTabUrl = (rawUrl, { maxLength = 140 } = {}) => {
+  if (!rawUrl) return 'about:blank';
+  const raw = String(rawUrl).trim();
+  if (!raw) return 'about:blank';
+  const limit = Math.max(16, Number(maxLength) || 140);
+
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return raw.length <= limit ? raw : `${raw.slice(0, limit - 1)}…`;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return raw.length <= limit ? raw : `${raw.slice(0, limit - 1)}…`;
+  }
+
+  let redactedAny = false;
+  let cleanSearch = parsed.search;
+  if (parsed.search) {
+    const parts = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (shouldRedactQueryEntry(k, v)) {
+        redactedAny = true;
+        parts.push(`${encodeURIComponent(k)}=[redacted]`);
+      } else {
+        parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+      }
+    }
+    cleanSearch = parts.length > 0 ? `?${parts.join('&')}` : '';
+  }
+
+  let cleanHash = parsed.hash;
+  if (parsed.hash && parsed.hash.includes('=')) {
+    const hashParams = new URLSearchParams(parsed.hash.slice(1));
+    let hashRedacted = false;
+    const hashParts = [];
+    for (const [k, v] of hashParams.entries()) {
+      if (shouldRedactQueryEntry(k, v)) {
+        hashRedacted = true;
+        redactedAny = true;
+        hashParts.push(`${encodeURIComponent(k)}=[redacted]`);
+      } else {
+        hashParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+      }
+    }
+    if (hashRedacted) cleanHash = `#${hashParts.join('&')}`;
+  }
+
+  if (!redactedAny && raw.length <= limit) return raw;
+
+  const base = `${parsed.origin}${parsed.pathname}`;
+  const rest = `${cleanSearch}${cleanHash}`;
+  const candidate = `${base}${rest}`;
+  if (candidate.length <= limit) return candidate;
+
+  if (base.length >= limit) {
+    return `${base.slice(0, limit - 1)}…`;
+  }
+  const remaining = limit - base.length;
+  if (remaining <= 1) return `${base.slice(0, limit - 1)}…`;
+  return `${base}${rest.slice(0, remaining - 1)}…`;
 };

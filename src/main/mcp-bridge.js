@@ -581,6 +581,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
         ...session,
         browserMode: session.browserMode,
         signedInBrowser: signedInBrowserFor(session.browserMode),
+        signal: effectiveSignal,
       });
       return finish(
         ok,

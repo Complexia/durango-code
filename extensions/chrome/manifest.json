@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Durango Code Browser Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connects your signed-in Chrome to Durango Code agents with tab isolation and one-click take over.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo+swCsNZTA6yBazRLpQ07IVqfqPd00xc2SEZ6LWhqki73tVBDZpSpoONzrRmOwVNAN9YjmyI+OBLsMEq4cYbjpALA4YyvpbweA/fFvjZhj9U+uOkuOFRX27iWIeul7Qvw3mERfzwaxDMbybli9rIpMALNOc/Sr/bsnamUX3Nlc8nBeGI8kVnQH4QJhe50v/3RvRRbdraDYbaiZAiZhf8mA7sTq70SY/Oe9sqoRzJJ5Qg7jMSCZSM65uGLCk6CoNWYZVXr0rytjyMDnkTzUyL/lbPu4G8zFkNYtXeWjTPj0hC/m9/ljc3aP5GyFTxryf9FMX0ZQSns66JNIH/4EJqqwIDAQAB",
   "permissions": [

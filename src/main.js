@@ -89,7 +89,14 @@ import {
 } from './main/browser/chrome-bridge.js';
 import chromeNativeHostSource from './chrome-native-host.cjs?raw';
 import { browserScreenshotsDirectory } from './main/browser/security.js';
-import { setBrowserManager, setChromeBridge } from './main/browser-tools.js';
+import {
+  disposeBrowserReplAll,
+  disposeBrowserReplForThread,
+  setBrowserManager,
+  setBrowserReplWorkerSource,
+  setChromeBridge,
+} from './main/browser-tools.js';
+import browserReplWorkerSource from './main/browser/repl-worker.cjs?raw';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
@@ -1304,6 +1311,7 @@ const getBrowserManagerInstance = () => {
   }
   return browserManager;
 };
+setBrowserReplWorkerSource(browserReplWorkerSource);
 const handleBrowserIpc = (channel, action) => {
   ipcMain.handle(channel, async (_event, input) => {
     try {
@@ -1332,6 +1340,7 @@ handleBrowserIpc('browser:answerDownload', 'answerDownload');
 handleBrowserIpc('browser:setOptions', 'setOptions');
 ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
   try {
+    if (input?.threadId) disposeBrowserReplForThread(input.threadId);
     chromeBridge?.closeThreadTabs?.(input ?? {});
     return await getBrowserManagerInstance().userActions.closeThreadTabs(input ?? {});
   } catch (error) {
@@ -2018,6 +2027,7 @@ const appShutdownError = () =>
 let stopSkillsWatcherRef = () => {};
 
 app.on('before-quit', () => {
+  void disposeBrowserReplAll();
   disposeAntigravityLogin();
   void disposeActiveProbeProcesses();
   stopDurangoWorkspaceWatch();

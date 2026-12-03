@@ -35,7 +35,18 @@ import {
   waitForAction,
   waitForNavigation,
 } from './browser/actions.js';
-import { SNAPSHOT_DEFAULT_MAX_CHARS, SNAPSHOT_MAX_MAX_CHARS, SNAPSHOT_MIN_MAX_CHARS } from './browser/snapshot.js';
+import {
+  SNAPSHOT_DEFAULT_MAX_CHARS,
+  SNAPSHOT_MAX_MAX_CHARS,
+  SNAPSHOT_MIN_MAX_CHARS,
+  formatCompactTabUrl,
+} from './browser/snapshot.js';
+import {
+  DEFAULT_BROWSER_REPL_TIMEOUT_MS,
+  MAX_BROWSER_REPL_TIMEOUT_MS,
+  MIN_BROWSER_REPL_TIMEOUT_MS,
+  createBrowserReplManager,
+} from './browser/repl.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -115,7 +126,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_fill, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Action tools already return an updated outline inline, so call browser_snapshot mainly for screenshots or after async page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_fill, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -123,6 +134,14 @@ export const BROWSER_TOOLS = [
         tab: tabProperty,
         screenshot: { type: 'boolean', description: 'Also return a JPEG screenshot. Only when you need to see layout or visuals.' },
         annotate: { type: 'boolean', description: 'When `screenshot` is true, draw `[eN]` ref badges over elements on the screenshot.' },
+        interactive_only: {
+          type: 'boolean',
+          description: 'Return only interactive controls, dialogs, and headings (with enclosing landmark context), omitting bulk static prose.',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive search filter (matches role, name, text, or value) to find specific controls on large pages.',
+        },
         max_chars: {
           type: 'integer',
           minimum: SNAPSHOT_MIN_MAX_CHARS,
@@ -287,16 +306,40 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_select',
-    description: 'Choose options of a native <select> by value or visible label. For custom dropdowns, click them open and click the option instead. Returns an updated page outline.',
+    description:
+      'Choose options of a native <select> OR custom ARIA dropdown (combobox, listbox, searchable dropdown) by value or visible label. Returns an updated page outline.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
-        ref: { type: 'string', description: 'Ref of the <select> (role combobox or listbox).' },
+        ref: { type: 'string', description: 'Ref of the <select> or custom dropdown trigger (combobox, listbox, or button with aria-haspopup/aria-expanded).' },
         values: { type: 'array', items: { type: 'string' }, description: 'Option values or labels; more than one only for multiple selects.' },
         snapshot: snapshotDefaultTrueProperty,
       },
       required: ['ref', 'values'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_repl',
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status(), browser.open(url, { target?, newTab? }), browser.close(tab?), page.use(tabId), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs }, page.find(query) -> { text, refs }, page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(expr), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network(opts?), page.sleep(ms). ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: {
+          type: 'string',
+          description: 'JavaScript snippet to execute (supports top-level await, return, and persistent variables across calls).',
+        },
+        tab: tabProperty,
+        reset: { type: 'boolean', description: 'Reset the persistent REPL worker state before running.' },
+        timeout_ms: {
+          type: 'integer',
+          minimum: MIN_BROWSER_REPL_TIMEOUT_MS,
+          maximum: MAX_BROWSER_REPL_TIMEOUT_MS,
+          description: `Execution timeout in ms (default ${DEFAULT_BROWSER_REPL_TIMEOUT_MS}, max ${MAX_BROWSER_REPL_TIMEOUT_MS}).`,
+        },
+      },
+      required: ['code'],
       additionalProperties: false,
     },
   },
@@ -442,7 +485,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or waited on async changes. Use browser_fill to fill multiple form fields (and submit) in one call.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or filtered lookup (`interactive_only: true` / `query`). Use browser_fill for multi-field forms (including custom ARIA dropdowns via browser_select/browser_fill), and use browser_repl to run predictable multi-step wizards or extractions in one turn.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
   ].join('\n');
@@ -488,6 +531,45 @@ let managerFactory = null;
 let chromeBridge = null;
 let chromeBridgeFactory = null;
 let screenshotDirectory = null;
+let browserReplWorkerSource = null;
+let browserReplManager = null;
+
+export const setBrowserReplWorkerSource = (source) => {
+  browserReplWorkerSource = typeof source === 'string' && source.trim() ? source : null;
+  if (browserReplManager) {
+    const active = browserReplManager;
+    browserReplManager = null;
+    void Promise.resolve()
+      .then(() => active.disposeAll())
+      .catch(() => {});
+  }
+};
+
+const getBrowserReplManager = () => {
+  if (!browserReplManager) {
+    browserReplManager = createBrowserReplManager({
+      workerSource: browserReplWorkerSource,
+      runTool: (toolName, toolArgs, toolContext) => runBrowserTool(toolName, toolArgs, toolContext),
+    });
+  }
+  return browserReplManager;
+};
+
+export const disposeBrowserReplForThread = (threadId) => {
+  if (!browserReplManager || !threadId) return;
+  void Promise.resolve()
+    .then(() => browserReplManager?.disposeForThread(threadId))
+    .catch(() => {});
+};
+
+export const disposeBrowserReplAll = async () => {
+  if (!browserReplManager) return;
+  const active = browserReplManager;
+  browserReplManager = null;
+  try {
+    await active.disposeAll();
+  } catch {}
+};
 // Cross-backend last-used tab tracker: ownerKey -> { backend: 'builtin' | 'chrome', tabId, at }.
 // Includes explicitly used shared Chrome tabs so omitting `tab` resolves the
 // exact last-used tab first and surfaces Take Over / access errors instead of
@@ -555,12 +637,20 @@ export const isChromeBridgeConnected = () => Boolean(getChromeBridge()?.isConnec
 
 const fail = (text) => ({ ok: false, text });
 
-const describeTabForStatus = (tab, caller) => {
+const compactPageLine = (tab) => {
+  const url = formatCompactTabUrl(getTabUrl(tab) || 'about:blank');
+  const title = tab?.getTitle?.() ?? tab?.view?.webContents?.getTitle?.() ?? '';
+  return `${url} · ${JSON.stringify(String(title || '').slice(0, 120))}`;
+};
+
+const describeTabForStatus = (tab, caller, { compactReadOnlyHint = false } = {}) => {
   const isChrome = tab.backend === 'chrome';
   const owner = isChrome && tab.openedBy === 'user'
     ? tab.sharedByUser
       ? 'shared user Chrome tab'
-      : 'user Chrome tab (read-only — click "Let agent use this tab" in the Durango extension popup to allow actions)'
+      : compactReadOnlyHint
+        ? 'user Chrome tab (read-only)'
+        : 'user Chrome tab (read-only — click "Let agent use this tab" in the Durango extension popup to allow actions)'
     : tab.ownerKey === USER_OWNER
       ? 'opened by the user (needs their "Let agent use")'
       : tab.ownerKey === ownerKeyFor(caller)
@@ -569,6 +659,7 @@ const describeTabForStatus = (tab, caller) => {
           ? 'another agent of this thread'
           : 'a related thread';
   const flags = [owner];
+  if (isChrome && tab.active) flags.push('active');
   if (tab.controller === 'user' && (tab.openedBy === 'agent' || tab.sharedByUser)) {
     flags.push('the user is controlling it');
   }
@@ -579,7 +670,7 @@ const describeTabForStatus = (tab, caller) => {
   if (tab.pendingDownload) flags.push(`download of ${tab.pendingDownload.filename} waiting for the user to approve it in the browser panel`);
   else if (tab.lastDownload?.state === 'completed') flags.push(`last download saved to ${tab.lastDownload.path}`);
   else if (tab.lastDownload) flags.push(`last download ${tab.lastDownload.state}`);
-  return `- ${tab.id} · ${pageLine(tab)} · ${flags.join(' · ')}`;
+  return `- ${tab.id} · ${compactPageLine(tab)} · ${flags.join(' · ')}`;
 };
 
 const chromePermissionError = (browserMode, accessMode) =>
@@ -613,11 +704,25 @@ const statusText = async (caller, { chromeAllowed = false } = {}) => {
     );
   }
   if (chromeConnected) {
-    sections.push(
-      chromeTabs.length > 0
-        ? [`Signed-in Chrome (Durango Extension) · ${chromeTabs.length} tab${chromeTabs.length === 1 ? '' : 's'}:`, ...chromeTabs.map((tab) => describeTabForStatus(tab, caller))].join('\n')
-        : 'Signed-in Chrome (Durango Extension) · 0 tabs. Open one with browser_open({ url, target: "chrome" }).'
-    );
+    if (chromeTabs.length === 0) {
+      sections.push('Signed-in Chrome (Durango Extension) · 0 tabs. Open one with browser_open({ url, target: "chrome" }).');
+    } else {
+      // Prioritize actionable (agent-owned / shared) and active Chrome tabs first,
+      // and avoid repeating verbose read-only hints when many personal tabs are open.
+      const rank = (tab) => {
+        if (tab.openedBy === 'agent') return 0;
+        if (tab.sharedByUser) return 1;
+        if (tab.active) return 2;
+        return 3;
+      };
+      const sortedChrome = [...chromeTabs].sort((a, b) => rank(a) - rank(b));
+      const readOnlyUserCount = sortedChrome.filter((tab) => tab.openedBy === 'user' && !tab.sharedByUser).length;
+      const compactReadOnlyHint = readOnlyUserCount > 5;
+      const header = `Signed-in Chrome (Durango Extension) · ${chromeTabs.length} tab${chromeTabs.length === 1 ? '' : 's'}${compactReadOnlyHint ? ' (user tabs are read-only until "Let agent use this tab" is clicked in the Durango extension popup)' : ''}:`;
+      sections.push(
+        [header, ...sortedChrome.map((tab) => describeTabForStatus(tab, caller, { compactReadOnlyHint }))].join('\n')
+      );
+    }
   }
   return sections.join('\n\n');
 };
@@ -720,13 +825,13 @@ const SECRET_REF_ENCODERS = {
   browser_evaluate: (value) => JSON.stringify(value),
 };
 
-const inlineSnapshotText = async (tab, { enabled = true, maxChars = INLINE_SNAPSHOT_MAX_CHARS } = {}) => {
+const inlineSnapshotText = async (tab, { enabled = true, maxChars = INLINE_SNAPSHOT_MAX_CHARS, diff = true } = {}) => {
   if (!enabled || !tab || tab.dialog) return null;
   // Skip intermediate inline snapshots when another mutating action is already
   // queued right behind this one on the same tab (parallel tool calls).
   if ((tab.queuedMutatingCount ?? 0) > 1) return null;
   try {
-    const snap = await snapshotTab(tab, { maxChars, preserveRefs: true });
+    const snap = await snapshotTab(tab, { maxChars, preserveRefs: true, diff });
     return snap?.text ? snap.text : null;
   } catch {
     return null;
@@ -772,6 +877,7 @@ const runBrowserToolUnscrubbed = async (
     browserMode = null,
     allowChrome = undefined,
     signedInBrowser = null,
+    signal = undefined,
   } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
@@ -827,7 +933,7 @@ const runBrowserToolUnscrubbed = async (
                 caller,
                 async (tab) => {
                   const nav = await chrome.loadUrl(tab, args.url ?? 'about:blank', { caller });
-                  const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+                  const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
                   return { result: nav, snapText: snap };
                 },
                 { mutating: true }
@@ -846,7 +952,7 @@ const runBrowserToolUnscrubbed = async (
           const snapText =
             opened.ok !== false && opened.tab && wantsSnapshot
               ? await chrome
-                  .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true }), { mutating: false })
+                  .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true, diff: false }), { mutating: false })
                   .catch(() => null)
               : null;
           return {
@@ -870,7 +976,7 @@ const runBrowserToolUnscrubbed = async (
               caller,
               async (tab) => {
                 const nav = await mgr.loadUrl(tab, args.url ?? 'about:blank', { caller });
-                const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+                const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
                 return { result: nav, snapText: snap };
               },
               { mutating: true }
@@ -894,7 +1000,7 @@ const runBrowserToolUnscrubbed = async (
         const snapText =
           opened.ok !== false && opened.tab && wantsSnapshot
             ? await mgr
-                .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true }), { mutating: false })
+                .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true, diff: false }), { mutating: false })
                 .catch(() => null)
             : null;
         return withSignInHint(
@@ -944,7 +1050,7 @@ const runBrowserToolUnscrubbed = async (
               if (!args.url) return { navigated: fail('browser_navigate needs a `url` or an `action`.'), snapText: null };
               nav = await backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
             }
-            const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+            const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
             return { navigated: nav, snapText: snap };
           },
           { mutating: true }
@@ -976,7 +1082,12 @@ const runBrowserToolUnscrubbed = async (
               notes.push('(This is a user Chrome tab: read-only until they click "Let agent use this tab" in the Durango Chrome extension popup.)');
             }
             if (tab.lastBlocked) notes.push(`(Last navigation was blocked: ${tab.lastBlocked})`);
-            const snapshot = await snapshotTab(tab, { maxChars: args.max_chars, notes });
+            const snapshot = await snapshotTab(tab, {
+              maxChars: args.max_chars,
+              notes,
+              interactiveOnly: args.interactive_only === true,
+              query: typeof args.query === 'string' ? args.query : '',
+            });
             const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshot.text);
             if (args.screenshot !== true) return hinted({ ok: true, text: snapshot.text });
             try {
@@ -1083,6 +1194,22 @@ const runBrowserToolUnscrubbed = async (
           { mutating: true, allowDialog: true }
         );
         return { ok: true, text: appendInlineSnapshot(text, snapText) };
+      }
+
+      case 'browser_repl': {
+        return await getBrowserReplManager().run(
+          args,
+          {
+            threadId,
+            agentId,
+            projectPath,
+            accessMode,
+            browserMode,
+            allowChrome,
+            signedInBrowser,
+          },
+          { signal }
+        );
       }
 
       case 'browser_close': {
