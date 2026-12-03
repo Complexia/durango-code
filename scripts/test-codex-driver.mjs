@@ -18,6 +18,7 @@ import {
 } from '../src/main/codex-driver.js';
 import { commandForModel } from '../src/main/command-for-model.js';
 import { createCompletedCodexQuestions } from '../src/main/codex-questions.js';
+import { codexActivityFromItem, isIgnorableCodexNotice } from '../src/main/stream-adapters.js';
 
 const mainSource = await readFile(new URL('../src/main/ipc/agent-turns.js', import.meta.url), 'utf8');
 
@@ -994,8 +995,38 @@ astraDriver = makeAstraDriver(undefined, { onFatal: (error) => astraFailedErrors
 await astraDriver.start();
 astraDriver.handleMessage({ method: 'guardianWarning', params: { threadId: 'astra-native', message: 'Action requires review.' } });
 assert.equal(astraActivities.at(-1).detail, 'Action requires review.');
+assert.equal(astraActivities.at(-1).title, 'Codex safety notice');
+// Guardian warnings must never be filtered or deduplicated even when repeated.
+const activitiesBeforeRepeatGuardian = astraActivities.length;
+astraDriver.handleMessage({ method: 'guardianWarning', params: { threadId: 'astra-native', message: 'Action requires review.' } });
+assert.equal(astraActivities.length, activitiesBeforeRepeatGuardian + 1);
+
+// Deprecated and under-development feature notices from config.toml must be
+// suppressed across both configWarning (initialize) and warning (thread/start).
+const activitiesBeforeNoisyNotices = astraActivities.length;
+const multiAgentDeprecation =
+  '`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.';
+astraDriver.handleMessage({ method: 'configWarning', params: { summary: multiAgentDeprecation, details: null } });
+astraDriver.handleMessage({ method: 'warning', params: { threadId: 'astra-native', message: multiAgentDeprecation } });
+astraDriver.handleMessage({
+  method: 'warning',
+  params: {
+    threadId: 'astra-native',
+    message: 'Under-development features enabled: chronicle. Under-development features are incomplete and may behave unpredictably.',
+  },
+});
+assert.equal(astraActivities.length, activitiesBeforeNoisyNotices, 'deprecated and under-development notices must be suppressed');
+assert.equal(isIgnorableCodexNotice(multiAgentDeprecation), true);
+assert.equal(codexActivityFromItem({ type: 'error', message: multiAgentDeprecation }, 'item.completed'), null);
+assert.equal(codexActivityFromItem({ type: 'error', message: 'Under-development features enabled: chronicle.' }, 'item.completed'), null);
+assert.equal(codexActivityFromItem({ type: 'error', message: 'Rate limit exceeded' }, 'item.completed')?.title, 'Codex notice');
+
+// Actionable configWarning + warning with identical text should appear once, not twice.
 astraDriver.handleMessage({ method: 'configWarning', params: { summary: 'Context feature unavailable', details: 'Check account eligibility.' } });
 assert.match(astraActivities.at(-1).detail, /Check account eligibility/);
+const activitiesAfterRealNotice = astraActivities.length;
+astraDriver.handleMessage({ method: 'warning', params: { threadId: 'astra-native', message: 'Context feature unavailable\nCheck account eligibility.' } });
+assert.equal(astraActivities.length, activitiesAfterRealNotice, 'duplicate configWarning + warning notices must be deduplicated within a run');
 astraDriver.handleMessage({ id: 'time-read', method: 'currentTime/read', params: {} });
 assert.ok(Math.abs(astraWire.at(-1).result.currentTimeAt - Date.now() / 1000) < 2);
 astraDriver.handleMessage({ method: 'turn/completed', params: { threadId: 'astra-native', turn: { id: 'astra-turn', status: 'failed', error: { message: 'Context full', codexErrorInfo: 'contextWindowExceeded' } } } });

@@ -262,6 +262,19 @@ export const codexPlanActivity = (items) => {
   };
 };
 
+// Codex emits non-actionable feature-flag chatter (experimental/under-development
+// warnings and config.toml deprecation warnings) on every startup and thread
+// start; suppress those so they do not clutter every turn's activity list.
+export const isIgnorableCodexNotice = (message) => {
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (!text) return false;
+  return (
+    /under-development features/i.test(text) ||
+    /\b(?:is|are)\s+deprecated\b/i.test(text) ||
+    /\bdeprecated\s+(?:feature|config|setting|option|flag|key)\b/i.test(text)
+  );
+};
+
 export const codexActivityFromItem = (item, eventType) => {
   if (!item || typeof item !== 'object') return null;
 
@@ -363,9 +376,10 @@ export const codexActivityFromItem = (item, eventType) => {
     };
   }
   if (item.type === 'error') {
-    // Codex emits its experimental-feature warning ("Under-development features
-    // enabled: ...") as an error item on every turn; it is noise, not a failure.
-    if (/under-development features/i.test(String(item.message ?? ''))) return null;
+    // Codex emits feature-flag chatter ("Under-development features enabled: ..."
+    // and deprecated config warnings) as error items on every turn; it is noise,
+    // not a failure.
+    if (isIgnorableCodexNotice(String(item.message ?? ''))) return null;
     return {
       ...base,
       type: 'error',

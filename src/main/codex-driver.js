@@ -10,6 +10,7 @@ import { spawnSpecForArgv } from './shell-env.js';
 import {
   formatToolInput,
   formatToolOutput,
+  isIgnorableCodexNotice,
   normalizePlanStepStatus,
   stringifySummary,
   summarizePlanProgress,
@@ -431,6 +432,7 @@ export const createCodexAppServerDriver = ({
   const streamedTextItems = new Set();
   const streamedReasoningItems = new Set();
   const renderedQuestionItems = new Set();
+  const seenNotices = new Set();
   let goalStatus = null;
   let turnActive = false;
   let activeTurnId = null;
@@ -1459,10 +1461,20 @@ export const createCodexAppServerDriver = ({
       case 'warning':
       case 'guardianWarning':
       case 'configWarning': {
-        const detail = [params.message || params.summary, params.details].filter((part) => typeof part === 'string' && part).join('\n');
-        if (detail) callbacks.onActivity({
+        const detail = [params.message || params.summary, params.details]
+          .filter((part) => typeof part === 'string' && part.trim())
+          .map((part) => part.trim())
+          .join('\n');
+        if (!detail) return;
+        const isGuardian = message.method === 'guardianWarning';
+        if (!isGuardian) {
+          if (isIgnorableCodexNotice(detail)) return;
+          if (seenNotices.has(detail)) return;
+          seenNotices.add(detail);
+        }
+        callbacks.onActivity({
           type: 'tool',
-          title: message.method === 'guardianWarning' ? 'Codex safety notice' : 'Codex notice',
+          title: isGuardian ? 'Codex safety notice' : 'Codex notice',
           detail,
           status: 'done',
         });
