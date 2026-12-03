@@ -9,6 +9,7 @@ import {
   type ProviderSettings,
 } from '../store';
 import { agentProviders } from '../agentCatalog';
+import { claudeBrowserSetting, universalProviderBrowserSetting } from '../shared/browser-mode.js';
 import { SelectMenu } from './SelectMenu';
 
 // Providers configured via the unified SelectMenu browser rows (Claude has its
@@ -16,22 +17,16 @@ import { SelectMenu } from './SelectMenu';
 // SettingsPage.tsx).
 const UNIVERSAL_PROVIDERS: ProviderId[] = ['antigravity', 'grok', 'cursor', 'kimi', 'opencode', 'fx', 'muse'];
 
-/** Claude's setting, migrating the old Claude in Chrome toggle (`chrome: true`). */
-export const claudeBrowserMode = (options: ProviderRuntimeOptions | undefined): ProviderBrowserMode =>
-  options?.browser === 'builtin' ||
-  options?.browser === 'durango-chrome' ||
-  options?.browser === 'chrome' ||
-  options?.browser === 'off'
-    ? options.browser
-    : options?.chrome === true
-      ? 'chrome'
-      : 'builtin';
+/** Claude's effective setting, backed by the shared runtime mode resolver. */
+export const claudeBrowserMode = (
+  options: ProviderRuntimeOptions | undefined,
+  chromeConnected = false
+): ProviderBrowserMode => claudeBrowserSetting(options, { chromeConnected });
 
-const providerBrowserMode = (options: ProviderRuntimeOptions | undefined): ProviderBrowserMode => {
-  if (options?.browser === 'off') return 'off';
-  if (options?.browser === 'durango-chrome' || options?.browser === 'chrome') return 'durango-chrome';
-  return 'builtin';
-};
+const providerBrowserMode = (
+  options: ProviderRuntimeOptions | undefined,
+  chromeConnected = false
+): ProviderBrowserMode => universalProviderBrowserSetting(options, { chromeConnected });
 
 type BrowserSettingsProps = {
   providerSettings: ProviderSettings;
@@ -248,7 +243,7 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
         <div className="setting-row-actions">
           <SelectMenu
             label="Claude browser"
-            value={claudeBrowserMode(providerSettings.claude?.options)}
+            value={claudeBrowserMode(providerSettings.claude?.options, Boolean(chromeStatus?.connected))}
             options={[
               { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
               { value: 'chrome', label: 'Your Chrome (Claude --chrome) + Built-in' },
@@ -267,7 +262,7 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
 
       {UNIVERSAL_PROVIDERS.map((providerId) => {
         const label = agentProviders.find((provider) => provider.id === providerId)?.label ?? providerId;
-        const value = providerBrowserMode(providerSettings[providerId]?.options);
+        const value = providerBrowserMode(providerSettings[providerId]?.options, Boolean(chromeStatus?.connected));
         return (
           <div className="setting-row" key={providerId}>
             <div className="setting-label">

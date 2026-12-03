@@ -578,6 +578,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     try {
       const { ok, text, images } = await runBrowserTool(tool, args, {
         ...session,
+        browserMode: session.browserMode,
         signedInBrowser: signedInBrowserFor(session.browserMode),
       });
       return finish(

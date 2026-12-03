@@ -6,6 +6,7 @@
 const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 const KEEPALIVE_ALARM = 'durango-bridge-keepalive';
 const STORAGE_KEY = 'durango_bridge_tab_state_v1';
+const PROFILE_ID_KEY = 'durango_bridge_profile_id_v1';
 const TAB_GROUP_TITLE = 'Durango';
 const TAB_GROUP_COLOR = 'blue';
 
@@ -24,21 +25,70 @@ const FORWARDED_CDP_EVENTS = new Set([
   'Target.detachedFromTarget',
 ]);
 
+// Mutating CDP methods guarded directly inside the extension by the current
+// in-memory Take Over / Revoke state immediately prior to execution.
+const MUTATING_CDP_METHODS = new Set([
+  'Page.navigate',
+  'Page.navigateToHistoryEntry',
+  'Page.reload',
+  'Page.handleJavaScriptDialog',
+  'Runtime.evaluate',
+  'Runtime.callFunctionOn',
+  'DOM.setFileInputFiles',
+]);
+
+function isMutatingCdpMethod(method) {
+  const m = String(method || '');
+  return (
+    m.startsWith('Input.') ||
+    m.startsWith('Emulation.') ||
+    MUTATING_CDP_METHODS.has(m)
+  );
+}
+
 // State persisted in chrome.storage.session so MV3 service worker restarts
 // preserve which tabs belong to Durango agents or were shared by the user.
-// tabId (number) -> { agentOwned: boolean, sharedByUser: boolean, controller: 'agent' | 'user' }
+// tabId (number) -> { agentOwned, sharedByUser, controller, ownerKey?, threadId?, agentId?, projectPath?, openerTabId? }
 const trackedTabs = new Map();
 const attachedTabs = new Set();
 
+// Tracks in-flight agent open_tab calls so premature chrome.tabs.onCreated /
+// onUpdated events cannot register the tab as a user tab before open_tab tags it.
+let pendingAgentOpens = 0;
+const deferredCreatedTabs = new Map(); // tabId -> chrome.tabs.Tab
+
+let profileId = null;
 let port = null;
-let connected = false;
+let connected = false; // Only true after Durango Code sends authenticated hello_ack.
 let reconnectTimer = null;
 let reconnectDelayMs = 1000;
+const RECONNECT_INITIAL_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
 
 const storageArea = () => chrome.storage.session || chrome.storage.local;
 
+async function ensureProfileId() {
+  if (profileId) return profileId;
+  try {
+    const data = await chrome.storage.local.get(PROFILE_ID_KEY);
+    if (typeof data?.[PROFILE_ID_KEY] === 'string' && data[PROFILE_ID_KEY].trim()) {
+      profileId = data[PROFILE_ID_KEY].trim();
+      return profileId;
+    }
+  } catch {}
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  profileId = generated;
+  try {
+    await chrome.storage.local.set({ [PROFILE_ID_KEY]: profileId });
+  } catch {}
+  return profileId;
+}
+
 async function loadState() {
+  await ensureProfileId();
   try {
     const data = await storageArea().get(STORAGE_KEY);
     const saved = data && data[STORAGE_KEY];
@@ -51,6 +101,11 @@ async function loadState() {
             agentOwned: value.agentOwned === true,
             sharedByUser: value.sharedByUser === true,
             controller: value.controller === 'agent' ? 'agent' : 'user',
+            ...(typeof value.ownerKey === 'string' ? { ownerKey: value.ownerKey } : {}),
+            ...(typeof value.threadId === 'string' ? { threadId: value.threadId } : {}),
+            ...(typeof value.agentId === 'string' ? { agentId: value.agentId } : {}),
+            ...(typeof value.projectPath === 'string' ? { projectPath: value.projectPath } : {}),
+            ...(typeof value.openerTabId === 'number' ? { openerTabId: value.openerTabId } : {}),
           });
         }
       }
@@ -115,11 +170,16 @@ function serializeTab(tab) {
     agentOwned,
     controller,
     sharedByUser,
+    ...(meta?.ownerKey ? { ownerKey: meta.ownerKey } : {}),
+    ...(meta?.threadId ? { threadId: meta.threadId } : {}),
+    ...(meta?.agentId ? { agentId: meta.agentId } : {}),
+    ...(meta?.projectPath ? { projectPath: meta.projectPath } : {}),
+    ...(typeof meta?.openerTabId === 'number' ? { openerTabId: meta.openerTabId } : {}),
   };
 }
 
-function postNative(message) {
-  if (!port || !connected) return false;
+function postRaw(message) {
+  if (!port) return false;
   try {
     port.postMessage(message);
     return true;
@@ -127,6 +187,11 @@ function postNative(message) {
     handleDisconnect();
     return false;
   }
+}
+
+function postNative(message) {
+  if (!port || !connected) return false;
+  return postRaw(message);
 }
 
 function scheduleReconnect() {
@@ -139,31 +204,49 @@ function scheduleReconnect() {
   }, delay);
 }
 
-function handleDisconnect() {
+function detachAllDebuggers() {
+  for (const tabId of [...attachedTabs]) {
+    void detachDebugger(tabId);
+  }
+}
+
+function handleDisconnect({ resetBackoff = false } = {}) {
   const wasConnected = connected;
   connected = false;
+  const oldPort = port;
   port = null;
+  if (oldPort) {
+    try {
+      oldPort.disconnect();
+    } catch {}
+  }
+  detachAllDebuggers();
   updateBadge();
-  if (wasConnected) {
-    reconnectDelayMs = 1000;
+  // Only reset backoff when a previously acknowledged connection drops.
+  // Failed attempts (Durango Code closed / rejected) keep doubling up to 30s.
+  if (wasConnected || resetBackoff) {
+    reconnectDelayMs = RECONNECT_INITIAL_MS;
   }
   scheduleReconnect();
 }
 
-async function sendHello() {
+async function sendHello(targetPort) {
   try {
+    const id = await ensureProfileId();
     const tabs = await chrome.tabs.query({});
-    postNative({
+    if (port !== targetPort) return;
+    postRaw({
       event: 'hello',
       version: chrome.runtime.getManifest().version,
       extensionId: chrome.runtime.id,
+      profileId: id,
       tabs: tabs.map(serializeTab),
     });
   } catch {}
 }
 
 function connectNative() {
-  if (port && connected) return;
+  if (port) return;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -171,12 +254,12 @@ function connectNative() {
   try {
     const nextPort = chrome.runtime.connectNative(NATIVE_HOST_NAME);
     port = nextPort;
-    connected = true;
-    reconnectDelayMs = 1000;
+    // Do NOT mark connected or reset reconnectDelayMs here — wait until
+    // Durango Code acknowledges with an authenticated `hello_ack`.
     updateBadge();
 
     nextPort.onMessage.addListener((message) => {
-      void handleNativeMessage(message);
+      void handleNativeMessage(message, nextPort);
     });
     nextPort.onDisconnect.addListener(() => {
       // Access lastError so Chrome does not log an unchecked runtime.lastError.
@@ -184,7 +267,7 @@ function connectNative() {
       if (port === nextPort) handleDisconnect();
     });
 
-    void sendHello();
+    void sendHello(nextPort);
   } catch {
     handleDisconnect();
   }
@@ -238,12 +321,65 @@ async function detachDebugger(tabId) {
   } catch {}
 }
 
+// ---- In-memory Take Over / Revoke grant enforcement ------------------------
+
+function assertMutatingGrant(tabId, actionName = 'action') {
+  const meta = trackedTabs.get(tabId);
+  if (!meta || (!meta.agentOwned && !meta.sharedByUser)) {
+    throw new Error(
+      `Tab ${tabId} belongs to the user in Chrome. Ask them to click "Let agent use this tab" in the Durango Chrome extension popup to allow ${actionName}.`
+    );
+  }
+  if (meta.controller === 'user') {
+    throw new Error(`The user is controlling tab ${tabId}; ${actionName} refused.`);
+  }
+}
+
+function applyControllerChangeSync(tabId, controller) {
+  const existing = trackedTabs.get(tabId);
+  if (!existing || (!existing.agentOwned && !existing.sharedByUser)) {
+    throw new Error(`Tab ${tabId} is not an agent or shared tab.`);
+  }
+  const next = controller === 'user' ? 'user' : 'agent';
+  existing.controller = next;
+  // Notify Electron synchronously BEFORE awaiting storage so in-flight RPCs
+  // see the Take Over immediately on both sides.
+  postNative({ event: 'tab_controller_changed', tabId, controller: next });
+  updateBadge();
+  return next;
+}
+
+function applyShareChangeSync(tabId, shared) {
+  const existing = trackedTabs.get(tabId);
+  if (existing?.agentOwned) {
+    const controller = shared ? 'agent' : 'user';
+    existing.controller = controller;
+    postNative({ event: 'tab_controller_changed', tabId, controller });
+    updateBadge();
+    return { tabId, sharedByUser: false, controller, shouldDetach: false };
+  }
+  const controller = shared ? 'agent' : 'user';
+  if (shared) {
+    trackedTabs.set(tabId, { agentOwned: false, sharedByUser: true, controller: 'agent' });
+  } else {
+    trackedTabs.delete(tabId);
+  }
+  postNative({
+    event: 'tab_shared_changed',
+    tabId,
+    sharedByUser: shared,
+    controller,
+  });
+  updateBadge();
+  return { tabId, sharedByUser: shared, controller, shouldDetach: !shared };
+}
+
 // ---- RPC handlers ----------------------------------------------------------
 
-async function handleRpc(method, params = {}) {
+async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
   switch (method) {
     case 'ping':
-      return { ok: true, version: chrome.runtime.getManifest().version, extensionId: chrome.runtime.id };
+      return { ok: true, version: chrome.runtime.getManifest().version, extensionId: chrome.runtime.id, profileId };
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
@@ -253,31 +389,69 @@ async function handleRpc(method, params = {}) {
     case 'open_tab': {
       const url = typeof params.url === 'string' && params.url.trim() ? params.url.trim() : 'about:blank';
       const active = params.active === true;
-      const tab = await chrome.tabs.create({ url, active });
-      trackedTabs.set(tab.id, { agentOwned: true, sharedByUser: false, controller: 'agent' });
-      await addToDurangoGroup(tab);
-      await saveState();
-      const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
-      return { tab: serializeTab(fresh) };
+      pendingAgentOpens += 1;
+      let createdTabId = null;
+      try {
+        const tab = await chrome.tabs.create({ url, active });
+        createdTabId = tab.id;
+        deferredCreatedTabs.delete(tab.id);
+        trackedTabs.set(tab.id, {
+          agentOwned: true,
+          sharedByUser: false,
+          controller: 'agent',
+          ...(typeof params.ownerKey === 'string' && params.ownerKey ? { ownerKey: params.ownerKey } : {}),
+          ...(typeof params.threadId === 'string' && params.threadId ? { threadId: params.threadId } : {}),
+          ...(typeof params.agentId === 'string' && params.agentId ? { agentId: params.agentId } : {}),
+          ...(typeof params.projectPath === 'string' && params.projectPath ? { projectPath: params.projectPath } : {}),
+        });
+        await addToDurangoGroup(tab);
+        await saveState();
+        const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
+        return { tab: serializeTab(fresh) };
+      } finally {
+        pendingAgentOpens = Math.max(0, pendingAgentOpens - 1);
+        if (pendingAgentOpens === 0 && deferredCreatedTabs.size > 0) {
+          for (const [id, deferredTab] of [...deferredCreatedTabs.entries()]) {
+            deferredCreatedTabs.delete(id);
+            if (id !== createdTabId) {
+              postNative({
+                event: 'tab_updated',
+                tabId: deferredTab.id,
+                changeInfo: { status: deferredTab.status || 'loading' },
+                tab: serializeTab(deferredTab),
+              });
+            }
+          }
+        }
+      }
     }
 
     case 'close_tab': {
       const tabId = Number(params.tabId);
       if (!Number.isInteger(tabId)) throw new Error('close_tab requires a numeric tabId.');
       const meta = trackedTabs.get(tabId);
-      if (!meta || (!meta.agentOwned && !meta.sharedByUser)) {
-        throw new Error(`Refusing to close user Chrome tab ${tabId}. Only Durango-opened or user-shared tabs can be closed.`);
+      // Reserve close strictly for agent-opened tabs; refuse closing user tabs
+      // even when shared (suggest Revoke in the popup instead).
+      if (!meta || !meta.agentOwned) {
+        throw new Error(
+          `Refusing to close user Chrome tab ${tabId}. Only agent-opened tabs can be closed; use Revoke in the Durango extension popup instead.`
+        );
+      }
+      if (!fromPopup && meta.controller === 'user') {
+        throw new Error(`The user is controlling tab ${tabId}; close refused.`);
       }
       await detachDebugger(tabId);
+      // Await chrome.tabs.remove and propagate errors before removing state.
+      await chrome.tabs.remove(tabId);
       trackedTabs.delete(tabId);
       await saveState();
-      await chrome.tabs.remove(tabId).catch(() => {});
       return { closed: true, tabId };
     }
 
     case 'navigate_tab': {
       const tabId = Number(params.tabId);
       if (!Number.isInteger(tabId)) throw new Error('navigate_tab requires a numeric tabId.');
+      assertMutatingGrant(tabId, 'navigation');
       if (params.action === 'back') {
         await chrome.tabs.goBack(tabId);
       } else if (params.action === 'forward') {
@@ -312,7 +486,12 @@ async function handleRpc(method, params = {}) {
       if (!Number.isInteger(tabId)) throw new Error('cdp_send requires a numeric tabId.');
       const cdpMethod = String(params.method || '');
       if (!cdpMethod) throw new Error('cdp_send requires a CDP method.');
+      const mutating = isMutatingCdpMethod(cdpMethod);
+      if (mutating) assertMutatingGrant(tabId, cdpMethod);
       await ensureDebuggerAttached(tabId);
+      // Re-check synchronously right before executing in case Take Over / Revoke
+      // happened while chrome.debugger.attach was awaiting.
+      if (mutating) assertMutatingGrant(tabId, cdpMethod);
       const target =
         typeof params.sessionId === 'string' && params.sessionId
           ? { tabId, sessionId: params.sessionId }
@@ -340,15 +519,9 @@ async function handleRpc(method, params = {}) {
 
     case 'set_controller': {
       const tabId = Number(params.tabId);
-      const controller = params.controller === 'user' ? 'user' : 'agent';
       if (!Number.isInteger(tabId)) throw new Error('set_controller requires a numeric tabId.');
-      const existing = trackedTabs.get(tabId);
-      if (!existing || (!existing.agentOwned && !existing.sharedByUser)) {
-        throw new Error(`Tab ${tabId} is not an agent or shared tab.`);
-      }
-      existing.controller = controller;
+      const controller = applyControllerChangeSync(tabId, params.controller);
       await saveState();
-      postNative({ event: 'tab_controller_changed', tabId, controller });
       return { tabId, controller };
     }
 
@@ -356,27 +529,10 @@ async function handleRpc(method, params = {}) {
       const tabId = Number(params.tabId);
       const shared = params.shared !== false;
       if (!Number.isInteger(tabId)) throw new Error('share_tab requires a numeric tabId.');
-      const existing = trackedTabs.get(tabId);
-      if (existing?.agentOwned) {
-        existing.controller = shared ? 'agent' : 'user';
-        await saveState();
-        postNative({ event: 'tab_controller_changed', tabId, controller: existing.controller });
-        return { tabId, sharedByUser: false, controller: existing.controller };
-      }
-      if (shared) {
-        trackedTabs.set(tabId, { agentOwned: false, sharedByUser: true, controller: 'agent' });
-      } else {
-        trackedTabs.delete(tabId);
-        await detachDebugger(tabId);
-      }
+      const applied = applyShareChangeSync(tabId, shared);
+      if (applied.shouldDetach) await detachDebugger(tabId);
       await saveState();
-      postNative({
-        event: 'tab_shared_changed',
-        tabId,
-        sharedByUser: shared,
-        controller: shared ? 'agent' : 'user',
-      });
-      return { tabId, sharedByUser: shared, controller: shared ? 'agent' : 'user' };
+      return { tabId, sharedByUser: applied.sharedByUser, controller: applied.controller };
     }
 
     default:
@@ -384,16 +540,36 @@ async function handleRpc(method, params = {}) {
   }
 }
 
-async function handleNativeMessage(message) {
+async function handleNativeMessage(message, sourcePort) {
   if (!message || typeof message !== 'object') return;
+  if (port !== sourcePort) return;
+
+  if (message.event === 'hello_ack') {
+    if (message.ok === true) {
+      connected = true;
+      reconnectDelayMs = RECONNECT_INITIAL_MS;
+      updateBadge();
+    } else {
+      // Rejected (e.g. another Chrome profile is already active or auth failed):
+      // disconnect cleanly and let exponential backoff continue.
+      handleDisconnect({ resetBackoff: false });
+    }
+    return;
+  }
+
+  if (message.event === 'auth_error') {
+    handleDisconnect({ resetBackoff: false });
+    return;
+  }
+
   const { id, method, params } = message;
   if (typeof method !== 'string') return;
   try {
     const result = await handleRpc(method, params);
-    if (id !== undefined) postNative({ id, ok: true, result });
+    if (id !== undefined) postRaw({ id, ok: true, result });
   } catch (error) {
     if (id !== undefined) {
-      postNative({ id, ok: false, error: error?.message || String(error) });
+      postRaw({ id, ok: false, error: error?.message || String(error) });
     }
   }
 }
@@ -414,16 +590,30 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (typeof source?.tabId !== 'number') return;
-  attachedTabs.delete(source.tabId);
+  const tabId = source.tabId;
+  attachedTabs.delete(tabId);
+  const reasonStr = String(reason || '');
+  // If the user dismissed Chrome's debugging infobar ("Cancel"), treat it as
+  // an explicit Take Over so the next agent action fails cleanly instead of
+  // silently reattaching the debugger.
+  if (reasonStr === 'canceled_by_user') {
+    const meta = trackedTabs.get(tabId);
+    if (meta && (meta.agentOwned || meta.sharedByUser) && meta.controller !== 'user') {
+      meta.controller = 'user';
+      postNative({ event: 'tab_controller_changed', tabId, controller: 'user' });
+      void saveState();
+    }
+  }
   postNative({
     event: 'cdp_detached',
-    tabId: source.tabId,
-    reason: String(reason || ''),
+    tabId,
+    reason: reasonStr,
   });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  deferredCreatedTabs.delete(tabId);
   const existed = trackedTabs.delete(tabId);
   if (existed) void saveState();
   postNative({ event: 'tab_removed', tabId });
@@ -431,6 +621,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && !changeInfo.title && !changeInfo.status) return;
+  if (deferredCreatedTabs.has(tabId)) {
+    deferredCreatedTabs.set(tabId, tab);
+    return;
+  }
   postNative({
     event: 'tab_updated',
     tabId,
@@ -440,6 +634,40 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
+  // Agent-opened popups (window.open / target=_blank from an agent-controlled
+  // tab) inherit agent ownership, metadata, and the "Durango" tab group.
+  if (typeof tab.openerTabId === 'number') {
+    const opener = trackedTabs.get(tab.openerTabId);
+    if (opener && opener.agentOwned && opener.controller === 'agent') {
+      trackedTabs.set(tab.id, {
+        agentOwned: true,
+        sharedByUser: false,
+        controller: 'agent',
+        ...(opener.ownerKey ? { ownerKey: opener.ownerKey } : {}),
+        ...(opener.threadId ? { threadId: opener.threadId } : {}),
+        ...(opener.agentId ? { agentId: opener.agentId } : {}),
+        ...(opener.projectPath ? { projectPath: opener.projectPath } : {}),
+        openerTabId: tab.openerTabId,
+      });
+      void addToDurangoGroup(tab);
+      void saveState();
+      postNative({
+        event: 'tab_updated',
+        tabId: tab.id,
+        changeInfo: { status: tab.status || 'loading' },
+        tab: serializeTab(tab),
+      });
+      return;
+    }
+  }
+
+  // Suppress premature user onCreated emission while open_tab is awaiting
+  // chrome.tabs.create so the tab cannot race in as a user tab.
+  if (pendingAgentOpens > 0) {
+    deferredCreatedTabs.set(tab.id, tab);
+    return;
+  }
+
   postNative({
     event: 'tab_updated',
     tabId: tab.id,
@@ -467,7 +695,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const res = await handleRpc('set_controller', {
             tabId: message.tabId,
             controller: message.controller,
-          });
+          }, { fromPopup: true });
           sendResponse({ ok: true, ...res });
           return;
         }
@@ -475,12 +703,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const res = await handleRpc('share_tab', {
             tabId: message.tabId,
             shared: message.shared,
-          });
+          }, { fromPopup: true });
           sendResponse({ ok: true, ...res });
           return;
         }
         case 'popup_close_tab': {
-          const res = await handleRpc('close_tab', { tabId: message.tabId });
+          const res = await handleRpc('close_tab', { tabId: message.tabId }, { fromPopup: true });
           sendResponse({ ok: true, ...res });
           return;
         }
@@ -493,8 +721,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         case 'popup_reconnect': {
-          reconnectDelayMs = 1000;
-          connectNative();
+          reconnectDelayMs = RECONNECT_INITIAL_MS;
+          if (!port) connectNative();
           sendResponse({ ok: true, connected });
           return;
         }
@@ -513,7 +741,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== KEEPALIVE_ALARM) return;
   if (!connected) {
-    connectNative();
+    if (!port && !reconnectTimer) connectNative();
   } else {
     postNative({ event: 'keepalive', ts: Date.now() });
   }

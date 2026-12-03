@@ -57,6 +57,7 @@ import {
 } from '../agentCatalog';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { SelectMenu } from './SelectMenu';
+import { codexBrowserUseMode } from '../shared/browser-mode.js';
 import { InstructionsSetting } from './InstructionsSetting';
 import { BuiltinBrowserSettings } from './BrowserSettings';
 import { AntigravityProviderPanel, type AntigravityPanelInfo } from './AntigravityProviderPanel';
@@ -716,19 +717,23 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
       window.removeEventListener('focus', onFocus);
     };
   }, [settingsTab, antigravityEnabled, refreshAntigravityInfo]);
-  const configuredCodexBrowserMode = providerSettings.codex?.options?.browserUseMode;
-  // Mirrors codexBrowserUseMode (main/codex-config.js): no choice means the
-  // built-in browser.
-  const codexBrowserMode: BrowserUseMode =
-    configuredCodexBrowserMode === 'disabled' ||
-    configuredCodexBrowserMode === 'builtin' ||
-    configuredCodexBrowserMode === 'extension' ||
-    configuredCodexBrowserMode === 'mcp'
-      ? configuredCodexBrowserMode
-      : providerSettings.codex?.options?.browserControl === true &&
-          providerSettings.codex?.options?.browserAutoConnect === true
-        ? 'mcp'
-        : 'builtin';
+  const [chromeExtensionConnected, setChromeExtensionConnected] = React.useState(false);
+  React.useEffect(() => {
+    let active = true;
+    void window.orion?.browser?.chromeStatus?.().then((status) => {
+      if (active && status) setChromeExtensionConnected(Boolean(status.connected));
+    }).catch(() => {});
+    const unsubscribe = window.orion?.onBrowserChromeState?.((bridgeState) => {
+      setChromeExtensionConnected(Boolean(bridgeState?.connected));
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+  const codexBrowserMode: BrowserUseMode = codexBrowserUseMode(providerSettings.codex?.options, {
+    chromeConnected: chromeExtensionConnected,
+  });
   const codexBrowserIntegration = computerUsePerms?.browserUse.codex ?? null;
   const chromeDebugStatus = computerUsePerms?.chromeDebug.status ?? 'disabled';
   const appUpdatePercent = Math.max(0, Math.min(100, Math.round(appUpdateState?.progress?.percent ?? 0)));

@@ -7,18 +7,24 @@
 // pipe.
 'use strict';
 
+const fs = require('node:fs');
 const net = require('node:net');
+const { StringDecoder } = require('node:string_decoder');
 
+// Chrome allows up to 64 MiB from extension -> native host (we cap at 32 MiB),
+// and strictly 1 MiB from native host -> extension.
 const MAX_NATIVE_MESSAGE_BYTES = 32 * 1024 * 1024;
+const MAX_HOST_TO_EXTENSION_BYTES = 1024 * 1024;
+const MAX_NDJSON_LINE_CHARS = 2 * 1024 * 1024;
 
 /**
  * Encodes a JS value as a Chrome Native Messaging frame:
  * 4-byte unsigned little-endian length prefix followed by UTF-8 JSON bytes.
  */
-function encodeNativeMessage(message) {
+function encodeNativeMessage(message, { maxBytes = MAX_NATIVE_MESSAGE_BYTES } = {}) {
   const payload = Buffer.from(JSON.stringify(message), 'utf8');
-  if (payload.length > MAX_NATIVE_MESSAGE_BYTES) {
-    throw new Error(`Native message exceeds ${MAX_NATIVE_MESSAGE_BYTES} bytes.`);
+  if (payload.length > maxBytes) {
+    throw new Error(`Native message exceeds ${maxBytes} bytes (got ${payload.length}).`);
   }
   const header = Buffer.allocUnsafe(4);
   header.writeUInt32LE(payload.length, 0);
@@ -57,13 +63,41 @@ function createNativeMessageDecoder(onMessage, onError) {
   };
 }
 
-function parseSocketArg(argv) {
+function parseFlagArg(argv, flagName) {
+  const prefix = `${flagName}=`;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--socket' && i + 1 < argv.length) return argv[i + 1];
-    if (arg.startsWith('--socket=')) return arg.slice('--socket='.length);
+    if (arg === flagName && i + 1 < argv.length) return argv[i + 1];
+    if (arg.startsWith(prefix)) return arg.slice(prefix.length);
   }
-  return process.env.DURANGO_CHROME_BRIDGE_SOCKET || '';
+  return '';
+}
+
+function parseSocketArg(argv) {
+  return parseFlagArg(argv, '--socket') || process.env.DURANGO_CHROME_BRIDGE_SOCKET || '';
+}
+
+function parseTokenFileArg(argv) {
+  return parseFlagArg(argv, '--token-file') || process.env.DURANGO_CHROME_BRIDGE_TOKEN_FILE || '';
+}
+
+function loadAuthToken(argv, stderr) {
+  const tokenFile = parseTokenFileArg(argv);
+  if (tokenFile) {
+    try {
+      const value = fs.readFileSync(tokenFile, 'utf8').trim();
+      if (!value) {
+        stderr?.write(`durango chrome-native-host: empty auth token file: ${tokenFile}\n`);
+        return { ok: false, token: '' };
+      }
+      return { ok: true, token: value };
+    } catch (error) {
+      stderr?.write(`durango chrome-native-host: could not read auth token file: ${error?.message || error}\n`);
+      return { ok: false, token: '' };
+    }
+  }
+  const envToken = (process.env.DURANGO_CHROME_BRIDGE_TOKEN || '').trim();
+  return { ok: true, token: envToken };
 }
 
 function startNativeHost({
@@ -76,6 +110,12 @@ function startNativeHost({
   const socketPath = parseSocketArg(argv);
   if (!socketPath) {
     stderr.write('durango chrome-native-host: missing --socket path\n');
+    exit(1);
+    return null;
+  }
+
+  const auth = loadAuthToken(argv, stderr);
+  if (!auth.ok) {
     exit(1);
     return null;
   }
@@ -103,27 +143,67 @@ function startNativeHost({
   };
 
   socket.on('connect', () => {
+    if (auth.token && !socket.destroyed) {
+      socket.write(`${JSON.stringify({ event: 'auth', token: auth.token })}\n`);
+    }
     socketReady = true;
     flushPending();
   });
 
+  const socketDecoder = new StringDecoder('utf8');
   let socketBuffer = '';
-  socket.on('data', (chunk) => {
-    socketBuffer += chunk.toString('utf8');
+
+  const processSocketLines = () => {
     let newlineIndex = socketBuffer.indexOf('\n');
     while (newlineIndex !== -1) {
       const line = socketBuffer.slice(0, newlineIndex).trim();
       socketBuffer = socketBuffer.slice(newlineIndex + 1);
       if (line) {
+        let parsed;
         try {
-          const parsed = JSON.parse(line);
-          const frame = encodeNativeMessage(parsed);
-          stdout.write(frame);
+          parsed = JSON.parse(line);
         } catch (error) {
-          stderr.write(`durango chrome-native-host: bad app frame: ${error?.message || error}\n`);
+          stderr.write(`durango chrome-native-host: bad app JSON: ${error?.message || error}\n`);
+          newlineIndex = socketBuffer.indexOf('\n');
+          continue;
         }
+        let frame;
+        try {
+          frame = encodeNativeMessage(parsed, { maxBytes: MAX_HOST_TO_EXTENSION_BYTES });
+        } catch (error) {
+          stderr.write(`durango chrome-native-host: outbound frame too large: ${error?.message || error}\n`);
+          if (parsed && parsed.id !== undefined && !socket.destroyed) {
+            socket.write(
+              `${JSON.stringify({
+                id: parsed.id,
+                ok: false,
+                error: `Message exceeds Chrome's ${MAX_HOST_TO_EXTENSION_BYTES}-byte native messaging limit.`,
+              })}\n`
+            );
+          }
+          newlineIndex = socketBuffer.indexOf('\n');
+          continue;
+        }
+        stdout.write(frame);
       }
       newlineIndex = socketBuffer.indexOf('\n');
+    }
+    if (socketBuffer.length > MAX_NDJSON_LINE_CHARS) {
+      stderr.write(`durango chrome-native-host: app NDJSON line exceeded ${MAX_NDJSON_LINE_CHARS} chars\n`);
+      shutdown(1);
+    }
+  };
+
+  socket.on('data', (chunk) => {
+    socketBuffer += socketDecoder.write(chunk);
+    processSocketLines();
+  });
+
+  socket.on('end', () => {
+    const tail = socketDecoder.end();
+    if (tail) {
+      socketBuffer += tail;
+      processSocketLines();
     }
   });
 
@@ -166,8 +246,11 @@ if (require.main === module) {
 
 module.exports = {
   MAX_NATIVE_MESSAGE_BYTES,
+  MAX_HOST_TO_EXTENSION_BYTES,
+  MAX_NDJSON_LINE_CHARS,
   encodeNativeMessage,
   createNativeMessageDecoder,
   parseSocketArg,
+  parseTokenFileArg,
   startNativeHost,
 };

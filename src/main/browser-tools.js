@@ -2,7 +2,13 @@
 // of their names, descriptions and JSON schemas (the Claude in-process server
 // builds zod schemas from these, and the bridge shim lists them by asking the
 // app over its socket), plus the dispatcher both routes call.
-import { codexBrowserUseMode } from './codex-config.js';
+import {
+  CLAUDE_BROWSER_MODES,
+  browserModeFor,
+  claudeBrowserSetting,
+  hasBuiltinBrowser,
+  isChromeExtensionAllowed,
+} from '../shared/browser-mode.js';
 import { SECRET_TYPED, redactSecrets, resolveSecretRefs } from './secret-requests.js';
 import {
   captureScreenshot,
@@ -29,7 +35,15 @@ import {
   waitForNavigation,
 } from './browser/actions.js';
 import { SNAPSHOT_DEFAULT_MAX_CHARS, SNAPSHOT_MAX_MAX_CHARS, SNAPSHOT_MIN_MAX_CHARS } from './browser/snapshot.js';
-import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, ownerKeyFor } from './browser/policy.js';
+import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
+
+export {
+  CLAUDE_BROWSER_MODES,
+  browserModeFor,
+  claudeBrowserSetting,
+  hasBuiltinBrowser,
+  isChromeExtensionAllowed,
+};
 
 const AGENT_TAB_IDLE_CLOSE_MINUTES = Math.round(AGENT_TAB_IDLE_CLOSE_MS / 60_000);
 // Appended to browser_open when it opens a new tab: agents rarely close tabs
@@ -377,58 +391,8 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
 export const BUILTIN_BROWSER_TIPS = builtinBrowserTips(null);
 
 // ---- Modes -------------------------------------------------------------------
-
-export const CLAUDE_BROWSER_MODES = ['builtin', 'chrome', 'durango-chrome', 'off'];
-
-/** Claude's browser setting, migrating the old `chrome: true` toggle. */
-export const claudeBrowserSetting = (providerOptions) => {
-  const options = providerOptions && typeof providerOptions === 'object' ? providerOptions : {};
-  if (CLAUDE_BROWSER_MODES.includes(options.browser)) return options.browser;
-  return options.chrome === true ? 'chrome' : 'builtin';
-};
-
-/**
- * Which browsers a run gets. The built-in browser comes with every mode but
- * 'off'; 'durango-chrome' (Durango Chrome Extension, available to every
- * provider), 'chrome' (Claude in Chrome) and 'external' (Codex's Chrome
- * extension or chrome-devtools MCP on the user's Chrome) add the user's
- * signed-in Chrome on top, for anything behind a login.
- * @returns {'builtin' | 'durango-chrome' | 'chrome' | 'external' | 'off'}
- */
-export const browserModeFor = (providerId, providerOptions, accessMode, { chromeConnected = false } = {}) => {
-  const options = providerOptions && typeof providerOptions === 'object' ? providerOptions : {};
-  if (providerId === 'claude') {
-    const setting = claudeBrowserSetting(options);
-    if (setting === 'chrome') return accessMode === 'read-only' ? 'builtin' : 'chrome';
-    if (setting === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
-    if (setting === 'builtin' && options.browser === undefined && options.chrome !== true && chromeConnected && accessMode !== 'read-only') {
-      return 'durango-chrome';
-    }
-    return setting;
-  }
-  if (providerId === 'codex') {
-    const mode = codexBrowserUseMode(options);
-    if (mode === 'disabled') return 'off';
-    if (mode === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
-    if (mode === 'builtin') {
-      if (options.browserUseMode === undefined && options.browserControl !== true && chromeConnected && accessMode !== 'read-only') {
-        return 'durango-chrome';
-      }
-      return 'builtin';
-    }
-    return accessMode === 'read-only' ? 'builtin' : 'external';
-  }
-  if (options.browser === 'off') return 'off';
-  if (options.browser === 'durango-chrome' || options.browser === 'chrome') {
-    return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
-  }
-  if (options.browser === 'builtin') return 'builtin';
-  return chromeConnected && accessMode !== 'read-only' ? 'durango-chrome' : 'builtin';
-};
-
-/** Whether a run with this browser mode lists the browser_* tools. */
-export const hasBuiltinBrowser = (mode) =>
-  mode === 'builtin' || mode === 'durango-chrome' || mode === 'chrome' || mode === 'external';
+// Mode resolvers live in `src/shared/browser-mode.js` and are re-exported above
+// so both main process and Settings UI share one implementation.
 
 /** The tools that reach the user's signed-in Chrome in this mode, as prompt text; null when none. */
 export const signedInBrowserFor = (mode) =>
@@ -465,6 +429,27 @@ let managerFactory = null;
 let chromeBridge = null;
 let chromeBridgeFactory = null;
 let screenshotDirectory = null;
+// Cross-backend last-used tab tracker: ownerKey -> { backend: 'builtin' | 'chrome', tabId, at }.
+// Includes explicitly used shared Chrome tabs so omitting `tab` resolves the
+// exact last-used tab first and surfaces Take Over / access errors instead of
+// silently falling back to an older tab on the other backend.
+const lastTabByCaller = new Map();
+
+const rememberLastTab = (caller, tab) => {
+  const key = ownerKeyFor(caller);
+  if (!key || !tab?.id) return;
+  lastTabByCaller.set(key, {
+    backend: tab.backend === 'chrome' ? 'chrome' : 'builtin',
+    tabId: tab.id,
+    at: Date.now(),
+  });
+};
+
+const forgetLastTab = (tabId) => {
+  for (const [key, entry] of lastTabByCaller.entries()) {
+    if (entry.tabId === tabId) lastTabByCaller.delete(key);
+  }
+};
 
 export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
   if (typeof value === 'function') {
@@ -475,6 +460,9 @@ export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
     managerFactory = null;
   }
   screenshotDirectory = screenshotsDirectory ?? null;
+  for (const [key, entry] of lastTabByCaller.entries()) {
+    if (entry.backend === 'builtin') lastTabByCaller.delete(key);
+  }
 };
 
 export const getBrowserManager = () => {
@@ -491,6 +479,9 @@ export const setChromeBridge = (value) => {
   } else {
     chromeBridge = value;
     chromeBridgeFactory = null;
+  }
+  for (const [key, entry] of lastTabByCaller.entries()) {
+    if (entry.backend === 'chrome') lastTabByCaller.delete(key);
   }
 };
 
@@ -532,12 +523,19 @@ const describeTabForStatus = (tab, caller) => {
   return `- ${tab.id} · ${pageLine(tab)} · ${flags.join(' · ')}`;
 };
 
-const statusText = async (caller) => {
+const chromePermissionError = (browserMode, accessMode) =>
+  accessMode === 'read-only'
+    ? 'Signed-in Chrome access is disabled in Read only mode; only the built-in browser is available.'
+    : browserMode === 'off'
+      ? 'The browser is turned off for this provider in Durango Code settings.'
+      : 'Signed-in Chrome access via the Durango Chrome Extension is disabled for this session (current mode is built-in only). Enable "Your Chrome (Durango Extension) + Built-in" in Settings → Computer Use → Browser use.';
+
+const statusText = async (caller, { chromeAllowed = false } = {}) => {
   const mgr = getBrowserManager();
   const chrome = getChromeBridge();
   const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
   let chromeTabs = [];
-  const chromeConnected = Boolean(chrome?.isConnected?.());
+  const chromeConnected = chromeAllowed && Boolean(chrome?.isConnected?.());
   if (chromeConnected) {
     await chrome.refreshTabs?.().catch(() => {});
     chromeTabs = chrome.tabsVisibleTo(caller);
@@ -567,13 +565,16 @@ const statusText = async (caller) => {
 
 const NO_TAB = /You have no (?:browser|Chrome) tab yet/;
 
-const resolveBackendTab = (tabArg, caller, { mutating }) => {
+const resolveBackendTab = (tabArg, caller, { mutating, chromeAllowed = false, browserMode = null } = {}) => {
   const mgr = getBrowserManager();
   const chrome = getChromeBridge();
   const raw = tabArg !== undefined && tabArg !== null ? String(tabArg).trim() : '';
 
   if (raw) {
     if (/^c\d+$/i.test(raw)) {
+      if (!chromeAllowed) {
+        throw new Error(chromePermissionError(browserMode, caller.accessMode));
+      }
       if (!chrome || !chrome.isConnected()) {
         throw new Error('The Durango Chrome Extension is not connected. Open Settings → Computer Use → Browser use to connect it.');
       }
@@ -583,7 +584,31 @@ const resolveBackendTab = (tabArg, caller, { mutating }) => {
     return { backend: mgr, tab: mgr.resolveTabForCaller(raw, caller, { mutating }) };
   }
 
-  // Omitted tab id: pick the caller's most recently used tab across backends.
+  // Omitted tab id: resolve the caller's exact last-used tab across BOTH
+  // backends first, surfacing its Take Over / access error instead of silently
+  // falling back to an older tab on the other backend.
+  const ownerKey = ownerKeyFor(caller);
+  const remembered = lastTabByCaller.get(ownerKey);
+  if (remembered) {
+    if (remembered.backend === 'chrome') {
+      if (chromeAllowed && chrome?.isConnected?.()) {
+        const live = chrome.findTab(remembered.tabId);
+        if (live) {
+          return { backend: chrome, tab: chrome.resolveTabForCaller(live.id, caller, { mutating }) };
+        }
+        lastTabByCaller.delete(ownerKey);
+      }
+    } else if (mgr) {
+      const live = mgr.findTab(remembered.tabId);
+      if (live) {
+        return { backend: mgr, tab: mgr.resolveTabForCaller(live.id, caller, { mutating }) };
+      }
+      lastTabByCaller.delete(ownerKey);
+    }
+  }
+
+  // Fallback when no remembered live tab exists: pick the caller's most
+  // recently used tab across permitted backends.
   let builtinCandidate = null;
   let builtinError = null;
   if (mgr) {
@@ -595,7 +620,7 @@ const resolveBackendTab = (tabArg, caller, { mutating }) => {
   }
   let chromeCandidate = null;
   let chromeError = null;
-  if (chrome?.isConnected?.()) {
+  if (chromeAllowed && chrome?.isConnected?.()) {
     try {
       chromeCandidate = chrome.resolveTabForCaller(undefined, caller, { mutating });
     } catch (error) {
@@ -649,9 +674,20 @@ export const runBrowserTool = async (name, rawArgs, context = {}) => {
 const runBrowserToolUnscrubbed = async (
   name,
   rawArgs,
-  { threadId, agentId = null, projectPath = null, accessMode = 'full-access', signedInBrowser = null } = {}
+  {
+    threadId,
+    agentId = null,
+    projectPath = null,
+    accessMode = 'full-access',
+    browserMode = null,
+    allowChrome = undefined,
+    signedInBrowser = null,
+  } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
+  if (browserMode === 'off') {
+    return fail('The built-in browser is turned off for this provider in Durango Code settings.');
+  }
   const mgr = getBrowserManager();
   const chrome = getChromeBridge();
   if (!mgr && !chrome) return fail('The built-in browser is not available in this Durango Code window.');
@@ -661,14 +697,26 @@ const runBrowserToolUnscrubbed = async (
   if (accessMode === 'read-only' && !READ_ONLY_BROWSER_TOOL_NAMES.includes(name)) {
     return fail(`${name} is not available in Read only mode; only browser_status, browser_snapshot, browser_console and browser_network of existing tabs are.`);
   }
+  // Signed-in Chrome extension access is strictly gated by browserMode + accessMode
+  // (read-only promises built-in only; explicit builtin/off/other modes block Chrome).
+  const chromeAllowed =
+    accessMode !== 'read-only' &&
+    (typeof allowChrome === 'boolean'
+      ? allowChrome
+      : isChromeExtensionAllowed({ browserMode, accessMode }));
+  const resolveOpts = (mutating) => ({ mutating, chromeAllowed, browserMode });
+
   try {
     switch (name) {
       case 'browser_status':
-        return { ok: true, text: await statusText(caller) };
+        return { ok: true, text: await statusText(caller, { chromeAllowed }) };
 
       case 'browser_open': {
         const target = args.target === 'chrome' ? 'chrome' : 'builtin';
         if (target === 'chrome') {
+          if (!chromeAllowed) {
+            return fail(chromePermissionError(browserMode, accessMode));
+          }
           if (!chrome || !chrome.isConnected()) {
             return fail(
               'The Durango Chrome Extension is not connected. Open Settings → Computer Use → Browser use in Durango Code to install the Native Host and load the Durango Chrome Extension in Chrome.'
@@ -679,14 +727,21 @@ const runBrowserToolUnscrubbed = async (
             try {
               current = chrome.resolveTabForCaller(undefined, caller, { mutating: true });
             } catch (error) {
-              if (!NO_TAB.test(error?.message)) throw error;
+              if (!NO_TAB.test(error?.message) && !/belongs to the user in Chrome/.test(error?.message)) throw error;
             }
             if (current && current.openedBy === 'agent') {
-              const result = await chrome.runOnTab(current, caller, (tab) => chrome.loadUrl(tab, args.url ?? 'about:blank'), { mutating: true });
+              rememberLastTab(caller, current);
+              const result = await chrome.runOnTab(
+                current,
+                caller,
+                (tab) => chrome.loadUrl(tab, args.url ?? 'about:blank', { caller }),
+                { mutating: true }
+              );
               return { ok: result.ok, text: `${result.text} (reused your Chrome tab ${current.id}; pass new_tab: true for another)` };
             }
           }
           const opened = await chrome.openTabForAgent(caller, { url: args.url });
+          if (opened.tab) rememberLastTab(caller, opened.tab);
           return { ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` };
         }
 
@@ -699,7 +754,13 @@ const runBrowserToolUnscrubbed = async (
             if (!NO_TAB.test(error?.message)) throw error;
           }
           if (current) {
-            const result = await mgr.runOnTab(current, caller, (tab) => mgr.loadUrl(tab, args.url ?? 'about:blank'), { mutating: true });
+            rememberLastTab(caller, current);
+            const result = await mgr.runOnTab(
+              current,
+              caller,
+              (tab) => mgr.loadUrl(tab, args.url ?? 'about:blank', { caller }),
+              { mutating: true }
+            );
             return withSignInHint(
               { ok: result.ok, text: `${result.text} (reused your tab ${current.id}; pass new_tab: true for another)` },
               current,
@@ -708,11 +769,13 @@ const runBrowserToolUnscrubbed = async (
           }
         }
         const opened = await mgr.openTabForAgent(caller, { url: args.url });
+        if (opened.tab) rememberLastTab(caller, opened.tab);
         return withSignInHint({ ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` }, opened.tab, signedInBrowser);
       }
 
       case 'browser_navigate': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
+        rememberLastTab(caller, tab);
         const navigated = await backend.runOnTab(
           tab,
           caller,
@@ -740,7 +803,7 @@ const runBrowserToolUnscrubbed = async (
               return describeNavigation(tab, await waiter.promise, timeout);
             }
             if (!args.url) return fail('browser_navigate needs a `url` or an `action`.');
-            return backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms });
+            return backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
           },
           { mutating: true }
         );
@@ -748,7 +811,8 @@ const runBrowserToolUnscrubbed = async (
       }
 
       case 'browser_snapshot': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(false));
+        rememberLastTab(caller, tab);
         return await backend.runOnTab(
           tab,
           caller,
@@ -773,9 +837,14 @@ const runBrowserToolUnscrubbed = async (
                 directory: screenshotDirectory,
                 annotate: args.annotate === true,
               });
+              const flags = [
+                args.annotate ? 'annotated' : null,
+                shot.maskedSecret ? 'secret masked' : null,
+              ].filter(Boolean);
+              const meta = flags.length > 0 ? `, ${flags.join(', ')}` : '';
               return hinted({
                 ok: true,
-                text: `${snapshot.text}\n\nScreenshot (${shot.width}×${shot.height}${args.annotate ? ', annotated' : ''})${shot.filePath ? ` saved to ${shot.filePath}` : ''}`,
+                text: `${snapshot.text}\n\nScreenshot (${shot.width}×${shot.height}${meta})${shot.filePath ? ` saved to ${shot.filePath}` : ''}`,
                 images: [{ data: shot.data, mimeType: shot.mimeType }],
               });
             } catch (error) {
@@ -795,12 +864,13 @@ const runBrowserToolUnscrubbed = async (
       case 'browser_select':
       case 'browser_evaluate':
       case 'browser_resize': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
+        rememberLastTab(caller, tab);
         const action = {
           browser_click: clickAction,
           browser_scroll: scrollAction,
           browser_hover: hoverAction,
-          browser_upload: uploadAction,
+          browser_upload: (targetTab, targetArgs) => uploadAction(targetTab, targetArgs, caller),
           browser_type: typeAction,
           browser_press: pressAction,
           browser_select: selectAction,
@@ -813,27 +883,37 @@ const runBrowserToolUnscrubbed = async (
 
       case 'browser_console':
       case 'browser_network': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        const wantsClear = args.clear === true;
+        if (wantsClear && accessMode === 'read-only') {
+          return fail(`${name} with clear: true is not available in Read only mode.`);
+        }
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(wantsClear));
+        rememberLastTab(caller, tab);
         const action = name === 'browser_console' ? consoleAction : networkAction;
-        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: false, allowDialog: true });
+        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: wantsClear, allowDialog: true });
         return { ok: true, text };
       }
 
       case 'browser_wait_for': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(false));
+        rememberLastTab(caller, tab);
         const text = await backend.runOnTab(tab, caller, () => waitForAction(tab, args), { mutating: false });
         return { ok: true, text };
       }
 
       case 'browser_dialog': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
+        rememberLastTab(caller, tab);
         const text = await backend.runOnTab(tab, caller, () => dialogAction(tab, args), { mutating: true, allowDialog: true });
         return { ok: true, text };
       }
 
       case 'browser_close': {
-        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
+        const closeCheck = checkTabCloseAccess(tab, caller, { parents: backend.parents });
+        if (!closeCheck.ok) return fail(closeCheck.reason);
         await backend.closeTab(tab);
+        forgetLastTab(tab.id);
         return { ok: true, text: `Closed tab ${tab.id}.` };
       }
 

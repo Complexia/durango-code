@@ -857,6 +857,7 @@ export const claudeBrowserTools = (tool, z, session) =>
             agentId: typeof agentId === 'string' && agentId ? agentId : null,
             projectPath: session.projectPath,
             accessMode: session.accessMode,
+            browserMode: session.browserMode,
             signedInBrowser: signedInBrowserFor(session.browserMode),
           })
         ),

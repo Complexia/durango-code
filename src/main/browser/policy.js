@@ -167,6 +167,24 @@ export const checkTabAccess = (tab, caller, { mutating, parents = new Map(), now
   return { ok: true };
 };
 
+/**
+ * Whether `caller` may close `tab` with `browser_close`.
+ * Strictly reserved for agent-opened tabs (`openedBy === 'agent'`): refuses
+ * closing user-opened personal tabs even when shared via "Let agent use".
+ */
+export const checkTabCloseAccess = (tab, caller, { parents = new Map(), now = Date.now() } = {}) => {
+  if (tab.openedBy !== 'agent') {
+    return {
+      ok: false,
+      reason:
+        tab.backend === 'chrome'
+          ? `Refusing to close user Chrome tab ${tab.id}. Only agent-opened tabs can be closed with browser_close; ask the user to click Revoke in the Durango Chrome extension popup instead.`
+          : `Refusing to close user-opened tab ${tab.id}. Only agent-opened tabs can be closed with browser_close.`,
+    };
+  }
+  return checkTabAccess(tab, caller, { mutating: true, parents, now });
+};
+
 /** Whether a new tab may be opened for `ownerKey` given the open tabs. */
 export const checkTabLimits = (tabs, ownerKey) => {
   const list = [...tabs];
@@ -229,9 +247,15 @@ export const resolveRef = (refs, ref) => {
   const number = Number(match[1]);
   if (refs.generation === 0) return { ok: false, reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };
   if (number < refs.first || refs.invalidated) {
+    const why =
+      refs.invalidated === 'navigation'
+        ? 'the page navigated since that snapshot'
+        : refs.invalidated === 'detached'
+          ? 'the debugger detached since that snapshot'
+          : 'it came from an older snapshot';
     return {
       ok: false,
-      reason: `Ref ${value} is stale: ${refs.invalidated === 'navigation' ? 'the page navigated since that snapshot' : 'it came from an older snapshot'}. Take a new browser_snapshot and use its refs.`,
+      reason: `Ref ${value} is stale: ${why}. Take a new browser_snapshot and use its refs.`,
     };
   }
   return { ok: false, reason: `Ref ${value} is not in the latest snapshot. Take a new browser_snapshot.` };

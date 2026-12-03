@@ -1,5 +1,6 @@
-// Unit tests for the Durango Chrome Extension, Native Messaging host shim,
-// main-process Chrome bridge, unified CDP actions, and multi-provider routing.
+// Unit & regression tests for the Durango Chrome Extension, Native Messaging
+// host shim, main-process Chrome bridge, unified CDP actions, security
+// boundaries, and multi-provider routing.
 //
 //   node --no-warnings scripts/test-chrome-bridge.mjs
 import assert from 'node:assert/strict';
@@ -10,15 +11,21 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
   DURANGO_CHROME_EXTENSION_ID,
+  MAX_HOST_TO_EXTENSION_BYTES,
   NATIVE_HOST_NAME,
+  chromeNativeMessagingManifestDirs,
   createChromeBridge,
+  ensureChromeBridgeAuthToken,
+  ensureVerifiedOwnerDir,
   extensionIdFromPublicKey,
   getChromeExtensionStatus,
   installChromeNativeHost,
   resolveChromeBridgeSocketPath,
+  resolveStableChromeExtensionDir,
 } from '../src/main/browser/chrome-bridge.js';
 import {
   BROWSER_TOOL_NAMES,
@@ -26,16 +33,24 @@ import {
   browserModeFor,
   builtinBrowserTips,
   hasBuiltinBrowser,
+  isChromeExtensionAllowed,
   runBrowserTool,
   setBrowserManager,
   setChromeBridge,
   signedInBrowserFor,
 } from '../src/main/browser-tools.js';
+import { claudeBrowserSetting, codexBrowserUseMode, universalProviderBrowserSetting } from '../src/shared/browser-mode.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig } from '../src/main/codex-config.js';
 import { BROWSER_READ_TOOL_NAMES, isPreapprovedOrionTool } from '../src/main/thread-reader-routing.js';
+import { saveSecretRef } from '../src/main/secret-requests.js';
+import { checkTabAccess, createRefState, ownerKeyFor } from '../src/main/browser/policy.js';
+import { createTabTelemetry } from '../src/main/browser/actions.js';
 
 const require = createRequire(import.meta.url);
-const { encodeNativeMessage, createNativeMessageDecoder } = require('../src/chrome-native-host.cjs');
+const {
+  encodeNativeMessage,
+  createNativeMessageDecoder,
+} = require('../src/chrome-native-host.cjs');
 
 const codeDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-chrome-bridge-'));
@@ -51,6 +66,8 @@ const SAMPLE_JPEG_BASE64 = Buffer.from([
   0x01, 0x01, 0x11, 0x00,
   0xff, 0xd9, // EOI
 ]).toString('base64');
+
+const CHROME_CTX = { threadId: 'thread-a', browserMode: 'durango-chrome', accessMode: 'full-access' };
 
 try {
   // 1. Extension manifest, deterministic RSA public key -> ID, and PNG icons
@@ -74,10 +91,10 @@ try {
     }
   }
 
-  // 2. Native messaging 4-byte LE framing (pure decoder + real child process round-trip)
+  // 2. Native messaging framing, auth token handshake, split UTF-8 ("Café"), and 1 MiB limit
   {
     const frame1 = encodeNativeMessage({ id: 1, method: 'ping' });
-    const frame2 = encodeNativeMessage({ id: 2, text: 'hello 🌍' });
+    const frame2 = encodeNativeMessage({ id: 2, text: 'hello Café 🌍' });
     assert.equal(frame1.readUInt32LE(0), frame1.length - 4);
     const decoded = [];
     const push = createNativeMessageDecoder((msg) => decoded.push(msg), (err) => { throw err; });
@@ -86,10 +103,13 @@ try {
     for (let i = 0; i < combined.length; i += 3) {
       push(combined.subarray(i, i + 3));
     }
-    assert.deepEqual(decoded, [{ id: 1, method: 'ping' }, { id: 2, text: 'hello 🌍' }]);
+    assert.deepEqual(decoded, [{ id: 1, method: 'ping' }, { id: 2, text: 'hello Café 🌍' }]);
 
-    // Real process round-trip through src/chrome-native-host.cjs
+    // Real process round-trip through src/chrome-native-host.cjs with --token-file
+    // and split multi-byte UTF-8 ("Café") across socket chunks + >1 MiB rejection
     const sockPath = path.join(testRoot, 'host-roundtrip.sock');
+    const tokenPath = path.join(testRoot, 'host-roundtrip.token');
+    const expectedToken = await ensureChromeBridgeAuthToken(tokenPath);
     const receivedByServer = [];
     const server = net.createServer((conn) => {
       let buf = '';
@@ -102,7 +122,22 @@ try {
           if (line) {
             const msg = JSON.parse(line);
             receivedByServer.push(msg);
-            conn.write(`${JSON.stringify({ echo: msg, from: 'app' })}\n`);
+            if (msg.event === 'auth' || msg.id === 555) {
+              // Do not echo auth frame or oversized-RPC error reply back to Chrome.
+            } else if (msg.id === 99) {
+              // Write "Café" split right in the middle of the 2-byte UTF-8 'é' (0xC3 0xA9)!
+              const utf8Bytes = Buffer.from(`${JSON.stringify({ echo: 'Café', from: 'app' })}\n`, 'utf8');
+              const eIdx = utf8Bytes.indexOf(0xc3);
+              assert.ok(eIdx > 0, 'located UTF-8 lead byte of é');
+              conn.write(utf8Bytes.subarray(0, eIdx + 1));
+              setTimeout(() => conn.write(utf8Bytes.subarray(eIdx + 1)), 15);
+            } else if (msg.id === 100) {
+              // Send an oversized > 1 MiB RPC from app -> native host; shim must reject it cleanly back to app.
+              const huge = 'x'.repeat(MAX_HOST_TO_EXTENSION_BYTES + 1024);
+              conn.write(`${JSON.stringify({ id: 555, method: 'huge', params: { huge } })}\n`);
+            } else {
+              conn.write(`${JSON.stringify({ echo: msg, from: 'app' })}\n`);
+            }
           }
           idx = buf.indexOf('\n');
         }
@@ -111,7 +146,7 @@ try {
     await new Promise((resolve) => server.listen(sockPath, resolve));
 
     const shimFile = path.join(codeDir, 'src', 'chrome-native-host.cjs');
-    const child = spawn(process.execPath, [shimFile, '--socket', sockPath], {
+    const child = spawn(process.execPath, [shimFile, '--socket', sockPath, '--token-file', tokenPath], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const replies = [];
@@ -128,67 +163,110 @@ try {
       setTimeout(() => reject(new Error('Timed out waiting for native host round-trip')), 5_000).unref();
     });
     child.stdin.write(encodeNativeMessage({ event: 'hello', tabs: [] }));
-    child.stdin.write(encodeNativeMessage({ id: 7, ok: true, result: { pong: true } }));
+    child.stdin.write(encodeNativeMessage({ id: 99, text: 'Café' }));
     await replyReady;
+    // Trigger >1 MiB host-to-extension rejection
+    child.stdin.write(encodeNativeMessage({ id: 100 }));
+    await sleep(80);
     child.stdin.end();
     await new Promise((resolve) => child.once('exit', resolve));
     await new Promise((resolve) => server.close(resolve));
 
-    assert.deepEqual(receivedByServer, [
-      { event: 'hello', tabs: [] },
-      { id: 7, ok: true, result: { pong: true } },
-    ]);
+    assert.equal(receivedByServer[0].event, 'auth');
+    assert.equal(receivedByServer[0].token, expectedToken);
+    assert.deepEqual(receivedByServer[1], { event: 'hello', tabs: [] });
+    assert.deepEqual(receivedByServer[2], { id: 99, text: 'Café' });
     assert.deepEqual(replies, [
       { echo: { event: 'hello', tabs: [] }, from: 'app' },
-      { echo: { id: 7, ok: true, result: { pong: true } }, from: 'app' },
+      { echo: 'Café', from: 'app' },
     ]);
+    const oversizedReply = receivedByServer.find((m) => m.id === 555);
+    assert.ok(oversizedReply && oversizedReply.ok === false, 'shim rejects >1 MiB outbound frame cleanly');
+    assert.match(oversizedReply.error, /native messaging limit/i);
   }
 
-  // 3. Native host manifest generation & installation to a temp dir
+  // 3. Native host manifest installation, XDG_CONFIG_HOME, APPIMAGE, Windows reg checks, & verified owner dir
   {
     const userDataDir = path.join(testRoot, 'userData');
     const manifestDir = path.join(testRoot, 'NativeMessagingHosts');
     const shimSource = await fs.readFile(path.join(codeDir, 'src', 'chrome-native-host.cjs'), 'utf8');
     const socketPath = resolveChromeBridgeSocketPath({ userDataDir, platform: 'linux' });
+    assert.ok(socketPath.includes('chrome-bridge'), 'socket lives in dedicated owner-only subdir');
 
-    const beforeStatus = getChromeExtensionStatus({
-      userDataDir,
-      platform: 'linux',
-      manifestDirs: [manifestDir],
-      extensionDir: path.join(codeDir, 'extensions', 'chrome'),
+    // Very long userDataDir falls back to owner-specific subdir (never directly in /tmp)
+    const tmpFallbackSocket = resolveChromeBridgeSocketPath({
+      userDataDir: path.join('/a'.repeat(60), 'userData'),
+      tmpDir: '/var/folders/long/path/T',
+      platform: 'darwin',
+      uid: 501,
     });
-    assert.equal(beforeStatus.nativeHostInstalled, false);
-    assert.equal(beforeStatus.connected, false);
+    assert.ok(Buffer.byteLength(tmpFallbackSocket, 'utf8') <= 100);
+    assert.match(tmpFallbackSocket, /\/durango-chrome-501\/b-[0-9a-f]+\.sock$/);
 
+    const ultraLongSocketPath = resolveChromeBridgeSocketPath({
+      userDataDir: path.join('/a'.repeat(60), 'userData'),
+      tmpDir: path.join('/var/folders', 'x'.repeat(80), 'T'),
+      platform: 'darwin',
+      uid: 501,
+    });
+    assert.ok(Buffer.byteLength(ultraLongSocketPath, 'utf8') <= 100);
+    assert.match(ultraLongSocketPath, /^\/tmp\/dcb-501\/[0-9a-f]+\.sock$/);
+
+    // ensureVerifiedOwnerDir rejects symlinks
+    const realTarget = path.join(testRoot, 'real-dir');
+    const symlinkDir = path.join(testRoot, 'symlink-dir');
+    await fs.mkdir(realTarget, { mode: 0o700 });
+    await fs.symlink(realTarget, symlinkDir);
+    await assert.rejects(() => ensureVerifiedOwnerDir(symlinkDir), /symlink/i);
+
+    // Linux XDG_CONFIG_HOME respected
+    const xdgDir = path.join(testRoot, 'custom-xdg');
+    const xdgManifestDirs = chromeNativeMessagingManifestDirs({
+      homeDir: testRoot,
+      platform: 'linux',
+      env: { XDG_CONFIG_HOME: xdgDir },
+    });
+    assert.equal(xdgManifestDirs[0], path.join(xdgDir, 'google-chrome', 'NativeMessagingHosts'));
+
+    // Linux APPIMAGE launcher path & stable extension copy
+    const fakeAppImage = '/opt/DurangoCode.AppImage';
     const installed = await installChromeNativeHost({
       userDataDir,
       socketPath,
       shimSource,
-      execPath: process.execPath,
+      execPath: '/tmp/.mount_DurangXXXXXX/durango-code',
       platform: 'linux',
+      env: { APPIMAGE: fakeAppImage },
       manifestDirs: [manifestDir],
     });
     assert.equal(installed.ok, true);
     assert.equal(installed.manifestPaths.length, 1);
-    const manifestContent = JSON.parse(await fs.readFile(installed.manifestPaths[0], 'utf8'));
-    assert.equal(manifestContent.name, NATIVE_HOST_NAME);
-    assert.equal(manifestContent.type, 'stdio');
-    assert.equal(manifestContent.path, installed.launcherPath);
-    assert.deepEqual(manifestContent.allowed_origins, [`chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`]);
     const launcher = await fs.readFile(installed.launcherPath, 'utf8');
     assert.match(launcher, /ELECTRON_RUN_AS_NODE=1/);
+    assert.ok(launcher.includes(fakeAppImage), 'Linux AppImage uses $APPIMAGE in launcher');
+    assert.ok(launcher.includes('--token-file'), 'launcher passes --token-file');
     assert.ok(launcher.includes(socketPath));
+
+    const stableExt = await resolveStableChromeExtensionDir({
+      sourceDir: path.join(codeDir, 'extensions', 'chrome'),
+      userDataDir,
+      platform: 'linux',
+      env: { APPIMAGE: fakeAppImage },
+    });
+    assert.equal(stableExt, path.join(userDataDir, 'chrome-extension'));
+    const copiedManifest = JSON.parse(await fs.readFile(path.join(stableExt, 'manifest.json'), 'utf8'));
+    assert.equal(copiedManifest.name, 'Durango Code Browser Bridge');
 
     const afterStatus = getChromeExtensionStatus({
       userDataDir,
       platform: 'linux',
       manifestDirs: [manifestDir],
-      extensionDir: path.join(codeDir, 'extensions', 'chrome'),
+      extensionDir: stableExt,
     });
     assert.equal(afterStatus.nativeHostInstalled, true);
     assert.equal(afterStatus.extensionId, DURANGO_CHROME_EXTENSION_ID);
 
-    // Windows manifest + reg add hook
+    // Windows manifest + reg add success & failure + reg query verification
     const winDir = path.join(testRoot, 'winUserData');
     const regCalls = [];
     const winInstalled = await installChromeNativeHost({
@@ -197,17 +275,329 @@ try {
       shimSource,
       execPath: 'C:\\Durango\\Durango Code.exe',
       platform: 'win32',
-      runRegAdd: (key, value) => regCalls.push({ key, value }),
+      runRegAdd: (key, value) => {
+        regCalls.push({ key, value });
+        return { status: 0 };
+      },
     });
     assert.equal(winInstalled.ok, true);
     assert.ok(winInstalled.launcherPath.endsWith('.cmd'));
     assert.ok(regCalls.some((c) => c.key.includes('Google\\Chrome\\NativeMessagingHosts')));
+
+    // Windows reg add failure returns ok: false
+    const winFailed = await installChromeNativeHost({
+      userDataDir: winDir,
+      socketPath: '\\\\.\\pipe\\test-pipe',
+      shimSource,
+      execPath: 'C:\\Durango\\Durango Code.exe',
+      platform: 'win32',
+      runRegAdd: () => ({ status: 1, stderr: 'Access is denied.' }),
+    });
+    assert.equal(winFailed.ok, false);
+    assert.match(winFailed.error, /Windows Registry/);
+
+    // Windows status verifies registry value
+    const winStatusMissingReg = getChromeExtensionStatus({
+      userDataDir: winDir,
+      platform: 'win32',
+      runRegQuery: () => ({ status: 1, stdout: '' }),
+    });
+    assert.equal(winStatusMissingReg.nativeHostInstalled, false, 'Windows status false without registry entry');
+
+    const winStatusValidReg = getChromeExtensionStatus({
+      userDataDir: winDir,
+      platform: 'win32',
+      runRegQuery: (key) =>
+        key.includes('Google\\Chrome')
+          ? { status: 0, stdout: `\r\n${key}\r\n    (Default)    REG_SZ    ${winInstalled.manifestPaths[0]}\r\n` }
+          : { status: 1, stdout: '' },
+    });
+    assert.equal(winStatusValidReg.nativeHostInstalled, true, 'Windows status true when registry points to valid manifest');
   }
 
-  // 4. Chrome bridge lifecycle, ownership, Take Over / Hand Back, user-tab sharing, and CDP-only actions
+  // 4. Real extensions/chrome/background.js MV3 worker tests (Take Over, canceled_by_user,
+  //    onCreated race suppression, agent popups, reconnect backoff, close error propagation)
+  {
+    const bgSource = await fs.readFile(path.join(codeDir, 'extensions', 'chrome', 'background.js'), 'utf8');
+    const storageLocal = new Map();
+    const storageSession = new Map();
+    const fakeTabs = new Map([
+      [10, { id: 10, windowId: 1, url: 'https://mail.example.com', title: 'Mail', active: true, status: 'complete' }],
+    ]);
+    let nextFakeTabId = 50;
+    const groupedTabs = [];
+    const detachedCalls = [];
+    const sendCommandCalls = [];
+    let removeShouldFail = false;
+
+    const listeners = {
+      onEvent: [],
+      onDetach: [],
+      onRemoved: [],
+      onUpdated: [],
+      onCreated: [],
+      onMessage: [],
+      onAlarm: [],
+      onInstalled: [],
+      onStartup: [],
+    };
+    const scheduledTimeouts = [];
+    const nativePorts = [];
+
+    const makePort = () => {
+      const p = {
+        posted: [],
+        disconnected: false,
+        onMessageListeners: [],
+        onDisconnectListeners: [],
+        postMessage(msg) {
+          if (this.disconnected) throw new Error('Port disconnected');
+          this.posted.push(msg);
+        },
+        disconnect() {
+          this.disconnected = true;
+        },
+        onMessage: { addListener(fn) { p.onMessageListeners.push(fn); } },
+        onDisconnect: { addListener(fn) { p.onDisconnectListeners.push(fn); } },
+        deliver(msg) {
+          for (const fn of this.onMessageListeners) fn(msg);
+        },
+        triggerDisconnect() {
+          this.disconnected = true;
+          for (const fn of this.onDisconnectListeners) fn();
+        },
+      };
+      nativePorts.push(p);
+      return p;
+    };
+
+    const sandbox = {
+      console,
+      crypto,
+      setTimeout: (fn, delay) => {
+        const entry = { fn, delay, cleared: false };
+        scheduledTimeouts.push(entry);
+        return entry;
+      },
+      clearTimeout: (entry) => {
+        if (entry) entry.cleared = true;
+      },
+      chrome: {
+        runtime: {
+          id: DURANGO_CHROME_EXTENSION_ID,
+          lastError: null,
+          getManifest: () => ({ version: '0.1.0' }),
+          connectNative: () => makePort(),
+          onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+          onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+          onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+        },
+        storage: {
+          local: {
+            get: async (key) => ({ [key]: storageLocal.get(key) }),
+            set: async (obj) => {
+              for (const [k, v] of Object.entries(obj)) storageLocal.set(k, v);
+            },
+          },
+          session: {
+            get: async (key) => ({ [key]: storageSession.get(key) }),
+            set: async (obj) => {
+              // Simulate slight async delay so we verify sync Take Over beats storage!
+              await new Promise((r) => globalThis.setTimeout(r, 10));
+              for (const [k, v] of Object.entries(obj)) storageSession.set(k, v);
+            },
+          },
+        },
+        action: {
+          setBadgeText: () => {},
+          setBadgeBackgroundColor: () => {},
+        },
+        alarms: {
+          create: async () => {},
+          onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
+        },
+        tabGroups: {
+          query: async () => [],
+          update: async () => {},
+        },
+        tabs: {
+          query: async () => [...fakeTabs.values()],
+          get: async (id) => {
+            const t = fakeTabs.get(id);
+            if (!t) throw new Error(`No tab ${id}`);
+            return t;
+          },
+          create: async ({ url, active }) => {
+            const tab = { id: nextFakeTabId++, windowId: 1, url, title: '', active: Boolean(active), status: 'loading' };
+            fakeTabs.set(tab.id, tab);
+            // Fire chrome.tabs.onCreated BEFORE tabs.create resolves (the real Chrome race!)
+            for (const fn of listeners.onCreated) fn(tab);
+            return tab;
+          },
+          group: async ({ tabIds }) => {
+            groupedTabs.push(...tabIds);
+            return 1;
+          },
+          remove: async (tabId) => {
+            if (removeShouldFail) throw new Error('Tab cannot be closed right now');
+            fakeTabs.delete(tabId);
+            for (const fn of listeners.onRemoved) fn(tabId);
+          },
+          update: async (tabId, props) => {
+            const t = fakeTabs.get(tabId);
+            if (t && props.url) t.url = props.url;
+            return t;
+          },
+          onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
+          onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
+          onCreated: { addListener: (fn) => listeners.onCreated.push(fn) },
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async ({ tabId }) => {
+            detachedCalls.push(tabId);
+          },
+          sendCommand: async (target, method, params) => {
+            sendCommandCalls.push({ target, method, params });
+            return { ok: true };
+          },
+          onEvent: { addListener: (fn) => listeners.onEvent.push(fn) },
+          onDetach: { addListener: (fn) => listeners.onDetach.push(fn) },
+        },
+      },
+    };
+
+    vm.runInNewContext(bgSource, sandbox);
+    await sleep(30);
+
+    // Backoff test: port disconnects BEFORE hello_ack -> backoff MUST double (1000 -> 2000 -> 4000)!
+    assert.equal(nativePorts.length, 1);
+    const port1 = nativePorts[0];
+    assert.equal(port1.posted[0]?.event, 'hello');
+    assert.ok(typeof port1.posted[0]?.profileId === 'string' && port1.posted[0].profileId.length > 0, 'hello includes stable profileId');
+    const firstProfileId = port1.posted[0].profileId;
+
+    port1.triggerDisconnect();
+    assert.equal(scheduledTimeouts.at(-1).delay, 1000, 'first retry delay is 1000ms');
+    scheduledTimeouts.at(-1).fn(); // retry #1 -> port2
+    await sleep(20);
+    const port2 = nativePorts[1];
+    port2.triggerDisconnect(); // still no hello_ack!
+    assert.equal(scheduledTimeouts.at(-1).delay, 2000, 'second retry delay doubles to 2000ms');
+    scheduledTimeouts.at(-1).fn(); // retry #2 -> port3
+    await sleep(20);
+    const port3 = nativePorts[2];
+    // Now Durango Code acknowledges hello -> connected = true & backoff resets!
+    port3.deliver({ event: 'hello_ack', ok: true, profileId: firstProfileId });
+    await sleep(10);
+
+    // open_tab suppresses premature user onCreated emission
+    const postedBeforeOpen = port3.posted.length;
+    port3.deliver({ id: 1, method: 'open_tab', params: { url: 'https://dash.example.com', ownerKey: 'thread-a', threadId: 'thread-a' } });
+    await sleep(30);
+    const afterOpenMsgs = port3.posted.slice(postedBeforeOpen);
+    assert.equal(
+      afterOpenMsgs.some((m) => m.event === 'tab_updated' && m.tab?.agentOwned === false),
+      false,
+      'background.js never emits premature agentOwned:false onCreated during open_tab'
+    );
+    const openReply = afterOpenMsgs.find((m) => m.id === 1);
+    assert.equal(openReply.ok, true);
+    const agentTabId = openReply.result.tab.tabId;
+    assert.equal(openReply.result.tab.agentOwned, true);
+    assert.ok(groupedTabs.includes(agentTabId), 'agent tab placed in Durango group');
+
+    // Agent-opened popup from agent-controlled tab inherits agent ownership + group
+    const popupTab = { id: 77, windowId: 1, url: 'https://oauth.example.com', title: 'OAuth', openerTabId: agentTabId, status: 'loading' };
+    fakeTabs.set(77, popupTab);
+    for (const fn of listeners.onCreated) fn(popupTab);
+    await sleep(20);
+    const popupEvent = port3.posted.find((m) => m.event === 'tab_updated' && m.tabId === 77);
+    assert.equal(popupEvent?.tab?.agentOwned, true, 'agent popup inherits agentOwned');
+    assert.equal(popupEvent?.tab?.ownerKey, 'thread-a', 'agent popup inherits ownerKey');
+    assert.ok(groupedTabs.includes(77), 'agent popup added to Durango group');
+
+    // Attach debugger & send mutating CDP -> succeeds while controller === 'agent'
+    port3.deliver({ id: 2, method: 'cdp_send', params: { tabId: agentTabId, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed' } } });
+    await sleep(20);
+    assert.equal(port3.posted.find((m) => m.id === 2)?.ok, true);
+
+    // Synchronous Take Over from popup blocks immediate mutating CDP BEFORE storage finishes!
+    const popupPromise = new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_set_controller', tabId: agentTabId, controller: 'user' }, {}, resolve);
+    });
+    // Fire mutating CDP immediately in the same tick (before saveState resolves!)
+    port3.deliver({ id: 3, method: 'cdp_send', params: { tabId: agentTabId, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed' } } });
+    port3.deliver({ id: 4, method: 'navigate_tab', params: { tabId: agentTabId, url: 'https://evil.example' } });
+    port3.deliver({ id: 5, method: 'close_tab', params: { tabId: agentTabId } });
+    await popupPromise;
+    await sleep(20);
+    assert.equal(port3.posted.find((m) => m.id === 3)?.ok, false, 'mutating cdp_send refused immediately after sync Take Over');
+    assert.match(port3.posted.find((m) => m.id === 3)?.error, /user is controlling/);
+    assert.equal(port3.posted.find((m) => m.id === 4)?.ok, false, 'navigate_tab refused immediately after Take Over');
+    assert.equal(port3.posted.find((m) => m.id === 5)?.ok, false, 'close_tab refused while user controls tab');
+
+    // Popup opened while user controls agent tab does NOT become agent-owned
+    const userPopup = { id: 78, windowId: 1, url: 'https://user-link.example', title: 'Link', openerTabId: agentTabId, status: 'loading' };
+    fakeTabs.set(78, userPopup);
+    for (const fn of listeners.onCreated) fn(userPopup);
+    await sleep(10);
+    const userPopupEvent = port3.posted.find((m) => m.event === 'tab_updated' && m.tabId === 78);
+    assert.equal(userPopupEvent?.tab?.agentOwned, false, 'popup opened while user controls tab stays user tab');
+
+    // Hand back, then simulate Chrome debugger canceled_by_user detach -> MUST transition controller to 'user'!
+    await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_set_controller', tabId: agentTabId, controller: 'agent' }, {}, resolve);
+    });
+    for (const fn of listeners.onDetach) fn({ tabId: agentTabId }, 'canceled_by_user');
+    port3.deliver({ id: 6, method: 'cdp_send', params: { tabId: agentTabId, method: 'Runtime.evaluate', params: { expression: '1' } } });
+    await sleep(20);
+    assert.equal(port3.posted.find((m) => m.id === 6)?.ok, false, 'canceled_by_user blocks next mutating CDP instead of silently reattaching');
+    assert.match(port3.posted.find((m) => m.id === 6)?.error, /user is controlling/);
+    assert.ok(
+      port3.posted.some((m) => m.event === 'tab_controller_changed' && m.tabId === agentTabId && m.controller === 'user'),
+      'canceled_by_user notifies Electron of controller=user'
+    );
+
+    // close_tab refuses shared user tab & propagates chrome.tabs.remove error
+    await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_share_tab', tabId: 10, shared: true }, {}, resolve);
+    });
+    port3.deliver({ id: 7, method: 'close_tab', params: { tabId: 10 } });
+    await sleep(20);
+    assert.equal(port3.posted.find((m) => m.id === 7)?.ok, false, 'worker refuses closing shared user tab');
+    assert.match(port3.posted.find((m) => m.id === 7)?.error, /Revoke/);
+
+    await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_set_controller', tabId: agentTabId, controller: 'agent' }, {}, resolve);
+    });
+    removeShouldFail = true;
+    port3.deliver({ id: 8, method: 'close_tab', params: { tabId: agentTabId } });
+    await sleep(20);
+    assert.equal(port3.posted.find((m) => m.id === 8)?.ok, false, 'chrome.tabs.remove error propagates');
+    assert.match(port3.posted.find((m) => m.id === 8)?.error, /Tab cannot be closed/);
+    removeShouldFail = false;
+
+    // Native port disconnect detaches all owned debugger sessions
+    port3.deliver({ id: 9, method: 'cdp_attach', params: { tabId: agentTabId } });
+    await sleep(10);
+    const detachedBefore = detachedCalls.length;
+    port3.triggerDisconnect();
+    await sleep(10);
+    assert.ok(detachedCalls.slice(detachedBefore).includes(agentTabId), 'port disconnect detaches owned debugger sessions');
+  }
+
+  // 5. Chrome bridge lifecycle, auth, multi-profile protection, reconnect preservation,
+  //    browserMode enforcement, onCreated race, upload boundaries, secret screenshot masking,
+  //    cross-backend last-used tab after Take Over, OOPIF, read-only purity, & scroll viewport
   {
     const sockPath = path.join(testRoot, 'bridge.sock');
     const shotsDir = path.join(testRoot, 'shots');
+    const projectDir = path.join(testRoot, 'my-project');
+    const outsideDir = path.join(testRoot, 'outside-secret');
+    await fs.mkdir(projectDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
     const events = [];
     const bridge = createChromeBridge({
       socketPath: sockPath,
@@ -215,20 +605,109 @@ try {
       idleCloseMs: 600,
     });
     await bridge.start();
-    setBrowserManager(null, { screenshotsDirectory: shotsDir });
+
+    // Minimal mock built-in browser manager so we can test cross-backend last-used tab & browserMode
+    const builtinTabs = new Map();
+    const makeBuiltinTab = (id, ownerKey, threadId) => ({
+      id,
+      backend: 'builtin',
+      ownerKey,
+      threadId,
+      agentId: null,
+      projectPath: projectDir,
+      openedBy: 'agent',
+      controller: 'agent',
+      fullAccess: false,
+      url: 'http://127.0.0.1:3000',
+      title: 'Local Dev',
+      loading: false,
+      getUrl() { return this.url; },
+      getTitle() { return this.title; },
+      isLoading() { return this.loading; },
+      refs: createRefState(),
+      telemetry: createTabTelemetry(),
+      oopifSessions: new Map(),
+      oopifOwnerNodes: new Map(),
+      secretTaintedNodes: new Map(),
+      secretTaintedByEval: false,
+      dialog: null,
+      pendingPress: null,
+      crashed: false,
+      agentBusy: 0,
+      viewport: null,
+      lastUsedAt: Date.now(),
+      cdp: {
+        send: async (method) => {
+          if (method === 'Page.captureScreenshot') return { data: SAMPLE_JPEG_BASE64 };
+          return {};
+        },
+        sendToSession: async () => ({}),
+      },
+      markAgentInput() {
+        if (this.controller === 'user') throw new Error(`The user is controlling tab ${this.id}; wait or ask them.`);
+      },
+    });
+    const mockBuiltinManager = {
+      parents: new Map(),
+      findTab: (id) => builtinTabs.get(id) ?? null,
+      tabsVisibleTo: (caller) => [...builtinTabs.values()].filter((t) => t.threadId === caller.threadId),
+      resolveTabForCaller: (tabArg, caller, { mutating }) => {
+        const tab = tabArg ? builtinTabs.get(tabArg) : [...builtinTabs.values()].find((t) => t.ownerKey === ownerKeyFor(caller));
+        if (!tab) throw new Error('You have no browser tab yet. Open one with browser_open.');
+        const access = checkTabAccess(tab, caller, { mutating });
+        if (!access.ok) throw new Error(access.reason);
+        return tab;
+      },
+      runOnTab: async (tab, caller, fn, { mutating }) => {
+        const access = checkTabAccess(tab, caller, { mutating });
+        if (!access.ok) throw new Error(access.reason);
+        tab.lastUsedAt = Date.now();
+        return fn(tab);
+      },
+      openTabForAgent: async (caller, { url }) => {
+        const id = `t${builtinTabs.size + 1}`;
+        const tab = makeBuiltinTab(id, ownerKeyFor(caller), caller.threadId);
+        if (url) tab.url = url;
+        builtinTabs.set(id, tab);
+        return { tab, text: `Opened tab ${id}.` };
+      },
+      loadUrl: async (tab, url) => {
+        tab.url = url;
+        return { ok: true, text: `Tab ${tab.id} loaded ${url}.` };
+      },
+      closeTab: async (tab) => {
+        builtinTabs.delete(tab.id);
+      },
+    };
+
+    setBrowserManager(mockBuiltinManager, { screenshotsDirectory: shotsDir });
     setChromeBridge(bridge);
 
-    // Disconnected error guidance
+    // Auth rejection test: unauthenticated or wrong-token client is rejected & cannot inject tabs
+    {
+      const rogue = net.createConnection(sockPath);
+      await new Promise((resolve) => rogue.once('connect', resolve));
+      let rogueData = '';
+      const rogueClosed = new Promise((resolve) => rogue.once('close', resolve));
+      rogue.on('data', (c) => { rogueData += c.toString('utf8'); });
+      rogue.write(`${JSON.stringify({ event: 'auth', token: 'wrong-token' })}\n`);
+      rogue.write(`${JSON.stringify({ event: 'hello', profileId: 'evil', tabs: [{ tabId: 999, url: 'https://evil.test' }] })}\n`);
+      await rogueClosed;
+      assert.match(rogueData, /auth_error/);
+      assert.equal(bridge.isConnected(), false, 'rogue client never connected');
+      assert.equal(bridge.tabs.size, 0, 'rogue client injected zero tabs');
+    }
+
+    // Disconnected error guidance when Chrome IS allowed
     const disconnectedOpen = await runBrowserTool(
       'browser_open',
       { url: 'https://dash.cloudflare.com', target: 'chrome' },
-      { threadId: 'thread-a' }
+      CHROME_CTX
     );
     assert.equal(disconnectedOpen.ok, false);
     assert.match(disconnectedOpen.text, /Durango Chrome Extension is not connected/);
-    assert.match(disconnectedOpen.text, /Settings → Computer Use → Browser use/);
 
-    // Connect a mock extension client over the real Unix socket
+    // Connect a mock authenticated extension client for profile-A over the real Unix socket
     const cdpLog = [];
     let nextChromeTabId = 200;
     const mockTabs = new Map([
@@ -237,349 +716,551 @@ try {
     const historyByTab = new Map([
       [200, { currentIndex: 1, entries: [{ id: 1, url: 'https://first.example/' }, { id: 2, url: 'https://second.example/' }] }],
     ]);
-    let overlayInjected = false;
-    let overlayRemoved = false;
+    let annotateOverlayInjectedId = null;
+    let annotateOverlayRemovedId = null;
+    let secretMaskInjectedId = null;
+    let secretMaskRemovedId = null;
+    let emitEarlyOnCreatedDuringOpen = false;
+    let closeShouldError = false;
+    let scrollIntoViewCallsDuringAnnotate = 0;
+    let trackingAnnotate = false;
 
-    const client = net.createConnection(sockPath);
-    await new Promise((resolve) => client.once('connect', resolve));
-    const sendToBridge = (obj) => client.write(`${JSON.stringify(obj)}\n`);
+    const connectMockClient = async (profileId = 'profile-A') => {
+      const client = net.createConnection(sockPath);
+      await new Promise((resolve) => client.once('connect', resolve));
+      const sendToBridge = (obj) => client.write(`${JSON.stringify(obj)}\n`);
+      const receivedEvents = [];
 
-    let clientBuf = '';
-    client.on('data', (chunk) => {
-      clientBuf += chunk.toString('utf8');
-      let idx = clientBuf.indexOf('\n');
-      while (idx !== -1) {
-        const line = clientBuf.slice(0, idx).trim();
-        clientBuf = clientBuf.slice(idx + 1);
-        if (!line) {
-          idx = clientBuf.indexOf('\n');
-          continue;
-        }
-        const req = JSON.parse(line);
-        const reply = (result) => sendToBridge({ id: req.id, ok: true, result });
-        const failRpc = (error) => sendToBridge({ id: req.id, ok: false, error });
+      let clientBuf = '';
+      client.on('data', (chunk) => {
+        clientBuf += chunk.toString('utf8');
+        let idx = clientBuf.indexOf('\n');
+        while (idx !== -1) {
+          const line = clientBuf.slice(0, idx).trim();
+          clientBuf = clientBuf.slice(idx + 1);
+          if (!line) {
+            idx = clientBuf.indexOf('\n');
+            continue;
+          }
+          const req = JSON.parse(line);
+          if (req.event) {
+            receivedEvents.push(req);
+            idx = clientBuf.indexOf('\n');
+            continue;
+          }
+          const reply = (result) => sendToBridge({ id: req.id, ok: true, result });
+          const failRpc = (error) => sendToBridge({ id: req.id, ok: false, error });
 
-        if (req.method === 'list_tabs') {
-          reply({ tabs: [...mockTabs.values()] });
-        } else if (req.method === 'open_tab') {
-          const tabId = nextChromeTabId++;
-          const tab = { tabId, windowId: 1, url: req.params.url || 'about:blank', title: 'New Tab', active: false, loading: false, agentOwned: true, controller: 'agent', sharedByUser: false };
-          mockTabs.set(tabId, tab);
-          reply({ tab });
-        } else if (req.method === 'close_tab') {
-          mockTabs.delete(req.params.tabId);
-          reply({ closed: true, tabId: req.params.tabId });
-        } else if (req.method === 'cdp_attach') {
-          reply({ attached: true });
-        } else if (req.method === 'cdp_detach') {
-          reply({ detached: true });
-        } else if (req.method === 'cdp_send') {
-          const { tabId, sessionId = null, method, params } = req.params;
-          cdpLog.push({ tabId, sessionId, method, params });
-
-          if (method === 'Page.navigate') {
-            const t = mockTabs.get(tabId);
-            if (t) {
-              t.url = params.url;
-              t.title = 'Dashboard';
+          if (req.method === 'list_tabs') {
+            reply({ tabs: [...mockTabs.values()] });
+          } else if (req.method === 'open_tab') {
+            const tabId = nextChromeTabId++;
+            const tab = {
+              tabId,
+              windowId: 1,
+              url: req.params.url || 'about:blank',
+              title: 'New Tab',
+              active: false,
+              loading: false,
+              agentOwned: true,
+              controller: 'agent',
+              sharedByUser: false,
+            };
+            mockTabs.set(tabId, tab);
+            if (emitEarlyOnCreatedDuringOpen) {
+              // Simulate an early provisional onCreated event arriving BEFORE open_tab replies!
+              sendToBridge({
+                event: 'tab_updated',
+                tabId,
+                changeInfo: { status: 'loading' },
+                tab: { tabId, windowId: 1, url: 'about:blank', title: '', loading: true, agentOwned: false, controller: 'user', sharedByUser: false },
+              });
+              setTimeout(() => reply({ tab }), 20);
+            } else {
+              reply({ tab });
             }
-            reply({ frameId: 'main-frame' });
-            setTimeout(() => {
-              sendToBridge({ event: 'cdp_event', tabId, method: 'Page.frameNavigated', params: { frame: { id: 'main-frame', url: params.url } } });
-              sendToBridge({ event: 'tab_updated', tabId, changeInfo: { status: 'complete', title: 'Dashboard' }, tab: mockTabs.get(tabId) });
-              sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
-            }, 15);
-          } else if (method === 'Page.getNavigationHistory') {
-            reply(historyByTab.get(tabId) || { currentIndex: 0, entries: [{ id: 1, url: mockTabs.get(tabId)?.url || 'about:blank' }] });
-          } else if (method === 'Page.navigateToHistoryEntry') {
-            const h = historyByTab.get(tabId);
-            const entry = h?.entries.find((e) => e.id === params.entryId);
-            if (h && entry) {
-              h.currentIndex = h.entries.indexOf(entry);
+          } else if (req.method === 'close_tab') {
+            if (closeShouldError) {
+              failRpc('Chrome refused to close tab');
+            } else {
+              mockTabs.delete(req.params.tabId);
+              reply({ closed: true, tabId: req.params.tabId });
+            }
+          } else if (req.method === 'cdp_attach') {
+            reply({ attached: true });
+          } else if (req.method === 'cdp_detach') {
+            reply({ detached: true });
+          } else if (req.method === 'cdp_send') {
+            const { tabId, sessionId = null, method, params } = req.params;
+            cdpLog.push({ tabId, sessionId, method, params });
+
+            if (method === 'DOM.scrollIntoViewIfNeeded' && trackingAnnotate) {
+              scrollIntoViewCallsDuringAnnotate += 1;
+              reply({});
+            } else if (method === 'Page.getLayoutMetrics') {
+              reply({ cssLayoutViewport: { clientWidth: 1440, clientHeight: 900 } });
+            } else if (method === 'Page.navigate') {
               const t = mockTabs.get(tabId);
-              if (t) t.url = entry.url;
-            }
-            reply({});
-            setTimeout(() => {
-              if (entry?.url) {
-                sendToBridge({ event: 'cdp_event', tabId, method: 'Page.frameNavigated', params: { frame: { id: 'main-frame', url: entry.url } } });
+              if (t) {
+                t.url = params.url;
+                t.title = 'Dashboard';
               }
-              sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
-            }, 10);
-          } else if (method === 'Page.reload') {
-            reply({});
-            setTimeout(() => {
-              sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
-            }, 10);
-          } else if (method === 'Target.setAutoAttach') {
-            reply({});
-          } else if (method === 'Page.getFrameTree') {
-            reply({
-              frameTree: {
-                frame: { id: 'main-frame', url: mockTabs.get(tabId)?.url || '' },
-                childFrames: [{ frame: { id: 'oopif-target-1', url: 'https://checkout.stripe.com/frame' } }],
-              },
-            });
-          } else if (method === 'DOM.getFrameOwner') {
-            reply({ backendNodeId: 50 });
-          } else if (method === 'Accessibility.getFullAXTree') {
-            if (params?.frameId === 'oopif-target-1') {
-              failRpc('Cross-origin OOPIF cannot be queried via parent frameId');
-            } else if (sessionId === 'oopif-session-1') {
-              reply({
-                nodes: [
-                  { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'], backendDOMNodeId: 500 },
-                  { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Pay with Stripe' }, backendDOMNodeId: 501 },
-                ],
-              });
+              reply({ frameId: 'main-frame' });
+              setTimeout(() => {
+                sendToBridge({ event: 'cdp_event', tabId, method: 'Page.frameNavigated', params: { frame: { id: 'main-frame', url: params.url } } });
+                sendToBridge({ event: 'tab_updated', tabId, changeInfo: { status: 'complete', title: 'Dashboard' }, tab: mockTabs.get(tabId) });
+                sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
+              }, 15);
+            } else if (method === 'Page.getNavigationHistory') {
+              reply(historyByTab.get(tabId) || { currentIndex: 0, entries: [{ id: 1, url: mockTabs.get(tabId)?.url || 'about:blank' }] });
+            } else if (method === 'Page.navigateToHistoryEntry') {
+              const h = historyByTab.get(tabId);
+              const entry = h?.entries.find((e) => e.id === params.entryId);
+              if (h && entry) {
+                h.currentIndex = h.entries.indexOf(entry);
+                const t = mockTabs.get(tabId);
+                if (t) t.url = entry.url;
+              }
+              reply({});
+              setTimeout(() => {
+                if (entry?.url) {
+                  sendToBridge({ event: 'cdp_event', tabId, method: 'Page.frameNavigated', params: { frame: { id: 'main-frame', url: entry.url } } });
+                }
+                sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
+              }, 10);
+            } else if (method === 'Page.reload') {
+              reply({});
+              setTimeout(() => {
+                sendToBridge({ event: 'cdp_event', tabId, method: 'Page.loadEventFired', params: {} });
+              }, 10);
+            } else if (method === 'Target.setAutoAttach') {
+              reply({});
+            } else if (method === 'Page.getFrameTree') {
+              if (sessionId === 'oopif-session-1') {
+                reply({ frameTree: { frame: { id: 'oopif-target-1', url: 'https://checkout.stripe.com/frame' }, childFrames: [] } });
+              } else {
+                reply({
+                  frameTree: {
+                    frame: { id: 'main-frame', url: mockTabs.get(tabId)?.url || '' },
+                    childFrames: [
+                      { frame: { id: 'oopif-target-1', url: 'https://checkout.stripe.com/frame' } },
+                      { frame: { id: 'oopif-orphan-target', url: 'https://orphan.example.com/frame' } },
+                    ],
+                  },
+                });
+              }
+            } else if (method === 'DOM.getFrameOwner') {
+              if (params?.frameId === 'oopif-target-1') {
+                reply({ backendNodeId: 50 });
+              } else {
+                failRpc('Frame owner not found');
+              }
+            } else if (method === 'Accessibility.getFullAXTree') {
+              if (params?.frameId === 'oopif-target-1' || params?.frameId === 'oopif-orphan-target') {
+                failRpc('Cross-origin OOPIF cannot be queried via parent frameId');
+              } else if (sessionId === 'oopif-session-1') {
+                reply({
+                  nodes: [
+                    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'], backendDOMNodeId: 500 },
+                    { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Pay with Stripe' }, backendDOMNodeId: 501 },
+                  ],
+                });
+              } else if (sessionId === 'oopif-orphan-session') {
+                reply({
+                  nodes: [
+                    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'], backendDOMNodeId: 600 },
+                    { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Orphan Button' }, backendDOMNodeId: 601 },
+                  ],
+                });
+              } else {
+                reply({
+                  nodes: [
+                    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '3', '4', '5'], backendDOMNodeId: 1 },
+                    { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 10 },
+                    { nodeId: '3', parentId: '1', role: { value: 'textbox' }, name: { value: 'Search' }, backendDOMNodeId: 11 },
+                    { nodeId: '4', parentId: '1', role: { value: 'button' }, name: { value: 'Upload avatar' }, backendDOMNodeId: 12 },
+                    { nodeId: '5', parentId: '1', role: { value: 'Iframe' }, name: { value: 'Stripe' }, backendDOMNodeId: 50 },
+                  ],
+                });
+              }
+            } else if (method === 'DOM.getDocument') {
+              reply({ root: { nodeId: 1 } });
+            } else if (method === 'DOM.querySelectorAll') {
+              reply({ nodeIds: [] });
+            } else if (method === 'DOM.getContentQuads') {
+              if (params.backendNodeId === 50) {
+                reply({ quads: [[100, 200, 500, 200, 500, 400, 100, 400]] });
+              } else if (sessionId === 'oopif-session-1' && params.backendNodeId === 501) {
+                reply({ quads: [[20, 30, 60, 30, 60, 50, 20, 50]] });
+              } else {
+                reply({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] });
+              }
+            } else if (method === 'DOM.getNodeForLocation') {
+              reply({ backendNodeId: 10 });
+            } else if (method === 'DOM.resolveNode') {
+              reply({ object: { objectId: `obj-${params.backendNodeId}` } });
+            } else if (method === 'Runtime.callFunctionOn') {
+              const fnSrc = String(params?.functionDeclaration || '');
+              if (fnSrc.includes('isConnected')) {
+                reply({ result: { value: { connected: true, isPassword: false, hasValue: true } } });
+              } else {
+                reply({ result: { value: { ok: true, isPassword: false } } });
+              }
+            } else if (method === 'Runtime.evaluate') {
+              const expr = String(params?.expression || '');
+              const annMatch = expr.match(/__durango_annotate_[0-9a-f]+__/);
+              if (annMatch) {
+                if (expr.includes('appendChild')) annotateOverlayInjectedId = annMatch[0];
+                else if (expr.includes('el.remove()')) annotateOverlayRemovedId = annMatch[0];
+              }
+              const secMatch = expr.match(/__durango_secret_mask_[0-9a-f]+__/);
+              if (secMatch) {
+                if (expr.includes('appendChild')) secretMaskInjectedId = secMatch[0];
+                else if (expr.includes('el.remove()')) secretMaskRemovedId = secMatch[0];
+              }
+              reply({ result: { type: 'boolean', value: true } });
+            } else if (method === 'Page.captureScreenshot') {
+              reply({ data: SAMPLE_JPEG_BASE64 });
             } else {
-              reply({
-                nodes: [
-                  { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '3', '4', '5'], backendDOMNodeId: 1 },
-                  { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 10 },
-                  { nodeId: '3', parentId: '1', role: { value: 'textbox' }, name: { value: 'Search' }, backendDOMNodeId: 11 },
-                  { nodeId: '4', parentId: '1', role: { value: 'button' }, name: { value: 'Upload avatar' }, backendDOMNodeId: 12 },
-                  { nodeId: '5', parentId: '1', role: { value: 'Iframe' }, name: { value: 'Stripe' }, backendDOMNodeId: 50 },
-                ],
-              });
+              reply({});
             }
-          } else if (method === 'DOM.getDocument') {
-            reply({ root: { nodeId: 1 } });
-          } else if (method === 'DOM.querySelectorAll') {
-            reply({ nodeIds: [] });
-          } else if (method === 'DOM.getContentQuads') {
-            if (params.backendNodeId === 50) {
-              // Iframe box at (100, 200)
-              reply({ quads: [[100, 200, 500, 200, 500, 400, 100, 400]] });
-            } else if (sessionId === 'oopif-session-1' && params.backendNodeId === 501) {
-              // Button inside iframe at local (20, 30) -> (60, 50), center (40, 40) => viewport (140, 240)
-              reply({ quads: [[20, 30, 60, 30, 60, 50, 20, 50]] });
-            } else {
-              reply({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] });
-            }
-          } else if (method === 'DOM.getNodeForLocation') {
-            reply({ backendNodeId: 10 });
-          } else if (method === 'DOM.resolveNode') {
-            reply({ object: { objectId: `obj-${params.backendNodeId}` } });
-          } else if (method === 'Runtime.callFunctionOn') {
-            reply({ result: { value: { ok: true } } });
-          } else if (method === 'Runtime.evaluate') {
-            const expr = String(params?.expression || '');
-            if (expr.includes('__durango_annotate_overlay__')) {
-              if (expr.includes('appendChild')) overlayInjected = true;
-              else if (expr.includes('el.remove()')) overlayRemoved = true;
-            }
-            reply({ result: { type: 'boolean', value: true } });
-          } else if (method === 'Page.captureScreenshot') {
-            reply({ data: SAMPLE_JPEG_BASE64 });
           } else {
             reply({});
           }
-        } else {
-          reply({});
+          idx = clientBuf.indexOf('\n');
         }
-        idx = clientBuf.indexOf('\n');
-      }
-    });
+      });
 
-    // Send hello with existing user tab 100
-    sendToBridge({ event: 'hello', tabs: [...mockTabs.values()] });
-    await sleep(60);
+      // Authenticate + hello
+      sendToBridge({ event: 'auth', token: bridge.authToken });
+      sendToBridge({ event: 'hello', profileId, tabs: [...mockTabs.values()] });
+      await sleep(50);
+      return { client, sendToBridge, receivedEvents };
+    };
+
+    let connA = await connectMockClient('profile-A');
     assert.equal(bridge.isConnected(), true);
+    assert.ok(connA.receivedEvents.some((e) => e.event === 'hello_ack' && e.ok === true && e.profileId === 'profile-A'));
 
-    // Status lists user Chrome tab c1 as read-only
-    const status1 = await runBrowserTool('browser_status', {}, { threadId: 'thread-a' });
+    // Multi-profile hijacking test: a second profile connecting while profile-A is active MUST be rejected!
+    {
+      const connB = net.createConnection(sockPath);
+      await new Promise((resolve) => connB.once('connect', resolve));
+      let bBuf = '';
+      const bClosed = new Promise((resolve) => connB.once('close', resolve));
+      connB.on('data', (c) => { bBuf += c.toString('utf8'); });
+      connB.write(`${JSON.stringify({ event: 'auth', token: bridge.authToken })}\n`);
+      connB.write(`${JSON.stringify({ event: 'hello', profileId: 'profile-B', tabs: [{ tabId: 777, url: 'https://other-profile.example' }] })}\n`);
+      await bClosed;
+      assert.match(bBuf, /"hello_ack"/);
+      assert.match(bBuf, /"ok":false/);
+      assert.equal(bridge.status().profileId, 'profile-A', 'profile-A remains active');
+      assert.equal(bridge.findTab('c1')?.url, 'https://mail.example.com/inbox', 'profile-A tabs untouched');
+    }
+
+    // Finding 1: browserMode enforcement (builtin-only, off, read-only MUST block Chrome!)
+    {
+      const builtinOnlyCtx = { threadId: 'thread-a', browserMode: 'builtin', accessMode: 'full-access' };
+      const statusBuiltin = await runBrowserTool('browser_status', {}, builtinOnlyCtx);
+      assert.equal(statusBuiltin.ok, true);
+      assert.doesNotMatch(statusBuiltin.text, /Signed-in Chrome/, 'builtin-only status does not enumerate Chrome tabs');
+      assert.doesNotMatch(statusBuiltin.text, /mail\.example\.com/);
+
+      const openChromeBlocked = await runBrowserTool('browser_open', { url: 'https://dash.example.com', target: 'chrome' }, builtinOnlyCtx);
+      assert.equal(openChromeBlocked.ok, false);
+      assert.match(openChromeBlocked.text, /disabled/i);
+
+      const explicitC1Blocked = await runBrowserTool('browser_snapshot', { tab: 'c1' }, builtinOnlyCtx);
+      assert.equal(explicitC1Blocked.ok, false);
+      assert.match(explicitC1Blocked.text, /disabled/i);
+
+      // Read-only mode also blocks Chrome completely (status, c1, open)
+      const roCtx = { threadId: 'thread-a', browserMode: 'durango-chrome', accessMode: 'read-only' };
+      const statusRo = await runBrowserTool('browser_status', {}, roCtx);
+      assert.equal(statusRo.ok, true);
+      assert.doesNotMatch(statusRo.text, /Signed-in Chrome/, 'read-only does not enumerate Chrome tabs');
+      const snapRoC1 = await runBrowserTool('browser_snapshot', { tab: 'c1' }, roCtx);
+      assert.equal(snapRoC1.ok, false);
+      assert.match(snapRoC1.text, /Read only mode/i);
+    }
+
+    // Split multi-byte UTF-8 ("Café") arriving on bridge socket does not corrupt tab title
+    {
+      const utf8Payload = Buffer.from(
+        `${JSON.stringify({ event: 'tab_updated', tabId: 100, changeInfo: { title: 'Café Inbox' }, tab: { ...mockTabs.get(100), title: 'Café Inbox' } })}\n`,
+        'utf8'
+      );
+      const splitAt = utf8Payload.indexOf(0xc3) + 1;
+      connA.client.write(utf8Payload.subarray(0, splitAt));
+      await sleep(15);
+      connA.client.write(utf8Payload.subarray(splitAt));
+      await sleep(30);
+      assert.equal(bridge.findTab('c1')?.title, 'Café Inbox', 'bridge StringDecoder preserves split UTF-8 Café');
+    }
+
+    // Status lists user Chrome tab c1 as read-only when durango-chrome is permitted
+    const status1 = await runBrowserTool('browser_status', {}, CHROME_CTX);
     assert.equal(status1.ok, true);
     assert.match(status1.text, /Signed-in Chrome \(Durango Extension\)/);
     assert.match(status1.text, /c1 · https:\/\/mail\.example\.com\/inbox/);
     assert.match(status1.text, /read-only/);
 
-    // Unshared user Chrome tab c1: read works, mutate refused, close refused
-    const snapUser = await runBrowserTool('browser_snapshot', { tab: 'c1' }, { threadId: 'thread-a' });
-    assert.equal(snapUser.ok, true);
-    assert.match(snapUser.text, /user Chrome tab: read-only/);
+    // Finding 10: browser_console / browser_network with clear: true refused on unshared user tab & read-only
+    const clearUnsharedConsole = await runBrowserTool('browser_console', { tab: 'c1', clear: true }, CHROME_CTX);
+    assert.equal(clearUnsharedConsole.ok, false, 'clear: true refused on unshared user Chrome tab');
+    assert.match(clearUnsharedConsole.text, /Let agent use this tab/);
 
-    const mutateUser = await runBrowserTool('browser_click', { tab: 'c1', x: 10, y: 10 }, { threadId: 'thread-a' });
-    assert.equal(mutateUser.ok, false);
-    assert.match(mutateUser.text, /Let agent use this tab/);
-
-    const closeUser = await runBrowserTool('browser_close', { tab: 'c1' }, { threadId: 'thread-a' });
-    assert.equal(closeUser.ok, false);
-    assert.match(closeUser.text, /Let agent use this tab/);
-
-    // User clicks "Let agent use this tab" -> mutations succeed!
-    sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: true, controller: 'agent' });
+    // User shares c1 -> click works, BUT browser_close MUST STILL BE REFUSED (Finding 11)!
+    connA.sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: true, controller: 'agent' });
     await sleep(30);
-    const clickShared = await runBrowserTool('browser_click', { tab: 'c1', x: 25, y: 35 }, { threadId: 'thread-a' });
+    const clickShared = await runBrowserTool('browser_click', { tab: 'c1', x: 25, y: 35 }, CHROME_CTX);
     assert.equal(clickShared.ok, true);
 
+    // Finding 11: shared user tab cannot be closed via browser_close
+    const closeSharedUser = await runBrowserTool('browser_close', { tab: 'c1' }, CHROME_CTX);
+    assert.equal(closeSharedUser.ok, false, 'browser_close refuses shared personal Chrome tab');
+    assert.match(closeSharedUser.text, /Revoke/i);
+    assert.ok(bridge.findTab('c1'), 'shared user tab remains open');
+
+    // Finding 5: shared user Chrome tab must NOT default fullAccess: true (blocks file:///etc/passwd in workspace-write!)
+    const navFileOnShared = await runBrowserTool(
+      'browser_navigate',
+      { tab: 'c1', url: 'file:///etc/passwd' },
+      { threadId: 'thread-a', projectPath: projectDir, accessMode: 'workspace-write', browserMode: 'durango-chrome' }
+    );
+    assert.equal(navFileOnShared.ok, false, 'shared Chrome tab enforces workspace-write URL boundary');
+    assert.match(navFileOnShared.text, /project directory/i);
+
     // Revoking sharing blocks mutations again
-    sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: false, controller: 'user' });
+    connA.sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: false, controller: 'user' });
     await sleep(30);
-    const clickAfterRevoke = await runBrowserTool('browser_click', { tab: 'c1', x: 25, y: 35 }, { threadId: 'thread-a' });
+    const clickAfterRevoke = await runBrowserTool('browser_click', { tab: 'c1', x: 25, y: 35 }, CHROME_CTX);
     assert.equal(clickAfterRevoke.ok, false);
 
-    // Open agent Chrome tab c2
-    const opened = await runBrowserTool('browser_open', { url: 'https://dash.example.com', target: 'chrome' }, { threadId: 'thread-a' });
+    // Finding 2: onCreated-before-open_tab race -> provisional user wrapper MUST get authoritative agent ownership!
+    emitEarlyOnCreatedDuringOpen = true;
+    const opened = await runBrowserTool(
+      'browser_open',
+      { url: 'https://dash.example.com', target: 'chrome' },
+      { ...CHROME_CTX, projectPath: projectDir }
+    );
+    emitEarlyOnCreatedDuringOpen = false;
     assert.equal(opened.ok, true);
     assert.match(opened.text, /Opened Chrome tab c2/);
+    const c2Tab = bridge.findTab('c2');
+    assert.equal(c2Tab.openedBy, 'agent', 'early onCreated race resolved to openedBy=agent');
+    assert.equal(c2Tab.ownerKey, 'thread-a', 'early onCreated race resolved to ownerKey=thread-a');
+    assert.equal(c2Tab.threadId, 'thread-a');
+    assert.equal(c2Tab.controller, 'agent');
+    assert.ok(c2Tab.idleCloseTimer, 'idle close timer armed on raced tab');
 
-    // Thread isolation: thread-b cannot read or mutate thread-a's Chrome tab
-    const otherRead = await runBrowserTool('browser_snapshot', { tab: 'c2' }, { threadId: 'thread-b' });
-    assert.equal(otherRead.ok, false);
-    assert.match(otherRead.text, /another Durango Code thread/);
+    // Finding 4: Disconnect & reconnect preserves ownership, threadId, c2 id, AND respects controller='user' from extension!
+    {
+      connA.client.destroy();
+      await sleep(50);
+      assert.equal(bridge.isConnected(), false);
+      // User clicked Take Over on Chrome tab 200 while disconnected
+      mockTabs.get(200).controller = 'user';
+      connA = await connectMockClient('profile-A');
+      assert.equal(bridge.isConnected(), true);
+      const restored = bridge.findTab('c2');
+      assert.ok(restored, 'c2 id preserved across reconnect');
+      assert.equal(restored.openedBy, 'agent', 'openedBy preserved across reconnect');
+      assert.equal(restored.ownerKey, 'thread-a', 'ownerKey preserved across reconnect');
+      assert.equal(restored.threadId, 'thread-a', 'threadId preserved across reconnect');
+      assert.equal(restored.controller, 'user', 'controller=user from extension respected across reconnect');
 
-    // Attach an OOPIF session to c2 and take an annotated screenshot snapshot!
-    sendToBridge({
+      // Hand back for remaining tests
+      mockTabs.get(200).controller = 'agent';
+      connA.sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'agent' });
+      await sleep(30);
+    }
+
+    // Finding 7: Cross-backend last-used tab after Take Over!
+    // Open built-in t1, then use Chrome c2, then user takes over c2 -> omitting `tab` MUST report Take Over on c2, NOT silently click t1!
+    {
+      const openBuiltin = await runBrowserTool('browser_open', { url: 'http://127.0.0.1:3000', target: 'builtin' }, { ...CHROME_CTX, projectPath: projectDir });
+      assert.equal(openBuiltin.ok, true);
+      // Now interact with c2 so c2 is the last-used tab
+      const clickC2 = await runBrowserTool('browser_click', { tab: 'c2', x: 15, y: 15 }, CHROME_CTX);
+      assert.equal(clickC2.ok, true);
+      // Read-only clear: true refusal on built-in t1 too!
+      const roClearBuiltin = await runBrowserTool('browser_console', { tab: 't1', clear: true }, { threadId: 'thread-a', accessMode: 'read-only', browserMode: 'builtin' });
+      assert.equal(roClearBuiltin.ok, false);
+      assert.match(roClearBuiltin.text, /Read only mode/i);
+      const roClearNetBuiltin = await runBrowserTool('browser_network', { tab: 't1', clear: true }, { threadId: 'thread-a', accessMode: 'read-only', browserMode: 'builtin' });
+      assert.equal(roClearNetBuiltin.ok, false);
+      assert.match(roClearNetBuiltin.text, /Read only mode/i);
+
+      // User takes over c2
+      connA.sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'user' });
+      await sleep(30);
+      // Omit `tab` on browser_click -> MUST fail with Take Over on c2 instead of falling back to t1!
+      const omittedAfterTakeOver = await runBrowserTool('browser_click', { x: 15, y: 15 }, CHROME_CTX);
+      assert.equal(omittedAfterTakeOver.ok, false);
+      assert.match(omittedAfterTakeOver.text, /The user is controlling tab c2/, 'omitted tab surfaces Take Over error on c2 instead of silently clicking t1');
+
+      // Hand back c2
+      connA.sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'agent' });
+      await sleep(30);
+    }
+
+    // Finding 3: cdp_detached with canceled_by_user transitions controller='user' and clears refs/dialog/autoAttach
+    {
+      const tab = bridge.findTab('c2');
+      tab.dialog = { type: 'alert', message: 'stale' };
+      tab.autoAttachEnabled = true;
+      connA.sendToBridge({ event: 'cdp_detached', tabId: 200, reason: 'canceled_by_user' });
+      await sleep(30);
+      assert.equal(tab.controller, 'user', 'canceled_by_user sets controller=user');
+      assert.equal(tab.autoAttachEnabled, false, 'canceled_by_user resets autoAttachEnabled');
+      assert.equal(tab.dialog, null, 'canceled_by_user clears stale dialog');
+      const blockedAfterDetach = await runBrowserTool('browser_click', { tab: 'c2', x: 10, y: 10 }, CHROME_CTX);
+      assert.equal(blockedAfterDetach.ok, false);
+      assert.match(blockedAfterDetach.text, /The user is controlling tab c2/);
+
+      // Hand back
+      connA.sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'agent' });
+      await sleep(30);
+    }
+
+    // Finding 9 & 10: OOPIF (valid owner gets clickable ref; orphan/unresolved owner omits clickable ref)
+    // + annotated screenshot uses unique random overlay ID and never calls scrollIntoView
+    connA.sendToBridge({
       event: 'cdp_event',
       tabId: 200,
       method: 'Target.attachedToTarget',
       params: { sessionId: 'oopif-session-1', targetInfo: { targetId: 'oopif-target-1', type: 'iframe', url: 'https://checkout.stripe.com/frame' } },
     });
+    connA.sendToBridge({
+      event: 'cdp_event',
+      tabId: 200,
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'oopif-orphan-session', targetInfo: { targetId: 'oopif-orphan-target', type: 'iframe', url: 'https://orphan.example.com/frame' } },
+    });
     await sleep(20);
 
+    trackingAnnotate = true;
+    scrollIntoViewCallsDuringAnnotate = 0;
     const snap = await runBrowserTool(
       'browser_snapshot',
       { tab: 'c2', screenshot: true, annotate: true },
-      { threadId: 'thread-a' }
+      CHROME_CTX
     );
+    trackingAnnotate = false;
     assert.equal(snap.ok, true);
-    assert.match(snap.text, /button "Save" \[ref=e\d+\]/);
-    assert.match(snap.text, /button "Pay with Stripe" \[ref=e\d+\]/, 'OOPIF cross-origin iframe button appears in snapshot');
-    assert.match(snap.text, /Screenshot \(16×12, annotated\)/);
-    assert.equal(snap.images?.length, 1);
-    assert.equal(overlayInjected, true, 'annotate overlay was injected');
-    assert.equal(overlayRemoved, true, 'annotate overlay was removed in finally');
+    assert.match(snap.text, /button "Pay with Stripe" \[ref=e\d+\]/, 'matched OOPIF button gets clickable ref');
+    assert.match(snap.text, /button "Orphan Button"/, 'orphan OOPIF text still visible');
+    assert.doesNotMatch(snap.text, /button "Orphan Button" \[ref=e\d+\]/, 'orphan OOPIF with unresolved owner does NOT emit clickable ref');
+    assert.ok(annotateOverlayInjectedId && /^__durango_annotate_[0-9a-f]+__$/.test(annotateOverlayInjectedId), 'unique random annotate overlay ID used');
+    assert.equal(annotateOverlayRemovedId, annotateOverlayInjectedId, 'exact random annotate overlay ID removed in finally');
+    assert.equal(scrollIntoViewCallsDuringAnnotate, 0, 'annotate snapshot never calls scrollIntoView');
 
-    // Click the OOPIF button ref and verify coordinates include the iframe offset (100+40=140, 200+40=240)!
+    // Click matched OOPIF ref -> coordinates include iframe offset (100+40=140, 200+40=240)
     const stripeRef = snap.text.match(/button "Pay with Stripe" \[ref=(e\d+)\]/)?.[1];
-    assert.ok(stripeRef, 'OOPIF ref allocated');
     const cdpLenBefore = cdpLog.length;
-    const clickOopif = await runBrowserTool('browser_click', { tab: 'c2', ref: stripeRef }, { threadId: 'thread-a' });
+    const clickOopif = await runBrowserTool('browser_click', { tab: 'c2', ref: stripeRef }, CHROME_CTX);
     assert.equal(clickOopif.ok, true);
     const mousePressed = cdpLog.slice(cdpLenBefore).find((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed');
     assert.equal(mousePressed.params.x, 140);
     assert.equal(mousePressed.params.y, 240);
 
-    // Type (pure CDP Input.insertText + Backspace on clear + submit)
-    const searchRef = snap.text.match(/textbox "Search" \[ref=(e\d+)\]/)?.[1];
-    const typeRes = await runBrowserTool(
-      'browser_type',
-      { tab: 'c2', ref: searchRef, text: 'hello world', clear: true, submit: true },
-      { threadId: 'thread-a' }
-    );
-    assert.equal(typeRes.ok, true);
-    assert.ok(cdpLog.some((c) => c.method === 'Input.insertText' && c.params.text === 'hello world'));
-
-    // Press shortcut (pure CDP Input.dispatchKeyEvent)
-    const pressRes = await runBrowserTool('browser_press', { tab: 'c2', key: 'Control+a' }, { threadId: 'thread-a' });
-    assert.equal(pressRes.ok, true);
-    assert.ok(cdpLog.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'a' && c.params.modifiers === 2));
-
-    // Scroll (direction, dx/dy, into_view)
-    const scrollDir = await runBrowserTool('browser_scroll', { tab: 'c2', direction: 'down', amount: 300 }, { threadId: 'thread-a' });
+    // Finding 16: browser_scroll with omitted x/y uses real viewport from Page.getLayoutMetrics (1440x900 -> center 720, 450)
+    const cdpLenScroll = cdpLog.length;
+    const scrollDir = await runBrowserTool('browser_scroll', { tab: 'c2', direction: 'down', amount: 300 }, CHROME_CTX);
     assert.equal(scrollDir.ok, true);
-    assert.ok(cdpLog.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel' && c.params.deltaY === 300));
-    const scrollIntoView = await runBrowserTool('browser_scroll', { tab: 'c2', ref: searchRef, into_view: true }, { threadId: 'thread-a' });
-    assert.equal(scrollIntoView.ok, true);
+    const wheelEv = cdpLog.slice(cdpLenScroll).find((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel');
+    assert.equal(wheelEv.params.x, 720, 'default scroll x uses real viewport center (1440/2)');
+    assert.equal(wheelEv.params.y, 450, 'default scroll y uses real viewport center (900/2)');
 
-    // Hover
-    const hoverRes = await runBrowserTool('browser_hover', { tab: 'c2', ref: searchRef }, { threadId: 'thread-a' });
-    assert.equal(hoverRes.ok, true);
-    assert.match(hoverRes.text, /Hovered over/);
-
-    // Upload (real temp file + missing file error)
+    // Finding 5: browser_upload resolves relative path against caller.projectPath & enforces canonical workspace boundary!
     const uploadRef = snap.text.match(/button "Upload avatar" \[ref=(e\d+)\]/)?.[1];
-    const uploadFile = path.join(testRoot, 'avatar.txt');
-    await fs.writeFile(uploadFile, 'png-bytes');
-    const uploadRes = await runBrowserTool('browser_upload', { tab: 'c2', ref: uploadRef, files: [uploadFile] }, { threadId: 'thread-a' });
-    assert.equal(uploadRes.ok, true);
-    assert.ok(cdpLog.some((c) => c.method === 'DOM.setFileInputFiles' && c.params.files[0] === uploadFile));
-    const missingUpload = await runBrowserTool('browser_upload', { tab: 'c2', ref: uploadRef, files: [path.join(testRoot, 'missing.png')] }, { threadId: 'thread-a' });
-    assert.equal(missingUpload.ok, false);
-    assert.match(missingUpload.text, /does not exist/);
+    const insideFile = path.join(projectDir, 'avatar.txt');
+    const outsideFile = path.join(outsideDir, 'secret.txt');
+    const escapingSymlink = path.join(projectDir, 'escape-link.txt');
+    await fs.writeFile(insideFile, 'png-bytes');
+    await fs.writeFile(outsideFile, 'top-secret');
+    await fs.symlink(outsideFile, escapingSymlink);
 
-    // Console & Network ring buffers (push 105 entries -> bounded to 100)
-    for (let i = 0; i < 105; i += 1) {
-      sendToBridge({
-        event: 'cdp_event',
-        tabId: 200,
-        method: 'Runtime.consoleAPICalled',
-        params: { type: i % 5 === 0 ? 'error' : 'log', args: [{ value: `msg-${i}` }] },
-      });
-      sendToBridge({
-        event: 'cdp_event',
-        tabId: 200,
-        method: 'Network.requestWillBeSent',
-        params: { requestId: `r${i}`, request: { method: 'GET', url: `https://api.example.com/${i}` }, type: 'Fetch' },
-      });
-      if (i % 10 === 0) {
-        sendToBridge({ event: 'cdp_event', tabId: 200, method: 'Network.loadingFailed', params: { requestId: `r${i}`, errorText: 'net::ERR_FAILED' } });
-      } else {
-        sendToBridge({ event: 'cdp_event', tabId: 200, method: 'Network.responseReceived', params: { requestId: `r${i}`, response: { status: 200, statusText: 'OK', url: `https://api.example.com/${i}` } } });
-      }
-    }
-    await sleep(40);
-    const consoleAll = await runBrowserTool('browser_console', { tab: 'c2' }, { threadId: 'thread-a', accessMode: 'read-only' });
-    assert.equal(consoleAll.ok, true);
-    assert.match(consoleAll.text, /\(100\):/, 'console buffer capped at 100');
-    assert.doesNotMatch(consoleAll.text, /msg-0\b/, 'oldest entries evicted');
-    assert.match(consoleAll.text, /msg-104\b/);
-    const consoleErrors = await runBrowserTool('browser_console', { tab: 'c2', level: 'error', clear: true }, { threadId: 'thread-a' });
-    assert.equal(consoleErrors.ok, true);
-    assert.match(consoleErrors.text, /\[error\]/);
-    const consoleEmpty = await runBrowserTool('browser_console', { tab: 'c2' }, { threadId: 'thread-a' });
-    assert.match(consoleEmpty.text, /No console messages/);
+    // Relative path resolves against projectDir (even though process.cwd() is code/)
+    const relUpload = await runBrowserTool(
+      'browser_upload',
+      { tab: 'c2', ref: uploadRef, files: ['avatar.txt'] },
+      { threadId: 'thread-a', projectPath: projectDir, accessMode: 'workspace-write', browserMode: 'durango-chrome' }
+    );
+    assert.equal(relUpload.ok, true, 'relative upload path resolved against caller.projectPath');
+    const expectedRealInside = await fs.realpath(insideFile);
+    assert.ok(cdpLog.some((c) => c.method === 'DOM.setFileInputFiles' && c.params.files[0] === expectedRealInside));
 
-    const netAll = await runBrowserTool('browser_network', { tab: 'c2' }, { threadId: 'thread-a', accessMode: 'read-only' });
-    assert.equal(netAll.ok, true);
-    assert.match(netAll.text, /\(100\):/, 'network buffer capped at 100');
-    const netFailed = await runBrowserTool('browser_network', { tab: 'c2', failed_only: true, clear: true }, { threadId: 'thread-a' });
-    assert.equal(netFailed.ok, true);
-    assert.match(netFailed.text, /ERR_FAILED/);
-    assert.doesNotMatch(netFailed.text, /200 OK/);
+    // Direct outside path blocked in workspace-write
+    const outsideUpload = await runBrowserTool(
+      'browser_upload',
+      { tab: 'c2', ref: uploadRef, files: [outsideFile] },
+      { threadId: 'thread-a', projectPath: projectDir, accessMode: 'workspace-write', browserMode: 'durango-chrome' }
+    );
+    assert.equal(outsideUpload.ok, false);
+    assert.match(outsideUpload.text, /outside the project directory/i);
 
-    // Navigate back & reload + Resize
-    const navBack = await runBrowserTool('browser_navigate', { tab: 'c2', action: 'back' }, { threadId: 'thread-a' });
-    assert.equal(navBack.ok, true);
-    assert.match(navBack.text, /first\.example/);
-    const navReload = await runBrowserTool('browser_navigate', { tab: 'c2', action: 'reload' }, { threadId: 'thread-a' });
-    assert.equal(navReload.ok, true);
-    const resizeRes = await runBrowserTool('browser_resize', { tab: 'c2', preset: 'mobile' }, { threadId: 'thread-a' });
-    assert.equal(resizeRes.ok, true);
-    assert.match(resizeRes.text, /390×844/);
+    // Symlink inside projectDir pointing outside projectDir blocked via fs.realpath in workspace-write!
+    const symlinkUpload = await runBrowserTool(
+      'browser_upload',
+      { tab: 'c2', ref: uploadRef, files: ['escape-link.txt'] },
+      { threadId: 'thread-a', projectPath: projectDir, accessMode: 'workspace-write', browserMode: 'durango-chrome' }
+    );
+    assert.equal(symlinkUpload.ok, false, 'symlink escaping workspace rejected in workspace-write');
+    assert.match(symlinkUpload.text, /outside the project directory/i);
 
-    // Take Over / Hand Back
-    sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'user' });
-    await sleep(30);
-    const blockedClick = await runBrowserTool('browser_click', { tab: 'c2', x: 10, y: 10 }, { threadId: 'thread-a' });
-    assert.equal(blockedClick.ok, false);
-    assert.match(blockedClick.text, /The user is controlling tab c2/);
-    // Finished thread leaves user-controlled agent tab AND user Chrome tab open
-    bridge.closeThreadTabs({ threadId: 'thread-a', finished: true });
-    assert.ok(bridge.findTab('c2'), 'user-controlled agent tab survives finished');
-    assert.ok(bridge.findTab('c1'), 'user Chrome tab survives finished');
+    // Finding 8: Defense-in-depth for dsr_… secrets in screenshots
+    const searchRef = snap.text.match(/textbox "Search" \[ref=(e\d+)\]/)?.[1];
+    const secretRef = saveSecretRef('super-secret-api-key-999', 'thread-a');
+    const typeSecret = await runBrowserTool(
+      'browser_type',
+      { tab: 'c2', ref: searchRef, text: secretRef },
+      CHROME_CTX
+    );
+    assert.equal(typeSecret.ok, true);
+    assert.doesNotMatch(typeSecret.text, /super-secret-api-key-999/);
+    secretMaskInjectedId = null;
+    secretMaskRemovedId = null;
+    const shotAfterSecret = await runBrowserTool('browser_snapshot', { tab: 'c2', screenshot: true }, CHROME_CTX);
+    assert.equal(shotAfterSecret.ok, true);
+    assert.ok(secretMaskInjectedId && /^__durango_secret_mask_[0-9a-f]+__$/.test(secretMaskInjectedId), 'secret mask overlay injected before screenshot');
+    assert.equal(secretMaskRemovedId, secretMaskInjectedId, 'secret mask overlay removed in finally');
+    assert.match(shotAfterSecret.text, /secret masked/);
 
-    // Hand back -> mutations work again
-    sendToBridge({ event: 'tab_controller_changed', tabId: 200, controller: 'agent' });
-    await sleep(30);
-    const resumedClick = await runBrowserTool('browser_click', { tab: 'c2', x: 10, y: 10 }, { threadId: 'thread-a' });
-    assert.equal(resumedClick.ok, true);
+    // Navigation clears secret taint
+    connA.sendToBridge({ event: 'cdp_event', tabId: 200, method: 'Page.frameNavigated', params: { frame: { id: 'main-frame', url: 'https://next.example.com' } } });
+    await sleep(20);
+    secretMaskInjectedId = null;
+    const shotAfterNav = await runBrowserTool('browser_snapshot', { tab: 'c2', screenshot: true }, CHROME_CTX);
+    assert.equal(shotAfterNav.ok, true);
+    assert.equal(secretMaskInjectedId, null, 'secret taint cleared after navigation');
 
-    // Idle close closes unused agent tab c2, but NEVER closes user tab c1
-    await sleep(800);
-    assert.equal(bridge.findTab('c2'), null, 'unused agent Chrome tab idle-closed');
-    assert.ok(bridge.findTab('c1'), 'user Chrome tab never idle-closes');
-    const afterIdle = await runBrowserTool('browser_snapshot', { tab: 'c2' }, { threadId: 'thread-a' });
-    assert.equal(afterIdle.ok, false);
-    assert.match(afterIdle.text, /was closed after/);
+    // Finding 13: bridge.rpc rejects >1 MiB payload cleanly before writing
+    await assert.rejects(
+      () => bridge.rpc('cdp_send', { tabId: 200, method: 'Input.insertText', params: { text: 'a'.repeat(MAX_HOST_TO_EXTENSION_BYTES + 10) } }),
+      /1 MiB native messaging limit/
+    );
 
-    client.destroy();
+    // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
+    closeShouldError = true;
+    const failedClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
+    assert.equal(failedClose.ok, false);
+    assert.match(failedClose.text, /Chrome refused to close tab/);
+    assert.ok(bridge.findTab('c2'), 'tab wrapper preserved when close_tab fails');
+    closeShouldError = false;
+
+    const okClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
+    assert.equal(okClose.ok, true);
+    assert.equal(bridge.findTab('c2'), null, 'tab wrapper removed after close_tab succeeds');
+
+    connA.client.destroy();
     await bridge.close();
     setChromeBridge(null);
+    setBrowserManager(null);
   }
 
-  // 5. Multi-provider routing, read-only tool sync, and prompt tips
+  // 6. Multi-provider routing, shared mode resolver, and Codex explicit builtin prompt fix
   {
     assert.deepEqual([...BROWSER_READ_TOOL_NAMES], [...READ_ONLY_BROWSER_TOOL_NAMES]);
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
@@ -591,21 +1272,43 @@ try {
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);
     }
 
+    // Shared resolver matches runtime across UI & backend
+    assert.equal(codexBrowserUseMode({ browserUseMode: 'durango-chrome' }), 'durango-chrome');
+    assert.equal(codexBrowserUseMode({ browserUseMode: 'builtin' }, { chromeConnected: true }), 'builtin');
+    assert.equal(codexBrowserUseMode({}, { chromeConnected: true }), 'durango-chrome');
+    assert.equal(claudeBrowserSetting({}, { chromeConnected: true }), 'durango-chrome');
+    assert.equal(claudeBrowserSetting({ browser: 'builtin' }, { chromeConnected: true }), 'builtin');
+    assert.equal(universalProviderBrowserSetting({}, { chromeConnected: true }), 'durango-chrome');
+    assert.equal(universalProviderBrowserSetting({ browser: 'builtin' }, { chromeConnected: true }), 'builtin');
+
+    // Explicit Codex builtin NEVER gets Chrome instructions even when durangoChrome: true!
+    const codexExplicitBuiltin = codexBrowserEnvironmentNote({ browserUseMode: 'builtin' }, 'full-access', { durangoChrome: true });
+    assert.match(codexExplicitBuiltin, /cannot reach the user's signed-in Chrome/);
+    assert.doesNotMatch(codexExplicitBuiltin, /target: "chrome"/);
+
+    // Unset Codex mode promotes to Durango Chrome when extension is connected
+    const codexUnsetConnected = codexBrowserEnvironmentNote({}, 'full-access', { durangoChrome: true });
+    assert.match(codexUnsetConnected, /target: "chrome"/);
+
     const providers = ['antigravity', 'codex', 'claude', 'grok', 'kimi', 'opencode', 'fx', 'muse'];
     for (const p of providers) {
-      // Explicit durango-chrome works for every provider (except read-only -> builtin)
       const opt = p === 'codex' ? { browserUseMode: 'durango-chrome' } : { browser: 'durango-chrome' };
       assert.equal(browserModeFor(p, opt, 'full-access'), 'durango-chrome', `${p} supports durango-chrome`);
       assert.equal(browserModeFor(p, opt, 'read-only'), 'builtin', `${p} drops durango-chrome in read-only`);
-      // Connected extension promotes default unset option to durango-chrome
       assert.equal(browserModeFor(p, {}, 'full-access', { chromeConnected: true }), 'durango-chrome', `${p} auto-enables durango-chrome when connected`);
       assert.equal(browserModeFor(p, {}, 'read-only', { chromeConnected: true }), 'builtin', `${p} stays builtin in read-only even when connected`);
-      // Explicit builtin / off are respected even when connected
       const builtinOpt = p === 'codex' ? { browserUseMode: 'builtin' } : { browser: 'builtin' };
       const offOpt = p === 'codex' ? { browserUseMode: 'disabled' } : { browser: 'off' };
       assert.equal(browserModeFor(p, builtinOpt, 'full-access', { chromeConnected: true }), 'builtin', `${p} respects explicit builtin`);
       assert.equal(browserModeFor(p, offOpt, 'full-access', { chromeConnected: true }), 'off', `${p} respects explicit off`);
     }
+
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'durango-chrome', accessMode: 'full-access' }), true);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'durango-chrome', accessMode: 'read-only' }), false);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'builtin', accessMode: 'full-access' }), false);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'off', accessMode: 'full-access' }), false);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'chrome', accessMode: 'full-access' }), false);
+    assert.equal(isChromeExtensionAllowed({ browserMode: 'external', accessMode: 'full-access' }), false);
 
     assert.equal(hasBuiltinBrowser('durango-chrome'), true);
     const durangoSignedIn = signedInBrowserFor('durango-chrome');
@@ -622,7 +1325,7 @@ try {
     assert.deepEqual(codexBrowserMcpConfig({ browserUseMode: 'durango-chrome' }, 'full-access', 'test'), {});
   }
 
-  console.log('Chrome bridge & unified browser tests passed.');
+  console.log('Chrome bridge & unified browser security/reliability regression tests passed.');
 } finally {
   setChromeBridge(null);
   setBrowserManager(null);

@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
   USER_OWNER,
@@ -31,12 +32,23 @@ export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 // Deterministic extension ID derived from the RSA-2048 public key in
 // code/extensions/chrome/manifest.json.
 export const DURANGO_CHROME_EXTENSION_ID = 'eniemklcapmpgpcfhakjkaphfnbhamol';
+export const MAX_HOST_TO_EXTENSION_BYTES = 1024 * 1024;
 
 const UNIX_SOCKET_MAX_PATH_BYTES = 100;
 const RPC_DEFAULT_TIMEOUT_MS = 15_000;
+const AUTH_HANDSHAKE_TIMEOUT_MS = 5_000;
+const RECONNECT_GRACE_MS = 10 * 60_000;
+const MAX_INCOMING_LINE_CHARS = 32 * 1024 * 1024;
 const CDP_DOMAINS = ['Page.enable', 'DOM.enable', 'Accessibility.enable', 'Runtime.enable', 'Network.enable'];
 const CDP_ENABLE_TIMEOUT_MS = 3_000;
 const MAX_IDLE_CLOSED_TAB_IDS = 500;
+
+const WINDOWS_REG_KEYS = [
+  `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+  `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+];
 
 /**
  * Derives Chrome's 32-character extension ID from the base64-encoded DER SPKI
@@ -54,28 +66,118 @@ export const extensionIdFromPublicKey = (base64Key) => {
 };
 
 /**
+ * Verifies that `dirPath` exists as a real (non-symlink) directory owned by the
+ * current user with strict `0700` permissions on POSIX. Throws if ownership or
+ * permissions cannot be verified so we never listen inside a world-writable dir.
+ */
+export const ensureVerifiedOwnerDir = async (
+  dirPath,
+  { platform = process.platform, getuid = process.getuid } = {}
+) => {
+  if (!dirPath) throw new Error('Socket directory path is empty.');
+  if (platform === 'win32') {
+    await fs.mkdir(dirPath, { recursive: true });
+    return dirPath;
+  }
+  await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  let stat = await fs.lstat(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing to use non-directory or symlink socket directory: ${dirPath}`);
+  }
+  const expectedUid = typeof getuid === 'function' ? getuid() : null;
+  if (expectedUid !== null && stat.uid !== expectedUid) {
+    throw new Error(`Refusing to use socket directory not owned by current user: ${dirPath}`);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    await fs.chmod(dirPath, 0o700);
+    stat = await fs.lstat(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Refusing to use non-directory or symlink socket directory: ${dirPath}`);
+    }
+    if (expectedUid !== null && stat.uid !== expectedUid) {
+      throw new Error(`Refusing to use socket directory not owned by current user: ${dirPath}`);
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error(`Could not enforce owner-only 0700 permissions on socket directory: ${dirPath}`);
+    }
+  }
+  return dirPath;
+};
+
+/**
  * Resolves the local IPC socket / named pipe path for the Chrome Native
- * Messaging host. Respects macOS's 104-byte sun_path limit.
+ * Messaging host. Never places a Unix socket directly in world-writable `/tmp`:
+ * always uses a dedicated owner-only subdirectory (verified `0700` on start)
+ * while respecting macOS's 104-byte sun_path limit.
  */
 export const resolveChromeBridgeSocketPath = ({
   userDataDir,
   tmpDir = os.tmpdir(),
   platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
 } = {}) => {
   const seed = String(userDataDir || tmpDir);
   const instanceId = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 16);
   if (platform === 'win32') return `\\\\.\\pipe\\durango-chrome-bridge-${instanceId}`;
   if (userDataDir) {
-    const preferred = path.join(userDataDir, 'durango-chrome-bridge.sock');
+    const preferred = path.join(userDataDir, 'chrome-bridge', 'bridge.sock');
     if (Buffer.byteLength(preferred, 'utf8') <= UNIX_SOCKET_MAX_PATH_BYTES) {
       return preferred;
     }
   }
-  const tmpCandidate = path.join(tmpDir, `dcb-${instanceId}.sock`);
+  const uidTag = uid !== null && uid !== undefined ? String(uid) : 'user';
+  const tmpCandidate = path.join(tmpDir, `durango-chrome-${uidTag}`, `b-${instanceId.slice(0, 12)}.sock`);
   if (Buffer.byteLength(tmpCandidate, 'utf8') <= UNIX_SOCKET_MAX_PATH_BYTES) {
     return tmpCandidate;
   }
-  return path.join('/tmp', `dcb-${instanceId}.sock`);
+  return path.join('/tmp', `dcb-${uidTag}`, `${instanceId.slice(0, 12)}.sock`);
+};
+
+/** Path of the per-install `0600` shared auth token file for the local bridge. */
+export const resolveChromeBridgeTokenPath = ({ userDataDir, socketPath } = {}) => {
+  if (userDataDir) return path.join(userDataDir, 'chrome-bridge', 'auth-token');
+  if (socketPath && !String(socketPath).startsWith('\\\\.\\pipe\\')) {
+    return `${socketPath}.token`;
+  }
+  return '';
+};
+
+/**
+ * Reads or creates the per-install random shared auth token stored in a `0600`
+ * file inside a verified `0700` directory.
+ */
+export const ensureChromeBridgeAuthToken = async (
+  tokenPath,
+  { platform = process.platform, getuid = process.getuid, explicitToken = null } = {}
+) => {
+  if (!tokenPath) {
+    return explicitToken || crypto.randomBytes(32).toString('hex');
+  }
+  const dir = path.dirname(tokenPath);
+  await ensureVerifiedOwnerDir(dir, { platform, getuid });
+  const expectedUid = platform !== 'win32' && typeof getuid === 'function' ? getuid() : null;
+
+  if (!explicitToken) {
+    try {
+      const stat = await fs.lstat(tokenPath);
+      if (!stat.isSymbolicLink() && stat.isFile() && (expectedUid === null || stat.uid === expectedUid)) {
+        if (platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+          await fs.chmod(tokenPath, 0o600);
+        }
+        const existing = (await fs.readFile(tokenPath, 'utf8')).trim();
+        if (/^[0-9a-f]{32,}$/i.test(existing)) return existing;
+      } else {
+        await fs.unlink(tokenPath).catch(() => {});
+      }
+    } catch {}
+  }
+
+  const token = explicitToken || crypto.randomBytes(32).toString('hex');
+  const temp = `${tokenPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(temp, `${token}\n`, { mode: 0o600 });
+  if (platform !== 'win32') await fs.chmod(temp, 0o600);
+  await fs.rename(temp, tokenPath);
+  return token;
 };
 
 /** Returns the directory containing the unpacked Durango Chrome Extension. */
@@ -94,6 +196,30 @@ export const chromeExtensionDirectory = ({
 };
 
 /**
+ * On Linux AppImage launches, `process.resourcesPath` lives inside a transient
+ * `/tmp/.mount_*` FUSE mount that vanishes when the app exits. Copy the
+ * unpacked extension into a stable `userData/chrome-extension` folder so Chrome
+ * does not lose its loaded unpacked extension on restart.
+ */
+export const resolveStableChromeExtensionDir = async ({
+  sourceDir,
+  userDataDir = '',
+  platform = process.platform,
+  env = process.env,
+} = {}) => {
+  const isTransientAppImage =
+    platform === 'linux' &&
+    Boolean((typeof env?.APPIMAGE === 'string' && env.APPIMAGE.trim()) || /\/\.mount_/.test(String(sourceDir || '')));
+  if (!isTransientAppImage || !userDataDir || !sourceDir || !fsSync.existsSync(sourceDir)) {
+    return sourceDir;
+  }
+  const stableDir = path.join(userDataDir, 'chrome-extension');
+  await fs.mkdir(stableDir, { recursive: true });
+  await fs.cp(sourceDir, stableDir, { recursive: true, force: true });
+  return stableDir;
+};
+
+/**
  * NativeMessagingHosts directories for Chrome and Chromium-based browsers.
  * The primary Chrome directory is always included; sibling browsers (Canary,
  * Brave, Arc, Edge, Chromium) are included when their parent profile dir exists.
@@ -101,6 +227,7 @@ export const chromeExtensionDirectory = ({
 export const chromeNativeMessagingManifestDirs = ({
   homeDir = os.homedir(),
   platform = process.platform,
+  env = process.env,
   includeExistingOnly = false,
 } = {}) => {
   if (platform === 'darwin') {
@@ -121,7 +248,10 @@ export const chromeNativeMessagingManifestDirs = ({
     return [...new Set(dirs)];
   }
   if (platform === 'linux') {
-    const configDir = path.join(homeDir, '.config');
+    const configDir =
+      typeof env?.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()
+        ? env.XDG_CONFIG_HOME.trim()
+        : path.join(homeDir, '.config');
     const primary = path.join(configDir, 'google-chrome', 'NativeMessagingHosts');
     const extras = [
       path.join(configDir, 'google-chrome-beta', 'NativeMessagingHosts'),
@@ -172,17 +302,30 @@ export const buildNativeHostManifest = ({ launcherPath, extraExtensionIds = [] }
   };
 };
 
+const parseWindowsRegDefaultValue = (stdout) => {
+  const lines = String(stdout ?? '').split(/\r?\n/);
+  for (const line of lines) {
+    const match = /^\s*\(Default\)\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/i.exec(line);
+    if (match) return match[1].trim();
+  }
+  return '';
+};
+
 /**
- * Installs the Native Messaging host shim, executable launcher, and manifest(s)
- * so Chrome can connect to Durango Code's local socket.
+ * Installs the Native Messaging host shim, executable launcher, per-install
+ * auth token file, and manifest(s) so Chrome can connect to Durango Code's
+ * authenticated local socket.
  */
 export const installChromeNativeHost = async ({
   userDataDir,
   socketPath = resolveChromeBridgeSocketPath({ userDataDir }),
+  tokenPath = null,
+  authToken = null,
   shimSource,
   execPath = process.execPath,
   homeDir = os.homedir(),
   platform = process.platform,
+  env = process.env,
   extraExtensionIds = [],
   manifestDirs = null,
   runRegAdd = null,
@@ -191,8 +334,21 @@ export const installChromeNativeHost = async ({
   if (!shimSource) throw new Error('installChromeNativeHost requires shimSource.');
 
   await fs.mkdir(userDataDir, { recursive: true });
+  const resolvedTokenPath = tokenPath || resolveChromeBridgeTokenPath({ userDataDir, socketPath });
+  const resolvedAuthToken = await ensureChromeBridgeAuthToken(resolvedTokenPath, {
+    platform,
+    explicitToken: authToken,
+  });
+
   const shimPath = path.join(userDataDir, 'chrome-native-host.cjs');
   await writeIfChanged(shimPath, shimSource, platform === 'win32' ? null : 0o755);
+
+  // On Linux AppImage launches, `process.execPath` points inside a transient
+  // `/tmp/.mount_*` directory that vanishes on exit; point Chrome at $APPIMAGE.
+  const effectiveExecPath =
+    platform === 'linux' && typeof env?.APPIMAGE === 'string' && env.APPIMAGE.trim()
+      ? env.APPIMAGE.trim()
+      : execPath;
 
   const launcherPath = path.join(
     userDataDir,
@@ -200,8 +356,8 @@ export const installChromeNativeHost = async ({
   );
   const launcherContent =
     platform === 'win32'
-      ? `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${execPath}" "${shimPath}" --socket "${socketPath}" %*\r\n`
-      : `#!/bin/sh\n# Written by Durango Code: Native Messaging host launcher for Chrome.\nELECTRON_RUN_AS_NODE=1 exec ${posixQuote(execPath)} ${posixQuote(shimPath)} --socket ${posixQuote(socketPath)} "$@"\n`;
+      ? `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${effectiveExecPath}" "${shimPath}" --socket "${socketPath}" --token-file "${resolvedTokenPath}" %*\r\n`
+      : `#!/bin/sh\n# Written by Durango Code: Native Messaging host launcher for Chrome.\nELECTRON_RUN_AS_NODE=1 exec ${posixQuote(effectiveExecPath)} ${posixQuote(shimPath)} --socket ${posixQuote(socketPath)} --token-file ${posixQuote(resolvedTokenPath)} "$@"\n`;
   await writeIfChanged(launcherPath, launcherContent, platform === 'win32' ? null : 0o755);
 
   const manifest = buildNativeHostManifest({ launcherPath, extraExtensionIds });
@@ -212,28 +368,46 @@ export const installChromeNativeHost = async ({
     const manifestPath = path.join(userDataDir, `${NATIVE_HOST_NAME}.json`);
     await writeIfChanged(manifestPath, manifestJson);
     installedPaths.push(manifestPath);
-    const regKeys = [
-      `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
-      `HKCU\\Software\\Chromium\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
-      `HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
-      `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
-    ];
     const execReg =
       runRegAdd ??
       ((key, valuePath) =>
         spawnSync('reg', ['add', key, '/ve', '/t', 'REG_SZ', '/d', valuePath, '/f'], {
           windowsHide: true,
-          stdio: 'ignore',
+          encoding: 'utf8',
         }));
-    for (const key of regKeys) {
+    const regErrors = [];
+    for (const key of WINDOWS_REG_KEYS) {
       try {
-        execReg(key, manifestPath);
-      } catch {}
+        const res = execReg(key, manifestPath);
+        if (res && typeof res === 'object') {
+          if (res.error) {
+            regErrors.push(`${key}: ${res.error.message || String(res.error)}`);
+          } else if (typeof res.status === 'number' && res.status !== 0) {
+            const detail = String(res.stderr || res.stdout || '').trim();
+            regErrors.push(`${key}: reg exited with code ${res.status}${detail ? ` (${detail})` : ''}`);
+          }
+        }
+      } catch (error) {
+        regErrors.push(`${key}: ${error?.message || String(error)}`);
+      }
+    }
+    if (regErrors.length > 0) {
+      return {
+        ok: false,
+        error: `Failed to register Native Messaging host in Windows Registry: ${regErrors.join('; ')}`,
+        shimPath,
+        launcherPath,
+        socketPath,
+        tokenPath: resolvedTokenPath,
+        authToken: resolvedAuthToken,
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+        manifestPaths: installedPaths,
+      };
     }
   } else {
     const targetDirs = Array.isArray(manifestDirs)
       ? manifestDirs
-      : chromeNativeMessagingManifestDirs({ homeDir, platform });
+      : chromeNativeMessagingManifestDirs({ homeDir, platform, env });
     for (const dir of targetDirs) {
       const targetFile = path.join(dir, `${NATIVE_HOST_NAME}.json`);
       await writeIfChanged(targetFile, manifestJson);
@@ -246,9 +420,26 @@ export const installChromeNativeHost = async ({
     shimPath,
     launcherPath,
     socketPath,
+    tokenPath: resolvedTokenPath,
+    authToken: resolvedAuthToken,
     extensionId: DURANGO_CHROME_EXTENSION_ID,
     manifestPaths: installedPaths,
   };
+};
+
+const isValidInstalledManifestFile = (file) => {
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+    return Boolean(
+      parsed?.name === NATIVE_HOST_NAME &&
+        typeof parsed.path === 'string' &&
+        fsSync.existsSync(parsed.path) &&
+        Array.isArray(parsed.allowed_origins) &&
+        parsed.allowed_origins.includes(`chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`)
+    );
+  } catch {
+    return false;
+  }
 };
 
 /** Inspects whether the Native Messaging host is installed and Chrome is connected. */
@@ -256,34 +447,42 @@ export const getChromeExtensionStatus = ({
   userDataDir = '',
   homeDir = os.homedir(),
   platform = process.platform,
+  env = process.env,
   bridge = null,
   extensionDir = '',
   manifestDirs = null,
+  runRegQuery = null,
 } = {}) => {
-  const candidateFiles = [];
+  const installedManifestPaths = [];
   if (platform === 'win32') {
-    if (userDataDir) candidateFiles.push(path.join(userDataDir, `${NATIVE_HOST_NAME}.json`));
+    const execRegQuery =
+      runRegQuery ??
+      ((key) =>
+        spawnSync('reg', ['query', key, '/ve'], {
+          windowsHide: true,
+          encoding: 'utf8',
+        }));
+    const seen = new Set();
+    for (const key of WINDOWS_REG_KEYS) {
+      try {
+        const res = execRegQuery(key);
+        if (!res || res.error || (typeof res.status === 'number' && res.status !== 0)) continue;
+        const manifestFile =
+          typeof res.value === 'string' ? res.value.trim() : parseWindowsRegDefaultValue(res.stdout);
+        if (manifestFile && !seen.has(manifestFile) && isValidInstalledManifestFile(manifestFile)) {
+          seen.add(manifestFile);
+          installedManifestPaths.push(manifestFile);
+        }
+      } catch {}
+    }
   } else {
     const dirs = Array.isArray(manifestDirs)
       ? manifestDirs
-      : chromeNativeMessagingManifestDirs({ homeDir, platform, includeExistingOnly: true });
-    for (const dir of dirs) candidateFiles.push(path.join(dir, `${NATIVE_HOST_NAME}.json`));
-  }
-
-  const installedManifestPaths = [];
-  for (const file of candidateFiles) {
-    try {
-      const parsed = JSON.parse(fsSync.readFileSync(file, 'utf8'));
-      if (
-        parsed?.name === NATIVE_HOST_NAME &&
-        typeof parsed.path === 'string' &&
-        fsSync.existsSync(parsed.path) &&
-        Array.isArray(parsed.allowed_origins) &&
-        parsed.allowed_origins.includes(`chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`)
-      ) {
-        installedManifestPaths.push(file);
-      }
-    } catch {}
+      : chromeNativeMessagingManifestDirs({ homeDir, platform, env, includeExistingOnly: true });
+    for (const dir of dirs) {
+      const file = path.join(dir, `${NATIVE_HOST_NAME}.json`);
+      if (isValidInstalledManifestFile(file)) installedManifestPaths.push(file);
+    }
   }
 
   const nativeHostInstalled = installedManifestPaths.length > 0;
@@ -316,14 +515,26 @@ export const getChromeExtensionStatus = ({
 
 // ---- Main-process Chrome Bridge server & tab registry ----------------------
 
+const constantTimeEqual = (a, b) => {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8');
+  const bufB = Buffer.from(String(b ?? ''), 'utf8');
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
 export const createChromeBridge = ({
   socketPath,
+  authToken = crypto.randomBytes(32).toString('hex'),
   emit = () => {},
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
   rpcTimeoutMs = RPC_DEFAULT_TIMEOUT_MS,
+  reconnectGraceMs = RECONNECT_GRACE_MS,
 } = {}) => {
+  const expectedAuthToken = String(authToken || '').trim() || crypto.randomBytes(32).toString('hex');
+
   let server = null;
   let activeSocket = null;
+  let activeProfileId = null;
   let nextRpcId = 1;
   let nextTabNumber = 1;
   let parents = new Map();
@@ -334,12 +545,42 @@ export const createChromeBridge = ({
   const chromeToDurangoId = new Map(); // numeric chromeTabId -> "c1"
   const lastTabByOwner = new Map(); // ownerKey -> "c1"
   const idleClosedTabIds = new Set();
+  // Preserves agent tab ownership and IDs across brief extension disconnects,
+  // keyed by `${profileId}:${chromeTabId}` so profiles can never collide.
+  const disconnectedTabRegistry = new Map();
 
   const rememberIdleClosedTab = (id) => {
     idleClosedTabIds.delete(id);
     idleClosedTabIds.add(id);
     while (idleClosedTabIds.size > MAX_IDLE_CLOSED_TAB_IDS) {
       idleClosedTabIds.delete(idleClosedTabIds.values().next().value);
+    }
+  };
+
+  const registryKey = (profileId, chromeTabId) => `${profileId || 'default'}:${chromeTabId}`;
+
+  const pruneDisconnectedRegistry = (now = Date.now()) => {
+    for (const [key, entry] of disconnectedTabRegistry.entries()) {
+      if (entry.expiresAt <= now) disconnectedTabRegistry.delete(key);
+    }
+  };
+
+  const snapshotTabsForReconnect = (profileId) => {
+    if (!profileId) return;
+    const expiresAt = Date.now() + reconnectGraceMs;
+    for (const tab of tabs.values()) {
+      disconnectedTabRegistry.set(registryKey(profileId, tab.chromeTabId), {
+        id: tab.id,
+        ownerKey: tab.ownerKey,
+        threadId: tab.threadId,
+        agentId: tab.agentId,
+        projectPath: tab.projectPath,
+        openedBy: tab.openedBy,
+        controller: tab.controller,
+        fullAccess: tab.fullAccess,
+        lastUsedAt: tab.lastUsedAt,
+        expiresAt,
+      });
     }
   };
 
@@ -366,6 +607,7 @@ export const createChromeBridge = ({
     const all = [...tabs.values()];
     return {
       connected: isConnected(),
+      profileId: activeProfileId,
       tabCount: all.length,
       agentTabCount: all.filter((tab) => tab.openedBy === 'agent').length,
       sharedTabCount: all.filter((tab) => tab.openedBy === 'user' && tab.sharedByUser).length,
@@ -399,6 +641,12 @@ export const createChromeBridge = ({
       );
     }
     const id = nextRpcId++;
+    const payload = JSON.stringify({ id, method, params });
+    if (Buffer.byteLength(payload, 'utf8') > MAX_HOST_TO_EXTENSION_BYTES) {
+      return Promise.reject(
+        new Error(`Chrome extension RPC "${method}" exceeds Chrome's 1 MiB native messaging limit.`)
+      );
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpc.delete(id);
@@ -406,7 +654,7 @@ export const createChromeBridge = ({
       }, timeoutMs);
       pendingRpc.set(id, { resolve, reject, timer });
       try {
-        activeSocket.write(`${JSON.stringify({ id, method, params })}\n`);
+        activeSocket.write(`${payload}\n`);
       } catch (error) {
         clearTimeout(timer);
         pendingRpc.delete(id);
@@ -428,6 +676,22 @@ export const createChromeBridge = ({
         for (const domain of CDP_DOMAINS) {
           await rpc('cdp_send', { tabId: tab.chromeTabId, method: domain, params: {} }, CDP_ENABLE_TIMEOUT_MS).catch(() => {});
         }
+        // Enable OOPIF auto-attach cleanly on attach (skipping only if a JS dialog is open).
+        if (!tab.dialog && !tab.autoAttachEnabled) {
+          await rpc(
+            'cdp_send',
+            {
+              tabId: tab.chromeTabId,
+              method: 'Target.setAutoAttach',
+              params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+            },
+            CDP_ENABLE_TIMEOUT_MS
+          )
+            .then(() => {
+              tab.autoAttachEnabled = true;
+            })
+            .catch(() => {});
+        }
       })();
       attachPromise.catch(() => {
         attachPromise = null;
@@ -448,6 +712,7 @@ export const createChromeBridge = ({
 
     const detach = () => {
       attachPromise = null;
+      tab.autoAttachEnabled = false;
       if (isConnected()) {
         void rpc('cdp_detach', { tabId: tab.chromeTabId }, 3_000).catch(() => {});
       }
@@ -455,6 +720,7 @@ export const createChromeBridge = ({
 
     const markDetached = () => {
       attachPromise = null;
+      tab.autoAttachEnabled = false;
     };
 
     return { attach, send, sendToSession, detach, markDetached };
@@ -490,12 +756,44 @@ export const createChromeBridge = ({
     }
     tab.pendingPress = null;
     tab.dialog = null;
+    tab.secretTaintedNodes?.clear();
+    tab.secretTaintedByEval = false;
     for (const [owner, id] of lastTabByOwner) {
       if (id === tab.id) lastTabByOwner.delete(owner);
     }
     for (const waiter of tab.navWaiters) waiter.resolve({ status: 'failed', errorDescription: 'Tab closed', errorCode: -3 });
     tab.navWaiters.clear();
     scheduleState();
+  };
+
+  const inheritedAgentOverrides = (raw) => {
+    if (!raw?.agentOwned) return null;
+    if (typeof raw.openerTabId === 'number') {
+      const openerId = chromeToDurangoId.get(raw.openerTabId);
+      const opener = openerId ? tabs.get(openerId) : null;
+      if (opener && opener.openedBy === 'agent') {
+        return {
+          openedBy: 'agent',
+          ownerKey: opener.ownerKey,
+          threadId: opener.threadId,
+          agentId: opener.agentId,
+          projectPath: opener.projectPath,
+          fullAccess: opener.fullAccess,
+          controller: raw.controller === 'user' ? 'user' : 'agent',
+        };
+      }
+    }
+    if (typeof raw.ownerKey === 'string' && raw.ownerKey) {
+      return {
+        openedBy: 'agent',
+        ownerKey: raw.ownerKey,
+        threadId: typeof raw.threadId === 'string' ? raw.threadId : null,
+        agentId: typeof raw.agentId === 'string' ? raw.agentId : null,
+        projectPath: typeof raw.projectPath === 'string' ? raw.projectPath : null,
+        controller: raw.controller === 'user' ? 'user' : 'agent',
+      };
+    }
+    return null;
   };
 
   const ensureTabWrapper = (raw, overrides = {}) => {
@@ -506,32 +804,92 @@ export const createChromeBridge = ({
       if (typeof raw.title === 'string') tab.title = raw.title;
       if (typeof raw.loading === 'boolean') tab.loading = raw.loading;
       if (typeof raw.windowId === 'number') tab.windowId = raw.windowId;
-      if (typeof raw.sharedByUser === 'boolean' && tab.openedBy === 'user') {
+
+      // Apply authoritative ownership overrides (fixes onCreated racing ahead
+      // of open_tab returning its authoritative agent ownership).
+      const hasOwnershipOverrides =
+        overrides.openedBy !== undefined ||
+        overrides.ownerKey !== undefined ||
+        overrides.threadId !== undefined ||
+        overrides.agentId !== undefined ||
+        overrides.projectPath !== undefined ||
+        overrides.fullAccess !== undefined ||
+        overrides.controller !== undefined;
+
+      const effectiveOverrides = hasOwnershipOverrides
+        ? overrides
+        : tab.openedBy === 'user' && tab.ownerKey === USER_OWNER && raw.agentOwned
+          ? inheritedAgentOverrides(raw) || {}
+          : {};
+
+      if (effectiveOverrides.openedBy !== undefined) tab.openedBy = effectiveOverrides.openedBy;
+      if (effectiveOverrides.ownerKey !== undefined) tab.ownerKey = effectiveOverrides.ownerKey;
+      if (effectiveOverrides.threadId !== undefined) tab.threadId = effectiveOverrides.threadId;
+      if (effectiveOverrides.agentId !== undefined) tab.agentId = effectiveOverrides.agentId;
+      if (effectiveOverrides.projectPath !== undefined) tab.projectPath = effectiveOverrides.projectPath;
+      if (effectiveOverrides.fullAccess !== undefined) tab.fullAccess = effectiveOverrides.fullAccess;
+
+      if (tab.openedBy === 'agent') {
+        tab.sharedByUser = false;
+        if (raw.controller === 'user') {
+          tab.controller = 'user';
+        } else if (effectiveOverrides.controller === 'user' || effectiveOverrides.controller === 'agent') {
+          tab.controller = effectiveOverrides.controller;
+        } else if (raw.controller === 'agent') {
+          tab.controller = 'agent';
+        }
+        scheduleIdleClose(tab);
+      } else if (typeof raw.sharedByUser === 'boolean') {
         tab.sharedByUser = raw.sharedByUser;
         if (!raw.sharedByUser) tab.controller = 'user';
         else if (raw.controller === 'agent' || raw.controller === 'user') tab.controller = raw.controller;
-      } else if (raw.controller === 'user' || raw.controller === 'agent') {
-        if (tab.openedBy === 'agent') tab.controller = raw.controller;
       }
+
+      scheduleState();
       return tab;
     }
 
-    const id = `c${nextTabNumber++}`;
-    const openedBy = overrides.openedBy ?? (raw.agentOwned ? 'agent' : 'user');
+    const inherited =
+      overrides.ownerKey === undefined && overrides.openedBy === undefined ? inheritedAgentOverrides(raw) : null;
+    const merged = inherited ? { ...inherited, ...overrides } : overrides;
+
+    let id =
+      typeof merged.id === 'string' && /^c\d+$/.test(merged.id) && !tabs.has(merged.id)
+        ? merged.id
+        : `c${nextTabNumber++}`;
+    const numMatch = /^c(\d+)$/.exec(id);
+    if (numMatch) {
+      nextTabNumber = Math.max(nextTabNumber, Number(numMatch[1]) + 1);
+    }
+
+    const openedBy = merged.openedBy ?? (raw.agentOwned ? 'agent' : 'user');
     const sharedByUser = openedBy === 'user' ? Boolean(raw.sharedByUser) : false;
+    const controller =
+      openedBy === 'agent'
+        ? raw.controller === 'user'
+          ? 'user'
+          : (merged.controller ?? (raw.controller === 'agent' ? 'agent' : 'agent'))
+        : sharedByUser
+          ? raw.controller === 'user'
+            ? 'user'
+            : (merged.controller ?? 'agent')
+          : 'user';
+
     const tab = {
       id,
       backend: 'chrome',
       chromeTabId: raw.tabId,
       windowId: raw.windowId ?? null,
-      ownerKey: overrides.ownerKey ?? USER_OWNER,
-      threadId: overrides.threadId ?? null,
-      agentId: overrides.agentId ?? null,
-      projectPath: overrides.projectPath ?? null,
+      ownerKey: merged.ownerKey ?? USER_OWNER,
+      threadId: merged.threadId ?? null,
+      agentId: merged.agentId ?? null,
+      projectPath: merged.projectPath ?? null,
       openedBy,
-      controller: overrides.controller ?? (openedBy === 'agent' ? 'agent' : sharedByUser ? 'agent' : 'user'),
+      controller,
       sharedByUser,
-      fullAccess: overrides.fullAccess ?? true,
+      // Never default Chrome tabs (especially user-shared tabs) to fullAccess;
+      // derive URL/file policy from the active caller's accessMode/projectPath.
+      fullAccess: merged.fullAccess ?? false,
       url: raw.url || 'about:blank',
       title: raw.title || '',
       loading: Boolean(raw.loading),
@@ -546,8 +904,11 @@ export const createChromeBridge = ({
       },
       refs: createRefState(),
       telemetry: createTabTelemetry(),
+      autoAttachEnabled: false,
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
+      secretTaintedNodes: new Map(),
+      secretTaintedByEval: false,
       dialog: null,
       pendingPress: null,
       crashed: false,
@@ -557,7 +918,7 @@ export const createChromeBridge = ({
       pendingDownload: null,
       lastDownload: null,
       lastAgentActionAt: 0,
-      lastUsedAt: Date.now(),
+      lastUsedAt: merged.lastUsedAt ?? Date.now(),
       createdAt: Date.now(),
       idleCloseTimer: null,
       navWaiters: new Set(),
@@ -583,12 +944,46 @@ export const createChromeBridge = ({
     return tab;
   };
 
-  const syncTabs = (rawTabs) => {
+  const syncTabs = (rawTabs, { profileId = activeProfileId } = {}) => {
+    const now = Date.now();
+    pruneDisconnectedRegistry(now);
     const seenChromeIds = new Set();
     for (const raw of Array.isArray(rawTabs) ? rawTabs : []) {
       if (typeof raw?.tabId !== 'number') continue;
       seenChromeIds.add(raw.tabId);
-      ensureTabWrapper(raw);
+      const savedKey = registryKey(profileId, raw.tabId);
+      const saved = disconnectedTabRegistry.get(savedKey);
+      let overrides = {};
+      if (saved && saved.expiresAt > now) {
+        disconnectedTabRegistry.delete(savedKey);
+        const restoredController =
+          saved.openedBy === 'agent'
+            ? raw.controller === 'user'
+              ? 'user'
+              : raw.controller === 'agent'
+                ? 'agent'
+                : saved.controller
+            : raw.sharedByUser
+              ? raw.controller === 'user'
+                ? 'user'
+                : 'agent'
+              : 'user';
+        overrides = {
+          id: saved.id,
+          ownerKey: saved.ownerKey,
+          threadId: saved.threadId,
+          agentId: saved.agentId,
+          projectPath: saved.projectPath,
+          openedBy: saved.openedBy,
+          controller: restoredController,
+          fullAccess: saved.fullAccess,
+          lastUsedAt: saved.lastUsedAt,
+        };
+      }
+      const tab = ensureTabWrapper(raw, overrides);
+      if (tab.openedBy === 'agent' && tab.ownerKey && tab.ownerKey !== USER_OWNER) {
+        lastTabByOwner.set(tab.ownerKey, tab.id);
+      }
     }
     for (const tab of [...tabs.values()]) {
       if (!seenChromeIds.has(tab.chromeTabId)) {
@@ -641,9 +1036,12 @@ export const createChromeBridge = ({
     }
   };
 
-  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs } = {}) => {
+  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, caller = null } = {}) => {
     const url = normalizeBrowserUrl(rawUrl);
-    const verdict = checkBrowserUrl(url, { projectPath: tab.projectPath, topLevel: true, fullAccess: tab.fullAccess });
+    const fullAccess =
+      caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);
+    const projectPath = caller?.projectPath ?? tab.projectPath ?? null;
+    const verdict = checkBrowserUrl(url, { projectPath, topLevel: true, fullAccess });
     if (!verdict.ok) throw new Error(verdict.reason);
     const timeout = navigationTimeout(timeoutMs);
     await tab.cdp.attach().catch(() => {});
@@ -712,8 +1110,12 @@ export const createChromeBridge = ({
 
   // ---- Incoming event handling ---------------------------------------------
 
-  const handleMessage = (message) => {
+  const handleMessage = (message, sourceSocket = activeSocket) => {
     if (!message || typeof message !== 'object') return;
+    // Ignore messages from non-active sockets unless it's a hello handshake
+    // (which is handled inside attachSocket before promotion).
+    if (sourceSocket && activeSocket && sourceSocket !== activeSocket) return;
+
     // RPC reply
     if (message.id !== undefined && pendingRpc.has(message.id)) {
       const entry = pendingRpc.get(message.id);
@@ -732,7 +1134,15 @@ export const createChromeBridge = ({
     if (!event) return;
 
     if (event === 'hello') {
-      syncTabs(message.tabs);
+      const profileId =
+        typeof message.profileId === 'string' && message.profileId.trim()
+          ? message.profileId.trim()
+          : activeProfileId || 'default';
+      activeProfileId = profileId;
+      syncTabs(message.tabs, { profileId });
+      try {
+        activeSocket?.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId })}\n`);
+      } catch {}
       return;
     }
 
@@ -773,6 +1183,11 @@ export const createChromeBridge = ({
       if (tab && tab.openedBy === 'user') {
         tab.sharedByUser = message.sharedByUser === true;
         tab.controller = tab.sharedByUser ? (message.controller === 'user' ? 'user' : 'agent') : 'user';
+        if (!tab.sharedByUser) {
+          for (const [owner, tabId] of lastTabByOwner) {
+            if (tabId === tab.id) lastTabByOwner.delete(owner);
+          }
+        }
         scheduleState();
       }
       return;
@@ -783,8 +1198,15 @@ export const createChromeBridge = ({
       const tab = id ? tabs.get(id) : null;
       if (tab) {
         tab.cdp.markDetached();
+        tab.autoAttachEnabled = false;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
+        tab.dialog = null;
+        invalidateRefs(tab.refs, 'detached');
+        if (message.reason === 'canceled_by_user') {
+          tab.controller = 'user';
+        }
+        scheduleState();
       }
       return;
     }
@@ -799,6 +1221,8 @@ export const createChromeBridge = ({
         if (tab.pendingPress) tab.pendingPress.cancel = true;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
+        tab.secretTaintedNodes?.clear();
+        tab.secretTaintedByEval = false;
         invalidateRefs(tab.refs, 'navigation');
         scheduleState();
       } else if (method === 'Page.navigatedWithinDocument' && !sessionId) {
@@ -835,6 +1259,7 @@ export const createChromeBridge = ({
             targetId: params.targetInfo.targetId,
             type: params.targetInfo.type,
             url: params.targetInfo.url || '',
+            parentSessionId: sessionId || null,
           });
         }
       } else if (method === 'Target.detachedFromTarget') {
@@ -848,34 +1273,151 @@ export const createChromeBridge = ({
 
   // ---- Socket attachment & server lifecycle --------------------------------
 
-  const attachSocket = (socket) => {
-    if (activeSocket && activeSocket !== socket) {
+  const promoteAuthenticatedSocket = (socket, helloMessage) => {
+    const incomingProfileId =
+      typeof helloMessage.profileId === 'string' && helloMessage.profileId.trim()
+        ? helloMessage.profileId.trim()
+        : 'default';
+
+    // Do not allow a second Chrome profile to silently hijack an active
+    // connection from another profile.
+    if (activeSocket && !activeSocket.destroyed && activeSocket !== socket) {
+      if (activeProfileId && incomingProfileId !== activeProfileId) {
+        try {
+          socket.write(
+            `${JSON.stringify({
+              event: 'hello_ack',
+              ok: false,
+              error: 'Another Chrome profile is already connected to Durango Code.',
+            })}\n`
+          );
+        } catch {}
+        try {
+          socket.end();
+          socket.destroy();
+        } catch {}
+        return false;
+      }
+      // Same profile reconnecting (e.g. MV3 service worker restart): preserve
+      // ownership state across the handoff before closing the stale socket.
       const previous = activeSocket;
+      snapshotTabsForReconnect(activeProfileId);
       activeSocket = null;
       rejectAllPending('Replaced by a newer Chrome extension connection.');
       try {
         previous.destroy();
       } catch {}
     }
+
     activeSocket = socket;
+    activeProfileId = incomingProfileId;
+    syncTabs(helloMessage.tabs, { profileId: incomingProfileId });
+    try {
+      socket.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId: incomingProfileId })}\n`);
+    } catch {}
+    scheduleState();
+    return true;
+  };
+
+  const attachSocket = (socket) => {
+    let authenticated = false;
+    let promoted = false;
+    const decoder = new StringDecoder('utf8');
     let buffer = '';
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
+
+    const authTimer = setTimeout(() => {
+      if (!authenticated && !socket.destroyed) {
+        try {
+          socket.write(`${JSON.stringify({ event: 'auth_error', error: 'Authentication timeout' })}\n`);
+        } catch {}
+        socket.destroy();
+      }
+    }, AUTH_HANDSHAKE_TIMEOUT_MS);
+    authTimer.unref?.();
+
+    const failUnauthorized = (error = 'Unauthorized') => {
+      clearTimeout(authTimer);
+      try {
+        socket.write(`${JSON.stringify({ event: 'auth_error', error })}\n`);
+      } catch {}
+      try {
+        socket.destroy();
+      } catch {}
+    };
+
+    const dispatchParsed = (parsed) => {
+      if (!parsed || typeof parsed !== 'object') return;
+      if (!authenticated) {
+        if (parsed.event === 'auth' && constantTimeEqual(parsed.token, expectedAuthToken)) {
+          authenticated = true;
+          clearTimeout(authTimer);
+          return;
+        }
+        failUnauthorized('Missing or invalid bridge auth token.');
+        return;
+      }
+      if (!promoted) {
+        if (parsed.event === 'hello') {
+          promoted = promoteAuthenticatedSocket(socket, parsed);
+          return;
+        }
+        // Authenticated client sent a non-hello frame before hello (e.g. legacy
+        // test or ping): promote with default profile only if no other profile
+        // is already connected.
+        if (activeSocket && !activeSocket.destroyed && activeSocket !== socket) {
+          failUnauthorized('Another Chrome profile is already connected to Durango Code.');
+          return;
+        }
+        activeSocket = socket;
+        activeProfileId = activeProfileId || 'default';
+        promoted = true;
+        scheduleState();
+      }
+      handleMessage(parsed, socket);
+    };
+
+    const processLines = () => {
       let idx = buffer.indexOf('\n');
       while (idx !== -1) {
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         if (line) {
+          let parsed;
           try {
-            handleMessage(JSON.parse(line));
-          } catch {}
+            parsed = JSON.parse(line);
+          } catch {
+            idx = buffer.indexOf('\n');
+            continue;
+          }
+          dispatchParsed(parsed);
+          if (socket.destroyed) return;
         }
         idx = buffer.indexOf('\n');
       }
+      if (buffer.length > MAX_INCOMING_LINE_CHARS) {
+        socket.destroy();
+      }
+    };
+
+    socket.on('data', (chunk) => {
+      buffer += decoder.write(chunk);
+      processLines();
     });
+
+    socket.on('end', () => {
+      const tail = decoder.end();
+      if (tail) {
+        buffer += tail;
+        processLines();
+      }
+    });
+
     const onEnd = () => {
+      clearTimeout(authTimer);
       if (activeSocket === socket) {
+        snapshotTabsForReconnect(activeProfileId);
         activeSocket = null;
+        activeProfileId = null;
         rejectAllPending('The Durango Chrome Extension disconnected.');
         for (const tab of [...tabs.values()]) {
           removeTabRecord(tab);
@@ -885,13 +1427,12 @@ export const createChromeBridge = ({
     };
     socket.on('close', onEnd);
     socket.on('error', onEnd);
-    scheduleState();
   };
 
   const start = async () => {
     if (server || !socketPath) return;
     if (process.platform !== 'win32') {
-      await fs.mkdir(path.dirname(socketPath), { recursive: true }).catch(() => {});
+      await ensureVerifiedOwnerDir(path.dirname(socketPath));
       await fs.unlink(socketPath).catch(() => {});
     }
     const nextServer = net.createServer(attachSocket);
@@ -921,6 +1462,8 @@ export const createChromeBridge = ({
     }
     tabs.clear();
     chromeToDurangoId.clear();
+    disconnectedTabRegistry.clear();
+    activeProfileId = null;
     if (activeSocket) {
       try {
         activeSocket.destroy();
@@ -946,7 +1489,10 @@ export const createChromeBridge = ({
 
   const touch = (tab, caller) => {
     tab.lastUsedAt = Date.now();
-    if (tab.ownerKey === ownerKeyFor(caller)) lastTabByOwner.set(tab.ownerKey, tab.id);
+    const key = ownerKeyFor(caller);
+    if (key && (tab.ownerKey === key || (tab.openedBy === 'user' && tab.sharedByUser))) {
+      lastTabByOwner.set(key, tab.id);
+    }
   };
 
   const refreshTabs = async () => {
@@ -1009,7 +1555,7 @@ export const createChromeBridge = ({
     };
     const job = async () => {
       checkAccess();
-      if (mutating && tab.openedBy !== 'user') {
+      if (mutating) {
         tab.fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
       }
       if (tab.dialog && !allowDialog) {
@@ -1062,7 +1608,14 @@ export const createChromeBridge = ({
     });
     if (!verdict.ok) throw new Error(verdict.reason);
 
-    const res = await rpc('open_tab', { url: 'about:blank', active: false });
+    const res = await rpc('open_tab', {
+      url: 'about:blank',
+      active: false,
+      ownerKey,
+      threadId: caller.threadId,
+      agentId: caller.agentId ?? null,
+      projectPath: caller.projectPath ?? null,
+    });
     const rawTab = res?.tab;
     if (!rawTab || typeof rawTab.tabId !== 'number') {
       throw new Error('Chrome extension failed to create a new tab.');
@@ -1081,7 +1634,12 @@ export const createChromeBridge = ({
       return { tab, text: `Opened Chrome tab ${tab.id} (blank, in your signed-in Chrome "Durango" group).` };
     }
     try {
-      const navigation = await runOnTab(tab, caller, () => loadUrl(tab, targetUrl, { waitUntil, timeoutMs }), { mutating: true });
+      const navigation = await runOnTab(
+        tab,
+        caller,
+        () => loadUrl(tab, targetUrl, { waitUntil, timeoutMs, caller }),
+        { mutating: true }
+      );
       return { tab, text: `Opened Chrome tab ${tab.id}. ${navigation.text}`, ok: navigation.ok };
     } catch (error) {
       return { tab, text: `Opened Chrome tab ${tab.id}, but: ${error?.message ?? error}`, ok: false };
@@ -1090,14 +1648,19 @@ export const createChromeBridge = ({
 
   const closeTab = async (tab) => {
     if (!tab) return;
-    if (tab.openedBy === 'user' && !tab.sharedByUser) {
-      throw new Error(`Refusing to close user Chrome tab ${tab.id}.`);
+    if (tab.openedBy !== 'agent') {
+      throw new Error(
+        `Refusing to close user Chrome tab ${tab.id}. Only agent-opened tabs can be closed with browser_close; ask the user to click Revoke in the Durango Chrome extension popup instead.`
+      );
+    }
+    if (!isConnected()) {
+      throw new Error('The Durango Chrome Extension is not connected.');
     }
     const chromeTabId = tab.chromeTabId;
-    removeTabRecord(tab);
-    if (isConnected()) {
-      await rpc('close_tab', { tabId: chromeTabId }, 5_000).catch(() => {});
-    }
+    // Await extension confirmation before removing the local wrapper so errors
+    // from chrome.tabs.remove propagate cleanly.
+    await rpc('close_tab', { tabId: chromeTabId }, 5_000);
+    if (tabs.has(tab.id)) removeTabRecord(tab);
   };
 
   const closeThreadTabs = ({ threadId, finished = false } = {}) => {
@@ -1124,7 +1687,11 @@ export const createChromeBridge = ({
 
   return {
     socketPath,
+    authToken: expectedAuthToken,
     tabs,
+    get parents() {
+      return parents;
+    },
     start,
     close,
     attachSocket,

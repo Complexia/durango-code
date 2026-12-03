@@ -81,9 +81,12 @@ import { createBrowserManager } from './main/browser/manager.js';
 import {
   chromeExtensionDirectory,
   createChromeBridge,
+  ensureChromeBridgeAuthToken,
   getChromeExtensionStatus,
   installChromeNativeHost,
   resolveChromeBridgeSocketPath,
+  resolveChromeBridgeTokenPath,
+  resolveStableChromeExtensionDir,
 } from './main/browser/chrome-bridge.js';
 import chromeNativeHostSource from './chrome-native-host.cjs?raw';
 import { browserScreenshotsDirectory } from './main/browser/security.js';
@@ -1336,31 +1339,51 @@ ipcMain.handle('browser:setVisible', (_event, visible) => getBrowserManagerInsta
 
 // -------------------- Durango Chrome Extension Bridge --------------------
 let chromeBridge = null;
-const getChromeExtensionDir = () =>
+let chromeBridgeInitPromise = null;
+const getRawChromeExtensionDir = () =>
   chromeExtensionDirectory({
     isPackaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     appPath: app.getAppPath(),
   });
+const getStableChromeExtensionDir = async () =>
+  resolveStableChromeExtensionDir({
+    sourceDir: getRawChromeExtensionDir(),
+    userDataDir: app.getPath('userData'),
+  });
 const ensureChromeBridge = async () => {
-  if (!chromeBridge) {
-    const socketPath = resolveChromeBridgeSocketPath({ userDataDir: app.getPath('userData') });
-    chromeBridge = createChromeBridge({
-      socketPath,
-      emit: (channel, payload) => sendToAllWindows(channel, payload),
+  if (!chromeBridgeInitPromise) {
+    chromeBridgeInitPromise = (async () => {
+      const userDataDir = app.getPath('userData');
+      const socketPath = resolveChromeBridgeSocketPath({ userDataDir });
+      const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath });
+      const authToken = await ensureChromeBridgeAuthToken(tokenPath);
+      chromeBridge = createChromeBridge({
+        socketPath,
+        authToken,
+        emit: (channel, payload) => sendToAllWindows(channel, payload),
+      });
+      setChromeBridge(chromeBridge);
+      await chromeBridge.start().catch((error) => {
+        console.error('Failed to start Chrome extension bridge:', error);
+      });
+      return chromeBridge;
+    })();
+    chromeBridgeInitPromise.catch(() => {
+      chromeBridgeInitPromise = null;
     });
-    setChromeBridge(chromeBridge);
   }
-  await chromeBridge.start().catch((error) => {
+  const bridge = await chromeBridgeInitPromise;
+  await bridge.start().catch((error) => {
     console.error('Failed to start Chrome extension bridge:', error);
   });
-  return chromeBridge;
+  return bridge;
 };
-const currentChromeStatus = () =>
+const currentChromeStatus = async () =>
   getChromeExtensionStatus({
     userDataDir: app.getPath('userData'),
     bridge: chromeBridge,
-    extensionDir: getChromeExtensionDir(),
+    extensionDir: await getStableChromeExtensionDir(),
   });
 
 ipcMain.handle('browser:chromeStatus', async () => {
@@ -1369,22 +1392,29 @@ ipcMain.handle('browser:chromeStatus', async () => {
 });
 ipcMain.handle('browser:installChromeHost', async () => {
   try {
+    const userDataDir = app.getPath('userData');
     const bridge = await ensureChromeBridge();
-    await installChromeNativeHost({
-      userDataDir: app.getPath('userData'),
+    const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath: bridge.socketPath });
+    const installed = await installChromeNativeHost({
+      userDataDir,
       socketPath: bridge.socketPath,
+      tokenPath,
+      authToken: bridge.authToken,
       shimSource: chromeNativeHostSource,
       execPath: process.execPath,
     });
-    const status = currentChromeStatus();
+    const status = await currentChromeStatus();
     sendToAllWindows('browser:chromeState', bridge.status());
+    if (!installed.ok) {
+      return { ok: false, error: installed.error ?? 'Could not install the Native Messaging host.', status };
+    }
     return { ok: true, status };
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   }
 });
 ipcMain.handle('browser:openChromeExtensionFolder', async () => {
-  const dir = getChromeExtensionDir();
+  const dir = await getStableChromeExtensionDir();
   if (!existsSync(dir)) {
     return { ok: false, error: `Extension folder not found at ${dir}` };
   }

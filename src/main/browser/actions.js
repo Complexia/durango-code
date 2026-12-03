@@ -2,10 +2,16 @@
 // and Signed-in Chrome tabs via CDP). Every action throws an Error whose
 // message is safe to hand to the model; browser-tools.js turns it into a tool
 // error.
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { beginRefGeneration, resolveRef } from './policy.js';
 import { buildSnapshot } from './snapshot.js';
+
+const isInsidePath = (child, parent) => {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+};
 
 export const EVALUATE_MAX_CHARS = 32 * 1024;
 export const NAVIGATION_DEFAULT_TIMEOUT_MS = 15_000;
@@ -255,85 +261,166 @@ const maskedNodeIds = async (tab, sessionId = null) => {
 export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
   const { cdp } = tab;
   const { nodes } = await cdp.send('Accessibility.getFullAXTree', {});
-  const frames = new Map();
   const extraFrames = [];
-  const oopifOwnerNodes = new Map(); // sessionId -> iframe backendNodeId in main frame
+  const oopifOwnerNodes = new Map(); // sessionId -> { backendNodeId, parentSessionId }
   const usedOopifSessions = new Set();
 
-  const findOopifSession = (frame) => {
+  // Best-effort OOPIF auto-attach on the main target when no JS dialog blocks.
+  if (!tab.autoAttachEnabled && !tab.dialog) {
+    await cdp
+      .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, 2_000)
+      .then(() => {
+        tab.autoAttachEnabled = true;
+      })
+      .catch(() => {});
+  }
+
+  const findOopifSession = (frame, parentSessionId = null) => {
     if (!tab.oopifSessions || tab.oopifSessions.size === 0) return null;
+    let fallback = null;
     for (const [sessionId, info] of tab.oopifSessions.entries()) {
       if (usedOopifSessions.has(sessionId)) continue;
-      if (info.targetId === frame.id || (frame.url && info.url && info.url === frame.url)) {
+      const matchesFrame =
+        info.targetId === frame.id || (frame.url && info.url && info.url === frame.url);
+      if (!matchesFrame) continue;
+      if ((info.parentSessionId ?? null) === (parentSessionId ?? null)) {
         return { sessionId, info };
       }
+      if (!fallback) fallback = { sessionId, info };
     }
-    return null;
+    return fallback;
   };
 
-  try {
-    const { frameTree } = await cdp.send('Page.getFrameTree', {});
-    const childFrames = flattenFrames(frameTree).slice(0, 20);
-    const oopifCandidates = [];
-    for (const frame of childFrames) {
-      let owner = null;
-      try {
-        owner = await cdp.send('DOM.getFrameOwner', { frameId: frame.id });
-      } catch {}
-      try {
-        const { nodes: frameNodes } = await cdp.send('Accessibility.getFullAXTree', { frameId: frame.id });
-        if (typeof owner?.backendNodeId === 'number' && frameNodes?.length) {
-          frames.set(owner.backendNodeId, frameNodes);
-          continue;
-        }
-      } catch {
-        // Cross-process (OOPIF) frames have their own target session.
-        oopifCandidates.push({ frame, owner });
-      }
+  const hasVisibleOwnerBox = async (ownerBackendNodeId, parentSessionId) => {
+    try {
+      const { quads } = await sendCdp(
+        tab,
+        'DOM.getContentQuads',
+        { backendNodeId: ownerBackendNodeId },
+        1_500,
+        parentSessionId
+      );
+      return Boolean(boundsOfQuads(quads));
+    } catch {
+      return false;
     }
-    if (oopifCandidates.length > 0) {
-      // Best-effort OOPIF attachment so cross-origin iframes (OAuth, Stripe,
-      // previews) show up in the accessibility outline with working refs.
-      if (!tab.autoAttachEnabled) {
-        await cdp
-          .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, 2_000)
-          .then(() => {
-            tab.autoAttachEnabled = true;
-          })
-          .catch(() => {});
-      }
-      for (const { frame, owner } of oopifCandidates) {
-        const oopif = findOopifSession(frame);
-        if (!oopif) continue;
-        usedOopifSessions.add(oopif.sessionId);
+  };
+
+  const collectChildFrames = async (parentSessionId = null, depth = 0) => {
+    const framesMap = new Map();
+    if (depth > 4) return framesMap;
+    try {
+      const { frameTree } = await sendCdp(tab, 'Page.getFrameTree', {}, 2_000, parentSessionId);
+      const childFrames = flattenFrames(frameTree).slice(0, 20);
+      const oopifCandidates = [];
+      for (const frame of childFrames) {
+        let owner = null;
         try {
-          await sendCdp(tab, 'Accessibility.enable', {}, 2_000, oopif.sessionId).catch(() => {});
-          await sendCdp(tab, 'DOM.enable', {}, 2_000, oopif.sessionId).catch(() => {});
-          const { nodes: oopifNodes } = await sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, oopif.sessionId);
-          const oopifMasked = await maskedNodeIds(tab, oopif.sessionId);
-          if (oopifNodes?.length) {
-            if (typeof owner?.backendNodeId === 'number') {
-              oopifOwnerNodes.set(oopif.sessionId, owner.backendNodeId);
-              frames.set(owner.backendNodeId, {
-                nodes: oopifNodes,
-                sessionId: oopif.sessionId,
-                maskedNodeIds: oopifMasked,
-              });
-            } else {
-              extraFrames.push({
-                url: oopif.info.url || frame.url || '',
-                nodes: oopifNodes,
-                sessionId: oopif.sessionId,
-                maskedNodeIds: oopifMasked,
-              });
-            }
-          }
+          owner = await sendCdp(tab, 'DOM.getFrameOwner', { frameId: frame.id }, 2_000, parentSessionId);
         } catch {}
+        try {
+          const { nodes: frameNodes } = await sendCdp(
+            tab,
+            'Accessibility.getFullAXTree',
+            { frameId: frame.id },
+            2_000,
+            parentSessionId
+          );
+          if (typeof owner?.backendNodeId === 'number' && frameNodes?.length) {
+            framesMap.set(owner.backendNodeId, frameNodes);
+            continue;
+          }
+        } catch {
+          // Cross-process (OOPIF) frames have their own target session.
+          oopifCandidates.push({ frame, owner });
+        }
       }
-    }
-  } catch {}
+      if (oopifCandidates.length > 0 && !tab.dialog) {
+        if (!parentSessionId && !tab.autoAttachEnabled) {
+          await cdp
+            .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, 2_000)
+            .then(() => {
+              tab.autoAttachEnabled = true;
+            })
+            .catch(() => {});
+        } else if (parentSessionId) {
+          await sendCdp(
+            tab,
+            'Target.setAutoAttach',
+            { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+            2_000,
+            parentSessionId
+          ).catch(() => {});
+        }
+        for (const { frame, owner } of oopifCandidates) {
+          const oopif = findOopifSession(frame, parentSessionId);
+          if (!oopif) continue;
+          usedOopifSessions.add(oopif.sessionId);
+          try {
+            await sendCdp(tab, 'Accessibility.enable', {}, 2_000, oopif.sessionId).catch(() => {});
+            await sendCdp(tab, 'DOM.enable', {}, 2_000, oopif.sessionId).catch(() => {});
+            await sendCdp(tab, 'Page.enable', {}, 2_000, oopif.sessionId).catch(() => {});
+            if (!tab.dialog) {
+              await sendCdp(
+                tab,
+                'Target.setAutoAttach',
+                { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+                2_000,
+                oopif.sessionId
+              ).catch(() => {});
+            }
+            const { nodes: oopifNodes } = await sendCdp(
+              tab,
+              'Accessibility.getFullAXTree',
+              {},
+              3_000,
+              oopif.sessionId
+            );
+            const oopifMasked = await maskedNodeIds(tab, oopif.sessionId);
+            if (oopifNodes?.length) {
+              const hasOwnerNode = typeof owner?.backendNodeId === 'number';
+              const ownerBoxOk =
+                hasOwnerNode && (await hasVisibleOwnerBox(owner.backendNodeId, parentSessionId));
+              if (hasOwnerNode) {
+                if (ownerBoxOk) {
+                  oopifOwnerNodes.set(oopif.sessionId, {
+                    backendNodeId: owner.backendNodeId,
+                    parentSessionId,
+                  });
+                }
+                const nestedFrames = await collectChildFrames(oopif.sessionId, depth + 1);
+                framesMap.set(owner.backendNodeId, {
+                  nodes: oopifNodes,
+                  sessionId: oopif.sessionId,
+                  maskedNodeIds: oopifMasked,
+                  allowRefs: ownerBoxOk,
+                  frames: nestedFrames,
+                });
+              } else {
+                // Owner iframe box cannot be resolved: render accessibility text
+                // without clickable refs so clicks never land at a bogus (0, 0) offset.
+                const nestedFrames = await collectChildFrames(oopif.sessionId, depth + 1);
+                extraFrames.push({
+                  url: oopif.info.url || frame.url || '',
+                  nodes: oopifNodes,
+                  sessionId: null,
+                  allowRefs: false,
+                  maskedNodeIds: oopifMasked,
+                  frames: nestedFrames,
+                });
+              }
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return framesMap;
+  };
+
+  const frames = await collectChildFrames(null, 0);
 
   // Include any attached OOPIF iframe targets that weren't matched via Page.getFrameTree.
+  // Because their owning iframe box could not be resolved, omit clickable refs.
   if (tab.oopifSessions && tab.oopifSessions.size > 0) {
     for (const [sessionId, info] of tab.oopifSessions.entries()) {
       if (usedOopifSessions.has(sessionId)) continue;
@@ -347,7 +434,8 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
           extraFrames.push({
             url: info.url || '',
             nodes: oopifNodes,
-            sessionId,
+            sessionId: null,
+            allowRefs: false,
             maskedNodeIds: oopifMasked,
           });
         }
@@ -458,17 +546,49 @@ const boundsOfQuads = (quads) => {
   return null;
 };
 
-const oopifOffsetFor = async (tab, sessionId) => {
+// Accumulates viewport offset for an OOPIF session by walking its ancestor
+// iframe chain. Returns `null` if any owning iframe box cannot be resolved so
+// callers never fall back to a bogus (0, 0) coordinate.
+const oopifOffsetFor = async (tab, sessionId, { scrollIntoView = true } = {}) => {
   if (!sessionId) return { x: 0, y: 0 };
-  const ownerBackendNodeId = tab.oopifOwnerNodes?.get(sessionId);
-  if (typeof ownerBackendNodeId !== 'number') return { x: 0, y: 0 };
-  try {
-    await tab.cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: ownerBackendNodeId }).catch(() => {});
-    const { quads } = await tab.cdp.send('DOM.getContentQuads', { backendNodeId: ownerBackendNodeId });
-    const box = boundsOfQuads(quads);
-    if (box) return { x: box.x, y: box.y };
-  } catch {}
-  return { x: 0, y: 0 };
+  let totalX = 0;
+  let totalY = 0;
+  let current = sessionId;
+  const visited = new Set();
+  while (current) {
+    if (visited.has(current)) return null;
+    visited.add(current);
+    const ownerEntry = tab.oopifOwnerNodes?.get(current);
+    const ownerBackendNodeId =
+      typeof ownerEntry === 'number'
+        ? ownerEntry
+        : typeof ownerEntry?.backendNodeId === 'number'
+          ? ownerEntry.backendNodeId
+          : null;
+    const parentSessionId =
+      ownerEntry && typeof ownerEntry === 'object' ? (ownerEntry.parentSessionId ?? null) : null;
+    if (ownerBackendNodeId === null) return null;
+    try {
+      if (scrollIntoView) {
+        await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: ownerBackendNodeId }, undefined, parentSessionId).catch(() => {});
+      }
+      const { quads } = await sendCdp(
+        tab,
+        'DOM.getContentQuads',
+        { backendNodeId: ownerBackendNodeId },
+        1_500,
+        parentSessionId
+      );
+      const box = boundsOfQuads(quads);
+      if (!box) return null;
+      totalX += box.x;
+      totalY += box.y;
+    } catch {
+      return null;
+    }
+    current = parentSessionId;
+  }
+  return { x: totalX, y: totalY };
 };
 
 // Scrolls the element into view and returns its viewport center point.
@@ -485,7 +605,10 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => 
   }
   const box = boundsOfQuads(quads);
   if (!box) throw new Error(`Element ${ref} has no visible box to click.`);
-  const offset = await oopifOffsetFor(tab, sessionId);
+  const offset = await oopifOffsetFor(tab, sessionId, { scrollIntoView: true });
+  if (!offset) {
+    throw new Error(`Could not resolve viewport bounds of cross-origin iframe containing ${ref}. Take a new browser_snapshot.`);
+  }
   const x = Math.round(box.cx + offset.x);
   const y = Math.round(box.cy + offset.y);
 
@@ -652,6 +775,33 @@ export const hoverAction = async (tab, args) => {
   return `Hovered over ${what} at (${target.x}, ${target.y}) in tab ${tab.id}.`;
 };
 
+const resolveViewportSize = async (tab) => {
+  if (tab.viewport?.width > 0 && tab.viewport?.height > 0) {
+    return { width: tab.viewport.width, height: tab.viewport.height };
+  }
+  try {
+    const metrics = await tab.cdp.send('Page.getLayoutMetrics', {}, 1_500);
+    const vp = metrics?.cssLayoutViewport || metrics?.layoutViewport;
+    if (vp?.clientWidth > 0 && vp?.clientHeight > 0) {
+      return { width: vp.clientWidth, height: vp.clientHeight };
+    }
+  } catch {}
+  try {
+    const { result } = await tab.cdp.send(
+      'Runtime.evaluate',
+      { expression: '({ width: window.innerWidth, height: window.innerHeight })', returnByValue: true },
+      1_500
+    );
+    if (result?.value?.width > 0 && result?.value?.height > 0) {
+      return { width: result.value.width, height: result.value.height };
+    }
+  } catch {}
+  if (tab.bounds?.width > 0 && tab.bounds?.height > 0) {
+    return { width: tab.bounds.width, height: tab.bounds.height };
+  }
+  return { width: 1280, height: 800 };
+};
+
 export const scrollAction = async (tab, args) => {
   if (args.into_view === true) {
     if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
@@ -669,10 +819,9 @@ export const scrollAction = async (tab, args) => {
     y = point.y;
   }
   if (x === null || y === null) {
-    const width = tab.viewport?.width ?? 1280;
-    const height = tab.viewport?.height ?? 800;
-    x = x ?? Math.round(width / 2);
-    y = y ?? Math.round(height / 2);
+    const vp = await resolveViewportSize(tab);
+    x = x ?? Math.round(vp.width / 2);
+    y = y ?? Math.round(vp.height / 2);
   }
 
   let deltaX = 0;
@@ -705,7 +854,7 @@ export const scrollAction = async (tab, args) => {
   return `Scrolled ${where}(dx=${deltaX}, dy=${deltaY}) in tab ${tab.id}.`;
 };
 
-export const uploadAction = async (tab, args) => {
+export const uploadAction = async (tab, args, caller = null) => {
   if (!args.ref) throw new Error('browser_upload needs a `ref` of a file input from browser_snapshot.');
   const rawFiles = Array.isArray(args.files)
     ? args.files
@@ -713,15 +862,53 @@ export const uploadAction = async (tab, args) => {
       ? [args.files]
       : [];
   if (rawFiles.length === 0) throw new Error('browser_upload needs `files` (one or more local file paths).');
+
+  const baseDir = caller?.projectPath || tab.projectPath || null;
+  const isFullAccess =
+    caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);
+
+  let canonicalProject = null;
+  if (!isFullAccess) {
+    if (!baseDir) {
+      throw new Error('Uploading files outside full-access mode requires a project directory.');
+    }
+    try {
+      canonicalProject = await fs.realpath(baseDir);
+    } catch {
+      throw new Error(`Project directory does not exist or cannot be resolved: ${baseDir}`);
+    }
+  }
+
   const resolvedPaths = [];
   for (const file of rawFiles) {
-    const filePath = path.resolve(String(file));
-    try {
-      await fs.access(filePath);
-    } catch {
-      throw new Error(`File does not exist or cannot be read: ${filePath}`);
+    const raw = String(file ?? '').trim();
+    if (!raw) throw new Error('browser_upload file path cannot be empty.');
+    let candidate;
+    if (path.isAbsolute(raw)) {
+      candidate = raw;
+    } else {
+      if (!baseDir) {
+        throw new Error(`Relative upload path "${raw}" requires a project directory; pass an absolute path.`);
+      }
+      candidate = path.resolve(baseDir, raw);
     }
-    resolvedPaths.push(filePath);
+    try {
+      await fs.access(candidate);
+    } catch {
+      throw new Error(`File does not exist or cannot be read: ${candidate}`);
+    }
+    let realPath;
+    try {
+      realPath = await fs.realpath(candidate);
+    } catch {
+      throw new Error(`File does not exist or cannot be resolved: ${candidate}`);
+    }
+    if (!isFullAccess && !isInsidePath(realPath, canonicalProject)) {
+      throw new Error(
+        `Refusing to upload "${raw}" because it resolves outside the project directory (${baseDir}).`
+      );
+    }
+    resolvedPaths.push(realPath);
   }
   const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
   tab.markAgentInput?.();
@@ -903,7 +1090,8 @@ const EDITABLE_CHECK = `function (clear) {
   } else if ('value' in el && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
   }
-  return { ok: true };
+  const isPassword = el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password';
+  return { ok: true, isPassword };
 }`;
 
 export const typeAction = async (tab, args) => {
@@ -946,8 +1134,19 @@ export const typeAction = async (tab, args) => {
     await pressKey(tab, 'Enter');
     await settleAfterAction(tab);
   }
-  // A secret from a ref (request_secret) is never echoed, however short.
-  const typed = args[Symbol.for('durango.secretTyped')]
+  // A secret from a ref (request_secret) is never echoed, however short, and
+  // the target element is marked secret-tainted so screenshots mask or refuse
+  // unredacted pixels (especially for non-password inputs) until navigation.
+  const secretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
+  if (secretTyped) {
+    if (!tab.secretTaintedNodes) tab.secretTaintedNodes = new Map();
+    tab.secretTaintedNodes.set(`${sessionId || ''}:${backendNodeId}`, {
+      backendNodeId,
+      sessionId,
+      isPassword: Boolean(check.isPassword),
+    });
+  }
+  const typed = secretTyped
     ? 'the secret'
     : args.text.length > 60
       ? `${args.text.length} characters`
@@ -1009,6 +1208,9 @@ export const evaluateAction = async (tab, args) => {
   }
   const timeout = clampTimeout(args.timeout_ms, 10_000, NAVIGATION_MAX_TIMEOUT_MS);
   tab.markAgentInput?.();
+  if (args[Symbol.for('durango.secretTyped')]) {
+    tab.secretTaintedByEval = true;
+  }
   const { result, exceptionDetails } = await tab.cdp.send(
     'Runtime.evaluate',
     {
@@ -1123,13 +1325,120 @@ export const resizeAction = async (tab, args) => {
   return `Tab ${tab.id} now renders at ${width}×${height}${preset?.mobile ? ' as a mobile device' : ''}.`;
 };
 
-// ---- Screenshots (with optional [eN] ref annotation overlay) -----------------
+// ---- Screenshots (with optional [eN] ref annotation & secret-taint mask) ---
 
-const ANNOTATE_OVERLAY_ID = '__durango_annotate_overlay__';
+const uniqueOverlayId = (prefix) => `__durango_${prefix}_${crypto.randomBytes(8).toString('hex')}__`;
+
+const CHECK_SECRET_NODE = `function () {
+  const el = this;
+  if (!el || !el.isConnected) return { connected: false, isPassword: true };
+  const isPassword = el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password';
+  const hasValue =
+    ('value' in el && typeof el.value === 'string' && el.value.length > 0) ||
+    (el.isContentEditable && (el.textContent || '').length > 0);
+  return { connected: true, isPassword, hasValue };
+}`;
+
+const injectSecretMaskOverlay = async (tab) => {
+  if (tab.secretTaintedByEval) {
+    throw new Error(
+      'Screenshot refused: a secret (dsr_…) was passed to browser_evaluate on this page and cannot be safely masked before persisting screenshot pixels. Navigate to another page first.'
+    );
+  }
+  if (!tab.secretTaintedNodes || tab.secretTaintedNodes.size === 0) {
+    return { overlayId: null, maskedCount: 0 };
+  }
+
+  const boxes = [];
+  let unmaskedRisk = false;
+  for (const [key, entry] of [...tab.secretTaintedNodes.entries()]) {
+    const { backendNodeId, sessionId } = entry;
+    let isPassword = Boolean(entry.isPassword);
+    try {
+      const { object } = await sendCdp(tab, 'DOM.resolveNode', { backendNodeId }, 1_500, sessionId);
+      if (!object?.objectId) {
+        tab.secretTaintedNodes.delete(key);
+        continue;
+      }
+      const info = await callOn(tab, object.objectId, CHECK_SECRET_NODE, [], sessionId).catch(() => null);
+      if (info && info.connected === false) {
+        tab.secretTaintedNodes.delete(key);
+        continue;
+      }
+      if (info && typeof info.isPassword === 'boolean') {
+        isPassword = info.isPassword;
+      }
+      if (info && info.hasValue === false) continue;
+    } catch {
+      if (isPassword) continue;
+      unmaskedRisk = true;
+      continue;
+    }
+    if (isPassword) continue;
+    // Non-password input containing a typed secret: compute its viewport box
+    // and cover it with an opaque mask before taking any screenshot.
+    try {
+      const { quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, 1_500, sessionId);
+      const box = boundsOfQuads(quads);
+      if (!box) continue;
+      const offset = await oopifOffsetFor(tab, sessionId, { scrollIntoView: false });
+      if (!offset) {
+        unmaskedRisk = true;
+        continue;
+      }
+      boxes.push({
+        x: Math.round(box.x + offset.x),
+        y: Math.round(box.y + offset.y),
+        w: Math.round(box.width),
+        h: Math.round(box.height),
+      });
+    } catch {
+      unmaskedRisk = true;
+    }
+  }
+
+  if (unmaskedRisk) {
+    throw new Error(
+      'Screenshot refused: a secret (dsr_…) was typed into a non-password field on this page and could not be safely masked before persisting pixels. Clear the field or navigate away first.'
+    );
+  }
+  if (boxes.length === 0) return { overlayId: null, maskedCount: 0 };
+
+  const overlayId = uniqueOverlayId('secret_mask');
+  const expr = `(() => {
+    const root = document.createElement('div');
+    root.id = ${JSON.stringify(overlayId)};
+    root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    const boxes = ${JSON.stringify(boxes)};
+    for (const b of boxes) {
+      const mask = document.createElement('div');
+      mask.textContent = '[secret]';
+      mask.style.cssText = 'position:fixed;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#111827;color:#f9fafb;font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;left:' + (b.x - 2) + 'px;top:' + (b.y - 2) + 'px;width:' + Math.max(24, b.w + 4) + 'px;height:' + Math.max(16, b.h + 4) + 'px;border-radius:3px;';
+      root.appendChild(mask);
+    }
+    (document.documentElement || document.body).appendChild(root);
+    return true;
+  })()`;
+  const evalRes = await tab.cdp
+    .send('Runtime.evaluate', { expression: expr, returnByValue: true }, 3_000)
+    .catch(() => null);
+  if (evalRes?.result?.value !== true) {
+    throw new Error(
+      'Screenshot refused: a secret (dsr_…) was typed into a non-password field on this page and could not be safely masked before persisting pixels. Clear the field or navigate away first.'
+    );
+  }
+  return { overlayId, maskedCount: boxes.length };
+};
+
+const removeOverlayById = async (tab, overlayId) => {
+  if (!overlayId) return;
+  const expr = `(() => { const el = document.getElementById(${JSON.stringify(overlayId)}); if (el) el.remove(); })()`;
+  await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 2_000).catch(() => {});
+};
 
 const injectAnnotationOverlay = async (tab) => {
   const entries = [...(tab.refs?.map?.entries() ?? [])].slice(0, ANNOTATE_MAX_REFS);
-  if (entries.length === 0) return false;
+  if (entries.length === 0) return null;
   const boxes = [];
   for (const [ref, backendNodeId] of entries) {
     const sessionId = tab.refs?.sessions?.get(ref) ?? null;
@@ -1137,7 +1446,9 @@ const injectAnnotationOverlay = async (tab) => {
       const { quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, 1_000, sessionId);
       const box = boundsOfQuads(quads);
       if (!box) continue;
-      const offset = await oopifOffsetFor(tab, sessionId);
+      // Read-only purity: never call scrollIntoView while annotating a snapshot.
+      const offset = await oopifOffsetFor(tab, sessionId, { scrollIntoView: false });
+      if (!offset) continue;
       boxes.push({
         ref,
         x: Math.round(box.x + offset.x),
@@ -1147,12 +1458,11 @@ const injectAnnotationOverlay = async (tab) => {
       });
     } catch {}
   }
-  if (boxes.length === 0) return false;
+  if (boxes.length === 0) return null;
+  const overlayId = uniqueOverlayId('annotate');
   const expr = `(() => {
-    const existing = document.getElementById(${JSON.stringify(ANNOTATE_OVERLAY_ID)});
-    if (existing) existing.remove();
     const root = document.createElement('div');
-    root.id = ${JSON.stringify(ANNOTATE_OVERLAY_ID)};
+    root.id = ${JSON.stringify(overlayId)};
     root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
     const boxes = ${JSON.stringify(boxes)};
     for (const b of boxes) {
@@ -1168,13 +1478,10 @@ const injectAnnotationOverlay = async (tab) => {
     (document.documentElement || document.body).appendChild(root);
     return true;
   })()`;
-  await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 3_000).catch(() => {});
-  return true;
-};
-
-const removeAnnotationOverlay = async (tab) => {
-  const expr = `(() => { const el = document.getElementById(${JSON.stringify(ANNOTATE_OVERLAY_ID)}); if (el) el.remove(); })()`;
-  await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 2_000).catch(() => {});
+  const evalRes = await tab.cdp
+    .send('Runtime.evaluate', { expression: expr, returnByValue: true }, 3_000)
+    .catch(() => null);
+  return evalRes?.result?.value === true ? overlayId : null;
 };
 
 // Reads width/height from a JPEG buffer's SOF0/SOF2 marker when available.
@@ -1206,11 +1513,12 @@ const jpegDimensions = (buf) => {
 };
 
 export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
-  let annotated = false;
-  if (annotate) {
-    annotated = await injectAnnotationOverlay(tab);
-  }
+  const { overlayId: secretMaskOverlayId, maskedCount } = await injectSecretMaskOverlay(tab);
+  let annotateOverlayId = null;
   try {
+    if (annotate) {
+      annotateOverlayId = await injectAnnotationOverlay(tab);
+    }
     if (hasWebContents(tab)) {
       const wc = tab.view.webContents;
       // stayHidden: a tab that is not on screen still paints for the capture.
@@ -1238,7 +1546,14 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
         const filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
         await fs.writeFile(filePath, jpeg);
         const size = image.getSize();
-        return { filePath, data: jpeg.toString('base64'), mimeType: 'image/jpeg', width: size.width, height: size.height };
+        return {
+          filePath,
+          data: jpeg.toString('base64'),
+          mimeType: 'image/jpeg',
+          width: size.width,
+          height: size.height,
+          maskedSecret: maskedCount > 0,
+        };
       }
     }
 
@@ -1261,10 +1576,20 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       width: tab.viewport?.width ?? 1280,
       height: tab.viewport?.height ?? 800,
     };
-    return { filePath, data, mimeType: 'image/jpeg', width: dims.width, height: dims.height };
+    return {
+      filePath,
+      data,
+      mimeType: 'image/jpeg',
+      width: dims.width,
+      height: dims.height,
+      maskedSecret: maskedCount > 0,
+    };
   } finally {
-    if (annotated) {
-      await removeAnnotationOverlay(tab);
+    if (annotateOverlayId) {
+      await removeOverlayById(tab, annotateOverlayId);
+    }
+    if (secretMaskOverlayId) {
+      await removeOverlayById(tab, secretMaskOverlayId);
     }
   }
 };

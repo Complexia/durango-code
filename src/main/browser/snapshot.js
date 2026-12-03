@@ -116,7 +116,12 @@ export const buildSnapshot = ({
 }) => {
   let refCount = 0;
 
-  const buildTree = (treeNodes, sessionId = null, frameMasked = maskedNodeIds) => {
+  const buildTree = (
+    treeNodes,
+    sessionId = null,
+    frameMasked = maskedNodeIds,
+    { allowRefs = true, childFramesMap = frames } = {}
+  ) => {
     const byId = new Map();
     for (const node of treeNodes ?? []) byId.set(String(node.nodeId), node);
     const roots = (treeNodes ?? []).filter((node) => !node.parentId || !byId.has(String(node.parentId)));
@@ -132,11 +137,16 @@ export const buildSnapshot = ({
         // A child frame's tree (same-process or OOPIF) comes separately;
         // graft it under its <iframe> unless the main tree already inlined it.
         if ((node.role?.value === 'Iframe' || node.role?.value === 'iframe') && items.length === 0) {
-          const entry = frames.get(node.backendDOMNodeId);
+          const entry = childFramesMap?.get(node.backendDOMNodeId);
           if (Array.isArray(entry)) {
-            items.push(...buildTree(entry, sessionId, frameMasked));
+            items.push(...buildTree(entry, sessionId, frameMasked, { allowRefs, childFramesMap }));
           } else if (entry && Array.isArray(entry.nodes)) {
-            items.push(...buildTree(entry.nodes, entry.sessionId ?? sessionId, entry.maskedNodeIds ?? frameMasked));
+            items.push(
+              ...buildTree(entry.nodes, entry.sessionId ?? sessionId, entry.maskedNodeIds ?? frameMasked, {
+                allowRefs: allowRefs && entry.allowRefs !== false,
+                childFramesMap: entry.frames ?? null,
+              })
+            );
           }
         }
         return mergeText(items);
@@ -156,7 +166,7 @@ export const buildSnapshot = ({
       if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) return childItems();
       // Refs in document order: allocate before visiting the children.
       const ref =
-        typeof node.backendDOMNodeId === 'number' && allocateRef
+        allowRefs && typeof node.backendDOMNodeId === 'number' && allocateRef
           ? sessionId
             ? allocateRef(node.backendDOMNodeId, sessionId)
             : allocateRef(node.backendDOMNodeId)
@@ -208,7 +218,10 @@ export const buildSnapshot = ({
   serialize(buildTree(nodes), 0);
   for (const extra of extraFrames ?? []) {
     if (!extra || !Array.isArray(extra.nodes) || extra.nodes.length === 0) continue;
-    const children = buildTree(extra.nodes, extra.sessionId ?? null, extra.maskedNodeIds ?? new Set());
+    const children = buildTree(extra.nodes, extra.sessionId ?? null, extra.maskedNodeIds ?? new Set(), {
+      allowRefs: extra.allowRefs === true,
+      childFramesMap: extra.frames ?? null,
+    });
     if (children.length === 0) continue;
     serialize(
       [{ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children }],

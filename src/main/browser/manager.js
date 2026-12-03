@@ -267,8 +267,11 @@ export const createBrowserManager = ({
       pendingDownload: null,
       refs: createRefState(),
       telemetry: createTabTelemetry(),
+      autoAttachEnabled: false,
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
+      secretTaintedNodes: new Map(),
+      secretTaintedByEval: false,
       dialog: null,
       // A click's press whose mousedown opened a JavaScript dialog: the
       // release is still owed (settlePendingPress in actions.js).
@@ -330,6 +333,15 @@ export const createBrowserManager = ({
       },
     });
     tab.cdp = createCdp(wc, {
+      hasOpenDialog: () => Boolean(tab.dialog),
+      onAutoAttachChange: (enabled) => {
+        tab.autoAttachEnabled = Boolean(enabled);
+      },
+      onDetach: () => {
+        tab.autoAttachEnabled = false;
+        tab.oopifSessions.clear();
+        tab.oopifOwnerNodes.clear();
+      },
       onDialog: (dialog) => {
         if (!tab.guestDialogs.installed) setDialog(dialog);
       },
@@ -337,18 +349,21 @@ export const createBrowserManager = ({
         abandonPendingPress();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
+        tab.secretTaintedNodes.clear();
+        tab.secretTaintedByEval = false;
         invalidateRefs(tab.refs, 'navigation');
       },
       onConsole: (params) => tab.telemetry.recordConsole(params),
       onNetworkRequest: (params) => tab.telemetry.recordNetworkRequest(params),
       onNetworkResponse: (params) => tab.telemetry.recordNetworkResponse(params),
       onNetworkFailed: (params) => tab.telemetry.recordNetworkFailed(params),
-      onTargetAttached: (params) => {
+      onTargetAttached: (params, parentSessionId = null) => {
         if (params?.sessionId && params?.targetInfo) {
           tab.oopifSessions.set(params.sessionId, {
             targetId: params.targetInfo.targetId,
             type: params.targetInfo.type,
             url: params.targetInfo.url || '',
+            parentSessionId: parentSessionId || null,
           });
         }
       },
@@ -511,9 +526,12 @@ export const createBrowserManager = ({
     }, idleCloseMs);
   };
 
-  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, postBody = null, referrer = null } = {}) => {
+  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, postBody = null, referrer = null, caller = null } = {}) => {
     const url = normalizeBrowserUrl(rawUrl);
-    const verdict = checkBrowserUrl(url, { projectPath: tab.projectPath, topLevel: true, fullAccess: tab.fullAccess });
+    const fullAccess =
+      caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);
+    const projectPath = caller?.projectPath ?? tab.projectPath ?? null;
+    const verdict = checkBrowserUrl(url, { projectPath, topLevel: true, fullAccess });
     if (!verdict.ok) throw new Error(verdict.reason);
     const wc = tab.view.webContents;
     const timeout = navigationTimeout(timeoutMs);

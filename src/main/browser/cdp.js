@@ -28,6 +28,9 @@ export const createCdp = (
     onNetworkFailed,
     onTargetAttached,
     onTargetDetached,
+    onDetach,
+    onAutoAttachChange,
+    hasOpenDialog,
   } = {}
 ) => {
   let attachPromise = null;
@@ -60,14 +63,16 @@ export const createCdp = (
     } else if (method === 'Network.loadingFailed') {
       onNetworkFailed?.(params);
     } else if (method === 'Target.attachedToTarget') {
-      onTargetAttached?.(params);
+      onTargetAttached?.(params, sessionId || null);
     } else if (method === 'Target.detachedFromTarget') {
       onTargetDetached?.(params);
     }
   };
 
-  const handleDetach = () => {
+  const handleDetach = (_event, reason) => {
     attachPromise = null;
+    onAutoAttachChange?.(false);
+    onDetach?.(reason);
   };
 
   const attach = () => {
@@ -97,6 +102,20 @@ export const createCdp = (
       }
       // Enable again on the next command once the page has a renderer.
       if (!complete) queueMicrotask(() => { attachPromise = null; });
+      if (!hasOpenDialog?.()) {
+        try {
+          await withTimeout(
+            dbg.sendCommand('Target.setAutoAttach', {
+              autoAttach: true,
+              waitForDebuggerOnStart: false,
+              flatten: true,
+            }),
+            ATTACH_STEP_TIMEOUT_MS,
+            'Target.setAutoAttach'
+          );
+          onAutoAttachChange?.(true);
+        } catch {}
+      }
       try {
         const tree = await withTimeout(dbg.sendCommand('Page.getFrameTree', {}), ATTACH_STEP_TIMEOUT_MS, 'Page.getFrameTree');
         mainFrameId = tree?.frameTree?.frame?.id ?? null;
@@ -126,6 +145,8 @@ export const createCdp = (
       if (dbg.isAttached()) dbg.detach();
     } catch {}
     attachPromise = null;
+    onAutoAttachChange?.(false);
+    onDetach?.('detached');
   };
 
   return { attach, send, sendToSession, detach, get mainFrameId() { return mainFrameId; } };
