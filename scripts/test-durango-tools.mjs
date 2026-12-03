@@ -34,11 +34,15 @@ import {
 } from '../src/main/durango-tools.js';
 import {
   ORION_BUILTIN_TOOL_NAMES,
+  ORION_COMPUTER_READ_TOOL_NAMES,
+  ORION_COMPUTER_TOOL_NAMES,
   isPreapprovedOrionTool,
   isRequiredThreadReaderBridgeMissing,
   orionAppToolNamesForAccessMode,
+  orionComputerToolNamesForAccessMode,
 } from '../src/main/thread-reader-routing.js';
 import { APP_TOOL_DESCRIPTIONS, APP_TOOL_INPUT_SCHEMAS } from '../src/main/app-tools.js';
+import { COMPUTER_TOOLS, COMPUTER_TOOL_NAMES, computerToolsForAccessMode } from '../src/main/computer-tools.js';
 import { claudeSecretRefHooks, createOrionMcpServer } from '../src/main/claude-driver.js';
 import {
   USER_ACTION_TOOL_DESCRIPTIONS,
@@ -579,6 +583,75 @@ try {
   assert.equal(isPreapprovedOrionTool('app_snapshot', 'workspace-write'), true);
   assert.equal(isPreapprovedOrionTool('app_click', 'workspace-write'), false, 'Workspace write asks before acting in the app');
   assert.equal(isPreapprovedOrionTool('app_type', 'full-access'), true);
+
+  // --- Computer Use tools: pre-approval & Claude/bridge parity --------------------------------
+  assert.deepEqual([...COMPUTER_TOOL_NAMES], [...ORION_COMPUTER_TOOL_NAMES]);
+  assert.deepEqual([...ORION_COMPUTER_READ_TOOL_NAMES], ['computer_state', 'computer_snapshot']);
+  for (const mode of ['read-only', 'workspace-write', 'full-access']) {
+    for (const name of ORION_COMPUTER_READ_TOOL_NAMES) {
+      assert.equal(isPreapprovedOrionTool(name, mode), true, `${name} pre-approved in ${mode}`);
+    }
+  }
+  assert.equal(isPreapprovedOrionTool('computer_repl', 'read-only'), false);
+  assert.equal(isPreapprovedOrionTool('computer_action', 'workspace-write'), false);
+  assert.equal(isPreapprovedOrionTool('computer_repl', 'full-access'), true);
+  assert.equal(isPreapprovedOrionTool('computer_action', 'full-access'), true);
+  // Disabled by default: Claude omits computer_* tools.
+  for (const name of COMPUTER_TOOL_NAMES) {
+    assert.equal(registered.some((entry) => entry.name === name), false, `Claude omits ${name} while Desktop Control is off`);
+  }
+  // Enabled + auto: Claude registers exact tools for access mode.
+  const computerRegistered = [];
+  createOrionMcpServer(
+    {
+      createSdkMcpServer: (config) => config,
+      tool: (name, description, schema, handler, extra) => {
+        computerRegistered.push({ name, description, schema, handler, extra });
+        return { name };
+      },
+    },
+    { z },
+    {
+      threadId: 't-cua',
+      projectPath: testRoot,
+      accessMode: 'full-access',
+      sender: null,
+      desktopControl: { enabled: true, scopeMode: 'all', allowedApps: [], showHud: true, pauseOnTakeover: true, toolLoading: 'auto' },
+    }
+  );
+  for (const def of computerToolsForAccessMode('full-access')) {
+    const entry = computerRegistered.find((candidate) => candidate.name === def.name);
+    assert.ok(entry, `Claude registers ${def.name} when Desktop Control is enabled`);
+    assert.equal(entry.description, def.description);
+    assert.deepEqual(Object.keys(entry.schema).sort(), Object.keys(def.inputSchema.properties).sort());
+  }
+  // Enabled + on-demand: Claude keeps computer_* out of eager orion tools.
+  const computerOnDemandRegistered = [];
+  createOrionMcpServer(
+    {
+      createSdkMcpServer: (config) => config,
+      tool: (name, description, schema, handler, extra) => {
+        computerOnDemandRegistered.push({ name, description, schema, handler, extra });
+        return { name };
+      },
+    },
+    { z },
+    {
+      threadId: 't-cua-od',
+      projectPath: testRoot,
+      accessMode: 'full-access',
+      sender: null,
+      desktopControl: { enabled: true, scopeMode: 'all', allowedApps: [], showHud: true, pauseOnTakeover: true, toolLoading: 'on-demand' },
+    }
+  );
+  for (const name of COMPUTER_TOOL_NAMES) {
+    assert.equal(
+      computerOnDemandRegistered.some((entry) => entry.name === name),
+      false,
+      `Claude omits ${name} from eager orion tools when toolLoading is on-demand`
+    );
+  }
+  assert.deepEqual(orionComputerToolNamesForAccessMode('full-access'), COMPUTER_TOOLS.map((t) => t.name));
 
   // --- project_notes & read_project_file: every thread reads its project's notes & files ---
   assert.ok(registered.some((entry) => entry.name === 'project_notes'), 'Claude registers project_notes');
@@ -1344,6 +1417,85 @@ try {
   assert.match(spawnWritten[0].text, /optional string `effort`/);
   pendingSubagentSpawns.delete(spawnRequests[0].payload.spawnId);
   mcpBridgeSessions.delete('tok3');
+
+  // --- Bridge shim exposes computer_* tools in auto & on-demand modes -------------------------
+  {
+    const cuaSocketPath = path.join(testRoot, 'cua-bridge.sock');
+    const cuaServer = net.createServer(handleMcpBridgeConnection);
+    await new Promise((resolve) => cuaServer.listen(cuaSocketPath, resolve));
+    const spawnShim = (token) => {
+      const proc = spawn(process.execPath, [shimPath, '--socket', cuaSocketPath, '--token', token], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      const pending = new Map();
+      let buf = '';
+      proc.stdout.on('data', (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const msg = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          pending.get(msg.id)?.(msg);
+        }
+      });
+      let seq = 1;
+      const rpc = (method, params) =>
+        new Promise((resolve) => {
+          const id = seq++;
+          pending.set(id, resolve);
+          proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+      return { proc, rpc };
+    };
+
+    mcpBridgeSessions.set('tok-cua-auto', {
+      getSender: () => null,
+      threadId: 't-cua',
+      projectPath: testRoot,
+      providerId: 'codex',
+      accessMode: 'full-access',
+      desktopControl: { enabled: true, scopeMode: 'all', allowedApps: [], showHud: true, pauseOnTakeover: true, toolLoading: 'auto' },
+    });
+    mcpBridgeSessions.set('tok-cua-od', {
+      getSender: () => null,
+      threadId: 't-cua',
+      projectPath: testRoot,
+      providerId: 'codex',
+      accessMode: 'full-access',
+      desktopControl: { enabled: true, scopeMode: 'all', allowedApps: [], showHud: true, pauseOnTakeover: true, toolLoading: 'on-demand' },
+    });
+
+    const autoShim = spawnShim('tok-cua-auto');
+    const odShim = spawnShim('tok-cua-od');
+    try {
+      const autoList = await autoShim.rpc('tools/list', {});
+      const autoNames = autoList.result.tools.map((t) => t.name);
+      for (const def of COMPUTER_TOOLS) {
+        const listed = autoList.result.tools.find((t) => t.name === def.name);
+        assert.ok(listed, `bridge lists ${def.name} in auto mode`);
+        assert.equal(listed.description, def.description);
+        assert.deepEqual(listed.inputSchema, def.inputSchema);
+      }
+      assert.equal(autoNames.includes('computer_repl'), true);
+
+      const odList = await odShim.rpc('tools/list', {});
+      const odNames = odList.result.tools.map((t) => t.name);
+      assert.equal(odNames.includes('load_tools'), true, 'on-demand exposes load_tools');
+      assert.equal(odNames.includes('computer_repl'), false, 'on-demand hides computer_repl until loaded');
+      const loaded = await odShim.rpc('tools/call', { name: 'load_tools', arguments: { tools: ['computer_repl'] } });
+      assert.equal(loaded.result.isError, false);
+      assert.match(loaded.result.content[0].text, /computer_repl/);
+      const odListAfter = await odShim.rpc('tools/list', {});
+      assert.equal(odListAfter.result.tools.some((t) => t.name === 'computer_repl'), true);
+    } finally {
+      autoShim.proc.kill();
+      odShim.proc.kill();
+      cuaServer.close();
+      mcpBridgeSessions.delete('tok-cua-auto');
+      mcpBridgeSessions.delete('tok-cua-od');
+    }
+  }
 
   console.log('durango tools: ok');
 } catch (error) {

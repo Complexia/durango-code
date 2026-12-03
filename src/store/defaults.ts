@@ -38,6 +38,9 @@ import type {
   SidebarTab,
   SidebarV2Settings,
   SidebarV3Settings,
+  DesktopControlScopeMode,
+  DesktopControlSettings,
+  DesktopControlToolLoading,
   SnapShotSettings,
   SplitViewSettings,
   TextGenerationSettings,
@@ -196,6 +199,43 @@ export const mergeSnapShotSettings = (value: unknown): SnapShotSettings => {
         ? { kind: 'accelerator', accelerator: shortcut.accelerator }
         : defaultSnapShotSettings.shortcut,
     sound: input.sound !== false,
+  };
+};
+
+export const defaultDesktopControlSettings: DesktopControlSettings = {
+  enabled: false,
+  scopeMode: 'all',
+  allowedApps: [],
+  showHud: true,
+  pauseOnTakeover: true,
+  toolLoading: 'auto',
+};
+
+/** Persisted Desktop Control settings over the defaults. */
+export const mergeDesktopControlSettings = (value: unknown): DesktopControlSettings => {
+  const input = (value && typeof value === 'object' ? value : {}) as Partial<DesktopControlSettings>;
+  const scopeMode: DesktopControlScopeMode = input.scopeMode === 'allowed-apps' ? 'allowed-apps' : 'all';
+  const toolLoading: DesktopControlToolLoading = input.toolLoading === 'on-demand' ? 'on-demand' : 'auto';
+  const seen = new Set<string>();
+  const allowedApps: string[] = [];
+  if (Array.isArray(input.allowedApps)) {
+    for (const item of input.allowedApps) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      allowedApps.push(trimmed);
+    }
+  }
+  return {
+    enabled: input.enabled === true,
+    scopeMode,
+    allowedApps,
+    showHud: input.showHud !== false,
+    pauseOnTakeover: input.pauseOnTakeover !== false,
+    toolLoading,
   };
 };
 

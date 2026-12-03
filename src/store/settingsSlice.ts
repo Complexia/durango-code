@@ -11,10 +11,12 @@ import {
   defaultRemoteControlSettings,
   defaultSidebarV2Settings,
   defaultSidebarV3Settings,
+  defaultDesktopControlSettings,
   defaultSnapShotSettings,
   defaultSplitViewSettings,
   defaultTextGenerationSettings,
   defaultWorkspaceSyncSettings,
+  mergeDesktopControlSettings,
   mergeSnapShotSettings,
   settleThreadsForSidebarV2,
   syncSavedView,
@@ -29,6 +31,7 @@ export type SettingsSlice = Pick<
   | 'durangoSettings'
   | 'remoteControlSettings'
   | 'snapShotSettings'
+  | 'desktopControlSettings'
   | 'deploymentSettings'
   | 'sidebarTab'
   | 'sidebarV2Settings'
@@ -53,6 +56,7 @@ export type SettingsSlice = Pick<
   | 'setDurangoSettings'
   | 'setRemoteControlSettings'
   | 'setSnapShotSettings'
+  | 'setDesktopControlSettings'
   | 'setDeploymentSettings'
   | 'setAppearanceSettings'
   | 'setSidebarV3Settings'
@@ -67,6 +71,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   durangoSettings: defaultDurangoSettings,
   remoteControlSettings: defaultRemoteControlSettings,
   snapShotSettings: defaultSnapShotSettings,
+  desktopControlSettings: defaultDesktopControlSettings,
   deploymentSettings: defaultDeploymentSettings,
   sidebarTab: 'threads',
   sidebarV2Settings: defaultSidebarV2Settings,
@@ -236,6 +241,11 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   setSnapShotSettings: (updates) =>
     set((state) => ({
       snapShotSettings: mergeSnapShotSettings({ ...state.snapShotSettings, ...updates }),
+    })),
+
+  setDesktopControlSettings: (updates) =>
+    set((state) => ({
+      desktopControlSettings: mergeDesktopControlSettings({ ...state.desktopControlSettings, ...updates }),
     })),
 
   setDeploymentSettings: (updates) =>

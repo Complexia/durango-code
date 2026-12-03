@@ -43,6 +43,7 @@ import {
   findThread,
   isAgentsPanelVisible,
   MAX_THREAD_PANES,
+  mergeDesktopControlSettings,
   mergeSnapShotSettings,
   migrateAppearanceSettings,
   pruneSavedViews,
@@ -632,6 +633,7 @@ const PERSISTED_SOURCE_KEYS = [
   'sidebarTab',
   'sidebarV2Settings',
   'sidebarV3Settings',
+  'desktopControlSettings',
   'snapShotSettings',
   'splitViewSettings',
   'textGenerationSettings',
@@ -674,6 +676,7 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...state.remoteControlSettings,
   },
   snapShotSettings: mergeSnapShotSettings(state.snapShotSettings),
+  desktopControlSettings: mergeDesktopControlSettings(state.desktopControlSettings),
   deploymentSettings: {
     ...defaultDeploymentSettings,
     ...state.deploymentSettings,
@@ -765,6 +768,7 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     ...merged.deploymentSettings,
   };
   merged.snapShotSettings = mergeSnapShotSettings(merged.snapShotSettings);
+  merged.desktopControlSettings = mergeDesktopControlSettings(merged.desktopControlSettings);
   merged.appearanceSettings = migrateAppearanceSettings(
     (persisted as Partial<OrionState> | undefined)?.appearanceSettings
   );

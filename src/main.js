@@ -96,7 +96,11 @@ import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
 import { configureWorkspaceSync, initWorkspaceSync, notifyAccountChanged as notifyWorkspaceSyncAccountChanged, notifyWorkspaceChanged, resumeWorkspaceSync, shutdownWorkspaceSync, suspendWorkspaceSync, workspaceSyncNow } from './main/workspace-sync.js';
-import { disposeSnapShot, registerSnapShotIpc, startSnapShot } from './main/snapshot.js';
+import { disposeSnapShot, registerSnapShotIpc, resolveSnapShotHelper, startSnapShot } from './main/snapshot.js';
+import { createComputerManager, setComputerManager } from './main/computer-tools.js';
+import { createHelperClient } from './main/computer/helper-client.js';
+import { createComputerHud } from './main/computer/hud.js';
+import { normalizeDesktopControlSettings } from './main/computer/policy.js';
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
 import { registerAgentTurnIpc } from './main/ipc/agent-turns.js';
@@ -1745,6 +1749,9 @@ app.whenReady().then(async () => {
       });
 
     void startSnapShot().catch((error) => console.error('Could not start SnapShot', error));
+    void loadDesktopControlSettingsFromDisk().catch((error) =>
+      console.error('Could not restore Desktop Control settings', error)
+    );
 
     void remoteControlReady.then(async () => {
       const startupAuthUrl = process.argv.find((arg) => isDesktopAuthCallbackUrl(arg));
@@ -1971,6 +1978,7 @@ app.on('before-quit', () => {
 
 app.on('will-quit', (event) => {
   disposeSnapShot();
+  computerManager.dispose();
   shutdownWorkspaceSync();
   unsubscribeAntigravityPlanTier?.();
   unsubscribeAntigravityPlanTier = null;
@@ -2006,6 +2014,7 @@ const settleQuitBarrierForUpdate = async () => {
   // Otherwise a pairing/revoke could start after this pre-drain and be skipped
   // when will-quit sees the already-satisfied updater barrier.
   disposeSnapShot();
+  computerManager.dispose();
   shutdownWorkspaceSync();
   unsubscribeAntigravityPlanTier?.();
   unsubscribeAntigravityPlanTier = null;
@@ -2690,10 +2699,24 @@ const readAutomationRequested = async () => {
   return automationRequestedCache;
 };
 
+const readComputerUseStateJson = async () => {
+  try {
+    const parsed = JSON.parse(await fs.readFile(computerUseStateFile(), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+const writeComputerUseStatePatch = async (patch) => {
+  const existing = await readComputerUseStateJson();
+  await writeFileAtomic(computerUseStateFile(), `${JSON.stringify({ ...existing, ...patch }, null, 2)}\n`);
+};
+
 const markAutomationRequested = async () => {
   automationRequestedCache = true;
   try {
-    await writeFileAtomic(computerUseStateFile(), JSON.stringify({ automationRequested: true }));
+    await writeComputerUseStatePatch({ automationRequested: true });
   } catch {
     // best effort; worst case the row falls back to 'Request access'
   }
@@ -2875,6 +2898,69 @@ ipcMain.handle('computerUse:openChromeDebugSetup', async () => {
 // SnapShot (Settings → Computer Use → SnapShot): a capture taken while no
 // window is open opens one; never while the app is quitting.
 registerSnapShotIpc({ createWindow: () => (appShutdownRequested ? null : createWindow()) });
+
+// Desktop Control (Settings → Computer Use → Desktop Control, macOS):
+// Durango-owned native Computer Use runtime (`computer_repl` + background AX +
+// tagged CGEvent fallback + floating Takeover HUD).
+const publishComputerState = (state) => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('computer:state', state);
+  }
+};
+
+const computerManager = createComputerManager({
+  driver: createHelperClient({
+    resolveHelperPath: () => resolveSnapShotHelper(),
+  }),
+  hud: createComputerHud({
+    onTakeover: (reason) => computerManager.triggerTakeover(reason),
+    onResume: () => computerManager.resume(),
+  }),
+  screenshotsDirectory: path.join(getAttachmentDirectoryPath(), 'computer-captures'),
+  onStateChange: () => {
+    publishComputerState(computerManager.getState());
+  },
+});
+setComputerManager(computerManager);
+
+let desktopControlConfiguredByRenderer = false;
+const loadDesktopControlSettingsFromDisk = async () => {
+  const saved = await readComputerUseStateJson();
+  if (desktopControlConfiguredByRenderer || !saved.desktopControl) return;
+  computerManager.configure(normalizeDesktopControlSettings(saved.desktopControl));
+  publishComputerState(computerManager.getState());
+};
+
+ipcMain.handle('computer:getSettings', () => computerManager.getSettings());
+ipcMain.handle('computer:setSettings', async (_event, raw) => {
+  desktopControlConfiguredByRenderer = true;
+  const merged = normalizeDesktopControlSettings({
+    ...computerManager.getSettings(),
+    ...(raw && typeof raw === 'object' ? raw : {}),
+  });
+  computerManager.configure(merged);
+  try {
+    await writeComputerUseStatePatch({ desktopControl: merged });
+  } catch (error) {
+    console.error('Could not save Desktop Control settings', error);
+  }
+  const state = computerManager.getState();
+  publishComputerState(state);
+  return state;
+});
+ipcMain.handle('computer:getStatus', () => computerManager.getState());
+ipcMain.handle('computer:takeOver', () => {
+  computerManager.triggerTakeover('hud');
+  const state = computerManager.getState();
+  publishComputerState(state);
+  return state;
+});
+ipcMain.handle('computer:resume', () => {
+  computerManager.resume();
+  const state = computerManager.getState();
+  publishComputerState(state);
+  return state;
+});
 
 ipcMain.handle('app:relaunch', () => {
   relaunchApp(app);

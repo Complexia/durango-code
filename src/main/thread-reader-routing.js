@@ -61,6 +61,20 @@ export const ORION_APP_TOOL_NAMES = Object.freeze(['app_snapshot', 'app_click', 
 export const orionAppToolNamesForAccessMode = (accessMode) =>
   accessMode === 'full-access' ? ORION_APP_TOOL_NAMES : ORION_APP_READ_TOOL_NAMES;
 
+// Native Desktop Control (computer-tools.js): computer_state and
+// computer_snapshot only read, so every mode approves them; computer_repl and
+// computer_action control other apps on the user's Mac, so only Full access
+// approves them (and the tools themselves enforce Full access + Settings).
+export const ORION_COMPUTER_READ_TOOL_NAMES = Object.freeze(['computer_state', 'computer_snapshot']);
+export const ORION_COMPUTER_TOOL_NAMES = Object.freeze([
+  'computer_repl',
+  'computer_state',
+  'computer_snapshot',
+  'computer_action',
+]);
+export const orionComputerToolNamesForAccessMode = (accessMode) =>
+  accessMode === 'full-access' ? ORION_COMPUTER_TOOL_NAMES : ORION_COMPUTER_READ_TOOL_NAMES;
+
 // The built-in browser's tools (browser-tools.js) are only listed for runs
 // that use it. Like Claude in Chrome under Workspace write they are
 // pre-approved; Read only lists just these read-only tools on existing tabs.
@@ -125,6 +139,7 @@ export const isPreapprovedOrionTool = (name, accessMode) =>
     orionMachineToolNamesForAccessMode(accessMode).includes(name) ||
     orionThemeToolNamesForAccessMode(accessMode).includes(name) ||
     orionAppToolNamesForAccessMode(accessMode).includes(name) ||
+    orionComputerToolNamesForAccessMode(accessMode).includes(name) ||
     ORION_PROJECT_NOTES_TOOL_NAMES.includes(name));
 
 const runPluginHelpCommand = (providerId) =>

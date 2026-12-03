@@ -118,6 +118,8 @@ const resolveHelper = async () => {
   return helperBuild;
 };
 
+export const resolveSnapShotHelper = resolveHelper;
+
 const runHelper = async (args, timeout = 5000) => {
   const helper = helperPath ?? (await resolveHelper());
   if (!helper) throw new Error('The SnapShot helper is unavailable.');

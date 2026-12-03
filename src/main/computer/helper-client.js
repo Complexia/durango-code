@@ -1,0 +1,472 @@
+// Platform-agnostic driver adapter over the bundled `durango-snapshot` v2 helper.
+// Speaks the exact JSON / `--stdin-json` / JSONL protocol with timeouts,
+// takeover-watcher lifecycle management, cursor expectation tagging before
+// synthetic mouse input, and injectable hooks for deterministic unit tests.
+
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+export const HELPER_NAME = 'durango-snapshot';
+export const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
+export const DEFAULT_AX_DEADLINE_MS = 2_500;
+export const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
+export const DEFAULT_MOUSE_THRESHOLD = 28;
+const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+const CURSOR_EXPECT_PAD_MS = 450;
+
+const createUnsupportedError = (platform) => {
+  const error = new Error(
+    `Computer Use requires macOS (current platform: ${platform}). Windows and Linux native drivers are not available yet.`
+  );
+  error.code = 'UNSUPPORTED_PLATFORM';
+  return error;
+};
+
+const defaultResolveHelperPath = async () => {
+  const candidates = [];
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, HELPER_NAME));
+  }
+  try {
+    const electron = await import('electron');
+    const appPath = electron?.app?.getAppPath?.();
+    if (appPath) {
+      candidates.push(path.join(appPath, 'native', 'snapshot-helper', 'build', HELPER_NAME));
+    }
+  } catch {
+    // Plain Node (tests or CLI): resolve relative to cwd.
+  }
+  candidates.push(path.resolve(process.cwd(), 'native', 'snapshot-helper', 'build', HELPER_NAME));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+};
+
+const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS, signal }) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const abortErr = new Error('Helper command aborted.');
+      abortErr.code = 'ABORTED';
+      reject(abortErr);
+      return;
+    }
+
+    const child = spawn(helperPath, args, {
+      stdio: [stdinJson !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let settled = false;
+
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    const killChild = () => {
+      try {
+        if (child.exitCode === null) child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    };
+
+    const onAbort = () => {
+      killChild();
+      const abortErr = new Error('Helper command aborted.');
+      abortErr.code = 'ABORTED';
+      finish(abortErr);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            killChild();
+            const timeoutErr = new Error(`durango-snapshot timed out after ${timeoutMs}ms (${args[0] ?? 'command'}).`);
+            timeoutErr.code = 'HELPER_TIMEOUT';
+            finish(timeoutErr);
+          }, timeoutMs)
+        : null;
+    timer?.unref?.();
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > MAX_OUTPUT_BYTES) {
+        killChild();
+        finish(new Error('durango-snapshot output exceeded maximum buffer size.'));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderrChunks.push(chunk);
+    });
+
+    child.on('error', (error) => {
+      finish(new Error(`Could not start durango-snapshot: ${error?.message ?? error}`));
+    });
+
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      if (code !== 0 && !stdout.trim()) {
+        finish(new Error(stderr || `durango-snapshot exited with code ${code}.`));
+        return;
+      }
+      finish(null, { stdout, stderr, exitCode: code });
+    });
+
+    if (stdinJson !== undefined) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(`${JSON.stringify(stdinJson)}\n`);
+    }
+  });
+
+const defaultSpawnWatcher = ({ helperPath, args }) =>
+  spawn(helperPath, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+const parseHelperJson = (raw, command) => {
+  if (raw && typeof raw === 'object' && !('stdout' in raw)) {
+    return raw;
+  }
+  const text = typeof raw === 'string' ? raw : String(raw?.stdout ?? '');
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const lastLine = lines[lines.length - 1];
+  if (!lastLine) {
+    const stderr = typeof raw === 'object' && raw?.stderr ? `: ${raw.stderr}` : '';
+    throw new Error(`durango-snapshot (${command}) returned no JSON output${stderr}`);
+  }
+  try {
+    return JSON.parse(lastLine);
+  } catch (error) {
+    throw new Error(`durango-snapshot (${command}) returned invalid JSON: ${error?.message ?? error}`);
+  }
+};
+
+const formatBoundsArg = (bounds) => {
+  if (!bounds) return null;
+  if (Array.isArray(bounds) && bounds.length === 4) {
+    return bounds.map((n) => Math.round(Number(n))).join(',');
+  }
+  if (typeof bounds === 'object') {
+    const { x, y, width, height } = bounds;
+    if ([x, y, width, height].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      return [x, y, width, height].map((n) => Math.round(n)).join(',');
+    }
+  }
+  return null;
+};
+
+/**
+ * Creates a native Computer Use helper client backed by `durango-snapshot` v2.
+ * Supports dependency injection (`execHelper`, `spawnWatcher`, `resolveHelperPath`,
+ * `platform`) so all protocol behavior can be tested without macOS or Electron.
+ */
+export const createHelperClient = ({
+  platform = process.platform,
+  resolveHelperPath = defaultResolveHelperPath,
+  execHelper = null,
+  spawnWatcher = null,
+  defaultTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+} = {}) => {
+  let cachedHelperPath = null;
+  let activeWatcher = null;
+
+  const assertSupported = () => {
+    if (platform !== 'darwin') {
+      throw createUnsupportedError(platform);
+    }
+  };
+
+  const getHelperPath = async () => {
+    if (execHelper) return cachedHelperPath ?? HELPER_NAME;
+    if (cachedHelperPath && existsSync(cachedHelperPath)) return cachedHelperPath;
+    const resolved = await resolveHelperPath();
+    if (!resolved) {
+      const error = new Error(
+        'The durango-snapshot helper binary is not available in this build. Rebuild it with `bun run build:snapshot-helper`.'
+      );
+      error.code = 'HELPER_MISSING';
+      throw error;
+    }
+    cachedHelperPath = resolved;
+    return resolved;
+  };
+
+  const runCommand = async (args, { stdinJson, timeoutMs = defaultTimeoutMs, signal, allowNotOk = false } = {}) => {
+    assertSupported();
+    const helperPath = await getHelperPath();
+    const runner = execHelper ?? defaultExecHelper;
+    const raw = await runner({ helperPath, args, stdinJson, timeoutMs, signal });
+    const parsed = parseHelperJson(raw, args[0] ?? 'unknown');
+    if (parsed.ok === false && !allowNotOk) {
+      const error = new Error(parsed.error || `durango-snapshot ${args[0] ?? ''} failed.`);
+      if (parsed.fallbackRecommended) error.fallbackRecommended = true;
+      error.code = 'HELPER_ERROR';
+      throw error;
+    }
+    return parsed;
+  };
+
+  const version = (opts = {}) => runCommand(['version'], opts);
+
+  const displays = (opts = {}) => runCommand(['displays'], opts);
+
+  const windows = ({ limit, app, timeoutMs, signal } = {}) => {
+    const args = ['windows'];
+    if (Number.isInteger(limit) && limit > 0) args.push('--limit', String(limit));
+    if (typeof app === 'string' && app.trim()) args.push('--app', app.trim());
+    return runCommand(args, { timeoutMs, signal });
+  };
+
+  const capture = ({ windowId, displayId, region, maxEdge, format, quality, out, timeoutMs, signal } = {}) => {
+    const payload = { out };
+    if (windowId !== undefined && windowId !== null) payload.windowId = windowId;
+    if (displayId !== undefined && displayId !== null) payload.displayId = displayId;
+    if (region) payload.region = region;
+    if (Number.isFinite(maxEdge) && maxEdge > 0) payload.maxEdge = Math.round(maxEdge);
+    if (format === 'jpeg' || format === 'png') payload.format = format;
+    if (Number.isFinite(quality)) payload.quality = quality;
+    return runCommand(['capture', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs: timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS,
+      signal,
+    });
+  };
+
+  const ax = ({
+    pid,
+    windowId,
+    windowBounds,
+    title,
+    maxNodes = 2000,
+    maxDepth = 40,
+    deadlineMs = DEFAULT_AX_DEADLINE_MS,
+    interactiveOnly = false,
+    timeoutMs,
+    signal,
+  } = {}) => {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return Promise.reject(new Error('ax requires a positive integer pid.'));
+    }
+    const args = ['ax', '--pid', String(pid)];
+    if (windowId !== undefined && windowId !== null) args.push('--window-id', String(windowId));
+    const boundsStr = formatBoundsArg(windowBounds);
+    if (boundsStr) args.push('--window-bounds', boundsStr);
+    if (typeof title === 'string' && title) args.push('--title', title);
+    if (Number.isInteger(maxNodes) && maxNodes > 0) args.push('--max-nodes', String(maxNodes));
+    if (Number.isInteger(maxDepth) && maxDepth > 0) args.push('--max-depth', String(maxDepth));
+    if (Number.isInteger(deadlineMs) && deadlineMs > 0) args.push('--deadline-ms', String(deadlineMs));
+    if (interactiveOnly === true) args.push('--interactive-only');
+    return runCommand(args, {
+      timeoutMs: timeoutMs ?? Math.max(deadlineMs + 1500, 4000),
+      signal,
+    });
+  };
+
+  const axAction = (
+    { pid, windowBounds, title, path: axPath, expectedRole, expectedTitle, action },
+    { timeoutMs, signal } = {}
+  ) => {
+    const payload = { pid, path: axPath, action };
+    if (windowBounds) payload.windowBounds = windowBounds;
+    if (title) payload.title = title;
+    if (expectedRole) payload.expectedRole = expectedRole;
+    if (expectedTitle) payload.expectedTitle = expectedTitle;
+    return runCommand(['ax-action', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs,
+      signal,
+      allowNotOk: true,
+    });
+  };
+
+  const axSetValue = (
+    { pid, windowBounds, title, path: axPath, expectedRole, value },
+    { timeoutMs, signal } = {}
+  ) => {
+    const payload = { pid, path: axPath, value: String(value ?? '') };
+    if (windowBounds) payload.windowBounds = windowBounds;
+    if (title) payload.title = title;
+    if (expectedRole) payload.expectedRole = expectedRole;
+    return runCommand(['ax-set-value', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs,
+      signal,
+      allowNotOk: true,
+    });
+  };
+
+  const expectCursorForInput = (payload) => {
+    if (!activeWatcher || !activeWatcher.isRunning()) return;
+    const now = Date.now();
+    if (payload.op === 'click' || payload.op === 'move' || payload.op === 'scroll') {
+      if (Number.isFinite(payload.x) && Number.isFinite(payload.y)) {
+        activeWatcher.expect({ x: payload.x, y: payload.y, untilMs: now + CURSOR_EXPECT_PAD_MS });
+      }
+    } else if (payload.op === 'drag') {
+      const dur = Number.isFinite(payload.durationMs) ? payload.durationMs : 300;
+      if (Number.isFinite(payload.fromX) && Number.isFinite(payload.fromY)) {
+        activeWatcher.expect({ x: payload.fromX, y: payload.fromY, untilMs: now + dur + CURSOR_EXPECT_PAD_MS });
+      }
+      if (Number.isFinite(payload.toX) && Number.isFinite(payload.toY)) {
+        activeWatcher.expect({ x: payload.toX, y: payload.toY, untilMs: now + dur + CURSOR_EXPECT_PAD_MS });
+      }
+    }
+  };
+
+  const input = (payload, { timeoutMs, signal } = {}) => {
+    if (!payload || typeof payload !== 'object' || !payload.op) {
+      return Promise.reject(new Error('input requires an `op` payload.'));
+    }
+    expectCursorForInput(payload);
+    return runCommand(['input', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs,
+      signal,
+    });
+  };
+
+  const app = (payload, { timeoutMs, signal } = {}) => {
+    if (!payload || typeof payload !== 'object' || !payload.action) {
+      return Promise.reject(new Error('app requires an `action` ("launch" | "focus" | "hide" | "focus-window").'));
+    }
+    return runCommand(['app', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs,
+      signal,
+    });
+  };
+
+  const clipboardGet = (opts = {}) => runCommand(['clipboard-get'], opts);
+
+  const clipboardSet = (text, opts = {}) =>
+    runCommand(['clipboard-set', '--stdin-json'], {
+      ...opts,
+      stdinJson: { text: String(text ?? '') },
+    });
+
+  const stopTakeoverWatcher = () => {
+    const current = activeWatcher;
+    activeWatcher = null;
+    if (current) current.stop();
+  };
+
+  const startTakeoverWatcher = async ({
+    parentPid = process.pid,
+    mouseThreshold = DEFAULT_MOUSE_THRESHOLD,
+    onTakeover,
+    onError,
+    onExit,
+  } = {}) => {
+    assertSupported();
+    stopTakeoverWatcher();
+    const helperPath = await getHelperPath();
+    const args = ['watch-takeover', '--parent-pid', String(parentPid)];
+    if (Number.isFinite(mouseThreshold) && mouseThreshold > 0) {
+      args.push('--mouse-threshold', String(Math.round(mouseThreshold)));
+    }
+    const launcher = spawnWatcher ?? defaultSpawnWatcher;
+    const child = launcher({ helperPath, args });
+    let running = true;
+
+    const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
+    rl?.on('line', (line) => {
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (msg?.event === 'takeover' && typeof onTakeover === 'function') {
+        onTakeover(msg.reason || 'user', msg);
+      }
+    });
+
+    child.stdin?.on?.('error', () => {});
+    child.on?.('error', (error) => {
+      running = false;
+      onError?.(error);
+    });
+    child.on?.('exit', (code, sig) => {
+      running = false;
+      rl?.close();
+      if (activeWatcher === handle) activeWatcher = null;
+      onExit?.(code, sig);
+    });
+
+    const handle = {
+      expect({ x, y, untilMs }) {
+        if (!running || !child.stdin || child.stdin.destroyed) return false;
+        try {
+          child.stdin.write(`${JSON.stringify({ expect: { x, y, untilMs } })}\n`);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      stop() {
+        if (!running) return;
+        running = false;
+        rl?.close();
+        try {
+          child.stdin?.end?.();
+        } catch {
+          // ignore
+        }
+        try {
+          if (child.exitCode === null || child.exitCode === undefined) child.kill?.();
+        } catch {
+          // ignore
+        }
+        if (activeWatcher === handle) activeWatcher = null;
+      },
+      isRunning() {
+        return running;
+      },
+    };
+
+    activeWatcher = handle;
+    return handle;
+  };
+
+  const dispose = () => {
+    stopTakeoverWatcher();
+  };
+
+  return {
+    platform,
+    supported: platform === 'darwin',
+    version,
+    displays,
+    windows,
+    capture,
+    ax,
+    axAction,
+    axSetValue,
+    input,
+    app,
+    clipboardGet,
+    clipboardSet,
+    startTakeoverWatcher,
+    stopTakeoverWatcher,
+    getActiveWatcher: () => activeWatcher,
+    dispose,
+  };
+};

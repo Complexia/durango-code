@@ -272,6 +272,22 @@ export type SnapShotSettings = {
   sound: boolean;
 };
 
+export type DesktopControlScopeMode = 'all' | 'allowed-apps';
+export type DesktopControlToolLoading = 'auto' | 'on-demand';
+
+/**
+ * Native Desktop Control (Computer Use, macOS): mirrored to userData/computer-use.json
+ * so agents and the main-process CUA runtime share the user's preferences.
+ */
+export type DesktopControlSettings = {
+  enabled: boolean;
+  scopeMode: DesktopControlScopeMode;
+  allowedApps: string[];
+  showHud: boolean;
+  pauseOnTakeover: boolean;
+  toolLoading: DesktopControlToolLoading;
+};
+
 export type AgentToolSource = { url: string; title?: string };
 
 export type AgentPlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
@@ -1181,6 +1197,7 @@ export interface OrionState {
   durangoSettings: DurangoSettings;
   remoteControlSettings: RemoteControlSettings;
   snapShotSettings: SnapShotSettings;
+  desktopControlSettings: DesktopControlSettings;
   deploymentSettings: DeploymentSettings;
   sidebarTab: SidebarTab;
   sidebarV2Settings: SidebarV2Settings;
@@ -1262,6 +1279,7 @@ export interface OrionState {
   setDurangoSettings: (updates: Partial<DurangoSettings>) => void;
   setRemoteControlSettings: (updates: Partial<RemoteControlSettings>) => void;
   setSnapShotSettings: (updates: Partial<SnapShotSettings>) => void;
+  setDesktopControlSettings: (updates: Partial<DesktopControlSettings>) => void;
   setDeploymentSettings: (updates: Partial<DeploymentSettings>) => void;
   setSidebarTab: (tab: SidebarTab) => void;
   setSidebarV2Settings: (updates: Partial<SidebarV2Settings>) => void;

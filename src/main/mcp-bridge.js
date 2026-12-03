@@ -19,6 +19,12 @@ import { issueMcpAppResourceHandle } from './mcp-apps.js';
 import { formatToolInput } from './stream-adapters.js';
 import { THEME_TOOL_NAMES, runThemeTool, themeMcpToolDefinitions } from './theme-tools.js';
 import { APP_TOOL_NAMES, appBridgeToolDefinitions, runAppTool } from './app-tools.js';
+import {
+  COMPUTER_TOOL_NAMES,
+  computerBridgeToolDefinitions,
+  computerSettingsForRuntime,
+  runComputerTool,
+} from './computer-tools.js';
 import { PROJECT_NOTES_TOOL_NAMES, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
 import { BROWSER_TOOL_NAMES, browserMcpToolDefinitions, hasBuiltinBrowser, runBrowserTool, signedInBrowserFor } from './browser-tools.js';
 import { DEVICE_TOOL_NAMES, runDeviceTool } from './device-tools.js';
@@ -458,6 +464,12 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
   // gets beyond its fixed set, so the browser_* schemas live only in
   // browser-tools.js.
   if (tool === '__tools') {
+    const desktopControl = session.desktopControl ?? computerSettingsForRuntime();
+    const computerTools = desktopControl.enabled
+      ? computerBridgeToolDefinitions(session.accessMode, desktopControl).map((definition) =>
+          desktopControl.toolLoading === 'on-demand' ? { ...definition, onDemandOnly: true } : definition
+        )
+      : [];
     return finish(true, '', {
       tools: [
         ...(hasBuiltinBrowser(session.browserMode) ? browserMcpToolDefinitions(session.accessMode) : []),
@@ -469,6 +481,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
         ...themeMcpToolDefinitions(session.accessMode),
         // Using Durango Code's own window (app-tools.js).
         ...appBridgeToolDefinitions(session.accessMode),
+        // Native Desktop Control (computer-tools.js).
+        ...computerTools,
         // The thread's project notes (project-notes-tool.js).
         ...projectNotesToolDefinitions(),
       ],
@@ -676,6 +690,15 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       threadId: session.threadId,
       accessMode: session.accessMode,
       requireFullAccess: true,
+    });
+    return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
+  }
+  if (COMPUTER_TOOL_NAMES.includes(tool)) {
+    const { ok, text, content } = await runComputerTool(tool, args, {
+      threadId: session.threadId,
+      accessMode: session.accessMode,
+      signal: session.abortController?.signal,
+      ...(session.desktopControl ? { settings: session.desktopControl } : {}),
     });
     return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
   }

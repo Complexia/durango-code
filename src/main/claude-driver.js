@@ -30,8 +30,10 @@ import {
   orionBuiltinToolNamesForAccessMode,
   orionThemeToolNamesForAccessMode,
   orionAppToolNamesForAccessMode,
+  orionComputerToolNamesForAccessMode,
   orionDeviceToolNamesForAccessMode,
   orionMachineToolNamesForAccessMode,
+  ORION_COMPUTER_READ_TOOL_NAMES,
   ORION_PROJECT_NOTES_TOOL_NAMES,
 } from './thread-reader-routing.js';
 import { machineToolsAvailable, machineToolsForAccessMode, machineToolsPromptHint, runMachineTool } from './machine-tools.js';
@@ -40,6 +42,12 @@ import { DEVICE_TOOL_DESCRIPTIONS, DEVICE_TOOL_INPUT_SCHEMAS, DEVICE_TOOLS_PROMP
 import { agentDeviceAccessAllowed, getCachedDeviceSettings } from './devices/device-settings.js';
 import { THEME_TOOLS_PROMPT_HINT, themeMcpToolDefinitions, runThemeTool } from './theme-tools.js';
 import { APP_TOOLS_PROMPT_HINT, appMcpToolDefinitions, runAppTool } from './app-tools.js';
+import {
+  computerMcpToolDefinitions,
+  computerSettingsForRuntime,
+  computerToolTips,
+  runComputerTool,
+} from './computer-tools.js';
 import { PROJECT_NOTES_PROMPT_HINT, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
 import { zodForJsonSchema, zodShapeForInputSchema } from './json-schema-zod.js';
 import { VISUAL_MAX_HEIGHT, VISUAL_MIN_HEIGHT, VISUAL_TOOL_DESCRIPTIONS, VISUAL_TOOL_INPUT_SCHEMAS, runVisualTool } from './visual-tools.js';
@@ -611,6 +619,10 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
       ...(session.machinesEnabled ? claudeMachineTools(tool, z, session) : []),
       ...claudeThemeTools(tool, z, session),
       ...claudeAppTools(tool, z, session),
+      ...((session.desktopControl ?? computerSettingsForRuntime()).enabled &&
+      (session.desktopControl ?? computerSettingsForRuntime()).toolLoading !== 'on-demand'
+        ? claudeComputerTools(tool, z, session)
+        : []),
       ...claudeProjectNotesTools(tool, z, session),
     ],
   });
@@ -656,6 +668,34 @@ const claudeAppTools = (tool, z, session) =>
       definition.annotations ? { annotations: definition.annotations } : undefined
     )
   );
+
+// Native Desktop Control (computer-tools.js holds the schemas; the bridge lists
+// the same ones through `__tools`).
+const claudeComputerTools = (tool, z, session) =>
+  computerMcpToolDefinitions(session.accessMode).map((definition) =>
+    tool(
+      definition.name,
+      definition.description,
+      zodShapeForInputSchema(z, definition.inputSchema),
+      async (args, extra) =>
+        durangoToolResultWithImages(
+          await runComputerTool(definition.name, args, {
+            threadId: session.threadId,
+            accessMode: session.accessMode,
+            signal: extra?.signal instanceof AbortSignal ? extra.signal : undefined,
+            ...(session.desktopControl ? { settings: session.desktopControl } : {}),
+          })
+        ),
+      definition.annotations ? { annotations: definition.annotations } : undefined
+    )
+  );
+
+const createDesktopControlMcpServer = ({ createSdkMcpServer, tool }, { z }, session) =>
+  createSdkMcpServer({
+    name: 'desktop-control',
+    version: '1.0.0',
+    tools: claudeComputerTools(tool, z, session),
+  });
 
 // The thread's project notes (project-notes-tool.js holds the schema; the
 // bridge lists the same one through `__tools`).
@@ -2363,7 +2403,10 @@ export const pumpClaudeSession = async (session) => {
 export { loadToolsDescription };
 
 export const syncClaudeOrionMcpServers = (session, servers = {}) =>
-  syncClaudeMcpServers(session, servers);
+  syncClaudeMcpServers(session, {
+    ...(session?.builtinOnDemandMcpServers ?? {}),
+    ...(servers && typeof servers === 'object' ? servers : {}),
+  });
 
 export const loadClaudeOrionMcpServers = (session, apps) =>
   loadClaudeMcpServers(session, apps);
@@ -2392,7 +2435,7 @@ export const createClaudeSdkSession = ({
     accessMode: sdkOptions.accessMode,
     browserMode: sdkOptions.browser,
     sender,
-    optionsKey: JSON.stringify([projectPath, sdkOptions]),
+    optionsKey: JSON.stringify([projectPath, sdkOptions, computerSettingsForRuntime()]),
     createParams: { sender, threadId, projectPath, model, input },
     resumeSessionId: resumeSessionId ?? null,
     sessionId: null,
@@ -2479,6 +2522,19 @@ export const createClaudeSdkSession = ({
     session.devicesEnabled = devicesEnabled;
     const machinesEnabled = machineToolsAvailable();
     session.machinesEnabled = machinesEnabled;
+    const desktopControl = computerSettingsForRuntime();
+    session.desktopControl = desktopControl;
+    if (desktopControl.enabled && desktopControl.toolLoading === 'on-demand') {
+      session.builtinOnDemandMcpServers = {
+        'desktop-control': createDesktopControlMcpServer(sdk, zod, session),
+      };
+      session.orionMcpServers = {
+        ...session.builtinOnDemandMcpServers,
+        ...(session.orionMcpServers ?? {}),
+      };
+    } else {
+      session.builtinOnDemandMcpServers = {};
+    }
     const orionMcpServer = createOrionMcpServer(sdk, zod, session);
     // setMcpServers replaces every SDK-supplied server, so later syncs must
     // resend this same instance alongside the Orion-connected ones.
@@ -2498,6 +2554,9 @@ export const createClaudeSdkSession = ({
                 ...orionBuiltinToolNamesForAccessMode(sdkOptions.accessMode),
                 ...orionThemeToolNamesForAccessMode(sdkOptions.accessMode),
                 ...orionAppToolNamesForAccessMode(sdkOptions.accessMode),
+                ...(desktopControl.enabled && desktopControl.toolLoading !== 'on-demand'
+                  ? orionComputerToolNamesForAccessMode(sdkOptions.accessMode)
+                  : []),
                 ...ORION_PROJECT_NOTES_TOOL_NAMES,
                 ...(devicesEnabled ? orionDeviceToolNamesForAccessMode(sdkOptions.accessMode) : []),
                 ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode) : []),
@@ -2507,6 +2566,9 @@ export const createClaudeSdkSession = ({
                   ? browserToolsForAccessMode(sdkOptions.accessMode).map((definition) => definition.name)
                   : []),
               ].map((name) => `mcp__orion__${name}`),
+              ...(desktopControl.enabled && desktopControl.toolLoading === 'on-demand'
+                ? ORION_COMPUTER_READ_TOOL_NAMES.map((name) => `mcp__desktop-control__${name}`)
+                : []),
             ]),
           ];
     session.query = sdk.query({
@@ -2555,6 +2617,14 @@ export const createClaudeSdkSession = ({
             ...(builtinBrowser ? [builtinBrowserTips(signedInBrowserFor(sdkOptions.browser))] : []),
             ...(devicesEnabled ? [DEVICE_TOOLS_PROMPT_HINT] : []),
             ...(machinesEnabled ? [machineToolsPromptHint()] : []),
+            ...(desktopControl.enabled
+              ? [
+                  computerToolTips(desktopControl, {
+                    onDemand: desktopControl.toolLoading === 'on-demand',
+                    loaderHint: 'load_tools({ apps: ["desktop-control"] })',
+                  }),
+                ]
+              : []),
           ].join('\n\n'),
         },
         // Match the CLI's behavior: without this the SDK loads no user or

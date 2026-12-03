@@ -1654,6 +1654,18 @@ type OrionSnapShotState = {
   accessibility: OrionComputerUsePermissionStatus;
 };
 
+type OrionComputerStatus = {
+  supported: boolean;
+  state: 'idle' | 'active' | 'paused_by_user';
+  reason: string | null;
+  pausedAt: number | null;
+  activeThreadId: string | null;
+  activeMode: 'background' | 'screen';
+  lastAction: string;
+  updatedAt: number;
+  settings: import('./store').DesktopControlSettings;
+};
+
 type OrionChromeDebugStatus = {
   /** enabled: server reachable; stale: configured but Chrome needs restart; disabled: not configured */
   status: 'enabled' | 'stale' | 'disabled' | 'unsupported';
@@ -3311,6 +3323,15 @@ type OrionCodexBrowserIntegrationStatus = {
       onSnapShotAvailable: (cb: () => void) => () => void;
       onSnapShotState: (cb: (state: OrionSnapShotState) => void) => () => void;
       onSnapShotError: (cb: (error: { message: string; at: string }) => void) => () => void;
+      // Desktop Control (Settings > Computer Use > Desktop Control, macOS)
+      computerGetSettings: () => Promise<import('./store').DesktopControlSettings>;
+      computerSetSettings: (
+        settings: Partial<import('./store').DesktopControlSettings>
+      ) => Promise<OrionComputerStatus>;
+      computerGetStatus: () => Promise<OrionComputerStatus>;
+      computerTakeOver: () => Promise<OrionComputerStatus>;
+      computerResume: () => Promise<OrionComputerStatus>;
+      onComputerState: (cb: (state: OrionComputerStatus) => void) => () => void;
       // Remote control (Settings > Remote Control, sidebar Machines section)
       remoteControlGetState: () => Promise<RemoteControlState>;
       remoteControlConfigure: (settings: {

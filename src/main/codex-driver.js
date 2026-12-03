@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { chromeDevtoolsMcpPackage, codexReasoningEffortForModel, defaultCodexServiceTier } from './models.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexModelConfig, codexPersonalizationConfig } from './codex-config.js';
+import { computerSettingsForRuntime, computerToolTips } from './computer-tools.js';
 import { isChromeBridgeConnected } from './browser-tools.js';
 import { killAgentChild } from './run-registry.js';
 import { codexAgentEnvConfig, durangoAgentEnv } from './durango-agent-env.js';
@@ -641,7 +642,7 @@ export const createCodexAppServerDriver = ({
     // mid-thread model switch) never keeps firing the previous model slug.
     ...(model?.slug ? { model: model.slug } : {}),
     input: codexUserInput(
-      `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected() })}${input.prompt}`,
+      `${codexBrowserEnvironmentNote(input.providerOptions, accessMode, { builtinAvailable: Boolean(input.orionMcp), durangoChrome: isChromeBridgeConnected() })}${input.orionMcp && computerSettingsForRuntime().enabled ? `${computerToolTips(computerSettingsForRuntime())}\n\n` : ''}${input.prompt}`,
       input.attachments,
       model,
       options

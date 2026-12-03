@@ -490,6 +490,14 @@ const orionApi: OrionBridgeApi = {
   onSnapShotState: (callback) => subscribe(IPC_CHANNELS.snapShot.state, callback),
   onSnapShotError: (callback) => subscribe(IPC_CHANNELS.snapShot.error, callback),
 
+  // Desktop Control (Settings → Computer Use → Desktop Control, macOS)
+  computerGetSettings: () => ipcRenderer.invoke(IPC_CHANNELS.computer.getSettings),
+  computerSetSettings: (settings) => ipcRenderer.invoke(IPC_CHANNELS.computer.setSettings, settings),
+  computerGetStatus: () => ipcRenderer.invoke(IPC_CHANNELS.computer.getStatus),
+  computerTakeOver: () => ipcRenderer.invoke(IPC_CHANNELS.computer.takeOver),
+  computerResume: () => ipcRenderer.invoke(IPC_CHANNELS.computer.resume),
+  onComputerState: (callback) => subscribe(IPC_CHANNELS.computer.state, callback),
+
   workspaceSyncConfigure: (settings) => ipcRenderer.invoke(IPC_CHANNELS.sync.configure, settings),
   workspaceSyncNow: () => ipcRenderer.invoke(IPC_CHANNELS.sync.now),
   onWorkspaceSyncState: (callback) => subscribe(IPC_CHANNELS.sync.state, callback),

@@ -9,6 +9,7 @@ import { approvalExplainPrompt, approvalExplainTruncated, parseApprovalExplanati
 import { withClaudeEnv } from '../claude-env.js';
 import { claudeSdkSessions, discardClaudeBackgroundShellTasks, disposeClaudeSdkSession, disposeClaudeSdkSessionAndWait, interruptClaudeSdkRun, listClaudeSlashCommands, notifyClaudeSession, refreshClaudeAfterSkillChange, runClaudeSdkTurn, steerClaudeSdkRun } from '../claude-driver.js';
 import { unwatchUserActions, watchUserAction } from '../user-actions.js';
+import { computerSettingsForRuntime, computerToolTips, getComputerManager } from '../computer-tools.js';
 import { answerSecretRequest, listPendingSecretRequests, redactSecrets } from '../secret-requests.js';
 import { codexBrowserUseMode, codexUtilityPrivacyOptions, splitCodexConfigContextArgs } from '../codex-config.js';
 import { codexBrowserOptionsForIntegration } from '../codex-browser-integration.js';
@@ -1426,7 +1427,14 @@ export function registerAgentTurnIpc({
               model,
               reasoningEffort: input.antigravityReasoningEffort ?? legacyAntigravity?.effort,
               promptText: input.prompt,
-              systemPromptAppend: input.systemPromptAppend,
+              systemPromptAppend: [
+                input.systemPromptAppend,
+                orionMcp && computerSettingsForRuntime().enabled
+                  ? computerToolTips(computerSettingsForRuntime())
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n') || undefined,
               attachments: input.attachments,
               resumeSessionId,
               accessMode: input.accessMode || 'full-access',
@@ -2165,6 +2173,7 @@ export function registerAgentTurnIpc({
       runShutdowns.push(killAgentChild(run.child, threadId));
       activeAgentRuns.delete(runId);
     }
+    getComputerManager()?.disposeThread?.(threadId);
     const [disposedTerminal, disposedClaude, disposedAntigravity, disposedGoals, disposedTitles, disposedAgent] =
       await Promise.all([
         terminalShutdown,

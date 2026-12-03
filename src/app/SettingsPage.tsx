@@ -86,6 +86,7 @@ import type {
 } from './appTypes';
 import { ReleaseNotesList } from './AppUpdateUi';
 import { SnapShotSettingsPanel } from './SnapShotSettings';
+import { DesktopControlSettingsPanel } from './DesktopControlSettings';
 import { CustomizationsSettings } from './themes/CustomizationsSettings';
 import { WORKSPACE_SYNC_CONSENT_VERSION } from './workspaceSyncConsent';
 import {
@@ -247,7 +248,17 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         id: 'computer-use',
         label: 'Computer Use',
         Icon: MousePointerClick,
-        keywords: ['permissions', 'accessibility', 'screen recording', 'automation', 'browser use', 'chrome', 'snapshot'],
+        keywords: [
+          'permissions',
+          'accessibility',
+          'screen recording',
+          'automation',
+          'browser use',
+          'chrome',
+          'desktop control',
+          'computer_repl',
+          'snapshot',
+        ],
       },
     ],
   },
@@ -544,7 +555,9 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     () => agentModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
     [agentModelGroups]
   );
-  const [computerUseSubtab, setComputerUseSubtab] = React.useState<'permissions' | 'browser-use' | 'snapshot'>(
+  const [computerUseSubtab, setComputerUseSubtab] = React.useState<
+    'permissions' | 'browser-use' | 'desktop-control' | 'snapshot'
+  >(
     'permissions'
   );
   const [skillsAndMcpsSubtab, setSkillsAndMcpsSubtab] = React.useState<'skills' | 'mcps'>('skills');
@@ -1966,6 +1979,15 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={computerUseSubtab === 'desktop-control'}
+                  className={`computer-use-subtab ${computerUseSubtab === 'desktop-control' ? 'active' : ''}`}
+                  onClick={() => setComputerUseSubtab('desktop-control')}
+                >
+                  Desktop Control
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={computerUseSubtab === 'snapshot'}
                   className={`computer-use-subtab ${computerUseSubtab === 'snapshot' ? 'active' : ''}`}
                   onClick={() => setComputerUseSubtab('snapshot')}
@@ -1973,6 +1995,14 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   SnapShot
                 </button>
               </div>
+
+              {computerUseSubtab === 'desktop-control' && (
+                <DesktopControlSettingsPanel
+                  computerUsePerms={computerUsePerms}
+                  computerUseBusyKind={computerUseBusyKind}
+                  handleRequestComputerUsePermission={handleRequestComputerUsePermission}
+                />
+              )}
 
               {computerUseSubtab === 'snapshot' && (
                 <SnapShotSettingsPanel

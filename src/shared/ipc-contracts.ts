@@ -414,6 +414,14 @@ export const IPC_CHANNELS = {
     state: 'snapshot:state',
     error: 'snapshot:error',
   },
+  computer: {
+    getSettings: 'computer:getSettings',
+    setSettings: 'computer:setSettings',
+    getStatus: 'computer:getStatus',
+    takeOver: 'computer:takeOver',
+    resume: 'computer:resume',
+    state: 'computer:state',
+  },
   sync: {
     configure: 'sync:configure',
     now: 'sync:now',

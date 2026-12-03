@@ -520,11 +520,19 @@ const loadToolsTool = (appLoader) => ({
   annotations: { readOnlyHint: true },
 });
 
-const listedToolsFor = (all, compactTools) => {
-  if (!compactTools) return all;
+const listedToolsFor = (all, compactTools, loadedTools = null) => {
+  const hasOnDemandOnly = all.some((tool) => tool.onDemandOnly === true);
+  if (!compactTools) {
+    const visible = all.filter((tool) => !tool.onDemandOnly || loadedTools?.has(tool.name));
+    if (!hasOnDemandOnly) return visible;
+    const appLoader = visible.find((tool) => tool.name === LOAD_TOOLS);
+    const rest = visible.filter((tool) => tool.name !== LOAD_TOOLS);
+    return [loadToolsTool(appLoader), ...rest];
+  }
   const listed = [loadToolsTool(all.find((tool) => tool.name === LOAD_TOOLS))];
   for (const tool of all) {
     if (tool.name === LOAD_TOOLS) continue;
+    if (tool.onDemandOnly === true && !loadedTools?.has(tool.name)) continue;
     if (FULL_IN_COMPACT.has(tool.name)) {
       listed.push(tool);
       continue;
@@ -653,8 +661,12 @@ const bareToolName = (value) =>
 
 const asNameList = (value) => (Array.isArray(value) ? value : typeof value === 'string' ? [value] : []);
 
-const runLoadTools = async (args, all, { loadedTools, callOrion }) => {
-  const loadable = new Map(all.filter((tool) => !FULL_IN_COMPACT.has(tool.name)).map((tool) => [tool.name, tool]));
+const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = true }) => {
+  const loadable = new Map(
+    all
+      .filter((tool) => tool.name !== LOAD_TOOLS && (tool.onDemandOnly === true || (compactTools && !FULL_IN_COMPACT.has(tool.name))))
+      .map((tool) => [tool.name, tool])
+  );
   const hasApps = all.some((tool) => tool.name === LOAD_TOOLS);
   const requestedApps = asNameList(args.apps).map((name) => String(name ?? '').trim()).filter(Boolean);
   // A Durango Code tool passed as an app is loaded as a tool.
@@ -720,6 +732,7 @@ const TOOL_AREAS = [
   [/^machine_/, 'other machines'],
   [/_app_theme$|^generate_theme_media$/, 'app theme'],
   [/^app_(snapshot|click|type|press|scroll)$/, 'app window'],
+  [/^computer_/, 'native desktop control'],
   [/^(project_notes|read_project_file)$/, 'project notes'],
   [/^load_tools$/, 'connected apps'],
 ];
@@ -789,15 +802,16 @@ const createOrionMcpBridgeHandler = ({
       });
     }
     if (method === 'tools/list') {
-      return reply(message.id, { tools: listedToolsFor([...tools, ...(await loadExtraTools())], compactTools) });
+      return reply(message.id, { tools: listedToolsFor([...tools, ...(await loadExtraTools())], compactTools, loadedTools) });
     }
     if (method === 'tools/call') {
       const name = message.params?.name;
       const rawArgs = message.params?.arguments;
       const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
       const all = [...tools, ...(await loadExtraTools())];
-      if (compactTools && name === LOAD_TOOLS) {
-        const result = await runLoadTools(Array.isArray(args) ? {} : args, all, { loadedTools, callOrion });
+      const hasOnDemandOnly = all.some((candidate) => candidate.onDemandOnly === true);
+      if ((compactTools || hasOnDemandOnly) && name === LOAD_TOOLS) {
+        const result = await runLoadTools(Array.isArray(args) ? {} : args, all, { loadedTools, callOrion, compactTools });
         return reply(message.id, { content: [{ type: 'text', text: result.text }], isError: !result.ok });
       }
       const tool = all.find((candidate) => candidate.name === name);

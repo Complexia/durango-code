@@ -562,6 +562,7 @@ const App: React.FC = () => {
     remoteControlSettings,
     setRemoteControlSettings,
     snapShotSettings,
+    desktopControlSettings,
     deploymentSettings,
     setDeploymentSettings,
     sidebarV2Settings,
@@ -628,6 +629,7 @@ const App: React.FC = () => {
       remoteControlSettings: state.remoteControlSettings,
       setRemoteControlSettings: state.setRemoteControlSettings,
       snapShotSettings: state.snapShotSettings,
+      desktopControlSettings: state.desktopControlSettings,
       deploymentSettings: state.deploymentSettings,
       setDeploymentSettings: state.setDeploymentSettings,
       sidebarV2Settings: state.sidebarV2Settings,
@@ -5025,6 +5027,18 @@ const App: React.FC = () => {
     }
     return useOrionStore.persist.onFinishHydration(push);
   }, [snapShotSettings]);
+
+  // Mirror Desktop Control settings to the main-process CUA runtime on
+  // hydration and whenever the user changes them.
+  useEffect(() => {
+    if (!window.orion?.computerSetSettings) return undefined;
+    const push = () => void window.orion?.computerSetSettings?.(useOrionStore.getState().desktopControlSettings);
+    if (useOrionStore.persist.hasHydrated()) {
+      push();
+      return undefined;
+    }
+    return useOrionStore.persist.onFinishHydration(push);
+  }, [desktopControlSettings]);
 
   const {
     draggingFiles,
