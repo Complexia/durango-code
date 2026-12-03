@@ -293,7 +293,7 @@ import {
 } from './app/workspaceSyncConsent';
 import { isMissingWorkspaceError } from './app/workspaceRecovery';
 import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
-import { OnboardingModal } from './app/OnboardingModal';
+import { OnboardingModal, OnboardingSettingsHint } from './app/OnboardingModal';
 import { pickDefaultModelForProviders } from './app/onboarding';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
@@ -1543,6 +1543,7 @@ const App: React.FC = () => {
   });
 
   const showOnboardingModal = storeHydrated && !onboardingCompleted;
+  const [showOnboardingSettingsHint, setShowOnboardingSettingsHint] = useState(false);
   const startedFreshRef = useRef(false);
   const userPickedModelRef = useRef(false);
   const lastAutoDefaultModelIdRef = useRef<string | null>(null);
@@ -1609,23 +1610,29 @@ const App: React.FC = () => {
     storeHydrated,
   ]);
 
-  const handleCompleteOnboarding = useCallback(() => {
-    const pickedModelId = pickDefaultModelForProviders({
-      providers: detectedProvidersState?.providers,
-      models: agentModels,
-      enabledProviderIds: enabledProviderIdSet,
-    });
-    if (pickedModelId) {
-      applyOnboardingDefaultModel(pickedModelId);
-    }
-    setOnboardingCompleted(true);
-  }, [
-    agentModels,
-    applyOnboardingDefaultModel,
-    detectedProvidersState,
-    enabledProviderIdSet,
-    setOnboardingCompleted,
-  ]);
+  const handleCompleteOnboarding = useCallback(
+    (showSettingsHint = false) => {
+      const pickedModelId = pickDefaultModelForProviders({
+        providers: detectedProvidersState?.providers,
+        models: agentModels,
+        enabledProviderIds: enabledProviderIdSet,
+      });
+      if (pickedModelId) {
+        applyOnboardingDefaultModel(pickedModelId);
+      }
+      setOnboardingCompleted(true);
+      if (showSettingsHint) {
+        setShowOnboardingSettingsHint(true);
+      }
+    },
+    [
+      agentModels,
+      applyOnboardingDefaultModel,
+      detectedProvidersState,
+      enabledProviderIdSet,
+      setOnboardingCompleted,
+    ]
+  );
 
   const handleRecheckOnboardingProviders = useCallback(() => {
     void refreshDetectedProviders(true);
@@ -1633,10 +1640,17 @@ const App: React.FC = () => {
   }, [refreshAgentModels, refreshDetectedProviders]);
 
   const handleOnboardingOpenProviderSettings = useCallback(() => {
-    handleCompleteOnboarding();
+    setShowOnboardingSettingsHint(false);
+    handleCompleteOnboarding(false);
     setSettingsTab('providers');
     setSettingsOpen(true);
   }, [handleCompleteOnboarding, setSettingsOpen]);
+
+  useEffect(() => {
+    if (settingsOpen && showOnboardingSettingsHint) {
+      setShowOnboardingSettingsHint(false);
+    }
+  }, [settingsOpen, showOnboardingSettingsHint]);
   const visibleAgentModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return agentModels.filter((model) => {
@@ -12570,7 +12584,15 @@ const App: React.FC = () => {
           onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
           onRecheck={handleRecheckOnboardingProviders}
           onOpenProviderSettings={handleOnboardingOpenProviderSettings}
-          onContinue={handleCompleteOnboarding}
+          onContinue={() => handleCompleteOnboarding(false)}
+          onDismiss={() => handleCompleteOnboarding(true)}
+        />
+      )}
+
+      {showOnboardingSettingsHint && !showOnboardingModal && !settingsOpen && (
+        <OnboardingSettingsHint
+          onOpenProviderSettings={handleOnboardingOpenProviderSettings}
+          onDismiss={() => setShowOnboardingSettingsHint(false)}
         />
       )}
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { Check, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { agentProviders } from '../agentCatalog';
 import type { DetectedProviderItem } from './appTypes';
 import { getDetectedProviders } from './onboarding';
@@ -15,12 +15,13 @@ export type OnboardingModalProps = {
   onRecheck: () => void;
   onOpenProviderSettings: () => void;
   onContinue: () => void;
+  onDismiss: () => void;
 };
 
 // First-download onboarding modal: scans for supported provider CLIs on the
 // user's machine, shows which ones were detected and their auth status
-// (Authenticated vs Authenticate button), and lets the user continue straight
-// into Durango Code defaulted to an active subscription.
+// (Authenticated vs Authenticate button), and lets the user confirm via the
+// header checkmark or click off to close into the bottom-left settings hint.
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   providers,
   checking,
@@ -29,12 +30,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   onRecheck,
   onOpenProviderSettings,
   onContinue,
+  onDismiss,
 }) => {
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
-  const onContinueRef = useRef(onContinue);
-  onContinueRef.current = onContinue;
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   const detectedProviders = useMemo(() => getDetectedProviders(providers), [providers]);
   const initialScan = providers === null;
@@ -56,7 +58,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onContinueRef.current();
+        onDismissRef.current();
       }
     };
 
@@ -74,10 +76,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   const content = (
     <div
+      data-testid="onboarding-backdrop"
       className="fixed inset-0 z-[1080] flex items-center justify-center bg-[rgb(6_6_8_/_0.68)] p-6 backdrop-blur-[6px] [-webkit-app-region:no-drag] animate-[modal-backdrop-in_160ms_var(--ease-out)_both]"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onContinue();
+        if (event.target === event.currentTarget) onDismiss();
       }}
     >
       <div
@@ -116,17 +119,29 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            data-testid="onboarding-recheck"
-            disabled={checking}
-            title="Re-check providers"
-            aria-label="Re-check providers"
-            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border-0 bg-transparent text-[var(--text-muted)] transition-colors hover:bg-[rgb(255_255_255_/_0.06)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-            onClick={onRecheck}
-          >
-            <RefreshCw size={13} className={checking ? 'animate-spin' : ''} aria-hidden />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              data-testid="onboarding-recheck"
+              disabled={checking}
+              title="Re-check providers"
+              aria-label="Re-check providers"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border-0 bg-transparent text-[var(--text-muted)] transition-colors hover:bg-[rgb(255_255_255_/_0.06)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              onClick={onRecheck}
+            >
+              <RefreshCw size={13} className={checking ? 'animate-spin' : ''} aria-hidden />
+            </button>
+            <button
+              type="button"
+              data-testid="onboarding-done"
+              title="Done"
+              aria-label="Done"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border-0 bg-transparent text-[var(--success)] transition-colors hover:bg-[rgb(52_211_153_/_0.14)] active:scale-[0.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              onClick={onContinue}
+            >
+              <Check size={15} strokeWidth={2.5} aria-hidden />
+            </button>
+          </div>
         </div>
 
         <div>
@@ -141,7 +156,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           ) : detectedProviders.length > 0 ? (
             <div
               data-testid="onboarding-provider-list"
-              className="max-h-[min(420px,calc(100vh-160px))] overflow-y-auto py-1.5"
+              className="max-h-[min(440px,calc(100vh-140px))] overflow-y-auto py-2"
             >
               {detectedProviders.map((provider) => {
                 const Icon = providerIconById.get(provider.id as (typeof agentProviders)[number]['id']);
@@ -220,17 +235,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             </div>
           )}
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[rgb(255_255_255_/_0.015)] px-5 py-3">
-          <button
-            type="button"
-            data-testid="onboarding-continue"
-            className="inline-flex cursor-pointer items-center justify-center rounded-[7px] border-0 bg-[var(--text-primary)] px-4 py-1.5 text-[12.5px] font-semibold text-[var(--bg-base)] transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1 focus-visible:ring-offset-transparent"
-            onClick={onContinue}
-          >
-            Continue
-          </button>
-        </div>
       </div>
     </div>
   );
@@ -240,3 +244,39 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   }
   return content;
 };
+
+// Bottom-left pop-up shown right above the Settings gear when the user clicks
+// off the onboarding modal, letting them know providers live in Settings → Providers.
+export const OnboardingSettingsHint: React.FC<{
+  onOpenProviderSettings: () => void;
+  onDismiss: () => void;
+}> = ({ onOpenProviderSettings, onDismiss }) => (
+  <div
+    role="status"
+    data-testid="onboarding-settings-hint"
+    className="fixed bottom-14 left-3 z-[80] w-[284px] max-w-[calc(100vw-24px)] rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-raised)] px-3.5 py-3 text-[var(--text-primary)] [box-shadow:0_16px_40px_rgb(0_0_0_/_0.55),inset_0_1px_0_rgb(255_255_255_/_0.05)] animate-[modal-in_180ms_var(--ease-out)_both]"
+  >
+    <p className="m-0 text-[12.5px] leading-[1.45] text-[var(--text-secondary)]">
+      You can find and manage your providers anytime in{' '}
+      <button
+        type="button"
+        data-testid="onboarding-settings-hint-link"
+        className="inline cursor-pointer border-0 bg-transparent p-0 font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-2 transition-colors hover:decoration-[var(--text-primary)]"
+        onClick={onOpenProviderSettings}
+      >
+        Settings → Providers
+      </button>
+      .
+    </p>
+    <div className="mt-2.5 flex justify-end">
+      <button
+        type="button"
+        data-testid="onboarding-settings-hint-dismiss"
+        className="inline-flex cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[rgb(255_255_255_/_0.05)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[rgb(255_255_255_/_0.1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        onClick={onDismiss}
+      >
+        Got it
+      </button>
+    </div>
+  </div>
+);

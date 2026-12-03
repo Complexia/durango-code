@@ -19,7 +19,7 @@ import {
   pickDefaultModelForProviders,
   resolveOnboardingCompletedOnMerge,
 } from '../src/app/onboarding';
-import { OnboardingModal } from '../src/app/OnboardingModal';
+import { OnboardingModal, OnboardingSettingsHint } from '../src/app/OnboardingModal';
 import { useOrionStore, type OrionState } from '../src/store';
 import { mergePersistedState } from '../src/store/persistence';
 
@@ -248,7 +248,7 @@ const fallbackThreadId = useOrionStore.getState().createThread('proj-2', 'Fallba
 const fallbackThread = useOrionStore.getState().threads.find((thread) => thread.id === fallbackThreadId);
 assert.equal(fallbackThread?.modelId, defaultAgentModelId, 'falls back to defaultAgentModelId when unset');
 
-// 6. OnboardingModal markup: loading, detected providers, and empty state.
+// 6. OnboardingModal markup: loading, detected providers, empty state, and bottom-left settings hint.
 const noop = () => {};
 const loadingHtml = renderToStaticMarkup(
   <OnboardingModal
@@ -259,10 +259,13 @@ const loadingHtml = renderToStaticMarkup(
     onRecheck={noop}
     onOpenProviderSettings={noop}
     onContinue={noop}
+    onDismiss={noop}
   />
 );
 assert.match(loadingHtml, /data-testid="onboarding-loading"/);
 assert.match(loadingHtml, /Welcome to Durango Code/);
+assert.match(loadingHtml, /data-testid="onboarding-done"/);
+assert.doesNotMatch(loadingHtml, /Continue/);
 
 const detectedHtml = renderToStaticMarkup(
   <OnboardingModal
@@ -278,6 +281,7 @@ const detectedHtml = renderToStaticMarkup(
     onRecheck={noop}
     onOpenProviderSettings={noop}
     onContinue={noop}
+    onDismiss={noop}
   />
 );
 assert.match(detectedHtml, /data-testid="onboarding-provider-claude"/);
@@ -297,9 +301,17 @@ const emptyHtml = renderToStaticMarkup(
     onRecheck={noop}
     onOpenProviderSettings={noop}
     onContinue={noop}
+    onDismiss={noop}
   />
 );
 assert.match(emptyHtml, /data-testid="onboarding-empty"/);
 assert.match(emptyHtml, /Open Provider Settings/);
+
+const hintHtml = renderToStaticMarkup(
+  <OnboardingSettingsHint onOpenProviderSettings={noop} onDismiss={noop} />
+);
+assert.match(hintHtml, /data-testid="onboarding-settings-hint"/);
+assert.match(hintHtml, /Settings → Providers/);
+assert.match(hintHtml, /data-testid="onboarding-settings-hint-dismiss"[^>]*>Got it</);
 
 console.log('test-onboarding.tsx passed');
