@@ -14,8 +14,10 @@ watch, take over and hand back.
 | `src/main/browser/cdp.js` | `webContents.debugger` wrapper: attach on demand, per-command timeouts, main-frame navigation tracking (and JavaScript dialog tracking when `guest-dialogs.js` is unavailable). |
 | `src/main/browser/guest-dialogs.js` | The only use of a private Electron hook: keeps a tab's alert/confirm out of native UI (see Rules). |
 | `src/main/browser/snapshot.js` | Pure: accessibility tree (`Accessibility.getFullAXTree`, plus same-process child frames) → the text outline with `[ref=eN]`. |
-| `src/main/browser/actions.js` | click / type / press / select / evaluate / wait_for / dialog / resize / screenshot / navigation waits. |
-| `src/main/browser/policy.js` | Pure: URL policy, ownership rules, tab limits, ref generations. |
+| `src/main/browser/actions.js` | Unified CDP actions for both Built-in (`tN`) and Signed-in Chrome (`cN`) tabs: click / scroll / hover / upload / type / press / select / evaluate / console / network / wait_for / dialog / resize / screenshot (with optional `[eN]` ref annotation) / OOPIF snapshots / navigation waits. |
+| `src/main/browser/chrome-bridge.js` | Main-process bridge to the open-source Durango Chrome Extension (`extensions/chrome/`) over Native Messaging + local socket (`src/chrome-native-host.cjs`). Manages `cN` tab wrappers, Native Host installation, ownership/sharing safety rules, and idle/thread cleanup. |
+| `extensions/chrome/` | Zero-dependency Manifest V3 Chrome extension (`Durango Code Browser Bridge`) with deterministic RSA public key / extension ID, lazy `chrome.debugger` attach, `"Durango"` tab groups, and a popup for Take over / Hand back and "Let agent use this tab". |
+| `src/main/browser/policy.js` | Pure: URL policy, ownership rules (including read-only user Chrome tabs), tab limits, ref generations (with OOPIF session tracking). |
 | `src/main/browser/security.js` | Partition `persist:durango-browser`, sandboxed guest preferences, permission denial, downloads, `will-frame-navigate` / popup handling. |
 | `src/main/browser-tools.js` | The one source of the tools' names, descriptions and JSON schemas; `runBrowserTool`; `browserModeFor`; the agent tips. |
 | `src/app/BrowserPanel.tsx`, `src/app/useBrowserTabs.ts`, `src/app/BrowserSettings.tsx` | Panel, tab state hook, settings rows. |
@@ -33,16 +35,39 @@ watch, take over and hand back.
   screenshots as `{type:'image', data, mimeType}`) when present, else one text
   block.
 
-Browser modes come from `browserModeFor`: `builtin`, `chrome` (Claude in
-Chrome), `external` (Codex's ChatGPT Chrome extension, or chrome-devtools-mcp
-attached to the user's Chrome) or `off`. **Every mode but `off` lists the
-browser_* tools** (`hasBuiltinBrowser`); `chrome` and `external` add the user's
-signed-in Chrome on top. Settings: Claude `providerOptions.browser` (`chrome`
-= your Chrome + built-in, `builtin` = built-in only, `off`; legacy
-`chrome: true` → `chrome`); Codex `browserUseMode` (`extension` / `mcp` = your
-Chrome + built-in, `builtin`, `disabled`); everyone else
-`providerOptions.browser` (`builtin` | `off`). Read only drops the signed-in
-Chrome and lists only `browser_status` and `browser_snapshot`.
+Browser modes come from `browserModeFor`: `builtin`, `durango-chrome` (Durango
+Chrome Extension, available to every provider), `chrome` (Claude in Chrome),
+`external` (Codex's ChatGPT Chrome extension, or chrome-devtools-mcp attached to
+the user's Chrome) or `off`. **Every mode but `off` lists the `browser_*`
+tools** (`hasBuiltinBrowser`); `durango-chrome`, `chrome` and `external` add the
+user's signed-in Chrome on top. Read only drops signed-in Chrome mutations and
+lists only the read-only tools (`browser_status`, `browser_snapshot`,
+`browser_console`, `browser_network`).
+
+### Durango Chrome Extension (universal signed-in Chrome)
+
+Every provider can drive the user's signed-in Chrome through the same unified
+`browser_*` tools by passing `target: "chrome"` to `browser_open` (or targeting
+any `cN` tab ID from `browser_status`):
+
+- **Architecture:** `extensions/chrome/` (MV3 service worker) connects to
+  `com.complexia.orion.chrome_bridge` via Chrome Native Messaging →
+  `src/chrome-native-host.cjs` (4-byte LE length-prefixed JSON ↔ NDJSON) →
+  `src/main/browser/chrome-bridge.js` Unix socket / Windows named pipe.
+- **Deterministic ID:** `extensions/chrome/manifest.json` pins an RSA-2048
+  public `key` so unpacked loads always get the deterministic extension ID
+  `DURANGO_CHROME_EXTENSION_ID`, matching `allowed_origins` in the installed
+  Native Messaging manifest.
+- **Tab isolation & safety:** Agent-opened Chrome tabs (`cN`) live in a blue
+  `"Durango"` tab group, respect Take over / Hand back from the extension popup,
+  and auto-close after idle or thread finish. Existing user Chrome tabs are
+  read-only and never auto-closed; mutating them is refused until the user
+  clicks **"Let agent use this tab"** in the extension popup.
+- **Upgraded `browser_*` tools:** `browser_scroll`, `browser_hover`,
+  `browser_upload`, `browser_console` (last 100 entries), `browser_network`
+  (last 100 entries), OOPIF (out-of-process iframe) accessibility snapshots via
+  `Target.setAutoAttach`, and annotated screenshots (`browser_snapshot` with
+  `screenshot: true, annotate: true` drawing temporary `[eN]` badges).
 
 ### Signed-in Chrome first for logins
 

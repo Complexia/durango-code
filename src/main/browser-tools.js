@@ -7,16 +7,24 @@ import { SECRET_TYPED, redactSecrets, resolveSecretRefs } from './secret-request
 import {
   captureScreenshot,
   clickAction,
+  consoleAction,
   describeNavigation,
   dialogAction,
   evaluateAction,
+  getTabUrl,
+  hasWebContents,
+  hoverAction,
+  isTabLoading,
   navigationTimeout,
+  networkAction,
   pageLine,
   pressAction,
   resizeAction,
+  scrollAction,
   selectAction,
   snapshotTab,
   typeAction,
+  uploadAction,
   waitForAction,
   waitForNavigation,
 } from './browser/actions.js';
@@ -33,26 +41,31 @@ const UNTRUSTED_NOTE =
 
 const tabProperty = {
   type: 'string',
-  description: 'Tab id from browser_open or browser_status (e.g. "t2"). Omit to use your most recent tab.',
+  description: 'Tab id from browser_open or browser_status (e.g. "t2" for built-in, "c1" for Chrome). Omit to use your most recent tab.',
 };
 
 export const BROWSER_TOOLS = [
   {
     name: 'browser_status',
     description:
-      "List the built-in browser's tabs you can use (yours and your thread's), with their URL, title, owner and whether the user is controlling them.",
+      "List the browser tabs you can use across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them.",
     readOnly: true,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'browser_open',
     description:
-      "Open a page in Durango Code's built-in browser, a panel beside the chat that the user can watch and take over. Reuses your current tab unless `new_tab` is true or you have none. Use it for local dev servers (http://localhost:…) and any web page; then read the page with browser_snapshot. Returns the tab id.",
+      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id.",
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: 'URL to open (https://…, http://localhost:3000, or a file inside the project). Omit for a blank tab.' },
         new_tab: { type: 'boolean', description: 'Open a new tab even if you already have one (e.g. when working in parallel with other agents).' },
+        target: {
+          type: 'string',
+          enum: ['builtin', 'chrome'],
+          description: 'Which browser to open the tab in: "builtin" (default, isolated panel) or "chrome" (user\'s signed-in Chrome via the Durango Chrome Extension).',
+        },
       },
       additionalProperties: false,
     },
@@ -78,13 +91,14 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline: one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_type and browser_select. Refs from older snapshots stop working, so take a new one after the page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Refs from older snapshots stop working, so take a new one after the page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         screenshot: { type: 'boolean', description: 'Also return a JPEG screenshot. Only when you need to see layout or visuals.' },
+        annotate: { type: 'boolean', description: 'When `screenshot` is true, draw `[eN]` ref badges over elements on the screenshot.' },
         max_chars: {
           type: 'integer',
           minimum: SNAPSHOT_MIN_MAX_CHARS,
@@ -114,6 +128,58 @@ export const BROWSER_TOOLS = [
           description: 'Modifier keys held during the click.',
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_scroll',
+    description:
+      'Scroll the page or a specific element by pixels (`dx`/`dy`), by `direction` + `amount`, or scroll an element ref into view (`into_view: true`).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        ref: { type: 'string', description: 'Optional element ref from browser_snapshot to scroll over or scroll into view.' },
+        x: { type: 'number', description: 'Viewport x coordinate to scroll at (default center).' },
+        y: { type: 'number', description: 'Viewport y coordinate to scroll at (default center).' },
+        dx: { type: 'number', description: 'Horizontal scroll delta in pixels (positive scrolls right).' },
+        dy: { type: 'number', description: 'Vertical scroll delta in pixels (positive scrolls down).' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Scroll direction (used with `amount`).' },
+        amount: { type: 'number', minimum: 1, description: 'Distance in pixels for `direction` (default 500).' },
+        into_view: { type: 'boolean', description: 'Scroll the `ref` element into view instead of sending wheel deltas.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_hover',
+    description: 'Move the mouse pointer over an element `ref` or viewport `x`/`y` coordinates to trigger hover menus or tooltips.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        ref: { type: 'string', description: 'Element ref from the latest browser_snapshot, e.g. "e12".' },
+        x: { type: 'number', description: 'Viewport x coordinate in CSS pixels (instead of ref).' },
+        y: { type: 'number', description: 'Viewport y coordinate in CSS pixels (instead of ref).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_upload',
+    description: 'Set one or more local file paths on a file input `<input type="file">` by its snapshot ref.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        ref: { type: 'string', description: 'Ref of the file input element from browser_snapshot.' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Absolute or relative local file paths to attach to the file input.',
+        },
+      },
+      required: ['ref', 'files'],
       additionalProperties: false,
     },
   },
@@ -183,6 +249,38 @@ export const BROWSER_TOOLS = [
     },
   },
   {
+    name: 'browser_console',
+    description: `Read recent console messages and errors recorded in a tab (up to the last 100 entries). ${UNTRUSTED_NOTE}`,
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        level: {
+          type: 'string',
+          enum: ['log', 'info', 'warn', 'warning', 'error', 'debug'],
+          description: 'Optional console level filter.',
+        },
+        clear: { type: 'boolean', description: 'Clear the tab\'s console buffer after reading.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_network',
+    description: `Read recent network requests, responses and failures recorded in a tab (up to the last 100 entries). ${UNTRUSTED_NOTE}`,
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        failed_only: { type: 'boolean', description: 'Only return failed requests (HTTP >= 400 or network errors).' },
+        clear: { type: 'boolean', description: 'Clear the tab\'s network buffer after reading.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_wait_for',
     description: 'Wait until text appears or disappears in a tab, or its URL contains a string.',
     inputSchema: {
@@ -241,7 +339,7 @@ export const READ_ONLY_BROWSER_TOOL_NAMES = Object.freeze(
   BROWSER_TOOLS.filter((tool) => tool.readOnly).map((tool) => tool.name)
 );
 
-/** Tools listed for a run: Read only gets status and snapshots of existing tabs. */
+/** Tools listed for a run: Read only gets status, snapshots, console and network of existing tabs. */
 export const browserToolsForAccessMode = (accessMode) =>
   accessMode === 'read-only' ? BROWSER_TOOLS.filter((tool) => tool.readOnly) : BROWSER_TOOLS;
 
@@ -280,7 +378,7 @@ export const BUILTIN_BROWSER_TIPS = builtinBrowserTips(null);
 
 // ---- Modes -------------------------------------------------------------------
 
-export const CLAUDE_BROWSER_MODES = ['builtin', 'chrome', 'off'];
+export const CLAUDE_BROWSER_MODES = ['builtin', 'chrome', 'durango-chrome', 'off'];
 
 /** Claude's browser setting, migrating the old `chrome: true` toggle. */
 export const claudeBrowserSetting = (providerOptions) => {
@@ -291,38 +389,56 @@ export const claudeBrowserSetting = (providerOptions) => {
 
 /**
  * Which browsers a run gets. The built-in browser comes with every mode but
- * 'off'; 'chrome' (Claude in Chrome) and 'external' (Codex's Chrome extension
- * or chrome-devtools MCP on the user's Chrome) add the user's signed-in Chrome
- * on top, for anything behind a login.
- * @returns {'builtin' | 'chrome' | 'external' | 'off'}
+ * 'off'; 'durango-chrome' (Durango Chrome Extension, available to every
+ * provider), 'chrome' (Claude in Chrome) and 'external' (Codex's Chrome
+ * extension or chrome-devtools MCP on the user's Chrome) add the user's
+ * signed-in Chrome on top, for anything behind a login.
+ * @returns {'builtin' | 'durango-chrome' | 'chrome' | 'external' | 'off'}
  */
-export const browserModeFor = (providerId, providerOptions, accessMode) => {
+export const browserModeFor = (providerId, providerOptions, accessMode, { chromeConnected = false } = {}) => {
   const options = providerOptions && typeof providerOptions === 'object' ? providerOptions : {};
   if (providerId === 'claude') {
     const setting = claudeBrowserSetting(options);
-    // Claude in Chrome drives signed-in external state: never in Read only,
-    // which keeps read access to the built-in browser.
-    return setting === 'chrome' && accessMode === 'read-only' ? 'builtin' : setting;
+    if (setting === 'chrome') return accessMode === 'read-only' ? 'builtin' : 'chrome';
+    if (setting === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
+    if (setting === 'builtin' && options.browser === undefined && options.chrome !== true && chromeConnected && accessMode !== 'read-only') {
+      return 'durango-chrome';
+    }
+    return setting;
   }
   if (providerId === 'codex') {
     const mode = codexBrowserUseMode(options);
-    if (mode === 'builtin') return 'builtin';
     if (mode === 'disabled') return 'off';
+    if (mode === 'durango-chrome') return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
+    if (mode === 'builtin') {
+      if (options.browserUseMode === undefined && options.browserControl !== true && chromeConnected && accessMode !== 'read-only') {
+        return 'durango-chrome';
+      }
+      return 'builtin';
+    }
     return accessMode === 'read-only' ? 'builtin' : 'external';
   }
-  return options.browser === 'off' ? 'off' : 'builtin';
+  if (options.browser === 'off') return 'off';
+  if (options.browser === 'durango-chrome' || options.browser === 'chrome') {
+    return accessMode === 'read-only' ? 'builtin' : 'durango-chrome';
+  }
+  if (options.browser === 'builtin') return 'builtin';
+  return chromeConnected && accessMode !== 'read-only' ? 'durango-chrome' : 'builtin';
 };
 
 /** Whether a run with this browser mode lists the browser_* tools. */
-export const hasBuiltinBrowser = (mode) => mode === 'builtin' || mode === 'chrome' || mode === 'external';
+export const hasBuiltinBrowser = (mode) =>
+  mode === 'builtin' || mode === 'durango-chrome' || mode === 'chrome' || mode === 'external';
 
 /** The tools that reach the user's signed-in Chrome in this mode, as prompt text; null when none. */
 export const signedInBrowserFor = (mode) =>
-  mode === 'chrome'
-    ? 'Claude in Chrome (the mcp__claude-in-chrome__* tools)'
-    : mode === 'external'
-      ? "the Chrome tools described in this session's browser environment note"
-      : null;
+  mode === 'durango-chrome'
+    ? 'browser_open({ url, target: "chrome" }) via the Durango Chrome Extension (use target: "chrome" for anything behind a login, and target: "builtin" for local dev servers and public previews)'
+    : mode === 'chrome'
+      ? 'Claude in Chrome (the mcp__claude-in-chrome__* tools)'
+      : mode === 'external'
+        ? "the Chrome tools described in this session's browser environment note"
+        : null;
 
 // Login pages: an auth-looking path or host, or a password field in the page.
 const SIGN_IN_URL = /^https?:\/\/(?:(?:accounts|login|signin|auth|sso|id)\.[^/]+|[^/]+\/(?:[^?#]*\/)?(?:log-?in|sign-?in|signon|auth(?:orize)?|oauth2?|sso|session\/new)(?:[/?#.]|$))/i;
@@ -346,7 +462,10 @@ export const signInHint = (signedInBrowser) =>
 
 let manager = null;
 let managerFactory = null;
+let chromeBridge = null;
+let chromeBridgeFactory = null;
 let screenshotDirectory = null;
+
 export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
   if (typeof value === 'function') {
     manager = null;
@@ -357,6 +476,7 @@ export const setBrowserManager = (value, { screenshotsDirectory } = {}) => {
   }
   screenshotDirectory = screenshotsDirectory ?? null;
 };
+
 export const getBrowserManager = () => {
   if (!manager && managerFactory) {
     manager = managerFactory();
@@ -364,12 +484,34 @@ export const getBrowserManager = () => {
   return manager;
 };
 
+export const setChromeBridge = (value) => {
+  if (typeof value === 'function') {
+    chromeBridge = null;
+    chromeBridgeFactory = value;
+  } else {
+    chromeBridge = value;
+    chromeBridgeFactory = null;
+  }
+};
+
+export const getChromeBridge = () => {
+  if (!chromeBridge && chromeBridgeFactory) {
+    chromeBridge = chromeBridgeFactory();
+  }
+  return chromeBridge;
+};
+
+export const isChromeBridgeConnected = () => Boolean(getChromeBridge()?.isConnected?.());
+
 const fail = (text) => ({ ok: false, text });
 
 const describeTabForStatus = (tab, caller) => {
-  const wc = tab.view.webContents;
-  const owner =
-    tab.ownerKey === USER_OWNER
+  const isChrome = tab.backend === 'chrome';
+  const owner = isChrome && tab.openedBy === 'user'
+    ? tab.sharedByUser
+      ? 'shared user Chrome tab'
+      : 'user Chrome tab (read-only — click "Let agent use this tab" in the Durango extension popup to allow actions)'
+    : tab.ownerKey === USER_OWNER
       ? 'opened by the user (needs their "Let agent use")'
       : tab.ownerKey === ownerKeyFor(caller)
         ? 'yours'
@@ -377,8 +519,10 @@ const describeTabForStatus = (tab, caller) => {
           ? 'another agent of this thread'
           : 'a related thread';
   const flags = [owner];
-  if (tab.controller === 'user' && tab.ownerKey !== USER_OWNER) flags.push('the user is controlling it');
-  if (wc.isLoading()) flags.push('loading');
+  if (tab.controller === 'user' && (tab.openedBy === 'agent' || tab.sharedByUser)) {
+    flags.push('the user is controlling it');
+  }
+  if (isTabLoading(tab)) flags.push('loading');
   if (tab.dialog) flags.push(`${tab.dialog.type} dialog open`);
   if (tab.crashed) flags.push('crashed');
   if (tab.viewport) flags.push(`viewport ${tab.viewport.width}×${tab.viewport.height}`);
@@ -388,13 +532,87 @@ const describeTabForStatus = (tab, caller) => {
   return `- ${tab.id} · ${pageLine(tab)} · ${flags.join(' · ')}`;
 };
 
-const statusText = (caller) => {
-  const visible = manager.tabsVisibleTo(caller);
-  if (visible.length === 0) return 'The built-in browser has no tabs you can use. Open one with browser_open.';
-  return [`Built-in browser · ${visible.length} tab${visible.length === 1 ? '' : 's'}:`, ...visible.map((tab) => describeTabForStatus(tab, caller))].join('\n');
+const statusText = async (caller) => {
+  const mgr = getBrowserManager();
+  const chrome = getChromeBridge();
+  const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
+  let chromeTabs = [];
+  const chromeConnected = Boolean(chrome?.isConnected?.());
+  if (chromeConnected) {
+    await chrome.refreshTabs?.().catch(() => {});
+    chromeTabs = chrome.tabsVisibleTo(caller);
+  }
+
+  if (builtinTabs.length === 0 && !chromeConnected) {
+    return 'The built-in browser has no tabs you can use. Open one with browser_open.';
+  }
+
+  const sections = [];
+  if (builtinTabs.length > 0 || !chromeConnected) {
+    sections.push(
+      builtinTabs.length > 0
+        ? [`Built-in browser · ${builtinTabs.length} tab${builtinTabs.length === 1 ? '' : 's'}:`, ...builtinTabs.map((tab) => describeTabForStatus(tab, caller))].join('\n')
+        : 'Built-in browser · 0 tabs.'
+    );
+  }
+  if (chromeConnected) {
+    sections.push(
+      chromeTabs.length > 0
+        ? [`Signed-in Chrome (Durango Extension) · ${chromeTabs.length} tab${chromeTabs.length === 1 ? '' : 's'}:`, ...chromeTabs.map((tab) => describeTabForStatus(tab, caller))].join('\n')
+        : 'Signed-in Chrome (Durango Extension) · 0 tabs. Open one with browser_open({ url, target: "chrome" }).'
+    );
+  }
+  return sections.join('\n\n');
 };
 
-const NO_TAB = /You have no browser tab yet/;
+const NO_TAB = /You have no (?:browser|Chrome) tab yet/;
+
+const resolveBackendTab = (tabArg, caller, { mutating }) => {
+  const mgr = getBrowserManager();
+  const chrome = getChromeBridge();
+  const raw = tabArg !== undefined && tabArg !== null ? String(tabArg).trim() : '';
+
+  if (raw) {
+    if (/^c\d+$/i.test(raw)) {
+      if (!chrome || !chrome.isConnected()) {
+        throw new Error('The Durango Chrome Extension is not connected. Open Settings → Computer Use → Browser use to connect it.');
+      }
+      return { backend: chrome, tab: chrome.resolveTabForCaller(raw, caller, { mutating }) };
+    }
+    if (!mgr) throw new Error('The built-in browser is not available in this Durango Code window.');
+    return { backend: mgr, tab: mgr.resolveTabForCaller(raw, caller, { mutating }) };
+  }
+
+  // Omitted tab id: pick the caller's most recently used tab across backends.
+  let builtinCandidate = null;
+  let builtinError = null;
+  if (mgr) {
+    try {
+      builtinCandidate = mgr.resolveTabForCaller(undefined, caller, { mutating });
+    } catch (error) {
+      builtinError = error;
+    }
+  }
+  let chromeCandidate = null;
+  let chromeError = null;
+  if (chrome?.isConnected?.()) {
+    try {
+      chromeCandidate = chrome.resolveTabForCaller(undefined, caller, { mutating });
+    } catch (error) {
+      chromeError = error;
+    }
+  }
+  if (builtinCandidate && chromeCandidate) {
+    return (chromeCandidate.lastUsedAt ?? 0) > (builtinCandidate.lastUsedAt ?? 0)
+      ? { backend: chrome, tab: chromeCandidate }
+      : { backend: mgr, tab: builtinCandidate };
+  }
+  if (chromeCandidate) return { backend: chrome, tab: chromeCandidate };
+  if (builtinCandidate) return { backend: mgr, tab: builtinCandidate };
+  if (builtinError && !NO_TAB.test(builtinError?.message)) throw builtinError;
+  if (chromeError && !NO_TAB.test(chromeError?.message)) throw chromeError;
+  throw new Error('You have no browser tab yet. Open one with browser_open.');
+};
 
 // A download the action started: waiting for the user, or already saved.
 const downloadNote = (tab) =>
@@ -402,21 +620,10 @@ const downloadNote = (tab) =>
     ? `\n(This started a download of ${tab.pendingDownload.filename}; it waits for the user to approve it in the browser panel. browser_status shows where it was saved once they do.)`
     : '';
 
-/**
- * Runs one browser tool. Never throws: failures come back as { ok: false, text }.
- * @returns {Promise<{ ok: boolean, text: string, images?: Array<{ data: string, mimeType: string }> }>}
- */
-const tabUrl = (tab) => {
-  try {
-    return tab?.view?.webContents?.getURL?.() ?? '';
-  } catch {
-    return '';
-  }
-};
-
 // Steers the model off a login wall in the built-in browser (see signInHint).
+// Never attached to signed-in Chrome tabs.
 const withSignInHint = (result, tab, signedInBrowser, snapshotText = '') =>
-  result && tab && looksLikeSignIn(tabUrl(tab), snapshotText)
+  result && tab && tab.backend !== 'chrome' && looksLikeSignIn(getTabUrl(tab), snapshotText)
     ? { ...result, text: `${result.text}${signInHint(signedInBrowser)}` }
     : result;
 
@@ -445,28 +652,54 @@ const runBrowserToolUnscrubbed = async (
   { threadId, agentId = null, projectPath = null, accessMode = 'full-access', signedInBrowser = null } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
-  if (!getBrowserManager()) return fail('The built-in browser is not available in this Durango Code window.');
+  const mgr = getBrowserManager();
+  const chrome = getChromeBridge();
+  if (!mgr && !chrome) return fail('The built-in browser is not available in this Durango Code window.');
   if (!threadId) return fail('This agent run has no Durango Code thread, so it cannot use the built-in browser.');
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   const caller = { threadId, agentId: agentId || null, projectPath, accessMode };
   if (accessMode === 'read-only' && !READ_ONLY_BROWSER_TOOL_NAMES.includes(name)) {
-    return fail(`${name} is not available in Read only mode; only browser_status and browser_snapshot of existing tabs are.`);
+    return fail(`${name} is not available in Read only mode; only browser_status, browser_snapshot, browser_console and browser_network of existing tabs are.`);
   }
   try {
     switch (name) {
       case 'browser_status':
-        return { ok: true, text: statusText(caller) };
+        return { ok: true, text: await statusText(caller) };
 
       case 'browser_open': {
+        const target = args.target === 'chrome' ? 'chrome' : 'builtin';
+        if (target === 'chrome') {
+          if (!chrome || !chrome.isConnected()) {
+            return fail(
+              'The Durango Chrome Extension is not connected. Open Settings → Computer Use → Browser use in Durango Code to install the Native Host and load the Durango Chrome Extension in Chrome.'
+            );
+          }
+          if (args.new_tab !== true) {
+            let current = null;
+            try {
+              current = chrome.resolveTabForCaller(undefined, caller, { mutating: true });
+            } catch (error) {
+              if (!NO_TAB.test(error?.message)) throw error;
+            }
+            if (current && current.openedBy === 'agent') {
+              const result = await chrome.runOnTab(current, caller, (tab) => chrome.loadUrl(tab, args.url ?? 'about:blank'), { mutating: true });
+              return { ok: result.ok, text: `${result.text} (reused your Chrome tab ${current.id}; pass new_tab: true for another)` };
+            }
+          }
+          const opened = await chrome.openTabForAgent(caller, { url: args.url });
+          return { ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` };
+        }
+
+        if (!mgr) return fail('The built-in browser is not available in this Durango Code window.');
         if (args.new_tab !== true) {
           let current = null;
           try {
-            current = manager.resolveTabForCaller(undefined, caller, { mutating: true });
+            current = mgr.resolveTabForCaller(undefined, caller, { mutating: true });
           } catch (error) {
             if (!NO_TAB.test(error?.message)) throw error;
           }
           if (current) {
-            const result = await manager.runOnTab(current, caller, (tab) => manager.loadUrl(tab, args.url ?? 'about:blank'), { mutating: true });
+            const result = await mgr.runOnTab(current, caller, (tab) => mgr.loadUrl(tab, args.url ?? 'about:blank'), { mutating: true });
             return withSignInHint(
               { ok: result.ok, text: `${result.text} (reused your tab ${current.id}; pass new_tab: true for another)` },
               current,
@@ -474,18 +707,24 @@ const runBrowserToolUnscrubbed = async (
             );
           }
         }
-        const opened = await manager.openTabForAgent(caller, { url: args.url });
+        const opened = await mgr.openTabForAgent(caller, { url: args.url });
         return withSignInHint({ ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` }, opened.tab, signedInBrowser);
       }
 
       case 'browser_navigate': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: true });
-        const navigated = await manager.runOnTab(
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const navigated = await backend.runOnTab(
           tab,
           caller,
           async () => {
-            const wc = tab.view.webContents;
             if (args.action) {
+              if (!hasWebContents(tab)) {
+                return backend.navigateHistory(tab, args.action, {
+                  waitUntil: args.wait_until ?? 'load',
+                  timeoutMs: args.timeout_ms,
+                });
+              }
+              const wc = tab.view.webContents;
               const history = wc.navigationHistory;
               if (args.action === 'back' && !history.canGoBack()) return fail(`Tab ${tab.id} has no page to go back to.`);
               if (args.action === 'forward' && !history.canGoForward()) return fail(`Tab ${tab.id} has no page to go forward to.`);
@@ -501,7 +740,7 @@ const runBrowserToolUnscrubbed = async (
               return describeNavigation(tab, await waiter.promise, timeout);
             }
             if (!args.url) return fail('browser_navigate needs a `url` or an `action`.');
-            return manager.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms });
+            return backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms });
           },
           { mutating: true }
         );
@@ -509,13 +748,12 @@ const runBrowserToolUnscrubbed = async (
       }
 
       case 'browser_snapshot': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: false });
-        return await manager.runOnTab(
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        return await backend.runOnTab(
           tab,
           caller,
           async () => {
             if (tab.dialog) {
-              // The page is blocked behind the dialog; its tree can't be read.
               return {
                 ok: true,
                 text: `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}${tab.dialog.defaultPrompt ? ` (default ${JSON.stringify(tab.dialog.defaultPrompt)})` : ''}. Answer it with browser_dialog before anything else.`,
@@ -523,15 +761,21 @@ const runBrowserToolUnscrubbed = async (
             }
             const notes = [];
             if (tab.controller === 'user' && tab.ownerKey !== USER_OWNER) notes.push('(The user is controlling this tab; you can read it but not act on it.)');
+            if (tab.backend === 'chrome' && tab.openedBy === 'user' && !tab.sharedByUser) {
+              notes.push('(This is a user Chrome tab: read-only until they click "Let agent use this tab" in the Durango Chrome extension popup.)');
+            }
             if (tab.lastBlocked) notes.push(`(Last navigation was blocked: ${tab.lastBlocked})`);
             const snapshot = await snapshotTab(tab, { maxChars: args.max_chars, notes });
             const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshot.text);
             if (args.screenshot !== true) return hinted({ ok: true, text: snapshot.text });
             try {
-              const shot = await captureScreenshot(tab, { directory: screenshotDirectory });
+              const shot = await captureScreenshot(tab, {
+                directory: screenshotDirectory,
+                annotate: args.annotate === true,
+              });
               return hinted({
                 ok: true,
-                text: `${snapshot.text}\n\nScreenshot (${shot.width}×${shot.height}) saved to ${shot.filePath}`,
+                text: `${snapshot.text}\n\nScreenshot (${shot.width}×${shot.height}${args.annotate ? ', annotated' : ''})${shot.filePath ? ` saved to ${shot.filePath}` : ''}`,
                 images: [{ data: shot.data, mimeType: shot.mimeType }],
               });
             } catch (error) {
@@ -543,39 +787,53 @@ const runBrowserToolUnscrubbed = async (
       }
 
       case 'browser_click':
+      case 'browser_scroll':
+      case 'browser_hover':
+      case 'browser_upload':
       case 'browser_type':
       case 'browser_press':
       case 'browser_select':
       case 'browser_evaluate':
       case 'browser_resize': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
         const action = {
           browser_click: clickAction,
+          browser_scroll: scrollAction,
+          browser_hover: hoverAction,
+          browser_upload: uploadAction,
           browser_type: typeAction,
           browser_press: pressAction,
           browser_select: selectAction,
           browser_evaluate: evaluateAction,
           browser_resize: resizeAction,
         }[name];
-        const text = await manager.runOnTab(tab, caller, () => action(tab, args), { mutating: true });
+        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: true });
         return { ok: true, text: `${text}${downloadNote(tab)}` };
       }
 
+      case 'browser_console':
+      case 'browser_network': {
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        const action = name === 'browser_console' ? consoleAction : networkAction;
+        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: false, allowDialog: true });
+        return { ok: true, text };
+      }
+
       case 'browser_wait_for': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: false });
-        const text = await manager.runOnTab(tab, caller, () => waitForAction(tab, args), { mutating: false });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: false });
+        const text = await backend.runOnTab(tab, caller, () => waitForAction(tab, args), { mutating: false });
         return { ok: true, text };
       }
 
       case 'browser_dialog': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: true });
-        const text = await manager.runOnTab(tab, caller, () => dialogAction(tab, args), { mutating: true, allowDialog: true });
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        const text = await backend.runOnTab(tab, caller, () => dialogAction(tab, args), { mutating: true, allowDialog: true });
         return { ok: true, text };
       }
 
       case 'browser_close': {
-        const tab = manager.resolveTabForCaller(args.tab, caller, { mutating: true });
-        manager.closeTab(tab);
+        const { backend, tab } = resolveBackendTab(args.tab, caller, { mutating: true });
+        await backend.closeTab(tab);
         return { ok: true, text: `Closed tab ${tab.id}.` };
       }
 

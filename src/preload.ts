@@ -327,8 +327,12 @@ const orionApi: OrionBridgeApi = {
       ipcRenderer.invoke(IPC_CHANNELS.browser.closeThreadTabs, { threadId, finished: options?.finished === true }),
     setThreadParents: (parents) => ipcRenderer.invoke(IPC_CHANNELS.browser.setThreadParents, parents),
     clearData: () => ipcRenderer.invoke(IPC_CHANNELS.browser.clearData),
+    chromeStatus: () => ipcRenderer.invoke(IPC_CHANNELS.browser.chromeStatus),
+    installChromeHost: () => ipcRenderer.invoke(IPC_CHANNELS.browser.installChromeHost),
+    openChromeExtensionFolder: () => ipcRenderer.invoke(IPC_CHANNELS.browser.openChromeExtensionFolder),
   },
   onBrowserState: (callback) => subscribe(IPC_CHANNELS.browser.state, callback),
+  onBrowserChromeState: (callback) => subscribe(IPC_CHANNELS.browser.chromeState, callback),
   // request_user_action / resolve_user_action from any agent run.
   onUserAction: (callback) => subscribe(IPC_CHANNELS.agent.userAction, callback),
   // Tells an agent a user action is done without interrupting it.

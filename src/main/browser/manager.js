@@ -33,7 +33,7 @@ import {
   releaseDownloadPath,
   setBrowserDownloadHandlers,
 } from './security.js';
-import { answerTabDialog, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
+import { answerTabDialog, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
 
 const HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const STATE_DEBOUNCE_MS = 40;
@@ -254,6 +254,7 @@ export const createBrowserManager = ({
     nextTabNumber += 1;
     const tab = {
       id,
+      backend: 'builtin',
       view,
       window: null,
       ownerKey,
@@ -265,6 +266,9 @@ export const createBrowserManager = ({
       fullAccess,
       pendingDownload: null,
       refs: createRefState(),
+      telemetry: createTabTelemetry(),
+      oopifSessions: new Map(),
+      oopifOwnerNodes: new Map(),
       dialog: null,
       // A click's press whose mousedown opened a JavaScript dialog: the
       // release is still owed (settlePendingPress in actions.js).
@@ -331,7 +335,28 @@ export const createBrowserManager = ({
       },
       onMainFrameNavigated: () => {
         abandonPendingPress();
+        tab.oopifSessions.clear();
+        tab.oopifOwnerNodes.clear();
         invalidateRefs(tab.refs, 'navigation');
+      },
+      onConsole: (params) => tab.telemetry.recordConsole(params),
+      onNetworkRequest: (params) => tab.telemetry.recordNetworkRequest(params),
+      onNetworkResponse: (params) => tab.telemetry.recordNetworkResponse(params),
+      onNetworkFailed: (params) => tab.telemetry.recordNetworkFailed(params),
+      onTargetAttached: (params) => {
+        if (params?.sessionId && params?.targetInfo) {
+          tab.oopifSessions.set(params.sessionId, {
+            targetId: params.targetInfo.targetId,
+            type: params.targetInfo.type,
+            url: params.targetInfo.url || '',
+          });
+        }
+      },
+      onTargetDetached: (params) => {
+        if (params?.sessionId) {
+          tab.oopifSessions.delete(params.sessionId);
+          tab.oopifOwnerNodes.delete(params.sessionId);
+        }
       },
     });
     attachGuestPolicy(wc, {
@@ -628,15 +653,17 @@ export const createBrowserManager = ({
       }
       touch(tab, caller);
       // Every agent use, reads included, runs on an awake tab and restarts
-      // its idle-close clock.
-      const release = await wakeTab(tab, { focus: true });
+      // its idle-close clock. Skip focus emulation while a JS dialog blocks the
+      // renderer, otherwise Emulation.setFocusEmulationEnabled waits on the
+      // blocked renderer until the CDP timeout fires.
+      const release = await wakeTab(tab, { focus: !tab.dialog });
       try {
         if (mutating) {
           tab.agentBusy += 1;
           tab.lastAgentActionAt = Date.now();
           scheduleState();
           try {
-            if (tab.controller !== 'user') await setFocusEmulation(tab, true);
+            if (tab.controller !== 'user' && !tab.dialog && !tab.focusEmulated) await setFocusEmulation(tab, true);
             checkAccess();
             // A press still held from a click whose mousedown opened a dialog
             // is let go before this action sends anything.

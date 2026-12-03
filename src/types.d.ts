@@ -1703,6 +1703,22 @@ type OrionCodexBrowserIntegrationStatus = {
     event?: { type: 'agent-opened' | 'popup-opened' | 'dialog-opened' | 'dialog-closed' | 'download-requested'; tabId: string; threadId: string | null; ownerKey?: string; openerTabId?: string };
   };
 
+  type OrionChromeBridgeState = {
+    connected: boolean;
+    tabCount: number;
+    agentTabCount: number;
+    sharedTabCount: number;
+  };
+
+  type OrionChromeExtensionStatus = OrionChromeBridgeState & {
+    nativeHostInstalled: boolean;
+    nativeHostPaths: string[];
+    extensionId: string;
+    extensionDir: string;
+    socketPath: string;
+    detail: string;
+  };
+
   type OrionBrowserResult = { ok: boolean; error?: string };
 
   type OrionBrowserApi = {
@@ -1727,6 +1743,9 @@ type OrionCodexBrowserIntegrationStatus = {
     closeThreadTabs: (threadId: string, options?: { finished?: boolean }) => Promise<OrionBrowserResult>;
     setThreadParents: (parents: Record<string, string>) => Promise<OrionBrowserResult>;
     clearData: () => Promise<OrionBrowserResult>;
+    chromeStatus: () => Promise<OrionChromeExtensionStatus>;
+    installChromeHost: () => Promise<OrionBrowserResult & { status?: OrionChromeExtensionStatus }>;
+    openChromeExtensionFolder: () => Promise<OrionBrowserResult & { path?: string }>;
   };
 
   interface Window {
@@ -2789,8 +2808,8 @@ type OrionCodexBrowserIntegrationStatus = {
           chrome?: boolean;
           browserControl?: boolean;
           browserAutoConnect?: boolean;
-          browserUseMode?: 'disabled' | 'builtin' | 'extension' | 'mcp';
-          browser?: 'builtin' | 'chrome' | 'off';
+          browserUseMode?: 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'mcp';
+          browser?: 'builtin' | 'durango-chrome' | 'chrome' | 'off';
           antigravitySandbox?: boolean;
           antigravityAgent?: string;
           antigravityAdditionalDirectories?: string[];
@@ -3038,6 +3057,7 @@ type OrionCodexBrowserIntegrationStatus = {
       onSubagentStopRequest(callback: (request: SubagentStopRequest) => void): () => void;
       browser: OrionBrowserApi;
       onBrowserState: (callback: (state: OrionBrowserState) => void) => () => void;
+      onBrowserChromeState: (callback: (state: OrionChromeBridgeState) => void) => () => void;
       onUserAction: (
         callback: (
           request:

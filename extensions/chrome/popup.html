@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Durango Code Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="brand">
+        <img src="icon-48.png" alt="" class="logo" />
+        <div>
+          <div class="title">Durango Code</div>
+          <div class="status-row">
+            <span id="status-dot" class="dot disconnected"></span>
+            <span id="status-text" class="status-text">Checking…</span>
+          </div>
+        </div>
+      </div>
+      <button id="reconnect-btn" class="btn btn-subtle" type="button" hidden>Reconnect</button>
+    </header>
+
+    <section id="active-section" class="section" hidden>
+      <div class="section-label">Current tab</div>
+      <div class="card">
+        <div class="tab-info">
+          <div id="active-title" class="tab-title"></div>
+          <div id="active-url" class="tab-url"></div>
+        </div>
+        <div class="card-actions">
+          <button id="share-btn" class="btn btn-primary" type="button"></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-label">
+        <span>Active agent tabs</span>
+        <span id="agent-count" class="count">0</span>
+      </div>
+      <div id="agent-list" class="tab-list"></div>
+      <div id="agent-empty" class="empty">
+        No Durango agent tabs open. Agents open their own tabs in a "Durango" group when they need your signed-in Chrome.
+      </div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

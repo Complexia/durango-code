@@ -35,7 +35,7 @@ import {
   ORION_PROJECT_NOTES_TOOL_NAMES,
 } from './thread-reader-routing.js';
 import { machineToolsAvailable, machineToolsForAccessMode, machineToolsPromptHint, runMachineTool } from './machine-tools.js';
-import { browserModeFor, browserToolsForAccessMode, builtinBrowserTips, hasBuiltinBrowser, runBrowserTool, signedInBrowserFor } from './browser-tools.js';
+import { browserModeFor, browserToolsForAccessMode, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeConnected, runBrowserTool, signedInBrowserFor } from './browser-tools.js';
 import { DEVICE_TOOL_DESCRIPTIONS, DEVICE_TOOL_INPUT_SCHEMAS, DEVICE_TOOLS_PROMPT_HINT, runDeviceTool } from './device-tools.js';
 import { agentDeviceAccessAllowed, getCachedDeviceSettings } from './devices/device-settings.js';
 import { THEME_TOOLS_PROMPT_HINT, themeMcpToolDefinitions, runThemeTool } from './theme-tools.js';
@@ -961,7 +961,9 @@ export const claudeSdkOptionsForInput = (model, input) => {
   // Browser MCP tools can mutate signed-in external state, so Read only must
   // not expose or pre-approve them even though the filesystem sandbox would
   // otherwise remain intact (browserModeFor turns Chrome off there).
-  const browser = browserModeFor('claude', providerOptions, accessMode);
+  const browser = browserModeFor('claude', providerOptions, accessMode, {
+    chromeConnected: isChromeBridgeConnected(),
+  });
   const chrome = browser === 'chrome';
   const allowedTools =
     accessMode !== 'full-access'

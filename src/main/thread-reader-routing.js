@@ -63,9 +63,14 @@ export const orionAppToolNamesForAccessMode = (accessMode) =>
 
 // The built-in browser's tools (browser-tools.js) are only listed for runs
 // that use it. Like Claude in Chrome under Workspace write they are
-// pre-approved; Read only lists just these two, which read existing tabs.
+// pre-approved; Read only lists just these read-only tools on existing tabs.
 // test-builtin-browser.mjs keeps this list equal to the tools marked readOnly.
-export const BROWSER_READ_TOOL_NAMES = Object.freeze(['browser_status', 'browser_snapshot']);
+export const BROWSER_READ_TOOL_NAMES = Object.freeze([
+  'browser_status',
+  'browser_snapshot',
+  'browser_console',
+  'browser_network',
+]);
 // Simulator tools (device-tools.js), offered only when the user let agents
 // use devices. Listing and screenshots only read; opening boots a simulator
 // and closing can shut one down, so Read only leaves those two unapproved.

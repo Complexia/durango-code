@@ -1,6 +1,7 @@
-// Page actions of the built-in browser, run against one tab through CDP and
-// Electron's webContents input APIs. Every action throws an Error whose
-// message is safe to hand to the model; manager.js turns it into a tool error.
+// Page actions of Durango Code's browser backend (both Built-in Electron tabs
+// and Signed-in Chrome tabs via CDP). Every action throws an Error whose
+// message is safe to hand to the model; browser-tools.js turns it into a tool
+// error.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { beginRefGeneration, resolveRef } from './policy.js';
@@ -11,6 +12,8 @@ export const NAVIGATION_DEFAULT_TIMEOUT_MS = 15_000;
 export const NAVIGATION_MAX_TIMEOUT_MS = 30_000;
 export const WAIT_FOR_DEFAULT_TIMEOUT_MS = 10_000;
 export const SCREENSHOT_MAX_WIDTH = 1280;
+export const TELEMETRY_MAX_ENTRIES = 100;
+export const ANNOTATE_MAX_REFS = 120;
 export const RESIZE_PRESETS = {
   mobile: { width: 390, height: 844, mobile: true, deviceScaleFactor: 3 },
   tablet: { width: 820, height: 1180, mobile: true, deviceScaleFactor: 2 },
@@ -24,9 +27,194 @@ const clampTimeout = (value, fallback, max) => {
   return Math.min(max, Math.max(100, Math.round(number)));
 };
 
-export const pageLine = (tab) => {
-  const wc = tab.view.webContents;
-  return `${wc.getURL() || 'about:blank'} · ${JSON.stringify(wc.getTitle() || '')}`;
+export const hasWebContents = (tab) => Boolean(tab?.view?.webContents);
+
+export const getTabUrl = (tab) => {
+  if (typeof tab?.getUrl === 'function') return tab.getUrl() || '';
+  try {
+    return tab?.view?.webContents?.getURL?.() || '';
+  } catch {
+    return '';
+  }
+};
+
+export const getTabTitle = (tab) => {
+  if (typeof tab?.getTitle === 'function') return tab.getTitle() || '';
+  try {
+    return tab?.view?.webContents?.getTitle?.() || '';
+  } catch {
+    return '';
+  }
+};
+
+export const isTabLoading = (tab) => {
+  if (typeof tab?.isLoading === 'function') return Boolean(tab.isLoading());
+  try {
+    return Boolean(tab?.view?.webContents?.isLoading?.());
+  } catch {
+    return false;
+  }
+};
+
+export const pageLine = (tab) =>
+  `${getTabUrl(tab) || 'about:blank'} · ${JSON.stringify(getTabTitle(tab) || '')}`;
+
+const sendCdp = (tab, method, params = {}, timeoutMs, sessionId = null) => {
+  if (sessionId && typeof tab.cdp?.sendToSession === 'function') {
+    return tab.cdp.sendToSession(sessionId, method, params, timeoutMs);
+  }
+  return tab.cdp.send(method, params, timeoutMs);
+};
+
+// ---- Telemetry ring buffers (console + network) ------------------------------
+
+const formatRemoteArg = (arg) => {
+  if (!arg || typeof arg !== 'object') return String(arg ?? '');
+  if ('value' in arg) {
+    if (typeof arg.value === 'string') return arg.value;
+    try {
+      return JSON.stringify(arg.value);
+    } catch {
+      return String(arg.value);
+    }
+  }
+  if (typeof arg.description === 'string') return arg.description;
+  if (typeof arg.unserializableValue === 'string') return arg.unserializableValue;
+  return String(arg.type ?? '');
+};
+
+export const createTabTelemetry = ({
+  maxConsole = TELEMETRY_MAX_ENTRIES,
+  maxNetwork = TELEMETRY_MAX_ENTRIES,
+} = {}) => {
+  let consoleEntries = [];
+  let networkEntries = [];
+  const networkById = new Map();
+
+  const recordConsole = (params = {}) => {
+    const args = Array.isArray(params.args) ? params.args : [];
+    const text = args.map(formatRemoteArg).join(' ').slice(0, 2000);
+    const frame = params.stackTrace?.callFrames?.[0];
+    consoleEntries.push({
+      ts: Date.now(),
+      level: String(params.type || 'log'),
+      text,
+      url: typeof frame?.url === 'string' ? frame.url : '',
+      line: typeof frame?.lineNumber === 'number' ? frame.lineNumber + 1 : null,
+    });
+    if (consoleEntries.length > maxConsole) {
+      consoleEntries = consoleEntries.slice(consoleEntries.length - maxConsole);
+    }
+  };
+
+  const recordNetworkRequest = (params = {}) => {
+    const requestId = String(params.requestId ?? '');
+    if (!requestId) return;
+    const entry = {
+      requestId,
+      ts: Date.now(),
+      method: String(params.request?.method || 'GET'),
+      url: String(params.request?.url || ''),
+      type: String(params.type || ''),
+      status: null,
+      statusText: '',
+      mimeType: '',
+      ok: null,
+      failed: false,
+      errorText: '',
+    };
+    const existing = networkById.get(requestId);
+    if (existing) {
+      Object.assign(existing, entry);
+      return;
+    }
+    networkEntries.push(entry);
+    networkById.set(requestId, entry);
+    while (networkEntries.length > maxNetwork) {
+      const dropped = networkEntries.shift();
+      if (dropped) networkById.delete(dropped.requestId);
+    }
+  };
+
+  const recordNetworkResponse = (params = {}) => {
+    const requestId = String(params.requestId ?? '');
+    const response = params.response || {};
+    let entry = networkById.get(requestId);
+    if (!entry) {
+      entry = {
+        requestId,
+        ts: Date.now(),
+        method: 'GET',
+        url: String(response.url || ''),
+        type: String(params.type || ''),
+        status: null,
+        statusText: '',
+        mimeType: '',
+        ok: null,
+        failed: false,
+        errorText: '',
+      };
+      networkEntries.push(entry);
+      if (requestId) networkById.set(requestId, entry);
+      while (networkEntries.length > maxNetwork) {
+        const dropped = networkEntries.shift();
+        if (dropped) networkById.delete(dropped.requestId);
+      }
+    }
+    const status = typeof response.status === 'number' ? response.status : null;
+    entry.status = status;
+    entry.statusText = String(response.statusText || '');
+    entry.mimeType = String(response.mimeType || '');
+    if (status !== null) {
+      entry.ok = status < 400;
+      entry.failed = status >= 400;
+    }
+  };
+
+  const recordNetworkFailed = (params = {}) => {
+    const requestId = String(params.requestId ?? '');
+    const entry = networkById.get(requestId);
+    if (!entry) return;
+    entry.failed = true;
+    entry.ok = false;
+    entry.errorText = String(params.errorText || (params.canceled ? 'canceled' : 'failed'));
+  };
+
+  const getConsole = ({ level, clear = false } = {}) => {
+    const normalized = typeof level === 'string' && level.trim() ? level.trim().toLowerCase() : null;
+    const filtered = normalized
+      ? consoleEntries.filter((entry) => entry.level.toLowerCase() === normalized)
+      : [...consoleEntries];
+    if (clear) consoleEntries = [];
+    return filtered;
+  };
+
+  const getNetwork = ({ failedOnly = false, clear = false } = {}) => {
+    const filtered = failedOnly
+      ? networkEntries.filter((entry) => entry.failed === true)
+      : [...networkEntries];
+    if (clear) {
+      networkEntries = [];
+      networkById.clear();
+    }
+    return filtered;
+  };
+
+  const clear = () => {
+    consoleEntries = [];
+    networkEntries = [];
+    networkById.clear();
+  };
+
+  return {
+    recordConsole,
+    recordNetworkRequest,
+    recordNetworkResponse,
+    recordNetworkFailed,
+    getConsole,
+    getNetwork,
+    clear,
+  };
 };
 
 // ---- Snapshots ---------------------------------------------------------------
@@ -43,17 +231,20 @@ const flattenFrames = (frameTree) => {
   return out;
 };
 
-const maskedNodeIds = async (cdp) => {
+const maskedNodeIds = async (tab, sessionId = null) => {
   const ids = new Set();
   try {
-    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
-    const { nodeIds } = await cdp.send('DOM.querySelectorAll', {
-      nodeId: root.nodeId,
-      selector: 'input[type="password" i]',
-    });
+    const { root } = await sendCdp(tab, 'DOM.getDocument', { depth: 0 }, 2_000, sessionId);
+    const { nodeIds } = await sendCdp(
+      tab,
+      'DOM.querySelectorAll',
+      { nodeId: root.nodeId, selector: 'input[type="password" i]' },
+      2_000,
+      sessionId
+    );
     for (const nodeId of nodeIds ?? []) {
       try {
-        const { node } = await cdp.send('DOM.describeNode', { nodeId });
+        const { node } = await sendCdp(tab, 'DOM.describeNode', { nodeId }, 2_000, sessionId);
         if (typeof node?.backendNodeId === 'number') ids.add(node.backendNodeId);
       } catch {}
     }
@@ -65,30 +256,115 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
   const { cdp } = tab;
   const { nodes } = await cdp.send('Accessibility.getFullAXTree', {});
   const frames = new Map();
+  const extraFrames = [];
+  const oopifOwnerNodes = new Map(); // sessionId -> iframe backendNodeId in main frame
+  const usedOopifSessions = new Set();
+
+  const findOopifSession = (frame) => {
+    if (!tab.oopifSessions || tab.oopifSessions.size === 0) return null;
+    for (const [sessionId, info] of tab.oopifSessions.entries()) {
+      if (usedOopifSessions.has(sessionId)) continue;
+      if (info.targetId === frame.id || (frame.url && info.url && info.url === frame.url)) {
+        return { sessionId, info };
+      }
+    }
+    return null;
+  };
+
   try {
     const { frameTree } = await cdp.send('Page.getFrameTree', {});
-    for (const frame of flattenFrames(frameTree).slice(0, 20)) {
+    const childFrames = flattenFrames(frameTree).slice(0, 20);
+    const oopifCandidates = [];
+    for (const frame of childFrames) {
+      let owner = null;
       try {
-        const owner = await cdp.send('DOM.getFrameOwner', { frameId: frame.id });
+        owner = await cdp.send('DOM.getFrameOwner', { frameId: frame.id });
+      } catch {}
+      try {
         const { nodes: frameNodes } = await cdp.send('Accessibility.getFullAXTree', { frameId: frame.id });
         if (typeof owner?.backendNodeId === 'number' && frameNodes?.length) {
           frames.set(owner.backendNodeId, frameNodes);
+          continue;
         }
       } catch {
-        // Cross-process (out-of-process) frames have their own target; v1
-        // reads only same-process frames.
+        // Cross-process (OOPIF) frames have their own target session.
+        oopifCandidates.push({ frame, owner });
+      }
+    }
+    if (oopifCandidates.length > 0) {
+      // Best-effort OOPIF attachment so cross-origin iframes (OAuth, Stripe,
+      // previews) show up in the accessibility outline with working refs.
+      if (!tab.autoAttachEnabled) {
+        await cdp
+          .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, 2_000)
+          .then(() => {
+            tab.autoAttachEnabled = true;
+          })
+          .catch(() => {});
+      }
+      for (const { frame, owner } of oopifCandidates) {
+        const oopif = findOopifSession(frame);
+        if (!oopif) continue;
+        usedOopifSessions.add(oopif.sessionId);
+        try {
+          await sendCdp(tab, 'Accessibility.enable', {}, 2_000, oopif.sessionId).catch(() => {});
+          await sendCdp(tab, 'DOM.enable', {}, 2_000, oopif.sessionId).catch(() => {});
+          const { nodes: oopifNodes } = await sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, oopif.sessionId);
+          const oopifMasked = await maskedNodeIds(tab, oopif.sessionId);
+          if (oopifNodes?.length) {
+            if (typeof owner?.backendNodeId === 'number') {
+              oopifOwnerNodes.set(oopif.sessionId, owner.backendNodeId);
+              frames.set(owner.backendNodeId, {
+                nodes: oopifNodes,
+                sessionId: oopif.sessionId,
+                maskedNodeIds: oopifMasked,
+              });
+            } else {
+              extraFrames.push({
+                url: oopif.info.url || frame.url || '',
+                nodes: oopifNodes,
+                sessionId: oopif.sessionId,
+                maskedNodeIds: oopifMasked,
+              });
+            }
+          }
+        } catch {}
       }
     }
   } catch {}
-  const masked = await maskedNodeIds(cdp);
+
+  // Include any attached OOPIF iframe targets that weren't matched via Page.getFrameTree.
+  if (tab.oopifSessions && tab.oopifSessions.size > 0) {
+    for (const [sessionId, info] of tab.oopifSessions.entries()) {
+      if (usedOopifSessions.has(sessionId)) continue;
+      if (info.type && info.type !== 'iframe') continue;
+      try {
+        await sendCdp(tab, 'Accessibility.enable', {}, 2_000, sessionId).catch(() => {});
+        await sendCdp(tab, 'DOM.enable', {}, 2_000, sessionId).catch(() => {});
+        const { nodes: oopifNodes } = await sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, sessionId);
+        const oopifMasked = await maskedNodeIds(tab, sessionId);
+        if (oopifNodes?.length) {
+          extraFrames.push({
+            url: info.url || '',
+            nodes: oopifNodes,
+            sessionId,
+            maskedNodeIds: oopifMasked,
+          });
+        }
+      } catch {}
+    }
+  }
+
+  tab.oopifOwnerNodes = oopifOwnerNodes;
+  const masked = await maskedNodeIds(tab);
   const allocateRef = beginRefGeneration(tab.refs);
-  const wc = tab.view.webContents;
   return buildSnapshot({
     tabId: tab.id,
-    url: wc.getURL(),
-    title: wc.getTitle(),
+    url: getTabUrl(tab),
+    title: getTabTitle(tab),
     nodes,
     frames,
+    extraFrames,
     maskedNodeIds: masked,
     allocateRef,
     maxChars,
@@ -98,15 +374,15 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
 
 // ---- Element helpers ---------------------------------------------------------
 
-const backendNodeForRef = (tab, ref) => {
+const targetForRef = (tab, ref) => {
   const resolved = resolveRef(tab.refs, ref);
   if (!resolved.ok) throw new Error(resolved.reason);
-  return resolved.backendNodeId;
+  return { backendNodeId: resolved.backendNodeId, sessionId: resolved.sessionId ?? null };
 };
 
-const resolveObject = async (cdp, backendNodeId, ref) => {
+const resolveObject = async (tab, backendNodeId, ref, sessionId = null) => {
   try {
-    const { object } = await cdp.send('DOM.resolveNode', { backendNodeId });
+    const { object } = await sendCdp(tab, 'DOM.resolveNode', { backendNodeId }, undefined, sessionId);
     if (!object?.objectId) throw new Error('no object');
     return object.objectId;
   } catch {
@@ -114,16 +390,22 @@ const resolveObject = async (cdp, backendNodeId, ref) => {
   }
 };
 
-const callOn = async (cdp, objectId, functionDeclaration, args = []) => {
-  const { result, exceptionDetails } = await cdp.send('Runtime.callFunctionOn', {
-    objectId,
-    functionDeclaration,
-    arguments: args.map((value) =>
-      value && typeof value === 'object' && 'objectId' in value ? value : { value }
-    ),
-    returnByValue: true,
-    awaitPromise: true,
-  });
+const callOn = async (tab, objectId, functionDeclaration, args = [], sessionId = null) => {
+  const { result, exceptionDetails } = await sendCdp(
+    tab,
+    'Runtime.callFunctionOn',
+    {
+      objectId,
+      functionDeclaration,
+      arguments: args.map((value) =>
+        value && typeof value === 'object' && 'objectId' in value ? value : { value }
+      ),
+      returnByValue: true,
+      awaitPromise: true,
+    },
+    undefined,
+    sessionId
+  );
   if (exceptionDetails) {
     throw new Error(exceptionDetails.exception?.description || exceptionDetails.text || 'Script failed.');
   }
@@ -153,61 +435,87 @@ const CONTAINS_HIT = `function (hit) {
   return Boolean(label && (label.control === this || label.contains(this)));
 }`;
 
-const centerOfQuads = (quads) => {
+const boundsOfQuads = (quads) => {
   for (const quad of quads ?? []) {
     const xs = [quad[0], quad[2], quad[4], quad[6]];
     const ys = [quad[1], quad[3], quad[5], quad[7]];
-    const width = Math.max(...xs) - Math.min(...xs);
-    const height = Math.max(...ys) - Math.min(...ys);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const width = maxX - minX;
+    const height = maxY - minY;
     if (width < 1 || height < 1) continue;
-    return { x: xs.reduce((a, b) => a + b, 0) / 4, y: ys.reduce((a, b) => a + b, 0) / 4 };
+    return {
+      x: minX,
+      y: minY,
+      width,
+      height,
+      cx: xs.reduce((a, b) => a + b, 0) / 4,
+      cy: ys.reduce((a, b) => a + b, 0) / 4,
+    };
   }
   return null;
 };
 
-// Scrolls the element into view and finds a clickable point; refuses with
-// what is on top when another element would take the click.
-const clickPointForRef = async (tab, ref) => {
-  const { cdp } = tab;
-  const backendNodeId = backendNodeForRef(tab, ref);
+const oopifOffsetFor = async (tab, sessionId) => {
+  if (!sessionId) return { x: 0, y: 0 };
+  const ownerBackendNodeId = tab.oopifOwnerNodes?.get(sessionId);
+  if (typeof ownerBackendNodeId !== 'number') return { x: 0, y: 0 };
   try {
-    await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
+    await tab.cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: ownerBackendNodeId }).catch(() => {});
+    const { quads } = await tab.cdp.send('DOM.getContentQuads', { backendNodeId: ownerBackendNodeId });
+    const box = boundsOfQuads(quads);
+    if (box) return { x: box.x, y: box.y };
+  } catch {}
+  return { x: 0, y: 0 };
+};
+
+// Scrolls the element into view and returns its viewport center point.
+const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => {
+  const { backendNodeId, sessionId } = targetForRef(tab, ref);
+  try {
+    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
   } catch {}
   let quads;
   try {
-    ({ quads } = await cdp.send('DOM.getContentQuads', { backendNodeId }));
+    ({ quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, undefined, sessionId));
   } catch {
     throw new Error(`Element ${ref} is not rendered (hidden or detached). Take a new browser_snapshot.`);
   }
-  const point = centerOfQuads(quads);
-  if (!point) throw new Error(`Element ${ref} has no visible box to click.`);
-  const x = Math.round(point.x);
-  const y = Math.round(point.y);
-  try {
-    const hit = await cdp.send('DOM.getNodeForLocation', {
-      x,
-      y,
-      includeUserAgentShadowDOM: true,
-      ignorePointerEventsNone: false,
-    });
-    if (typeof hit?.backendNodeId === 'number' && hit.backendNodeId !== backendNodeId) {
-      const targetObject = await resolveObject(cdp, backendNodeId, ref);
-      const { object: hitObject } = await cdp.send('DOM.resolveNode', { backendNodeId: hit.backendNodeId });
-      if (hitObject?.objectId) {
-        const inside = await callOn(cdp, targetObject, CONTAINS_HIT, [{ objectId: hitObject.objectId }]);
-        if (!inside) {
-          const covering = await callOn(cdp, hitObject.objectId, DESCRIBE_NODE).catch(() => 'another element');
-          throw new Error(
-            `Element ${ref} is covered by ${covering} at (${x}, ${y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
-          );
+  const box = boundsOfQuads(quads);
+  if (!box) throw new Error(`Element ${ref} has no visible box to click.`);
+  const offset = await oopifOffsetFor(tab, sessionId);
+  const x = Math.round(box.cx + offset.x);
+  const y = Math.round(box.cy + offset.y);
+
+  if (checkOcclusion && !sessionId) {
+    try {
+      const hit = await tab.cdp.send('DOM.getNodeForLocation', {
+        x,
+        y,
+        includeUserAgentShadowDOM: true,
+        ignorePointerEventsNone: false,
+      });
+      if (typeof hit?.backendNodeId === 'number' && hit.backendNodeId !== backendNodeId) {
+        const targetObject = await resolveObject(tab, backendNodeId, ref);
+        const { object: hitObject } = await tab.cdp.send('DOM.resolveNode', { backendNodeId: hit.backendNodeId });
+        if (hitObject?.objectId) {
+          const inside = await callOn(tab, targetObject, CONTAINS_HIT, [{ objectId: hitObject.objectId }]);
+          if (!inside) {
+            const covering = await callOn(tab, hitObject.objectId, DESCRIBE_NODE).catch(() => 'another element');
+            throw new Error(
+              `Element ${ref} is covered by ${covering} at (${x}, ${y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
+            );
+          }
         }
       }
+    } catch (error) {
+      if (/is covered by/.test(error?.message)) throw error;
+      // Hit testing is advisory: some pages (cross-process frames) can't answer.
     }
-  } catch (error) {
-    if (/is covered by/.test(error?.message)) throw error;
-    // Hit testing is advisory: some pages (cross-process frames) can't answer.
   }
-  return { x, y, backendNodeId };
+  return { x, y, backendNodeId, sessionId };
 };
 
 const MODIFIER_BITS = { alt: 1, control: 2, ctrl: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
@@ -243,15 +551,6 @@ const sendInputUntilDialog = (tab, params, timeoutMs) =>
 // ancestor, <html>) never lands on the pressed element.
 export const CANCEL_RELEASE_POINT = { x: -1, y: -1 };
 
-// Lets go of a held press without activating the pressed element. The
-// pointer first moves out of the page as a plain hover (no `button`, no
-// `buttons`): on Electron 42 that makes the page lose pointer capture
-// (setPointerCapture in pointerdown, active or still pending), which would
-// otherwise route the release, and the click, to the captured element wherever
-// the release happens. (A move that reports the pressed button keeps the
-// capture: the release then still clicks the element.) The release then lands
-// outside the page: `pointerup`/`mouseup` go to <html> and the click to the
-// common ancestor (<html>), as when a person drags off a button.
 const cancelPress = async (tab, { button, clickCount, modifiers }) => {
   await tab.cdp
     .send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...CANCEL_RELEASE_POINT, modifiers }, 2_000)
@@ -263,14 +562,6 @@ const cancelPress = async (tab, { button, clickCount, modifiers }) => {
   ).catch(() => {});
 };
 
-// A click whose mousedown opened a JavaScript dialog returns with the button
-// still down (tab.pendingPress), since the page can't take the release until
-// the dialog is answered. Called once it is (answerTabDialog) and before the
-// tab's next agent action: the release completes the click on the element
-// while the agent still controls the tab, and is let go without a click
-// (cancelPress) when the user took over meanwhile or the page moved on
-// (navigation, crash, dialogs cancelled). Either way the page sees its
-// mouseup, so drag state it keeps from mousedown ends.
 export const settlePendingPress = async (tab) => {
   const press = tab.pendingPress;
   if (!press || tab.dialog) return;
@@ -311,12 +602,9 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
     });
     const press = { x, y, button: buttonName, buttons, clickCount: count, modifiers: mask };
     if (tab.dialog) {
-      // The mousedown opened a dialog; the release follows its answer.
       tab.pendingPress = press;
       return;
     }
-    // Take over (or closing the tab) while the press was on its way: let go
-    // of the button without clicking the element, then fail.
     try {
       tab.markAgentInput?.();
     } catch (error) {
@@ -333,11 +621,10 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
 // After an action that may navigate, give the page a moment to start and
 // settle so the reply reflects where it ended up.
 const settleAfterAction = async (tab, maxMs = 5_000) => {
-  const wc = tab.view.webContents;
   await sleep(120);
-  if (!wc.isLoading()) return;
+  if (!isTabLoading(tab)) return;
   const started = Date.now();
-  while (wc.isLoading() && Date.now() - started < maxMs) await sleep(100);
+  while (isTabLoading(tab) && Date.now() - started < maxMs) await sleep(100);
 };
 
 export const clickAction = async (tab, args) => {
@@ -345,17 +632,143 @@ export const clickAction = async (tab, args) => {
   if (!hasPoint && !args.ref) throw new Error('browser_click needs a `ref` from browser_snapshot, or `x` and `y`.');
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
-    : await clickPointForRef(tab, args.ref);
+    : await elementPointForRef(tab, args.ref, { checkOcclusion: true });
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
   await settleAfterAction(tab);
   const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
   return `${args.double ? 'Double-clicked' : 'Clicked'} ${what} in tab ${tab.id}. Now at ${pageLine(tab)}.${tab.dialog ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : ''}`;
 };
 
+export const hoverAction = async (tab, args) => {
+  const hasPoint = Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && args.ref === undefined;
+  if (!hasPoint && !args.ref) throw new Error('browser_hover needs a `ref` from browser_snapshot, or `x` and `y`.');
+  const target = hasPoint
+    ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
+    : await elementPointForRef(tab, args.ref, { checkOcclusion: false });
+  tab.markAgentInput?.();
+  await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: target.x, y: target.y });
+  await sleep(80);
+  const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
+  return `Hovered over ${what} at (${target.x}, ${target.y}) in tab ${tab.id}.`;
+};
+
+export const scrollAction = async (tab, args) => {
+  if (args.into_view === true) {
+    if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
+    const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+    tab.markAgentInput?.();
+    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
+    return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
+  }
+
+  let x = Number.isFinite(Number(args.x)) ? Math.round(Number(args.x)) : null;
+  let y = Number.isFinite(Number(args.y)) ? Math.round(Number(args.y)) : null;
+  if (args.ref) {
+    const point = await elementPointForRef(tab, args.ref, { checkOcclusion: false });
+    x = point.x;
+    y = point.y;
+  }
+  if (x === null || y === null) {
+    const width = tab.viewport?.width ?? 1280;
+    const height = tab.viewport?.height ?? 800;
+    x = x ?? Math.round(width / 2);
+    y = y ?? Math.round(height / 2);
+  }
+
+  let deltaX = 0;
+  let deltaY = 0;
+  if (args.dx !== undefined || args.dy !== undefined) {
+    deltaX = Number.isFinite(Number(args.dx)) ? Math.round(Number(args.dx)) : 0;
+    deltaY = Number.isFinite(Number(args.dy)) ? Math.round(Number(args.dy)) : 0;
+  } else if (args.direction) {
+    const amount = Number.isFinite(Number(args.amount)) && Number(args.amount) > 0 ? Math.round(Number(args.amount)) : 500;
+    const dir = String(args.direction).toLowerCase();
+    if (dir === 'down') deltaY = amount;
+    else if (dir === 'up') deltaY = -amount;
+    else if (dir === 'right') deltaX = amount;
+    else if (dir === 'left') deltaX = -amount;
+    else throw new Error('`direction` must be up, down, left or right.');
+  } else {
+    deltaY = 500;
+  }
+
+  tab.markAgentInput?.();
+  await tab.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x,
+    y,
+    deltaX,
+    deltaY,
+  });
+  await sleep(80);
+  const where = args.ref ? `on ${args.ref} ` : '';
+  return `Scrolled ${where}(dx=${deltaX}, dy=${deltaY}) in tab ${tab.id}.`;
+};
+
+export const uploadAction = async (tab, args) => {
+  if (!args.ref) throw new Error('browser_upload needs a `ref` of a file input from browser_snapshot.');
+  const rawFiles = Array.isArray(args.files)
+    ? args.files
+    : typeof args.files === 'string' && args.files
+      ? [args.files]
+      : [];
+  if (rawFiles.length === 0) throw new Error('browser_upload needs `files` (one or more local file paths).');
+  const resolvedPaths = [];
+  for (const file of rawFiles) {
+    const filePath = path.resolve(String(file));
+    try {
+      await fs.access(filePath);
+    } catch {
+      throw new Error(`File does not exist or cannot be read: ${filePath}`);
+    }
+    resolvedPaths.push(filePath);
+  }
+  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+  tab.markAgentInput?.();
+  await sendCdp(
+    tab,
+    'DOM.setFileInputFiles',
+    { backendNodeId, files: resolvedPaths },
+    undefined,
+    sessionId
+  );
+  const names = resolvedPaths.map((p) => path.basename(p)).join(', ');
+  return `Uploaded ${resolvedPaths.length} file${resolvedPaths.length === 1 ? '' : 's'} (${names}) to ${args.ref} in tab ${tab.id}.`;
+};
+
+export const consoleAction = async (tab, args = {}) => {
+  const entries = tab.telemetry?.getConsole({ level: args.level, clear: args.clear === true }) ?? [];
+  if (entries.length === 0) {
+    return args.level
+      ? `No "${args.level}" console messages recorded in tab ${tab.id}.`
+      : `No console messages recorded in tab ${tab.id}.`;
+  }
+  const lines = entries.map((entry) => {
+    const loc = entry.url ? ` (${entry.url}${entry.line ? `:${entry.line}` : ''})` : '';
+    return `[${entry.level}] ${entry.text}${loc}`;
+  });
+  return [`Console messages in tab ${tab.id} (${entries.length}):`, ...lines].join('\n');
+};
+
+export const networkAction = async (tab, args = {}) => {
+  const entries = tab.telemetry?.getNetwork({ failedOnly: args.failed_only === true, clear: args.clear === true }) ?? [];
+  if (entries.length === 0) {
+    return args.failed_only
+      ? `No failed network requests recorded in tab ${tab.id}.`
+      : `No network requests recorded in tab ${tab.id}.`;
+  }
+  const lines = entries.map((entry) => {
+    const status = entry.status !== null ? `${entry.status}${entry.statusText ? ` ${entry.statusText}` : ''}` : entry.failed ? 'FAILED' : 'pending';
+    const extra = [entry.type, entry.errorText].filter(Boolean).join(' · ');
+    return `${entry.method} ${status} ${entry.url}${extra ? ` (${extra})` : ''}`;
+  });
+  return [`Network requests in tab ${tab.id} (${entries.length}):`, ...lines].join('\n');
+};
+
 // ---- Keyboard ------------------------------------------------------------------
-// Keyboard input goes through webContents.sendInputEvent / insertText rather
-// than CDP Input.dispatchKeyEvent: CDP key events follow the app window's
-// focus, so with the panel unfocused they could reach Durango Code's own UI.
+// Built-in tabs send keyboard input through webContents.sendInputEvent /
+// insertText (CDP key events follow Electron window focus). Chrome tabs (no
+// webContents) use pure CDP Input.dispatchKeyEvent / Input.insertText.
 
 const KEY_ALIASES = {
   enter: 'Return', return: 'Return', tab: 'Tab', escape: 'Escape', esc: 'Escape', backspace: 'Backspace',
@@ -366,6 +779,42 @@ const KEY_ALIASES = {
 const MODIFIER_NAMES = {
   shift: 'shift', control: 'control', ctrl: 'control', alt: 'alt', option: 'alt', meta: 'meta', cmd: 'meta',
   command: 'meta', cmdorctrl: process.platform === 'darwin' ? 'meta' : 'control',
+};
+
+const CDP_KEY_MAP = {
+  Return: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+  Insert: { key: 'Insert', code: 'Insert', windowsVirtualKeyCode: 45 },
+  Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+  PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+  Up: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+  Down: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  Left: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+  Right: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+};
+
+const cdpKeyDescriptor = (keyCode, char) => {
+  if (CDP_KEY_MAP[keyCode]) return CDP_KEY_MAP[keyCode];
+  const fnMatch = /^F([1-9]|1\d|2[0-4])$/.exec(keyCode);
+  if (fnMatch) {
+    const n = Number(fnMatch[1]);
+    return { key: keyCode, code: keyCode, windowsVirtualKeyCode: 111 + n };
+  }
+  const upper = keyCode.toUpperCase();
+  const vk = upper.length === 1 ? upper.charCodeAt(0) : 0;
+  const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(upper) ? `Digit${upper}` : '';
+  return {
+    key: keyCode,
+    ...(code ? { code } : {}),
+    ...(vk ? { windowsVirtualKeyCode: vk } : {}),
+    ...(char !== null ? { text: char } : {}),
+  };
 };
 
 export const parseKeyCombo = (combo) => {
@@ -401,11 +850,28 @@ export const parseKeyCombo = (combo) => {
 
 export const pressKey = async (tab, combo) => {
   const { keyCode, modifiers, char } = parseKeyCombo(combo);
-  const wc = tab.view.webContents;
   tab.markAgentInput?.();
-  wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
-  if (char !== null) wc.sendInputEvent({ type: 'char', keyCode: char, modifiers });
-  wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+  if (hasWebContents(tab)) {
+    const wc = tab.view.webContents;
+    wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    if (char !== null) wc.sendInputEvent({ type: 'char', keyCode: char, modifiers });
+    wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    return;
+  }
+  const mask = modifierMask(modifiers);
+  const desc = cdpKeyDescriptor(keyCode, char);
+  const base = {
+    key: desc.key,
+    ...(desc.code ? { code: desc.code } : {}),
+    ...(desc.windowsVirtualKeyCode ? { windowsVirtualKeyCode: desc.windowsVirtualKeyCode, nativeVirtualKeyCode: desc.windowsVirtualKeyCode } : {}),
+    modifiers: mask,
+  };
+  await tab.cdp.send('Input.dispatchKeyEvent', {
+    ...base,
+    type: char !== null && desc.text ? 'keyDown' : 'rawKeyDown',
+    ...(char !== null && desc.text ? { text: desc.text, unmodifiedText: desc.text } : {}),
+  });
+  await tab.cdp.send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 };
 
 export const pressAction = async (tab, args) => {
@@ -443,16 +909,15 @@ const EDITABLE_CHECK = `function (clear) {
 export const typeAction = async (tab, args) => {
   if (!args.ref) throw new Error('browser_type needs a `ref` from browser_snapshot.');
   if (typeof args.text !== 'string') throw new Error('browser_type needs a string `text`.');
-  const { cdp } = tab;
-  const backendNodeId = backendNodeForRef(tab, args.ref);
+  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
   try {
-    await cdp.send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
+    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
   } catch {}
-  const objectId = await resolveObject(cdp, backendNodeId, args.ref);
+  const objectId = await resolveObject(tab, backendNodeId, args.ref, sessionId);
   try {
-    await cdp.send('DOM.focus', { backendNodeId });
+    await sendCdp(tab, 'DOM.focus', { backendNodeId }, undefined, sessionId);
   } catch {}
-  const check = await callOn(cdp, objectId, EDITABLE_CHECK, [args.clear === true]);
+  const check = await callOn(tab, objectId, EDITABLE_CHECK, [args.clear === true], sessionId);
   if (!check?.ok) {
     throw new Error(
       check?.disabled
@@ -460,13 +925,22 @@ export const typeAction = async (tab, args) => {
         : `Element ${args.ref} (${check?.tag}${check?.type ? ` type=${check.type}` : ''}) does not take text. Pick a textbox ref from browser_snapshot.`
     );
   }
-  const wc = tab.view.webContents;
   tab.markAgentInput?.();
-  if (args.text) {
-    await wc.insertText(args.text);
-  } else if (args.clear === true) {
-    wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
-    wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+  if (hasWebContents(tab)) {
+    const wc = tab.view.webContents;
+    if (args.text) {
+      await wc.insertText(args.text);
+    } else if (args.clear === true) {
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+    }
+  } else {
+    if (args.clear === true) {
+      await pressKey(tab, 'Backspace');
+    }
+    if (args.text) {
+      await tab.cdp.send('Input.insertText', { text: args.text });
+    }
   }
   if (args.submit === true) {
     await pressKey(tab, 'Enter');
@@ -509,11 +983,10 @@ export const selectAction = async (tab, args) => {
   if (!args.ref) throw new Error('browser_select needs a `ref` of a <select> from browser_snapshot.');
   const values = Array.isArray(args.values) ? args.values : args.values !== undefined ? [args.values] : [];
   if (values.length === 0) throw new Error('browser_select needs `values` (option values or labels).');
-  const { cdp } = tab;
-  const backendNodeId = backendNodeForRef(tab, args.ref);
-  const objectId = await resolveObject(cdp, backendNodeId, args.ref);
+  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+  const objectId = await resolveObject(tab, backendNodeId, args.ref, sessionId);
   tab.markAgentInput?.();
-  const result = await callOn(cdp, objectId, SELECT_OPTIONS, [values]);
+  const result = await callOn(tab, objectId, SELECT_OPTIONS, [values], sessionId);
   if (!result?.ok) {
     throw new Error(
       result?.disabled
@@ -574,10 +1047,9 @@ export const waitForAction = async (tab, args) => {
     throw new Error('browser_wait_for needs `text`, `text_gone` or `url_includes`.');
   }
   const timeout = clampTimeout(args.timeout_ms, WAIT_FOR_DEFAULT_TIMEOUT_MS, NAVIGATION_MAX_TIMEOUT_MS);
-  const wc = tab.view.webContents;
   const started = Date.now();
   const check = async () => {
-    if (urlIncludes && !wc.getURL().includes(String(urlIncludes))) return false;
+    if (urlIncludes && !getTabUrl(tab).includes(String(urlIncludes))) return false;
     if (text || textGone) {
       let body = '';
       try {
@@ -607,13 +1079,7 @@ export const waitForAction = async (tab, args) => {
   throw new Error(`Timed out after ${Math.round(timeout / 1000)} s waiting in tab ${tab.id}. Now at ${pageLine(tab)}.`);
 };
 
-// Answers the tab's open JavaScript dialog: through the held dialog callback
-// when guest-dialogs.js routes the tab's dialogs, otherwise through CDP (which
-// leaves Electron's native dialog on screen, see guest-dialogs.js).
-// Answering the last held dialog also lets go of a click's press it
-// interrupted (settlePendingPress).
 export const answerTabDialog = async (tab, { accept, promptText }) => {
-  // With the hook, the next queued dialog (if any) becomes tab.dialog.
   if (!tab.guestDialogs?.answer(accept !== false, promptText)) {
     await tab.cdp.send('Page.handleJavaScriptDialog', {
       accept: accept !== false,
@@ -657,21 +1123,150 @@ export const resizeAction = async (tab, args) => {
   return `Tab ${tab.id} now renders at ${width}×${height}${preset?.mobile ? ' as a mobile device' : ''}.`;
 };
 
-// ---- Screenshots ---------------------------------------------------------------
+// ---- Screenshots (with optional [eN] ref annotation overlay) -----------------
 
-export const captureScreenshot = async (tab, { directory }) => {
-  const wc = tab.view.webContents;
-  // stayHidden: a tab that is not on screen still paints for the capture.
-  let image = await wc.capturePage(undefined, { stayHidden: true });
-  if (image.isEmpty()) throw new Error('The page has not painted yet; try again in a moment.');
-  const { width } = image.getSize();
-  if (width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' });
-  const jpeg = image.toJPEG(70);
-  await fs.mkdir(directory, { recursive: true });
-  const filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
-  await fs.writeFile(filePath, jpeg);
-  const size = image.getSize();
-  return { filePath, data: jpeg.toString('base64'), mimeType: 'image/jpeg', width: size.width, height: size.height };
+const ANNOTATE_OVERLAY_ID = '__durango_annotate_overlay__';
+
+const injectAnnotationOverlay = async (tab) => {
+  const entries = [...(tab.refs?.map?.entries() ?? [])].slice(0, ANNOTATE_MAX_REFS);
+  if (entries.length === 0) return false;
+  const boxes = [];
+  for (const [ref, backendNodeId] of entries) {
+    const sessionId = tab.refs?.sessions?.get(ref) ?? null;
+    try {
+      const { quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, 1_000, sessionId);
+      const box = boundsOfQuads(quads);
+      if (!box) continue;
+      const offset = await oopifOffsetFor(tab, sessionId);
+      boxes.push({
+        ref,
+        x: Math.round(box.x + offset.x),
+        y: Math.round(box.y + offset.y),
+        w: Math.round(box.width),
+        h: Math.round(box.height),
+      });
+    } catch {}
+  }
+  if (boxes.length === 0) return false;
+  const expr = `(() => {
+    const existing = document.getElementById(${JSON.stringify(ANNOTATE_OVERLAY_ID)});
+    if (existing) existing.remove();
+    const root = document.createElement('div');
+    root.id = ${JSON.stringify(ANNOTATE_OVERLAY_ID)};
+    root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    const boxes = ${JSON.stringify(boxes)};
+    for (const b of boxes) {
+      if (b.x + b.w < 0 || b.y + b.h < 0 || b.x > window.innerWidth || b.y > window.innerHeight) continue;
+      const outline = document.createElement('div');
+      outline.style.cssText = 'position:fixed;box-sizing:border-box;border:1.5px solid rgba(59,130,246,0.85);border-radius:3px;pointer-events:none;left:' + b.x + 'px;top:' + b.y + 'px;width:' + Math.max(4, b.w) + 'px;height:' + Math.max(4, b.h) + 'px;';
+      const badge = document.createElement('div');
+      badge.textContent = '[' + b.ref + ']';
+      badge.style.cssText = 'position:fixed;left:' + Math.max(0, b.x) + 'px;top:' + Math.max(0, b.y - 16) + 'px;background:#2563eb;color:#fff;font:600 10px/14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:0 4px;border-radius:3px;pointer-events:none;box-shadow:0 1px 2px rgba(0,0,0,0.4);';
+      root.appendChild(outline);
+      root.appendChild(badge);
+    }
+    (document.documentElement || document.body).appendChild(root);
+    return true;
+  })()`;
+  await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 3_000).catch(() => {});
+  return true;
+};
+
+const removeAnnotationOverlay = async (tab) => {
+  const expr = `(() => { const el = document.getElementById(${JSON.stringify(ANNOTATE_OVERLAY_ID)}); if (el) el.remove(); })()`;
+  await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 2_000).catch(() => {});
+};
+
+// Reads width/height from a JPEG buffer's SOF0/SOF2 marker when available.
+const jpegDimensions = (buf) => {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = buf[offset + 1];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2) break;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb)) {
+      if (offset + 9 <= buf.length) {
+        return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
+      }
+      break;
+    }
+    offset += 2 + segLen;
+  }
+  return null;
+};
+
+export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
+  let annotated = false;
+  if (annotate) {
+    annotated = await injectAnnotationOverlay(tab);
+  }
+  try {
+    if (hasWebContents(tab)) {
+      const wc = tab.view.webContents;
+      // stayHidden: a tab that is not on screen still paints for the capture.
+      // Guard with a timeout and fall back to CDP Page.captureScreenshot when
+      // Electron's Viz compositor fails or stalls on a hidden view (e.g. Linux).
+      let image = null;
+      let captureTimer = null;
+      try {
+        image = await Promise.race([
+          wc.capturePage(undefined, { stayHidden: true }),
+          new Promise((_, reject) => {
+            captureTimer = setTimeout(() => reject(new Error('capturePage timed out')), 3_000);
+          }),
+        ]);
+      } catch {
+        image = null;
+      } finally {
+        clearTimeout(captureTimer);
+      }
+      if (image && !image.isEmpty()) {
+        const { width } = image.getSize();
+        if (width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' });
+        const jpeg = image.toJPEG(70);
+        await fs.mkdir(directory, { recursive: true });
+        const filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
+        await fs.writeFile(filePath, jpeg);
+        const size = image.getSize();
+        return { filePath, data: jpeg.toString('base64'), mimeType: 'image/jpeg', width: size.width, height: size.height };
+      }
+    }
+
+    // Pure CDP path (Chrome extension tabs, and fallback when capturePage fails/stalls).
+    const shot = await tab.cdp.send(
+      'Page.captureScreenshot',
+      { format: 'jpeg', quality: 70 },
+      hasWebContents(tab) ? 5_000 : undefined
+    );
+    const data = String(shot?.data ?? '');
+    if (!data) throw new Error('The page has not painted yet; try again in a moment.');
+    const jpeg = Buffer.from(data, 'base64');
+    let filePath = '';
+    if (directory) {
+      await fs.mkdir(directory, { recursive: true });
+      filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
+      await fs.writeFile(filePath, jpeg);
+    }
+    const dims = jpegDimensions(jpeg) || {
+      width: tab.viewport?.width ?? 1280,
+      height: tab.viewport?.height ?? 800,
+    };
+    return { filePath, data, mimeType: 'image/jpeg', width: dims.width, height: dims.height };
+  } finally {
+    if (annotated) {
+      await removeAnnotationOverlay(tab);
+    }
+  }
 };
 
 // ---- Navigation ------------------------------------------------------------------

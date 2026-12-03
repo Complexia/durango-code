@@ -44,6 +44,7 @@ module.exports = {
     ...(isLinuxBuild ? { executableName: linuxExecutableName } : {}),
     extraResource: [
       path.join(__dirname, 'assets', 'bundled-skills'),
+      path.join(__dirname, 'extensions', 'chrome'),
       // Tells electron-updater to update Linux installs through the .deb.
       ...(isLinuxBuild ? [path.join(__dirname, 'build', 'linux', 'package-type')] : []),
       ...(isMacBuild ? [snapshotHelperBinary] : []),

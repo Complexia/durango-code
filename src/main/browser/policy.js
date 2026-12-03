@@ -128,6 +128,20 @@ export const sameThreadFamily = (a, b, parents) =>
  * Returns { ok: true } or { ok: false, reason }.
  */
 export const checkTabAccess = (tab, caller, { mutating, parents = new Map(), now = Date.now() } = {}) => {
+  if (tab.backend === 'chrome' && tab.openedBy === 'user') {
+    if (!tab.sharedByUser) {
+      if (!mutating) return { ok: true };
+      return {
+        ok: false,
+        reason: `Tab ${tab.id} belongs to the user in Chrome. Ask them to click "Let agent use this tab" in the Durango Chrome extension popup, or open your own tab with browser_open({ target: "chrome" }).`,
+      };
+    }
+    if (!mutating) return { ok: true };
+    if (tab.controller === 'user') {
+      return { ok: false, reason: `The user is controlling tab ${tab.id}; wait or ask them.` };
+    }
+    return { ok: true };
+  }
   if (tab.ownerKey === USER_OWNER) {
     return {
       ok: false,
@@ -169,34 +183,49 @@ export const checkTabLimits = (tabs, ownerKey) => {
 // Snapshot refs (e1, e2, …) keep counting up across snapshots of a tab, so a
 // ref from an older snapshot never silently resolves to a different element.
 
-export const createRefState = () => ({ generation: 0, next: 1, first: 1, map: new Map(), invalidated: null });
+export const createRefState = () => ({
+  generation: 0,
+  next: 1,
+  first: 1,
+  map: new Map(),
+  sessions: new Map(),
+  invalidated: null,
+});
 
 /** Starts a new snapshot generation; returns an allocator for its refs. */
 export const beginRefGeneration = (refs) => {
   refs.generation += 1;
   refs.first = refs.next;
   refs.map = new Map();
+  refs.sessions = new Map();
   refs.invalidated = null;
-  return (backendNodeId) => {
+  return (backendNodeId, sessionId = null) => {
     const ref = `e${refs.next}`;
     refs.next += 1;
     refs.map.set(ref, backendNodeId);
+    if (sessionId) refs.sessions.set(ref, sessionId);
     return ref;
   };
 };
 
 export const invalidateRefs = (refs, reason) => {
   refs.map = new Map();
+  refs.sessions = new Map();
   refs.first = refs.next;
   refs.invalidated = reason;
 };
 
-/** Resolves a ref to its backendDOMNodeId or explains why it can't. */
+/** Resolves a ref to its backendDOMNodeId (and optional OOPIF sessionId) or explains why it can't. */
 export const resolveRef = (refs, ref) => {
   const value = String(ref ?? '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
   const match = /^e(\d+)$/.exec(value);
   if (!match) return { ok: false, reason: `"${ref}" is not a snapshot ref (refs look like e12).` };
-  if (refs.map.has(value)) return { ok: true, backendNodeId: refs.map.get(value) };
+  if (refs.map.has(value)) {
+    const sessionId = refs.sessions?.get(value);
+    return sessionId
+      ? { ok: true, backendNodeId: refs.map.get(value), sessionId }
+      : { ok: true, backendNodeId: refs.map.get(value) };
+  }
   const number = Number(match[1]);
   if (refs.generation === 0) return { ok: false, reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };
   if (number < refs.first || refs.invalidated) {

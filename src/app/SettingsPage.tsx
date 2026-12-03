@@ -2119,7 +2119,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         [
                           { value: 'disabled', label: 'Off' },
                           { value: 'builtin', label: 'Built-in only' },
-                          { value: 'extension', label: 'Your Chrome (extension) + built-in' },
+                          { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
+                          { value: 'extension', label: 'Your Chrome (ChatGPT ext) + built-in' },
                           { value: 'mcp', label: 'Your Chrome (MCP) + built-in' },
                         ] as Array<{ value: BrowserUseMode; label: string }>
                       ).map((option) => (

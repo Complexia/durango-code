@@ -50,7 +50,7 @@ import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcp
 import { issueMcpAppResourceHandle } from '../mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from '../session-fork.js';
 import { clearRunInitialActivities, emitAgentEvent, flushRunInitialActivities, registerRunInitialActivities } from '../events.js';
-import { browserModeFor } from '../browser-tools.js';
+import { browserModeFor, isChromeBridgeConnected } from '../browser-tools.js';
 import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteControlState } from '../remote-control.js';
 import { readThreadForAgent } from '../thread-reader.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from '../subagent-trackers.js';
@@ -625,7 +625,9 @@ export function registerAgentTurnIpc({
               providerId: model.providerId,
               modelId: model.id,
               accessMode: input.accessMode || 'full-access',
-              browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access'),
+              browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
+                chromeConnected: isChromeBridgeConnected(),
+              }),
               // Not in the provider's config: the bridge connects them when the
               // agent loads them (load_tools / call_app_tool, mcp-on-demand.js).
               // Codex skips servers its own config already runs.
@@ -675,7 +677,9 @@ export function registerAgentTurnIpc({
                 runId,
                 modelId: model.id,
                 accessMode: input.accessMode || 'full-access',
-                browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access'),
+                browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
+                chromeConnected: isChromeBridgeConnected(),
+              }),
                 getSender: () => event.sender,
               }),
           })
@@ -754,7 +758,9 @@ export function registerAgentTurnIpc({
             ),
           };
           orionMcp?.setBrowserMode?.(
-            browserModeFor(model.providerId, runtimeInput.providerOptions, input.accessMode || 'full-access')
+            browserModeFor(model.providerId, runtimeInput.providerOptions, input.accessMode || 'full-access', {
+              chromeConnected: isChromeBridgeConnected(),
+            })
           );
         }
       }

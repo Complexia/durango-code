@@ -4,7 +4,7 @@
 // JavaScript dialogs and main-frame navigations for the tab.
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-const DOMAINS = ['Page.enable', 'DOM.enable', 'Accessibility.enable', 'Runtime.enable'];
+const DOMAINS = ['Page.enable', 'DOM.enable', 'Accessibility.enable', 'Runtime.enable', 'Network.enable'];
 const ATTACH_STEP_TIMEOUT_MS = 3_000;
 
 const withTimeout = (promise, timeoutMs, label) => {
@@ -17,12 +17,24 @@ const withTimeout = (promise, timeoutMs, label) => {
   ]).finally(() => clearTimeout(timer));
 };
 
-export const createCdp = (webContents, { onDialog, onMainFrameNavigated } = {}) => {
+export const createCdp = (
+  webContents,
+  {
+    onDialog,
+    onMainFrameNavigated,
+    onConsole,
+    onNetworkRequest,
+    onNetworkResponse,
+    onNetworkFailed,
+    onTargetAttached,
+    onTargetDetached,
+  } = {}
+) => {
   let attachPromise = null;
   let mainFrameId = null;
   const dbg = webContents.debugger;
 
-  const handleMessage = (_event, method, params) => {
+  const handleMessage = (_event, method, params, sessionId) => {
     if (method === 'Page.javascriptDialogOpening') {
       onDialog?.({
         type: params.type,
@@ -33,12 +45,24 @@ export const createCdp = (webContents, { onDialog, onMainFrameNavigated } = {}) 
     } else if (method === 'Page.javascriptDialogClosed') {
       onDialog?.(null);
     } else if (method === 'Page.frameNavigated') {
-      if (!params.frame?.parentId) {
+      if (!sessionId && !params.frame?.parentId) {
         mainFrameId = params.frame?.id ?? mainFrameId;
         onMainFrameNavigated?.(params.frame?.url ?? '');
       }
     } else if (method === 'Page.navigatedWithinDocument') {
       // Same-document navigations (pushState) keep the DOM, so refs survive.
+    } else if (method === 'Runtime.consoleAPICalled') {
+      onConsole?.(params);
+    } else if (method === 'Network.requestWillBeSent') {
+      onNetworkRequest?.(params);
+    } else if (method === 'Network.responseReceived') {
+      onNetworkResponse?.(params);
+    } else if (method === 'Network.loadingFailed') {
+      onNetworkFailed?.(params);
+    } else if (method === 'Target.attachedToTarget') {
+      onTargetAttached?.(params);
+    } else if (method === 'Target.detachedFromTarget') {
+      onTargetDetached?.(params);
     }
   };
 
@@ -89,6 +113,12 @@ export const createCdp = (webContents, { onDialog, onMainFrameNavigated } = {}) 
     return withTimeout(dbg.sendCommand(method, params), timeoutMs, method);
   };
 
+  const sendToSession = async (sessionId, method, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS) => {
+    if (!sessionId) return send(method, params, timeoutMs);
+    await attach();
+    return withTimeout(dbg.sendCommand(method, params, sessionId), timeoutMs, method);
+  };
+
   const detach = () => {
     try {
       dbg.removeListener('message', handleMessage);
@@ -98,5 +128,5 @@ export const createCdp = (webContents, { onDialog, onMainFrameNavigated } = {}) 
     attachPromise = null;
   };
 
-  return { attach, send, detach, get mainFrameId() { return mainFrameId; } };
+  return { attach, send, sendToSession, detach, get mainFrameId() { return mainFrameId; } };
 };

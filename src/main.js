@@ -78,8 +78,16 @@ import { communityGalleryUrl, configureCommunityThemes, installCommunityTheme, p
 import { createThreadOpenLinks } from './main/thread-links.js';
 import { configureT3Themes, exportThemeToT3, importT3Theme, t3FileName } from './main/theme-t3.js';
 import { createBrowserManager } from './main/browser/manager.js';
+import {
+  chromeExtensionDirectory,
+  createChromeBridge,
+  getChromeExtensionStatus,
+  installChromeNativeHost,
+  resolveChromeBridgeSocketPath,
+} from './main/browser/chrome-bridge.js';
+import chromeNativeHostSource from './chrome-native-host.cjs?raw';
 import { browserScreenshotsDirectory } from './main/browser/security.js';
-import { setBrowserManager } from './main/browser-tools.js';
+import { setBrowserManager, setChromeBridge } from './main/browser-tools.js';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
@@ -1303,10 +1311,83 @@ handleBrowserIpc('browser:adopt', 'adopt');
 handleBrowserIpc('browser:answerDialog', 'answerDialog');
 handleBrowserIpc('browser:answerDownload', 'answerDownload');
 handleBrowserIpc('browser:setOptions', 'setOptions');
-handleBrowserIpc('browser:closeThreadTabs', 'closeThreadTabs');
-handleBrowserIpc('browser:setThreadParents', 'setThreadParents');
+ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
+  try {
+    chromeBridge?.closeThreadTabs?.(input ?? {});
+    return await getBrowserManagerInstance().userActions.closeThreadTabs(input ?? {});
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:setThreadParents', async (_event, input) => {
+  try {
+    chromeBridge?.setThreadParents?.(input ?? {});
+    return await getBrowserManagerInstance().userActions.setThreadParents(input ?? {});
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+});
 handleBrowserIpc('browser:clearData', 'clearData');
 ipcMain.handle('browser:setVisible', (_event, visible) => getBrowserManagerInstance().userActions.setVisible(visible === true));
+
+// -------------------- Durango Chrome Extension Bridge --------------------
+let chromeBridge = null;
+const getChromeExtensionDir = () =>
+  chromeExtensionDirectory({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+  });
+const ensureChromeBridge = async () => {
+  if (!chromeBridge) {
+    const socketPath = resolveChromeBridgeSocketPath({ userDataDir: app.getPath('userData') });
+    chromeBridge = createChromeBridge({
+      socketPath,
+      emit: (channel, payload) => sendToAllWindows(channel, payload),
+    });
+    setChromeBridge(chromeBridge);
+  }
+  await chromeBridge.start().catch((error) => {
+    console.error('Failed to start Chrome extension bridge:', error);
+  });
+  return chromeBridge;
+};
+const currentChromeStatus = () =>
+  getChromeExtensionStatus({
+    userDataDir: app.getPath('userData'),
+    bridge: chromeBridge,
+    extensionDir: getChromeExtensionDir(),
+  });
+
+ipcMain.handle('browser:chromeStatus', async () => {
+  await ensureChromeBridge();
+  return currentChromeStatus();
+});
+ipcMain.handle('browser:installChromeHost', async () => {
+  try {
+    const bridge = await ensureChromeBridge();
+    await installChromeNativeHost({
+      userDataDir: app.getPath('userData'),
+      socketPath: bridge.socketPath,
+      shimSource: chromeNativeHostSource,
+      execPath: process.execPath,
+    });
+    const status = currentChromeStatus();
+    sendToAllWindows('browser:chromeState', bridge.status());
+    return { ok: true, status };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:openChromeExtensionFolder', async () => {
+  const dir = getChromeExtensionDir();
+  if (!existsSync(dir)) {
+    return { ok: false, error: `Extension folder not found at ${dir}` };
+  }
+  const err = await shell.openPath(dir);
+  if (err) return { ok: false, error: err, path: dir };
+  return { ok: true, path: dir };
+});
 
 // First-party skills install in the background; only the skills list and
 // agent runs (whose CLI reads the skills folder at launch) wait for them.
@@ -1336,6 +1417,7 @@ app.whenReady().then(async () => {
   setBrowserManager(() => getBrowserManagerInstance(), {
     screenshotsDirectory: browserScreenshotsDirectory(),
   });
+  void ensureChromeBridge();
   // Register lightweight sync deps before the window opens so renderer
   // hydration IPC (`sync:configure`) never races initialization.
   initWorkspaceSync({
@@ -1843,6 +1925,7 @@ const disposeForQuit = (reason = 'quit') => {
   void shutdownDevices();
   reapActiveAgentRuns();
   trackAgentShutdown(antigravitySessionManager.shutdown());
+  void chromeBridge?.close();
   void closeMcpBridge();
   if (!codexAppServerShutdownPromise) {
     // Goal runs must record their pause through the shared server before it

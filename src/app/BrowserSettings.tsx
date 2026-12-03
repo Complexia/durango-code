@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { FolderOpen, Plug } from 'lucide-react';
 import {
   defaultBrowserSettings,
   useOrionStore,
@@ -10,36 +11,167 @@ import {
 import { agentProviders } from '../agentCatalog';
 import { SelectMenu } from './SelectMenu';
 
-// Providers whose only browser choice is the built-in one (Claude and Codex
-// have their own rows).
-const BUILTIN_ONLY_PROVIDERS: ProviderId[] = ['grok', 'cursor', 'kimi', 'antigravity', 'opencode', 'fx', 'muse'];
+// Providers configured via the unified SelectMenu browser rows (Claude has its
+// own row with the legacy Claude in Chrome option; Codex has its own row in
+// SettingsPage.tsx).
+const UNIVERSAL_PROVIDERS: ProviderId[] = ['antigravity', 'grok', 'cursor', 'kimi', 'opencode', 'fx', 'muse'];
 
 /** Claude's setting, migrating the old Claude in Chrome toggle (`chrome: true`). */
 export const claudeBrowserMode = (options: ProviderRuntimeOptions | undefined): ProviderBrowserMode =>
-  options?.browser === 'builtin' || options?.browser === 'chrome' || options?.browser === 'off'
+  options?.browser === 'builtin' ||
+  options?.browser === 'durango-chrome' ||
+  options?.browser === 'chrome' ||
+  options?.browser === 'off'
     ? options.browser
     : options?.chrome === true
       ? 'chrome'
       : 'builtin';
+
+const providerBrowserMode = (options: ProviderRuntimeOptions | undefined): ProviderBrowserMode => {
+  if (options?.browser === 'off') return 'off';
+  if (options?.browser === 'durango-chrome' || options?.browser === 'chrome') return 'durango-chrome';
+  return 'builtin';
+};
 
 type BrowserSettingsProps = {
   providerSettings: ProviderSettings;
   setProviderOptions: (id: ProviderId, options: Partial<ProviderRuntimeOptions>) => void;
 };
 
-/** Settings → Computer Use → Browser use: the built-in browser and Claude's choice. */
+/** Settings → Computer Use → Browser use: Durango Chrome Extension, built-in browser, and provider modes. */
 export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }: BrowserSettingsProps) => {
   const browserSettings = useOrionStore((state) => state.browserSettings ?? defaultBrowserSettings);
   const setBrowserSettings = useOrionStore((state) => state.setBrowserSettings);
   const [clearState, setClearState] = useState<'idle' | 'clearing' | 'cleared' | 'failed'>('idle');
+  const [chromeStatus, setChromeStatus] = useState<OrionChromeExtensionStatus | null>(null);
+  const [installState, setInstallState] = useState<'idle' | 'installing' | 'installed' | 'failed'>('idle');
+  const [installError, setInstallError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadStatus = async () => {
+      try {
+        const status = await window.orion?.browser?.chromeStatus?.();
+        if (active && status) setChromeStatus(status);
+      } catch {}
+    };
+    void loadStatus();
+    const unsubscribe = window.orion?.onBrowserChromeState?.((bridgeState) => {
+      setChromeStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              connected: bridgeState.connected,
+              tabCount: bridgeState.tabCount,
+              agentTabCount: bridgeState.agentTabCount,
+              sharedTabCount: bridgeState.sharedTabCount,
+            }
+          : prev
+      );
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  const handleInstallNativeHost = async () => {
+    setInstallState('installing');
+    setInstallError(null);
+    try {
+      const result = await window.orion?.browser?.installChromeHost?.();
+      if (result?.ok) {
+        setInstallState('installed');
+        if (result.status) setChromeStatus(result.status);
+        else {
+          const fresh = await window.orion?.browser?.chromeStatus?.();
+          if (fresh) setChromeStatus(fresh);
+        }
+      } else {
+        setInstallState('failed');
+        setInstallError(result?.error ?? 'Could not install the Native Messaging host.');
+      }
+    } catch (error) {
+      setInstallState('failed');
+      setInstallError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleOpenExtensionFolder = async () => {
+    setInstallError(null);
+    const result = await window.orion?.browser?.openChromeExtensionFolder?.();
+    if (result && !result.ok) {
+      setInstallError(result.error ?? 'Could not open the Chrome extension folder.');
+    }
+  };
+
+  const statusChipLabel = chromeStatus?.connected
+    ? `Connected · ${chromeStatus.tabCount} tab${chromeStatus.tabCount === 1 ? '' : 's'}`
+    : chromeStatus?.nativeHostInstalled
+      ? 'Native host installed — waiting for Chrome'
+      : 'Not set up';
+
+  const statusChipClass = chromeStatus?.connected
+    ? 'authenticated'
+    : chromeStatus?.nativeHostInstalled
+      ? ''
+      : 'unauthenticated';
 
   return (
     <>
+      <div className="setting-row setting-row-stacked">
+        <div className="setting-label">
+          <div className="setting-label-title">Durango Chrome Extension (all models)</div>
+          <div className="setting-label-desc">
+            Lets every model (Claude, Codex, Antigravity, Grok, Kimi, OpenCode, fx, Muse) use your signed-in Chrome
+            through the unified <code>browser_*</code> tools — with isolated &ldquo;Durango&rdquo; tab groups, 1-click
+            Take over / Hand back, and read-only protection on your existing tabs until you share one.
+            <br />
+            Setup: click <strong>Install Native Host</strong>, then open <code>chrome://extensions</code>, enable
+            Developer mode, click <strong>Load unpacked</strong>, and select the opened extension folder.
+            {installError && (
+              <>
+                <br />
+                <span className="text-red-400">{installError}</span>
+              </>
+            )}
+          </div>
+        </div>
+        <div className="setting-row-actions flex-wrap gap-2">
+          <span className={`provider-status-chip ${statusChipClass}`}>{statusChipLabel}</span>
+          <button
+            type="button"
+            className="provider-auth-button"
+            disabled={installState === 'installing'}
+            onClick={() => {
+              void handleInstallNativeHost();
+            }}
+          >
+            <Plug size={13} />
+            {installState === 'installing'
+              ? 'Installing…'
+              : chromeStatus?.nativeHostInstalled
+                ? 'Reinstall Native Host'
+                : 'Install Native Host'}
+          </button>
+          <button
+            type="button"
+            className="provider-auth-button"
+            onClick={() => {
+              void handleOpenExtensionFolder();
+            }}
+          >
+            <FolderOpen size={13} />
+            Open Extension Folder
+          </button>
+        </div>
+      </div>
+
       <div className="setting-row">
         <div className="setting-label">
           <div className="setting-label-title">Open the browser panel when an agent uses it</div>
           <div className="setting-label-desc">
-            Durango Code's built-in browser runs beside the chat. When an agent of the thread on screen opens a tab,
+            Durango Code&apos;s built-in browser runs beside the chat. When an agent of the thread on screen opens a tab,
             the panel opens so you can watch it and take over.
           </div>
         </div>
@@ -60,7 +192,7 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
           <div className="setting-label-title">Ask before downloading files</div>
           <div className="setting-label-desc">
             When a page in the built-in browser starts a download, it waits in the panel until you click Save or
-            Cancel. Turn off to save downloads straight to Durango Code's browser downloads folder.
+            Cancel. Turn off to save downloads straight to Durango Code&apos;s browser downloads folder.
           </div>
         </div>
         <div className="setting-row-actions">
@@ -109,8 +241,8 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
         <div className="setting-label">
           <div className="setting-label-title">Claude</div>
           <div className="setting-label-desc">
-            Your Chrome adds Claude in Chrome (--chrome), which drives your real signed-in Chrome through the Claude
-            extension: Claude uses it for anything behind a login and the built-in browser for everything else.
+            Choose your signed-in Chrome via the Durango Chrome Extension or Claude in Chrome (--chrome) alongside the
+            built-in browser, built-in only, or off.
           </div>
         </div>
         <div className="setting-row-actions">
@@ -118,7 +250,8 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
             label="Claude browser"
             value={claudeBrowserMode(providerSettings.claude?.options)}
             options={[
-              { value: 'chrome', label: 'Your Chrome + built-in' },
+              { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
+              { value: 'chrome', label: 'Your Chrome (Claude --chrome) + Built-in' },
               { value: 'builtin', label: 'Built-in only' },
               { value: 'off', label: 'Off' },
             ]}
@@ -132,9 +265,9 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
         </div>
       </div>
 
-      {BUILTIN_ONLY_PROVIDERS.map((providerId) => {
+      {UNIVERSAL_PROVIDERS.map((providerId) => {
         const label = agentProviders.find((provider) => provider.id === providerId)?.label ?? providerId;
-        const value = providerSettings[providerId]?.options?.browser === 'off' ? 'off' : 'builtin';
+        const value = providerBrowserMode(providerSettings[providerId]?.options);
         return (
           <div className="setting-row" key={providerId}>
             <div className="setting-label">
@@ -145,7 +278,8 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
                 label={`${label} browser`}
                 value={value}
                 options={[
-                  { value: 'builtin', label: 'Built-in browser' },
+                  { value: 'durango-chrome', label: 'Your Chrome (Durango Extension) + Built-in' },
+                  { value: 'builtin', label: 'Built-in only' },
                   { value: 'off', label: 'Off' },
                 ]}
                 onChange={(next) => setProviderOptions(providerId, { browser: next as ProviderBrowserMode })}

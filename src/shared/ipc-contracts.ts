@@ -284,6 +284,10 @@ export const IPC_CHANNELS = {
     setThreadParents: 'browser:setThreadParents',
     clearData: 'browser:clearData',
     state: 'browser:state',
+    chromeStatus: 'browser:chromeStatus',
+    installChromeHost: 'browser:installChromeHost',
+    openChromeExtensionFolder: 'browser:openChromeExtensionFolder',
+    chromeState: 'browser:chromeState',
   },
   devices: {
     setSettings: 'devices:setSettings',

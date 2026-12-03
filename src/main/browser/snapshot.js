@@ -108,6 +108,7 @@ export const buildSnapshot = ({
   title,
   nodes,
   frames = new Map(),
+  extraFrames = [],
   maskedNodeIds = new Set(),
   allocateRef,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
@@ -115,7 +116,7 @@ export const buildSnapshot = ({
 }) => {
   let refCount = 0;
 
-  const buildTree = (treeNodes) => {
+  const buildTree = (treeNodes, sessionId = null, frameMasked = maskedNodeIds) => {
     const byId = new Map();
     for (const node of treeNodes ?? []) byId.set(String(node.nodeId), node);
     const roots = (treeNodes ?? []).filter((node) => !node.parentId || !byId.has(String(node.parentId)));
@@ -128,11 +129,15 @@ export const buildSnapshot = ({
       const childItems = () => {
         const items = [];
         for (const childId of node.childIds ?? []) items.push(...visit(byId.get(String(childId))));
-        // A same-process frame's tree comes separately; graft it under its
-        // <iframe> unless the main tree already inlined it.
+        // A child frame's tree (same-process or OOPIF) comes separately;
+        // graft it under its <iframe> unless the main tree already inlined it.
         if ((node.role?.value === 'Iframe' || node.role?.value === 'iframe') && items.length === 0) {
-          const frameNodes = frames.get(node.backendDOMNodeId);
-          if (frameNodes) items.push(...buildTree(frameNodes));
+          const entry = frames.get(node.backendDOMNodeId);
+          if (Array.isArray(entry)) {
+            items.push(...buildTree(entry, sessionId, frameMasked));
+          } else if (entry && Array.isArray(entry.nodes)) {
+            items.push(...buildTree(entry.nodes, entry.sessionId ?? sessionId, entry.maskedNodeIds ?? frameMasked));
+          }
         }
         return mergeText(items);
       };
@@ -146,12 +151,16 @@ export const buildSnapshot = ({
       }
       if (DOCUMENT_ROLES.has(role)) return childItems();
       const props = propertyMap(node);
-      const masked = maskedNodeIds.has(node.backendDOMNodeId);
+      const masked = frameMasked.has(node.backendDOMNodeId);
       const propParts = describeProps(node, props, masked);
       if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) return childItems();
       // Refs in document order: allocate before visiting the children.
       const ref =
-        typeof node.backendDOMNodeId === 'number' && allocateRef ? allocateRef(node.backendDOMNodeId) : null;
+        typeof node.backendDOMNodeId === 'number' && allocateRef
+          ? sessionId
+            ? allocateRef(node.backendDOMNodeId, sessionId)
+            : allocateRef(node.backendDOMNodeId)
+          : null;
       if (ref) refCount += 1;
       let children = childItems();
       // A control's text children usually repeat its name: drop them.
@@ -197,6 +206,15 @@ export const buildSnapshot = ({
     }
   };
   serialize(buildTree(nodes), 0);
+  for (const extra of extraFrames ?? []) {
+    if (!extra || !Array.isArray(extra.nodes) || extra.nodes.length === 0) continue;
+    const children = buildTree(extra.nodes, extra.sessionId ?? null, extra.maskedNodeIds ?? new Set());
+    if (children.length === 0) continue;
+    serialize(
+      [{ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children }],
+      0
+    );
+  }
 
   const header = [`Tab ${tabId} · ${url || 'about:blank'} · ${JSON.stringify(clean(title) || '')}`, ...notes];
   if (lines.length === 0) lines.push('- (the page has no accessible content yet)');

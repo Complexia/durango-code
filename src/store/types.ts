@@ -1013,9 +1013,9 @@ export type ProviderId =
   | 'opencode';
 
 export type CodexSettingMode = 'inherit' | 'enabled' | 'disabled';
-export type BrowserUseMode = 'disabled' | 'builtin' | 'extension' | 'mcp';
-/** claude: built-in browser panel, Claude in Chrome (--chrome), or none. Others: builtin or off. */
-export type ProviderBrowserMode = 'builtin' | 'chrome' | 'off';
+export type BrowserUseMode = 'disabled' | 'builtin' | 'durango-chrome' | 'extension' | 'mcp';
+/** Built-in browser panel, Durango Chrome Extension + built-in, Claude in Chrome (--chrome), or off. */
+export type ProviderBrowserMode = 'builtin' | 'durango-chrome' | 'chrome' | 'off';
 
 export type BrowserSettings = {
   /** Open the browser panel when an agent of the focused thread opens a tab. */

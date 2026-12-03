@@ -4,7 +4,7 @@ import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextW
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexConfigArgs, codexModelConfig, codexPersonalizationConfig, splitCodexConfigContextArgs } from './codex-config.js';
 import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
 import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
-import { browserModeFor } from './browser-tools.js';
+import { browserModeFor, isChromeBridgeConnected } from './browser-tools.js';
 
 export const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
 export const ANTIGRAVITY_MAX_AGENT_LENGTH = 256;
@@ -342,7 +342,10 @@ export const commandForModel = (model, input) => {
     }
     // The selected and runtime-verified browser backend gets an explicit steer
     // so Codex does not try the unavailable alternative first and stop there.
-    const browserNote = codexBrowserEnvironmentNote(options, accessMode, { builtinAvailable: Boolean(input.orionMcp) });
+    const browserNote = codexBrowserEnvironmentNote(options, accessMode, {
+      builtinAvailable: Boolean(input.orionMcp),
+      durangoChrome: isChromeBridgeConnected(),
+    });
     const codexPrompt = `${browserNote}${prompt}`;
 
     if (resumeSessionId) {
