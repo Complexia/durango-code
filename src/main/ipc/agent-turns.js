@@ -51,7 +51,7 @@ import { withoutClaudeNativeMcps, withoutCodexNativeMcps } from '../provider-mcp
 import { issueMcpAppResourceHandle } from '../mcp-apps.js';
 import { findKimiSessionIndexEntry, forkSessionOnDisk } from '../session-fork.js';
 import { clearRunInitialActivities, emitAgentEvent, flushRunInitialActivities, registerRunInitialActivities } from '../events.js';
-import { browserModeFor, isChromeBridgeConnected } from '../browser-tools.js';
+import { browserModeFor, builtinBrowserTips, hasBuiltinBrowser, isChromeBridgeConnected, signedInBrowserFor } from '../browser-tools.js';
 import { noteAgentRunOutputMessage, forgetAgentRunOutputMessage, getRemoteControlState } from '../remote-control.js';
 import { readThreadForAgent } from '../thread-reader.js';
 import { codexSubagentTitle, createSubagentTracker, cursorAgentTranscriptFile, handleCodexRolloutLine, handleCursorSubagentLine, watchCodexSubagentSpawns } from '../subagent-trackers.js';
@@ -1429,6 +1429,18 @@ export function registerAgentTurnIpc({
               promptText: input.prompt,
               systemPromptAppend: [
                 input.systemPromptAppend,
+                (() => {
+                  if (!orionMcp) return '';
+                  const browserMode = browserModeFor(
+                    model.providerId,
+                    runtimeInput.providerOptions,
+                    input.accessMode || 'full-access',
+                    { chromeConnected: isChromeBridgeConnected() }
+                  );
+                  return hasBuiltinBrowser(browserMode)
+                    ? builtinBrowserTips(signedInBrowserFor(browserMode))
+                    : '';
+                })(),
                 orionMcp && computerSettingsForRuntime().enabled
                   ? computerToolTips(computerSettingsForRuntime())
                   : '',

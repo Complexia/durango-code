@@ -270,6 +270,7 @@ export const createBrowserManager = ({
       autoAttachEnabled: false,
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
+      enabledOopifSessions: new Set(),
       secretTaintedNodes: new Map(),
       secretTaintedByEval: false,
       dialog: null,
@@ -278,6 +279,7 @@ export const createBrowserManager = ({
       pendingPress: null,
       crashed: false,
       agentBusy: 0,
+      queuedMutatingCount: 0,
       // Wake/sleep (see TAB_AWAKE_IDLE_MS): open uses, whether background
       // throttling is back on, whether CDP focus emulation is on.
       awakeUses: 0,
@@ -310,6 +312,24 @@ export const createBrowserManager = ({
       tab.humanInputUntil = 0;
     };
     const wc = view.webContents;
+    tab.waitForLoadSettle = (maxMs = 3_000) => {
+      if (wc.isDestroyed() || !wc.isLoading()) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          wc.removeListener('did-stop-loading', finish);
+          wc.removeListener('destroyed', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, maxMs);
+        wc.on('did-stop-loading', finish);
+        wc.on('destroyed', finish);
+        if (wc.isDestroyed() || !wc.isLoading()) finish();
+      });
+    };
     // `tab.dialog` is the dialog shown (the head of guest-dialogs.js's queue
     // when several frames wait); its id lets the panel answer that one only.
     const setDialog = (dialog) => {
@@ -341,6 +361,7 @@ export const createBrowserManager = ({
         tab.autoAttachEnabled = false;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
+        tab.enabledOopifSessions.clear();
       },
       onDialog: (dialog) => {
         if (!tab.guestDialogs.installed) setDialog(dialog);
@@ -349,6 +370,7 @@ export const createBrowserManager = ({
         abandonPendingPress();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
+        tab.enabledOopifSessions.clear();
         tab.secretTaintedNodes.clear();
         tab.secretTaintedByEval = false;
         invalidateRefs(tab.refs, 'navigation');
@@ -371,6 +393,7 @@ export const createBrowserManager = ({
         if (params?.sessionId) {
           tab.oopifSessions.delete(params.sessionId);
           tab.oopifOwnerNodes.delete(params.sessionId);
+          tab.enabledOopifSessions.delete(params.sessionId);
         }
       },
     });
@@ -642,6 +665,7 @@ export const createBrowserManager = ({
   // is checked again after every wait, so Take over (or closing the tab)
   // while an action is queued or waiting stops it.
   const runOnTab = (tab, caller, fn, { mutating, allowDialog = false } = {}) => {
+    if (mutating) tab.queuedMutatingCount = (tab.queuedMutatingCount || 0) + 1;
     const checkAccess = () => {
       if (!tabs.has(tab.id)) throw new Error(`Tab ${tab.id} was closed.`);
       if (!mutating) return;
@@ -649,53 +673,57 @@ export const createBrowserManager = ({
       if (!access.ok) throw new Error(access.reason);
     };
     const job = async () => {
-      checkAccess();
-      if (mutating) {
-        const deadline = Date.now() + 2_000;
-        while (Date.now() < tab.humanInputUntil && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          checkAccess();
-        }
-        // An agent tab follows the access mode of whoever drives it now.
-        if (tab.openedBy !== 'user') tab.fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
-      }
-      if (tab.dialog && !allowDialog) {
-        throw new Error(
-          `A ${tab.dialog.type} dialog is open in tab ${tab.id}: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog {accept: true|false} first.`
-        );
-      }
-      if (tab.crashed && mutating) {
-        tab.crashed = false;
-        tab.view.webContents.reload();
-        throw new Error(`Tab ${tab.id} had crashed; it is reloading. Try again after browser_wait_for or browser_snapshot.`);
-      }
-      touch(tab, caller);
-      // Every agent use, reads included, runs on an awake tab and restarts
-      // its idle-close clock. Skip focus emulation while a JS dialog blocks the
-      // renderer, otherwise Emulation.setFocusEmulationEnabled waits on the
-      // blocked renderer until the CDP timeout fires.
-      const release = await wakeTab(tab, { focus: !tab.dialog });
       try {
+        checkAccess();
         if (mutating) {
-          tab.agentBusy += 1;
-          tab.lastAgentActionAt = Date.now();
-          scheduleState();
-          try {
-            if (tab.controller !== 'user' && !tab.dialog && !tab.focusEmulated) await setFocusEmulation(tab, true);
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < tab.humanInputUntil && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
             checkAccess();
-            // A press still held from a click whose mousedown opened a dialog
-            // is let go before this action sends anything.
-            await settlePendingPress(tab);
-            return await fn(tab);
-          } finally {
-            tab.agentBusy -= 1;
-            scheduleState();
           }
+          // An agent tab follows the access mode of whoever drives it now.
+          if (tab.openedBy !== 'user') tab.fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
         }
-        return await fn(tab);
+        if (tab.dialog && !allowDialog) {
+          throw new Error(
+            `A ${tab.dialog.type} dialog is open in tab ${tab.id}: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog {accept: true|false} first.`
+          );
+        }
+        if (tab.crashed && mutating) {
+          tab.crashed = false;
+          tab.view.webContents.reload();
+          throw new Error(`Tab ${tab.id} had crashed; it is reloading. Try again after browser_wait_for or browser_snapshot.`);
+        }
+        touch(tab, caller);
+        // Every agent use, reads included, runs on an awake tab and restarts
+        // its idle-close clock. Skip focus emulation while a JS dialog blocks the
+        // renderer, otherwise Emulation.setFocusEmulationEnabled waits on the
+        // blocked renderer until the CDP timeout fires.
+        const release = await wakeTab(tab, { focus: !tab.dialog });
+        try {
+          if (mutating) {
+            tab.agentBusy += 1;
+            tab.lastAgentActionAt = Date.now();
+            scheduleState();
+            try {
+              if (tab.controller !== 'user' && !tab.dialog && !tab.focusEmulated) await setFocusEmulation(tab, true);
+              checkAccess();
+              // A press still held from a click whose mousedown opened a dialog
+              // is let go before this action sends anything.
+              await settlePendingPress(tab);
+              return await fn(tab);
+            } finally {
+              tab.agentBusy -= 1;
+              scheduleState();
+            }
+          }
+          return await fn(tab);
+        } finally {
+          release();
+          if (tabs.has(tab.id)) scheduleIdleClose(tab);
+        }
       } finally {
-        release();
-        if (tabs.has(tab.id)) scheduleIdleClose(tab);
+        if (mutating) tab.queuedMutatingCount = Math.max(0, (tab.queuedMutatingCount || 0) - 1);
       }
     };
     const result = tab.queue.then(job, job);

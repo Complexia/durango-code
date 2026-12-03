@@ -771,6 +771,8 @@ try {
     let closeShouldError = false;
     let scrollIntoViewCallsDuringAnnotate = 0;
     let trackingAnnotate = false;
+    const rpcLog = [];
+    const mockTelemetryByTab = new Map();
 
     const connectMockClient = async (profileId = 'profile-A') => {
       const client = net.createConnection(sockPath);
@@ -797,17 +799,49 @@ try {
           }
           const reply = (result) => sendToBridge({ id: req.id, ok: true, result });
           const failRpc = (error) => sendToBridge({ id: req.id, ok: false, error });
+          rpcLog.push({ method: req.method, params: req.params });
 
           if (req.method === 'list_tabs') {
             reply({ tabs: [...mockTabs.values()] });
+          } else if (req.method === 'activate_tab') {
+            const targetTab = mockTabs.get(req.params.tabId);
+            if (!targetTab) {
+              failRpc(`No tab ${req.params.tabId}`);
+            } else {
+              for (const other of mockTabs.values()) {
+                if (other.windowId === targetTab.windowId) other.active = other.tabId === targetTab.tabId;
+              }
+              reply({ tabId: targetTab.tabId, active: true });
+            }
+          } else if (req.method === 'get_telemetry') {
+            const bucket = mockTelemetryByTab.get(req.params.tabId) || { console: [], network: [] };
+            if (req.params.kind === 'console') {
+              let entries = [...bucket.console];
+              if (req.params.level) {
+                const lvl = String(req.params.level).toLowerCase();
+                entries = entries.filter((e) => String(e.level).toLowerCase() === lvl);
+              }
+              if (req.params.clear) bucket.console = [];
+              reply({ entries });
+            } else {
+              let entries = req.params.failedOnly ? bucket.network.filter((e) => e.failed) : [...bucket.network];
+              if (req.params.clear) bucket.network = [];
+              reply({ entries });
+            }
           } else if (req.method === 'open_tab') {
             const tabId = nextChromeTabId++;
+            const active = req.params.active === true;
+            if (active) {
+              for (const other of mockTabs.values()) {
+                if (other.windowId === 1) other.active = false;
+              }
+            }
             const tab = {
               tabId,
               windowId: 1,
               url: req.params.url || 'about:blank',
               title: 'New Tab',
-              active: false,
+              active,
               loading: false,
               agentOwned: true,
               controller: 'agent',
@@ -1094,12 +1128,64 @@ try {
     emitEarlyOnCreatedDuringOpen = false;
     assert.equal(opened.ok, true);
     assert.match(opened.text, /Opened Chrome tab c2/);
+    assert.match(opened.text, /Tab c2 ·/, 'browser_open returns inline accessibility outline by default');
+    const openRpc = rpcLog.findLast((r) => r.method === 'open_tab');
+    assert.equal(openRpc?.params?.active, true, 'openTabForAgent opens agent Chrome tab active to prevent hidden-tab stalls');
     const c2Tab = bridge.findTab('c2');
+    assert.equal(c2Tab.active, true, 'c2 marked active after open_tab');
     assert.equal(c2Tab.openedBy, 'agent', 'early onCreated race resolved to openedBy=agent');
     assert.equal(c2Tab.ownerKey, 'thread-a', 'early onCreated race resolved to ownerKey=thread-a');
     assert.equal(c2Tab.threadId, 'thread-a');
     assert.equal(c2Tab.controller, 'agent');
     assert.ok(c2Tab.idleCloseTimer, 'idle close timer armed on raced tab');
+
+    // Tab activation tracking + ensureAwake activates inactive agent tab before visual actions
+    {
+      connA.sendToBridge({ event: 'tab_activated', tabId: 100, windowId: 1 });
+      await sleep(25);
+      assert.equal(c2Tab.active, false, 'tab_activated for sibling tab marks c2 inactive');
+      const activateCountBefore = rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 200).length;
+      const clickAwake = await runBrowserTool('browser_click', { tab: 'c2', x: 10, y: 10, snapshot: false }, CHROME_CTX);
+      assert.equal(clickAwake.ok, true);
+      assert.doesNotMatch(clickAwake.text, /Tab c2 ·/, 'snapshot: false omits inline outline');
+      const activateCountAfter = rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 200).length;
+      assert.equal(activateCountAfter, activateCountBefore + 1, 'ensureAwake called activate_tab for inactive Chrome tab');
+      assert.equal(c2Tab.active, true, 'c2 marked active after ensureAwake');
+
+      // Already active -> no redundant activate_tab RPC
+      const clickAlreadyActive = await runBrowserTool('browser_click', { tab: 'c2', x: 12, y: 12 }, CHROME_CTX);
+      assert.equal(clickAlreadyActive.ok, true);
+      assert.match(clickAlreadyActive.text, /Tab c2 ·/, 'browser_click includes inline snapshot by default');
+      assert.equal(
+        rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 200).length,
+        activateCountAfter,
+        'no redundant activate_tab when tab is already active'
+      );
+    }
+
+    // Buffered extension telemetry via get_telemetry RPC
+    {
+      mockTelemetryByTab.set(200, {
+        console: [
+          { ts: Date.now(), level: 'log', text: 'hello from worker buffer', url: 'https://dash.example.com/app.js', line: 12 },
+          { ts: Date.now(), level: 'error', text: 'boom error', url: 'https://dash.example.com/app.js', line: 42 },
+        ],
+        network: [
+          { requestId: '1', ts: Date.now(), method: 'GET', url: 'https://dash.example.com/ok', type: 'Fetch', status: 200, statusText: 'OK', mimeType: 'application/json', ok: true, failed: false, errorText: '' },
+          { requestId: '2', ts: Date.now(), method: 'POST', url: 'https://dash.example.com/fail', type: 'Fetch', status: 500, statusText: 'Internal Error', mimeType: 'application/json', ok: false, failed: true, errorText: '' },
+        ],
+      });
+      const consoleErr = await runBrowserTool('browser_console', { tab: 'c2', level: 'error' }, CHROME_CTX);
+      assert.equal(consoleErr.ok, true);
+      assert.match(consoleErr.text, /boom error/);
+      assert.doesNotMatch(consoleErr.text, /hello from worker buffer/);
+      const netFail = await runBrowserTool('browser_network', { tab: 'c2', failed_only: true, clear: true }, CHROME_CTX);
+      assert.equal(netFail.ok, true);
+      assert.match(netFail.text, /POST 500 Internal Error https:\/\/dash\.example\.com\/fail/);
+      assert.doesNotMatch(netFail.text, /\/ok/);
+      const netAfterClear = await runBrowserTool('browser_network', { tab: 'c2' }, CHROME_CTX);
+      assert.match(netAfterClear.text, /No network requests recorded/);
+    }
 
     // Finding 4: Disconnect & reconnect preserves ownership, threadId, c2 id, AND respects controller='user' from extension!
     {
@@ -1313,7 +1399,7 @@ try {
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
       assert.equal(isPreapprovedOrionTool(readTool, 'read-only'), true, `${readTool} allowed in read-only`);
     }
-    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload']) {
+    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill']) {
       assert.ok(BROWSER_TOOL_NAMES.includes(mutTool), `${mutTool} in BROWSER_TOOL_NAMES`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'read-only'), false, `${mutTool} blocked in read-only`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);

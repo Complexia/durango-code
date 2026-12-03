@@ -695,15 +695,35 @@ export const createChromeBridge = ({
 
   const createChromeTabCdp = (tab) => {
     let attachPromise = null;
+    let attached = false;
 
     const attach = () => {
       if (attachPromise) return attachPromise;
       attachPromise = (async () => {
         if (!tabs.has(tab.id)) throw new Error(`Tab ${tab.id} is closed.`);
         await rpc('cdp_attach', { tabId: tab.chromeTabId }, 5_000);
-        for (const domain of CDP_DOMAINS) {
-          await rpc('cdp_send', { tabId: tab.chromeTabId, method: domain, params: {} }, CDP_ENABLE_TIMEOUT_MS).catch(() => {});
+        attached = true;
+        const enableTasks = CDP_DOMAINS.map((domain) =>
+          rpc('cdp_send', { tabId: tab.chromeTabId, method: domain, params: {} }, CDP_ENABLE_TIMEOUT_MS).catch(() => {})
+        );
+        if (tab.controller === 'agent') {
+          enableTasks.push(
+            rpc(
+              'cdp_send',
+              {
+                tabId: tab.chromeTabId,
+                method: 'Emulation.setFocusEmulationEnabled',
+                params: { enabled: true },
+              },
+              CDP_ENABLE_TIMEOUT_MS
+            )
+              .then(() => {
+                if (tab.controller === 'agent' && attached) tab.focusEmulated = true;
+              })
+              .catch(() => {})
+          );
         }
+        await Promise.all(enableTasks);
         // Enable OOPIF auto-attach cleanly on attach (skipping only if a JS dialog is open).
         if (!tab.dialog && !tab.autoAttachEnabled) {
           await rpc(
@@ -740,7 +760,10 @@ export const createChromeBridge = ({
 
     const detach = () => {
       attachPromise = null;
+      attached = false;
       tab.autoAttachEnabled = false;
+      tab.focusEmulated = false;
+      tab.enabledOopifSessions?.clear();
       if (isConnected()) {
         void rpc('cdp_detach', { tabId: tab.chromeTabId }, 3_000).catch(() => {});
       }
@@ -748,10 +771,15 @@ export const createChromeBridge = ({
 
     const markDetached = () => {
       attachPromise = null;
+      attached = false;
       tab.autoAttachEnabled = false;
+      tab.focusEmulated = false;
+      tab.enabledOopifSessions?.clear();
     };
 
-    return { attach, send, sendToSession, detach, markDetached };
+    const isAttached = () => attached;
+
+    return { attach, send, sendToSession, detach, markDetached, isAttached };
   };
 
   const idleCloseExempt = (tab) =>
@@ -775,6 +803,17 @@ export const createChromeBridge = ({
     }, idleCloseMs);
   };
 
+  const markTabActive = (tab) => {
+    tab.active = true;
+    if (typeof tab.windowId === 'number') {
+      for (const other of tabs.values()) {
+        if (other !== tab && other.windowId === tab.windowId) {
+          other.active = false;
+        }
+      }
+    }
+  };
+
   const removeTabRecord = (tab) => {
     tabs.delete(tab.id);
     chromeToDurangoId.delete(tab.chromeTabId);
@@ -784,6 +823,8 @@ export const createChromeBridge = ({
     }
     tab.pendingPress = null;
     tab.dialog = null;
+    tab.focusEmulated = false;
+    tab.enabledOopifSessions?.clear();
     tab.secretTaintedNodes?.clear();
     tab.secretTaintedByEval = false;
     for (const [owner, id] of lastTabByOwner) {
@@ -831,6 +872,7 @@ export const createChromeBridge = ({
       if (typeof raw.url === 'string' && raw.url) tab.url = raw.url;
       if (typeof raw.title === 'string') tab.title = raw.title;
       if (typeof raw.loading === 'boolean') tab.loading = raw.loading;
+      if (typeof raw.active === 'boolean') tab.active = raw.active;
       if (typeof raw.windowId === 'number') tab.windowId = raw.windowId;
 
       // Apply authoritative ownership overrides (fixes onCreated racing ahead
@@ -871,6 +913,9 @@ export const createChromeBridge = ({
         tab.sharedByUser = raw.sharedByUser;
         if (!raw.sharedByUser) tab.controller = 'user';
         else if (raw.controller === 'agent' || raw.controller === 'user') tab.controller = raw.controller;
+      }
+      if (tab.controller === 'user') {
+        tab.focusEmulated = false;
       }
 
       scheduleState();
@@ -920,7 +965,10 @@ export const createChromeBridge = ({
       fullAccess: merged.fullAccess ?? false,
       url: raw.url || 'about:blank',
       title: raw.title || '',
+      active: Boolean(raw.active),
       loading: Boolean(raw.loading),
+      focusEmulated: false,
+      queuedMutatingCount: 0,
       getUrl() {
         return this.url;
       },
@@ -933,6 +981,7 @@ export const createChromeBridge = ({
       refs: createRefState(),
       telemetry: createTabTelemetry(),
       autoAttachEnabled: false,
+      enabledOopifSessions: new Set(),
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
       secretTaintedNodes: new Map(),
@@ -962,6 +1011,82 @@ export const createChromeBridge = ({
         );
       }
       if (tab.controller === 'user') throw new Error(`The user is controlling tab ${tab.id}; wait or ask them.`);
+    };
+
+    tab.ensureAwake = async () => {
+      if (tab.controller !== 'agent' || !tabs.has(tab.id) || !isConnected()) return;
+      if (!tab.active) {
+        await rpc('activate_tab', { tabId: tab.chromeTabId }, 2_000)
+          .then(() => {
+            markTabActive(tab);
+          })
+          .catch(() => {});
+      }
+      if (!tab.focusEmulated && tab.cdp.isAttached() && tab.controller === 'agent' && tabs.has(tab.id) && isConnected()) {
+        await rpc(
+          'cdp_send',
+          {
+            tabId: tab.chromeTabId,
+            method: 'Emulation.setFocusEmulationEnabled',
+            params: { enabled: true },
+          },
+          CDP_ENABLE_TIMEOUT_MS
+        )
+          .then(() => {
+            if (tab.controller === 'agent' && tab.cdp.isAttached()) tab.focusEmulated = true;
+          })
+          .catch(() => {});
+      }
+    };
+
+    tab.getConsole = async ({ level, clear = false } = {}) => {
+      if (isConnected()) {
+        try {
+          const res = await rpc(
+            'get_telemetry',
+            { tabId: tab.chromeTabId, kind: 'console', level, clear },
+            3_000
+          );
+          if (Array.isArray(res?.entries)) {
+            const local = tab.telemetry.getConsole({ level, clear });
+            if (local.length === 0) return res.entries;
+            if (res.entries.length === 0) return local;
+            return [...res.entries, ...local].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+          }
+        } catch (error) {
+          if (!/unknown method/i.test(String(error?.message || error))) throw error;
+        }
+      }
+      return tab.telemetry.getConsole({ level, clear });
+    };
+
+    tab.getNetwork = async ({ failedOnly = false, clear = false } = {}) => {
+      if (isConnected()) {
+        try {
+          const res = await rpc(
+            'get_telemetry',
+            { tabId: tab.chromeTabId, kind: 'network', failedOnly, clear },
+            3_000
+          );
+          if (Array.isArray(res?.entries)) {
+            const local = tab.telemetry.getNetwork({ failedOnly, clear });
+            if (local.length === 0) return res.entries;
+            if (res.entries.length === 0) return local;
+            return [...res.entries, ...local].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+          }
+        } catch (error) {
+          if (!/unknown method/i.test(String(error?.message || error))) throw error;
+        }
+      }
+      return tab.telemetry.getNetwork({ failedOnly, clear });
+    };
+
+    tab.waitForLoadSettle = (maxMs = 2_000) => {
+      if (!tab.loading) return Promise.resolve();
+      const timeoutMs = Math.max(0, Number(maxMs) || 0);
+      if (timeoutMs <= 0) return Promise.resolve();
+      const { promise } = waitForChromeNavigation(tab, { waitUntil: 'load', timeoutMs });
+      return promise.then(() => {});
     };
 
     tab.cdp = createChromeTabCdp(tab);
@@ -1195,11 +1320,42 @@ export const createChromeBridge = ({
       return;
     }
 
+    if (event === 'tab_activated') {
+      const targetChromeId = message.tabId;
+      const targetId = chromeToDurangoId.get(targetChromeId);
+      const targetTab = targetId ? tabs.get(targetId) : null;
+      const winId = typeof message.windowId === 'number' ? message.windowId : targetTab?.windowId;
+      for (const tab of tabs.values()) {
+        if (tab.chromeTabId === targetChromeId) {
+          tab.active = true;
+        } else if (typeof winId === 'number' && tab.windowId === winId) {
+          tab.active = false;
+        }
+      }
+      scheduleState();
+      return;
+    }
+
     if (event === 'tab_controller_changed') {
       const id = chromeToDurangoId.get(message.tabId);
       const tab = id ? tabs.get(id) : null;
       if (tab) {
         tab.controller = message.controller === 'user' ? 'user' : 'agent';
+        if (tab.controller === 'user') {
+          const wasFocusEmulated = tab.focusEmulated;
+          tab.focusEmulated = false;
+          if (wasFocusEmulated && tab.cdp.isAttached() && isConnected()) {
+            void rpc(
+              'cdp_send',
+              {
+                tabId: tab.chromeTabId,
+                method: 'Emulation.setFocusEmulationEnabled',
+                params: { enabled: false },
+              },
+              2_000
+            ).catch(() => {});
+          }
+        }
         scheduleState();
       }
       return;
@@ -1211,6 +1367,21 @@ export const createChromeBridge = ({
       if (tab && tab.openedBy === 'user') {
         tab.sharedByUser = message.sharedByUser === true;
         tab.controller = tab.sharedByUser ? (message.controller === 'user' ? 'user' : 'agent') : 'user';
+        if (tab.controller === 'user') {
+          const wasFocusEmulated = tab.focusEmulated;
+          tab.focusEmulated = false;
+          if (wasFocusEmulated && tab.cdp.isAttached() && isConnected()) {
+            void rpc(
+              'cdp_send',
+              {
+                tabId: tab.chromeTabId,
+                method: 'Emulation.setFocusEmulationEnabled',
+                params: { enabled: false },
+              },
+              2_000
+            ).catch(() => {});
+          }
+        }
         if (!tab.sharedByUser) {
           for (const [owner, tabId] of lastTabByOwner) {
             if (tabId === tab.id) lastTabByOwner.delete(owner);
@@ -1227,6 +1398,8 @@ export const createChromeBridge = ({
       if (tab) {
         tab.cdp.markDetached();
         tab.autoAttachEnabled = false;
+        tab.focusEmulated = false;
+        tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.dialog = null;
@@ -1247,6 +1420,7 @@ export const createChromeBridge = ({
       if (method === 'Page.frameNavigated' && !sessionId && !params.frame?.parentId) {
         if (typeof params.frame?.url === 'string') tab.url = params.frame.url;
         if (tab.pendingPress) tab.pendingPress.cancel = true;
+        tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.secretTaintedNodes?.clear();
@@ -1292,6 +1466,7 @@ export const createChromeBridge = ({
         }
       } else if (method === 'Target.detachedFromTarget') {
         if (params?.sessionId) {
+          tab.enabledOopifSessions.delete(params.sessionId);
           tab.oopifSessions.delete(params.sessionId);
           tab.oopifOwnerNodes.delete(params.sessionId);
         }
@@ -1575,6 +1750,9 @@ export const createChromeBridge = ({
   };
 
   const runOnTab = (tab, caller, fn, { mutating, allowDialog = false } = {}) => {
+    if (mutating) {
+      tab.queuedMutatingCount = (tab.queuedMutatingCount || 0) + 1;
+    }
     const checkAccess = () => {
       if (!tabs.has(tab.id)) throw new Error(`Tab ${tab.id} was closed.`);
       if (!isConnected()) throw new Error('The Durango Chrome Extension disconnected.');
@@ -1582,33 +1760,39 @@ export const createChromeBridge = ({
       if (!access.ok) throw new Error(access.reason);
     };
     const job = async () => {
-      checkAccess();
-      if (mutating) {
-        tab.fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
-      }
-      if (tab.dialog && !allowDialog) {
-        throw new Error(
-          `A ${tab.dialog.type} dialog is open in tab ${tab.id}: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog {accept: true|false} first.`
-        );
-      }
-      touch(tab, caller);
       try {
+        checkAccess();
         if (mutating) {
-          tab.agentBusy += 1;
-          tab.lastAgentActionAt = Date.now();
-          scheduleState();
-          try {
-            checkAccess();
-            await settlePendingPress(tab);
-            return await fn(tab);
-          } finally {
-            tab.agentBusy -= 1;
-            scheduleState();
-          }
+          tab.fullAccess = (caller.accessMode ?? 'full-access') === 'full-access';
         }
-        return await fn(tab);
+        if (tab.dialog && !allowDialog) {
+          throw new Error(
+            `A ${tab.dialog.type} dialog is open in tab ${tab.id}: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog {accept: true|false} first.`
+          );
+        }
+        touch(tab, caller);
+        try {
+          if (mutating) {
+            tab.agentBusy += 1;
+            tab.lastAgentActionAt = Date.now();
+            scheduleState();
+            try {
+              checkAccess();
+              await settlePendingPress(tab);
+              return await fn(tab);
+            } finally {
+              tab.agentBusy -= 1;
+              scheduleState();
+            }
+          }
+          return await fn(tab);
+        } finally {
+          if (tabs.has(tab.id) && tab.openedBy === 'agent') scheduleIdleClose(tab);
+        }
       } finally {
-        if (tabs.has(tab.id) && tab.openedBy === 'agent') scheduleIdleClose(tab);
+        if (mutating) {
+          tab.queuedMutatingCount = Math.max(0, (tab.queuedMutatingCount || 1) - 1);
+        }
       }
     };
     const result = tab.queue.then(job, job);
@@ -1638,7 +1822,7 @@ export const createChromeBridge = ({
 
     const res = await rpc('open_tab', {
       url: 'about:blank',
-      active: false,
+      active: true,
       ownerKey,
       threadId: caller.threadId,
       agentId: caller.agentId ?? null,

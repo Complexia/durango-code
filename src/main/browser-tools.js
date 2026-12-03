@@ -9,7 +9,7 @@ import {
   hasBuiltinBrowser,
   isChromeExtensionAllowed,
 } from '../shared/browser-mode.js';
-import { SECRET_TYPED, redactSecrets, resolveSecretRefs } from './secret-requests.js';
+import { SECRET_TYPED, hasSecretRef, redactSecrets, resolveSecretRefs } from './secret-requests.js';
 import {
   captureScreenshot,
   clickAction,
@@ -17,6 +17,7 @@ import {
   describeNavigation,
   dialogAction,
   evaluateAction,
+  fillAction,
   getTabUrl,
   hasWebContents,
   hoverAction,
@@ -58,6 +59,13 @@ const tabProperty = {
   description: 'Tab id from browser_open or browser_status (e.g. "t2" for built-in, "c1" for Chrome). Omit to use your most recent tab.',
 };
 
+const snapshotDefaultTrueProperty = {
+  type: 'boolean',
+  description: 'Include an updated accessibility outline with refs in the reply (default true; pass false to skip).',
+};
+
+const INLINE_SNAPSHOT_MAX_CHARS = 12_000;
+
 export const BROWSER_TOOLS = [
   {
     name: 'browser_status',
@@ -69,7 +77,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_open',
     description:
-      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id.",
+      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id and an initial page outline with refs (when a URL is loaded).",
     inputSchema: {
       type: 'object',
       properties: {
@@ -80,13 +88,14 @@ export const BROWSER_TOOLS = [
           enum: ['builtin', 'chrome'],
           description: 'Which browser to open the tab in: "builtin" (default, isolated panel) or "chrome" (user\'s signed-in Chrome via the Durango Chrome Extension).',
         },
+        snapshot: snapshotDefaultTrueProperty,
       },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_navigate',
-    description: 'Navigate a tab to a URL, or go back, forward or reload it.',
+    description: 'Navigate a tab to a URL, or go back, forward or reload it. Returns the updated page outline with refs unless `wait_until: "none"` or `snapshot: false`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,13 +108,14 @@ export const BROWSER_TOOLS = [
           description: 'When to return: after the load event (default), after DOMContentLoaded, or right away.',
         },
         timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'How long to wait for the page (default 15000, at most 30000).' },
+        snapshot: snapshotDefaultTrueProperty,
       },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Refs from older snapshots stop working, so take a new one after the page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_fill, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Action tools already return an updated outline inline, so call browser_snapshot mainly for screenshots or after async page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -126,12 +136,12 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_click',
     description:
-      'Click an element by its snapshot ref (scrolled into view; refused with what covers it if another element would take the click), or click at x/y viewport coordinates.',
+      'Click an element by its snapshot ref (scrolled into view; refused with what covers it if another element would take the click), or click at x/y viewport coordinates. Returns an updated page outline with refs (same-page refs stay stable), so you usually do not need a follow-up browser_snapshot.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
-        ref: { type: 'string', description: 'Element ref from the latest browser_snapshot, e.g. "e12".' },
+        ref: { type: 'string', description: 'Element ref from the latest snapshot, e.g. "e12".' },
         x: { type: 'number', description: 'Viewport x coordinate in CSS pixels (instead of ref).' },
         y: { type: 'number', description: 'Viewport y coordinate in CSS pixels (instead of ref).' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
@@ -141,6 +151,7 @@ export const BROWSER_TOOLS = [
           items: { type: 'string', enum: ['Alt', 'Control', 'Meta', 'Shift'] },
           description: 'Modifier keys held during the click.',
         },
+        snapshot: snapshotDefaultTrueProperty,
       },
       additionalProperties: false,
     },
@@ -198,8 +209,47 @@ export const BROWSER_TOOLS = [
     },
   },
   {
+    name: 'browser_fill',
+    description:
+      'Fill multiple form fields (textboxes, <select> dropdowns, checkboxes/radios/switches) and optionally submit in one call, returning an updated page outline. Prefer this over calling browser_type / browser_select / browser_click one field at a time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        fields: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              ref: { type: 'string', description: 'Element ref from the latest snapshot, e.g. "e12".' },
+              value: {
+                type: 'string',
+                description: 'Text to enter into a textbox, textarea or editable element (replaces current text unless `clear: false`). Accepts a `dsr_…` secret ref.',
+              },
+              clear: { type: 'boolean', description: 'Replace existing text when setting `value` (default true).' },
+              values: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Option values or visible labels for a native <select>.',
+              },
+              checked: { type: 'boolean', description: 'Desired checked state for a checkbox, switch or radio control.' },
+            },
+            required: ['ref'],
+            additionalProperties: false,
+          },
+          description: 'Form fields to fill in order (at most 50).',
+        },
+        submit_ref: { type: 'string', description: 'Optional submit button ref to click after filling all fields.' },
+        submit: { type: 'boolean', description: 'Press Enter after filling all fields (ignored if `submit_ref` is set).' },
+        snapshot: snapshotDefaultTrueProperty,
+      },
+      required: ['fields'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_type',
-    description: 'Type text into a text field or editable element by its snapshot ref. Appends unless `clear` is true; `submit` presses Enter afterwards.',
+    description: 'Type text into a text field or editable element by its snapshot ref. Appends unless `clear` is true; `submit` presses Enter afterwards and returns an updated page outline.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -212,6 +262,10 @@ export const BROWSER_TOOLS = [
         },
         clear: { type: 'boolean', description: 'Replace the current contents instead of appending.' },
         submit: { type: 'boolean', description: 'Press Enter after typing.' },
+        snapshot: {
+          type: 'boolean',
+          description: 'Include an updated accessibility outline in the reply (default true when `submit` is true, false otherwise).',
+        },
       },
       required: ['ref', 'text'],
       additionalProperties: false,
@@ -219,12 +273,13 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_press',
-    description: 'Press a key or shortcut in the focused element of a tab, e.g. "Enter", "Tab", "Escape", "ArrowDown", "Control+a", "Meta+Shift+k".',
+    description: 'Press a key or shortcut in the focused element of a tab, e.g. "Enter", "Tab", "Escape", "ArrowDown", "Control+a", "Meta+Shift+k". Returns an updated page outline.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         key: { type: 'string', description: 'Key name or a +-joined shortcut.' },
+        snapshot: snapshotDefaultTrueProperty,
       },
       required: ['key'],
       additionalProperties: false,
@@ -232,13 +287,14 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_select',
-    description: 'Choose options of a native <select> by value or visible label. For custom dropdowns, click them open and click the option instead.',
+    description: 'Choose options of a native <select> by value or visible label. For custom dropdowns, click them open and click the option instead. Returns an updated page outline.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Ref of the <select> (role combobox or listbox).' },
         values: { type: 'array', items: { type: 'string' }, description: 'Option values or labels; more than one only for multiple selects.' },
+        snapshot: snapshotDefaultTrueProperty,
       },
       required: ['ref', 'values'],
       additionalProperties: false,
@@ -311,13 +367,14 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_dialog',
-    description: 'Answer the alert, confirm, prompt or beforeunload dialog open in a tab. Other actions on the tab are refused until it is answered.',
+    description: 'Answer the alert, confirm, prompt or beforeunload dialog open in a tab. Other actions on the tab are refused until it is answered. Returns an updated page outline once no dialog remains.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         accept: { type: 'boolean', description: 'true clicks OK, false clicks Cancel.' },
         prompt_text: { type: 'string', description: 'Text to enter in a prompt dialog.' },
+        snapshot: snapshotDefaultTrueProperty,
       },
       required: ['accept'],
       additionalProperties: false,
@@ -385,6 +442,8 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or waited on async changes. Use browser_fill to fill multiple form fields (and submit) in one call.',
+    '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
   ].join('\n');
 
@@ -655,7 +714,26 @@ const withSignInHint = (result, tab, signedInBrowser, snapshotText = '') =>
 // Secret refs (request_secret, delivery "ref") stand for the secret in these
 // tools' arguments; every browser tool's result is scrubbed of saved secrets
 // before the model reads it (a typed token shows up in a snapshot).
-const SECRET_REF_ENCODERS = { browser_type: (value) => value, browser_evaluate: (value) => JSON.stringify(value) };
+const SECRET_REF_ENCODERS = {
+  browser_type: (value) => value,
+  browser_fill: (value) => value,
+  browser_evaluate: (value) => JSON.stringify(value),
+};
+
+const inlineSnapshotText = async (tab, { enabled = true, maxChars = INLINE_SNAPSHOT_MAX_CHARS } = {}) => {
+  if (!enabled || !tab || tab.dialog) return null;
+  // Skip intermediate inline snapshots when another mutating action is already
+  // queued right behind this one on the same tab (parallel tool calls).
+  if ((tab.queuedMutatingCount ?? 0) > 1) return null;
+  try {
+    const snap = await snapshotTab(tab, { maxChars, preserveRefs: true });
+    return snap?.text ? snap.text : null;
+  } catch {
+    return null;
+  }
+};
+
+const appendInlineSnapshot = (text, snapText) => (snapText ? `${text}\n\n${snapText}` : text);
 
 export const runBrowserTool = async (name, rawArgs, context = {}) => {
   let args = rawArgs;
@@ -664,8 +742,20 @@ export const runBrowserTool = async (name, rawArgs, context = {}) => {
     const resolved = resolveSecretRefs(rawArgs, { threadId: context.threadId, encode: SECRET_REF_ENCODERS[name] });
     if (!resolved.ok) return fail(resolved.text);
     usedValues = resolved.values;
-    // browser_type's reply names what it typed: not a secret, even a short one.
-    if (resolved.used > 0) args = { ...resolved.value, [SECRET_TYPED]: true };
+    // browser_type / browser_fill name what they typed: never echo a secret, even a short one.
+    if (resolved.used > 0) {
+      if (name === 'browser_fill' && Array.isArray(rawArgs.fields) && Array.isArray(resolved.value?.fields)) {
+        const fields = resolved.value.fields.map((field, index) => {
+          const rawField = rawArgs.fields[index];
+          return field && typeof field === 'object' && hasSecretRef(rawField?.value)
+            ? { ...field, [SECRET_TYPED]: true }
+            : field;
+        });
+        args = { ...resolved.value, fields };
+      } else {
+        args = { ...resolved.value, [SECRET_TYPED]: true };
+      }
+    }
   }
   // The secrets this call used are scrubbed whatever their length.
   return redactSecrets(await runBrowserToolUnscrubbed(name, args, context), { alsoValues: usedValues });
@@ -713,6 +803,7 @@ const runBrowserToolUnscrubbed = async (
 
       case 'browser_open': {
         const target = args.target === 'chrome' ? 'chrome' : 'builtin';
+        const wantsSnapshot = Boolean(args.url) && args.snapshot !== false;
         if (target === 'chrome') {
           if (!chromeAllowed) {
             return fail(chromePermissionError(browserMode, accessMode));
@@ -731,18 +822,37 @@ const runBrowserToolUnscrubbed = async (
             }
             if (current && current.openedBy === 'agent') {
               rememberLastTab(caller, current);
-              const result = await chrome.runOnTab(
+              const { result, snapText } = await chrome.runOnTab(
                 current,
                 caller,
-                (tab) => chrome.loadUrl(tab, args.url ?? 'about:blank', { caller }),
+                async (tab) => {
+                  const nav = await chrome.loadUrl(tab, args.url ?? 'about:blank', { caller });
+                  const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+                  return { result: nav, snapText: snap };
+                },
                 { mutating: true }
               );
-              return { ok: result.ok, text: `${result.text} (reused your Chrome tab ${current.id}; pass new_tab: true for another)` };
+              return {
+                ok: result.ok,
+                text: appendInlineSnapshot(
+                  `${result.text} (reused your Chrome tab ${current.id}; pass new_tab: true for another)`,
+                  snapText
+                ),
+              };
             }
           }
           const opened = await chrome.openTabForAgent(caller, { url: args.url });
           if (opened.tab) rememberLastTab(caller, opened.tab);
-          return { ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` };
+          const snapText =
+            opened.ok !== false && opened.tab && wantsSnapshot
+              ? await chrome
+                  .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true }), { mutating: false })
+                  .catch(() => null)
+              : null;
+          return {
+            ok: opened.ok !== false,
+            text: appendInlineSnapshot(`${opened.text} ${CLOSE_REMINDER}`, snapText),
+          };
         }
 
         if (!mgr) return fail('The built-in browser is not available in this Durango Code window.');
@@ -755,59 +865,96 @@ const runBrowserToolUnscrubbed = async (
           }
           if (current) {
             rememberLastTab(caller, current);
-            const result = await mgr.runOnTab(
+            const { result, snapText } = await mgr.runOnTab(
               current,
               caller,
-              (tab) => mgr.loadUrl(tab, args.url ?? 'about:blank', { caller }),
+              async (tab) => {
+                const nav = await mgr.loadUrl(tab, args.url ?? 'about:blank', { caller });
+                const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+                return { result: nav, snapText: snap };
+              },
               { mutating: true }
             );
             return withSignInHint(
-              { ok: result.ok, text: `${result.text} (reused your tab ${current.id}; pass new_tab: true for another)` },
+              {
+                ok: result.ok,
+                text: appendInlineSnapshot(
+                  `${result.text} (reused your tab ${current.id}; pass new_tab: true for another)`,
+                  snapText
+                ),
+              },
               current,
-              signedInBrowser
+              signedInBrowser,
+              snapText || ''
             );
           }
         }
         const opened = await mgr.openTabForAgent(caller, { url: args.url });
         if (opened.tab) rememberLastTab(caller, opened.tab);
-        return withSignInHint({ ok: opened.ok !== false, text: `${opened.text} ${CLOSE_REMINDER}` }, opened.tab, signedInBrowser);
+        const snapText =
+          opened.ok !== false && opened.tab && wantsSnapshot
+            ? await mgr
+                .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true }), { mutating: false })
+                .catch(() => null)
+            : null;
+        return withSignInHint(
+          { ok: opened.ok !== false, text: appendInlineSnapshot(`${opened.text} ${CLOSE_REMINDER}`, snapText) },
+          opened.tab,
+          signedInBrowser,
+          snapText || ''
+        );
       }
 
       case 'browser_navigate': {
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
         rememberLastTab(caller, tab);
-        const navigated = await backend.runOnTab(
+        const wantsSnapshot = args.wait_until !== 'none' && args.snapshot !== false;
+        const { navigated, snapText } = await backend.runOnTab(
           tab,
           caller,
           async () => {
+            let nav;
             if (args.action) {
               if (!hasWebContents(tab)) {
-                return backend.navigateHistory(tab, args.action, {
+                nav = await backend.navigateHistory(tab, args.action, {
                   waitUntil: args.wait_until ?? 'load',
                   timeoutMs: args.timeout_ms,
                 });
+              } else {
+                const wc = tab.view.webContents;
+                const history = wc.navigationHistory;
+                if (args.action === 'back' && !history.canGoBack()) {
+                  return { navigated: fail(`Tab ${tab.id} has no page to go back to.`), snapText: null };
+                }
+                if (args.action === 'forward' && !history.canGoForward()) {
+                  return { navigated: fail(`Tab ${tab.id} has no page to go forward to.`), snapText: null };
+                }
+                const timeout = navigationTimeout(args.timeout_ms);
+                const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'load', timeoutMs: timeout });
+                if (args.action === 'back') history.goBack();
+                else if (args.action === 'forward') history.goForward();
+                else if (args.action === 'reload') wc.reload();
+                else {
+                  waiter.cancel();
+                  return { navigated: fail('`action` must be back, forward or reload.'), snapText: null };
+                }
+                nav = describeNavigation(tab, await waiter.promise, timeout);
               }
-              const wc = tab.view.webContents;
-              const history = wc.navigationHistory;
-              if (args.action === 'back' && !history.canGoBack()) return fail(`Tab ${tab.id} has no page to go back to.`);
-              if (args.action === 'forward' && !history.canGoForward()) return fail(`Tab ${tab.id} has no page to go forward to.`);
-              const timeout = navigationTimeout(args.timeout_ms);
-              const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'load', timeoutMs: timeout });
-              if (args.action === 'back') history.goBack();
-              else if (args.action === 'forward') history.goForward();
-              else if (args.action === 'reload') wc.reload();
-              else {
-                waiter.cancel();
-                return fail('`action` must be back, forward or reload.');
-              }
-              return describeNavigation(tab, await waiter.promise, timeout);
+            } else {
+              if (!args.url) return { navigated: fail('browser_navigate needs a `url` or an `action`.'), snapText: null };
+              nav = await backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
             }
-            if (!args.url) return fail('browser_navigate needs a `url` or an `action`.');
-            return backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
+            const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot }) : null;
+            return { navigated: nav, snapText: snap };
           },
           { mutating: true }
         );
-        return withSignInHint(navigated, tab, signedInBrowser);
+        return withSignInHint(
+          { ...navigated, text: appendInlineSnapshot(navigated.text, snapText) },
+          tab,
+          signedInBrowser,
+          snapText || ''
+        );
       }
 
       case 'browser_snapshot': {
@@ -859,6 +1006,7 @@ const runBrowserToolUnscrubbed = async (
       case 'browser_scroll':
       case 'browser_hover':
       case 'browser_upload':
+      case 'browser_fill':
       case 'browser_type':
       case 'browser_press':
       case 'browser_select':
@@ -871,14 +1019,33 @@ const runBrowserToolUnscrubbed = async (
           browser_scroll: scrollAction,
           browser_hover: hoverAction,
           browser_upload: (targetTab, targetArgs) => uploadAction(targetTab, targetArgs, caller),
+          browser_fill: fillAction,
           browser_type: typeAction,
           browser_press: pressAction,
           browser_select: selectAction,
           browser_evaluate: evaluateAction,
           browser_resize: resizeAction,
         }[name];
-        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: true });
-        return { ok: true, text: `${text}${downloadNote(tab)}` };
+        const wantsSnapshot =
+          name === 'browser_click' ||
+          name === 'browser_fill' ||
+          name === 'browser_press' ||
+          name === 'browser_select'
+            ? args.snapshot !== false
+            : name === 'browser_type'
+              ? args.snapshot === true || (args.submit === true && args.snapshot !== false)
+              : false;
+        const { text, snapText } = await backend.runOnTab(
+          tab,
+          caller,
+          async () => {
+            const out = await action(tab, args);
+            const snap = await inlineSnapshotText(tab, { enabled: wantsSnapshot });
+            return { text: out, snapText: snap };
+          },
+          { mutating: true }
+        );
+        return { ok: true, text: appendInlineSnapshot(`${text}${downloadNote(tab)}`, snapText) };
       }
 
       case 'browser_console':
@@ -904,8 +1071,18 @@ const runBrowserToolUnscrubbed = async (
       case 'browser_dialog': {
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
         rememberLastTab(caller, tab);
-        const text = await backend.runOnTab(tab, caller, () => dialogAction(tab, args), { mutating: true, allowDialog: true });
-        return { ok: true, text };
+        const wantsSnapshot = args.snapshot !== false;
+        const { text, snapText } = await backend.runOnTab(
+          tab,
+          caller,
+          async () => {
+            const out = await dialogAction(tab, args);
+            const snap = await inlineSnapshotText(tab, { enabled: wantsSnapshot });
+            return { text: out, snapText: snap };
+          },
+          { mutating: true, allowDialog: true }
+        );
+        return { ok: true, text: appendInlineSnapshot(text, snapText) };
       }
 
       case 'browser_close': {

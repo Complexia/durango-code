@@ -10,6 +10,8 @@ const PROFILE_ID_KEY = 'durango_bridge_profile_id_v1';
 const TAB_GROUP_TITLE = 'Durango';
 const TAB_GROUP_COLOR = 'blue';
 
+const TELEMETRY_MAX = 100;
+
 const FORWARDED_CDP_EVENTS = new Set([
   'Page.frameNavigated',
   'Page.navigatedWithinDocument',
@@ -17,10 +19,6 @@ const FORWARDED_CDP_EVENTS = new Set([
   'Page.domContentEventFired',
   'Page.javascriptDialogOpening',
   'Page.javascriptDialogClosed',
-  'Runtime.consoleAPICalled',
-  'Network.requestWillBeSent',
-  'Network.responseReceived',
-  'Network.loadingFailed',
   'Target.attachedToTarget',
   'Target.detachedFromTarget',
 ]);
@@ -51,6 +49,128 @@ function isMutatingCdpMethod(method) {
 // tabId (number) -> { agentOwned, sharedByUser, controller, ownerKey?, threadId?, agentId?, projectPath?, openerTabId? }
 const trackedTabs = new Map();
 const attachedTabs = new Set();
+// Per-tab console & network telemetry ring buffers (kept in-worker to avoid
+// flooding Native Messaging on chatty pages).
+// tabId (number) -> { console: [], network: [], networkById: Map<string, object> }
+const tabTelemetry = new Map();
+
+function formatRemoteArg(arg) {
+  if (!arg || typeof arg !== 'object') return String(arg ?? '');
+  if ('value' in arg) {
+    if (typeof arg.value === 'string') return arg.value;
+    try {
+      return JSON.stringify(arg.value);
+    } catch {
+      return String(arg.value);
+    }
+  }
+  if (typeof arg.description === 'string') return arg.description;
+  if (typeof arg.unserializableValue === 'string') return arg.unserializableValue;
+  return String(arg.type ?? '');
+}
+
+function getOrCreateTelemetry(tabId) {
+  let store = tabTelemetry.get(tabId);
+  if (!store) {
+    store = { console: [], network: [], networkById: new Map() };
+    tabTelemetry.set(tabId, store);
+  }
+  return store;
+}
+
+function recordConsole(tabId, params = {}) {
+  const store = getOrCreateTelemetry(tabId);
+  const args = Array.isArray(params.args) ? params.args : [];
+  const text = args.map(formatRemoteArg).join(' ').slice(0, 2000);
+  const frame = params.stackTrace?.callFrames?.[0];
+  store.console.push({
+    ts: Date.now(),
+    level: String(params.type || 'log'),
+    text,
+    url: typeof frame?.url === 'string' ? frame.url : '',
+    line: typeof frame?.lineNumber === 'number' ? frame.lineNumber + 1 : null,
+  });
+  if (store.console.length > TELEMETRY_MAX) {
+    store.console = store.console.slice(store.console.length - TELEMETRY_MAX);
+  }
+}
+
+function recordNetworkRequest(tabId, params = {}) {
+  const requestId = String(params.requestId ?? '');
+  if (!requestId) return;
+  const store = getOrCreateTelemetry(tabId);
+  const entry = {
+    requestId,
+    ts: Date.now(),
+    method: String(params.request?.method || 'GET'),
+    url: String(params.request?.url || ''),
+    type: String(params.type || ''),
+    status: null,
+    statusText: '',
+    mimeType: '',
+    ok: null,
+    failed: false,
+    errorText: '',
+  };
+  const existing = store.networkById.get(requestId);
+  if (existing) {
+    Object.assign(existing, entry);
+    return;
+  }
+  store.network.push(entry);
+  store.networkById.set(requestId, entry);
+  while (store.network.length > TELEMETRY_MAX) {
+    const dropped = store.network.shift();
+    if (dropped) store.networkById.delete(dropped.requestId);
+  }
+}
+
+function recordNetworkResponse(tabId, params = {}) {
+  const requestId = String(params.requestId ?? '');
+  const response = params.response || {};
+  const store = getOrCreateTelemetry(tabId);
+  let entry = store.networkById.get(requestId);
+  if (!entry) {
+    entry = {
+      requestId,
+      ts: Date.now(),
+      method: 'GET',
+      url: String(response.url || ''),
+      type: String(params.type || ''),
+      status: null,
+      statusText: '',
+      mimeType: '',
+      ok: null,
+      failed: false,
+      errorText: '',
+    };
+    store.network.push(entry);
+    if (requestId) store.networkById.set(requestId, entry);
+    while (store.network.length > TELEMETRY_MAX) {
+      const dropped = store.network.shift();
+      if (dropped) store.networkById.delete(dropped.requestId);
+    }
+  }
+  const status = typeof response.status === 'number' ? response.status : null;
+  entry.status = status;
+  entry.statusText = String(response.statusText || '');
+  entry.mimeType = String(response.mimeType || '');
+  if (status !== null) {
+    entry.ok = status < 400;
+    entry.failed = status >= 400;
+  }
+}
+
+function recordNetworkFailed(tabId, params = {}) {
+  const requestId = String(params.requestId ?? '');
+  const store = tabTelemetry.get(tabId);
+  if (!store) return;
+  const entry = store.networkById.get(requestId);
+  if (!entry) return;
+  entry.failed = true;
+  entry.ok = false;
+  entry.errorText = String(params.errorText || (params.canceled ? 'canceled' : 'failed'));
+}
 
 // Tracks in-flight agent open_tab calls so premature chrome.tabs.onCreated /
 // onUpdated events cannot register the tab as a user tab before open_tab tags it.
@@ -335,6 +455,15 @@ function assertMutatingGrant(tabId, actionName = 'action') {
   }
 }
 
+function clearFocusEmulationBestEffort(tabId) {
+  if (!attachedTabs.has(tabId)) return;
+  try {
+    Promise.resolve(
+      chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: false })
+    ).catch(() => {});
+  } catch {}
+}
+
 function applyControllerChangeSync(tabId, controller) {
   const existing = trackedTabs.get(tabId);
   if (!existing || (!existing.agentOwned && !existing.sharedByUser)) {
@@ -342,6 +471,7 @@ function applyControllerChangeSync(tabId, controller) {
   }
   const next = controller === 'user' ? 'user' : 'agent';
   existing.controller = next;
+  if (next === 'user') clearFocusEmulationBestEffort(tabId);
   // Notify Electron synchronously BEFORE awaiting storage so in-flight RPCs
   // see the Take Over immediately on both sides.
   postNative({ event: 'tab_controller_changed', tabId, controller: next });
@@ -354,6 +484,7 @@ function applyShareChangeSync(tabId, shared) {
   if (existing?.agentOwned) {
     const controller = shared ? 'agent' : 'user';
     existing.controller = controller;
+    if (controller === 'user') clearFocusEmulationBestEffort(tabId);
     postNative({ event: 'tab_controller_changed', tabId, controller });
     updateBadge();
     return { tabId, sharedByUser: false, controller, shouldDetach: false };
@@ -363,6 +494,7 @@ function applyShareChangeSync(tabId, shared) {
     trackedTabs.set(tabId, { agentOwned: false, sharedByUser: true, controller: 'agent' });
   } else {
     trackedTabs.delete(tabId);
+    clearFocusEmulationBestEffort(tabId);
   }
   postNative({
     event: 'tab_shared_changed',
@@ -444,8 +576,51 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       // Await chrome.tabs.remove and propagate errors before removing state.
       await chrome.tabs.remove(tabId);
       trackedTabs.delete(tabId);
+      tabTelemetry.delete(tabId);
       await saveState();
       return { closed: true, tabId };
+    }
+
+    case 'activate_tab': {
+      const tabId = Number(params.tabId);
+      if (!Number.isInteger(tabId)) throw new Error('activate_tab requires a numeric tabId.');
+      assertMutatingGrant(tabId, 'activate_tab');
+      const current = await chrome.tabs.get(tabId);
+      if (!current?.active) {
+        await chrome.tabs.update(tabId, { active: true });
+      }
+      return { tabId, active: true };
+    }
+
+    case 'get_telemetry': {
+      const tabId = Number(params.tabId);
+      if (!Number.isInteger(tabId)) throw new Error('get_telemetry requires a numeric tabId.');
+      const kind = params.kind === 'network' ? 'network' : params.kind === 'console' ? 'console' : null;
+      if (!kind) throw new Error('get_telemetry requires kind ("console" or "network").');
+      const clear = params.clear === true;
+      if (clear) assertMutatingGrant(tabId, 'clear telemetry');
+      const store = tabTelemetry.get(tabId);
+      if (!store) return { entries: [] };
+      if (kind === 'console') {
+        const normalized =
+          typeof params.level === 'string' && params.level.trim()
+            ? params.level.trim().toLowerCase()
+            : null;
+        const entries = normalized
+          ? store.console.filter((entry) => entry.level.toLowerCase() === normalized)
+          : [...store.console];
+        if (clear) store.console = [];
+        return { entries };
+      }
+      const failedOnly = params.failedOnly === true;
+      const entries = failedOnly
+        ? store.network.filter((entry) => entry.failed === true)
+        : [...store.network];
+      if (clear) {
+        store.network = [];
+        store.networkById.clear();
+      }
+      return { entries };
     }
 
     case 'navigate_tab': {
@@ -577,8 +752,24 @@ async function handleNativeMessage(message, sourcePort) {
 // ---- Chrome listeners ------------------------------------------------------
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (!FORWARDED_CDP_EVENTS.has(method)) return;
   if (typeof source?.tabId !== 'number') return;
+  if (method === 'Runtime.consoleAPICalled') {
+    recordConsole(source.tabId, params || {});
+    return;
+  }
+  if (method === 'Network.requestWillBeSent') {
+    recordNetworkRequest(source.tabId, params || {});
+    return;
+  }
+  if (method === 'Network.responseReceived') {
+    recordNetworkResponse(source.tabId, params || {});
+    return;
+  }
+  if (method === 'Network.loadingFailed') {
+    recordNetworkFailed(source.tabId, params || {});
+    return;
+  }
+  if (!FORWARDED_CDP_EVENTS.has(method)) return;
   postNative({
     event: 'cdp_event',
     tabId: source.tabId,
@@ -614,9 +805,19 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
   deferredCreatedTabs.delete(tabId);
+  tabTelemetry.delete(tabId);
   const existed = trackedTabs.delete(tabId);
   if (existed) void saveState();
   postNative({ event: 'tab_removed', tabId });
+});
+
+chrome.tabs.onActivated?.addListener?.((activeInfo) => {
+  if (!activeInfo || typeof activeInfo.tabId !== 'number') return;
+  postNative({
+    event: 'tab_activated',
+    tabId: activeInfo.tabId,
+    windowId: activeInfo.windowId,
+  });
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {

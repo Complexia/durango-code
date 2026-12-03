@@ -93,13 +93,13 @@ export const createCdp = (
       // A tab that never navigated has no renderer yet and answers nothing;
       // never let enabling a domain hold every later command.
       let complete = true;
-      for (const method of DOMAINS) {
-        try {
-          await withTimeout(dbg.sendCommand(method, {}), ATTACH_STEP_TIMEOUT_MS, method);
-        } catch {
-          complete = false;
-        }
-      }
+      await Promise.all(
+        DOMAINS.map((method) =>
+          withTimeout(dbg.sendCommand(method, {}), ATTACH_STEP_TIMEOUT_MS, method).catch(() => {
+            complete = false;
+          })
+        )
+      );
       // Enable again on the next command once the page has a renderer.
       if (!complete) queueMicrotask(() => { attachPromise = null; });
       if (!hasOpenDialog?.()) {

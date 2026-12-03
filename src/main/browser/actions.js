@@ -248,24 +248,28 @@ const maskedNodeIds = async (tab, sessionId = null) => {
       2_000,
       sessionId
     );
-    for (const nodeId of nodeIds ?? []) {
-      try {
-        const { node } = await sendCdp(tab, 'DOM.describeNode', { nodeId }, 2_000, sessionId);
-        if (typeof node?.backendNodeId === 'number') ids.add(node.backendNodeId);
-      } catch {}
+    if (nodeIds?.length) {
+      await Promise.all(
+        nodeIds.map(async (nodeId) => {
+          try {
+            const { node } = await sendCdp(tab, 'DOM.describeNode', { nodeId }, 2_000, sessionId);
+            if (typeof node?.backendNodeId === 'number') ids.add(node.backendNodeId);
+          } catch {}
+        })
+      );
     }
   } catch {}
   return ids;
 };
 
-export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
+export const snapshotTab = async (tab, { maxChars, notes = [], preserveRefs = false } = {}) => {
   const { cdp } = tab;
-  const { nodes } = await cdp.send('Accessibility.getFullAXTree', {});
+  if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
   const extraFrames = [];
   const oopifOwnerNodes = new Map(); // sessionId -> { backendNodeId, parentSessionId }
   const usedOopifSessions = new Set();
 
-  // Best-effort OOPIF auto-attach on the main target when no JS dialog blocks.
+  // Best-effort OOPIF auto-attach on the main target when not yet enabled and no JS dialog blocks.
   if (!tab.autoAttachEnabled && !tab.dialog) {
     await cdp
       .send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, 2_000)
@@ -306,31 +310,53 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
     }
   };
 
+  const enableOopifSession = async (sessionId) => {
+    if (tab.enabledOopifSessions.has(sessionId)) return;
+    const calls = [
+      sendCdp(tab, 'Accessibility.enable', {}, 2_000, sessionId).catch(() => {}),
+      sendCdp(tab, 'DOM.enable', {}, 2_000, sessionId).catch(() => {}),
+      sendCdp(tab, 'Page.enable', {}, 2_000, sessionId).catch(() => {}),
+    ];
+    if (!tab.dialog) {
+      calls.push(
+        sendCdp(
+          tab,
+          'Target.setAutoAttach',
+          { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+          2_000,
+          sessionId
+        ).catch(() => {})
+      );
+    }
+    await Promise.all(calls);
+    tab.enabledOopifSessions.add(sessionId);
+  };
+
   const collectChildFrames = async (parentSessionId = null, depth = 0) => {
     const framesMap = new Map();
     if (depth > 4) return framesMap;
     try {
       const { frameTree } = await sendCdp(tab, 'Page.getFrameTree', {}, 2_000, parentSessionId);
       const childFrames = flattenFrames(frameTree).slice(0, 20);
+      if (childFrames.length === 0) return framesMap;
+      const frameResults = await Promise.all(
+        childFrames.map(async (frame) => {
+          const [owner, axRes] = await Promise.all([
+            sendCdp(tab, 'DOM.getFrameOwner', { frameId: frame.id }, 2_000, parentSessionId).catch(() => null),
+            sendCdp(tab, 'Accessibility.getFullAXTree', { frameId: frame.id }, 2_000, parentSessionId)
+              .then((res) => ({ ok: true, nodes: res?.nodes }))
+              .catch(() => ({ ok: false, nodes: null })),
+          ]);
+          return { frame, owner, axRes };
+        })
+      );
       const oopifCandidates = [];
-      for (const frame of childFrames) {
-        let owner = null;
-        try {
-          owner = await sendCdp(tab, 'DOM.getFrameOwner', { frameId: frame.id }, 2_000, parentSessionId);
-        } catch {}
-        try {
-          const { nodes: frameNodes } = await sendCdp(
-            tab,
-            'Accessibility.getFullAXTree',
-            { frameId: frame.id },
-            2_000,
-            parentSessionId
-          );
-          if (typeof owner?.backendNodeId === 'number' && frameNodes?.length) {
-            framesMap.set(owner.backendNodeId, frameNodes);
-            continue;
+      for (const { frame, owner, axRes } of frameResults) {
+        if (axRes.ok) {
+          if (typeof owner?.backendNodeId === 'number' && axRes.nodes?.length) {
+            framesMap.set(owner.backendNodeId, axRes.nodes);
           }
-        } catch {
+        } else {
           // Cross-process (OOPIF) frames have their own target session.
           oopifCandidates.push({ frame, owner });
         }
@@ -343,7 +369,7 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
               tab.autoAttachEnabled = true;
             })
             .catch(() => {});
-        } else if (parentSessionId) {
+        } else if (parentSessionId && !tab.enabledOopifSessions.has(parentSessionId)) {
           await sendCdp(
             tab,
             'Target.setAutoAttach',
@@ -352,100 +378,111 @@ export const snapshotTab = async (tab, { maxChars, notes = [] } = {}) => {
             parentSessionId
           ).catch(() => {});
         }
+        const matchedOopifs = [];
         for (const { frame, owner } of oopifCandidates) {
           const oopif = findOopifSession(frame, parentSessionId);
           if (!oopif) continue;
           usedOopifSessions.add(oopif.sessionId);
-          try {
-            await sendCdp(tab, 'Accessibility.enable', {}, 2_000, oopif.sessionId).catch(() => {});
-            await sendCdp(tab, 'DOM.enable', {}, 2_000, oopif.sessionId).catch(() => {});
-            await sendCdp(tab, 'Page.enable', {}, 2_000, oopif.sessionId).catch(() => {});
-            if (!tab.dialog) {
-              await sendCdp(
-                tab,
-                'Target.setAutoAttach',
-                { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
-                2_000,
-                oopif.sessionId
-              ).catch(() => {});
-            }
-            const { nodes: oopifNodes } = await sendCdp(
-              tab,
-              'Accessibility.getFullAXTree',
-              {},
-              3_000,
-              oopif.sessionId
-            );
-            const oopifMasked = await maskedNodeIds(tab, oopif.sessionId);
-            if (oopifNodes?.length) {
+          matchedOopifs.push({ frame, owner, oopif });
+        }
+        const oopifResults = await Promise.all(
+          matchedOopifs.map(async ({ frame, owner, oopif }) => {
+            try {
+              await enableOopifSession(oopif.sessionId);
               const hasOwnerNode = typeof owner?.backendNodeId === 'number';
-              const ownerBoxOk =
-                hasOwnerNode && (await hasVisibleOwnerBox(owner.backendNodeId, parentSessionId));
-              if (hasOwnerNode) {
-                if (ownerBoxOk) {
-                  oopifOwnerNodes.set(oopif.sessionId, {
-                    backendNodeId: owner.backendNodeId,
-                    parentSessionId,
-                  });
-                }
-                const nestedFrames = await collectChildFrames(oopif.sessionId, depth + 1);
-                framesMap.set(owner.backendNodeId, {
-                  nodes: oopifNodes,
-                  sessionId: oopif.sessionId,
-                  maskedNodeIds: oopifMasked,
-                  allowRefs: ownerBoxOk,
-                  frames: nestedFrames,
-                });
-              } else {
-                // Owner iframe box cannot be resolved: render accessibility text
-                // without clickable refs so clicks never land at a bogus (0, 0) offset.
-                const nestedFrames = await collectChildFrames(oopif.sessionId, depth + 1);
-                extraFrames.push({
-                  url: oopif.info.url || frame.url || '',
-                  nodes: oopifNodes,
-                  sessionId: null,
-                  allowRefs: false,
-                  maskedNodeIds: oopifMasked,
-                  frames: nestedFrames,
-                });
-              }
+              const [{ nodes: oopifNodes }, oopifMasked, ownerBoxOk, nestedFrames] = await Promise.all([
+                sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, oopif.sessionId),
+                maskedNodeIds(tab, oopif.sessionId),
+                hasOwnerNode ? hasVisibleOwnerBox(owner.backendNodeId, parentSessionId) : Promise.resolve(false),
+                collectChildFrames(oopif.sessionId, depth + 1),
+              ]);
+              if (!oopifNodes?.length) return null;
+              return { frame, owner, oopif, oopifNodes, oopifMasked, hasOwnerNode, ownerBoxOk, nestedFrames };
+            } catch {
+              return null;
             }
-          } catch {}
+          })
+        );
+        for (const entry of oopifResults) {
+          if (!entry) continue;
+          const { frame, owner, oopif, oopifNodes, oopifMasked, hasOwnerNode, ownerBoxOk, nestedFrames } = entry;
+          if (hasOwnerNode) {
+            if (ownerBoxOk) {
+              oopifOwnerNodes.set(oopif.sessionId, {
+                backendNodeId: owner.backendNodeId,
+                parentSessionId,
+              });
+            }
+            framesMap.set(owner.backendNodeId, {
+              nodes: oopifNodes,
+              sessionId: oopif.sessionId,
+              maskedNodeIds: oopifMasked,
+              allowRefs: ownerBoxOk,
+              frames: nestedFrames,
+            });
+          } else {
+            // Owner iframe box cannot be resolved: render accessibility text
+            // without clickable refs so clicks never land at a bogus (0, 0) offset.
+            extraFrames.push({
+              url: oopif.info.url || frame.url || '',
+              nodes: oopifNodes,
+              sessionId: null,
+              allowRefs: false,
+              maskedNodeIds: oopifMasked,
+              frames: nestedFrames,
+            });
+          }
         }
       }
     } catch {}
     return framesMap;
   };
 
-  const frames = await collectChildFrames(null, 0);
+  const [{ nodes }, masked, frames] = await Promise.all([
+    cdp.send('Accessibility.getFullAXTree', {}),
+    maskedNodeIds(tab),
+    collectChildFrames(null, 0),
+  ]);
 
   // Include any attached OOPIF iframe targets that weren't matched via Page.getFrameTree.
   // Because their owning iframe box could not be resolved, omit clickable refs.
   if (tab.oopifSessions && tab.oopifSessions.size > 0) {
+    const unmatched = [];
     for (const [sessionId, info] of tab.oopifSessions.entries()) {
       if (usedOopifSessions.has(sessionId)) continue;
       if (info.type && info.type !== 'iframe') continue;
-      try {
-        await sendCdp(tab, 'Accessibility.enable', {}, 2_000, sessionId).catch(() => {});
-        await sendCdp(tab, 'DOM.enable', {}, 2_000, sessionId).catch(() => {});
-        const { nodes: oopifNodes } = await sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, sessionId);
-        const oopifMasked = await maskedNodeIds(tab, sessionId);
-        if (oopifNodes?.length) {
-          extraFrames.push({
-            url: info.url || '',
-            nodes: oopifNodes,
-            sessionId: null,
-            allowRefs: false,
-            maskedNodeIds: oopifMasked,
-          });
-        }
-      } catch {}
+      unmatched.push({ sessionId, info });
+    }
+    if (unmatched.length > 0) {
+      const unmatchedResults = await Promise.all(
+        unmatched.map(async ({ sessionId, info }) => {
+          try {
+            await enableOopifSession(sessionId);
+            const [{ nodes: oopifNodes }, oopifMasked] = await Promise.all([
+              sendCdp(tab, 'Accessibility.getFullAXTree', {}, 3_000, sessionId),
+              maskedNodeIds(tab, sessionId),
+            ]);
+            if (!oopifNodes?.length) return null;
+            return {
+              url: info.url || '',
+              nodes: oopifNodes,
+              sessionId: null,
+              allowRefs: false,
+              maskedNodeIds: oopifMasked,
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const frameEntry of unmatchedResults) {
+        if (frameEntry) extraFrames.push(frameEntry);
+      }
     }
   }
 
   tab.oopifOwnerNodes = oopifOwnerNodes;
-  const masked = await maskedNodeIds(tab);
-  const allocateRef = beginRefGeneration(tab.refs);
+  const allocateRef = beginRefGeneration(tab.refs, { preserveExisting: preserveRefs });
   return buildSnapshot({
     tabId: tab.id,
     url: getTabUrl(tab),
@@ -478,7 +515,7 @@ const resolveObject = async (tab, backendNodeId, ref, sessionId = null) => {
   }
 };
 
-const callOn = async (tab, objectId, functionDeclaration, args = [], sessionId = null) => {
+const callOn = async (tab, objectId, functionDeclaration, args = [], sessionId = null, timeoutMs = undefined) => {
   const { result, exceptionDetails } = await sendCdp(
     tab,
     'Runtime.callFunctionOn',
@@ -491,7 +528,7 @@ const callOn = async (tab, objectId, functionDeclaration, args = [], sessionId =
       returnByValue: true,
       awaitPromise: true,
     },
-    undefined,
+    timeoutMs,
     sessionId
   );
   if (exceptionDetails) {
@@ -591,9 +628,98 @@ const oopifOffsetFor = async (tab, sessionId, { scrollIntoView = true } = {}) =>
   return { x: totalX, y: totalY };
 };
 
+const RESOLVE_CLICK_POINT = `function (checkOcclusion) {
+  const el = this;
+  if (!el || !el.isConnected) return { detached: true };
+  if (el.nodeType !== 1 || typeof el.getBoundingClientRect !== 'function') return { empty: true };
+  if (window !== window.top || el.ownerDocument !== document) return { subframe: true };
+  const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+  let rect = el.getBoundingClientRect();
+  if (
+    vw > 0 && vh > 0 &&
+    (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)
+  ) {
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+    rect = el.getBoundingClientRect();
+  }
+  if (rect.width < 1 || rect.height < 1) return { empty: true };
+  const visLeft = vw > 0 ? Math.max(0, rect.left) : rect.left;
+  const visRight = vw > 0 ? Math.min(vw, rect.right) : rect.right;
+  const visTop = vh > 0 ? Math.max(0, rect.top) : rect.top;
+  const visBottom = vh > 0 ? Math.min(vh, rect.bottom) : rect.bottom;
+  const cx = visRight - visLeft >= 1 ? (visLeft + visRight) / 2 : (rect.left + rect.right) / 2;
+  const cy = visBottom - visTop >= 1 ? (visTop + visBottom) / 2 : (rect.top + rect.bottom) / 2;
+  const x = Math.round(cx);
+  const y = Math.round(cy);
+
+  if (checkOcclusion) {
+    let hit = document.elementFromPoint(cx, cy);
+    const seenRoots = new Set();
+    while (hit && hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) {
+      seenRoots.add(hit.shadowRoot);
+      const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (hit && hit !== document.documentElement && hit !== document.body && hit.nodeType === 1) {
+      let covered = true;
+      let node = hit;
+      while (node) {
+        if (node === el) {
+          covered = false;
+          break;
+        }
+        node = node.parentNode || node.host || null;
+      }
+      if (covered) {
+        const label = hit.closest ? hit.closest('label') : null;
+        if (label && (label.control === el || label.contains(el))) covered = false;
+      }
+      if (covered) {
+        let desc = hit.tagName.toLowerCase();
+        if (hit.id) desc += '#' + hit.id;
+        if (typeof hit.className === 'string' && hit.className.trim()) {
+          desc += '.' + hit.className.trim().split(/\\s+/).slice(0, 2).join('.');
+        }
+        const text = (hit.innerText || hit.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+        const covering = text ? desc + ' "' + text + '"' : desc;
+        return { covered: true, covering, x, y };
+      }
+    }
+  }
+  return { ok: true, x, y };
+}`;
+
 // Scrolls the element into view and returns its viewport center point.
 const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => {
   const { backendNodeId, sessionId } = targetForRef(tab, ref);
+
+  // Fast 1-shot in-page path for main-frame elements (2 CDP calls instead of
+  // 6-7, avoiding DOM.getNodeForLocation stalls and "unknown node" false positives).
+  if (!sessionId) {
+    try {
+      const { object } = await sendCdp(tab, 'DOM.resolveNode', { backendNodeId }, 2_000);
+      if (object?.objectId) {
+        const res = await callOn(tab, object.objectId, RESOLVE_CLICK_POINT, [Boolean(checkOcclusion)], null, 2_000);
+        if (res?.detached) {
+          throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+        }
+        if (res?.covered) {
+          throw new Error(
+            `Element ${ref} is covered by ${res.covering} at (${res.x}, ${res.y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
+          );
+        }
+        if (res?.ok && Number.isFinite(res.x) && Number.isFinite(res.y)) {
+          return { x: res.x, y: res.y, backendNodeId, sessionId };
+        }
+      }
+    } catch (error) {
+      if (/is no longer on the page|is covered by/.test(error?.message)) throw error;
+      // Fall through to CDP quads path (e.g. mock CDP in unit tests, pseudo-elements, subframes).
+    }
+  }
+
   try {
     await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
   } catch {}
@@ -626,10 +752,16 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => 
         if (hitObject?.objectId) {
           const inside = await callOn(tab, targetObject, CONTAINS_HIT, [{ objectId: hitObject.objectId }]);
           if (!inside) {
-            const covering = await callOn(tab, hitObject.objectId, DESCRIBE_NODE).catch(() => 'another element');
-            throw new Error(
-              `Element ${ref} is covered by ${covering} at (${x}, ${y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
-            );
+            const covering = await callOn(tab, hitObject.objectId, DESCRIBE_NODE).catch(() => 'an unknown node');
+            if (
+              covering &&
+              covering !== 'an unknown node' &&
+              !/^(?:html|body)(?:[.#\s]|$)/i.test(covering)
+            ) {
+              throw new Error(
+                `Element ${ref} is covered by ${covering} at (${x}, ${y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
+              );
+            }
           }
         }
       }
@@ -716,8 +848,15 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
   const mask = modifierMask(modifiers);
   const buttonName = ['left', 'right', 'middle'].includes(button) ? button : 'left';
   const buttons = { left: 1, right: 2, middle: 4 }[buttonName];
+  await cdp.attach?.().catch(() => {});
   tab.markAgentInput?.();
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mask });
+  // Pipeline mouseMoved into mousePressed without awaiting mouseMoved: in
+  // Chromium, awaiting mouseMoved on a background or macOS-occluded tab stalls
+  // 5-6 s waiting for BeginMainFrame coalescing, whereas sending mousePressed
+  // immediately flushes the coalesced mouseMoved.
+  const movePromise = cdp
+    .send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mask }, 1_000)
+    .catch(() => {});
   for (let count = 1; count <= (double ? 2 : 1); count += 1) {
     tab.markAgentInput?.();
     await sendInputUntilDialog(tab, {
@@ -726,33 +865,44 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
     const press = { x, y, button: buttonName, buttons, clickCount: count, modifiers: mask };
     if (tab.dialog) {
       tab.pendingPress = press;
+      void movePromise;
       return;
     }
     try {
       tab.markAgentInput?.();
     } catch (error) {
       await cancelPress(tab, press);
+      void movePromise;
       throw error;
     }
     await sendInputUntilDialog(tab, {
       type: 'mouseReleased', x, y, button: buttonName, buttons: 0, clickCount: count, modifiers: mask,
     });
-    if (tab.dialog) return;
+    if (tab.dialog) {
+      void movePromise;
+      return;
+    }
   }
+  void movePromise;
 };
 
 // After an action that may navigate, give the page a moment to start and
 // settle so the reply reflects where it ended up.
-const settleAfterAction = async (tab, maxMs = 5_000) => {
-  await sleep(120);
+const settleAfterAction = async (tab, maxMs = 3_000) => {
+  await sleep(80);
   if (!isTabLoading(tab)) return;
+  if (typeof tab.waitForLoadSettle === 'function') {
+    await tab.waitForLoadSettle(maxMs);
+    return;
+  }
   const started = Date.now();
-  while (isTabLoading(tab) && Date.now() - started < maxMs) await sleep(100);
+  while (isTabLoading(tab) && Date.now() - started < maxMs) await sleep(50);
 };
 
 export const clickAction = async (tab, args) => {
   const hasPoint = Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && args.ref === undefined;
   if (!hasPoint && !args.ref) throw new Error('browser_click needs a `ref` from browser_snapshot, or `x` and `y`.');
+  await tab.ensureAwake?.();
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : await elementPointForRef(tab, args.ref, { checkOcclusion: true });
@@ -765,12 +915,17 @@ export const clickAction = async (tab, args) => {
 export const hoverAction = async (tab, args) => {
   const hasPoint = Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && args.ref === undefined;
   if (!hasPoint && !args.ref) throw new Error('browser_hover needs a `ref` from browser_snapshot, or `x` and `y`.');
+  await tab.ensureAwake?.();
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : await elementPointForRef(tab, args.ref, { checkOcclusion: false });
   tab.markAgentInput?.();
-  await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: target.x, y: target.y });
-  await sleep(80);
+  try {
+    await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: target.x, y: target.y }, 2_500);
+  } catch (error) {
+    if (!/timed out/i.test(error?.message ?? '')) throw error;
+  }
+  await sleep(40);
   const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
   return `Hovered over ${what} at (${target.x}, ${target.y}) in tab ${tab.id}.`;
 };
@@ -803,6 +958,7 @@ const resolveViewportSize = async (tab) => {
 };
 
 export const scrollAction = async (tab, args) => {
+  await tab.ensureAwake?.();
   if (args.into_view === true) {
     if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
     const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
@@ -924,7 +1080,11 @@ export const uploadAction = async (tab, args, caller = null) => {
 };
 
 export const consoleAction = async (tab, args = {}) => {
-  const entries = tab.telemetry?.getConsole({ level: args.level, clear: args.clear === true }) ?? [];
+  const options = { level: args.level, clear: args.clear === true };
+  const entries =
+    typeof tab.getConsole === 'function'
+      ? await tab.getConsole(options)
+      : (tab.telemetry?.getConsole(options) ?? []);
   if (entries.length === 0) {
     return args.level
       ? `No "${args.level}" console messages recorded in tab ${tab.id}.`
@@ -938,7 +1098,11 @@ export const consoleAction = async (tab, args = {}) => {
 };
 
 export const networkAction = async (tab, args = {}) => {
-  const entries = tab.telemetry?.getNetwork({ failedOnly: args.failed_only === true, clear: args.clear === true }) ?? [];
+  const options = { failedOnly: args.failed_only === true, clear: args.clear === true };
+  const entries =
+    typeof tab.getNetwork === 'function'
+      ? await tab.getNetwork(options)
+      : (tab.telemetry?.getNetwork(options) ?? []);
   if (entries.length === 0) {
     return args.failed_only
       ? `No failed network requests recorded in tab ${tab.id}.`
@@ -1094,50 +1258,40 @@ const EDITABLE_CHECK = `function (clear) {
   return { ok: true, isPassword };
 }`;
 
-export const typeAction = async (tab, args) => {
-  if (!args.ref) throw new Error('browser_type needs a `ref` from browser_snapshot.');
-  if (typeof args.text !== 'string') throw new Error('browser_type needs a string `text`.');
-  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+const fillTextField = async (tab, { ref, text, clear = false, secretTyped = false }) => {
+  const { backendNodeId, sessionId } = targetForRef(tab, ref);
   try {
     await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
   } catch {}
-  const objectId = await resolveObject(tab, backendNodeId, args.ref, sessionId);
+  const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
   try {
     await sendCdp(tab, 'DOM.focus', { backendNodeId }, undefined, sessionId);
   } catch {}
-  const check = await callOn(tab, objectId, EDITABLE_CHECK, [args.clear === true], sessionId);
+  const check = await callOn(tab, objectId, EDITABLE_CHECK, [clear], sessionId);
   if (!check?.ok) {
     throw new Error(
       check?.disabled
-        ? `Element ${args.ref} is disabled or read-only.`
-        : `Element ${args.ref} (${check?.tag}${check?.type ? ` type=${check.type}` : ''}) does not take text. Pick a textbox ref from browser_snapshot.`
+        ? `Element ${ref} is disabled or read-only.`
+        : `Element ${ref} (${check?.tag}${check?.type ? ` type=${check.type}` : ''}) does not take text. Pick a textbox ref from browser_snapshot.`
     );
   }
   tab.markAgentInput?.();
   if (hasWebContents(tab)) {
     const wc = tab.view.webContents;
-    if (args.text) {
-      await wc.insertText(args.text);
-    } else if (args.clear === true) {
+    if (text) {
+      await wc.insertText(text);
+    } else if (clear) {
       wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
       wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
     }
   } else {
-    if (args.clear === true) {
+    if (clear) {
       await pressKey(tab, 'Backspace');
     }
-    if (args.text) {
-      await tab.cdp.send('Input.insertText', { text: args.text });
+    if (text) {
+      await tab.cdp.send('Input.insertText', { text });
     }
   }
-  if (args.submit === true) {
-    await pressKey(tab, 'Enter');
-    await settleAfterAction(tab);
-  }
-  // A secret from a ref (request_secret) is never echoed, however short, and
-  // the target element is marked secret-tainted so screenshots mask or refuse
-  // unredacted pixels (especially for non-password inputs) until navigation.
-  const secretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
   if (secretTyped) {
     if (!tab.secretTaintedNodes) tab.secretTaintedNodes = new Map();
     tab.secretTaintedNodes.set(`${sessionId || ''}:${backendNodeId}`, {
@@ -1145,6 +1299,23 @@ export const typeAction = async (tab, args) => {
       sessionId,
       isPassword: Boolean(check.isPassword),
     });
+  }
+  return check;
+};
+
+export const typeAction = async (tab, args) => {
+  if (!args.ref) throw new Error('browser_type needs a `ref` from browser_snapshot.');
+  if (typeof args.text !== 'string') throw new Error('browser_type needs a string `text`.');
+  const secretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
+  await fillTextField(tab, {
+    ref: args.ref,
+    text: args.text,
+    clear: args.clear === true,
+    secretTyped,
+  });
+  if (args.submit === true) {
+    await pressKey(tab, 'Enter');
+    await settleAfterAction(tab);
   }
   const typed = secretTyped
     ? 'the secret'
@@ -1178,26 +1349,125 @@ const SELECT_OPTIONS = `function (values) {
   };
 }`;
 
+const selectFieldOptions = async (tab, { ref, values }) => {
+  const normalized = Array.isArray(values) ? values : values !== undefined ? [values] : [];
+  if (normalized.length === 0) throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
+  const { backendNodeId, sessionId } = targetForRef(tab, ref);
+  const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
+  tab.markAgentInput?.();
+  const result = await callOn(tab, objectId, SELECT_OPTIONS, [normalized], sessionId);
+  if (!result?.ok) {
+    throw new Error(
+      result?.disabled
+        ? `The <select> ${ref} is disabled.`
+        : `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
+    );
+  }
+  if (result.matched.length === 0) {
+    throw new Error(`No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(result.available)}.`);
+  }
+  return result.matched;
+};
+
 export const selectAction = async (tab, args) => {
   if (!args.ref) throw new Error('browser_select needs a `ref` of a <select> from browser_snapshot.');
   const values = Array.isArray(args.values) ? args.values : args.values !== undefined ? [args.values] : [];
   if (values.length === 0) throw new Error('browser_select needs `values` (option values or labels).');
-  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
-  const objectId = await resolveObject(tab, backendNodeId, args.ref, sessionId);
-  tab.markAgentInput?.();
-  const result = await callOn(tab, objectId, SELECT_OPTIONS, [values], sessionId);
-  if (!result?.ok) {
-    throw new Error(
-      result?.disabled
-        ? `The <select> ${args.ref} is disabled.`
-        : `Element ${args.ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
-    );
-  }
-  if (result.matched.length === 0) {
-    throw new Error(`No option of ${args.ref} matches ${JSON.stringify(values)}. Options: ${JSON.stringify(result.available)}.`);
-  }
+  const matched = await selectFieldOptions(tab, { ref: args.ref, values });
   await settleAfterAction(tab, 2_000);
-  return `Selected ${JSON.stringify(result.matched)} in ${args.ref} (tab ${tab.id}).`;
+  return `Selected ${JSON.stringify(matched)} in ${args.ref} (tab ${tab.id}).`;
+};
+
+const CHECK_TOGGLE_STATE = `function () {
+  const el = this;
+  const tag = (el.tagName || '').toLowerCase();
+  const type = (el.type || '').toLowerCase();
+  const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+  const isNative = tag === 'input' && (type === 'checkbox' || type === 'radio');
+  const isAria = role === 'checkbox' || role === 'switch' || role === 'radio';
+  if (!isNative && !isAria) {
+    return { ok: false, tag, type, role };
+  }
+  if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+    return { ok: false, disabled: true, tag };
+  }
+  const checked = isNative
+    ? Boolean(el.checked)
+    : el.getAttribute('aria-checked') === 'true';
+  return { ok: true, checked };
+}`;
+
+export const FILL_MAX_FIELDS = 50;
+
+export const fillAction = async (tab, args) => {
+  if (!Array.isArray(args?.fields) || args.fields.length === 0) {
+    throw new Error('browser_fill needs a non-empty `fields` array.');
+  }
+  if (args.fields.length > FILL_MAX_FIELDS) {
+    throw new Error(`browser_fill accepts at most ${FILL_MAX_FIELDS} fields per call.`);
+  }
+  await tab.ensureAwake?.();
+  const argsSecretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
+  const filledLabels = [];
+
+  for (const field of args.fields) {
+    if (!field || typeof field !== 'object' || typeof field.ref !== 'string' || !field.ref.trim()) {
+      throw new Error('Each entry in `fields` needs a `ref` from browser_snapshot.');
+    }
+    const ref = field.ref.trim();
+    if (typeof field.value === 'string') {
+      const secretTyped = Boolean(field[Symbol.for('durango.secretTyped')] || argsSecretTyped);
+      await fillTextField(tab, {
+        ref,
+        text: field.value,
+        clear: field.clear !== false,
+        secretTyped,
+      });
+      filledLabels.push(secretTyped ? `${ref}=the secret` : ref);
+    } else if (field.values !== undefined) {
+      await selectFieldOptions(tab, { ref, values: field.values });
+      filledLabels.push(ref);
+    } else if (typeof field.checked === 'boolean') {
+      const { backendNodeId, sessionId } = targetForRef(tab, ref);
+      const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
+      const state = await callOn(tab, objectId, CHECK_TOGGLE_STATE, [], sessionId);
+      if (!state?.ok) {
+        throw new Error(
+          state?.disabled
+            ? `Element ${ref} is disabled.`
+            : `Element ${ref} (${state?.tag}${state?.type ? ` type=${state.type}` : ''}${state?.role ? ` role=${state.role}` : ''}) is not a checkbox, switch, or radio control.`
+        );
+      }
+      if (state.checked !== field.checked) {
+        const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
+        await dispatchClick(tab, point);
+      }
+      filledLabels.push(ref);
+    } else {
+      throw new Error(`Field ${ref} needs \`value\` (string), \`values\` (for <select>), or \`checked\` (boolean).`);
+    }
+    if (tab.dialog) break;
+  }
+
+  let submitSuffix = '';
+  if (!tab.dialog) {
+    if (typeof args.submit_ref === 'string' && args.submit_ref.trim()) {
+      const submitRef = args.submit_ref.trim();
+      const point = await elementPointForRef(tab, submitRef, { checkOcclusion: true });
+      await dispatchClick(tab, point);
+      await settleAfterAction(tab);
+      submitSuffix = ` and clicked ${submitRef}`;
+    } else if (args.submit === true) {
+      await pressKey(tab, 'Enter');
+      await settleAfterAction(tab);
+      submitSuffix = ' and pressed Enter';
+    }
+  }
+
+  const dialogSuffix = tab.dialog
+    ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`
+    : '';
+  return `Filled ${filledLabels.length} field${filledLabels.length === 1 ? '' : 's'} in tab ${tab.id} (${filledLabels.join(', ')})${submitSuffix}. Now at ${pageLine(tab)}.${dialogSuffix}`;
 };
 
 // ---- Script ------------------------------------------------------------------
@@ -1513,6 +1783,7 @@ const jpegDimensions = (buf) => {
 };
 
 export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
+  await tab.ensureAwake?.();
   const { overlayId: secretMaskOverlayId, maskedCount } = await injectSecretMaskOverlay(tab);
   let annotateOverlayId = null;
   try {

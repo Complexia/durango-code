@@ -172,6 +172,17 @@ try {
   assert.match(resolveRef(refs, 'button').reason, /not a snapshot ref/);
   invalidateRefs(refs, 'navigation');
   assert.match(resolveRef(refs, 'e3').reason, /the page navigated since that snapshot/);
+  // Stable same-document refs: preserveExisting keeps existing node refs intact while allocating new ones,
+  // and post-navigation snapshots still report pre-navigation refs as navigated-stale.
+  const allocatePostNav = beginRefGeneration(refs, { preserveExisting: true });
+  const postNavRef = allocatePostNav(201);
+  assert.equal(postNavRef, 'e4');
+  assert.match(resolveRef(refs, 'e3').reason, /the page navigated since that snapshot/, 'navigatedBefore watermark survives subsequent snapshot');
+  const allocateSameDoc = beginRefGeneration(refs, { preserveExisting: true });
+  assert.equal(allocateSameDoc(201), 'e4', 'same-document node preserves its ref');
+  assert.equal(allocateSameDoc(202), 'e5', 'new node gets fresh monotonic ref');
+  assert.deepEqual(resolveRef(refs, 'e4'), { ok: true, backendNodeId: 201 });
+  assert.deepEqual(resolveRef(refs, 'e5'), { ok: true, backendNodeId: 202 });
 
   // ---- Snapshot format ----------------------------------------------------------------
   const ax = (nodeId, role, name, extra = {}) => ({
@@ -541,6 +552,7 @@ try {
     const opened = await run('browser_open', { url: `${origin}/` });
     assert.equal(opened.ok, true, opened.text);
     assert.match(opened.text, /Opened tab t1\. Tab t1 loaded .*"Form page"/);
+    assert.match(opened.text, /- heading "Hello browser" \[ref=e\d+\] \[level=1\]/, 'browser_open returns inline snapshot with refs');
     assert.ok(events.some((event) => event.payload?.event?.type === 'agent-opened' && event.payload.event.threadId === 'thread-a'));
 
     let snap = await run('browser_snapshot');
@@ -549,9 +561,14 @@ try {
     assert.match(snap.text, /- heading "Hello browser" \[ref=e\d+\] \[level=1\]/);
     assert.doesNotMatch(snap.text, /hunter2/);
 
-    // Click by ref.
-    assert.equal((await run('browser_click', { ref: refOf(snap.text, /button "Press me"/) })).ok, true);
+    // Click by ref (returns inline snapshot with preserved refs; snapshot: false omits it).
+    const clickedPress = await run('browser_click', { ref: refOf(snap.text, /button "Press me"/) });
+    assert.equal(clickedPress.ok, true, clickedPress.text);
+    assert.match(clickedPress.text, /- button "Press me" \[ref=e\d+\]/, 'browser_click returns inline snapshot by default');
     assert.equal(await status(), 'clicked');
+    const clickedNoSnap = await run('browser_click', { ref: refOf(snap.text, /button "Press me"/), snapshot: false });
+    assert.equal(clickedNoSnap.ok, true);
+    assert.doesNotMatch(clickedNoSnap.text, /- heading "Hello browser"/, 'snapshot: false omits inline outline');
 
     // Type + submit (Enter through sendInputEvent submits the form).
     const typedOnly = await run('browser_type', { ref: refOf(snap.text, /textbox "Email"/), text: 'me@' });
@@ -590,6 +607,28 @@ try {
     assert.equal(selected.ok, true, selected.text);
     assert.equal(await status(), 'plan:pro');
     assert.match((await run('browser_select', { ref: refOf(snap.text, /combobox "Plan"/), values: ['Enterprise'] })).text, /No option .* matches/);
+
+    // browser_fill: fills textbox + <select> + secret ref in one call and submits!
+    {
+      const fillSecretRef = saveSecretRef('batch-secret@x.dev', 'thread-a');
+      const filled = await run('browser_fill', {
+        fields: [
+          { ref: refOf(snap.text, /textbox "Email"/), value: fillSecretRef },
+          { ref: refOf(snap.text, /combobox "Plan"/), values: ['Free'] },
+        ],
+        submit: true,
+      });
+      assert.equal(filled.ok, true, filled.text);
+      assert.match(filled.text, /Filled 2 fields in tab t1/);
+      assert.match(filled.text, /=the secret/);
+      assert.doesNotMatch(filled.text, /batch-secret@x\.dev/, 'secret ref scrubbed from browser_fill reply and inline snapshot');
+      assert.match(filled.text, /- heading "Hello browser"/, 'browser_fill returns inline snapshot');
+      assert.equal(
+        (await run('browser_evaluate', { expression: "document.getElementById('email').value === 'batch-secret@x.dev'" })).text,
+        'true',
+        'browser_fill wrote resolved secret to input'
+      );
+    }
 
     // A covered element is refused with what covers it.
     const covered = await run('browser_click', { ref: refOf(snap.text, /button "Under"/) });

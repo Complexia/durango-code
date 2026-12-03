@@ -207,20 +207,39 @@ export const createRefState = () => ({
   first: 1,
   map: new Map(),
   sessions: new Map(),
+  byNode: new Map(),
   invalidated: null,
+  navigatedBefore: 0,
+  detachedBefore: 0,
 });
 
 /** Starts a new snapshot generation; returns an allocator for its refs. */
-export const beginRefGeneration = (refs) => {
+export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
   refs.generation += 1;
-  refs.first = refs.next;
+  const shouldPreserve = preserveExisting && !refs.invalidated && refs.map.size > 0;
+  const prevByNode = shouldPreserve ? (refs.byNode ?? new Map()) : null;
+  if (!shouldPreserve) {
+    refs.first = refs.next;
+  }
   refs.map = new Map();
   refs.sessions = new Map();
+  refs.byNode = new Map();
   refs.invalidated = null;
   return (backendNodeId, sessionId = null) => {
-    const ref = `e${refs.next}`;
-    refs.next += 1;
+    const nodeKey = `${sessionId || ''}:${backendNodeId}`;
+    let ref;
+    if (prevByNode && prevByNode.has(nodeKey)) {
+      const existing = prevByNode.get(nodeKey);
+      if (existing && !refs.map.has(existing)) {
+        ref = existing;
+      }
+    }
+    if (!ref) {
+      ref = `e${refs.next}`;
+      refs.next += 1;
+    }
     refs.map.set(ref, backendNodeId);
+    if (!refs.byNode.has(nodeKey)) refs.byNode.set(nodeKey, ref);
     if (sessionId) refs.sessions.set(ref, sessionId);
     return ref;
   };
@@ -229,8 +248,14 @@ export const beginRefGeneration = (refs) => {
 export const invalidateRefs = (refs, reason) => {
   refs.map = new Map();
   refs.sessions = new Map();
+  refs.byNode = new Map();
   refs.first = refs.next;
   refs.invalidated = reason;
+  if (reason === 'navigation') {
+    refs.navigatedBefore = Math.max(refs.navigatedBefore ?? 0, refs.next);
+  } else if (reason === 'detached') {
+    refs.detachedBefore = Math.max(refs.detachedBefore ?? 0, refs.next);
+  }
 };
 
 /** Resolves a ref to its backendDOMNodeId (and optional OOPIF sessionId) or explains why it can't. */
@@ -246,6 +271,18 @@ export const resolveRef = (refs, ref) => {
   }
   const number = Number(match[1]);
   if (refs.generation === 0) return { ok: false, reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };
+  if (refs.navigatedBefore > 0 && number < refs.navigatedBefore) {
+    return {
+      ok: false,
+      reason: `Ref ${value} is stale: the page navigated since that snapshot. Take a new browser_snapshot and use its refs.`,
+    };
+  }
+  if (refs.detachedBefore > 0 && number < refs.detachedBefore) {
+    return {
+      ok: false,
+      reason: `Ref ${value} is stale: the debugger detached since that snapshot. Take a new browser_snapshot and use its refs.`,
+    };
+  }
   if (number < refs.first || refs.invalidated) {
     const why =
       refs.invalidated === 'navigation'
