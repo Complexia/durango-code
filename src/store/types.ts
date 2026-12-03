@@ -1216,6 +1216,8 @@ export interface OrionState {
   instructionsSettings: InstructionsSettings;
   notificationSettings: NotificationSettings;
   textGenerationSettings: TextGenerationSettings;
+  onboardingCompleted: boolean;
+  defaultModelId: string | null;
 
   // Actions
   setActiveTab: (tab: 'agents' | 'code') => void;
@@ -1227,6 +1229,8 @@ export interface OrionState {
   setModelInstructions: (modelId: string, text: string) => void;
   setNotificationSettings: (updates: Partial<NotificationSettings>) => void;
   setTextGenerationSettings: (updates: Partial<TextGenerationSettings>) => void;
+  setOnboardingCompleted: (completed: boolean) => void;
+  setDefaultModelId: (modelId: string | null) => void;
   setThreadAgentSession: (threadId: string, providerId: ProviderId, sessionId: string) => void;
 
   addProject: (project: Omit<Project, 'id'>) => string; // returns new project id

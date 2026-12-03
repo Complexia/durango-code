@@ -2465,6 +2465,23 @@ type OrionCodexBrowserIntegrationStatus = {
       supportsThreadReader: (providerId: string) => Promise<boolean>;
       /** read_thread's newest page of each thread, for a turn on another machine that mentions them. */
       readThreadsForMention: (input: { threadIds: string[] }) => Promise<Array<{ threadId: string; text: string }>>;
+      detectProviders: (input?: { enabledProviderIds?: string[]; force?: boolean }) => Promise<{
+        checkedAt: string;
+        providers: Array<{
+          id: string;
+          label: string;
+          command: string;
+          enabled: boolean;
+          installed: boolean;
+          path?: string | null;
+          auth: {
+            authenticated: boolean | null;
+            status: 'authenticated' | 'unauthenticated' | 'unknown' | 'missing' | 'error';
+            label: string;
+            detail?: string;
+          };
+        }>;
+      }>;
       checkProviderUpdates: (input?: { enabledProviderIds?: string[] }) => Promise<{
         checkedAt: string;
         updatesAvailable: number;

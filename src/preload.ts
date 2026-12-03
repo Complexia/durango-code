@@ -236,6 +236,7 @@ const orionApi: OrionBridgeApi = {
   onTerminalExit: (callback) => subscribe(IPC_CHANNELS.terminal.exit, callback),
   onTerminalActivity: (callback) => subscribe(IPC_CHANNELS.terminal.activity, callback),
   onTerminalSession: (callback) => subscribe(IPC_CHANNELS.terminal.session, callback),
+  detectProviders: (input) => ipcRenderer.invoke(IPC_CHANNELS.providers.detect, input),
   checkProviderUpdates: (input) => ipcRenderer.invoke(IPC_CHANNELS.providers.checkUpdates, input),
   updateProviders: (input) => ipcRenderer.invoke(IPC_CHANNELS.providers.updateAll, input),
   getActiveProviderUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.providers.getActiveUpdate),

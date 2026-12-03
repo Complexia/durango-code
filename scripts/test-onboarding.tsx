@@ -1,0 +1,305 @@
+// First-download onboarding: provider detection ordering, active-subscription
+// default model selection, store hydration migration, createThread default
+// model inheritance, and OnboardingModal markup.
+//
+//   bun scripts/test-onboarding.tsx
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+import {
+  claudeCodeCliModelId,
+  defaultAgentModelId,
+  fallbackAgentModels,
+  type AgentModel,
+} from '../src/agentCatalog';
+import type { DetectedProviderItem } from '../src/app/appTypes';
+import {
+  getDetectedProviders,
+  pickDefaultModelForProviders,
+  resolveOnboardingCompletedOnMerge,
+} from '../src/app/onboarding';
+import { OnboardingModal } from '../src/app/OnboardingModal';
+import { useOrionStore, type OrionState } from '../src/store';
+import { mergePersistedState } from '../src/store/persistence';
+
+const makeProvider = (
+  id: string,
+  label: string,
+  {
+    installed = true,
+    enabled = true,
+    authenticated = false,
+  }: { installed?: boolean; enabled?: boolean; authenticated?: boolean | null } = {}
+): DetectedProviderItem => ({
+  id,
+  label,
+  command: id === 'antigravity' ? 'agy' : id,
+  enabled,
+  installed,
+  path: installed ? `/usr/local/bin/${id}` : null,
+  auth: {
+    authenticated: installed ? authenticated : false,
+    status: !installed
+      ? 'missing'
+      : authenticated === true
+        ? 'authenticated'
+        : authenticated === false
+          ? 'unauthenticated'
+          : 'unknown',
+    label: !installed
+      ? 'Not installed'
+      : authenticated === true
+        ? 'Authenticated'
+        : 'Not authenticated',
+  },
+});
+
+// 1. Fresh install vs upgrading user hydration rules.
+assert.equal(resolveOnboardingCompletedOnMerge(undefined), false, 'fresh install shows onboarding');
+assert.equal(resolveOnboardingCompletedOnMerge(null), false, 'null persisted state shows onboarding');
+assert.equal(
+  resolveOnboardingCompletedOnMerge({ projects: [] }),
+  true,
+  'existing pre-onboarding store skips onboarding on upgrade'
+);
+assert.equal(
+  resolveOnboardingCompletedOnMerge({ onboardingCompleted: false }),
+  false,
+  'explicit false keeps onboarding open until completed'
+);
+assert.equal(
+  resolveOnboardingCompletedOnMerge({ onboardingCompleted: true }),
+  true,
+  'explicit true stays completed'
+);
+
+// 2. mergePersistedState handles onboardingCompleted and defaultModelId upgrades.
+const currentBase = useOrionStore.getState();
+const freshMerged = mergePersistedState(undefined, currentBase);
+assert.equal(freshMerged.onboardingCompleted, false);
+assert.equal(freshMerged.defaultModelId, null);
+
+const upgradeMerged = mergePersistedState({ projects: [] } as Partial<OrionState>, currentBase);
+assert.equal(upgradeMerged.onboardingCompleted, true);
+assert.equal(upgradeMerged.defaultModelId, null);
+
+const retiredDefaultMerged = mergePersistedState(
+  { onboardingCompleted: true, defaultModelId: 'codex:gpt-5.5' } as Partial<OrionState>,
+  currentBase
+);
+assert.equal(retiredDefaultMerged.defaultModelId, 'codex:gpt-6.1-sol');
+
+const invalidDefaultMerged = mergePersistedState(
+  { onboardingCompleted: true, defaultModelId: claudeCodeCliModelId } as Partial<OrionState>,
+  currentBase
+);
+assert.equal(invalidDefaultMerged.defaultModelId, null);
+
+// 3. getDetectedProviders filters to installed + enabled, authenticated first.
+const sampleProviders: DetectedProviderItem[] = [
+  makeProvider('grok', 'Grok', { installed: false }),
+  makeProvider('antigravity', 'Antigravity', { installed: true, authenticated: false }),
+  makeProvider('codex', 'Codex', { installed: true, authenticated: true }),
+  makeProvider('claude', 'Claude Code', { installed: true, authenticated: false }),
+  makeProvider('kimi', 'Kimi Code', { installed: true, enabled: false, authenticated: true }),
+];
+assert.deepEqual(
+  getDetectedProviders(sampleProviders).map((provider) => provider.id),
+  ['codex', 'claude', 'antigravity'],
+  'only installed enabled providers returned, authenticated first then preference order'
+);
+
+// 4. pickDefaultModelForProviders prefers authenticated active subscriptions over Grok 4.7.
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: sampleProviders,
+    models: fallbackAgentModels,
+  }),
+  'codex:gpt-6.1-sol',
+  'authenticated Codex wins over unauthenticated Claude and Antigravity'
+);
+
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('grok', 'Grok', { installed: false }),
+      makeProvider('antigravity', 'Antigravity', { installed: true, authenticated: true }),
+    ],
+    models: fallbackAgentModels,
+  }),
+  'antigravity:gemini-4-neon',
+  'Antigravity-only user defaults to Gemini 4 Neon'
+);
+
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('claude', 'Claude Code', { installed: true, authenticated: true }),
+      makeProvider('codex', 'Codex', { installed: true, authenticated: true }),
+      makeProvider('antigravity', 'Antigravity', { installed: true, authenticated: true }),
+    ],
+    models: fallbackAgentModels,
+  }),
+  'claude:claude-fable-5-1',
+  'Claude is picked first when Claude, Codex, and Antigravity are all active'
+);
+
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('grok', 'Grok', { installed: false }),
+      makeProvider('codex', 'Codex', { installed: true, authenticated: false }),
+    ],
+    models: fallbackAgentModels,
+  }),
+  'codex:gpt-6.1-sol',
+  'installed unauthenticated provider still wins over uninstalled Grok'
+);
+
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('grok', 'Grok', { installed: true, authenticated: true }),
+    ],
+    models: fallbackAgentModels,
+  }),
+  'grok:grok-4.7',
+  'Grok-only user still defaults to Grok 4.7'
+);
+
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('grok', 'Grok', { installed: false }),
+      makeProvider('claude', 'Claude Code', { installed: false }),
+    ],
+    models: fallbackAgentModels,
+  }),
+  null,
+  'returns null when no provider is installed'
+);
+
+// Never picks the Claude Code CLI pseudo-model as default.
+const cliOnlyClaudeModels: AgentModel[] = [
+  {
+    id: claudeCodeCliModelId,
+    providerId: 'claude',
+    providerLabel: 'Claude',
+    label: 'Claude Code CLI',
+    slug: 'claude-code-cli',
+    available: true,
+  },
+  {
+    id: 'codex:gpt-6.1-sol',
+    providerId: 'codex',
+    providerLabel: 'Codex',
+    label: 'GPT-6.1 Sol',
+    slug: 'gpt-6.1-sol',
+    available: true,
+  },
+];
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: [
+      makeProvider('claude', 'Claude Code', { installed: true, authenticated: true }),
+      makeProvider('codex', 'Codex', { installed: true, authenticated: true }),
+    ],
+    models: cliOnlyClaudeModels,
+  }),
+  'codex:gpt-6.1-sol',
+  'skips claude-code-cli pseudo-model when choosing default'
+);
+
+// Fallback to model availability before provider detection completes.
+const availabilityModels: AgentModel[] = fallbackAgentModels.map((model) => ({
+  ...model,
+  available: model.providerId === 'antigravity',
+}));
+assert.equal(
+  pickDefaultModelForProviders({
+    providers: null,
+    models: availabilityModels,
+  }),
+  'antigravity:gemini-4-neon',
+  'uses available models when detection has not completed yet'
+);
+
+// 5. createThread uses store defaultModelId instead of hardcoded grok:grok-4.7.
+useOrionStore.setState({
+  threads: [],
+  transcripts: {},
+  selectedThreadId: null,
+  paneThreadIds: [],
+  defaultModelId: 'codex:gpt-6.1-sol',
+});
+const firstThreadId = useOrionStore.getState().createThread('proj-1', 'First thread', { select: false });
+const firstThread = useOrionStore.getState().threads.find((thread) => thread.id === firstThreadId);
+assert.equal(firstThread?.modelId, 'codex:gpt-6.1-sol', 'first thread uses detected defaultModelId');
+
+useOrionStore.setState({
+  threads: [],
+  transcripts: {},
+  selectedThreadId: null,
+  paneThreadIds: [],
+  defaultModelId: null,
+});
+const fallbackThreadId = useOrionStore.getState().createThread('proj-2', 'Fallback thread', { select: false });
+const fallbackThread = useOrionStore.getState().threads.find((thread) => thread.id === fallbackThreadId);
+assert.equal(fallbackThread?.modelId, defaultAgentModelId, 'falls back to defaultAgentModelId when unset');
+
+// 6. OnboardingModal markup: loading, detected providers, and empty state.
+const noop = () => {};
+const loadingHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={null}
+    checking={true}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+  />
+);
+assert.match(loadingHtml, /data-testid="onboarding-loading"/);
+assert.match(loadingHtml, /Welcome to Durango Code/);
+
+const detectedHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={[
+      makeProvider('claude', 'Claude Code', { installed: true, authenticated: true }),
+      makeProvider('codex', 'Codex', { installed: true, authenticated: false }),
+      makeProvider('antigravity', 'Antigravity', { installed: true, authenticated: false }),
+      makeProvider('grok', 'Grok', { installed: false }),
+    ]}
+    checking={false}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+  />
+);
+assert.match(detectedHtml, /data-testid="onboarding-provider-claude"/);
+assert.match(detectedHtml, /data-testid="onboarding-provider-codex"/);
+assert.match(detectedHtml, /data-testid="onboarding-provider-antigravity"/);
+assert.doesNotMatch(detectedHtml, /data-testid="onboarding-provider-grok"/);
+assert.match(detectedHtml, /data-testid="onboarding-provider-status-claude"[^>]*>.*Authenticated/);
+assert.match(detectedHtml, /data-testid="onboarding-provider-auth-codex"[^>]*>Authenticate</);
+assert.match(detectedHtml, /data-testid="onboarding-provider-auth-antigravity"[^>]*>Authenticate</);
+
+const emptyHtml = renderToStaticMarkup(
+  <OnboardingModal
+    providers={[makeProvider('grok', 'Grok', { installed: false })]}
+    checking={false}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+  />
+);
+assert.match(emptyHtml, /data-testid="onboarding-empty"/);
+assert.match(emptyHtml, /Open Provider Settings/);
+
+console.log('test-onboarding.tsx passed');

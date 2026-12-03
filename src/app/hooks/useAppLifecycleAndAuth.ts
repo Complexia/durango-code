@@ -12,6 +12,7 @@ import {
 import type {
   AppUpdateState,
   OrionAccountState,
+  ProviderDetectionState,
   ProviderUpdateProgress,
   ProviderUpdateState,
   SettingsTab,
@@ -88,6 +89,7 @@ export function bindNoProjectDirectoryAfterHydration(
 
 export interface UseAppLifecycleAndAuthParams {
   enabledProviderIds: string[];
+  onboardingCompleted: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   workspacePath: string | null;
@@ -102,6 +104,7 @@ export interface UseAppLifecycleAndAuthParams {
 
 export function useAppLifecycleAndAuth({
   enabledProviderIds,
+  onboardingCompleted,
   settingsOpen,
   settingsTab,
   workspacePath,
@@ -118,6 +121,10 @@ export function useAppLifecycleAndAuth({
   const [providerUpdatesRunning, setProviderUpdatesRunning] = useState(false);
   const [providerUpdateProgress, setProviderUpdateProgress] = useState<ProviderUpdateProgress | null>(null);
   const providerUpdateInvocationRef = useRef(false);
+
+  const [detectedProvidersState, setDetectedProvidersState] = useState<ProviderDetectionState | null>(null);
+  const [detectingProviders, setDetectingProviders] = useState(false);
+  const detectedProvidersSeqRef = useRef(0);
 
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
   const [appUpdateBusy, setAppUpdateBusy] = useState(false);
@@ -158,6 +165,33 @@ export function useAppLifecycleAndAuth({
     // Runs after the hydrated frame commits: the real sidebar is underneath.
     if (storeHydrated) removeBootSkeleton();
   }, [storeHydrated]);
+
+  const refreshDetectedProviders = useCallback(
+    async (force = false) => {
+      if (!window.orion?.detectProviders) {
+        setDetectedProvidersState({ checkedAt: new Date().toISOString(), providers: [] });
+        return;
+      }
+      const seq = ++detectedProvidersSeqRef.current;
+      setDetectingProviders(true);
+      try {
+        const nextState = await window.orion.detectProviders({
+          enabledProviderIds,
+          ...(force ? { force: true } : {}),
+        });
+        if (seq !== detectedProvidersSeqRef.current) return;
+        setDetectedProvidersState(nextState);
+      } catch {
+        if (seq !== detectedProvidersSeqRef.current) return;
+        setDetectedProvidersState((current) => current ?? { checkedAt: new Date().toISOString(), providers: [] });
+      } finally {
+        if (seq === detectedProvidersSeqRef.current) {
+          setDetectingProviders(false);
+        }
+      }
+    },
+    [enabledProviderIds]
+  );
 
   const providerUpdatesCheckedOnceRef = useRef(false);
   const providerUpdatesCheckingRef = useRef(false);
@@ -336,6 +370,25 @@ export function useAppLifecycleAndAuth({
     if (settingsOpen && settingsTab === 'providers') void refreshProviderUpdates();
   }, [storeHydrated, settingsOpen, settingsTab, refreshProviderUpdates]);
 
+  // First-time onboarding: scan installed providers and their auth status
+  // right after hydration (without waiting for the 15s update-check delay),
+  // and re-check on window focus in case the user signs in externally.
+  useEffect(() => {
+    if (!storeHydrated || onboardingCompleted) return undefined;
+    void refreshDetectedProviders();
+    let lastFocusCheck = Date.now();
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusCheck < 2500) return;
+      lastFocusCheck = now;
+      void refreshDetectedProviders();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [storeHydrated, onboardingCompleted, refreshDetectedProviders]);
+
   // Re-check models and provider updates after sign-in completes, gated on
   // `storeHydrated` so `refreshProviderUpdates` always captures post-hydration
   // `enabledProviderIds`.
@@ -343,9 +396,12 @@ export function useAppLifecycleAndAuth({
     if (!window.orion?.onProviderAuthenticated) return undefined;
     return window.orion.onProviderAuthenticated(() => {
       void refreshAgentModels(true);
-      if (storeHydrated) void refreshProviderUpdates();
+      if (storeHydrated) {
+        if (!onboardingCompleted) void refreshDetectedProviders();
+        void refreshProviderUpdates();
+      }
     });
-  }, [refreshAgentModels, refreshProviderUpdates, storeHydrated]);
+  }, [onboardingCompleted, refreshAgentModels, refreshDetectedProviders, refreshProviderUpdates, storeHydrated]);
 
   // Drafts saved by the last session list their threads again, like ones
   // typed into this session.
@@ -733,6 +789,8 @@ export function useAppLifecycleAndAuth({
   return {
     storeHydrated,
     missingProjectPaths,
+    detectedProvidersState,
+    detectingProviders,
     providerUpdateState,
     providerUpdatesChecking,
     providerUpdatesRunning,
@@ -755,6 +813,7 @@ export function useAppLifecycleAndAuth({
     acceptWorkspaceSyncConsent,
     terminalDurangoMemoryBlock,
     handleWorkspaceSyncNow,
+    refreshDetectedProviders,
     refreshProviderUpdates,
     handleRequestComputerUsePermission,
     handleOpenChromeDebugSetup,

@@ -78,6 +78,26 @@ export type ProviderAuthProgressEvent = {
   superseded?: boolean;
 };
 
+export type DetectedProviderItem = {
+  id: string;
+  label: string;
+  command: string;
+  enabled: boolean;
+  installed: boolean;
+  path?: string | null;
+  auth: {
+    authenticated: boolean | null;
+    status: 'authenticated' | 'unauthenticated' | 'unknown' | 'missing' | 'error';
+    label: string;
+    detail?: string;
+  };
+};
+
+export type ProviderDetectionState = {
+  checkedAt: string;
+  providers: DetectedProviderItem[];
+};
+
 export type ProviderUpdateItem = {
   id: string;
   label: string;

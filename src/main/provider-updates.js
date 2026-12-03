@@ -1063,6 +1063,87 @@ export const checkProviderUpdates = (input = {}) => {
 
 export const getProviderStatuses = async () => checkProviderUpdates();
 
+export const detectProvider = async (config, enabledProviderIds = null) => {
+  const commandPath = await resolveCommandPath(config.command);
+  const enabled = !enabledProviderIds || enabledProviderIds.has(config.id);
+  if (!commandPath) {
+    return {
+      id: config.id,
+      label: config.label,
+      command: config.command,
+      enabled,
+      installed: false,
+      path: null,
+      auth: {
+        authenticated: false,
+        status: 'missing',
+        label: 'Not installed',
+        detail: `${config.command} is not installed.`,
+      },
+    };
+  }
+  if (!enabled) {
+    return {
+      id: config.id,
+      label: config.label,
+      command: config.command,
+      enabled: false,
+      installed: true,
+      path: commandPath,
+      auth: {
+        authenticated: null,
+        status: 'unknown',
+        label: 'Disabled',
+        detail: `${config.label} is disabled.`,
+      },
+    };
+  }
+  const auth = await getProviderAuthStatus(config);
+  return {
+    id: config.id,
+    label: config.label,
+    command: config.command,
+    enabled: true,
+    installed: true,
+    path: commandPath,
+    auth,
+  };
+};
+
+export const providerDetectPromises = new Map();
+export const detectInstalledProviders = (input = {}) => {
+  const enabledProviderIds = normalizeEnabledProviderIds(input);
+  const force = input?.force === true;
+  const key = enabledProviderIds ? [...enabledProviderIds].sort().join(',') : '*';
+  if (!force) {
+    const existing = providerDetectPromises.get(key);
+    if (existing) return existing;
+  }
+
+  const run = (async () => {
+    if (force) {
+      await resyncShellPath().catch(() => {});
+    }
+    const providers = await Promise.all(
+      providerUpdaterConfigs.map((config) => detectProvider(config, enabledProviderIds))
+    );
+    return {
+      checkedAt: new Date().toISOString(),
+      providers,
+    };
+  })();
+
+  if (force) return run;
+
+  const shared = run.finally(() => {
+    if (providerDetectPromises.get(key) === shared) {
+      providerDetectPromises.delete(key);
+    }
+  });
+  providerDetectPromises.set(key, shared);
+  return shared;
+};
+
 export const resolveProviderUpdateCommand = async (config) => {
   if (config.probeUpdateCommand === false) return config.updateCommands[0] ?? null;
 

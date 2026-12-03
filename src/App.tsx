@@ -293,6 +293,8 @@ import {
 } from './app/workspaceSyncConsent';
 import { isMissingWorkspaceError } from './app/workspaceRecovery';
 import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
+import { OnboardingModal } from './app/OnboardingModal';
+import { pickDefaultModelForProviders } from './app/onboarding';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
 import { confirmDeleteThreadDialog } from './app/deleteThreadDialog';
@@ -594,6 +596,10 @@ const App: React.FC = () => {
     setNotificationSettings,
     textGenerationSettings,
     setTextGenerationSettings,
+    onboardingCompleted,
+    setOnboardingCompleted,
+    defaultModelId,
+    setDefaultModelId,
     setThreadAgentSession,
     queueMessageToThread,
     removeQueuedThreadMessage,
@@ -661,6 +667,10 @@ const App: React.FC = () => {
       setNotificationSettings: state.setNotificationSettings,
       textGenerationSettings: state.textGenerationSettings,
       setTextGenerationSettings: state.setTextGenerationSettings,
+      onboardingCompleted: state.onboardingCompleted,
+      setOnboardingCompleted: state.setOnboardingCompleted,
+      defaultModelId: state.defaultModelId,
+      setDefaultModelId: state.setDefaultModelId,
       setThreadAgentSession: state.setThreadAgentSession,
       queueMessageToThread: state.queueMessageToThread,
       removeQueuedThreadMessage: state.removeQueuedThreadMessage,
@@ -1288,7 +1298,8 @@ const App: React.FC = () => {
       : workspacePath
         ? (workspacePath.split(/[\\/]/).pop() ?? workspacePath)
         : undefined;
-  const selectedAgentModel = findAgentModel(agentModels, selectedThread?.modelId ?? defaultAgentModelId);
+  const effectiveDefaultModelId = defaultModelId ?? defaultAgentModelId;
+  const selectedAgentModel = findAgentModel(agentModels, selectedThread?.modelId ?? effectiveDefaultModelId);
   // Claude Code CLI threads host the interactive `claude` TUI in an embedded
   // terminal; the composer feeds the PTY instead of dispatching agent turns.
   const isTerminalThread = selectedAgentModel?.id === claudeCodeCliModelId;
@@ -1478,6 +1489,8 @@ const App: React.FC = () => {
   const {
     storeHydrated,
     missingProjectPaths,
+    detectedProvidersState,
+    detectingProviders,
     providerUpdateState,
     providerUpdatesChecking,
     providerUpdatesRunning,
@@ -1500,6 +1513,7 @@ const App: React.FC = () => {
     acceptWorkspaceSyncConsent,
     terminalDurangoMemoryBlock,
     handleWorkspaceSyncNow,
+    refreshDetectedProviders,
     refreshProviderUpdates,
     handleRequestComputerUsePermission,
     handleOpenChromeDebugSetup,
@@ -1515,6 +1529,7 @@ const App: React.FC = () => {
     handleAuthenticateProvider,
   } = useAppLifecycleAndAuth({
     enabledProviderIds,
+    onboardingCompleted,
     settingsOpen,
     settingsTab,
     workspacePath,
@@ -1526,6 +1541,102 @@ const App: React.FC = () => {
     setTypedDraftThreadIds,
     refreshAgentModels,
   });
+
+  const showOnboardingModal = storeHydrated && !onboardingCompleted;
+  const startedFreshRef = useRef(false);
+  const userPickedModelRef = useRef(false);
+  const lastAutoDefaultModelIdRef = useRef<string | null>(null);
+  const defaultModelFromDetectionRef = useRef(false);
+
+  if (showOnboardingModal) {
+    startedFreshRef.current = true;
+  }
+
+  const applyOnboardingDefaultModel = useCallback(
+    (pickedModelId: string | null) => {
+      if (!pickedModelId) return;
+      const state = useOrionStore.getState();
+      if (state.defaultModelId !== pickedModelId) {
+        setDefaultModelId(pickedModelId);
+      }
+      if (startedFreshRef.current && !userPickedModelRef.current) {
+        const untouchedInitialThread =
+          state.threads.length === 1 &&
+          state.threads[0].summary.messageCount === 0 &&
+          !state.threads[0].remote &&
+          !state.threads[0].subagent &&
+          (state.threads[0].modelId === defaultAgentModelId ||
+            state.threads[0].modelId === lastAutoDefaultModelIdRef.current)
+            ? state.threads[0]
+            : null;
+        if (untouchedInitialThread && untouchedInitialThread.modelId !== pickedModelId) {
+          updateThread(untouchedInitialThread.id, { modelId: pickedModelId });
+        }
+      }
+      lastAutoDefaultModelIdRef.current = pickedModelId;
+    },
+    [setDefaultModelId, updateThread]
+  );
+
+  // Default first-time users to one of their active detected subscriptions
+  // rather than Grok 4.7 (which many users do not have installed).
+  useEffect(() => {
+    if (!storeHydrated) return;
+    const hasDetection = Boolean(detectedProvidersState?.providers);
+    const awaitingInitialDetection =
+      startedFreshRef.current && !userPickedModelRef.current && hasDetection && !defaultModelFromDetectionRef.current;
+    if (onboardingCompleted && !awaitingInitialDetection && (defaultModelId || userPickedModelRef.current)) {
+      return;
+    }
+    const pickedModelId = pickDefaultModelForProviders({
+      providers: detectedProvidersState?.providers,
+      models: agentModels,
+      enabledProviderIds: enabledProviderIdSet,
+    });
+    if (hasDetection) {
+      defaultModelFromDetectionRef.current = true;
+    }
+    if (pickedModelId) {
+      applyOnboardingDefaultModel(pickedModelId);
+    }
+  }, [
+    agentModels,
+    applyOnboardingDefaultModel,
+    defaultModelId,
+    detectedProvidersState,
+    enabledProviderIdSet,
+    onboardingCompleted,
+    storeHydrated,
+  ]);
+
+  const handleCompleteOnboarding = useCallback(() => {
+    const pickedModelId = pickDefaultModelForProviders({
+      providers: detectedProvidersState?.providers,
+      models: agentModels,
+      enabledProviderIds: enabledProviderIdSet,
+    });
+    if (pickedModelId) {
+      applyOnboardingDefaultModel(pickedModelId);
+    }
+    setOnboardingCompleted(true);
+  }, [
+    agentModels,
+    applyOnboardingDefaultModel,
+    detectedProvidersState,
+    enabledProviderIdSet,
+    setOnboardingCompleted,
+  ]);
+
+  const handleRecheckOnboardingProviders = useCallback(() => {
+    void refreshDetectedProviders(true);
+    void refreshAgentModels(true);
+  }, [refreshAgentModels, refreshDetectedProviders]);
+
+  const handleOnboardingOpenProviderSettings = useCallback(() => {
+    handleCompleteOnboarding();
+    setSettingsTab('providers');
+    setSettingsOpen(true);
+  }, [handleCompleteOnboarding, setSettingsOpen]);
   const visibleAgentModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return agentModels.filter((model) => {
@@ -3207,6 +3318,7 @@ const App: React.FC = () => {
     !resolvedUtilityModelId &&
     !textGenerationPromptDismissed &&
     !settingsOpen &&
+    !showOnboardingModal &&
     !showWorkspaceSyncConsentPrompt &&
     utilityCandidateModels.some(
       (model) => model.available !== false && enabledProviderIdSet.has(model.providerId)
@@ -10230,6 +10342,7 @@ const App: React.FC = () => {
     storeHydrated &&
     activeTab === 'agents' &&
     !settingsOpen &&
+    !showOnboardingModal &&
     threadPanes.length === 0 &&
     !!defaultNewThreadProject;
   useEffect(() => {
@@ -11211,6 +11324,7 @@ const App: React.FC = () => {
                       console.error('Could not stop Claude Code terminal', error);
                     }
                   }
+                  userPickedModelRef.current = true;
                   updateThread(selectedThread.id, {
                     modelId: model.id,
                     ...(fresh.modelId === claudeCodeCliModelId &&
@@ -12448,6 +12562,18 @@ const App: React.FC = () => {
         </div>
       )}
 
+      {showOnboardingModal && (
+        <OnboardingModal
+          providers={detectedProvidersState?.providers ?? null}
+          checking={detectingProviders}
+          authenticatingProviderId={authenticatingProviderId}
+          onAuthenticateProvider={(providerId) => void handleAuthenticateProvider(providerId)}
+          onRecheck={handleRecheckOnboardingProviders}
+          onOpenProviderSettings={handleOnboardingOpenProviderSettings}
+          onContinue={handleCompleteOnboarding}
+        />
+      )}
+
       {showTextGenerationModelPrompt && (
         <TextGenerationModelPrompt
           providers={utilityProviders}
@@ -12477,7 +12603,7 @@ const App: React.FC = () => {
         />
       )}
 
-      {whatsNew?.unseen && !showWorkspaceSyncConsentPrompt && (
+      {whatsNew?.unseen && !showOnboardingModal && !showWorkspaceSyncConsentPrompt && (
         <WhatsNewNotice version={whatsNew.version} notes={whatsNew.notes} onDismiss={dismissWhatsNew} />
       )}
 
@@ -12490,7 +12616,7 @@ const App: React.FC = () => {
         />
       )}
 
-      {showWorkspaceSyncConsentPrompt && (
+      {showWorkspaceSyncConsentPrompt && !showOnboardingModal && (
         <WorkspaceSyncConsentDialog
           onDecline={declineWorkspaceSyncConsent}
           onAccept={acceptWorkspaceSyncConsent}

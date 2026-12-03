@@ -12,6 +12,7 @@ import {
   WAITING_ON_BACKGROUND_CAPTION,
 } from '../thread-shell.js';
 import { migrateWorkspaceSyncSettings } from '../app/workspaceSyncConsent';
+import { resolveOnboardingCompletedOnMerge } from '../app/onboarding';
 import type {
   LinkedBoardTask,
   Message,
@@ -616,6 +617,7 @@ const PERSISTED_SOURCE_KEYS = [
   'browserSettings',
   'botDrafts',
   'composerDrafts',
+  'defaultModelId',
   'deploymentSettings',
   'durangoSettings',
   'durangoWorkspaceSettings',
@@ -623,6 +625,7 @@ const PERSISTED_SOURCE_KEYS = [
   'instructionsSettings',
   'noProject',
   'notificationSettings',
+  'onboardingCompleted',
   'paneThreadIds',
   'projects',
   'providerSettings',
@@ -714,6 +717,8 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...defaultTextGenerationSettings,
     ...state.textGenerationSettings,
   },
+  onboardingCompleted: state.onboardingCompleted,
+  defaultModelId: state.defaultModelId,
 });
 
 export const persistedSettingsOf = (state: OrionState) => {
@@ -855,6 +860,22 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     merged.textGenerationSettings.modelId = isLegacyOrionModelId(merged.textGenerationSettings.modelId)
       ? null
       : upgradeModelId(merged.textGenerationSettings.modelId);
+  }
+  merged.onboardingCompleted = resolveOnboardingCompletedOnMerge(persisted);
+  const rawDefaultModelId = (persisted as Partial<OrionState> | undefined)?.defaultModelId;
+  if (typeof rawDefaultModelId === 'string' && rawDefaultModelId.trim()) {
+    const upgradedDefault = upgradeModelId(rawDefaultModelId.trim());
+    const colonIndex = upgradedDefault.indexOf(':');
+    merged.defaultModelId =
+      !isLegacyOrionModelId(upgradedDefault) &&
+      upgradedDefault !== claudeCodeCliModelId &&
+      colonIndex > 0 &&
+      colonIndex < upgradedDefault.length - 1 &&
+      knownProviderIds.has(upgradedDefault.slice(0, colonIndex))
+        ? upgradedDefault
+        : null;
+  } else {
+    merged.defaultModelId = null;
   }
   // Legacy persisted threads targeting the removed 'orion:orchestrator'
   // pseudo-model migrate to the user's previously configured mainDriver (when

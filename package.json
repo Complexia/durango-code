@@ -77,6 +77,7 @@
     "test:bot-thread-requests": "bun scripts/test-bot-thread-requests.ts",
     "test:sidebar-v2": "bun scripts/test-sidebar-v2.ts && bun scripts/test-sidebar-v2-update.ts && bun scripts/test-sidebar-v2-update.ts --failed-backfill",
     "test:thread-transcripts": "bun scripts/test-thread-transcripts.ts",
+    "test:onboarding": "bun scripts/test-onboarding.tsx",
     "test:workspace-sync-consent": "bun scripts/test-workspace-sync-consent.tsx",
     "test:workspace-sync-threads": "node --no-warnings scripts/test-workspace-sync-threads.mjs",
     "test:workspace-sync-removals": "node --no-warnings scripts/test-workspace-sync-removals.mjs",

@@ -2,6 +2,7 @@ import { branchFamilyThreadIds, createThreadBranchFamily } from '../thread-branc
 import { summarizeThreadMessages } from '../thread-shell.js';
 import { REMOTE_SETTING_FIELDS } from '../app/remoteThreads';
 import { reconcileImportedMessages, shouldUpdateImportedTitle } from '../session-import-helpers.js';
+import { defaultAgentModelId } from '../agentCatalog';
 import type { OrionSliceCreator, OrionState, Thread } from './types';
 import {
   findThread,
@@ -253,7 +254,7 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
       projectId,
       title: title || `Thread ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
       status: 'idle',
-      modelId: options?.modelId ?? inheritedModelId ?? 'grok:grok-4.7',
+      modelId: options?.modelId ?? inheritedModelId ?? get().defaultModelId ?? defaultAgentModelId,
       accessMode: options?.accessMode ?? lastProjectThread?.accessMode ?? 'full-access',
       codexReasoningEffort: lastProjectThread?.codexReasoningEffort,
       codexServiceTier: lastProjectThread?.codexServiceTier,

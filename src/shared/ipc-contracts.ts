@@ -207,6 +207,7 @@ export const IPC_CHANNELS = {
     session: 'terminal:session',
   },
   providers: {
+    detect: 'providers:detect',
     checkUpdates: 'providers:checkUpdates',
     updateAll: 'providers:updateAll',
     getActiveUpdate: 'providers:getActiveUpdate',
