@@ -1,22 +1,35 @@
 // Sandboxed, persistent per-thread JS REPL (`computer_repl`) for native Computer Use.
-// Runs agent scripts inside a hardened `node:vm` context with an async `computer`
-// SDK that prioritizes background AX actions (zero cursor hijacking) with
-// automatic fallback to tagged CGEvent physical input, instant user-takeover
-// abort, and out-of-VM `dsr_…` secret-ref resolution + redaction.
+// Runs agent scripts inside an isolated child worker process (`repl-worker.cjs`)
+// with a hardened `node:vm` realm and narrow JSON-RPC over IPC. On timeout,
+// AbortSignal, or user takeover, the worker is SIGKILLed immediately so
+// post-await infinite loops can never hang Electron's main process, HUD, or
+// takeover handling. Prioritizes background AX actions with safe fallback to
+// tagged CGEvent physical input, live canonical Allowed-Apps verification, and
+// out-of-worker `dsr_…` secret-ref resolution + scrub-before-truncate redaction.
 
+import { fork } from 'node:child_process';
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import vm from 'node:vm';
-import { buildAxSnapshot, createAxRefStore, findNodes } from './ax-tree.js';
-import { isFiniteNumber, rectCenter, resolveTargetPoint } from './coords.js';
+import { fileURLToPath } from 'node:url';
+import {
+  buildAxSnapshot,
+  coerceRegExp,
+  createAxRefStore,
+  findNodes,
+  isRegExpLike,
+  stripAxPrefix,
+} from './ax-tree.js';
+import { isFiniteNumber, pointInBounds, rectCenter, resolveTargetPoint } from './coords.js';
 import {
   DEFAULT_DESKTOP_CONTROL_SETTINGS,
   checkAppScope,
   checkToolPolicy,
   normalizeDesktopControlSettings,
 } from './policy.js';
+import replWorkerModule from './repl-worker.cjs';
 import { hasSecretRef, redactSecrets, resolveSecretRefs } from '../secret-requests.js';
 
 export const DEFAULT_REPL_TIMEOUT_MS = 30_000;
@@ -29,6 +42,20 @@ const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
 const DEFAULT_WAIT_INTERVAL_MS = 250;
 const DEFAULT_SCROLL_AMOUNT = 300;
 const MAX_SLEEP_MS = 120_000;
+const DEFAULT_JPEG_QUALITY = 0.8;
+const WORKER_READY_TIMEOUT_MS = 5_000;
+
+const RECOGNIZED_WAIT_WINDOW_KEYS = Object.freeze(['windowTitle', 'app']);
+const RECOGNIZED_WAIT_AX_KEYS = Object.freeze([
+  'role',
+  'title',
+  'value',
+  'text',
+  'editable',
+  'enabled',
+  'focused',
+  'action',
+]);
 
 const MODIFIER_ALIASES = {
   cmd: 'cmd',
@@ -100,58 +127,27 @@ const clampTimeout = (value) => {
   return Math.min(MAX_REPL_TIMEOUT_MS, Math.max(MIN_REPL_TIMEOUT_MS, Math.round(num)));
 };
 
-const safeFormatArg = (arg) => {
-  if (typeof arg === 'string') return arg;
-  if (arg === undefined) return 'undefined';
-  if (arg === null) return 'null';
-  if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint') return String(arg);
-  if (arg instanceof Error) return arg.message || String(arg);
-  try {
-    const seen = new WeakSet();
-    return JSON.stringify(
-      arg,
-      (_key, val) => {
-        if (typeof val === 'bigint') return val.toString();
-        if (val && typeof val === 'object') {
-          if (seen.has(val)) return '[Circular]';
-          seen.add(val);
-        }
-        return val;
-      },
-      2
-    );
-  } catch {
-    return String(arg);
-  }
+const normalizeJpegQuality = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_JPEG_QUALITY;
+  const scaled = num > 1 && num <= 100 ? num / 100 : num;
+  return Math.min(1, Math.max(0.05, scaled));
 };
 
-const toPlainSerializable = (value) => {
-  if (value === undefined) return undefined;
-  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-    return value;
-  }
-  try {
-    const seen = new WeakSet();
-    return JSON.parse(
-      JSON.stringify(value, (_key, val) => {
-        if (typeof val === 'bigint') return val.toString();
-        if (val instanceof Error) return { error: val.message };
-        if (val && typeof val === 'object') {
-          if (seen.has(val)) return '[Circular]';
-          seen.add(val);
-        }
-        return val;
-      })
-    );
-  } catch {
-    return String(value);
-  }
-};
+const normalizeAppToken = (value) =>
+  String(value ?? '')
+    .trim()
+    .replace(/\.app$/i, '')
+    .toLowerCase();
 
 const summarizeRef = (entry) => ({
   ref: entry.ref,
   role: entry.role,
+  rawRole: entry.rawRole,
+  subrole: entry.subrole,
   label: entry.label,
+  titleText: entry.titleText,
+  description: entry.description,
   value: entry.value,
   editable: entry.editable,
   enabled: entry.enabled,
@@ -162,24 +158,6 @@ const summarizeRef = (entry) => ({
   logicalCenter: entry.logicalCenter ? { ...entry.logicalCenter } : null,
   imageBounds: entry.imageBounds ? { ...entry.imageBounds } : null,
 });
-
-const compileReplScript = (code) => {
-  const trimmed = String(code ?? '').trim();
-  if (!trimmed) {
-    return new vm.Script('(async () => undefined)()', { filename: 'computer_repl.js' });
-  }
-  // Prefer expression form so single expressions like `await computer.displays()`
-  // return their value without requiring an explicit `return`.
-  try {
-    return new vm.Script(`(async () => {\nreturn (\n${trimmed}\n);\n})()`, {
-      filename: 'computer_repl.js',
-    });
-  } catch {
-    return new vm.Script(`(async () => {\n${trimmed}\n})()`, {
-      filename: 'computer_repl.js',
-    });
-  }
-};
 
 const abortableSleep = (ms, signal) =>
   new Promise((resolve, reject) => {
@@ -200,6 +178,7 @@ const abortableSleep = (ms, signal) =>
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, duration);
+    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 
@@ -236,44 +215,212 @@ const normalizeWindowList = (listing) => {
   }));
 };
 
-const pickTargetWindow = (windows, activePid, { windowId, app } = {}) => {
+const pickTargetWindow = (windows, activePid, { windowId, app, displayId } = {}) => {
   if (!Array.isArray(windows) || windows.length === 0) return null;
+  const pool =
+    displayId !== undefined && displayId !== null
+      ? windows.filter((w) => w.displayId === displayId)
+      : windows;
+  if (pool.length === 0) return null;
   if (windowId !== undefined && windowId !== null) {
-    return windows.find((w) => w.windowId === windowId) ?? null;
+    return pool.find((w) => w.windowId === windowId) ?? null;
   }
   if (typeof app === 'string' && app.trim()) {
     const needle = app.trim().replace(/\.app$/i, '').toLowerCase();
-    const exact = windows.find(
+    const exact = pool.find(
       (w) =>
         w.app.replace(/\.app$/i, '').toLowerCase() === needle ||
         w.bundleId.toLowerCase() === needle
     );
     if (exact) return exact;
     return (
-      windows.find(
+      pool.find(
         (w) => w.app.toLowerCase().includes(needle) || w.bundleId.toLowerCase().includes(needle)
       ) ?? null
     );
   }
-  const ordinary = windows.filter(
+  const ordinary = pool.filter(
     (w) => (w.layer ?? 0) === 0 && w.onScreen !== false && w.bounds && w.bounds.width > 50 && w.bounds.height > 50
   );
   if (activePid !== null && activePid !== undefined) {
     const active = ordinary.find((w) => w.pid === activePid);
     if (active) return active;
   }
-  return ordinary[0] ?? windows[0] ?? null;
+  return ordinary[0] ?? pool[0] ?? null;
 };
 
+const sameAppIdentity = (a, b) => {
+  if (!a || !b) return false;
+  if (a.bundleId && b.bundleId) {
+    return a.bundleId.toLowerCase() === b.bundleId.toLowerCase();
+  }
+  if (Number.isInteger(a.pid) && Number.isInteger(b.pid) && a.pid === b.pid) return true;
+  const nameA = normalizeAppToken(a.app || a.appName || a.name);
+  const nameB = normalizeAppToken(b.app || b.appName || b.name);
+  return Boolean(nameA && nameB && nameA === nameB);
+};
+
+// ---- Worker process resolution & spawning -----------------------------------
+
+const resolvedWorkerPaths = new Map(); // cacheKey -> Promise<string>
+
+const buildWorkerEnv = () => {
+  const env = { NODE_NO_WARNINGS: '1' };
+  if (process.versions?.electron) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
+  for (const key of ['LANG', 'LC_ALL', 'TZ']) {
+    if (typeof process.env[key] === 'string' && process.env[key]) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+};
+
+const resolveWorkerScriptPath = async (explicitWorkerSource = null) => {
+  const sourceStr = typeof explicitWorkerSource === 'string' && explicitWorkerSource ? explicitWorkerSource : null;
+  const cacheKey = sourceStr ? `src:${crypto.createHash('sha256').update(sourceStr).digest('hex').slice(0, 16)}` : 'default';
+  if (resolvedWorkerPaths.has(cacheKey)) return resolvedWorkerPaths.get(cacheKey);
+  const pending = (async () => {
+    let userDataDir = null;
+    let appPath = null;
+    try {
+      const electron = await import('electron');
+      appPath = electron?.app?.getAppPath?.() ?? null;
+      userDataDir = electron?.app?.getPath?.('userData') ?? null;
+    } catch {
+      // Plain Node environment
+    }
+
+    if (!sourceStr) {
+      try {
+        const sibling = path.join(path.dirname(fileURLToPath(import.meta.url)), 'repl-worker.cjs');
+        if (existsSync(sibling)) return sibling;
+      } catch {
+        // ignore URL resolution edge cases in bundled builds
+      }
+      if (appPath) {
+        const devCandidate = path.join(appPath, 'src', 'main', 'computer', 'repl-worker.cjs');
+        if (existsSync(devCandidate)) return devCandidate;
+      }
+    }
+
+    const baseDir = userDataDir || path.join(os.tmpdir(), 'durango-cua-worker');
+    await fs.mkdir(baseDir, { recursive: true });
+    const targetPath = path.join(baseDir, 'durango-cua-repl-worker.cjs');
+    const source = sourceStr ?? replWorkerModule.getWorkerSource();
+    let existing = null;
+    try {
+      existing = await fs.readFile(targetPath, 'utf8');
+    } catch {
+      // file does not exist yet
+    }
+    if (existing !== source) {
+      await fs.writeFile(targetPath, source, { encoding: 'utf8', mode: 0o600 });
+    }
+    return targetPath;
+  })().catch((err) => {
+    resolvedWorkerPaths.delete(cacheKey);
+    throw err;
+  });
+  resolvedWorkerPaths.set(cacheKey, pending);
+  return pending;
+};
+
+const spawnDefaultReplWorker = async (workerSource = null) => {
+  const workerPath = await resolveWorkerScriptPath(workerSource);
+  const child = fork(workerPath, [], {
+    execArgv: [],
+    env: buildWorkerEnv(),
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+  });
+  let stderrTail = '';
+  child.stderr?.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2000);
+  });
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('message', onReadyMsg);
+      child.off('error', onErr);
+      child.off('exit', onExit);
+      if (err) {
+        try {
+          if (child.exitCode === null) child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+    const timer = setTimeout(() => {
+      done(new Error('computer_repl worker did not start in time.'));
+    }, WORKER_READY_TIMEOUT_MS);
+    timer.unref?.();
+
+    const onReadyMsg = (msg) => {
+      if (msg && msg.type === 'ready') done(null);
+    };
+    const onErr = (error) => done(new Error(`Could not start computer_repl worker: ${error?.message ?? error}`));
+    const onExit = (code, sig) =>
+      done(
+        new Error(
+          `computer_repl worker exited during startup (code=${code ?? 'null'}, signal=${sig ?? 'null'})${stderrTail ? `: ${stderrTail.trim()}` : ''}`
+        )
+      );
+
+    child.on('message', onReadyMsg);
+    child.on('error', onErr);
+    child.on('exit', onExit);
+  });
+
+  return {
+    send(msg) {
+      if (child.connected && child.exitCode === null) {
+        child.send(msg);
+      }
+    },
+    onMessage(handler) {
+      child.on('message', handler);
+      return () => child.off('message', handler);
+    },
+    onExit(handler) {
+      child.on('exit', handler);
+      return () => child.off('exit', handler);
+    },
+    kill(sig = 'SIGKILL') {
+      try {
+        if (child.exitCode === null) child.kill(sig);
+      } catch {
+        // ignore
+      }
+    },
+    isAlive() {
+      return child.exitCode === null && child.connected;
+    },
+  };
+};
+
+// ---- Main REPL Manager ------------------------------------------------------
+
 /**
- * Creates a manager for per-thread persistent `computer_repl` sessions.
+ * Creates a manager for per-thread persistent `computer_repl` sessions backed
+ * by isolated child worker processes.
  */
 export const createComputerReplManager = ({
   driver,
   takeover,
   getSettings = () => DEFAULT_DESKTOP_CONTROL_SETTINGS,
   screenshotsDirectory = null,
+  workerSource = null,
   onActivity = null,
+  createWorker = null,
 } = {}) => {
   const sessions = new Map(); // threadId -> session
 
@@ -284,21 +431,48 @@ export const createComputerReplManager = ({
       refStore,
       captureMeta: null,
       lastWindow: null,
-      currentCall: null,
-      context: null,
+      activeCalls: new Map(), // callId -> call
+      runChain: Promise.resolve(),
+      worker: null,
+      workerListenersCleanup: null,
+      sensitiveWindows: new Map(), // key ('window:<id>' | 'global') -> { markedAt, windowId, app }
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
     };
 
-    const getCall = () => {
-      if (!session.currentCall) {
-        throw new Error('computer SDK can only be called during an active computer_repl invocation.');
+    const killWorker = () => {
+      const cleanup = session.workerListenersCleanup;
+      session.workerListenersCleanup = null;
+      if (cleanup) {
+        try {
+          cleanup();
+        } catch {
+          // ignore
+        }
       }
-      return session.currentCall;
+      const w = session.worker;
+      session.worker = null;
+      if (w) {
+        try {
+          w.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
     };
 
-    const assertActive = () => {
-      const call = getCall();
+    const latestRefsJson = () => {
+      const snap = session.refStore.getLatestSnapshot();
+      const refs = Array.isArray(snap?.refs) ? snap.refs.map(summarizeRef) : [];
+      return JSON.stringify(refs);
+    };
+
+    const assertActive = (call) => {
+      if (!call || !session.activeCalls.has(call.callId)) {
+        const err = new Error('computer SDK can only be called during an active computer_repl invocation.');
+        err.code = 'NO_ACTIVE_CALL';
+        throw err;
+      }
       takeover?.assertCanAct({ signal: call.signal });
       if (call.signal.aborted) {
         const err = new Error(call.signal.reason?.message || 'computer_repl call aborted.');
@@ -307,9 +481,8 @@ export const createComputerReplManager = ({
       }
     };
 
-    const assertMutating = () => {
-      assertActive();
-      const call = getCall();
+    const assertMutating = (call) => {
+      assertActive(call);
       const settings = normalizeDesktopControlSettings(getSettings());
       const policy = checkToolPolicy({
         toolName: 'computer_repl',
@@ -325,28 +498,93 @@ export const createComputerReplManager = ({
       return settings;
     };
 
-    const assertScope = async (targetDescriptor, settings) => {
-      if (settings.scopeMode !== 'allowed-apps') return;
-      let target = targetDescriptor;
-      if (!target || (!target.app && !target.bundleId && !target.name)) {
-        if (session.lastWindow && (session.lastWindow.app || session.lastWindow.bundleId)) {
-          target = session.lastWindow;
-        } else {
-          const listing = await driver.windows({ signal: getCall().signal });
-          const wins = normalizeWindowList(listing);
-          target = pickTargetWindow(wins, listing.activePid);
-        }
-      }
-      const check = checkAppScope(target, settings);
-      if (!check.allowed) {
-        const err = new Error(check.reason);
-        err.code = 'APP_SCOPE_DENIED';
-        throw err;
-      }
+    const throwScopeDenied = (reason) => {
+      const err = new Error(reason);
+      err.code = 'APP_SCOPE_DENIED';
+      throw err;
     };
 
-    const recordAction = (mode, summary) => {
-      const call = getCall();
+    const assertAllowedDescriptor = (descriptor, settings) => {
+      if (settings.scopeMode !== 'allowed-apps') return;
+      const check = checkAppScope(descriptor, settings);
+      if (!check.allowed) throwScopeDenied(check.reason);
+    };
+
+    const fetchLiveWindows = async (call, opts = {}) => {
+      const listing = await driver.windows({ ...opts, signal: call.signal });
+      assertActive(call);
+      return {
+        activePid: listing?.activePid ?? null,
+        windows: normalizeWindowList(listing),
+      };
+    };
+
+    const verifyLiveRefScope = async (entry, settings, call) => {
+      if (settings.scopeMode !== 'allowed-apps') return null;
+      assertAllowedDescriptor({ app: entry.app, bundleId: entry.bundleId }, settings);
+      const { windows } = await fetchLiveWindows(call);
+      const liveMatch =
+        entry.windowId !== null && entry.windowId !== undefined
+          ? windows.find((w) => w.windowId === entry.windowId)
+          : entry.pid !== null && entry.pid !== undefined
+            ? windows.find((w) => w.pid === entry.pid)
+            : null;
+      if (!liveMatch) {
+        throwScopeDenied(
+          `Cannot verify target window for ${entry.ref} in Allowed apps mode (window no longer exists). Take a fresh computer.snapshot().`
+        );
+      }
+      if (entry.pid !== null && entry.pid !== undefined && liveMatch.pid !== entry.pid) {
+        throwScopeDenied(
+          `Target window #${entry.windowId} now belongs to a different process (${liveMatch.app}). Take a fresh computer.snapshot().`
+        );
+      }
+      assertAllowedDescriptor({ app: liveMatch.app, bundleId: liveMatch.bundleId }, settings);
+      return liveMatch;
+    };
+
+    const verifyLivePointScope = async (point, settings, call) => {
+      if (settings.scopeMode !== 'allowed-apps') return null;
+      if (settings.allowedApps.length === 0) {
+        assertAllowedDescriptor(null, settings);
+      }
+      const { windows } = await fetchLiveWindows(call);
+      const covering = windows.find(
+        (w) => w.onScreen !== false && (w.layer ?? 0) === 0 && w.bounds && pointInBounds(point, w.bounds)
+      );
+      if (!covering) {
+        throwScopeDenied(
+          `No allowed app window covers (${Math.round(point.x)}, ${Math.round(point.y)}) in Allowed apps mode (${settings.allowedApps.join(', ')}).`
+        );
+      }
+      assertAllowedDescriptor({ app: covering.app, bundleId: covering.bundleId }, settings);
+      return covering;
+    };
+
+    const verifyLiveActiveAppScope = async (settings, call) => {
+      if (settings.scopeMode !== 'allowed-apps') return null;
+      if (settings.allowedApps.length === 0) {
+        assertAllowedDescriptor(null, settings);
+      }
+      const { activePid, windows } = await fetchLiveWindows(call);
+      const activeWin =
+        (activePid !== null ? windows.find((w) => w.pid === activePid) : null) ??
+        pickTargetWindow(windows, activePid);
+      if (!activeWin) {
+        throwScopeDenied(
+          `Cannot identify the frontmost app in Allowed apps mode (${settings.allowedApps.join(', ')}). Focus an allowed app first.`
+        );
+      }
+      assertAllowedDescriptor({ app: activeWin.app, bundleId: activeWin.bundleId }, settings);
+      return activeWin;
+    };
+
+    const withAllowedApps = (payload, settings) => {
+      if (settings.scopeMode !== 'allowed-apps') return payload;
+      return { ...payload, allowedApps: [...settings.allowedApps] };
+    };
+
+    const recordAction = (call, mode, summary) => {
       call.actionsPerformed.push({ mode, summary });
       takeover?.updateActivity({ mode, action: summary });
       onActivity?.({ threadId, mode, action: summary });
@@ -382,51 +620,102 @@ export const createComputerReplManager = ({
       throw new Error('Target must be a snapshot ref ("e12") or { x, y } coordinates.');
     };
 
-    const resolveSecretInput = (rawText) => {
+    const resolveSecretInput = (call, rawText) => {
       const text = String(rawText ?? '');
       if (!hasSecretRef(text)) return { text, usedSecret: false };
       const resolved = resolveSecretRefs(text, { threadId });
       if (!resolved.ok) {
         throw new Error(resolved.text);
       }
-      const call = getCall();
       for (const value of resolved.values) {
         if (!call.usedSecrets.includes(value)) call.usedSecrets.push(value);
       }
       return { text: resolved.value, usedSecret: resolved.used > 0 };
     };
 
-    const doCapture = async (opts = {}) => {
-      assertActive();
-      const call = getCall();
+    const markWindowSensitive = ({ windowId, app } = {}) => {
+      const entry = { markedAt: Date.now(), windowId: windowId ?? null, app: app || '' };
+      if (windowId !== null && windowId !== undefined) {
+        session.sensitiveWindows.set(`window:${windowId}`, entry);
+      } else {
+        session.sensitiveWindows.set('global', entry);
+      }
+    };
+
+    const checkSensitiveCapture = ({ windowId, displayId } = {}) => {
+      if (session.sensitiveWindows.size === 0) return null;
+      if (session.sensitiveWindows.has('global')) {
+        return 'Screenshot suppressed: a secret ref was typed into a non-password or unknown field in this session, so an unmasked screenshot could expose the secret. Use an accessibility snapshot (`screenshot: false`) or reset the REPL after navigating away.';
+      }
+      if (windowId !== null && windowId !== undefined && session.sensitiveWindows.has(`window:${windowId}`)) {
+        return `Screenshot suppressed for window #${windowId}: a secret ref was recently typed into a non-password field in this window, so an unmasked screenshot could expose the secret. Use an accessibility snapshot (\`screenshot: false\`) or reset the REPL after navigating away.`;
+      }
+      if ((windowId === null || windowId === undefined) && (displayId !== null && displayId !== undefined)) {
+        return 'Full-display screenshot suppressed: a secret ref was recently typed into a non-password field in a window during this session, so an unmasked display capture could expose the secret. Use an accessibility snapshot (`screenshot: false`) or target a different window.';
+      }
+      if (windowId === null || windowId === undefined) {
+        return 'Full-display screenshot suppressed: a secret ref was recently typed into a non-password field during this session, so an unmasked capture could expose the secret.';
+      }
+      return null;
+    };
+
+    const doCapture = async (call, opts = {}) => {
+      assertActive(call);
+      const hasWindowId = opts.windowId !== undefined && opts.windowId !== null;
+      const hasDisplayId = opts.displayId !== undefined && opts.displayId !== null;
+      if (hasWindowId && hasDisplayId) {
+        throw new Error('Specify either `windowId` or `displayId` for capture, not both.');
+      }
+
+      const sensitiveWarning = checkSensitiveCapture({
+        windowId: hasWindowId ? opts.windowId : null,
+        displayId: hasDisplayId ? opts.displayId : null,
+      });
+      if (sensitiveWarning) {
+        return {
+          suppressed: true,
+          warning: sensitiveWarning,
+          width: 0,
+          height: 0,
+          logicalBounds: null,
+          scale: 1,
+          mimeType: null,
+          captureMeta: null,
+        };
+      }
+
       const format = opts.format === 'png' ? 'png' : 'jpeg';
       const ext = format === 'png' ? 'png' : 'jpg';
       const dir = screenshotsDirectory || path.join(os.tmpdir(), 'durango-cua-captures');
       await fs.mkdir(dir, { recursive: true });
       const outPath = path.join(dir, `capture-${crypto.randomUUID()}.${ext}`);
-      const res = await driver.capture({
-        windowId: opts.windowId,
-        displayId: opts.displayId,
-        region: opts.region,
+
+      const captureArgs = {
+        ...(hasWindowId ? { windowId: opts.windowId } : {}),
+        ...(hasDisplayId ? { displayId: opts.displayId } : {}),
+        ...(opts.region ? { region: opts.region } : {}),
+        ...(opts.regionSpace === 'global' || opts.regionSpace === 'window' ? { regionSpace: opts.regionSpace } : {}),
         maxEdge: opts.maxEdge ?? 1600,
         format,
-        quality: opts.quality ?? 80,
+        ...(format === 'jpeg' ? { quality: normalizeJpegQuality(opts.quality) } : {}),
         out: outPath,
         signal: call.signal,
-      });
-      assertActive();
+      };
+      const res = await driver.capture(captureArgs);
+      assertActive(call);
       const image = await readCapturedImage(res, { removeAfterRead: !screenshotsDirectory });
       const captureMeta = {
         imageWidth: res.imageWidth,
         imageHeight: res.imageHeight,
         logicalBounds: res.logicalBounds,
         scale: res.scale ?? 1,
-        windowId: res.windowId ?? opts.windowId ?? null,
-        displayId: res.displayId ?? opts.displayId ?? null,
+        windowId: res.windowId ?? (hasWindowId ? opts.windowId : null),
+        displayId: res.displayId ?? (hasDisplayId ? opts.displayId : null),
       };
       session.captureMeta = captureMeta;
       call.images.push({ data: image.data, mimeType: image.mimeType });
       return {
+        suppressed: false,
         width: res.imageWidth,
         height: res.imageHeight,
         logicalBounds: res.logicalBounds ? { ...res.logicalBounds } : null,
@@ -437,8 +726,8 @@ export const createComputerReplManager = ({
       };
     };
 
-    const doClick = async (target, opts = {}) => {
-      const settings = assertMutating();
+    const doClick = async (call, target, opts = {}) => {
+      const settings = assertMutating(call);
       const resolved = resolveTarget(target);
       const button = ['left', 'right', 'middle'].includes(opts.button) ? opts.button : 'left';
       const count = opts.count === 3 ? 3 : opts.count === 2 || opts.double === true ? 2 : 1;
@@ -447,7 +736,7 @@ export const createComputerReplManager = ({
 
       if (resolved.kind === 'ref') {
         const entry = resolved.entry;
-        await assertScope({ app: entry.app, bundleId: entry.bundleId }, settings);
+        await verifyLiveRefScope(entry, settings, call);
 
         const canAxPress =
           !physical &&
@@ -460,10 +749,11 @@ export const createComputerReplManager = ({
           entry.actions.includes('AXPress');
 
         if (canAxPress) {
-          recordAction('background', `Press ${entry.role} "${entry.label || entry.ref}"`);
+          recordAction(call, 'background', `Press ${entry.role} "${entry.label || entry.ref}"`);
           const axRes = await driver.axAction(
             {
               pid: entry.pid,
+              windowId: entry.windowId,
               windowBounds: entry.windowBounds,
               title: entry.title || undefined,
               path: entry.path,
@@ -471,11 +761,23 @@ export const createComputerReplManager = ({
               expectedTitle: entry.titleText || entry.label || undefined,
               action: 'AXPress',
             },
-            { signal: getCall().signal }
+            { signal: call.signal }
           );
-          assertActive();
+          assertActive(call);
           if (axRes?.ok) {
             return { ok: true, method: 'ax-action', ref: entry.ref, label: entry.label };
+          }
+          if (axRes?.stale === true) {
+            const err = new Error(
+              `Stale element ${entry.ref}: ${axRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
+            );
+            err.code = 'STALE_REF';
+            throw err;
+          }
+          if (axRes?.unsupported !== true && axRes?.fallbackRecommended !== true) {
+            throw new Error(
+              `AXPress failed for ${entry.ref}: ${axRes?.error || 'unknown error'}. Take a fresh computer.snapshot() before retrying.`
+            );
           }
         }
 
@@ -483,19 +785,22 @@ export const createComputerReplManager = ({
           throw new Error(`Element ${entry.ref} has no screen frame for fallback click.`);
         }
         const label = entry.label ? `${entry.role} "${entry.label}"` : entry.ref;
-        recordAction('screen', `${count === 2 ? 'Double-click' : button === 'right' ? 'Right-click' : 'Click'} ${label}`);
+        recordAction(call, 'screen', `${count === 2 ? 'Double-click' : button === 'right' ? 'Right-click' : 'Click'} ${label}`);
         await driver.input(
-          {
-            op: 'click',
-            x: entry.logicalCenter.x,
-            y: entry.logicalCenter.y,
-            button,
-            count,
-            ...(modifiers.length ? { modifiers } : {}),
-          },
-          { signal: getCall().signal }
+          withAllowedApps(
+            {
+              op: 'click',
+              x: entry.logicalCenter.x,
+              y: entry.logicalCenter.y,
+              button,
+              count,
+              ...(modifiers.length ? { modifiers } : {}),
+            },
+            settings
+          ),
+          { signal: call.signal }
         );
-        assertActive();
+        assertActive(call);
         return {
           ok: true,
           method: 'cgevent',
@@ -507,525 +812,959 @@ export const createComputerReplManager = ({
         };
       }
 
-      await assertScope(null, settings);
+      await verifyLivePointScope({ x: resolved.x, y: resolved.y }, settings, call);
       recordAction(
+        call,
         'screen',
         `${count === 2 ? 'Double-click' : button === 'right' ? 'Right-click' : 'Click'} (${Math.round(resolved.x)}, ${Math.round(resolved.y)})`
       );
       await driver.input(
-        {
-          op: 'click',
-          x: resolved.x,
-          y: resolved.y,
-          button,
-          count,
-          ...(modifiers.length ? { modifiers } : {}),
-        },
-        { signal: getCall().signal }
+        withAllowedApps(
+          {
+            op: 'click',
+            x: resolved.x,
+            y: resolved.y,
+            button,
+            count,
+            ...(modifiers.length ? { modifiers } : {}),
+          },
+          settings
+        ),
+        { signal: call.signal }
       );
-      assertActive();
+      assertActive(call);
       return { ok: true, method: 'cgevent', x: resolved.x, y: resolved.y, button, count };
     };
 
-    const computerSdk = Object.freeze({
-      async displays() {
-        assertActive();
-        const res = await driver.displays({ signal: getCall().signal });
-        assertActive();
-        return Array.isArray(res?.displays) ? res.displays.map((d) => ({ ...d })) : [];
-      },
+    const doSnapshot = async (call, opts = {}) => {
+      assertActive(call);
+      const wantAx = opts?.ax !== false;
+      const wantScreenshot = opts?.screenshot === true;
+      const hasWindowId = opts?.windowId !== undefined && opts?.windowId !== null;
+      const hasDisplayId = opts?.displayId !== undefined && opts?.displayId !== null;
+      const hasApp = typeof opts?.app === 'string' && opts.app.trim().length > 0;
 
-      async windows(opts = {}) {
-        assertActive();
-        const res = await driver.windows({
-          limit: opts?.limit,
-          app: opts?.app,
-          signal: getCall().signal,
+      if (hasWindowId && hasDisplayId) {
+        throw new Error('Specify either `windowId` or `displayId` for snapshot, not both.');
+      }
+
+      if (hasDisplayId) {
+        const displaysRes = await driver.displays({ signal: call.signal });
+        assertActive(call);
+        const displays = Array.isArray(displaysRes?.displays) ? displaysRes.displays : [];
+        if (!displays.some((d) => d.id === opts.displayId)) {
+          throw new Error(`Display #${opts.displayId} not found.`);
+        }
+      }
+
+      let targetWindow = null;
+      if (hasWindowId || hasApp) {
+        const { activePid, windows } = await fetchLiveWindows(call, {
+          app: hasApp ? opts.app : undefined,
         });
-        assertActive();
-        return normalizeWindowList(res);
-      },
-
-      async app(opts = {}) {
-        const settings = assertMutating();
-        if (!opts || typeof opts !== 'object' || !opts.action) {
-          throw new Error('computer.app requires { action: "launch" | "focus" | "hide" | "focus-window", ... }.');
+        targetWindow = pickTargetWindow(windows, activePid, {
+          windowId: hasWindowId ? opts.windowId : undefined,
+          app: hasApp ? opts.app : undefined,
+        });
+        if (!targetWindow) {
+          if (hasWindowId) {
+            throw new Error(`Window #${opts.windowId} not found.`);
+          }
+          throw new Error(`No visible window found for app "${opts.app.trim()}".`);
         }
-        let targetApp = { name: opts.name, bundleId: opts.bundleId };
-        if (!targetApp.name && !targetApp.bundleId && (opts.windowId || opts.pid)) {
-          const listing = await driver.windows({ signal: getCall().signal });
-          const wins = normalizeWindowList(listing);
-          const match = wins.find((w) => (opts.windowId ? w.windowId === opts.windowId : w.pid === opts.pid));
-          if (match) targetApp = { app: match.app, bundleId: match.bundleId };
-        }
-        await assertScope(targetApp, settings);
-        recordAction('screen', `${opts.action} ${opts.name || opts.bundleId || `window #${opts.windowId ?? opts.pid ?? ''}`}`);
-        const res = await driver.app(opts, { signal: getCall().signal });
-        assertActive();
-        return { ok: true, pid: res.pid ?? null, app: res.app ?? null, bundleId: res.bundleId ?? null };
-      },
-
-      async snapshot(opts = {}) {
-        assertActive();
-        const call = getCall();
-        const wantAx = opts?.ax !== false;
-        const wantScreenshot = opts?.screenshot === true;
-
-        let targetWindow = null;
-        if (wantAx || opts?.windowId !== undefined || opts?.app !== undefined || !opts?.displayId) {
-          const listing = await driver.windows({
-            app: opts?.app,
-            signal: call.signal,
-          });
-          assertActive();
-          const wins = normalizeWindowList(listing);
-          targetWindow = pickTargetWindow(wins, listing.activePid, {
-            windowId: opts?.windowId,
-            app: opts?.app,
-          });
+        session.lastWindow = targetWindow;
+      } else if (hasDisplayId) {
+        if (wantAx) {
+          const { activePid, windows } = await fetchLiveWindows(call);
+          targetWindow = pickTargetWindow(windows, activePid, { displayId: opts.displayId });
           if (targetWindow) session.lastWindow = targetWindow;
         }
+      } else {
+        const { activePid, windows } = await fetchLiveWindows(call);
+        targetWindow = pickTargetWindow(windows, activePid);
+        if (targetWindow) session.lastWindow = targetWindow;
+      }
 
-        let shot = null;
-        if (wantScreenshot) {
-          shot = await doCapture({
-            windowId: opts?.windowId ?? targetWindow?.windowId,
-            displayId: opts?.displayId,
-            maxEdge: opts?.maxEdge,
-            format: opts?.format,
-            quality: opts?.quality,
-          });
-        }
+      let shot = null;
+      if (wantScreenshot) {
+        const captureTarget = hasDisplayId
+          ? { displayId: opts.displayId }
+          : targetWindow
+            ? { windowId: targetWindow.windowId }
+            : {};
+        shot = await doCapture(call, {
+          ...captureTarget,
+          region: opts?.region,
+          regionSpace: opts?.regionSpace,
+          maxEdge: opts?.maxEdge,
+          format: opts?.format,
+          quality: opts?.quality,
+        });
+      }
 
-        if (!wantAx || !targetWindow) {
-          const text = targetWindow
-            ? `Window #${targetWindow.windowId} · ${targetWindow.app}${targetWindow.title ? ` · ${JSON.stringify(targetWindow.title)}` : ''}`
-            : shot
-              ? `Display capture ${shot.width}×${shot.height}`
+      const notes = [];
+      if (shot?.suppressed && shot.warning) {
+        notes.push(shot.warning);
+      }
+
+      if (!wantAx || !targetWindow) {
+        const baseText = targetWindow
+          ? `Window #${targetWindow.windowId} · ${targetWindow.app}${targetWindow.title ? ` · ${JSON.stringify(targetWindow.title)}` : ''}`
+          : shot && !shot.suppressed
+            ? `Display capture ${shot.width}×${shot.height}`
+            : shot?.suppressed
+              ? shot.warning
               : 'No matching window found.';
-          return {
-            text,
-            refs: [],
-            window: targetWindow ? { ...targetWindow } : null,
-            image: shot
+        const text = notes.length > 0 && baseText !== shot?.warning ? `${baseText}\n${notes.join('\n')}` : baseText;
+        return {
+          text,
+          refs: [],
+          window: targetWindow ? { ...targetWindow } : null,
+          image:
+            shot && !shot.suppressed
               ? { width: shot.width, height: shot.height, logicalBounds: shot.logicalBounds, mimeType: shot.mimeType }
               : null,
+          ...(shot?.suppressed ? { screenshotSuppressed: true, warning: shot.warning } : {}),
+        };
+      }
+
+      const axRes = await driver.ax({
+        pid: targetWindow.pid,
+        windowId: targetWindow.windowId,
+        windowBounds: targetWindow.bounds,
+        title: targetWindow.title || undefined,
+        maxNodes: opts?.maxNodes,
+        maxDepth: opts?.maxDepth,
+        deadlineMs: opts?.deadlineMs,
+        interactiveOnly: opts?.interactiveOnly === true,
+        signal: call.signal,
+      });
+      assertActive(call);
+
+      // Scrub secrets BEFORE buildAxSnapshot truncates values to VALUE_MAX / maxChars.
+      const scrubbedNodes = redactSecrets(axRes.nodes, { alsoValues: call.usedSecrets });
+      const scrubbedTitle = redactSecrets(axRes.title || targetWindow.title, { alsoValues: call.usedSecrets });
+
+      const snap = buildAxSnapshot({
+        app: axRes.app || targetWindow.app,
+        bundleId: targetWindow.bundleId,
+        pid: axRes.pid ?? targetWindow.pid,
+        windowId: targetWindow.windowId,
+        title: scrubbedTitle,
+        windowBounds: axRes.windowBounds ?? targetWindow.bounds,
+        nodes: scrubbedNodes,
+        truncated: axRes.truncated === true,
+        captureMeta:
+          (shot && !shot.suppressed ? shot.captureMeta : null) ??
+          (session.captureMeta?.windowId === targetWindow.windowId ? session.captureMeta : null),
+        interactiveOnly: opts?.interactiveOnly === true,
+        maxChars: opts?.maxChars,
+        refStore: session.refStore,
+        notes,
+      });
+
+      return {
+        text: snap.text,
+        refs: snap.refs.map(summarizeRef),
+        window: { ...snap.window },
+        truncated: snap.truncated,
+        image:
+          shot && !shot.suppressed
+            ? { width: shot.width, height: shot.height, logicalBounds: shot.logicalBounds, mimeType: shot.mimeType }
+            : null,
+        ...(shot?.suppressed ? { screenshotSuppressed: true, warning: shot.warning } : {}),
+      };
+    };
+
+    const dispatchRpc = async (call, method, args) => {
+      assertActive(call);
+      switch (method) {
+        case 'displays': {
+          const res = await driver.displays({ signal: call.signal });
+          assertActive(call);
+          return Array.isArray(res?.displays) ? res.displays.map((d) => ({ ...d })) : [];
+        }
+
+        case 'windows': {
+          const opts = args[0] ?? {};
+          const { windows } = await fetchLiveWindows(call, {
+            limit: opts?.limit,
+            app: opts?.app,
+          });
+          return windows;
+        }
+
+        case 'app': {
+          const opts = args[0] ?? {};
+          const settings = assertMutating(call);
+          if (!opts || typeof opts !== 'object' || !opts.action) {
+            throw new Error('computer.app requires { action: "launch" | "focus" | "hide" | "focus-window", ... }.');
+          }
+          if (settings.scopeMode === 'allowed-apps') {
+            const hasWindowId = opts.windowId !== undefined && opts.windowId !== null;
+            const hasPid = opts.pid !== undefined && opts.pid !== null;
+            const hasName = typeof opts.name === 'string' && opts.name.trim().length > 0;
+            const hasBundleId = typeof opts.bundleId === 'string' && opts.bundleId.trim().length > 0;
+
+            if (!hasWindowId && !hasPid && !hasName && !hasBundleId) {
+              throwScopeDenied(
+                'computer.app requires an explicit name, bundleId, pid, or windowId in Allowed apps mode.'
+              );
+            }
+            if (hasName) assertAllowedDescriptor({ name: opts.name }, settings);
+            if (hasBundleId) assertAllowedDescriptor({ bundleId: opts.bundleId }, settings);
+
+            if (hasWindowId || hasPid || (hasName && hasBundleId)) {
+              const { windows } = await fetchLiveWindows(call);
+              if (hasWindowId || hasPid) {
+                const match = windows.find((w) => (hasWindowId ? w.windowId === opts.windowId : w.pid === opts.pid));
+                if (!match) {
+                  throwScopeDenied(
+                    `Cannot verify target ${hasWindowId ? `window #${opts.windowId}` : `pid ${opts.pid}`} in Allowed apps mode (not found).`
+                  );
+                }
+                assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
+                if (hasName && normalizeAppToken(match.app) !== normalizeAppToken(opts.name)) {
+                  throwScopeDenied(
+                    `Ambiguous computer.app target: name "${opts.name}" does not match ${hasWindowId ? `window #${opts.windowId}` : `pid ${opts.pid}`} (${match.app}).`
+                  );
+                }
+                if (hasBundleId && match.bundleId && match.bundleId.toLowerCase() !== opts.bundleId.trim().toLowerCase()) {
+                  throwScopeDenied(
+                    `Ambiguous computer.app target: bundleId "${opts.bundleId}" does not match ${hasWindowId ? `window #${opts.windowId}` : `pid ${opts.pid}`} (${match.bundleId}).`
+                  );
+                }
+              } else if (hasName && hasBundleId) {
+                const byName = windows.find((w) => normalizeAppToken(w.app) === normalizeAppToken(opts.name));
+                const byBundle = windows.find(
+                  (w) => w.bundleId && w.bundleId.toLowerCase() === opts.bundleId.trim().toLowerCase()
+                );
+                if (byName && byBundle && !sameAppIdentity(byName, byBundle)) {
+                  throwScopeDenied(
+                    `Ambiguous computer.app target: name "${opts.name}" and bundleId "${opts.bundleId}" refer to different apps.`
+                  );
+                }
+              }
+            }
+          }
+          recordAction(
+            call,
+            'screen',
+            `${opts.action} ${opts.name || opts.bundleId || `window #${opts.windowId ?? opts.pid ?? ''}`}`
+          );
+          const res = await driver.app(opts, { signal: call.signal });
+          assertActive(call);
+          return { ok: true, pid: res.pid ?? null, app: res.app ?? null, bundleId: res.bundleId ?? null };
+        }
+
+        case 'snapshot': {
+          return doSnapshot(call, args[0] ?? {});
+        }
+
+        case 'screenshot': {
+          const opts = args[0] ?? {};
+          const hasWindowId = opts?.windowId !== undefined && opts?.windowId !== null;
+          const hasDisplayId = opts?.displayId !== undefined && opts?.displayId !== null;
+          const hasApp = typeof opts?.app === 'string' && opts.app.trim().length > 0;
+          if (hasWindowId && hasDisplayId) {
+            throw new Error('Specify either `windowId` or `displayId` for screenshot, not both.');
+          }
+          let captureOpts = { ...opts };
+          if (hasDisplayId) {
+            const displaysRes = await driver.displays({ signal: call.signal });
+            assertActive(call);
+            const displays = Array.isArray(displaysRes?.displays) ? displaysRes.displays : [];
+            if (!displays.some((d) => d.id === opts.displayId)) {
+              throw new Error(`Display #${opts.displayId} not found.`);
+            }
+            delete captureOpts.windowId;
+            delete captureOpts.app;
+          } else if (hasWindowId || hasApp) {
+            const { activePid, windows } = await fetchLiveWindows(call, {
+              app: hasApp ? opts.app : undefined,
+            });
+            const win = pickTargetWindow(windows, activePid, {
+              windowId: hasWindowId ? opts.windowId : undefined,
+              app: hasApp ? opts.app : undefined,
+            });
+            if (!win) {
+              throw new Error(
+                hasWindowId ? `Window #${opts.windowId} not found.` : `No visible window found for app "${opts.app.trim()}".`
+              );
+            }
+            captureOpts = { ...opts, windowId: win.windowId };
+            delete captureOpts.displayId;
+            delete captureOpts.app;
+          }
+          const shot = await doCapture(call, captureOpts);
+          if (shot.suppressed) {
+            return {
+              suppressed: true,
+              warning: shot.warning,
+              width: 0,
+              height: 0,
+              logicalBounds: null,
+              scale: 1,
+              mimeType: null,
+            };
+          }
+          return {
+            width: shot.width,
+            height: shot.height,
+            logicalBounds: shot.logicalBounds,
+            scale: shot.scale,
+            mimeType: shot.mimeType,
           };
         }
 
-        const axRes = await driver.ax({
-          pid: targetWindow.pid,
-          windowId: targetWindow.windowId,
-          windowBounds: targetWindow.bounds,
-          title: targetWindow.title || undefined,
-          maxNodes: opts?.maxNodes,
-          maxDepth: opts?.maxDepth,
-          deadlineMs: opts?.deadlineMs,
-          interactiveOnly: opts?.interactiveOnly === true,
-          signal: call.signal,
-        });
-        assertActive();
+        case 'click':
+          return doClick(call, args[0], args[1] ?? {});
 
-        const snap = buildAxSnapshot({
-          app: axRes.app || targetWindow.app,
-          bundleId: targetWindow.bundleId,
-          pid: axRes.pid ?? targetWindow.pid,
-          windowId: targetWindow.windowId,
-          title: axRes.title || targetWindow.title,
-          windowBounds: axRes.windowBounds ?? targetWindow.bounds,
-          nodes: axRes.nodes,
-          truncated: axRes.truncated === true,
-          captureMeta: shot?.captureMeta ?? (session.captureMeta?.windowId === targetWindow.windowId ? session.captureMeta : null),
-          interactiveOnly: opts?.interactiveOnly === true,
-          maxChars: opts?.maxChars,
-          refStore: session.refStore,
-        });
+        case 'doubleClick':
+          return doClick(call, args[0], { ...(args[1] ?? {}), count: 2, physical: true });
 
-        return {
-          text: snap.text,
-          refs: snap.refs.map(summarizeRef),
-          window: { ...snap.window },
-          truncated: snap.truncated,
-          image: shot
-            ? { width: shot.width, height: shot.height, logicalBounds: shot.logicalBounds, mimeType: shot.mimeType }
-            : null,
-        };
-      },
+        case 'rightClick':
+          return doClick(call, args[0], { ...(args[1] ?? {}), button: 'right', physical: true });
 
-      async screenshot(opts = {}) {
-        const shot = await doCapture(opts);
-        return {
-          width: shot.width,
-          height: shot.height,
-          logicalBounds: shot.logicalBounds,
-          scale: shot.scale,
-          mimeType: shot.mimeType,
-        };
-      },
+        case 'drag': {
+          const from = args[0];
+          const to = args[1];
+          const opts = args[2] ?? {};
+          const settings = assertMutating(call);
+          const start = resolveTarget(from);
+          const end = resolveTarget(to);
+          const startPt = start.kind === 'ref' ? start.entry.logicalCenter : { x: start.x, y: start.y };
+          const endPt = end.kind === 'ref' ? end.entry.logicalCenter : { x: end.x, y: end.y };
+          if (!startPt || !endPt) throw new Error('drag requires valid start and end coordinates or framed refs.');
 
-      find(query) {
-        assertActive();
-        const latest = session.refStore.getLatestSnapshot();
-        if (!latest) return [];
-        return findNodes(latest, query).map(summarizeRef);
-      },
+          if (settings.scopeMode === 'allowed-apps') {
+            const startWin =
+              start.kind === 'ref'
+                ? await verifyLiveRefScope(start.entry, settings, call)
+                : await verifyLivePointScope(startPt, settings, call);
+            const endWin =
+              end.kind === 'ref'
+                ? await verifyLiveRefScope(end.entry, settings, call)
+                : await verifyLivePointScope(endPt, settings, call);
+            if (!sameAppIdentity(startWin, endWin)) {
+              throwScopeDenied(
+                `Cross-app drags are not allowed in Allowed apps mode (${startWin?.app || 'unknown'} → ${endWin?.app || 'unknown'}).`
+              );
+            }
+          }
 
-      click: (target, opts) => doClick(target, opts),
-      doubleClick: (target, opts = {}) => doClick(target, { ...opts, count: 2, physical: true }),
-      rightClick: (target, opts = {}) => doClick(target, { ...opts, button: 'right', physical: true }),
-
-      async drag(from, to, opts = {}) {
-        const settings = assertMutating();
-        const start = resolveTarget(from);
-        const end = resolveTarget(to);
-        const startPt = start.kind === 'ref' ? start.entry.logicalCenter : { x: start.x, y: start.y };
-        const endPt = end.kind === 'ref' ? end.entry.logicalCenter : { x: end.x, y: end.y };
-        if (!startPt || !endPt) throw new Error('drag requires valid start and end coordinates or framed refs.');
-        const scopeTarget = start.kind === 'ref' ? { app: start.entry.app, bundleId: start.entry.bundleId } : null;
-        await assertScope(scopeTarget, settings);
-        recordAction('screen', `Drag (${Math.round(startPt.x)},${Math.round(startPt.y)}) → (${Math.round(endPt.x)},${Math.round(endPt.y)})`);
-        await driver.input(
-          {
-            op: 'drag',
-            fromX: startPt.x,
-            fromY: startPt.y,
-            toX: endPt.x,
-            toY: endPt.y,
-            durationMs: Number.isFinite(opts.durationMs) ? opts.durationMs : 300,
-            button: opts.button === 'right' ? 'right' : 'left',
-          },
-          { signal: getCall().signal }
-        );
-        assertActive();
-        return { ok: true, from: startPt, to: endPt };
-      },
-
-      async scroll(targetOrCoords, opts = {}) {
-        const settings = assertMutating();
-        // Allow calling scroll({ direction, amount }) with 1 argument too.
-        let target = targetOrCoords;
-        let options = opts;
-        if (
-          targetOrCoords &&
-          typeof targetOrCoords === 'object' &&
-          !targetOrCoords.ref &&
-          !isFiniteNumber(targetOrCoords.x) &&
-          (targetOrCoords.direction !== undefined ||
-            isFiniteNumber(targetOrCoords.dx) ||
-            isFiniteNumber(targetOrCoords.dy))
-        ) {
-          options = targetOrCoords;
-          target = null;
-        }
-        const resolved = resolveTarget(target, { allowNull: true });
-        let point;
-        let scopeTarget = null;
-        if (resolved?.kind === 'ref') {
-          point = resolved.entry.logicalCenter;
-          scopeTarget = { app: resolved.entry.app, bundleId: resolved.entry.bundleId };
-        } else if (resolved?.kind === 'point') {
-          point = { x: resolved.x, y: resolved.y };
-        } else {
-          point = rectCenter(session.lastWindow?.bounds ?? session.captureMeta?.logicalBounds);
-        }
-        if (!point) throw new Error('scroll requires a target ref, { x, y } coordinates, or an active snapshot window.');
-        await assertScope(scopeTarget, settings);
-
-        let dx = isFiniteNumber(options?.dx) ? options.dx : 0;
-        let dy = isFiniteNumber(options?.dy) ? options.dy : 0;
-        if (dx === 0 && dy === 0) {
-          const amount = isFiniteNumber(options?.amount) ? Math.abs(options.amount) : DEFAULT_SCROLL_AMOUNT;
-          const dir = String(options?.direction ?? 'down').toLowerCase();
-          if (dir === 'up') dy = -amount;
-          else if (dir === 'down') dy = amount;
-          else if (dir === 'left') dx = -amount;
-          else if (dir === 'right') dx = amount;
-          else dy = amount;
-        }
-
-        recordAction('screen', `Scroll (${dx}, ${dy})`);
-        await driver.input({ op: 'scroll', x: point.x, y: point.y, dx, dy }, { signal: getCall().signal });
-        assertActive();
-        return { ok: true, x: point.x, y: point.y, dx, dy };
-      },
-
-      async type(textOrSecretRef, opts = {}) {
-        const settings = assertMutating();
-        const { text: resolvedText, usedSecret } = resolveSecretInput(textOrSecretRef);
-        const call = getCall();
-        let entry = null;
-        if (opts?.ref) {
-          entry = session.refStore.resolve(opts.ref);
-          await assertScope({ app: entry.app, bundleId: entry.bundleId }, settings);
-        } else {
-          await assertScope(null, settings);
-        }
-
-        const canAxSetValue =
-          entry &&
-          entry.editable &&
-          opts?.paste !== true &&
-          opts?.physical !== true &&
-          Array.isArray(entry.path) &&
-          entry.path.length > 0;
-
-        if (canAxSetValue) {
-          const nextValue = opts?.clear === false && entry.value ? `${entry.value}${resolvedText}` : resolvedText;
-          recordAction('background', `Set value on ${entry.role} "${entry.label || entry.ref}"`);
-          const axRes = await driver.axSetValue(
-            {
-              pid: entry.pid,
-              windowBounds: entry.windowBounds,
-              title: entry.title || undefined,
-              path: entry.path,
-              expectedRole: entry.rawRole,
-              value: nextValue,
-            },
+          recordAction(
+            call,
+            'screen',
+            `Drag (${Math.round(startPt.x)},${Math.round(startPt.y)}) → (${Math.round(endPt.x)},${Math.round(endPt.y)})`
+          );
+          await driver.input(
+            withAllowedApps(
+              {
+                op: 'drag',
+                fromX: startPt.x,
+                fromY: startPt.y,
+                toX: endPt.x,
+                toY: endPt.y,
+                durationMs: Number.isFinite(opts.durationMs) ? opts.durationMs : 300,
+                button: opts.button === 'right' ? 'right' : 'left',
+              },
+              settings
+            ),
             { signal: call.signal }
           );
-          assertActive();
-          if (axRes?.ok) {
-            if (opts?.submit === true) {
-              const confirmed = await driver.axAction(
+          assertActive(call);
+          return { ok: true, from: startPt, to: endPt };
+        }
+
+        case 'scroll': {
+          const targetOrCoords = args[0];
+          const opts = args[1] ?? {};
+          const settings = assertMutating(call);
+          let target = targetOrCoords;
+          let options = opts;
+          if (
+            targetOrCoords &&
+            typeof targetOrCoords === 'object' &&
+            !targetOrCoords.ref &&
+            !isFiniteNumber(targetOrCoords.x) &&
+            (targetOrCoords.direction !== undefined ||
+              isFiniteNumber(targetOrCoords.dx) ||
+              isFiniteNumber(targetOrCoords.dy))
+          ) {
+            options = targetOrCoords;
+            target = null;
+          }
+          const resolved = resolveTarget(target, { allowNull: true });
+          let point;
+          if (resolved?.kind === 'ref') {
+            point = resolved.entry.logicalCenter;
+            await verifyLiveRefScope(resolved.entry, settings, call);
+          } else if (resolved?.kind === 'point') {
+            point = { x: resolved.x, y: resolved.y };
+            await verifyLivePointScope(point, settings, call);
+          } else {
+            point = rectCenter(session.lastWindow?.bounds ?? session.captureMeta?.logicalBounds);
+            if (point) {
+              await verifyLivePointScope(point, settings, call);
+            }
+          }
+          if (!point) throw new Error('scroll requires a target ref, { x, y } coordinates, or an active snapshot window.');
+
+          let dx = isFiniteNumber(options?.dx) ? options.dx : 0;
+          let dy = isFiniteNumber(options?.dy) ? options.dy : 0;
+          if (dx === 0 && dy === 0) {
+            const amount = isFiniteNumber(options?.amount) ? Math.abs(options.amount) : DEFAULT_SCROLL_AMOUNT;
+            const dir = String(options?.direction ?? 'down').toLowerCase();
+            if (dir === 'up') dy = -amount;
+            else if (dir === 'down') dy = amount;
+            else if (dir === 'left') dx = -amount;
+            else if (dir === 'right') dx = amount;
+            else dy = amount;
+          }
+
+          recordAction(call, 'screen', `Scroll (${dx}, ${dy})`);
+          await driver.input(
+            withAllowedApps({ op: 'scroll', x: point.x, y: point.y, dx, dy }, settings),
+            { signal: call.signal }
+          );
+          assertActive(call);
+          return { ok: true, x: point.x, y: point.y, dx, dy };
+        }
+
+        case 'type': {
+          const textOrSecretRef = args[0];
+          const opts = args[1] ?? {};
+          const settings = assertMutating(call);
+          const { text: resolvedText, usedSecret } = resolveSecretInput(call, textOrSecretRef);
+          let entry = null;
+          if (opts?.ref) {
+            entry = session.refStore.resolve(opts.ref);
+            await verifyLiveRefScope(entry, settings, call);
+          } else {
+            await verifyLiveActiveAppScope(settings, call);
+          }
+
+          const isPasswordField = Boolean(
+            entry &&
+              (entry.isPassword === true ||
+                entry.role === 'password-field' ||
+                stripAxPrefix(entry.rawRole) === 'SecureTextField' ||
+                (entry.subrole && stripAxPrefix(entry.subrole) === 'SecureTextField'))
+          );
+
+          const noteSensitiveIfNeeded = () => {
+            if (!usedSecret || isPasswordField) return false;
+            markWindowSensitive({
+              windowId: entry?.windowId ?? session.lastWindow?.windowId ?? null,
+              app: entry?.app ?? session.lastWindow?.app ?? '',
+            });
+            return true;
+          };
+
+          const canAxSetValue =
+            entry &&
+            entry.editable &&
+            opts?.paste !== true &&
+            opts?.physical !== true &&
+            Array.isArray(entry.path) &&
+            entry.path.length > 0;
+
+          if (canAxSetValue) {
+            let nextValue = resolvedText;
+            let skipAxSetValue = false;
+
+            if (opts?.clear === false) {
+              // Never reconstruct replacement text from the 200-char truncated `entry.value`.
+              if (typeof driver.axGetValue === 'function') {
+                const valRes = await driver.axGetValue(
+                  {
+                    pid: entry.pid,
+                    windowId: entry.windowId,
+                    windowBounds: entry.windowBounds,
+                    title: entry.title || undefined,
+                    path: entry.path,
+                    expectedRole: entry.rawRole,
+                    expectedTitle: entry.titleText || entry.label || undefined,
+                  },
+                  { signal: call.signal }
+                );
+                assertActive(call);
+                if (valRes?.stale === true) {
+                  const err = new Error(
+                    `Stale element ${entry.ref}: ${valRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
+                  );
+                  err.code = 'STALE_REF';
+                  throw err;
+                }
+                if (valRes?.ok === true && typeof valRes.value === 'string') {
+                  nextValue = `${valRes.value}${resolvedText}`;
+                } else {
+                  skipAxSetValue = true;
+                }
+              } else {
+                skipAxSetValue = true;
+              }
+            }
+
+            if (!skipAxSetValue) {
+              recordAction(call, 'background', `Set value on ${entry.role} "${entry.label || entry.ref}"`);
+              const axRes = await driver.axSetValue(
                 {
                   pid: entry.pid,
+                  windowId: entry.windowId,
                   windowBounds: entry.windowBounds,
                   title: entry.title || undefined,
                   path: entry.path,
                   expectedRole: entry.rawRole,
-                  action: 'AXConfirm',
+                  expectedTitle: entry.titleText || entry.label || undefined,
+                  value: nextValue,
                 },
                 { signal: call.signal }
               );
-              assertActive();
-              if (!confirmed?.ok) {
-                if (entry.logicalCenter) {
-                  await driver.input({ op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 }, { signal: call.signal });
+              assertActive(call);
+              if (axRes?.ok) {
+                const markedSensitive = noteSensitiveIfNeeded();
+                if (opts?.submit === true) {
+                  const confirmed = await driver.axAction(
+                    {
+                      pid: entry.pid,
+                      windowId: entry.windowId,
+                      windowBounds: entry.windowBounds,
+                      title: entry.title || undefined,
+                      path: entry.path,
+                      expectedRole: entry.rawRole,
+                      expectedTitle: entry.titleText || entry.label || undefined,
+                      action: 'AXConfirm',
+                    },
+                    { signal: call.signal }
+                  );
+                  assertActive(call);
+                  if (confirmed?.stale === true) {
+                    const err = new Error(
+                      `Stale element ${entry.ref} on submit: ${confirmed.error || 'element changed'}. Take a fresh computer.snapshot().`
+                    );
+                    err.code = 'STALE_REF';
+                    throw err;
+                  }
+                  if (!confirmed?.ok) {
+                    if (entry.logicalCenter) {
+                      await driver.input(
+                        withAllowedApps(
+                          { op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 },
+                          settings
+                        ),
+                        { signal: call.signal }
+                      );
+                    }
+                    await driver.input(
+                      withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings),
+                      { signal: call.signal }
+                    );
+                  }
                 }
-                await driver.input({ op: 'press', key: 'Enter', modifiers: [] }, { signal: call.signal });
+                return {
+                  ok: true,
+                  method: 'ax-set-value',
+                  ref: entry.ref,
+                  length: resolvedText.length,
+                  secret: usedSecret,
+                  ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
+                };
+              }
+              if (axRes?.stale === true) {
+                const err = new Error(
+                  `Stale element ${entry.ref}: ${axRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
+                );
+                err.code = 'STALE_REF';
+                throw err;
+              }
+              if (axRes?.unsupported !== true && axRes?.fallbackRecommended !== true) {
+                throw new Error(
+                  `AXSetValue failed for ${entry.ref}: ${axRes?.error || 'unknown error'}. Take a fresh computer.snapshot() before retrying.`
+                );
               }
             }
-            return {
-              ok: true,
-              method: 'ax-set-value',
-              ref: entry.ref,
-              length: resolvedText.length,
-              secret: usedSecret,
-            };
           }
+
+          recordAction(call, 'screen', usedSecret ? 'Type [secret]' : `Type ${resolvedText.length} chars`);
+          if (entry?.logicalCenter) {
+            await driver.input(
+              withAllowedApps(
+                { op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 },
+                settings
+              ),
+              { signal: call.signal }
+            );
+            assertActive(call);
+          }
+          if (opts?.clear === true) {
+            await driver.input(withAllowedApps({ op: 'press', key: 'a', modifiers: ['cmd'] }, settings), {
+              signal: call.signal,
+            });
+            await driver.input(withAllowedApps({ op: 'press', key: 'Backspace', modifiers: [] }, settings), {
+              signal: call.signal,
+            });
+            assertActive(call);
+          }
+
+          let usedMethod = 'cgevent';
+          let pasteFallbackReason = null;
+          if (opts?.paste === true) {
+            let previousClipboard = null;
+            let hasNonText = false;
+            try {
+              const prev = await driver.clipboardGet({ signal: call.signal });
+              if (prev?.hasNonText === true) {
+                hasNonText = true;
+              } else if (prev?.ok && typeof prev.text === 'string') {
+                previousClipboard = prev.text;
+              }
+            } catch {
+              // ignore clipboard read failures
+            }
+
+            if (hasNonText) {
+              // Preserve user's non-text clipboard items (images, files, rich data) by typing directly.
+              pasteFallbackReason = 'clipboard-has-non-text';
+              await driver.input(
+                withAllowedApps(
+                  {
+                    op: 'type',
+                    text: resolvedText,
+                    ...(Number.isFinite(opts?.delayMs) ? { delayMs: opts.delayMs } : {}),
+                  },
+                  settings
+                ),
+                { signal: call.signal }
+              );
+              assertActive(call);
+            } else {
+              usedMethod = 'paste';
+              let expectedChangeCount;
+              try {
+                const setRes = await driver.clipboardSet(resolvedText, { signal: call.signal });
+                if (Number.isInteger(setRes?.changeCount)) {
+                  expectedChangeCount = setRes.changeCount;
+                }
+                await driver.input(withAllowedApps({ op: 'press', key: 'v', modifiers: ['cmd'] }, settings), {
+                  signal: call.signal,
+                });
+              } finally {
+                if (previousClipboard !== null) {
+                  await driver.clipboardSet(previousClipboard, { expectedChangeCount }).catch(() => {});
+                } else if (usedSecret) {
+                  await driver.clipboardSet('', { expectedChangeCount }).catch(() => {});
+                }
+              }
+              assertActive(call);
+            }
+          } else {
+            await driver.input(
+              withAllowedApps(
+                {
+                  op: 'type',
+                  text: resolvedText,
+                  ...(Number.isFinite(opts?.delayMs) ? { delayMs: opts.delayMs } : {}),
+                },
+                settings
+              ),
+              { signal: call.signal }
+            );
+            assertActive(call);
+          }
+
+          const markedSensitive = noteSensitiveIfNeeded();
+
+          if (opts?.submit === true) {
+            await driver.input(withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings), {
+              signal: call.signal,
+            });
+            assertActive(call);
+          }
+
+          return {
+            ok: true,
+            method: usedMethod,
+            ...(entry ? { ref: entry.ref } : {}),
+            length: resolvedText.length,
+            secret: usedSecret,
+            ...(pasteFallbackReason ? { pasteFallbackReason } : {}),
+            ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
+          };
         }
 
-        recordAction('screen', usedSecret ? 'Type [secret]' : `Type ${resolvedText.length} chars`);
-        if (entry?.logicalCenter) {
-          await driver.input(
-            { op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 },
-            { signal: call.signal }
-          );
-          assertActive();
-        }
-        if (opts?.clear === true) {
-          await driver.input({ op: 'press', key: 'a', modifiers: ['cmd'] }, { signal: call.signal });
-          await driver.input({ op: 'press', key: 'Backspace', modifiers: [] }, { signal: call.signal });
-          assertActive();
+        case 'press': {
+          const chord = args[0];
+          const settings = assertMutating(call);
+          const { key, modifiers } = parseKeyChord(chord);
+          await verifyLiveActiveAppScope(settings, call);
+          recordAction(call, 'screen', `Press ${chord}`);
+          await driver.input(withAllowedApps({ op: 'press', key, modifiers }, settings), { signal: call.signal });
+          assertActive(call);
+          return { ok: true, key, modifiers };
         }
 
-        if (opts?.paste === true) {
-          let previousClipboard = null;
-          try {
-            const prev = await driver.clipboardGet({ signal: call.signal });
-            if (prev?.ok && typeof prev.text === 'string') previousClipboard = prev.text;
-          } catch {
-            // ignore clipboard read failures
-          }
-          try {
-            await driver.clipboardSet(resolvedText, { signal: call.signal });
-            await driver.input({ op: 'press', key: 'v', modifiers: ['cmd'] }, { signal: call.signal });
-          } finally {
-            if (previousClipboard !== null) {
-              await driver.clipboardSet(previousClipboard).catch(() => {});
-            } else if (usedSecret) {
-              await driver.clipboardSet('').catch(() => {});
+        case 'waitFor': {
+          const matchOrFn = args[0];
+          const opts = args[1] ?? {};
+          const timeoutMs = Math.min(MAX_REPL_TIMEOUT_MS, Math.max(100, Number(opts?.timeoutMs) || DEFAULT_WAIT_TIMEOUT_MS));
+          const intervalMs = Math.min(5_000, Math.max(50, Number(opts?.intervalMs) || DEFAULT_WAIT_INTERVAL_MS));
+          const deadline = Date.now() + timeoutMs;
+
+          const isQueryObject =
+            matchOrFn && typeof matchOrFn === 'object' && !Array.isArray(matchOrFn) && !isRegExpLike(matchOrFn);
+          if (matchOrFn !== undefined && matchOrFn !== null && typeof matchOrFn !== 'string' && !isRegExpLike(matchOrFn)) {
+            if (!isQueryObject) {
+              throw new Error('waitFor matcher must be a function, string, RegExp, or filter object.');
+            }
+            const hasWindowKey = RECOGNIZED_WAIT_WINDOW_KEYS.some((k) => matchOrFn[k] !== undefined);
+            const hasAxKey = RECOGNIZED_WAIT_AX_KEYS.some((k) => matchOrFn[k] !== undefined);
+            if (!hasWindowKey && !hasAxKey) {
+              throw new Error(
+                `waitFor query object has no recognized filter fields. Supported fields: ${[...RECOGNIZED_WAIT_WINDOW_KEYS, ...RECOGNIZED_WAIT_AX_KEYS].join(', ')}.`
+              );
             }
           }
-          assertActive();
-        } else {
-          await driver.input(
-            {
-              op: 'type',
-              text: resolvedText,
-              ...(Number.isFinite(opts?.delayMs) ? { delayMs: opts.delayMs } : {}),
-            },
-            { signal: call.signal }
-          );
-          assertActive();
-        }
 
-        if (opts?.submit === true) {
-          await driver.input({ op: 'press', key: 'Enter', modifiers: [] }, { signal: call.signal });
-          assertActive();
-        }
-
-        return {
-          ok: true,
-          method: opts?.paste === true ? 'paste' : 'cgevent',
-          ...(entry ? { ref: entry.ref } : {}),
-          length: resolvedText.length,
-          secret: usedSecret,
-        };
-      },
-
-      async press(chord) {
-        const settings = assertMutating();
-        const { key, modifiers } = parseKeyChord(chord);
-        await assertScope(null, settings);
-        recordAction('screen', `Press ${chord}`);
-        await driver.input({ op: 'press', key, modifiers }, { signal: getCall().signal });
-        assertActive();
-        return { ok: true, key, modifiers };
-      },
-
-      async waitFor(matchOrFn, opts = {}) {
-        assertActive();
-        const call = getCall();
-        const timeoutMs = Math.min(MAX_REPL_TIMEOUT_MS, Math.max(100, Number(opts?.timeoutMs) || DEFAULT_WAIT_TIMEOUT_MS));
-        const intervalMs = Math.min(5_000, Math.max(50, Number(opts?.intervalMs) || DEFAULT_WAIT_INTERVAL_MS));
-        const deadline = Date.now() + timeoutMs;
-
-        while (true) {
-          assertActive();
-          if (typeof matchOrFn === 'function') {
-            const val = await matchOrFn();
-            assertActive();
-            if (val) return val;
-          } else if (
-            matchOrFn &&
-            typeof matchOrFn === 'object' &&
-            !(matchOrFn instanceof RegExp) &&
+          const isWindowWait =
+            isQueryObject &&
             (matchOrFn.windowTitle !== undefined ||
-              (matchOrFn.app !== undefined &&
-                matchOrFn.role === undefined &&
-                matchOrFn.title === undefined &&
-                matchOrFn.text === undefined &&
-                matchOrFn.value === undefined))
-          ) {
-            const wins = await computerSdk.windows({ app: matchOrFn.app ?? opts?.app });
-            const matched = wins.find((w) => {
-              const appOk = matchOrFn.app
-                ? w.app.toLowerCase().includes(String(matchOrFn.app).toLowerCase()) ||
-                  w.bundleId.toLowerCase().includes(String(matchOrFn.app).toLowerCase())
-                : true;
-              const titleOk =
-                matchOrFn.windowTitle instanceof RegExp
-                  ? matchOrFn.windowTitle.test(w.title)
-                  : matchOrFn.windowTitle
-                    ? w.title.toLowerCase().includes(String(matchOrFn.windowTitle).toLowerCase())
-                    : true;
-              return appOk && titleOk;
-            });
-            if (matched) return matched;
-          } else {
-            await computerSdk.snapshot({
-              windowId: opts?.windowId ?? session.lastWindow?.windowId,
-              app: opts?.app,
-              ax: true,
-              screenshot: false,
-            });
-            const latest = session.refStore.getLatestSnapshot();
-            const hits = findNodes(latest, matchOrFn);
-            if (hits.length > 0) return summarizeRef(hits[0]);
-          }
+              (matchOrFn.app !== undefined && !RECOGNIZED_WAIT_AX_KEYS.some((k) => matchOrFn[k] !== undefined)));
 
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) {
-            throw new Error(`waitFor timed out after ${timeoutMs}ms.`);
+          const appRegex = isWindowWait ? coerceRegExp(matchOrFn.app) : null;
+          const titleRegex = isWindowWait ? coerceRegExp(matchOrFn.windowTitle) : null;
+
+          while (true) {
+            assertActive(call);
+            if (isWindowWait) {
+              const { windows } = await fetchLiveWindows(call, {
+                app: typeof matchOrFn.app === 'string' ? matchOrFn.app : opts?.app,
+              });
+              const matched = windows.find((w) => {
+                let appOk = true;
+                if (matchOrFn.app !== undefined) {
+                  if (appRegex) {
+                    appRegex.lastIndex = 0;
+                    appOk = appRegex.test(w.app) || appRegex.test(w.bundleId);
+                  } else {
+                    const needle = String(matchOrFn.app).toLowerCase();
+                    appOk = w.app.toLowerCase().includes(needle) || w.bundleId.toLowerCase().includes(needle);
+                  }
+                }
+                let titleOk = true;
+                if (matchOrFn.windowTitle !== undefined) {
+                  if (titleRegex) {
+                    titleRegex.lastIndex = 0;
+                    titleOk = titleRegex.test(w.title);
+                  } else {
+                    titleOk = w.title.toLowerCase().includes(String(matchOrFn.windowTitle).toLowerCase());
+                  }
+                }
+                return appOk && titleOk;
+              });
+              if (matched) return matched;
+            } else {
+              await doSnapshot(call, {
+                windowId: opts?.windowId ?? session.lastWindow?.windowId,
+                app: opts?.app,
+                ax: true,
+                screenshot: false,
+              });
+              const latest = session.refStore.getLatestSnapshot();
+              const hits = findNodes(latest, matchOrFn);
+              if (hits.length > 0) return summarizeRef(hits[0]);
+            }
+
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              throw new Error(`waitFor timed out after ${timeoutMs}ms.`);
+            }
+            await abortableSleep(Math.min(intervalMs, remaining), call.signal);
           }
-          await abortableSleep(Math.min(intervalMs, remaining), call.signal);
         }
-      },
 
-      clipboard: Object.freeze({
-        async get() {
-          assertActive();
-          const res = await driver.clipboardGet({ signal: getCall().signal });
-          assertActive();
+        case 'clipboard.get': {
+          const res = await driver.clipboardGet({ signal: call.signal });
+          assertActive(call);
           return String(res?.text ?? '');
-        },
-        async set(text) {
-          const settings = assertMutating();
-          await assertScope(null, settings);
-          const { text: resolvedText, usedSecret } = resolveSecretInput(text);
-          recordAction('background', usedSecret ? 'Set clipboard ([secret])' : 'Set clipboard');
-          await driver.clipboardSet(resolvedText, { signal: getCall().signal });
-          assertActive();
-          return { ok: true, length: resolvedText.length, secret: usedSecret };
-        },
-      }),
+        }
 
-      async sleep(ms) {
-        assertActive();
-        await abortableSleep(ms, getCall().signal);
-        assertActive();
-      },
-    });
+        case 'clipboard.set': {
+          const text = args[0];
+          const settings = assertMutating(call);
+          if (hasSecretRef(String(text ?? ''))) {
+            const err = new Error(
+              'Secret refs (dsr_…) cannot be placed on the clipboard. Pass secret refs directly to computer.type() instead.'
+            );
+            err.code = 'SECRET_CLIPBOARD_FORBIDDEN';
+            throw err;
+          }
+          await verifyLiveActiveAppScope(settings, call);
+          recordAction(call, 'background', 'Set clipboard');
+          await driver.clipboardSet(String(text ?? ''), { signal: call.signal });
+          assertActive(call);
+          return { ok: true, length: String(text ?? '').length, secret: false };
+        }
 
-    const pushLog = (level, args) => {
-      const call = session.currentCall;
-      if (!call || call.logs.length >= MAX_LOGS_PER_CALL) return;
-      const raw = args.map(safeFormatArg).join(' ');
-      const message = raw.length > MAX_LOG_LINE_CHARS ? `${raw.slice(0, MAX_LOG_LINE_CHARS - 1)}…` : raw;
-      call.logs.push({ level, message });
+        case 'sleep': {
+          await abortableSleep(args[0], call.signal);
+          assertActive(call);
+          return undefined;
+        }
+
+        default:
+          throw new Error(`Unknown computer SDK method: "${method}".`);
+      }
     };
 
-    const sandboxConsole = Object.freeze({
-      log: (...args) => pushLog('log', args),
-      info: (...args) => pushLog('info', args),
-      warn: (...args) => pushLog('warn', args),
-      error: (...args) => pushLog('error', args),
-      debug: (...args) => pushLog('debug', args),
-    });
+    const ensureWorker = async () => {
+      if (session.worker && session.worker.isAlive()) return session.worker;
+      killWorker();
+      const worker = createWorker ? await createWorker() : await spawnDefaultReplWorker(workerSource);
+      session.worker = worker;
 
-    const sandbox = Object.create(null);
-    sandbox.computer = computerSdk;
-    sandbox.console = sandboxConsole;
-    sandbox.state = {};
-    // Explicitly shadow host globals so scripts see `undefined`.
-    sandbox.process = undefined;
-    sandbox.require = undefined;
-    sandbox.module = undefined;
-    sandbox.exports = undefined;
-    sandbox.global = undefined;
-    sandbox.Buffer = undefined;
+      const offMsg = worker.onMessage((msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        const call = session.activeCalls.get(msg.callId);
+        if (msg.type === 'log') {
+          if (!call || call.logs.length >= MAX_LOGS_PER_CALL) return;
+          // Scrub secrets BEFORE truncating so a truncated secret prefix can never escape redaction.
+          const scrubbed = redactSecrets(String(msg.message ?? ''), { alsoValues: call.usedSecrets });
+          const message =
+            scrubbed.length > MAX_LOG_LINE_CHARS ? `${scrubbed.slice(0, MAX_LOG_LINE_CHARS - 1)}…` : scrubbed;
+          call.logs.push({ level: String(msg.level || 'log'), message });
+          return;
+        }
+        if (msg.type === 'rpc') {
+          if (!call) {
+            worker.send({
+              type: 'rpc-result',
+              callId: msg.callId,
+              rpcId: msg.rpcId,
+              ok: false,
+              error: 'computer SDK can only be called during an active computer_repl invocation.',
+              errorCode: 'NO_ACTIVE_CALL',
+            });
+            return;
+          }
+          call.inFlightRpcs += 1;
+          let parsedArgs = [];
+          try {
+            parsedArgs = JSON.parse(msg.argsJson || '[]');
+          } catch {
+            parsedArgs = [];
+          }
+          void Promise.resolve()
+            .then(() => dispatchRpc(call, msg.method, Array.isArray(parsedArgs) ? parsedArgs : []))
+            .then(
+              (result) => {
+                call.inFlightRpcs = Math.max(0, call.inFlightRpcs - 1);
+                if (!session.activeCalls.has(call.callId) || !worker.isAlive()) return;
+                const includeRefs = msg.method === 'snapshot' || msg.method === 'waitFor';
+                worker.send({
+                  type: 'rpc-result',
+                  callId: msg.callId,
+                  rpcId: msg.rpcId,
+                  ok: true,
+                  valueJson: result === undefined ? '' : JSON.stringify(result),
+                  ...(includeRefs ? { refsJson: latestRefsJson() } : {}),
+                });
+              },
+              (error) => {
+                call.inFlightRpcs = Math.max(0, call.inFlightRpcs - 1);
+                if (!session.activeCalls.has(call.callId) || !worker.isAlive()) return;
+                const safeErr = redactSecrets(String(error?.message ?? error), { alsoValues: call.usedSecrets });
+                worker.send({
+                  type: 'rpc-result',
+                  callId: msg.callId,
+                  rpcId: msg.rpcId,
+                  ok: false,
+                  error: safeErr,
+                  errorCode: error?.code ? String(error.code) : undefined,
+                });
+              }
+            );
+          return;
+        }
+        if (msg.type === 'result') {
+          if (!call || !call.resolveWorkerResult) return;
+          const finish = call.resolveWorkerResult;
+          call.resolveWorkerResult = null;
+          finish(msg);
+        }
+      });
 
-    session.context = vm.createContext(sandbox, {
-      name: `computer_repl:${threadId}`,
-      codeGeneration: { strings: false, wasm: false },
-    });
+      const offExit = worker.onExit((code, sig) => {
+        if (session.worker === worker) {
+          session.worker = null;
+          session.workerListenersCleanup = null;
+        }
+        for (const call of [...session.activeCalls.values()]) {
+          if (call.resolveWorkerResult) {
+            const finish = call.resolveWorkerResult;
+            call.resolveWorkerResult = null;
+            finish({
+              type: 'result',
+              callId: call.callId,
+              ok: false,
+              error: call.signal.aborted
+                ? call.signal.reason?.message || 'computer_repl aborted.'
+                : `computer_repl worker exited unexpectedly (code=${code ?? 'null'}, signal=${sig ?? 'null'}).`,
+              errorCode: call.signal.aborted ? call.signal.reason?.code || 'ABORTED' : 'WORKER_EXITED',
+            });
+          }
+        }
+      });
+
+      session.workerListenersCleanup = () => {
+        offMsg?.();
+        offExit?.();
+      };
+      return worker;
+    };
+
+    session.ensureWorker = ensureWorker;
+    session.killWorker = killWorker;
+    session.latestRefsJson = latestRefsJson;
 
     sessions.set(threadId, session);
     return session;
-  };
-
-  const getOrCreateSession = (threadId, { reset = false } = {}) => {
-    if (reset) disposeThread(threadId);
-    const existing = sessions.get(threadId);
-    if (existing) {
-      existing.lastUsedAt = Date.now();
-      return existing;
-    }
-    return createSession(threadId);
   };
 
   const disposeThread = (threadId) => {
     const existing = sessions.get(threadId);
     if (!existing) return false;
     existing.refStore.clear();
-    if (existing.currentCall) {
+    existing.sensitiveWindows.clear();
+    for (const call of [...existing.activeCalls.values()]) {
       const err = new Error('computer_repl session was disposed.');
       err.code = 'DISPOSED';
-      existing.currentCall.abortController.abort(err);
+      call.abortController.abort(err);
     }
+    existing.activeCalls.clear();
+    existing.killWorker();
     sessions.delete(threadId);
     return true;
+  };
+
+  const resetSessionInPlace = (session) => {
+    session.refStore.clear();
+    session.sensitiveWindows.clear();
+    session.captureMeta = null;
+    session.lastWindow = null;
+    session.killWorker();
+    session.lastUsedAt = Date.now();
+  };
+
+  const getOrCreateSession = (threadId, { reset = false } = {}) => {
+    const existing = sessions.get(threadId);
+    if (existing) {
+      if (reset) resetSessionInPlace(existing);
+      else existing.lastUsedAt = Date.now();
+      return existing;
+    }
+    return createSession(threadId);
   };
 
   const disposeAll = () => {
@@ -1034,25 +1773,124 @@ export const createComputerReplManager = ({
     }
   };
 
+  const waitForQueueTurn = (session, signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('computer_repl cancelled.');
+        err.code = 'ABORTED';
+        reject(err);
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const err = new Error('computer_repl cancelled.');
+        err.code = 'ABORTED';
+        reject(err);
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+      const prev = session.runChain;
+      let releaseTurn;
+      const myTurnDone = new Promise((r) => {
+        releaseTurn = r;
+      });
+      session.runChain = prev.then(
+        () => myTurnDone,
+        () => myTurnDone
+      );
+
+      prev.then(
+        () => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) {
+            releaseTurn();
+            return;
+          }
+          settled = true;
+          resolve(releaseTurn);
+        },
+        () => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) {
+            releaseTurn();
+            return;
+          }
+          settled = true;
+          resolve(releaseTurn);
+        }
+      );
+    });
+
   const run = async (
     threadId,
     code,
     { timeoutMs = DEFAULT_REPL_TIMEOUT_MS, reset = false, accessMode = 'full-access', signal } = {}
   ) => {
-    const session = getOrCreateSession(threadId, { reset });
+    // Acquire per-thread session queue before reset/run so concurrent calls on
+    // the same thread never overwrite each other's worker, refStore, or call state.
+    let session = getOrCreateSession(threadId, { reset: false });
+    let releaseTurn;
+    try {
+      releaseTurn = await waitForQueueTurn(session, signal);
+    } catch (err) {
+      return {
+        ok: false,
+        text: `Error: ${err?.message ?? String(err)}`,
+        value: undefined,
+        logs: [],
+        images: [],
+        actionsPerformed: [],
+        tookOver: false,
+        error: err?.message ?? String(err),
+      };
+    }
+    // If disposeThread ran while we waited in queue, re-bind to a live session.
+    if (sessions.get(threadId) !== session) {
+      releaseTurn();
+      session = getOrCreateSession(threadId, { reset: false });
+      try {
+        releaseTurn = await waitForQueueTurn(session, signal);
+      } catch (err) {
+        return {
+          ok: false,
+          text: `Error: ${err?.message ?? String(err)}`,
+          value: undefined,
+          logs: [],
+          images: [],
+          actionsPerformed: [],
+          tookOver: false,
+          error: err?.message ?? String(err),
+        };
+      }
+    }
+    if (reset) resetSessionInPlace(session);
     const clampedTimeout = clampTimeout(timeoutMs);
+    const callId = crypto.randomUUID();
     const abortController = new AbortController();
     let tookOver = false;
     let takeoverReason = null;
+    let forceKilledWorker = false;
 
-    const abortWith = (message, codeName) => {
-      if (abortController.signal.aborted) return;
-      const err = new Error(message);
-      err.code = codeName;
-      abortController.abort(err);
+    const abortWith = (message, codeName, { killWorkerNow = false } = {}) => {
+      if (!abortController.signal.aborted) {
+        const err = new Error(message);
+        err.code = codeName;
+        abortController.abort(err);
+      }
+      if (killWorkerNow) {
+        forceKilledWorker = true;
+        session.killWorker();
+      }
     };
 
-    const onExternalAbort = () => abortWith('computer_repl cancelled.', 'ABORTED');
+    const onExternalAbort = () =>
+      abortWith(
+        signal?.reason?.message || 'computer_repl cancelled.',
+        signal?.reason?.code || 'ABORTED',
+        { killWorkerNow: true }
+      );
     if (signal?.aborted) {
       onExternalAbort();
     } else if (signal) {
@@ -1063,16 +1901,17 @@ export const createComputerReplManager = ({
       ? takeover.onTakeover((reason) => {
           tookOver = true;
           takeoverReason = reason;
-          abortWith(`Paused: user took over (${reason}).`, 'TAKEOVER_PAUSED');
+          abortWith(`Paused: user took over (${reason}).`, 'TAKEOVER_PAUSED', { killWorkerNow: true });
         })
       : () => {};
 
     const timeoutTimer = setTimeout(() => {
-      abortWith(`computer_repl timed out after ${clampedTimeout}ms.`, 'REPL_TIMEOUT');
+      abortWith(`computer_repl timed out after ${clampedTimeout}ms.`, 'REPL_TIMEOUT', { killWorkerNow: true });
     }, clampedTimeout);
     timeoutTimer.unref?.();
 
     const call = {
+      callId,
       accessMode,
       abortController,
       signal: abortController.signal,
@@ -1080,30 +1919,60 @@ export const createComputerReplManager = ({
       images: [],
       actionsPerformed: [],
       usedSecrets: [],
+      inFlightRpcs: 0,
+      resolveWorkerResult: null,
     };
-    session.currentCall = call;
+    session.activeCalls.set(callId, call);
 
     try {
       takeover?.assertCanAct({ signal: call.signal });
-      const script = compileReplScript(code);
-      const promise = script.runInContext(session.context, { timeout: clampedTimeout });
+      const worker = await session.ensureWorker();
+      if (call.signal.aborted) {
+        throw call.signal.reason || new Error('computer_repl aborted.');
+      }
 
-      const rawValue = await Promise.race([
-        Promise.resolve(promise),
-        new Promise((_resolve, reject) => {
-          if (call.signal.aborted) {
-            reject(call.signal.reason || new Error('computer_repl aborted.'));
-            return;
+      const workerOutcome = await new Promise((resolve) => {
+        call.resolveWorkerResult = resolve;
+        const onAbort = () => {
+          if (call.resolveWorkerResult) {
+            const finish = call.resolveWorkerResult;
+            call.resolveWorkerResult = null;
+            finish({
+              type: 'result',
+              callId,
+              ok: false,
+              error: call.signal.reason?.message || 'computer_repl aborted.',
+              errorCode: call.signal.reason?.code || 'ABORTED',
+            });
           }
-          call.signal.addEventListener(
-            'abort',
-            () => reject(call.signal.reason || new Error('computer_repl aborted.')),
-            { once: true }
-          );
-        }),
-      ]);
+        };
+        if (call.signal.aborted) {
+          onAbort();
+          return;
+        }
+        call.signal.addEventListener('abort', onAbort, { once: true });
+        worker.send({
+          type: 'run',
+          callId,
+          code: String(code ?? ''),
+          timeoutMs: clampedTimeout,
+          refsJson: session.latestRefsJson(),
+        });
+      });
 
-      const value = toPlainSerializable(rawValue);
+      if (!workerOutcome?.ok) {
+        const err = new Error(workerOutcome?.error || 'computer_repl failed.');
+        if (workerOutcome?.errorCode) err.code = workerOutcome.errorCode;
+        throw err;
+      }
+
+      const rawValue =
+        workerOutcome.hasValue && workerOutcome.valueJson
+          ? JSON.parse(workerOutcome.valueJson)
+          : undefined;
+      // Scrub secrets BEFORE truncating rendered output so partial secrets cannot leak.
+      const value = redactSecrets(rawValue, { alsoValues: call.usedSecrets });
+
       const parts = [];
       if (call.logs.length > 0) {
         parts.push(
@@ -1114,6 +1983,7 @@ export const createComputerReplManager = ({
       }
       if (value !== undefined) {
         let rendered = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+        rendered = redactSecrets(rendered, { alsoValues: call.usedSecrets });
         if (rendered.length > MAX_VALUE_CHARS) {
           rendered = `${rendered.slice(0, MAX_VALUE_CHARS - 1)}… (truncated)`;
         }
@@ -1138,7 +2008,7 @@ export const createComputerReplManager = ({
       return redactSecrets(result, { alsoValues: call.usedSecrets });
     } catch (error) {
       const isTakeover = tookOver || error?.code === 'TAKEOVER_PAUSED' || takeover?.isPaused === true;
-      const errMsg = error?.message ?? String(error);
+      const errMsg = redactSecrets(error?.message ?? String(error), { alsoValues: call.usedSecrets });
       const parts = [];
       if (call.logs.length > 0) {
         parts.push(
@@ -1147,7 +2017,11 @@ export const createComputerReplManager = ({
             .join('\n')
         );
       }
-      parts.push(isTakeover ? `Stopped (user takeover${takeoverReason ? `: ${takeoverReason}` : ''}): ${errMsg}` : `Error: ${errMsg}`);
+      parts.push(
+        isTakeover
+          ? `Stopped (user takeover${takeoverReason ? `: ${takeoverReason}` : ''}): ${errMsg}`
+          : `Error: ${errMsg}`
+      );
       const result = {
         ok: false,
         text: parts.join('\n\n'),
@@ -1163,7 +2037,17 @@ export const createComputerReplManager = ({
       clearTimeout(timeoutTimer);
       unsubscribeTakeover();
       if (signal) signal.removeEventListener('abort', onExternalAbort);
-      if (session.currentCall === call) session.currentCall = null;
+      // Cancel any lingering async SDK work on EVERY exit path (success, error, timeout, abort).
+      if (!abortController.signal.aborted) {
+        const endErr = new Error('computer_repl invocation ended.');
+        endErr.code = 'CALL_ENDED';
+        abortController.abort(endErr);
+      }
+      if (forceKilledWorker || call.inFlightRpcs > 0) {
+        session.killWorker();
+      }
+      session.activeCalls.delete(callId);
+      releaseTurn();
     }
   };
 

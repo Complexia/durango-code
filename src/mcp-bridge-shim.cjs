@@ -667,16 +667,29 @@ const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = 
       .filter((tool) => tool.name !== LOAD_TOOLS && (tool.onDemandOnly === true || (compactTools && !FULL_IN_COMPACT.has(tool.name))))
       .map((tool) => [tool.name, tool])
   );
+  const desktopControlToolNames = [...loadable.keys()].filter((name) => name.startsWith('computer_'));
+  const expandAliases = (rawList) => {
+    const out = [];
+    for (const raw of rawList) {
+      const bare = bareToolName(raw);
+      if (bare === 'desktop-control' && desktopControlToolNames.length > 0) {
+        out.push(...desktopControlToolNames);
+      } else if (bare) {
+        out.push(bare);
+      }
+    }
+    return out;
+  };
   const hasApps = all.some((tool) => tool.name === LOAD_TOOLS);
   const requestedApps = asNameList(args.apps).map((name) => String(name ?? '').trim()).filter(Boolean);
-  // A Durango Code tool passed as an app is loaded as a tool.
-  const apps = requestedApps.filter((name) => !loadable.has(bareToolName(name)));
+  const isToolOrAlias = (name) => {
+    const bare = bareToolName(name);
+    return loadable.has(bare) || (bare === 'desktop-control' && desktopControlToolNames.length > 0);
+  };
+  // A Durango Code tool (or `desktop-control` group alias) passed as an app is loaded as a tool.
+  const apps = requestedApps.filter((name) => !isToolOrAlias(name));
   const names = [
-    ...new Set(
-      [...asNameList(args.tools), ...requestedApps.filter((name) => loadable.has(bareToolName(name)))]
-        .map(bareToolName)
-        .filter(Boolean)
-    ),
+    ...new Set(expandAliases([...asNameList(args.tools), ...requestedApps.filter((name) => isToolOrAlias(name))])),
   ];
   if (names.length === 0 && apps.length === 0) {
     const lines = [`Durango Code tools you can load: ${[...loadable.keys()].join(', ') || 'none'}.`];
@@ -756,6 +769,9 @@ const createOrionMcpBridgeHandler = ({
   describeServer = false,
   backgroundSubagents = false,
   cacheExtraTools = true,
+  listChanged = false,
+  onNotification = null,
+  onCancel = null,
   callOrion,
 } = {}) => {
   if (botTools) compactTools = false;
@@ -766,6 +782,40 @@ const createOrionMcpBridgeHandler = ({
   const loadedTools = new Set();
   // Run-specific tools from the app, cached once per shim process when enabled.
   let extraTools = null;
+  // Active tool calls keyed by String(jsonrpc id) for per-request cancellation.
+  const inFlightCalls = new Map();
+  const supportsListChanged = listChanged === true || typeof onNotification === 'function';
+
+  const emitNotification = (notification) => {
+    if (typeof onNotification !== 'function') return;
+    try {
+      onNotification(notification);
+    } catch {
+      // ignore transport notification failures
+    }
+  };
+
+  const cancelRequest = (requestId, reason) => {
+    if (requestId === undefined || requestId === null) return false;
+    const key = String(requestId);
+    const entry = inFlightCalls.get(key);
+    if (entry) {
+      entry.cancelled = true;
+      if (!entry.abortController.signal.aborted) {
+        const err = new Error(typeof reason === 'string' && reason ? reason : 'Request cancelled.');
+        err.code = 'CANCELLED';
+        entry.abortController.abort(err);
+      }
+    }
+    if (typeof onCancel === 'function') {
+      try {
+        onCancel(requestId, reason);
+      } catch {
+        // ignore
+      }
+    }
+    return Boolean(entry);
+  };
 
   const loadExtraTools = async () => {
     if (cacheExtraTools && extraTools) return extraTools;
@@ -790,13 +840,21 @@ const createOrionMcpBridgeHandler = ({
     if (!message || typeof message !== 'object') return null;
     const method = message.method;
     const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== undefined;
+    if (method === 'notifications/cancelled') {
+      const requestId = message.params?.requestId;
+      const reason = message.params?.reason;
+      if (requestId !== undefined && requestId !== null) {
+        cancelRequest(requestId, reason);
+      }
+      return null;
+    }
     if (typeof method === 'string' && method.startsWith('notifications/')) return null;
     if (!hasId) return null;
     if (method === 'initialize') {
       const requested = message.params?.protocolVersion;
       return reply(message.id, {
         protocolVersion: typeof requested === 'string' && requested ? requested : '2024-11-05',
-        capabilities: { tools: {} },
+        capabilities: { tools: supportsListChanged ? { listChanged: true } : {} },
         serverInfo: { name: botTools ? 'durango_bot' : 'orion', version: '1.0.0' },
         ...(describeServer && !botTools ? { instructions: serverInstructions([...tools, ...(await loadExtraTools())]) } : {}),
       });
@@ -811,7 +869,14 @@ const createOrionMcpBridgeHandler = ({
       const all = [...tools, ...(await loadExtraTools())];
       const hasOnDemandOnly = all.some((candidate) => candidate.onDemandOnly === true);
       if ((compactTools || hasOnDemandOnly) && name === LOAD_TOOLS) {
+        const prevLoaded = new Set(loadedTools);
         const result = await runLoadTools(Array.isArray(args) ? {} : args, all, { loadedTools, callOrion, compactTools });
+        const addedOnDemand = [...loadedTools].some(
+          (loadedName) => !prevLoaded.has(loadedName) && all.some((t) => t.name === loadedName && t.onDemandOnly === true)
+        );
+        if (addedOnDemand) {
+          emitNotification({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+        }
         return reply(message.id, { content: [{ type: 'text', text: result.text }], isError: !result.ok });
       }
       const tool = all.find((candidate) => candidate.name === name);
@@ -837,11 +902,23 @@ const createOrionMcpBridgeHandler = ({
           });
         }
       }
-      const result = await callOrion(name, args);
-      return reply(message.id, {
-        content: result.content ?? [{ type: 'text', text: result.text }],
-        isError: !result.ok,
-      });
+      const abortController = new AbortController();
+      const key = String(message.id);
+      const entry = { requestId: message.id, abortController, cancelled: false };
+      inFlightCalls.set(key, entry);
+      try {
+        const result = await callOrion(name, args, {
+          requestId: message.id,
+          signal: abortController.signal,
+        });
+        if (entry.cancelled) return null;
+        return reply(message.id, {
+          content: result.content ?? [{ type: 'text', text: result.text }],
+          isError: !result.ok,
+        });
+      } finally {
+        inFlightCalls.delete(key);
+      }
     }
     if (method === 'ping') return reply(message.id, {});
     // Some clients probe these even when the capability isn't advertised.
@@ -850,7 +927,7 @@ const createOrionMcpBridgeHandler = ({
     return replyError(message.id, -32601, `Method not found: ${method}`);
   };
 
-  return { handleMessage };
+  return { handleMessage, cancelRequest };
 };
 
 const startStdioShim = () => {
@@ -884,24 +961,50 @@ const startStdioShim = () => {
   };
 
   // One socket connection per call; a spawned subagent can run for a long time,
-  // so there is deliberately no client-side timeout.
-  const callOrion = (tool, args) =>
+  // so there is deliberately no client-side timeout. On per-request cancellation
+  // (`notifications/cancelled`), we send a cancel frame on that call's own socket
+  // and close it so the bridge aborts only this call without ending the turn.
+  const callOrion = (tool, args, { signal } = {}) =>
     new Promise((resolve) => {
       if (!socketPath) {
         resolve({ ok: false, text: 'The Durango Code bridge socket path is not configured.' });
         return;
       }
+      if (signal?.aborted) {
+        resolve({ ok: false, text: 'The tool call was cancelled.' });
+        return;
+      }
       let settled = false;
       let buffer = '';
       const socket = net.connect(socketPath);
-      const finish = (value) => {
+      const finish = (value, { endGracefully = false } = {}) => {
         if (settled) return;
         settled = true;
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
         resolve(value);
         try {
-          socket.destroy();
+          if (endGracefully) socket.end();
+          else socket.destroy();
         } catch {}
       };
+      const onAbort = () => {
+        const reason = signal?.reason?.message;
+        try {
+          if (!socket.destroyed && socket.writable) {
+            socket.write(
+              `${JSON.stringify({
+                id: 1,
+                token,
+                cancel: true,
+                ...(typeof reason === 'string' && reason ? { reason } : {}),
+              })}\n`
+            );
+          }
+        } catch {}
+        finish({ ok: false, text: 'The tool call was cancelled.' }, { endGracefully: true });
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
       socket.on('connect', () => {
         socket.write(`${JSON.stringify({ id: 1, token, tool, args })}\n`);
       });
@@ -940,6 +1043,7 @@ const startStdioShim = () => {
     describeServer,
     backgroundSubagents,
     cacheExtraTools: true,
+    onNotification: (notification) => write(notification),
     callOrion,
   });
 

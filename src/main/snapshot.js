@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { getAttachmentDirectoryPath } from './paths.js';
 import { writeFileAtomic } from './atomic-write.js';
+import { isHudWindow } from './computer/hud.js';
 import {
   SNAPSHOT_DEFAULT_ACCELERATOR,
   SNAPSHOT_MAX_PNG_BYTES,
@@ -133,9 +134,12 @@ const runHelper = async (args, timeout = 5000) => {
 // ---------------------------------------------------------------------------
 // Trigger
 
+const appWindows = () =>
+  BrowserWindow.getAllWindows().filter((candidate) => !candidate.isDestroyed() && !isHudWindow(candidate));
+
 const publishState = () => {
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) window.webContents.send('snapshot:state', snapShotState());
+  for (const window of appWindows()) {
+    window.webContents.send('snapshot:state', snapShotState());
   }
 };
 
@@ -315,7 +319,7 @@ const playCaptureSound = () => {
 };
 
 const focusApp = () => {
-  let window = BrowserWindow.getAllWindows().find((candidate) => !candidate.isDestroyed()) ?? null;
+  let window = appWindows()[0] ?? null;
   if (!window) window = openWindow() ?? null;
   if (!window) return;
   if (window.isMinimized()) window.restore();
@@ -327,15 +331,15 @@ const focusApp = () => {
 const deliver = (attachments) => {
   pending.push(...attachments);
   focusApp();
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) window.webContents.send('snapshot:available');
+  for (const window of appWindows()) {
+    window.webContents.send('snapshot:available');
   }
 };
 
 const reportError = (message) => {
   lastError = { message, at: new Date().toISOString() };
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) window.webContents.send('snapshot:error', lastError);
+  for (const window of appWindows()) {
+    window.webContents.send('snapshot:error', lastError);
   }
   publishState();
 };

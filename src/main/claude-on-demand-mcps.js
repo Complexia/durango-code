@@ -16,6 +16,74 @@
 export const CLAUDE_MCP_SYNC_TIMEOUT_MS = 20_000;
 export const CLAUDE_MCP_LOAD_TIMEOUT_MS = 30_000;
 
+const sdkObjectIds = new WeakMap();
+let nextSdkObjectId = 1;
+
+const stableObjectId = (obj) => {
+  let id = sdkObjectIds.get(obj);
+  if (!id) {
+    id = nextSdkObjectId++;
+    sdkObjectIds.set(obj, id);
+  }
+  return id;
+};
+
+const isSdkMcpServerConfig = (config) =>
+  Boolean(
+    config &&
+      typeof config === 'object' &&
+      (config.type === 'sdk' || ('instance' in config && config.instance && typeof config.instance === 'object'))
+  );
+
+const safeFingerprintValue = (value, seen) => {
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean') return value;
+  if (t === 'bigint') return value.toString();
+  if (t === 'function') return `[fn:${stableObjectId(value)}]`;
+  if (t !== 'object') return String(value);
+  if (seen.has(value)) return `[circular:${stableObjectId(value)}]`;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => safeFingerprintValue(item, seen));
+  }
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    out[key] = safeFingerprintValue(value[key], seen);
+  }
+  return out;
+};
+
+/**
+ * Produces a deterministic fingerprint string for a map of Claude MCP server
+ * configs. Handles in-process SDK MCP server objects (`createSdkMcpServer`,
+ * whose `instance` contains circular references) by stable object identity and
+ * optional `generation`/`fingerprint` metadata instead of raw `JSON.stringify`.
+ */
+export const fingerprintClaudeMcpServers = (servers) => {
+  if (!servers || typeof servers !== 'object') return '{}';
+  const names = Object.keys(servers).sort();
+  if (names.length === 0) return '{}';
+  const normalized = {};
+  for (const name of names) {
+    const config = servers[name];
+    if (isSdkMcpServerConfig(config)) {
+      const target = config.instance && typeof config.instance === 'object' ? config.instance : config;
+      normalized[name] = {
+        __sdk: true,
+        name: typeof config.name === 'string' ? config.name : name,
+        instanceId: stableObjectId(target),
+        ...(config.version !== undefined ? { version: config.version } : {}),
+        ...(config.generation !== undefined ? { generation: config.generation } : {}),
+        ...(config.fingerprint !== undefined ? { fingerprint: config.fingerprint } : {}),
+      };
+    } else {
+      normalized[name] = safeFingerprintValue(config, new WeakSet());
+    }
+  }
+  return JSON.stringify(normalized);
+};
+
 export const liveClaudeMcpServers = (session) => {
   const available = session.orionMcpServers ?? {};
   const live = {};
@@ -31,7 +99,7 @@ export const setClaudeLiveMcpServers = async (
   { baseServerName = 'orion', getBaseServer = (target) => target.orionMcpServer } = {}
 ) => {
   const next = liveClaudeMcpServers(session);
-  const key = JSON.stringify(next);
+  const key = fingerprintClaudeMcpServers(next);
   const previous = session.liveMcpNames ?? [];
   const removed = previous.filter((name) => !(name in next));
   if (key === (session.orionMcpKey === undefined ? '{}' : session.orionMcpKey)) return {};

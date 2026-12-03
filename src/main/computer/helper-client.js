@@ -13,8 +13,27 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 export const DEFAULT_AX_DEADLINE_MS = 2_500;
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 15_000;
 export const DEFAULT_MOUSE_THRESHOLD = 28;
+export const DEFAULT_WATCHER_READY_TIMEOUT_MS = 2_000;
+export const DEFAULT_INPUT_GRACEFUL_TERMINATE_MS = 150;
 const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const CURSOR_EXPECT_PAD_MS = 450;
+const ESC_SUPPRESS_PAD_MS = 500;
+
+const normalizeQuality = (value) => {
+  if (!Number.isFinite(value)) return undefined;
+  const scaled = value > 1 && value <= 100 ? value / 100 : value;
+  return Math.min(1, Math.max(0.05, Number(scaled)));
+};
+
+const isEscapeKeyPress = (payload) => {
+  if (!payload || payload.op !== 'press') return false;
+  const raw = String(payload.key ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  if (raw === 'escape' || raw === 'esc') return true;
+  const parts = raw.split('+').map((p) => p.trim()).filter(Boolean);
+  const last = parts[parts.length - 1];
+  return last === 'escape' || last === 'esc';
+};
 
 const createUnsupportedError = (platform) => {
   const error = new Error(
@@ -45,7 +64,14 @@ const defaultResolveHelperPath = async () => {
   return null;
 };
 
-const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS, signal }) =>
+const defaultExecHelper = ({
+  helperPath,
+  args,
+  stdinJson,
+  timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  signal,
+  gracefulTerminateMs = 0,
+}) =>
   new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const abortErr = new Error('Helper command aborted.');
@@ -62,17 +88,20 @@ const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_CO
     const stderrChunks = [];
     let stdoutBytes = 0;
     let settled = false;
+    let pendingTerminateError = null;
+    let escalationTimer = null;
 
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (escalationTimer) clearTimeout(escalationTimer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       if (error) reject(error);
       else resolve(value);
     };
 
-    const killChild = () => {
+    const killImmediate = () => {
       try {
         if (child.exitCode === null) child.kill('SIGKILL');
       } catch {
@@ -80,21 +109,42 @@ const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_CO
       }
     };
 
+    const terminateChild = (error) => {
+      if (settled) return;
+      if (gracefulTerminateMs > 0 && child.exitCode === null) {
+        if (pendingTerminateError) return;
+        pendingTerminateError = error;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          killImmediate();
+          finish(error);
+          return;
+        }
+        escalationTimer = setTimeout(() => {
+          killImmediate();
+          finish(pendingTerminateError);
+        }, gracefulTerminateMs);
+        escalationTimer.unref?.();
+        return;
+      }
+      killImmediate();
+      finish(error);
+    };
+
     const onAbort = () => {
-      killChild();
       const abortErr = new Error('Helper command aborted.');
       abortErr.code = 'ABORTED';
-      finish(abortErr);
+      terminateChild(abortErr);
     };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
-            killChild();
             const timeoutErr = new Error(`durango-snapshot timed out after ${timeoutMs}ms (${args[0] ?? 'command'}).`);
             timeoutErr.code = 'HELPER_TIMEOUT';
-            finish(timeoutErr);
+            terminateChild(timeoutErr);
           }, timeoutMs)
         : null;
     timer?.unref?.();
@@ -102,7 +152,7 @@ const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_CO
     child.stdout.on('data', (chunk) => {
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > MAX_OUTPUT_BYTES) {
-        killChild();
+        killImmediate();
         finish(new Error('durango-snapshot output exceeded maximum buffer size.'));
         return;
       }
@@ -114,10 +164,14 @@ const defaultExecHelper = ({ helperPath, args, stdinJson, timeoutMs = DEFAULT_CO
     });
 
     child.on('error', (error) => {
-      finish(new Error(`Could not start durango-snapshot: ${error?.message ?? error}`));
+      finish(pendingTerminateError ?? new Error(`Could not start durango-snapshot: ${error?.message ?? error}`));
     });
 
     child.on('close', (code) => {
+      if (pendingTerminateError) {
+        finish(pendingTerminateError);
+        return;
+      }
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
       if (code !== 0 && !stdout.trim()) {
@@ -187,6 +241,8 @@ export const createHelperClient = ({
 } = {}) => {
   let cachedHelperPath = null;
   let activeWatcher = null;
+  let cuaCapabilityVerified = false;
+  let cuaCapabilityPromise = null;
 
   const assertSupported = () => {
     if (platform !== 'darwin') {
@@ -209,22 +265,75 @@ export const createHelperClient = ({
     return resolved;
   };
 
-  const runCommand = async (args, { stdinJson, timeoutMs = defaultTimeoutMs, signal, allowNotOk = false } = {}) => {
+  const isCuaCapableVersion = (res) =>
+    Boolean(
+      res &&
+        res.ok !== false &&
+        Number(res.version) >= 2 &&
+        Array.isArray(res.capabilities) &&
+        res.capabilities.includes('cua')
+    );
+
+  const runRawCommand = async (
+    args,
+    { stdinJson, timeoutMs = defaultTimeoutMs, signal, allowNotOk = false, gracefulTerminateMs = 0 } = {}
+  ) => {
     assertSupported();
     const helperPath = await getHelperPath();
     const runner = execHelper ?? defaultExecHelper;
-    const raw = await runner({ helperPath, args, stdinJson, timeoutMs, signal });
+    const raw = await runner({ helperPath, args, stdinJson, timeoutMs, signal, gracefulTerminateMs });
     const parsed = parseHelperJson(raw, args[0] ?? 'unknown');
     if (parsed.ok === false && !allowNotOk) {
-      const error = new Error(parsed.error || `durango-snapshot ${args[0] ?? ''} failed.`);
+      const errText = String(parsed.error || `durango-snapshot ${args[0] ?? ''} failed.`);
+      const error = new Error(errText);
       if (parsed.fallbackRecommended) error.fallbackRecommended = true;
-      error.code = 'HELPER_ERROR';
+      if (parsed.stale) error.stale = true;
+      if (parsed.unsupported) error.unsupported = true;
+      error.code = errText.toLowerCase().startsWith('scope-violation:') ? 'APP_SCOPE_DENIED' : 'HELPER_ERROR';
       throw error;
     }
     return parsed;
   };
 
-  const version = (opts = {}) => runCommand(['version'], opts);
+  const ensureCuaCapabilities = async ({ signal } = {}) => {
+    if (cuaCapabilityVerified) return;
+    if (!cuaCapabilityPromise) {
+      cuaCapabilityPromise = (async () => {
+        const res = await runRawCommand(['version'], {
+          timeoutMs: Math.min(defaultTimeoutMs, 5_000),
+          signal,
+        });
+        if (!isCuaCapableVersion(res)) {
+          const ver = res?.version ?? 'unknown';
+          const error = new Error(
+            `The durango-snapshot helper binary is outdated (version ${ver}; requires version >= 2 with "cua" capability). Rebuild it with \`bun run build:snapshot-helper\` or update Durango Code.`
+          );
+          error.code = 'HELPER_OUTDATED';
+          throw error;
+        }
+        cuaCapabilityVerified = true;
+      })().finally(() => {
+        if (!cuaCapabilityVerified) cuaCapabilityPromise = null;
+      });
+    }
+    await cuaCapabilityPromise;
+  };
+
+  const runCommand = async (args, opts = {}) => {
+    assertSupported();
+    if (!opts.skipCapabilityCheck) {
+      await ensureCuaCapabilities({ signal: opts.signal });
+    }
+    return runRawCommand(args, opts);
+  };
+
+  const version = async (opts = {}) => {
+    const res = await runCommand(['version'], { ...opts, skipCapabilityCheck: true });
+    if (isCuaCapableVersion(res)) {
+      cuaCapabilityVerified = true;
+    }
+    return res;
+  };
 
   const displays = (opts = {}) => runCommand(['displays'], opts);
 
@@ -235,14 +344,16 @@ export const createHelperClient = ({
     return runCommand(args, { timeoutMs, signal });
   };
 
-  const capture = ({ windowId, displayId, region, maxEdge, format, quality, out, timeoutMs, signal } = {}) => {
+  const capture = ({ windowId, displayId, region, regionSpace, maxEdge, format, quality, out, timeoutMs, signal } = {}) => {
     const payload = { out };
     if (windowId !== undefined && windowId !== null) payload.windowId = windowId;
     if (displayId !== undefined && displayId !== null) payload.displayId = displayId;
     if (region) payload.region = region;
+    if (regionSpace === 'global' || regionSpace === 'window') payload.regionSpace = regionSpace;
     if (Number.isFinite(maxEdge) && maxEdge > 0) payload.maxEdge = Math.round(maxEdge);
     if (format === 'jpeg' || format === 'png') payload.format = format;
-    if (Number.isFinite(quality)) payload.quality = quality;
+    const normQuality = normalizeQuality(quality);
+    if (normQuality !== undefined) payload.quality = normQuality;
     return runCommand(['capture', '--stdin-json'], {
       stdinJson: payload,
       timeoutMs: timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS,
@@ -281,10 +392,11 @@ export const createHelperClient = ({
   };
 
   const axAction = (
-    { pid, windowBounds, title, path: axPath, expectedRole, expectedTitle, action },
+    { pid, windowId, windowBounds, title, path: axPath, expectedRole, expectedTitle, action },
     { timeoutMs, signal } = {}
   ) => {
     const payload = { pid, path: axPath, action };
+    if (windowId !== undefined && windowId !== null) payload.windowId = windowId;
     if (windowBounds) payload.windowBounds = windowBounds;
     if (title) payload.title = title;
     if (expectedRole) payload.expectedRole = expectedRole;
@@ -298,13 +410,15 @@ export const createHelperClient = ({
   };
 
   const axSetValue = (
-    { pid, windowBounds, title, path: axPath, expectedRole, value },
+    { pid, windowId, windowBounds, title, path: axPath, expectedRole, expectedTitle, value },
     { timeoutMs, signal } = {}
   ) => {
     const payload = { pid, path: axPath, value: String(value ?? '') };
+    if (windowId !== undefined && windowId !== null) payload.windowId = windowId;
     if (windowBounds) payload.windowBounds = windowBounds;
     if (title) payload.title = title;
     if (expectedRole) payload.expectedRole = expectedRole;
+    if (expectedTitle) payload.expectedTitle = expectedTitle;
     return runCommand(['ax-set-value', '--stdin-json'], {
       stdinJson: payload,
       timeoutMs,
@@ -313,7 +427,25 @@ export const createHelperClient = ({
     });
   };
 
-  const expectCursorForInput = (payload) => {
+  const axGetValue = (
+    { pid, windowId, windowBounds, title, path: axPath, expectedRole, expectedTitle },
+    { timeoutMs, signal } = {}
+  ) => {
+    const payload = { pid, path: axPath };
+    if (windowId !== undefined && windowId !== null) payload.windowId = windowId;
+    if (windowBounds) payload.windowBounds = windowBounds;
+    if (title) payload.title = title;
+    if (expectedRole) payload.expectedRole = expectedRole;
+    if (expectedTitle) payload.expectedTitle = expectedTitle;
+    return runCommand(['ax-get-value', '--stdin-json'], {
+      stdinJson: payload,
+      timeoutMs,
+      signal,
+      allowNotOk: true,
+    });
+  };
+
+  const prepareWatcherForInput = (payload) => {
     if (!activeWatcher || !activeWatcher.isRunning()) return;
     const now = Date.now();
     if (payload.op === 'click' || payload.op === 'move' || payload.op === 'scroll') {
@@ -328,18 +460,21 @@ export const createHelperClient = ({
       if (Number.isFinite(payload.toX) && Number.isFinite(payload.toY)) {
         activeWatcher.expect({ x: payload.toX, y: payload.toY, untilMs: now + dur + CURSOR_EXPECT_PAD_MS });
       }
+    } else if (isEscapeKeyPress(payload)) {
+      activeWatcher.suppressEsc(now + ESC_SUPPRESS_PAD_MS);
     }
   };
 
-  const input = (payload, { timeoutMs, signal } = {}) => {
+  const input = (payload, { timeoutMs, signal, gracefulTerminateMs = DEFAULT_INPUT_GRACEFUL_TERMINATE_MS } = {}) => {
     if (!payload || typeof payload !== 'object' || !payload.op) {
       return Promise.reject(new Error('input requires an `op` payload.'));
     }
-    expectCursorForInput(payload);
+    prepareWatcherForInput(payload);
     return runCommand(['input', '--stdin-json'], {
       stdinJson: payload,
       timeoutMs,
       signal,
+      gracefulTerminateMs,
     });
   };
 
@@ -356,11 +491,17 @@ export const createHelperClient = ({
 
   const clipboardGet = (opts = {}) => runCommand(['clipboard-get'], opts);
 
-  const clipboardSet = (text, opts = {}) =>
-    runCommand(['clipboard-set', '--stdin-json'], {
-      ...opts,
-      stdinJson: { text: String(text ?? '') },
+  const clipboardSet = (text, { expectedChangeCount, timeoutMs, signal } = {}) => {
+    const stdinJson = { text: String(text ?? '') };
+    if (Number.isInteger(expectedChangeCount)) {
+      stdinJson.expectedChangeCount = expectedChangeCount;
+    }
+    return runCommand(['clipboard-set', '--stdin-json'], {
+      timeoutMs,
+      signal,
+      stdinJson,
     });
+  };
 
   const stopTakeoverWatcher = () => {
     const current = activeWatcher;
@@ -371,11 +512,15 @@ export const createHelperClient = ({
   const startTakeoverWatcher = async ({
     parentPid = process.pid,
     mouseThreshold = DEFAULT_MOUSE_THRESHOLD,
+    readyTimeoutMs = DEFAULT_WATCHER_READY_TIMEOUT_MS,
     onTakeover,
     onError,
     onExit,
+    onLost,
+    signal,
   } = {}) => {
     assertSupported();
+    await ensureCuaCapabilities({ signal });
     stopTakeoverWatcher();
     const helperPath = await getHelperPath();
     const args = ['watch-takeover', '--parent-pid', String(parentPid)];
@@ -385,31 +530,15 @@ export const createHelperClient = ({
     const launcher = spawnWatcher ?? defaultSpawnWatcher;
     const child = launcher({ helperPath, args });
     let running = true;
+    let ready = false;
+    let stoppedIntentionally = false;
+    let lostNotified = false;
 
-    const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
-    rl?.on('line', (line) => {
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (msg?.event === 'takeover' && typeof onTakeover === 'function') {
-        onTakeover(msg.reason || 'user', msg);
-      }
-    });
-
-    child.stdin?.on?.('error', () => {});
-    child.on?.('error', (error) => {
-      running = false;
-      onError?.(error);
-    });
-    child.on?.('exit', (code, sig) => {
-      running = false;
-      rl?.close();
-      if (activeWatcher === handle) activeWatcher = null;
-      onExit?.(code, sig);
-    });
+    const notifyLost = (reason) => {
+      if (stoppedIntentionally || lostNotified || !ready) return;
+      lostNotified = true;
+      onLost?.(reason);
+    };
 
     const handle = {
       expect({ x, y, untilMs }) {
@@ -421,7 +550,17 @@ export const createHelperClient = ({
           return false;
         }
       },
+      suppressEsc(untilMs) {
+        if (!running || !child.stdin || child.stdin.destroyed) return false;
+        try {
+          child.stdin.write(`${JSON.stringify({ suppressEscUntilMs: untilMs })}\n`);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       stop() {
+        stoppedIntentionally = true;
         if (!running) return;
         running = false;
         rl?.close();
@@ -442,6 +581,91 @@ export const createHelperClient = ({
       },
     };
 
+    const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finishReady = (err) => {
+        if (settled) return;
+        settled = true;
+        if (readyTimer) clearTimeout(readyTimer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        if (err) {
+          handle.stop();
+          reject(err);
+        } else {
+          ready = true;
+          resolve();
+        }
+      };
+
+      const onAbort = () => {
+        const err = new Error('Takeover watcher startup was aborted.');
+        err.code = 'ABORTED';
+        finishReady(err);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+      const readyTimer =
+        readyTimeoutMs > 0
+          ? setTimeout(() => {
+              const err = new Error(`Takeover watcher did not report ready within ${readyTimeoutMs}ms.`);
+              err.code = 'TAKEOVER_WATCHER_FAILED';
+              finishReady(err);
+            }, readyTimeoutMs)
+          : null;
+
+      rl?.on('line', (line) => {
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (msg?.event === 'ready') {
+          finishReady(null);
+          return;
+        }
+        if (msg?.event === 'takeover' && typeof onTakeover === 'function') {
+          onTakeover(msg.reason || 'user', msg);
+        }
+      });
+
+      child.stdin?.on?.('error', () => {});
+      child.on?.('error', (error) => {
+        running = false;
+        rl?.close();
+        if (activeWatcher === handle) activeWatcher = null;
+        if (!settled) {
+          const err = new Error(`Takeover watcher failed to start: ${error?.message ?? error}`);
+          err.code = 'TAKEOVER_WATCHER_FAILED';
+          finishReady(err);
+        } else {
+          notifyLost(`error: ${error?.message ?? error}`);
+        }
+        onError?.(error);
+      });
+      child.on?.('exit', (code, sig) => {
+        running = false;
+        rl?.close();
+        if (activeWatcher === handle) activeWatcher = null;
+        if (!settled) {
+          const err = new Error(
+            `Takeover watcher exited before ready (code=${code ?? 'null'}, signal=${sig ?? 'null'}).`
+          );
+          err.code = 'TAKEOVER_WATCHER_FAILED';
+          finishReady(err);
+        } else {
+          notifyLost(`exit (code=${code ?? 'null'}, signal=${sig ?? 'null'})`);
+        }
+        onExit?.(code, sig);
+      });
+    });
+
     activeWatcher = handle;
     return handle;
   };
@@ -460,6 +684,7 @@ export const createHelperClient = ({
     ax,
     axAction,
     axSetValue,
+    axGetValue,
     input,
     app,
     clipboardGet,

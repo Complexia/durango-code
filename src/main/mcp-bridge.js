@@ -414,8 +414,9 @@ const { createOrionMcpBridgeHandler } = mcpBridgeShimModule;
 // Shared tool dispatcher used by both the Unix socket bridge (stdio shim) and
 // the direct loopback HTTP MCP endpoint. Always returns a secret-scrubbed
 // `{ ok, text, ... }` result and never rejects.
-export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
+export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: callSignal } = {}) => {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const effectiveSignal = combineAbortSignals(callSignal, session.abortController?.signal);
   // `alsoValues`: secrets this call was handed through refs, scrubbed
   // whatever their length.
   let alsoValues = [];
@@ -611,7 +612,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     }
     const text = await requestSubagentSpawn(session, args, {
       background: spawnsSubagentsInBackground(session.providerId),
-      signal: session.abortController?.signal,
+      signal: effectiveSignal,
     });
     return finish(true, text);
   }
@@ -621,7 +622,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     }
     const outcome = await backgroundSubagents.wait(session.threadId, {
       timeoutMs: waitSubagentsTimeoutMs(args.timeout_seconds),
-      signal: session.abortController?.signal,
+      signal: effectiveSignal,
     });
     return finish(true, waitSubagentsText(outcome));
   }
@@ -637,7 +638,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       );
     }
     const text = await requestSubagentStop(session, args, {
-      signal: session.abortController?.signal,
+      signal: effectiveSignal,
     });
     return finish(true, text);
   }
@@ -667,8 +668,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     return finish(ok, text);
   }
   if (SECRET_TOOL_NAMES.includes(tool)) {
-    // Blocks until the user answers; the run's release cancels it.
-    const { ok, text } = await runSecretTool(tool, args, { ...session, owner: session });
+    // Blocks until the user answers; the run's release or per-call cancel stops it.
+    const { ok, text } = await runSecretTool(tool, args, { ...session, owner: session, signal: effectiveSignal });
     return finish(ok, text);
   }
   if (THEME_TOOL_NAMES.includes(tool)) {
@@ -678,7 +679,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       threadId: session.threadId,
       runId: session.runId,
       accessMode: session.accessMode,
-      signal: session.abortController?.signal,
+      signal: effectiveSignal,
     });
     return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
   }
@@ -698,8 +699,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
     const { ok, text, content } = await runComputerTool(tool, args, {
       threadId: session.threadId,
       accessMode: session.accessMode,
-      signal: session.abortController?.signal,
-      ...(session.desktopControl ? { settings: session.desktopControl } : {}),
+      signal: effectiveSignal,
     });
     return finish(ok, text, Array.isArray(content) && content.length ? { content } : undefined);
   }
@@ -739,8 +739,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs) => {
       // These providers can't be relied on to ask before a command
       // (Codex approves every orion tool): Full access only.
       requireFullAccess: true,
-      // Stopping the run cancels a command there and ends a wait.
-      signal: session.abortController?.signal,
+      // Stopping the run or cancelling this call ends a command/wait.
+      signal: effectiveSignal,
     });
     return finish(ok, text);
   }
@@ -755,12 +755,29 @@ export const handleMcpBridgeConnection = (
 ) => {
   let buffer = '';
   let bufferBytes = 0;
+  // Per-call AbortControllers scoped to this socket so cancelling one MCP
+  // request (`notifications/cancelled` → `{ cancel: true }` or socket close)
+  // aborts only that tool call without aborting the parent turn.
+  const inFlightById = new Map(); // id -> { token, abortController }
+
+  const abortAllInFlight = (reason = 'MCP bridge call cancelled.') => {
+    const err = new Error(reason);
+    err.code = 'CANCELLED';
+    for (const entry of [...inFlightById.values()]) {
+      if (!entry.abortController.signal.aborted) {
+        entry.abortController.abort(err);
+      }
+    }
+    inFlightById.clear();
+  };
+
   socket.on('data', (chunk) => {
     const text = chunk.toString('utf8');
     const chunkBytes = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(text, 'utf8');
     if (bufferBytes + chunkBytes > maxBufferBytes) {
       buffer = '';
       bufferBytes = 0;
+      abortAllInFlight('MCP bridge message exceeded maximum buffer size.');
       try {
         socket.destroy(new Error('MCP bridge message exceeded maximum buffer size.'));
       } catch {}
@@ -786,6 +803,20 @@ export const handleMcpBridgeConnection = (
         typeof message.token === 'string' && message.token
           ? mcpBridgeSessions.get(message.token)
           : undefined;
+      if (message.cancel === true) {
+        const entry = inFlightById.get(message.id);
+        if (entry && session && entry.token === message.token) {
+          inFlightById.delete(message.id);
+          if (!entry.abortController.signal.aborted) {
+            const err = new Error(
+              typeof message.reason === 'string' && message.reason ? message.reason : 'MCP tool call cancelled.'
+            );
+            err.code = 'CANCELLED';
+            entry.abortController.abort(err);
+          }
+        }
+        continue;
+      }
       if (!session || session.released || session.abortController?.signal?.aborted) {
         sendReply({
           ok: false,
@@ -793,11 +824,26 @@ export const handleMcpBridgeConnection = (
         });
         continue;
       }
-      void dispatchBridgeToolCall(session, message.tool, message.args).then(sendReply);
+      const callAbort = new AbortController();
+      inFlightById.set(message.id, { token: message.token, abortController: callAbort });
+      void dispatchBridgeToolCall(session, message.tool, message.args, { signal: callAbort.signal })
+        .finally(() => {
+          if (inFlightById.get(message.id)?.abortController === callAbort) {
+            inFlightById.delete(message.id);
+          }
+        })
+        .then((result) => {
+          if (!callAbort.signal.aborted) sendReply(result);
+        });
     }
     bufferBytes = Buffer.byteLength(buffer, 'utf8');
   });
-  socket.on('error', () => {});
+  socket.on('close', () => {
+    abortAllInFlight('MCP bridge socket closed.');
+  });
+  socket.on('error', () => {
+    abortAllInFlight('MCP bridge socket error.');
+  });
 };
 
 // -------------------- Direct HTTP MCP bridge (Streamable HTTP) --------------------
@@ -872,11 +918,11 @@ const getHttpMcpHandler = (session) => {
           ? session.backgroundSubagents === true
           : spawnsSubagentsInBackground(session.providerId),
       cacheExtraTools: false,
-      callOrion: (tool, args) => {
+      callOrion: (tool, args, { signal } = {}) => {
         if (session.released || session.abortController?.signal?.aborted) {
           return Promise.resolve({ ok: false, text: 'This agent turn has already ended.' });
         }
-        return dispatchBridgeToolCall(session, tool, args);
+        return dispatchBridgeToolCall(session, tool, args, { signal });
       },
     });
   }

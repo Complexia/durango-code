@@ -683,7 +683,6 @@ const claudeComputerTools = (tool, z, session) =>
             threadId: session.threadId,
             accessMode: session.accessMode,
             signal: extra?.signal instanceof AbortSignal ? extra.signal : undefined,
-            ...(session.desktopControl ? { settings: session.desktopControl } : {}),
           })
         ),
       definition.annotations ? { annotations: definition.annotations } : undefined
@@ -901,7 +900,10 @@ export const claudeBrowserAgentHooks = () => ({
 // the exact secrets a call was handed whatever their length. A failed call's
 // error can't be rewritten by a hook (PostToolUseFailure only adds context).
 export const claudeSecretRefHooks = (session) => {
-  const appTool = (name) => typeof name === 'string' && name.startsWith('mcp__') && !name.startsWith('mcp__orion__');
+  const isOwnedOrionTool = (name) =>
+    typeof name === 'string' &&
+    (name.startsWith('mcp__orion__') || name.startsWith('mcp__desktop-control__'));
+  const appTool = (name) => typeof name === 'string' && name.startsWith('mcp__') && !isOwnedOrionTool(name);
   const handed = new Map(); // tool_use_id -> secrets that call was handed
   return {
     PreToolUse: [
@@ -935,8 +937,9 @@ export const claudeSecretRefHooks = (session) => {
             const name = input?.tool_name;
             const alsoValues = handed.get(input?.tool_use_id) ?? [];
             handed.delete(input?.tool_use_id);
-            // Orion's own tools scrub their results themselves.
-            if (typeof name !== 'string' || name.startsWith('mcp__orion__')) return { continue: true };
+            // Orion's own tools (including `mcp__desktop-control__*`) resolve
+            // and scrub secrets themselves.
+            if (typeof name !== 'string' || isOwnedOrionTool(name)) return { continue: true };
             const scrubbed = redactSecrets(input.tool_response, { alsoValues });
             if (scrubbed === input.tool_response) return { continue: true };
             return {
@@ -2412,6 +2415,12 @@ export const syncClaudeOrionMcpServers = (session, servers = {}) =>
 export const loadClaudeOrionMcpServers = (session, apps) =>
   loadClaudeMcpServers(session, apps);
 
+export const buildClaudeSessionOptionsKey = (
+  projectPath,
+  sdkOptions,
+  desktopControl = computerSettingsForRuntime()
+) => JSON.stringify([projectPath, sdkOptions, desktopControl]);
+
 export const createClaudeSdkSession = ({
   sender,
   threadId,
@@ -2436,7 +2445,7 @@ export const createClaudeSdkSession = ({
     accessMode: sdkOptions.accessMode,
     browserMode: sdkOptions.browser,
     sender,
-    optionsKey: JSON.stringify([projectPath, sdkOptions, computerSettingsForRuntime()]),
+    optionsKey: buildClaudeSessionOptionsKey(projectPath, sdkOptions),
     createParams: { sender, threadId, projectPath, model, input },
     resumeSessionId: resumeSessionId ?? null,
     sessionId: null,
@@ -2714,7 +2723,7 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
   }
 
   const sdkOptions = claudeSdkOptionsForInput(model, input);
-  const optionsKey = JSON.stringify([input.projectPath, sdkOptions]);
+  const optionsKey = buildClaudeSessionOptionsKey(input.projectPath, sdkOptions);
   const existing = claudeSdkSessions.get(threadId);
   let session =
     existing && !existing.ended && !existing.disposed && existing.optionsKey === optionsKey

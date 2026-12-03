@@ -43,7 +43,13 @@ import {
 } from '../src/main/thread-reader-routing.js';
 import { APP_TOOL_DESCRIPTIONS, APP_TOOL_INPUT_SCHEMAS } from '../src/main/app-tools.js';
 import { COMPUTER_TOOLS, COMPUTER_TOOL_NAMES, computerToolsForAccessMode } from '../src/main/computer-tools.js';
-import { claudeSecretRefHooks, createOrionMcpServer } from '../src/main/claude-driver.js';
+import {
+  buildClaudeSessionOptionsKey,
+  claudeSdkOptionsForInput,
+  claudeSecretRefHooks,
+  createClaudeSdkSession,
+  createOrionMcpServer,
+} from '../src/main/claude-driver.js';
 import {
   USER_ACTION_TOOL_DESCRIPTIONS,
   USER_ACTION_TOOL_INPUT_SCHEMAS,
@@ -1165,6 +1171,15 @@ try {
   assert.deepEqual(preApp.hookSpecificOutput, { hookEventName: 'PreToolUse', updatedInput: { token: refValue } });
   assert.deepEqual(await pre({ tool_name: 'mcp__vault__put', tool_input: { token: 'x' } }), { continue: true });
   assert.deepEqual(await pre({ tool_name: 'mcp__orion__remember', tool_input: { fact: ref } }), { continue: true }, 'orion tools resolve refs themselves, or not at all');
+  assert.deepEqual(
+    await pre({ tool_name: 'mcp__desktop-control__computer_repl', tool_input: { code: `await computer.type("${ref}")` } }),
+    { continue: true },
+    'owned desktop-control tools must not receive plaintext secret substitution in PreToolUse'
+  );
+  assert.deepEqual(
+    await pre({ tool_name: 'mcp__desktop-control__computer_action', tool_input: { action: 'type', text: ref } }),
+    { continue: true }
+  );
   const preDenied = await pre({ tool_name: 'mcp__vault__put', tool_input: { token: `dsr_${'2'.repeat(32)}` } });
   assert.equal(preDenied.hookSpecificOutput.permissionDecision, 'deny');
   assert.equal(hooks.PostToolUse[0].matcher, undefined, 'every tool output is checked');
@@ -1177,6 +1192,39 @@ try {
     updatedToolOutput: { stdout: `Authorization: Bearer ${SECRET_REDACTED}`, stderr: '', interrupted: false },
   }, 'a command printing a secret from its file is scrubbed before the model reads it');
   assert.deepEqual(await post({ tool_name: 'mcp__orion__read_thread', tool_response: [{ type: 'text', text: value }] }), { continue: true }, 'orion tools scrub their own results');
+  assert.deepEqual(
+    await post({ tool_name: 'mcp__desktop-control__computer_repl', tool_response: [{ type: 'text', text: value }] }),
+    { continue: true },
+    'desktop-control tools scrub their own results'
+  );
+
+  // Claude warm-session reuse: session creation and reuse lookup must compute identical optionsKey
+  {
+    const sampleModel = { id: 'claude:claude-sonnet-4-6', provider: 'claude', cliModel: 'claude-sonnet-4-6' };
+    const sampleInput = { projectPath: testRoot, accessMode: 'full-access', reasoningEffort: 'medium' };
+    const sdkOpts = claudeSdkOptionsForInput(sampleModel, sampleInput);
+    const createdSession = createClaudeSdkSession({
+      sender: { isDestroyed: () => false, send: () => {} },
+      threadId: 'warm-reuse-thread',
+      projectPath: testRoot,
+      model: sampleModel,
+      input: sampleInput,
+    });
+    const lookupKey1 = buildClaudeSessionOptionsKey(testRoot, sdkOpts);
+    const lookupKey2 = buildClaudeSessionOptionsKey(testRoot, sdkOpts);
+    assert.equal(createdSession.optionsKey, lookupKey1, 'created session optionsKey must match lookup key');
+    assert.equal(lookupKey1, lookupKey2, 'two ordinary turns must produce identical optionsKey');
+    const changedKey = buildClaudeSessionOptionsKey(testRoot, sdkOpts, {
+      enabled: true,
+      scopeMode: 'all',
+      allowedApps: [],
+      showHud: true,
+      pauseOnTakeover: true,
+      toolLoading: 'on-demand',
+    });
+    assert.notEqual(lookupKey1, changedKey, 'changing Desktop Control settings must invalidate optionsKey');
+    createdSession.dispose?.();
+  }
   await pre({ tool_name: 'mcp__vault__put', tool_use_id: 'call-short', tool_input: { pin: shortRef } });
   const postShort = await post({ tool_name: 'mcp__vault__put', tool_use_id: 'call-short', tool_response: [{ type: 'text', text: 'pin 42 ok' }] });
   assert.deepEqual(postShort.hookSpecificOutput.updatedMCPToolOutput, [{ type: 'text', text: `pin ${SECRET_REDACTED} ok` }], 'the short secret a call was handed is scrubbed from its output');

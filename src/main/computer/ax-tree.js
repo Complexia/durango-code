@@ -131,6 +131,44 @@ export const formatRoleLabel = (role) => {
   );
 };
 
+const isPasswordNode = (node, shortRole) => {
+  if (shortRole === 'SecureTextField') return true;
+  if (node?.subrole) {
+    const shortSubrole = stripAxPrefix(node.subrole);
+    if (shortSubrole === 'SecureTextField') return true;
+  }
+  return false;
+};
+
+export const isRegExpLike = (value) => {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof RegExp) return true;
+  if (Object.prototype.toString.call(value) === '[object RegExp]') return true;
+  if (value.__regex === true && typeof value.source === 'string') return true;
+  return false;
+};
+
+export const coerceRegExp = (value) => {
+  if (!isRegExpLike(value)) return null;
+  if (value instanceof RegExp) return value;
+  try {
+    return new RegExp(String(value.source ?? ''), typeof value.flags === 'string' ? value.flags : '');
+  } catch {
+    return null;
+  }
+};
+
+const RECOGNIZED_FIND_KEYS = Object.freeze([
+  'role',
+  'title',
+  'value',
+  'text',
+  'editable',
+  'enabled',
+  'focused',
+  'action',
+]);
+
 const isInteractiveNode = (node, shortRole) => {
   if (INTERACTIVE_ROLES.has(shortRole)) return true;
   if (node?.editable === true || node?.focused === true) return true;
@@ -315,7 +353,8 @@ export const buildAxSnapshot = ({
       continue;
     }
 
-    const roleLabel = formatRoleLabel(shortRole);
+    const isPassword = isPasswordNode(node, shortRole);
+    const roleLabel = isPassword ? 'password-field' : formatRoleLabel(shortRole);
     const { text, extra } = nodeLabel(node);
     const rawValue = node.value !== undefined && node.value !== null ? clean(node.value, VALUE_MAX) : '';
     const parentLabel = ancestors[ancestors.length - 1]?.label ?? '';
@@ -330,8 +369,8 @@ export const buildAxSnapshot = ({
     const actions = Array.isArray(node.actions)
       ? node.actions.filter((a) => typeof a === 'string' && a.trim())
       : [];
-    const editable = node.editable === true || EDITABLE_ROLES.has(shortRole);
-    const interactive = isInteractiveNode(node, shortRole);
+    const editable = node.editable === true || isPassword || EDITABLE_ROLES.has(shortRole);
+    const interactive = isPassword || isInteractiveNode(node, shortRole);
 
     if (
       CONTAINER_ROLES.has(shortRole) &&
@@ -353,7 +392,6 @@ export const buildAxSnapshot = ({
     const imageBounds = frame && effectiveCaptureMeta ? logicalRectToImageRect(frame, effectiveCaptureMeta) : null;
     const path = Array.isArray(node.path) ? node.path.filter((idx) => Number.isInteger(idx) && idx >= 0) : [];
 
-    const isPassword = shortRole === 'SecureTextField' || node.subrole === 'AXSecureTextField';
     const displayValue = shownValue && isPassword ? '••••••' : shownValue;
 
     const shouldAllocateRef =
@@ -373,7 +411,8 @@ export const buildAxSnapshot = ({
       role: roleLabel,
       rawRole,
       subrole: node.subrole ? String(node.subrole) : undefined,
-      label: text || (shortRole === 'StaticText' ? rawValue : ''),
+      isPassword,
+      label: text || (shortRole === 'StaticText' ? displayValue : ''),
       titleText: node.title ? clean(node.title, NAME_MAX) : '',
       description: node.description ? clean(node.description, NAME_MAX) : '',
       value: displayValue,
@@ -473,9 +512,10 @@ export const buildAxSnapshot = ({
 const matchesMatcher = (candidate, matcher) => {
   if (matcher === undefined || matcher === null) return true;
   const text = String(candidate ?? '');
-  if (matcher instanceof RegExp) {
-    matcher.lastIndex = 0;
-    return matcher.test(text);
+  const regex = coerceRegExp(matcher);
+  if (regex) {
+    regex.lastIndex = 0;
+    return regex.test(text);
   }
   if (typeof matcher === 'string') {
     const needle = matcher.trim().toLowerCase();
@@ -494,10 +534,10 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
   const pool = includeUnreferenced
     ? (Array.isArray(snapshot.items) ? snapshot.items : [])
     : (Array.isArray(snapshot.refs) ? snapshot.refs : []);
-  if (pool.length === 0) return [];
   if (query === undefined || query === null) return [...pool];
 
-  if (typeof query === 'string' || query instanceof RegExp) {
+  if (typeof query === 'string' || isRegExpLike(query)) {
+    if (pool.length === 0) return [];
     return pool.filter(
       (item) =>
         matchesMatcher(item.label, query) ||
@@ -508,7 +548,17 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
     );
   }
 
-  if (typeof query !== 'object') return [];
+  if (typeof query !== 'object' || Array.isArray(query)) {
+    throw new Error('find query must be a string, RegExp, or filter object.');
+  }
+
+  const hasRecognizedField = RECOGNIZED_FIND_KEYS.some((key) => query[key] !== undefined);
+  if (!hasRecognizedField) {
+    throw new Error(
+      `find query object has no recognized filter fields. Supported fields: ${RECOGNIZED_FIND_KEYS.join(', ')}.`
+    );
+  }
+  if (pool.length === 0) return [];
 
   return pool.filter((item) => {
     if (query.role !== undefined) {

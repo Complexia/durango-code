@@ -8,6 +8,11 @@ const HUD_WIDTH = 520;
 const HUD_HEIGHT = 48;
 const HUD_TOP_MARGIN = 12;
 
+const hudWindows = new WeakSet();
+
+/** Returns true if `target` is a floating Computer Use HUD BrowserWindow. */
+export const isHudWindow = (target) => Boolean(target && typeof target === 'object' && hudWindows.has(target));
+
 /** Builds the self-contained HTML/CSS/JS document for the floating HUD pill. */
 export const buildHudHtml = () => `<!doctype html>
 <html lang="en">
@@ -182,6 +187,7 @@ const loadElectron = async (injected) => {
  */
 export const createComputerHud = ({ electron = null, onTakeover = null, onResume = null } = {}) => {
   let win = null;
+  let creatingPromise = null;
   let loaded = false;
   let disposed = false;
   let hudState = {
@@ -228,62 +234,84 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
   const ensureWindow = async () => {
     if (disposed) return null;
     if (win && !win.isDestroyed?.()) return win;
-    const electronApi = await loadElectron(electron);
-    if (!electronApi?.BrowserWindow) return null;
+    if (creatingPromise) return creatingPromise;
 
-    const browserWin = new electronApi.BrowserWindow({
-      width: HUD_WIDTH,
-      height: HUD_HEIGHT,
-      frame: false,
-      transparent: true,
-      resizable: false,
-      movable: false,
-      minimizable: false,
-      maximizable: false,
-      closable: false,
-      skipTaskbar: true,
-      focusable: false,
-      hasShadow: true,
-      show: false,
-      webPreferences: {
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-      },
-    });
+    creatingPromise = (async () => {
+      try {
+        const electronApi = await loadElectron(electron);
+        if (disposed || !electronApi?.BrowserWindow) return null;
 
-    browserWin.setAlwaysOnTop?.(true, 'floating');
-    browserWin.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
-    positionWindow(electronApi, browserWin);
+        const browserWin = new electronApi.BrowserWindow({
+          width: HUD_WIDTH,
+          height: HUD_HEIGHT,
+          frame: false,
+          transparent: true,
+          resizable: false,
+          movable: false,
+          minimizable: false,
+          maximizable: false,
+          closable: false,
+          skipTaskbar: true,
+          focusable: false,
+          hasShadow: true,
+          show: false,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+          },
+        });
 
-    loaded = false;
-    browserWin.webContents?.on?.('did-finish-load', () => {
-      loaded = true;
-      pushStateToWindow();
-    });
+        hudWindows.add(browserWin);
+        browserWin.setAlwaysOnTop?.(true, 'floating');
+        browserWin.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true });
+        positionWindow(electronApi, browserWin);
 
-    browserWin.webContents?.on?.('did-navigate-in-page', (_event, url) => {
-      const hash = String(url ?? '').split('#')[1] ?? '';
-      if (hash.startsWith('takeover')) {
-        onTakeover?.('hud');
-      } else if (hash.startsWith('resume')) {
-        onResume?.();
-      }
-    });
-
-    browserWin.on?.('closed', () => {
-      if (win === browserWin) {
-        win = null;
         loaded = false;
-        hudState.visible = false;
-      }
-    });
+        browserWin.webContents?.on?.('did-finish-load', () => {
+          loaded = true;
+          pushStateToWindow();
+        });
 
-    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(buildHudHtml())}`;
-    await Promise.resolve(browserWin.loadURL?.(dataUrl));
-    loaded = true;
-    win = browserWin;
-    return win;
+        browserWin.webContents?.on?.('did-navigate-in-page', (_event, url) => {
+          const hash = String(url ?? '').split('#')[1] ?? '';
+          if (hash.startsWith('takeover')) {
+            onTakeover?.('hud');
+          } else if (hash.startsWith('resume')) {
+            onResume?.();
+          }
+        });
+
+        browserWin.on?.('closed', () => {
+          if (win === browserWin) {
+            win = null;
+            loaded = false;
+            hudState.visible = false;
+          }
+        });
+
+        const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(buildHudHtml())}`;
+        await Promise.resolve(browserWin.loadURL?.(dataUrl));
+
+        if (disposed) {
+          try {
+            if (!browserWin.isDestroyed?.()) browserWin.destroy?.();
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+        if (browserWin.isDestroyed?.()) return null;
+
+        loaded = true;
+        win = browserWin;
+        return win;
+      } finally {
+        creatingPromise = null;
+      }
+    })();
+
+    return creatingPromise;
   };
 
   const show = async ({ state = 'active', mode = 'background', action = '' } = {}) => {
@@ -295,8 +323,24 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
       action: String(action || ''),
     };
     const targetWin = await ensureWindow();
-    if (!targetWin || targetWin.isDestroyed?.()) return false;
+    if (disposed || !targetWin || targetWin.isDestroyed?.()) return false;
+    if (!hudState.visible) {
+      try {
+        targetWin.hide?.();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
     const electronApi = await loadElectron(electron);
+    if (disposed || !hudState.visible || targetWin.isDestroyed?.()) {
+      try {
+        if (!targetWin.isDestroyed?.()) targetWin.hide?.();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
     if (electronApi) positionWindow(electronApi, targetWin);
     pushStateToWindow();
     if (typeof targetWin.showInactive === 'function') {
@@ -334,8 +378,11 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
     }
   };
 
-  const dispose = () => {
-    disposed = true;
+  // Closes the underlying BrowserWindow without permanently disposing the HUD
+  // controller, so closing the last main app window does not leave a hidden HUD
+  // window blocking Electron's `window-all-closed` event, while reopening via
+  // macOS Dock can still show the HUD again on future CUA turns.
+  const close = () => {
     hudState = { visible: false, state: 'idle', mode: 'background', action: '' };
     const current = win;
     win = null;
@@ -349,10 +396,16 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
     }
   };
 
+  const dispose = () => {
+    disposed = true;
+    close();
+  };
+
   return {
     show,
     update,
     hide,
+    close,
     dispose,
     getState: () => ({ ...hudState }),
   };

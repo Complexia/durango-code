@@ -348,6 +348,7 @@ export const createComputerManager = ({
   settings: initialSettings = DEFAULT_DESKTOP_CONTROL_SETTINGS,
   getSettings: externalGetSettings = null,
   screenshotsDirectory = null,
+  workerSource = null,
   onStateChange = null,
 } = {}) => {
   let localSettings = normalizeDesktopControlSettings(initialSettings);
@@ -397,37 +398,157 @@ export const createComputerManager = ({
     takeover: takeoverCtrl,
     getSettings: currentSettings,
     screenshotsDirectory,
+    workerSource,
   });
 
+  const activeControlAborts = new Set();
+
+  const abortActiveRuns = (reason = 'Desktop Control was stopped.') => {
+    const err = new Error(reason);
+    err.code = 'REVOKED';
+    for (const ac of [...activeControlAborts]) {
+      if (!ac.signal.aborted) ac.abort(err);
+    }
+    driver.stopTakeoverWatcher();
+    repl.disposeAll();
+  };
+
   const configure = (nextSettings) => {
+    const prevEnabled = localSettings.enabled;
     localSettings = normalizeDesktopControlSettings(nextSettings);
     if (!localSettings.enabled || !localSettings.showHud) {
       hudInstance?.hide?.();
     }
+    if (prevEnabled && !localSettings.enabled) {
+      abortActiveRuns('Desktop Control was disabled in Settings.');
+      takeoverCtrl.reset();
+    }
     return localSettings;
   };
 
-  const withActiveControl = async ({ threadId, actionLabel, task }) => {
-    const s = currentSettings();
-    takeoverCtrl.beginSession({ threadId, mode: 'background', action: actionLabel });
-    let watcherStarted = false;
-    try {
-      if (s.pauseOnTakeover && driver.supported) {
-        try {
-          await driver.startTakeoverWatcher({
-            onTakeover: (reason) => takeoverCtrl.triggerTakeover(reason),
-          });
-          watcherStarted = true;
-        } catch {
-          // Proceed without watcher if unavailable in test/dev environments.
-        }
+  // Global physical-control mutex so concurrent threads can never fight over
+  // the cursor/keyboard or stop each other's takeover watcher.
+  let controlChain = Promise.resolve();
+  const acquireControlLock = (signal) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('Desktop Control action cancelled while waiting for control.');
+        err.code = 'ABORTED';
+        reject(err);
+        return;
       }
-      return await task();
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const err = new Error('Desktop Control action cancelled while waiting for control.');
+        err.code = 'ABORTED';
+        reject(err);
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+      const prev = controlChain;
+      let releaseLock;
+      const done = new Promise((r) => {
+        releaseLock = r;
+      });
+      controlChain = prev.then(
+        () => done,
+        () => done
+      );
+
+      prev.then(
+        () => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) {
+            releaseLock();
+            return;
+          }
+          settled = true;
+          resolve(releaseLock);
+        },
+        () => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) {
+            releaseLock();
+            return;
+          }
+          settled = true;
+          resolve(releaseLock);
+        }
+      );
+    });
+
+  const withActiveControl = async ({ threadId, actionLabel, signal, task }) => {
+    const releaseLock = await acquireControlLock(signal);
+    let watcherStarted = false;
+    let sessionStarted = false;
+    try {
+      if (signal?.aborted) {
+        return { ok: false, text: 'Desktop Control action was cancelled.' };
+      }
+      if (takeoverCtrl.isPaused) {
+        return {
+          ok: false,
+          text: 'Desktop Control is paused because you took over. Click Resume to let agents act again.',
+        };
+      }
+      const s = currentSettings();
+      if (!s.enabled) {
+        return {
+          ok: false,
+          text: 'Desktop Control is off. Enable "Allow agents to control your Mac" in Settings → Computer Use → Desktop Control.',
+        };
+      }
+      const controlAbortController = new AbortController();
+      activeControlAborts.add(controlAbortController);
+      const effectiveSignal = signal
+        ? AbortSignal.any([signal, controlAbortController.signal])
+        : controlAbortController.signal;
+
+      let watcherLostMessage = null;
+      try {
+        if (s.pauseOnTakeover && driver.supported) {
+          try {
+            await driver.startTakeoverWatcher({
+              onTakeover: (reason) => takeoverCtrl.triggerTakeover(reason),
+              onLost: (reason) => {
+                watcherLostMessage = `Takeover watcher exited unexpectedly (${reason}). Aborting physical Desktop Control instead of continuing unmonitored.`;
+                const err = new Error(watcherLostMessage);
+                err.code = 'TAKEOVER_WATCHER_LOST';
+                controlAbortController.abort(err);
+              },
+              signal: effectiveSignal,
+            });
+            watcherStarted = true;
+          } catch (error) {
+            const msg = error?.message ?? String(error);
+            return {
+              ok: false,
+              text: `Could not start takeover watcher (${msg}). Refusing to run physical Desktop Control unmonitored while Pause on Takeover is enabled.`,
+            };
+          }
+        }
+
+        takeoverCtrl.beginSession({ threadId, mode: 'background', action: actionLabel });
+        sessionStarted = true;
+
+        const result = await task({ signal: effectiveSignal });
+        if (watcherLostMessage) {
+          return { ok: false, text: watcherLostMessage };
+        }
+        return result;
+      } finally {
+        activeControlAborts.delete(controlAbortController);
+      }
     } finally {
       if (watcherStarted) {
         driver.stopTakeoverWatcher();
       }
-      takeoverCtrl.endSession({ threadId });
+      if (sessionStarted) {
+        takeoverCtrl.endSession({ threadId });
+      }
+      releaseLock();
     }
   };
 
@@ -562,8 +683,9 @@ export const createComputerManager = ({
     return withActiveControl({
       threadId,
       actionLabel: `Action: ${args.action}`,
-      task: async () => {
-        const res = await repl.run(threadId, code, { accessMode, signal });
+      signal,
+      task: async ({ signal: effectiveSignal }) => {
+        const res = await repl.run(threadId, code, { accessMode, signal: effectiveSignal });
         return withMcpContent({ ok: res.ok, text: res.text, images: res.images });
       },
     });
@@ -576,12 +698,13 @@ export const createComputerManager = ({
     return withActiveControl({
       threadId,
       actionLabel: 'Running computer_repl',
-      task: async () => {
+      signal,
+      task: async ({ signal: effectiveSignal }) => {
         const res = await repl.run(threadId, args.code, {
           timeoutMs: args.timeout_ms,
           reset: args.reset === true,
           accessMode,
-          signal,
+          signal: effectiveSignal,
         });
         return withMcpContent({ ok: res.ok, text: res.text, images: res.images });
       },
@@ -602,8 +725,10 @@ export const createComputerManager = ({
     resume: () => takeoverCtrl.resume(),
     triggerTakeover: (reason = 'user') => takeoverCtrl.triggerTakeover(reason),
     disposeThread: (threadId) => repl.disposeThread(threadId),
+    abortActiveRuns,
+    closeHud: () => hudInstance?.close?.(),
     dispose: () => {
-      repl.disposeAll();
+      abortActiveRuns('Desktop Control manager disposed.');
       driver.dispose();
       hudInstance?.dispose?.();
     },

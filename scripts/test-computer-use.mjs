@@ -5,7 +5,9 @@
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
 import { PassThrough } from 'node:stream';
+import vm from 'node:vm';
 
 import {
   clampPointToBounds,
@@ -40,7 +42,12 @@ import {
 } from '../src/main/computer/policy.js';
 import { createHelperClient } from '../src/main/computer/helper-client.js';
 import { createComputerReplManager, parseKeyChord } from '../src/main/computer/repl.js';
-import { buildHudHtml, createComputerHud } from '../src/main/computer/hud.js';
+import { buildHudHtml, createComputerHud, isHudWindow } from '../src/main/computer/hud.js';
+import {
+  fingerprintClaudeMcpServers,
+  loadClaudeMcpServers,
+  setClaudeLiveMcpServers,
+} from '../src/main/claude-on-demand-mcps.js';
 import {
   COMPUTER_TOOLS,
   COMPUTER_TOOL_NAMES,
@@ -258,6 +265,47 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
   assert.match(staleCheck.error, /stale ref/i);
   assert.throws(() => refStore.resolve(btnRef1), /stale ref/i);
 
+  // Cross-realm RegExp + structured { __regex } + SecureTextField subrole masking + invalid filter rejection
+  {
+    const crossRealmRe = vm.runInNewContext('/^hel/i');
+    assert.equal(findNodes(snap1, { value: crossRealmRe }).length, 1);
+    assert.equal(findNodes(snap1, { value: { __regex: true, source: '^hel', flags: 'i' } }).length, 1);
+    assert.throws(() => findNodes(snap1, {}), /no recognized filter fields/i);
+    assert.throws(() => findNodes(snap1, { bogusKey: 'x' }), /no recognized filter fields/i);
+
+    const subroleStore = createAxRefStore();
+    const subroleSnap = buildAxSnapshot({
+      app: 'Vault',
+      pid: 900,
+      windowId: 88,
+      nodes: [
+        {
+          depth: 0,
+          role: 'AXTextField',
+          subrole: 'AXSecureTextField',
+          title: 'PIN 1',
+          value: 'secret-pin-1',
+          path: [0],
+        },
+        {
+          depth: 0,
+          role: 'AXTextField',
+          subrole: 'SecureTextField',
+          title: 'PIN 2',
+          value: 'secret-pin-2',
+          path: [1],
+        },
+      ],
+      refStore: subroleStore,
+    });
+    assert.ok(!subroleSnap.text.includes('secret-pin-1'), 'AXSecureTextField subrole must be masked');
+    assert.ok(!subroleSnap.text.includes('secret-pin-2'), 'SecureTextField subrole must be masked');
+    assert.equal(subroleSnap.refs[0].isPassword, true);
+    assert.equal(subroleSnap.refs[1].isPassword, true);
+    assert.equal(subroleSnap.refs[0].value, '••••••');
+    assert.equal(subroleSnap.refs[1].value, '••••••');
+  }
+
   // Unknown ref is distinct from stale ref
   const unknownCheck = refStore.get('e99999');
   assert.equal(unknownCheck.ok, false);
@@ -399,13 +447,17 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
   assert.equal(axRes.fallbackRecommended, true);
 
   let gotTakeover = null;
-  await driver.startTakeoverWatcher({
+  const watcherStartPromise = driver.startTakeoverWatcher({
     parentPid: 999,
     mouseThreshold: 32,
     onTakeover: (reason) => {
       gotTakeover = reason;
     },
   });
+  queueMicrotask(() => {
+    watcherStdout.write('{"event":"ready"}\n');
+  });
+  await watcherStartPromise;
 
   await driver.input({ op: 'click', x: 250, y: 180, button: 'left', count: 1 });
   const expectMsg = JSON.parse(watcherLines.join('').trim());
@@ -413,12 +465,162 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
   assert.equal(expectMsg.expect.y, 180);
   assert.ok(expectMsg.expect.untilMs > Date.now() - 1000);
 
+  // Synthetic Escape press sends suppressEscUntilMs to watch-takeover
+  watcherLines.length = 0;
+  await driver.input({ op: 'press', key: 'Escape', modifiers: [] });
+  const escMsg = JSON.parse(watcherLines.join('').trim());
+  assert.ok(escMsg.suppressEscUntilMs > Date.now() - 1000, 'synthetic Escape must send suppressEscUntilMs');
+
   watcherStdout.write('{"event":"takeover","reason":"mouse"}\n');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(gotTakeover, 'mouse');
 
   driver.dispose();
   assert.equal(driver.getActiveWatcher(), null);
+
+  // Stale v1 helper binary fails cleanly on first CUA call
+  const v1Driver = createHelperClient({
+    platform: 'darwin',
+    execHelper: async ({ args }) => {
+      if (args[0] === 'version') return { ok: true, version: 1, capabilities: ['snapshot'] };
+      return { ok: true };
+    },
+  });
+  await assert.rejects(() => v1Driver.displays(), /outdated|version >= 2/i);
+
+  // Takeover watcher fails if it exits before reporting ready
+  const failingWatcherDriver = createHelperClient({
+    platform: 'darwin',
+    execHelper: async ({ args }) => {
+      if (args[0] === 'version') return { ok: true, version: 2, capabilities: ['cua'] };
+      return { ok: true };
+    },
+    spawnWatcher: () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        exitCode: null,
+        kill() {
+          this.exitCode = 1;
+        },
+      });
+      setTimeout(() => {
+        child.exitCode = 1;
+        child.emit('exit', 1, null);
+      }, 15);
+      return child;
+    },
+  });
+  await assert.rejects(() => failingWatcherDriver.startTakeoverWatcher({ readyTimeoutMs: 500 }), /exited before ready/i);
+
+  // Takeover watcher fires onLost if it exits unexpectedly mid-run
+  let lostReason = null;
+  let midRunChild = null;
+  const lostWatcherDriver = createHelperClient({
+    platform: 'darwin',
+    execHelper: async ({ args }) => {
+      if (args[0] === 'version') return { ok: true, version: 2, capabilities: ['cua'] };
+      return { ok: true };
+    },
+    spawnWatcher: () => {
+      const stdout = new PassThrough();
+      midRunChild = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout,
+        exitCode: null,
+        kill() {
+          this.exitCode = 0;
+        },
+      });
+      queueMicrotask(() => stdout.write('{"event":"ready"}\n'));
+      return midRunChild;
+    },
+  });
+  await lostWatcherDriver.startTakeoverWatcher({
+    onLost: (reason) => {
+      lostReason = reason;
+    },
+  });
+  midRunChild.exitCode = 1;
+  midRunChild.emit('exit', 1, null);
+  assert.ok(lostReason && /exit/.test(lostReason), 'onLost must fire on unexpected mid-run watcher exit');
+
+  // Graceful SIGTERM -> SIGKILL termination on abort for `input` (passes gracefulTerminateMs=150)
+  let recordedGracefulMs = null;
+  const sigtermDriver = createHelperClient({
+    platform: 'darwin',
+    execHelper: async ({ args, gracefulTerminateMs }) => {
+      if (args[0] === 'version') return { ok: true, version: 2, capabilities: ['cua'] };
+      recordedGracefulMs = gracefulTerminateMs;
+      return { ok: true };
+    },
+  });
+  await sigtermDriver.input({ op: 'drag', fromX: 10, fromY: 10, toX: 200, toY: 200, durationMs: 200 });
+  assert.equal(recordedGracefulMs, 150, 'input must request 150ms graceful SIGTERM window before SIGKILL');
+
+  // Real subprocess SIGTERM test on abort during input
+  const realSigtermDriver = createHelperClient({
+    platform: 'darwin',
+    resolveHelperPath: async () => process.execPath,
+    execHelper: null,
+  });
+  // Verify defaultExecHelper sends SIGTERM first when aborted (using a tiny node script)
+  {
+    const { spawnSync } = await import('node:child_process');
+    assert.ok(typeof spawnSync === 'function');
+    const fsPromises = await import('node:fs/promises');
+    const osMod = await import('node:os');
+    const pathMod = await import('node:path');
+    const tmpDir = await fsPromises.mkdtemp(pathMod.join(osMod.tmpdir(), 'durango-cua-sigterm-'));
+    const readyFile = pathMod.join(tmpDir, 'ready.txt');
+    const sigFile = pathMod.join(tmpDir, 'signal.txt');
+    const fakeHelper = pathMod.join(tmpDir, 'fake-helper.cjs');
+    await fsPromises.writeFile(
+      fakeHelper,
+      `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] === 'version') {
+  console.log(JSON.stringify({ ok: true, version: 2, capabilities: ['cua'] }));
+  process.exit(0);
+}
+process.on('SIGTERM', () => {
+  fs.writeFileSync(${JSON.stringify(sigFile)}, 'SIGTERM');
+  process.exit(0);
+});
+fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+setInterval(() => {}, 1000);
+`,
+      { mode: 0o755 }
+    );
+    try {
+      const subDriver = createHelperClient({
+        platform: 'darwin',
+        resolveHelperPath: async () => fakeHelper,
+      });
+      await subDriver.version();
+      const ac = new AbortController();
+      const inputPromise = subDriver.input(
+        { op: 'drag', fromX: 0, fromY: 0, toX: 100, toY: 100 },
+        { signal: ac.signal }
+      );
+      const waitReadyDeadline = Date.now() + 2000;
+      while (Date.now() < waitReadyDeadline) {
+        try {
+          await fsPromises.access(readyFile);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      }
+      ac.abort();
+      await assert.rejects(() => inputPromise, /aborted/i);
+      const caught = (await fsPromises.readFile(sigFile, 'utf8')).trim();
+      assert.equal(caught, 'SIGTERM', 'aborting input must deliver SIGTERM before SIGKILL so Swift can release drag');
+    } finally {
+      await fsPromises.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+  realSigtermDriver.dispose();
 }
 
 // =============================================================================
@@ -715,6 +917,263 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
   assert.equal(syncLoopRes.ok, false);
   assert.match(syncLoopRes.text, /timed out/i);
 
+  // Post-await infinite loop killed cleanly via worker SIGKILL without blocking parent event loop
+  let parentTicked = false;
+  const parentHeartbeat = setTimeout(() => {
+    parentTicked = true;
+  }, 80);
+  const postAwaitStart = Date.now();
+  const postAwaitLoopRes = await repl.run('thread-1', `await computer.sleep(10); while (true) {}`, { timeoutMs: 500 });
+  clearTimeout(parentHeartbeat);
+  assert.equal(postAwaitLoopRes.ok, false);
+  assert.match(postAwaitLoopRes.text, /timed out/i);
+  assert.equal(parentTicked, true, 'parent event loop must stay responsive while worker is stuck in post-await loop');
+  assert.ok(Date.now() - postAwaitStart < 2500, 'worker SIGKILL must return promptly after timeout');
+
+  // Worker respawns cleanly after forced kill and blocks constructor-chain VM escape
+  const afterKillRes = await repl.run(
+    'thread-1',
+    `
+    let escapeBlocked = false;
+    try {
+      computer.click.constructor.constructor('return process')();
+    } catch {
+      escapeBlocked = true;
+    }
+    return { ok: true, escapeBlocked };
+    `
+  );
+  assert.equal(afterKillRes.ok, true);
+  assert.deepEqual(afterKillRes.value, { ok: true, escapeBlocked: true });
+
+  // Cross-realm RegExp & unrecognized filter rejection inside worker
+  await repl.run('thread-1', `await computer.snapshot({ screenshot: false });`);
+  const workerRegexRes = await repl.run(
+    'thread-1',
+    `
+    const found = computer.find({ title: /^sa/i });
+    const waited = await computer.waitFor({ role: 'button', title: /^Done$/i }, { timeoutMs: 1000, intervalMs: 50 });
+    return { foundCount: found.length, waitedLabel: waited.label };
+    `
+  );
+  assert.equal(workerRegexRes.ok, true);
+  assert.deepEqual(workerRegexRes.value, { foundCount: 1, waitedLabel: 'Done' });
+
+  const badFindRes = await repl.run('thread-1', `return computer.find({ nonexistent: 'Save' });`);
+  assert.equal(badFindRes.ok, false);
+  assert.match(badFindRes.text, /no recognized filter fields/i);
+
+  // Explicit snapshot target resolution: missing app / windowId / displayId must fail explicitly
+  const missingAppRes = await repl.run('thread-1', `return await computer.snapshot({ app: 'NoSuchAppXYZ', screenshot: true });`);
+  assert.equal(missingAppRes.ok, false);
+  assert.match(missingAppRes.text, /No visible window found for app "NoSuchAppXYZ"/i);
+
+  const missingWinRes = await repl.run('thread-1', `return await computer.snapshot({ windowId: 999999, screenshot: true });`);
+  assert.equal(missingWinRes.ok, false);
+  assert.match(missingWinRes.text, /Window #999999 not found/i);
+
+  const missingDispRes = await repl.run('thread-1', `return await computer.snapshot({ displayId: 42, screenshot: true });`);
+  assert.equal(missingDispRes.ok, false);
+  assert.match(missingDispRes.text, /Display #42 not found/i);
+
+  const bothTargetsRes = await repl.run('thread-1', `return await computer.snapshot({ windowId: 10, displayId: 1, screenshot: true });`);
+  assert.equal(bothTargetsRes.ok, false);
+  assert.match(bothTargetsRes.text, /not both/i);
+
+  // Display capture sends strictly displayId (never windowId) and JPEG quality 0.8 (not 80)
+  const capCallsBefore = calls.filter((c) => c.op === 'capture').length;
+  const dispSnapRes = await repl.run('thread-1', `return await computer.snapshot({ displayId: 1, screenshot: true, ax: false });`);
+  assert.equal(dispSnapRes.ok, true);
+  const lastCap = calls.filter((c) => c.op === 'capture')[capCallsBefore];
+  assert.equal(lastCap.params.displayId, 1);
+  assert.equal(lastCap.params.windowId, undefined);
+  assert.equal(lastCap.params.quality, 0.8);
+
+  // Secret ref rejected in clipboard.set
+  const clipSecretRes = await repl.run('thread-1', `return await computer.clipboard.set(${JSON.stringify(secretRef)});`);
+  assert.equal(clipSecretRes.ok, false);
+  assert.match(clipSecretRes.text, /cannot be placed on the clipboard/i);
+
+  // Scrub-before-truncate: a secret straddling MAX_LOG_LINE_CHARS must not leak a prefix
+  const longPrefix = 'A'.repeat(1990);
+  const straddleSample = ['ZZZ', 'STRADDLE', 'BOUNDARY', 'TEST'].join('_');
+  const straddleRef = saveSecretRef(straddleSample, 'thread-1');
+  const scrubRes = await repl.run(
+    'thread-1',
+    `
+    const field = computer.find({ editable: true })[0];
+    await computer.type(${JSON.stringify(straddleRef)}, { ref: field.ref });
+    console.log(${JSON.stringify(longPrefix)} + ${JSON.stringify(straddleSample)});
+    return 'ok';
+    `
+  );
+  assert.equal(scrubRes.ok, true);
+  assert.ok(!scrubRes.text.includes('ZZZ_STRADDLE'), 'secret straddling log truncation boundary must be scrubbed before truncation');
+
+  // Typing secret into non-password field suppresses immediate unmasked screenshot
+  const suppressedShotRes = await repl.run('thread-1', `return await computer.screenshot({ windowId: 10 });`);
+  assert.equal(suppressedShotRes.ok, true);
+  assert.equal(suppressedShotRes.value.suppressed, true);
+  assert.equal(suppressedShotRes.images.length, 0);
+  assert.match(suppressedShotRes.value.warning, /Screenshot suppressed/i);
+
+  // Reset clears sensitive window flag
+  await repl.run('thread-1', `return true;`, { reset: true });
+
+  // Stale AX ref refusal: helper returning stale:true must NOT fall back to CGEvent
+  const inputCallsBeforeStale = calls.filter((c) => c.op === 'input').length;
+  const origAxAction = mockDriver.axAction;
+  mockDriver.axAction = async (params) => {
+    calls.push({ op: 'ax-action', params });
+    assert.equal(params.windowId, 10, 'ax-action must pass windowId');
+    assert.equal(params.expectedRole, 'AXButton', 'ax-action must pass expectedRole');
+    assert.equal(params.expectedTitle, 'Save', 'ax-action must pass expectedTitle');
+    return { ok: false, stale: true, error: 'role/title mismatch' };
+  };
+  await repl.run('thread-1', `await computer.snapshot({ screenshot: false });`);
+  const staleClickRes = await repl.run(
+    'thread-1',
+    `const b = computer.find({ title: 'Save' })[0]; return await computer.click(b.ref);`
+  );
+  mockDriver.axAction = origAxAction;
+  assert.equal(staleClickRes.ok, false);
+  assert.match(staleClickRes.text, /Stale element/i);
+  assert.equal(calls.filter((c) => c.op === 'input').length, inputCallsBeforeStale, 'stale AX refusal must never fall back to CGEvent');
+
+  // AX append (clear: false) uses axGetValue for unabridged live value (> 200 chars)
+  const longExistingValue = 'L'.repeat(260);
+  mockDriver.axGetValue = async (params) => {
+    calls.push({ op: 'ax-get-value', params });
+    assert.equal(params.windowId, 10);
+    return { ok: true, value: longExistingValue };
+  };
+  const appendRes = await repl.run(
+    'thread-1',
+    `const f = computer.find({ editable: true })[0]; return await computer.type('-TAIL', { ref: f.ref, clear: false });`
+  );
+  assert.equal(appendRes.ok, true);
+  assert.equal(appendRes.value.method, 'ax-set-value');
+  const lastAppendSet = [...calls].reverse().find((c) => c.op === 'ax-set-value');
+  assert.equal(lastAppendSet.params.value, `${longExistingValue}-TAIL`);
+  assert.equal(lastAppendSet.params.windowId, 10);
+  assert.equal(lastAppendSet.params.expectedTitle, 'Title');
+  delete mockDriver.axGetValue;
+
+  // Paste mode skips clipboard clobbering when hasNonText is true, and passes expectedChangeCount when restoring text
+  const origClipGet = mockDriver.clipboardGet;
+  const origClipSet = mockDriver.clipboardSet;
+  let clipSetCount = 0;
+  mockDriver.clipboardGet = async () => ({ ok: true, text: '', hasNonText: true, changeCount: 7 });
+  mockDriver.clipboardSet = async (text, opts) => {
+    clipSetCount += 1;
+    calls.push({ op: 'clipboard-set', text, opts });
+    return { ok: true, changeCount: 8 };
+  };
+  const nonTextPasteRes = await repl.run(
+    'thread-1',
+    `const f = computer.find({ editable: true })[0]; return await computer.type('hello', { ref: f.ref, paste: true });`
+  );
+  assert.equal(nonTextPasteRes.ok, true);
+  assert.equal(nonTextPasteRes.value.method, 'cgevent');
+  assert.equal(nonTextPasteRes.value.pasteFallbackReason, 'clipboard-has-non-text');
+  assert.equal(clipSetCount, 0, 'non-text clipboard must not be clobbered');
+
+  let restoreExpectedChangeCount = null;
+  mockDriver.clipboardGet = async () => ({ ok: true, text: 'orig-text', hasNonText: false, changeCount: 10 });
+  mockDriver.clipboardSet = async (text, opts) => {
+    calls.push({ op: 'clipboard-set', text, opts });
+    if (text === 'orig-text') restoreExpectedChangeCount = opts?.expectedChangeCount ?? null;
+    return { ok: true, changeCount: 11 };
+  };
+  const textPasteRes = await repl.run(
+    'thread-1',
+    `const f = computer.find({ editable: true })[0]; return await computer.type('pasted', { ref: f.ref, paste: true });`
+  );
+  assert.equal(textPasteRes.ok, true);
+  assert.equal(textPasteRes.value.method, 'paste');
+  assert.equal(restoreExpectedChangeCount, 11, 'paste restore must pass expectedChangeCount');
+  mockDriver.clipboardGet = origClipGet;
+  mockDriver.clipboardSet = origClipSet;
+
+  // Allowed apps passes allowedApps to driver.input and rejects cross-app drags
+  const origWindows = mockDriver.windows;
+  mockDriver.windows = async () => ({
+    ok: true,
+    activePid: 500,
+    windows: [
+      {
+        windowId: 10,
+        pid: 500,
+        app: 'Notes',
+        bundleId: 'com.apple.Notes',
+        title: 'Meeting Notes',
+        layer: 0,
+        onScreen: true,
+        focused: true,
+        displayId: 1,
+        bounds: { x: 0, y: 0, width: 400, height: 400 },
+      },
+      {
+        windowId: 11,
+        pid: 600,
+        app: 'Terminal',
+        bundleId: 'com.apple.Terminal',
+        title: 'bash',
+        layer: 0,
+        onScreen: true,
+        focused: false,
+        displayId: 1,
+        bounds: { x: 500, y: 0, width: 400, height: 400 },
+      },
+    ],
+  });
+  currentSettings = { ...DEFAULT_DESKTOP_CONTROL_SETTINGS, enabled: true, scopeMode: 'allowed-apps', allowedApps: ['Notes', 'Terminal'] };
+  const clickInputRes = await repl.run('thread-1', `return await computer.click({ x: 150, y: 120, coordSpace: 'logical' });`);
+  assert.equal(clickInputRes.ok, true);
+  const lastAllowedInput = [...calls].reverse().find((c) => c.op === 'input');
+  assert.deepEqual(lastAllowedInput.payload.allowedApps, ['Notes', 'Terminal']);
+
+  const crossAppDragRes = await repl.run(
+    'thread-1',
+    `return await computer.drag({ x: 150, y: 120, coordSpace: 'logical' }, { x: 600, y: 120, coordSpace: 'logical' });`
+  );
+  assert.equal(crossAppDragRes.ok, false);
+  assert.match(crossAppDragRes.text, /Cross-app drags are not allowed/i);
+
+  // Restrict to Terminal only while Notes is topmost at (150, 120) -> rejected despite stale lastWindow!
+  currentSettings = { ...DEFAULT_DESKTOP_CONTROL_SETTINGS, enabled: true, scopeMode: 'allowed-apps', allowedApps: ['Terminal'] };
+  const deniedPointRes = await repl.run('thread-1', `return await computer.click({ x: 150, y: 120, coordSpace: 'logical' });`);
+  assert.equal(deniedPointRes.ok, false);
+  assert.match(deniedPointRes.text, /Allowed apps only/i);
+  mockDriver.windows = origWindows;
+  currentSettings = { ...DEFAULT_DESKTOP_CONTROL_SETTINGS, enabled: true, scopeMode: 'all', allowedApps: [] };
+
+  // Concurrent calls on the same thread serialize cleanly without clobbering callId/state
+  const [c1, c2] = await Promise.all([
+    repl.run('thread-1', `await computer.sleep(60); state.seq = (state.seq || ''); state.seq += 'A'; return state.seq;`),
+    repl.run('thread-1', `state.seq = (state.seq || ''); state.seq += 'B'; return state.seq;`),
+  ]);
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+  assert.equal(c1.value, 'A');
+  assert.equal(c2.value, 'AB');
+
+  // Packaged-build workerSource materialization works identically to on-disk worker
+  {
+    const fsPromises = await import('node:fs/promises');
+    const workerRawSource = await fsPromises.readFile(new URL('../src/main/computer/repl-worker.cjs', import.meta.url), 'utf8');
+    const packagedRepl = createComputerReplManager({
+      driver: mockDriver,
+      takeover,
+      getSettings: () => currentSettings,
+      workerSource: workerRawSource,
+    });
+    const matRes = await packagedRepl.run('thread-packaged', `state.x = 21; return state.x * 2;`);
+    assert.equal(matRes.ok, true);
+    assert.equal(matRes.value, 42);
+    packagedRepl.disposeAll();
+  }
+
   assert.equal(repl.disposeThread('thread-1'), true);
   assert.equal(repl.activeSessionCount, 0);
 }
@@ -810,8 +1269,77 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
 
   hud.hide();
   assert.equal(hidden, true);
+  assert.equal(isHudWindow(createdWin), true, 'isHudWindow must identify HUD BrowserWindow');
+  assert.equal(isHudWindow({}), false);
   hud.dispose();
   assert.equal(destroyed, true);
+
+  // HUD single-flight creation + hide() during loadURL never leaves a stray visible window
+  let createCount = 0;
+  let resolveSlowLoad = null;
+  let slowShown = false;
+  let slowHidden = false;
+  let slowDestroyed = false;
+  const slowElectron = {
+    BrowserWindow: class extends EventEmitter {
+      constructor() {
+        super();
+        createCount += 1;
+        this.webContents = Object.assign(new EventEmitter(), {
+          executeJavaScript: () => Promise.resolve(),
+        });
+      }
+      isDestroyed() {
+        return slowDestroyed;
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      setBounds() {}
+      loadURL() {
+        return new Promise((r) => {
+          resolveSlowLoad = r;
+        });
+      }
+      showInactive() {
+        slowShown = true;
+      }
+      hide() {
+        slowHidden = true;
+      }
+      destroy() {
+        slowDestroyed = true;
+      }
+    },
+    screen: {
+      getCursorScreenPoint: () => ({ x: 100, y: 100 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1280, height: 800 } }),
+    },
+  };
+  const slowHud = createComputerHud({ electron: slowElectron });
+  const pShow1 = slowHud.show({ state: 'active', mode: 'screen', action: 'A' });
+  const pShow2 = slowHud.show({ state: 'active', mode: 'screen', action: 'B' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(createCount, 1, 'overlapping show() calls must create at most one HUD BrowserWindow');
+  slowHud.hide();
+  resolveSlowLoad();
+  const [r1, r2] = await Promise.all([pShow1, pShow2]);
+  assert.equal(r1, false);
+  assert.equal(r2, false);
+  assert.equal(slowShown, false, 'hide() during loadURL must prevent showing the HUD');
+  assert.equal(slowHidden, true);
+  // close() destroys BrowserWindow without permanently disposing controller (for window-all-closed + Dock reopen)
+  slowHud.close();
+  assert.equal(slowDestroyed, true);
+  slowDestroyed = false;
+  slowShown = false;
+  const pReopen = slowHud.show({ state: 'active', mode: 'background', action: 'Reopened' });
+  await new Promise((r) => setTimeout(r, 10));
+  resolveSlowLoad();
+  assert.equal(await pReopen, true, 'HUD must recreate cleanly after close()');
+  assert.equal(slowShown, true);
+  assert.equal(createCount, 2);
+  slowHud.dispose();
+  assert.equal(slowDestroyed, true);
 }
 
 // =============================================================================
@@ -970,8 +1498,248 @@ import { saveSecretRef } from '../src/main/secret-requests.js';
   assert.match(pausedRes.text, /paused/i);
   manager.resume();
 
+  // Global physical-control mutex serializes concurrent threads so they never overlap watcher/mouse
+  const mutexEvents = [];
+  let activeHolders = 0;
+  let maxConcurrentHolders = 0;
+  const origStartWatcher = mockDriver.startTakeoverWatcher;
+  const origStopWatcher = mockDriver.stopTakeoverWatcher;
+  mockDriver.startTakeoverWatcher = async () => {
+    activeHolders += 1;
+    maxConcurrentHolders = Math.max(maxConcurrentHolders, activeHolders);
+    mutexEvents.push('start');
+    return { expect: () => true, stop: () => {}, isRunning: () => true };
+  };
+  mockDriver.stopTakeoverWatcher = () => {
+    activeHolders -= 1;
+    mutexEvents.push('stop');
+  };
+  const [tARes, tBRes] = await Promise.all([
+    runComputerTool('computer_repl', { code: 'await computer.sleep(60); return "A";' }, { threadId: 'thread-A', accessMode: 'full-access' }),
+    runComputerTool('computer_repl', { code: 'await computer.sleep(10); return "B";' }, { threadId: 'thread-B', accessMode: 'full-access' }),
+  ]);
+  assert.equal(tARes.ok, true);
+  assert.equal(tBRes.ok, true);
+  assert.equal(maxConcurrentHolders, 1, 'physical control across threads must serialize strictly');
+  assert.deepEqual(mutexEvents, ['start', 'stop', 'start', 'stop']);
+
+  // Refuses unmonitored control if takeover watcher fails to start while pauseOnTakeover is enabled
+  mockDriver.startTakeoverWatcher = async () => {
+    throw new Error('watcher spawn failed');
+  };
+  const unmonitoredRes = await runComputerTool(
+    'computer_action',
+    { action: 'press', key: 'Enter' },
+    { threadId: 't2', accessMode: 'full-access' }
+  );
+  assert.equal(unmonitoredRes.ok, false);
+  assert.match(unmonitoredRes.text, /Refusing to run physical Desktop Control unmonitored/i);
+
+  // Mid-run takeover watcher exit aborts active control cleanly
+  mockDriver.startTakeoverWatcher = async ({ onLost } = {}) => {
+    setTimeout(() => onLost?.('exit (code=1)'), 40);
+    return { expect: () => true, stop: () => {}, isRunning: () => true };
+  };
+  const midRunLostRes = await runComputerTool(
+    'computer_repl',
+    { code: 'await computer.sleep(5000); return "should-not-finish";' },
+    { threadId: 't2', accessMode: 'full-access' }
+  );
+  assert.equal(midRunLostRes.ok, false);
+  assert.match(midRunLostRes.text, /Takeover watcher exited unexpectedly/i);
+
+  mockDriver.startTakeoverWatcher = origStartWatcher;
+  mockDriver.stopTakeoverWatcher = origStopWatcher;
+
+  // Live Desktop Control revocation (configure({ enabled: false })) aborts active runs immediately
+  const activeRunPromise = runComputerTool(
+    'computer_repl',
+    { code: 'await computer.sleep(10000); return "should-not-finish";' },
+    { threadId: 't-revoke', accessMode: 'full-access' }
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  manager.configure({ enabled: false });
+  const revokedRes = await activeRunPromise;
+  assert.equal(revokedRes.ok, false);
+  assert.match(revokedRes.text, /disabled|aborted|cancelled/i);
+
   manager.dispose();
   setComputerManager(null);
+}
+
+// =============================================================================
+// 8. claude-on-demand-mcps.js SDK server fingerprinting (circular-safe)
+// =============================================================================
+{
+  const circularInstance = { name: 'desktop-control-mcp' };
+  circularInstance.self = circularInstance;
+  const sdkServer1 = { type: 'sdk', name: 'desktop-control', instance: circularInstance };
+  const sdkServer2 = { type: 'sdk', name: 'desktop-control', instance: { self: null } };
+  sdkServer2.instance.self = sdkServer2.instance;
+
+  const fp1a = fingerprintClaudeMcpServers({ 'desktop-control': sdkServer1 });
+  const fp1b = fingerprintClaudeMcpServers({ 'desktop-control': sdkServer1 });
+  const fp2 = fingerprintClaudeMcpServers({ 'desktop-control': sdkServer2 });
+  assert.equal(fp1a, fp1b, 'identical SDK server instance must produce stable fingerprint');
+  assert.notEqual(fp1a, fp2, 'distinct SDK server instance must produce different fingerprint');
+
+  let setMcpCalls = 0;
+  const session = {
+    orionMcpServer: { type: 'sdk', name: 'orion', instance: circularInstance },
+    orionMcpServers: { 'desktop-control': sdkServer1 },
+    loadedMcpServers: [],
+    query: {
+      setMcpServers: async () => {
+        setMcpCalls += 1;
+        return { errors: {} };
+      },
+    },
+  };
+  const loadText = await loadClaudeMcpServers(session, ['desktop-control']);
+  assert.match(loadText, /Loaded desktop-control/);
+  assert.equal(setMcpCalls, 1);
+  // Repeating setClaudeLiveMcpServers with identical SDK instance must be a no-op (cached key)
+  await setClaudeLiveMcpServers(session, 5000);
+  assert.equal(setMcpCalls, 1);
+  // Replacing SDK instance triggers a fresh sync
+  session.orionMcpServers = { 'desktop-control': sdkServer2 };
+  await setClaudeLiveMcpServers(session, 5000);
+  assert.equal(setMcpCalls, 2);
+}
+
+// =============================================================================
+// 9. mcp-bridge-shim.cjs listChanged + notifications/cancelled
+// =============================================================================
+{
+  const require = createRequire(import.meta.url);
+  const { createOrionMcpBridgeHandler } = require('../src/mcp-bridge-shim.cjs');
+
+  const notifications = [];
+  const cancelledIds = [];
+  const callSignals = new Map();
+
+  const handler = createOrionMcpBridgeHandler({
+    onNotification: (n) => notifications.push(n),
+    onCancel: (requestId) => cancelledIds.push(requestId),
+    callOrion: (tool, _args, { requestId, signal } = {}) => {
+      if (tool === '__tools') {
+        return Promise.resolve({
+          ok: true,
+          tools: [
+            {
+              name: 'computer_repl',
+              description: 'Run desktop REPL',
+              inputSchema: { type: 'object', properties: { code: { type: 'string' } } },
+              onDemandOnly: true,
+            },
+          ],
+        });
+      }
+      callSignals.set(requestId, signal);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ ok: true, text: `done:${requestId}` }), 200);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve({ ok: false, text: 'aborted' });
+          },
+          { once: true }
+        );
+      });
+    },
+  });
+
+  const init = await handler.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18' },
+  });
+  assert.deepEqual(init.result.capabilities, { tools: { listChanged: true } });
+
+  // Before load_tools, onDemandOnly tool is hidden
+  const listBefore = await handler.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(listBefore.result.tools.some((t) => t.name === 'computer_repl'), false);
+
+  // load_tools adds computer_repl and emits notifications/tools/list_changed
+  const loaded = await handler.handleMessage({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'load_tools', arguments: { tools: ['computer_repl'] } },
+  });
+  assert.equal(loaded.result.isError, false);
+  assert.equal(notifications.some((n) => n.method === 'notifications/tools/list_changed'), true);
+
+  const listAfter = await handler.handleMessage({ jsonrpc: '2.0', id: 4, method: 'tools/list' });
+  assert.equal(listAfter.result.tools.some((t) => t.name === 'computer_repl'), true);
+
+  // `load_tools({ apps: ["desktop-control"] })` alias also loads computer_* tools and emits list_changed
+  const aliasNotifs = [];
+  const aliasHandler = createOrionMcpBridgeHandler({
+    onNotification: (n) => aliasNotifs.push(n),
+    callOrion: (tool) => {
+      if (tool === '__tools') {
+        return Promise.resolve({
+          ok: true,
+          tools: [
+            {
+              name: 'computer_repl',
+              description: 'Run desktop REPL',
+              inputSchema: { type: 'object', properties: { code: { type: 'string' } } },
+              onDemandOnly: true,
+            },
+            {
+              name: 'computer_state',
+              description: 'Inspect desktop state',
+              inputSchema: { type: 'object', properties: {} },
+              onDemandOnly: true,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ ok: true, text: 'ok' });
+    },
+  });
+  const aliasLoaded = await aliasHandler.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'load_tools', arguments: { apps: ['desktop-control'] } },
+  });
+  assert.equal(aliasLoaded.result.isError, false);
+  assert.equal(aliasNotifs.some((n) => n.method === 'notifications/tools/list_changed'), true);
+  const aliasList = await aliasHandler.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(aliasList.result.tools.some((t) => t.name === 'computer_repl'), true);
+  assert.equal(aliasList.result.tools.some((t) => t.name === 'computer_state'), true);
+
+  // Per-request cancellation aborts ONLY the target requestId without killing sibling call
+  const slow1 = handler.handleMessage({
+    jsonrpc: '2.0',
+    id: 'req-cancel-me',
+    method: 'tools/call',
+    params: { name: 'computer_repl', arguments: { code: '1' } },
+  });
+  const slow2 = handler.handleMessage({
+    jsonrpc: '2.0',
+    id: 'req-keep-running',
+    method: 'tools/call',
+    params: { name: 'computer_repl', arguments: { code: '2' } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const notifReply = await handler.handleMessage({
+    jsonrpc: '2.0',
+    method: 'notifications/cancelled',
+    params: { requestId: 'req-cancel-me', reason: 'user-stop' },
+  });
+  assert.equal(notifReply, null);
+  const [res1, res2] = await Promise.all([slow1, slow2]);
+  assert.equal(res1, null, 'cancelled request must not emit a stale JSON-RPC response');
+  assert.equal(callSignals.get('req-cancel-me')?.aborted, true);
+  assert.equal(callSignals.get('req-keep-running')?.aborted, false);
+  assert.equal(res2.result.content[0].text, 'done:req-keep-running');
+  assert.deepEqual(cancelledIds, ['req-cancel-me']);
 }
 
 console.log('computer-use tests passed');

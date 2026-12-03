@@ -69,7 +69,6 @@ import { createAccountConnectors } from './main/account-connectors.js';
 import { listProviderMcps, resolveProviderMcpConnection, shareProviderMcp } from './main/provider-mcps.js';
 import { callMcpAppTool, createMcpAppFrame, handleMcpAppFrameRequest, MCP_APP_FRAME_PROTOCOL, readMcpAppResource, revokeMcpAppFrame, revokeMcpAppToolApproval } from './main/mcp-apps.js';
 import { addAgentEventListener, sendToAllWindows, setEventWindowProvider } from './main/events.js';
-setEventWindowProvider(() => BrowserWindow.getAllWindows());
 import { createProviderSignInWatch } from './main/provider-sign-in-watch.js';
 import { canUndoTheme, configureThemeStore, deleteTheme, duplicateTheme, getTheme, listThemes, recordSceneError, setVideoPoster, videoForPoster, renameTheme, resetThemeValues, setActiveTheme, setThemeSaved, setThemeValues, adoptLegacyThemesAnimate, setThemesAnimate, themeAssetPath, undoTheme } from './main/ui-themes-store.js';
 import { isThemeAssetName, isVideoAsset } from './ui-themes.js';
@@ -102,8 +101,16 @@ import { configureWorkspaceSync, initWorkspaceSync, notifyAccountChanged as noti
 import { disposeSnapShot, registerSnapShotIpc, resolveSnapShotHelper, startSnapShot } from './main/snapshot.js';
 import { createComputerManager, setComputerManager } from './main/computer-tools.js';
 import { createHelperClient } from './main/computer/helper-client.js';
-import { createComputerHud } from './main/computer/hud.js';
+import { createComputerHud, isHudWindow } from './main/computer/hud.js';
 import { normalizeDesktopControlSettings } from './main/computer/policy.js';
+import computerReplWorkerSource from './main/computer/repl-worker.cjs?raw';
+
+// Main app windows only (excludes the floating non-activating Computer Use HUD
+// BrowserWindow so macOS Dock reopen, window-all-closed, focus, and IPC
+// broadcasts never mistake the HUD pill for a main Durango Code window).
+const getAppWindows = () =>
+  BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isHudWindow(win));
+setEventWindowProvider(() => getAppWindows());
 import { startDurangoWorkspaceWatch, stopAllDurangoWorkspaceServers, stopDurangoWorkspaceWatch } from './main/durango-workspaces.js';
 import { registerTerminalManager } from './main/terminal-manager.js';
 import { registerAgentTurnIpc } from './main/ipc/agent-turns.js';
@@ -816,7 +823,7 @@ const publishAccountState = async (session) => {
   const effectiveSession = session === undefined ? await readAccountSession() : session;
   const account = desktopAccountForRenderer(effectiveSession);
   const wasAuthenticated = lastPublishedAccountAuthenticated;
-  for (const window of BrowserWindow.getAllWindows()) {
+  for (const window of getAppWindows()) {
     window.webContents.send('account:changed', account);
   }
   // Only real sign-in/out transitions invalidate account-scoped sync state.
@@ -1008,7 +1015,7 @@ const handleDesktopAuthCallback = async (rawUrl) => {
     void readRepositorySession().catch(() => {});
     warmDurangoKey();
     void installDurangoGitCredentials();
-    const [window] = BrowserWindow.getAllWindows();
+    const [window] = getAppWindows();
     if (window) {
       if (window.isMinimized()) window.restore();
       window.focus();
@@ -1085,7 +1092,7 @@ const handleThemeInstallLink = (rawUrl) => {
   const slug = themeInstallLinkSlug(rawUrl, appProtocol);
   if (!slug) return false;
   pendingThemeInstall = slug;
-  const [window] = BrowserWindow.getAllWindows();
+  const [window] = getAppWindows();
   if (window && !window.isDestroyed()) {
     window.webContents.send('themes:installRequest', slug);
     if (window.isMinimized()) window.restore();
@@ -1096,7 +1103,7 @@ const handleThemeInstallLink = (rawUrl) => {
 };
 
 // orion://thread/<id> (a thread link in a bot reply on durango.sh): opens that thread here.
-const threadOpenLinks = createThreadOpenLinks({ protocol: appProtocol, getWindow: () => BrowserWindow.getAllWindows()[0] ?? null });
+const threadOpenLinks = createThreadOpenLinks({ protocol: appProtocol, getWindow: () => getAppWindows()[0] ?? null });
 
 app.on('second-instance', (_event, argv) => {
   const callbackUrl = argv.find((arg) => isDesktopAuthCallbackUrl(arg));
@@ -1108,7 +1115,7 @@ app.on('second-instance', (_event, argv) => {
   const threadLink = argv.find((arg) => arg.startsWith(`${appProtocol}://thread/`));
   if (threadLink) threadOpenLinks.handle(threadLink);
 
-  const [window] = BrowserWindow.getAllWindows();
+  const [window] = getAppWindows();
   if (window) {
     if (window.isMinimized()) window.restore();
     window.focus();
@@ -1264,6 +1271,11 @@ const createWindow = () => {
   mainWindow.on('blur', sendWindowFocus);
   mainWindow.on('closed', () => {
     if (browserMainWindow === mainWindow) browserMainWindow = null;
+    // Close any hidden/active CUA HUD pill when the last main window closes so
+    // it never prevents Electron from firing `window-all-closed`.
+    if (getAppWindows().length === 0) {
+      computerManager.closeHud();
+    }
   });
   return mainWindow;
 };
@@ -1285,7 +1297,7 @@ const getBrowserManagerInstance = () => {
       getWindow: () =>
         browserMainWindow && !browserMainWindow.isDestroyed()
           ? browserMainWindow
-          : BrowserWindow.getAllWindows().find((window) => !window.isDestroyed()) ?? null,
+          : getAppWindows()[0] ?? null,
       emit: (channel, payload) => sendToAllWindows(channel, payload),
     });
     setBrowserManager(browserManager, { screenshotsDirectory: browserScreenshotsDirectory() });
@@ -1647,7 +1659,7 @@ app.whenReady().then(async () => {
     // closes. Do not recreate an interactive renderer that can only reject
     // new turns while the process is committed to exiting.
     if (appShutdownRequested) return;
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (getAppWindows().length === 0) {
       // Closing the previous window can still be pausing a live /goal and
       // patching that state into the separately persisted transcripts. Do not
       // let a quickly reopened renderer hydrate the older active snapshot and
@@ -1655,7 +1667,7 @@ app.whenReady().then(async () => {
       void waitForPendingAgentShutdowns()
         .then(() => threadsSaveQueue.catch(() => {}))
         .then(() => {
-          if (BrowserWindow.getAllWindows().length === 0) createWindow();
+          if (getAppWindows().length === 0) createWindow();
         });
     }
   });
@@ -1796,7 +1808,7 @@ app.whenReady().then(async () => {
   });
 }).catch((error) => {
   console.error('Fatal error during app startup:', error);
-  if (BrowserWindow.getAllWindows().length === 0) {
+  if (getAppWindows().length === 0) {
     if (app.isReady() && !process.env.CI) {
       try {
         dialog.showErrorBox(
@@ -1918,6 +1930,7 @@ const reapActiveAgentRuns = () => {
 // output is not sent to destroyed webContents and background agents cannot
 // keep working invisibly: a fresh renderer cannot reattach to these runs.
 const disposeRendererBoundWork = () => {
+  computerManager.abortActiveRuns('Application window closed.');
   browserManager?.closeAll();
   unwatchUserActions();
   cancelPendingSubagentRequests();
@@ -2156,7 +2169,7 @@ themeIpc('themes:installCommunity', (slugOrUrl, options) =>
 );
 // T3 Code themes (theme-t3.js): import a file, export one.
 themeIpc('themes:importT3File', async () => {
-  const [window] = BrowserWindow.getAllWindows();
+  const [window] = getAppWindows();
   const result = await dialog.showOpenDialog(window, {
     title: 'Import a T3 Code theme',
     properties: ['openFile'],
@@ -2168,7 +2181,7 @@ themeIpc('themes:importT3File', async () => {
 themeIpc('themes:exportT3', async (id) => {
   const theme = await getTheme(String(id));
   if (!theme) throw new Error('That theme no longer exists.');
-  const [window] = BrowserWindow.getAllWindows();
+  const [window] = getAppWindows();
   const result = await dialog.showSaveDialog(window, {
     title: 'Export for T3 Code',
     defaultPath: path.join(app.getPath('downloads'), t3FileName(theme.name)),
@@ -2686,7 +2699,7 @@ ipcMain.handle('app:openExternalUrl', async (_event, url) => {
 // even if it's minimized or behind another app.
 ipcMain.handle('app:isWindowFocused', (event) => BrowserWindow.fromWebContents(event.sender)?.isFocused() ?? true);
 ipcMain.handle('app:focusWindow', () => {
-  const win = BrowserWindow.getAllWindows()[0];
+  const win = getAppWindows()[0];
   if (!win) return false;
   if (win.isMinimized()) win.restore();
   win.show();
@@ -2933,8 +2946,8 @@ registerSnapShotIpc({ createWindow: () => (appShutdownRequested ? null : createW
 // Durango-owned native Computer Use runtime (`computer_repl` + background AX +
 // tagged CGEvent fallback + floating Takeover HUD).
 const publishComputerState = (state) => {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send('computer:state', state);
+  for (const win of getAppWindows()) {
+    win.webContents.send('computer:state', state);
   }
 };
 
@@ -2947,6 +2960,7 @@ const computerManager = createComputerManager({
     onResume: () => computerManager.resume(),
   }),
   screenshotsDirectory: path.join(getAttachmentDirectoryPath(), 'computer-captures'),
+  workerSource: computerReplWorkerSource,
   onStateChange: () => {
     publishComputerState(computerManager.getState());
   },
@@ -3700,8 +3714,8 @@ const getUsageStore = () => {
   usageStore ??= createUsageStore({
     cacheFile: path.join(app.getPath('userData'), 'usage-cache.json'),
     onProgress: (progress) => {
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) window.webContents.send('usage:progress', progress);
+      for (const window of getAppWindows()) {
+        window.webContents.send('usage:progress', progress);
       }
     },
   });
