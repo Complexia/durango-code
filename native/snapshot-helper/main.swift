@@ -433,7 +433,8 @@ func writeImage(_ image: CGImage, to path: String, format: String, quality: Doub
   guard let dest = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else { return false }
   var props: [CFString: Any] = [:]
   if !isPng {
-    props[kCGImageDestinationLossyCompressionQuality] = max(0.1, min(1.0, quality))
+    let normalized = quality > 1.0 ? (quality / 100.0) : quality
+    props[kCGImageDestinationLossyCompressionQuality] = max(0.1, min(1.0, normalized))
   }
   CGImageDestinationAddImage(dest, image, props as CFDictionary)
   return CGImageDestinationFinalize(dest)
@@ -469,9 +470,10 @@ func captureCommand(_ args: Arguments) -> Never {
   let windowId = intValue(payload["windowId"]) ?? args.string("window-id").flatMap { Int($0) }
   let displayIdParam = intValue(payload["displayId"]) ?? args.string("display-id").flatMap { Int($0) }
   let region = parseRect(payload["region"]) ?? args.doubles("region").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+  let regionSpace = ((payload["regionSpace"] as? String) ?? args.string("region-space") ?? "global").lowercased()
   let maxEdge = max(64, min(4096, intValue(payload["maxEdge"]) ?? args.int("max-edge", 1440)))
   let format = ((payload["format"] as? String) ?? args.string("format") ?? "jpeg").lowercased()
-  let quality = number(payload["quality"]) ?? args.double("quality", 0.82)
+  let quality = number(payload["quality"]) ?? args.double("quality", 0.8)
 
   let displays = collectDisplays()
   var captured: CGImage?
@@ -492,31 +494,47 @@ func captureCommand(_ args: Arguments) -> Never {
       CGWindowID(windowId),
       [.boundsIgnoreFraming, .bestResolution]
     ) ?? fallbackScreencapture(args: ["-l", String(windowId), "-o", "-x"])
-    if let img = captured, let region, region.width > 0, region.height > 0 {
-      // Region is in global screen points or window-relative; if inside window bounds treat as global.
+    if let img = captured, let region {
+      guard region.width > 0, region.height > 0 else {
+        fail("capture region must have positive width and height", code: 2)
+      }
+      let requestedGlobal = regionSpace == "window"
+        ? CGRect(
+            x: logicalBounds.origin.x + region.origin.x,
+            y: logicalBounds.origin.y + region.origin.y,
+            width: region.width,
+            height: region.height
+          )
+        : region
+      let clippedGlobal = logicalBounds.intersection(requestedGlobal)
+      guard !clippedGlobal.isNull, clippedGlobal.width >= 1, clippedGlobal.height >= 1 else {
+        fail("capture region lies outside window bounds")
+      }
       let sx = Double(img.width) / Double(logicalBounds.width)
       let sy = Double(img.height) / Double(logicalBounds.height)
-      let relX = region.origin.x >= logicalBounds.origin.x ? (region.origin.x - logicalBounds.origin.x) : region.origin.x
-      let relY = region.origin.y >= logicalBounds.origin.y ? (region.origin.y - logicalBounds.origin.y) : region.origin.y
-      let cropRect = CGRect(
-        x: max(0, relX * sx),
-        y: max(0, relY * sy),
-        width: min(Double(img.width), region.width * sx),
-        height: min(Double(img.height), region.height * sy)
-      ).integral
-      if let cropped = img.cropping(to: cropRect) {
-        captured = cropped
-        logicalBounds = CGRect(
-          x: logicalBounds.origin.x + relX,
-          y: logicalBounds.origin.y + relY,
-          width: region.width,
-          height: region.height
-        )
+      let px0 = max(0, min(img.width, Int(((clippedGlobal.minX - logicalBounds.minX) * sx).rounded(.down))))
+      let py0 = max(0, min(img.height, Int(((clippedGlobal.minY - logicalBounds.minY) * sy).rounded(.down))))
+      let px1 = max(px0, min(img.width, Int(((clippedGlobal.maxX - logicalBounds.minX) * sx).rounded(.up))))
+      let py1 = max(py0, min(img.height, Int(((clippedGlobal.maxY - logicalBounds.minY) * sy).rounded(.up))))
+      let cropRect = CGRect(x: px0, y: py0, width: px1 - px0, height: py1 - py0)
+      guard cropRect.width >= 1, cropRect.height >= 1, let cropped = img.cropping(to: cropRect) else {
+        fail("could not crop window capture to requested region")
       }
+      let baseOrigin = logicalBounds.origin
+      captured = cropped
+      logicalBounds = CGRect(
+        x: baseOrigin.x + Double(px0) / sx,
+        y: baseOrigin.y + Double(py0) / sy,
+        width: Double(cropped.width) / sx,
+        height: Double(cropped.height) / sy
+      )
     }
   } else {
     let targetDisplay: DisplayInfo
-    if let did = displayIdParam, let found = displays.first(where: { Int($0.id) == did }) {
+    if let did = displayIdParam {
+      guard let found = displays.first(where: { Int($0.id) == did }) else {
+        fail("display \(did) not found")
+      }
       targetDisplay = found
     } else if let main = displays.first(where: { $0.main }) ?? displays.first {
       targetDisplay = main
@@ -525,12 +543,27 @@ func captureCommand(_ args: Arguments) -> Never {
     }
     resolvedDisplayId = Int(targetDisplay.id)
     scale = targetDisplay.scale
-    if let region, region.width > 0, region.height > 0 {
-      logicalBounds = region
-      captured = CGWindowListCreateImage(region, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
+    if let region {
+      guard region.width > 0, region.height > 0 else {
+        fail("capture region must have positive width and height", code: 2)
+      }
+      let requestedGlobal = regionSpace == "display"
+        ? CGRect(
+            x: targetDisplay.bounds.origin.x + region.origin.x,
+            y: targetDisplay.bounds.origin.y + region.origin.y,
+            width: region.width,
+            height: region.height
+          )
+        : region
+      let clippedGlobal = targetDisplay.bounds.intersection(requestedGlobal)
+      guard !clippedGlobal.isNull, clippedGlobal.width >= 1, clippedGlobal.height >= 1 else {
+        fail("capture region lies outside display bounds")
+      }
+      logicalBounds = clippedGlobal
+      captured = CGWindowListCreateImage(clippedGlobal, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
         ?? fallbackScreencapture(args: [
           "-x", "-R",
-          "\(Int(region.origin.x)),\(Int(region.origin.y)),\(Int(region.width)),\(Int(region.height))",
+          "\(Int(clippedGlobal.origin.x)),\(Int(clippedGlobal.origin.y)),\(Int(clippedGlobal.width)),\(Int(clippedGlobal.height))",
         ])
     } else {
       logicalBounds = targetDisplay.bounds
@@ -831,7 +864,9 @@ func accessibilityTree(_ args: Arguments) -> Never {
     let subroleStr = (values[1] as? String).map(stripAX)
     let titleStr = describeValue(values[2])
     let descStr = describeValue(values[3])
-    let valueStr = describeValue(values[4])
+    let isSecureField = (subroleStr == "SecureTextField" || roleStr == "SecureTextField")
+    let rawValueStr = describeValue(values[4])
+    let valueStr = isSecureField ? (rawValueStr == nil ? nil : "••••") : rawValueStr
     let enabledBool = values[5] as? Bool
     let focusedBool = values[6] as? Bool
     let selectedBool = values[7] as? Bool
@@ -892,20 +927,101 @@ func accessibilityTree(_ args: Arguments) -> Never {
   output.finish(truncated: truncated)
 }
 
-// MARK: - ax-action & ax-set-value
+// MARK: - allowedApps scope helpers
+
+func matchesAllowedApps(appName: String, bundleId: String, allowedApps: [String]) -> Bool {
+  let normalizedApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let normalizedBundle = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  for entry in allowedApps {
+    let needle = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if needle.isEmpty { continue }
+    if !normalizedBundle.isEmpty && normalizedBundle == needle { return true }
+    if !normalizedApp.isEmpty && normalizedApp == needle { return true }
+  }
+  return false
+}
+
+func topWindowAt(point: CGPoint) -> (windowId: Int, pid: pid_t, appName: String, bundleId: String)? {
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    as? [[String: Any]]
+  else { return nil }
+  for info in list {
+    let layer = Int(number(info[kCGWindowLayer as String]) ?? 0)
+    if layer != 0 { continue }
+    let alpha = Double(number(info[kCGWindowAlpha as String]) ?? 1)
+    if alpha <= 0.01 { continue }
+    guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+          let pidVal = number(info[kCGWindowOwnerPID as String]),
+          let winNum = number(info[kCGWindowNumber as String])
+    else { continue }
+    let rect = CGRect(
+      x: number(boundsDict["X"]) ?? 0,
+      y: number(boundsDict["Y"]) ?? 0,
+      width: number(boundsDict["Width"]) ?? 0,
+      height: number(boundsDict["Height"]) ?? 0
+    )
+    if rect.contains(point) {
+      let pid = pid_t(pidVal)
+      let running = NSRunningApplication(processIdentifier: pid)
+      let appName = running?.localizedName ?? (info[kCGWindowOwnerName as String] as? String ?? "")
+      let bundleId = running?.bundleIdentifier ?? ""
+      return (Int(winNum), pid, appName, bundleId)
+    }
+  }
+  return nil
+}
+
+func enforceAllowedAppsForPid(_ pid: pid_t, allowedApps: [String]?, context: String) {
+  guard let allowedApps, !allowedApps.isEmpty else { return }
+  let running = NSRunningApplication(processIdentifier: pid)
+  let appName = running?.localizedName ?? ""
+  let bundleId = running?.bundleIdentifier ?? ""
+  if !matchesAllowedApps(appName: appName, bundleId: bundleId, allowedApps: allowedApps) {
+    fail("scope-violation: \(context) target \"\(appName)\" (\(bundleId)) is outside Allowed Apps")
+  }
+}
+
+func enforceAllowedAppsAtPoint(_ point: CGPoint, allowedApps: [String]?, context: String) {
+  guard let allowedApps, !allowedApps.isEmpty else { return }
+  guard let top = topWindowAt(point: point) else {
+    fail("scope-violation: no allowed app window is visible at (\(Int(point.x)), \(Int(point.y))) for \(context)")
+  }
+  if !matchesAllowedApps(appName: top.appName, bundleId: top.bundleId, allowedApps: allowedApps) {
+    fail("scope-violation: \(context) at (\(Int(point.x)), \(Int(point.y))) would hit \"\(top.appName)\" (\(top.bundleId)), which is outside Allowed Apps")
+  }
+}
+
+func enforceAllowedAppsFrontmost(allowedApps: [String]?, context: String) {
+  guard let allowedApps, !allowedApps.isEmpty else { return }
+  guard let front = NSWorkspace.shared.frontmostApplication else {
+    fail("scope-violation: no frontmost application for \(context)")
+  }
+  let appName = front.localizedName ?? ""
+  let bundleId = front.bundleIdentifier ?? ""
+  if !matchesAllowedApps(appName: appName, bundleId: bundleId, allowedApps: allowedApps) {
+    fail("scope-violation: frontmost app \"\(appName)\" (\(bundleId)) is outside Allowed Apps for \(context)")
+  }
+}
+
+// MARK: - ax-action, ax-set-value & ax-get-value
 
 func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget: AXBudget) {
   guard AXIsProcessTrusted() else { fail("accessibility-denied") }
   let windowId = intValue(payload["windowId"])
+  let allowedApps = payload["allowedApps"] as? [String]
   var pidVal = intValue(payload["pid"]).map { Int32($0) }
   var bounds = parseRect(payload["windowBounds"])
   var title = payload["title"] as? String
-  if let windowId, let info = cgWindowInfo(windowId: windowId) {
+  if let windowId {
+    guard let info = cgWindowInfo(windowId: windowId) else {
+      fail("stale-element: window \(windowId) no longer exists", extra: ["stale": true, "fallbackRecommended": false])
+    }
     if pidVal == nil { pidVal = info.pid }
     if bounds == nil { bounds = info.bounds }
     if title == nil && !info.title.isEmpty { title = info.title }
   }
   guard let pid = pidVal else { fail("pid or windowId is required", code: 2) }
+  enforceAllowedAppsForPid(pid, allowedApps: allowedApps, context: "AX operation")
   let path = (payload["path"] as? [Any])?.compactMap { intValue($0) } ?? []
   let deadlineMs = max(200, min(10000, intValue(payload["deadlineMs"]) ?? 2500))
   let budget = AXBudget(deadline: Date().addingTimeInterval(Double(deadlineMs) / 1000))
@@ -920,29 +1036,57 @@ func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget:
   do {
     window = try matchWindow(app: app, bounds: bounds, title: title, budget: budget)
   } catch {
-    fail("ax-timeout", extra: ["fallbackRecommended": true])
+    fail("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
   }
   guard let matchedWindow = window else {
-    fail("no-ax-window", extra: ["fallbackRecommended": true])
+    fail("no-ax-window", extra: ["stale": true, "fallbackRecommended": false])
+  }
+
+  if let expectedWinTitle = title, !expectedWinTitle.isEmpty, bounds != nil, budget.arm(matchedWindow) {
+    let actualWinTitle = (axCopy(matchedWindow, kAXTitleAttribute) as? String) ?? ""
+    if !actualWinTitle.isEmpty && actualWinTitle != expectedWinTitle {
+      fail(
+        "stale-element: window title changed from \"\(expectedWinTitle)\" to \"\(actualWinTitle)\"",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
+    }
   }
 
   let target: AXUIElement?
   do {
     target = try walkAXPath(root: matchedWindow, path: path, budget: budget)
   } catch {
-    fail("ax-timeout", extra: ["fallbackRecommended": true])
+    fail("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
   }
   guard let element = target else {
-    fail("stale-element: element path no longer exists", extra: ["fallbackRecommended": true])
+    fail("stale-element: element path no longer exists", extra: ["stale": true, "fallbackRecommended": false])
   }
 
   if let expectedRole = payload["expectedRole"] as? String, !expectedRole.isEmpty, budget.arm(element) {
     let actual = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX) ?? ""
     if actual != stripAX(expectedRole) {
-      fail("stale-element: expected role \(stripAX(expectedRole)), got \(actual)", extra: ["fallbackRecommended": true])
+      fail(
+        "stale-element: expected role \(stripAX(expectedRole)), got \(actual)",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
+    }
+  }
+  if let expectedTitle = payload["expectedTitle"] as? String, !expectedTitle.isEmpty, budget.arm(element) {
+    let actualTitle = describeValue(axCopy(element, kAXTitleAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let actualDesc = describeValue(axCopy(element, kAXDescriptionAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let normExpected = expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if actualTitle != normExpected && actualDesc != normExpected {
+      fail(
+        "stale-element: expected label \"\(normExpected)\", got \"\(actualTitle.isEmpty ? actualDesc : actualTitle)\"",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
     }
   }
   return (element, budget)
+}
+
+func isUnsupportedAXError(_ status: AXError) -> Bool {
+  status == .actionUnsupported || status == .attributeUnsupported || status == .notImplemented || status == .noValue
 }
 
 func axActionCommand() -> Never {
@@ -952,16 +1096,18 @@ func axActionCommand() -> Never {
   }
   let (element, budget) = resolveAXTarget(payload)
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": true])
+    fail("ax-timeout", extra: ["fallbackRecommended": false])
   }
   let status = AXUIElementPerformAction(element, action as CFString)
   if status == .success {
     emit(["ok": true, "performed": action])
     exit(0)
   }
+  let unsupported = isUnsupportedAXError(status)
   fail("AXUIElementPerformAction(\(action)) failed with code \(status.rawValue)", extra: [
     "axError": Int(status.rawValue),
-    "fallbackRecommended": true,
+    "unsupported": unsupported,
+    "fallbackRecommended": unsupported,
   ])
 }
 
@@ -972,28 +1118,53 @@ func axSetValueCommand() -> Never {
   }
   let (element, budget) = resolveAXTarget(payload)
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": true])
+    fail("ax-timeout", extra: ["fallbackRecommended": false])
   }
   var settable: DarwinBoolean = false
   let check = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
   guard check == .success, settable.boolValue else {
-    fail("element value is not settable via AX", extra: ["fallbackRecommended": true])
+    fail("element value is not settable via AX", extra: ["unsupported": true, "fallbackRecommended": true])
   }
   if budget.arm(element) {
     _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
   }
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": true])
+    fail("ax-timeout", extra: ["fallbackRecommended": false])
   }
   let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
   if status == .success {
     emit(["ok": true])
     exit(0)
   }
+  let unsupported = isUnsupportedAXError(status)
   fail("AXUIElementSetAttributeValue failed with code \(status.rawValue)", extra: [
     "axError": Int(status.rawValue),
-    "fallbackRecommended": true,
+    "unsupported": unsupported,
+    "fallbackRecommended": unsupported,
   ])
+}
+
+func axGetValueCommand() -> Never {
+  let payload = readStdinJson()
+  let (element, budget) = resolveAXTarget(payload)
+  guard budget.arm(element) else { fail("ax-timeout") }
+  let role = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX)
+  let subrole = (axCopy(element, kAXSubroleAttribute) as? String).map(stripAX)
+  if role == "SecureTextField" || subrole == "SecureTextField" {
+    fail("cannot read raw value from a secure text field")
+  }
+  guard budget.arm(element) else { fail("ax-timeout") }
+  let raw = axCopy(element, kAXValueAttribute)
+  var str = ""
+  if let s = raw as? String {
+    str = s
+  } else if let attr = raw as? NSAttributedString {
+    str = attr.string
+  } else if let n = raw as? NSNumber {
+    str = n.stringValue
+  }
+  emit(["ok": true, "value": str])
+  exit(0)
 }
 
 // MARK: - input (CGEvent, tagged with durangoSyntheticEventTag)
@@ -1058,10 +1229,65 @@ func mouseTypes(button: String) -> (down: CGEventType, up: CGEventType, drag: CG
   }
 }
 
+enum TypeStep {
+  case text([UniChar])
+  case special(CGKeyCode)
+}
+
+// Builds typing events on Unicode scalar boundaries (max 16 UTF-16 code units
+// per chunk so 4-byte emoji surrogate pairs are never split) and normalizes
+// CRLF into a single Return key event.
+func buildTypePlan(_ text: String) -> [TypeStep] {
+  var steps: [TypeStep] = []
+  var chunk: [UniChar] = []
+  let flush = {
+    if !chunk.isEmpty {
+      steps.append(.text(chunk))
+      chunk.removeAll(keepingCapacity: true)
+    }
+  }
+  let scalars = Array(text.unicodeScalars)
+  var i = 0
+  while i < scalars.count {
+    let s = scalars[i]
+    if s == "\r" {
+      flush()
+      steps.append(.special(36))
+      if i + 1 < scalars.count && scalars[i + 1] == "\n" {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if s == "\n" {
+      flush()
+      steps.append(.special(36))
+      i += 1
+      continue
+    }
+    if s == "\t" {
+      flush()
+      steps.append(.special(48))
+      i += 1
+      continue
+    }
+    let units = Array(s.utf16)
+    if chunk.count + units.count > 16 {
+      flush()
+    }
+    chunk.append(contentsOf: units)
+    i += 1
+  }
+  flush()
+  return steps
+}
+
 func inputCommand(_ args: Arguments) -> Never {
   let dryRun = args.has("dry-run")
   let payload = readStdinJson()
   guard let op = payload["op"] as? String else { fail("input requires an `op` field", code: 2) }
+  let allowedApps = payload["allowedApps"] as? [String]
   if !dryRun {
     guard AXIsProcessTrusted() else { fail("accessibility-denied") }
   }
@@ -1078,6 +1304,7 @@ func inputCommand(_ args: Arguments) -> Never {
       exit(0)
     }
     let pt = CGPoint(x: x, y: y)
+    enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "move")
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
       postEvent(move)
     }
@@ -1096,6 +1323,7 @@ func inputCommand(_ args: Arguments) -> Never {
       exit(0)
     }
     let pt = CGPoint(x: x, y: y)
+    enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "click")
     let types = mouseTypes(button: button)
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: types.cgButton) {
       if !mods.isEmpty { move.flags = mods }
@@ -1134,11 +1362,37 @@ func inputCommand(_ args: Arguments) -> Never {
     let types = mouseTypes(button: button)
     let start = CGPoint(x: fromX, y: fromY)
     let end = CGPoint(x: toX, y: toY)
+    enforceAllowedAppsAtPoint(start, allowedApps: allowedApps, context: "drag start")
+    enforceAllowedAppsAtPoint(end, allowedApps: allowedApps, context: "drag end")
+
+    // Release the held mouse button cleanly if the parent cancels via SIGTERM.
+    let dragLock = NSLock()
+    var dragDown = false
+    var currentPt = start
+    signal(SIGTERM, SIG_IGN)
+    let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
+    termSource.setEventHandler {
+      dragLock.lock()
+      let held = dragDown
+      let pt = currentPt
+      dragDown = false
+      dragLock.unlock()
+      if held, let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: pt, mouseButton: types.cgButton) {
+        postEvent(up)
+      }
+      exit(143)
+    }
+    termSource.resume()
+
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: types.cgButton) {
       postEvent(move)
       usleep(15_000)
     }
     if let down = CGEvent(mouseEventSource: source, mouseType: types.down, mouseCursorPosition: start, mouseButton: types.cgButton) {
+      dragLock.lock()
+      dragDown = true
+      currentPt = start
+      dragLock.unlock()
       postEvent(down)
       usleep(20_000)
     }
@@ -1146,14 +1400,22 @@ func inputCommand(_ args: Arguments) -> Never {
     for step in 1...steps {
       let t = Double(step) / Double(steps)
       let pt = CGPoint(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
+      dragLock.lock()
+      currentPt = pt
+      dragLock.unlock()
       if let drag = CGEvent(mouseEventSource: source, mouseType: types.drag, mouseCursorPosition: pt, mouseButton: types.cgButton) {
         postEvent(drag)
       }
       usleep(stepSleep)
     }
-    if let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: end, mouseButton: types.cgButton) {
+    dragLock.lock()
+    let stillHeld = dragDown
+    dragDown = false
+    dragLock.unlock()
+    if stillHeld, let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: end, mouseButton: types.cgButton) {
       postEvent(up)
     }
+    termSource.cancel()
     emit(["ok": true, "op": op, "steps": steps])
     exit(0)
 
@@ -1166,10 +1428,15 @@ func inputCommand(_ args: Arguments) -> Never {
       emit(["ok": true, "dryRun": true, "op": op, "dx": Int(dx), "dy": Int(dy)])
       exit(0)
     }
-    if let x, let y,
-       let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left) {
-      postEvent(move)
-      usleep(10_000)
+    if let x, let y {
+      let pt = CGPoint(x: x, y: y)
+      enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "scroll")
+      if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        postEvent(move)
+        usleep(10_000)
+      }
+    } else if let cursor = CGEvent(source: nil)?.location {
+      enforceAllowedAppsAtPoint(cursor, allowedApps: allowedApps, context: "scroll")
     }
     // macOS CGEvent scroll wheel: positive wheel1 scrolls UP, negative scrolls DOWN.
     // Invert standard web/screen dy (positive = down) to macOS wheel convention.
@@ -1182,19 +1449,39 @@ func inputCommand(_ args: Arguments) -> Never {
   case "type":
     guard let text = payload["text"] as? String else { fail("type requires a string `text`", code: 2) }
     let delayMs = max(0, min(100, intValue(payload["delayMs"]) ?? 4))
+    let plan = buildTypePlan(text)
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "length": text.count])
+      var chunkSizes: [Int] = []
+      var returns = 0
+      var tabs = 0
+      var splitSurrogate = false
+      for step in plan {
+        switch step {
+        case .text(let units):
+          chunkSizes.append(units.count)
+          if let last = units.last, (0xD800...0xDBFF).contains(last) { splitSurrogate = true }
+          if let first = units.first, (0xDC00...0xDFFF).contains(first) { splitSurrogate = true }
+        case .special(36): returns += 1
+        case .special(48): tabs += 1
+        default: break
+        }
+      }
+      emit([
+        "ok": true,
+        "dryRun": true,
+        "op": op,
+        "length": text.count,
+        "chunkSizes": chunkSizes,
+        "returns": returns,
+        "tabs": tabs,
+        "splitSurrogate": splitSurrogate,
+      ])
       exit(0)
     }
-    // Split on newlines/tabs so Return/Tab synthesize proper key events, and
-    // feed other text in small UTF-16 chunks via CGEventKeyboardSetUnicodeString.
-    var buffer: [UniChar] = []
-    let flushBuffer = {
-      guard !buffer.isEmpty else { return }
-      var start = 0
-      while start < buffer.count {
-        let end = min(buffer.count, start + 16)
-        var slice = Array(buffer[start..<end])
+    enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "type")
+    for step in plan {
+      switch step {
+      case .text(var slice):
         if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
            let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
           down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
@@ -1202,30 +1489,15 @@ func inputCommand(_ args: Arguments) -> Never {
           postEvent(down)
           postEvent(up)
         }
-        start = end
-        if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
-      }
-      buffer.removeAll(keepingCapacity: true)
-    }
-    let tapSpecial: (CGKeyCode) -> Void = { keyCode in
-      flushBuffer()
-      if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-         let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-        postEvent(down)
-        postEvent(up)
+      case .special(let keyCode):
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+          postEvent(down)
+          postEvent(up)
+        }
       }
       if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
     }
-    for scalar in text.unicodeScalars {
-      if scalar == "\n" || scalar == "\r" {
-        tapSpecial(36)
-      } else if scalar == "\t" {
-        tapSpecial(48)
-      } else {
-        for unit in scalar.utf16 { buffer.append(unit) }
-      }
-    }
-    flushBuffer()
     emit(["ok": true, "op": op, "length": text.count])
     exit(0)
 
@@ -1233,7 +1505,6 @@ func inputCommand(_ args: Arguments) -> Never {
     guard let keyRaw = payload["key"] as? String, !keyRaw.isEmpty else {
       fail("press requires a `key` string", code: 2)
     }
-    // Allow either chord string ("Cmd+Shift+P") or key + separate modifiers array.
     let parts = keyRaw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
     var modsList = (payload["modifiers"] as? [String]) ?? []
     let keyToken: String
@@ -1255,6 +1526,7 @@ func inputCommand(_ args: Arguments) -> Never {
       emit(["ok": true, "dryRun": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode), "modifiers": mods.rawValue])
       exit(0)
     }
+    enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "press")
     if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
        let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
       if !mods.isEmpty {
@@ -1323,10 +1595,12 @@ func appCommand() -> Never {
   let bundleId = payload["bundleId"] as? String
   let pidParam = intValue(payload["pid"])
   let windowId = intValue(payload["windowId"])
+  let allowedApps = payload["allowedApps"] as? [String]
 
   switch action {
   case "launch":
     if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
+      enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "launch")
       running.activate(options: [.activateIgnoringOtherApps])
       emit([
         "ok": true,
@@ -1339,6 +1613,16 @@ func appCommand() -> Never {
     }
     guard let url = resolveAppUrl(bundleId: bundleId, name: name) else {
       fail("could not find application \(bundleId ?? name ?? "(unspecified)")")
+    }
+    if let allowedApps, !allowedApps.isEmpty {
+      let bundle = Bundle(url: url)
+      let resolvedBid = bundle?.bundleIdentifier ?? ""
+      let resolvedName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+        ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+        ?? url.deletingPathExtension().lastPathComponent
+      if !matchesAllowedApps(appName: resolvedName, bundleId: resolvedBid, allowedApps: allowedApps) {
+        fail("scope-violation: cannot launch \"\(resolvedName)\" (\(resolvedBid)), outside Allowed Apps")
+      }
     }
     let sem = DispatchSemaphore(value: 0)
     var launchedApp: NSRunningApplication?
@@ -1362,6 +1646,7 @@ func appCommand() -> Never {
 
   case "focus":
     if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
+      enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "focus")
       running.activate(options: [.activateIgnoringOtherApps])
       emit([
         "ok": true,
@@ -1377,6 +1662,7 @@ func appCommand() -> Never {
     guard let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) else {
       fail("application is not running")
     }
+    enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "hide")
     running.hide()
     emit(["ok": true, "pid": Int(running.processIdentifier), "app": running.localizedName ?? ""])
     exit(0)
@@ -1385,6 +1671,7 @@ func appCommand() -> Never {
     guard let windowId, let info = cgWindowInfo(windowId: windowId) else {
       fail("window not found")
     }
+    enforceAllowedAppsForPid(info.pid, allowedApps: allowedApps, context: "focus-window")
     let running = NSRunningApplication(processIdentifier: info.pid)
     running?.activate(options: [.activateIgnoringOtherApps])
     if AXIsProcessTrusted() {
@@ -1411,9 +1698,42 @@ func appCommand() -> Never {
 
 // MARK: - clipboard
 
+let textOnlyPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
+  .string,
+  .rtf,
+  .rtfd,
+  .html,
+  NSPasteboard.PasteboardType("public.utf8-plain-text"),
+  NSPasteboard.PasteboardType("public.utf16-plain-text"),
+  NSPasteboard.PasteboardType("public.utf16-external-plain-text"),
+  NSPasteboard.PasteboardType("NSStringPboardType"),
+  NSPasteboard.PasteboardType("com.apple.traditional-mac-plain-text"),
+]
+
+func pasteboardHasNonText(_ pb: NSPasteboard) -> Bool {
+  guard let items = pb.pasteboardItems, !items.isEmpty else { return false }
+  for item in items {
+    for type in item.types {
+      let raw = type.rawValue
+      // Ignore transient/marker types; flag real non-text content (images, files, PDFs).
+      if raw.hasPrefix("org.nspasteboard.") || raw.hasPrefix("dyn.") { continue }
+      if !textOnlyPasteboardTypes.contains(type) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 func clipboardGetCommand() -> Never {
-  let text = NSPasteboard.general.string(forType: .string) ?? ""
-  emit(["ok": true, "text": text])
+  let pb = NSPasteboard.general
+  let text = pb.string(forType: .string) ?? ""
+  emit([
+    "ok": true,
+    "text": text,
+    "changeCount": pb.changeCount,
+    "hasNonText": pasteboardHasNonText(pb),
+  ])
   exit(0)
 }
 
@@ -1421,10 +1741,13 @@ func clipboardSetCommand() -> Never {
   let payload = readStdinJson()
   guard let text = payload["text"] as? String else { fail("clipboard-set requires a string `text`", code: 2) }
   let pb = NSPasteboard.general
+  if let expectedChangeCount = intValue(payload["expectedChangeCount"]), pb.changeCount != expectedChangeCount {
+    fail("clipboard-changed", extra: ["changeCount": pb.changeCount])
+  }
   pb.clearContents()
   let ok = pb.setString(text, forType: .string)
   if !ok { fail("could not write to clipboard") }
-  emit(["ok": true, "length": text.count])
+  emit(["ok": true, "length": text.count, "changeCount": pb.changeCount])
   exit(0)
 }
 
@@ -1446,10 +1769,11 @@ func takeoverCheckStep(
   escDown: Bool,
   wasEscDown: Bool,
   expected: ExpectedCursor?,
+  suppressEscUntilMs: Double,
   nowMs: Double,
   threshold: Double
 ) -> (reason: String?, nextCursor: CGPoint) {
-  if escDown && !wasEscDown {
+  if escDown && !wasEscDown && nowMs > suppressEscUntilMs {
     return ("escape", cursor)
   }
   if let expected, nowMs <= expected.untilMs {
@@ -1484,6 +1808,7 @@ func watchTakeover(_ args: Arguments) -> Never {
 
   let lock = NSLock()
   var expected: ExpectedCursor? = nil
+  var suppressEscUntilMs: Double = 0
   var paused = false
   var shouldResetCursor = false
   var stdinClosed = false
@@ -1500,6 +1825,9 @@ func watchTakeover(_ args: Arguments) -> Never {
         let nowMs = Date().timeIntervalSince1970 * 1000
         let untilMs = number(exp["untilMs"]) ?? (nowMs + 1200)
         expected = ExpectedCursor(x: x, y: y, untilMs: untilMs)
+      }
+      if let until = number(obj["suppressEscUntilMs"]) {
+        suppressEscUntilMs = max(suppressEscUntilMs, until)
       }
       if let p = obj["pause"] as? Bool {
         paused = p
@@ -1525,6 +1853,7 @@ func watchTakeover(_ args: Arguments) -> Never {
     let isPaused = paused
     let closed = stdinClosed
     let currentExpected = expected
+    let currentSuppressEsc = suppressEscUntilMs
     if shouldResetCursor {
       lastCursor = CGEvent(source: nil)?.location
       shouldResetCursor = false
@@ -1542,6 +1871,7 @@ func watchTakeover(_ args: Arguments) -> Never {
         escDown: escDown,
         wasEscDown: wasEscDown,
         expected: currentExpected,
+        suppressEscUntilMs: currentSuppressEsc,
         nowMs: nowMs,
         threshold: threshold
       )
@@ -1571,6 +1901,7 @@ func takeoverStepsCommand() -> Never {
     let cursor = CGPoint(x: number(item["x"]) ?? 0, y: number(item["y"]) ?? 0)
     let escDown = (item["esc"] as? Bool) ?? false
     let nowMs = number(item["nowMs"]) ?? Double(index * 50)
+    let suppressEscUntilMs = number(item["suppressEscUntilMs"]) ?? 0
     var expected: ExpectedCursor? = nil
     if let exp = item["expect"] as? [String: Any],
        let ex = number(exp["x"]), let ey = number(exp["y"]) {
@@ -1582,6 +1913,7 @@ func takeoverStepsCommand() -> Never {
       escDown: escDown,
       wasEscDown: wasEscDown,
       expected: expected,
+      suppressEscUntilMs: suppressEscUntilMs,
       nowMs: nowMs,
       threshold: threshold
     )
@@ -1601,7 +1933,7 @@ func takeoverStepsCommand() -> Never {
 let argv = CommandLine.arguments
 guard argv.count >= 2 else {
   fail(
-    "usage: durango-snapshot <version|displays|windows|capture|ax|ax-action|ax-set-value|input|app|clipboard-get|clipboard-set|watch-modifiers|watch-takeover|trigger-steps|takeover-steps> [options]",
+    "usage: durango-snapshot <version|displays|windows|capture|ax|ax-action|ax-set-value|ax-get-value|input|app|clipboard-get|clipboard-set|watch-modifiers|watch-takeover|trigger-steps|takeover-steps> [options]",
     code: 2
   )
 }
@@ -1616,6 +1948,7 @@ case "capture": captureCommand(args)
 case "ax": accessibilityTree(args)
 case "ax-action": axActionCommand()
 case "ax-set-value": axSetValueCommand()
+case "ax-get-value": axGetValueCommand()
 case "input": inputCommand(args)
 case "app": appCommand()
 case "clipboard-get": clipboardGetCommand()

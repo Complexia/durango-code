@@ -115,6 +115,20 @@ if (hasSwiftc) {
     });
     assert.equal(typed.ok, true);
     assert.equal(typed.length, 14);
+    assert.equal(typed.returns, 1);
+    assert.equal(typed.splitSurrogate, false);
+
+    // Emoji straddling the 16 UTF-16 unit boundary must NOT be split across chunks,
+    // and CRLF must collapse to a single Return.
+    const tricky = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'type',
+      text: '123456789012345🌍abc\r\nline2\rline3\t!',
+    });
+    assert.equal(tricky.ok, true);
+    assert.equal(tricky.splitSurrogate, false);
+    assert.deepEqual(tricky.chunkSizes, [15, 5, 5, 5, 1]);
+    assert.equal(tricky.returns, 2);
+    assert.equal(tricky.tabs, 1);
 
     const press = runJson(['input', '--stdin-json', '--dry-run'], {
       op: 'press',
@@ -151,20 +165,32 @@ if (hasSwiftc) {
         // Pressing Escape fires takeover once (not while held)
         { x: 900, y: 500, nowMs: 750, esc: true },
         { x: 900, y: 500, nowMs: 800, esc: true },
-        // Releasing and pressing Escape again fires again
+        // Releasing and pressing Escape while suppressed does NOT fire
         { x: 900, y: 500, nowMs: 850, esc: false },
-        { x: 900, y: 500, nowMs: 900, esc: true },
+        { x: 900, y: 500, nowMs: 900, esc: true, suppressEscUntilMs: 1000 },
+        // Releasing and pressing Escape after suppression expires fires
+        { x: 900, y: 500, nowMs: 1050, esc: false },
+        { x: 900, y: 500, nowMs: 1100, esc: true, suppressEscUntilMs: 1000 },
       ],
     });
     assert.equal(res.ok, true);
     assert.deepEqual(res.events, [
       { index: 5, reason: 'mouse' },
       { index: 6, reason: 'escape' },
-      { index: 9, reason: 'escape' },
+      { index: 11, reason: 'escape' },
     ]);
   }
 
-  // --- capture smoke test (only when Screen Recording is granted) -----------
+  // --- clipboard-get metadata -----------------------------------------------
+  {
+    const cb = runJson(['clipboard-get']);
+    assert.equal(cb.ok, true);
+    assert.equal(typeof cb.text, 'string');
+    assert.equal(typeof cb.changeCount, 'number');
+    assert.equal(typeof cb.hasNonText, 'boolean');
+  }
+
+  // --- capture error validation (missing display / out-of-bounds region) ----
   {
     const winInfo = runJson(['windows', '--limit', '1']);
     if (winInfo.screenRecording === true) {
@@ -174,7 +200,7 @@ if (hasSwiftc) {
         const cap = runJson(['capture', '--stdin-json'], {
           maxEdge: 640,
           format: 'jpeg',
-          quality: 0.75,
+          quality: 80, // percentage normalized cleanly to 0.8
           out: outFile,
         });
         assert.equal(cap.ok, true);
@@ -184,6 +210,20 @@ if (hasSwiftc) {
         assert.ok(cap.logicalBounds.width > 0 && cap.logicalBounds.height > 0);
         const stat = await fs.stat(outFile);
         assert.ok(stat.size > 500);
+
+        const missingDisplay = runJson(['capture', '--stdin-json'], {
+          displayId: 99999999,
+          out: path.join(tmpDir, 'bad-display.jpg'),
+        });
+        assert.equal(missingDisplay.ok, false);
+        assert.match(missingDisplay.error, /display 99999999 not found/);
+
+        const outsideRegion = runJson(['capture', '--stdin-json'], {
+          region: { x: 99999, y: 99999, width: 100, height: 100 },
+          out: path.join(tmpDir, 'outside.jpg'),
+        });
+        assert.equal(outsideRegion.ok, false);
+        assert.match(outsideRegion.error, /outside display bounds/);
       } finally {
         await fs.rm(tmpDir, { recursive: true, force: true });
       }
