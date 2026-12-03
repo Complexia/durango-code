@@ -190,8 +190,10 @@ try {
     const userDataDir = path.join(testRoot, 'userData');
     const manifestDir = path.join(testRoot, 'NativeMessagingHosts');
     const shimSource = await fs.readFile(path.join(codeDir, 'src', 'chrome-native-host.cjs'), 'utf8');
+    const shortSocketPath = resolveChromeBridgeSocketPath({ userDataDir: '/home/test/userData', platform: 'linux' });
+    assert.ok(shortSocketPath.includes('chrome-bridge'), 'socket lives in dedicated owner-only subdir');
     const socketPath = resolveChromeBridgeSocketPath({ userDataDir, platform: 'linux' });
-    assert.ok(socketPath.includes('chrome-bridge'), 'socket lives in dedicated owner-only subdir');
+    assert.ok(Buffer.byteLength(socketPath, 'utf8') <= 100, 'resolved socket fits within POSIX sun_path limit');
 
     // Very long userDataDir falls back to owner-specific subdir (never directly in /tmp)
     const tmpFallbackSocket = resolveChromeBridgeSocketPath({
