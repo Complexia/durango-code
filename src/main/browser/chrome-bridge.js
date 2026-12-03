@@ -195,11 +195,34 @@ export const chromeExtensionDirectory = ({
   return isPackaged && resourcesPath ? path.join(resourcesPath, 'chrome') : dev;
 };
 
+const directoriesMatch = async (sourceDir, targetDir) => {
+  try {
+    const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const srcPath = path.join(sourceDir, entry.name);
+      const dstPath = path.join(targetDir, entry.name);
+      if (entry.isDirectory()) {
+        if (!(await directoriesMatch(srcPath, dstPath))) return false;
+      } else if (entry.isFile()) {
+        const [srcStat, dstStat] = await Promise.all([fs.stat(srcPath), fs.stat(dstPath)]);
+        if (!dstStat.isFile() || srcStat.size !== dstStat.size) return false;
+        const [srcBuf, dstBuf] = await Promise.all([fs.readFile(srcPath), fs.readFile(dstPath)]);
+        if (!srcBuf.equals(dstBuf)) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /**
- * On Linux AppImage launches, `process.resourcesPath` lives inside a transient
- * `/tmp/.mount_*` FUSE mount that vanishes when the app exits. Copy the
- * unpacked extension into a stable `userData/chrome-extension` folder so Chrome
- * does not lose its loaded unpacked extension on restart.
+ * Stages the unpacked Chrome extension into a normal, stable
+ * `userData/chrome-extension` folder when the bundled path is unsuitable for
+ * Chrome's "Load unpacked" picker or persistence:
+ * - Linux AppImage mounts (`/tmp/.mount_*`), which disappear on exit.
+ * - macOS `.app` bundles (`/Applications/Durango Code.app/Contents/Resources/chrome`),
+ *   which macOS Open dialogs treat as opaque grayed-out packages.
  */
 export const resolveStableChromeExtensionDir = async ({
   sourceDir,
@@ -207,13 +230,18 @@ export const resolveStableChromeExtensionDir = async ({
   platform = process.platform,
   env = process.env,
 } = {}) => {
+  const sourceStr = String(sourceDir || '');
   const isTransientAppImage =
     platform === 'linux' &&
-    Boolean((typeof env?.APPIMAGE === 'string' && env.APPIMAGE.trim()) || /\/\.mount_/.test(String(sourceDir || '')));
-  if (!isTransientAppImage || !userDataDir || !sourceDir || !fsSync.existsSync(sourceDir)) {
+    Boolean((typeof env?.APPIMAGE === 'string' && env.APPIMAGE.trim()) || /\/\.mount_/.test(sourceStr));
+  const isMacAppBundle = platform === 'darwin' && /\.app(?:\/|$)/i.test(sourceStr);
+  if ((!isTransientAppImage && !isMacAppBundle) || !userDataDir || !sourceDir || !fsSync.existsSync(sourceDir)) {
     return sourceDir;
   }
   const stableDir = path.join(userDataDir, 'chrome-extension');
+  if (await directoriesMatch(sourceDir, stableDir)) {
+    return stableDir;
+  }
   await fs.mkdir(stableDir, { recursive: true });
   await fs.cp(sourceDir, stableDir, { recursive: true, force: true });
   return stableDir;

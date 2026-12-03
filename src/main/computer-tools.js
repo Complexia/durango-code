@@ -30,7 +30,7 @@ export const COMPUTER_TOOLS = [
       'Prefer this over repeated atomic calls for multi-step desktop workflows: batch snapshots, `computer.find(...)`, clicks, typing, `computer.waitFor(...)`, and verification in one turn.',
       'Background-first: `computer.click(ref)` and `computer.type(text, { ref })` use native Accessibility actions (`AXPress` / `AXSetValue`) without hijacking the mouse cursor when supported, automatically falling back to tagged `CGEvent` input.',
       'Persistent across calls in the same thread via `state` / `globalThis` and the latest snapshot refs. Pass `dsr_…` secret refs from `request_secret` directly to `computer.type(...)` (resolved safely outside the VM and scrubbed from outputs).',
-      'Available SDK: `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action, name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)`, `computer.screenshot(opts?)`, `computer.find(query)`, `computer.click(target, opts?)`, `computer.doubleClick(target, opts?)`, `computer.rightClick(target, opts?)`, `computer.drag(from, to, opts?)`, `computer.scroll(targetOrCoords, opts?)`, `computer.type(text, opts?)`, `computer.press(chord)`, `computer.waitFor(matchOrFn, opts?)`, `computer.clipboard.get()`, `computer.clipboard.set(text)`, `computer.sleep(ms)`.',
+      'Available SDK: `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action: "focus"|"launch"|"hide"|"focus-window", name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)` (`{ text, refs, window, image }`), `computer.screenshot(opts?)`, `computer.find(query)`, `computer.click(target, opts?)`, `computer.doubleClick(target, opts?)`, `computer.rightClick(target, opts?)`, `computer.drag(from, to, opts?)`, `computer.scroll(targetOrCoords, opts?)`, `computer.type(text, opts?)`, `computer.press(chord, opts?)`, `computer.waitFor(matchOrFn, opts?)`, `computer.clipboard.get()`, `computer.clipboard.set(text)`, `computer.sleep(ms)`.',
       UNTRUSTED_DESKTOP_NOTE,
     ].join(' '),
     readOnly: false,
@@ -157,8 +157,8 @@ export const COMPUTER_TOOLS = [
         y: { type: 'number', description: 'Target y coordinate.' },
         coord_space: {
           type: 'string',
-          enum: ['image', 'logical', 'window'],
-          description: 'Coordinate space for x/y (default: image when a screenshot exists, else logical).',
+          enum: ['image', 'logical', 'window', 'screen'],
+          description: 'Coordinate space for x/y: "image" (default when a screenshot exists), "logical" (alias "screen"), or "window".',
         },
         from_ref: { type: 'string', description: 'Drag start ref (for action="drag").' },
         to_ref: { type: 'string', description: 'Drag end ref (for action="drag").' },
@@ -171,7 +171,7 @@ export const COMPUTER_TOOLS = [
         modifiers: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Modifier keys held during click (e.g. ["cmd", "shift"]).',
+          description: 'Modifier keys held during click or press (e.g. ["cmd", "shift"]).',
         },
         physical: {
           type: 'boolean',
@@ -191,8 +191,8 @@ export const COMPUTER_TOOLS = [
         amount: { type: 'number', description: 'Scroll magnitude when using direction (default 300).' },
         app_action: {
           type: 'string',
-          enum: ['launch', 'focus', 'hide', 'focus-window'],
-          description: 'App lifecycle operation (for action="app").',
+          enum: ['launch', 'focus', 'activate', 'hide', 'focus-window'],
+          description: 'App lifecycle operation (for action="app"; "activate" is an alias for "focus").',
         },
         name: { type: 'string', description: 'App name (for action="app").' },
         bundle_id: { type: 'string', description: 'App bundle ID (for action="app").' },
@@ -257,8 +257,9 @@ export const computerToolTips = (settings = null, { onDemand = false, loaderHint
   }
   return [
     '# Native Desktop Control (Durango Code)',
-    'Use `mcp__orion__computer_repl` for multi-step native macOS app automation (it runs a persistent sandboxed JS REPL with `computer.snapshot()`, `computer.find()`, `computer.click()`, `computer.type()`, `computer.waitFor()`, and automatic background AX actions before physical mouse/keyboard fallback).',
-    '- Use `computer_state` and `computer_snapshot` for quick read-only inspection, and `computer_action` for single atomic actions.',
+    'Use `mcp__orion__computer_repl` for multi-step native macOS app automation (persistent sandboxed JS REPL with automatic background AX actions before physical mouse/keyboard fallback).',
+    '- REPL SDK: `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action: "focus"|"launch"|"hide"|"focus-window", name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)` → `{ text, refs, window, image }`, `computer.find(query)`, `computer.click(refOrPt, { physical?, double?, button?, modifiers? })`, `computer.doubleClick(refOrPt)`, `computer.rightClick(refOrPt)`, `computer.type(text, { ref?, clear?, submit?, paste?, physical? })`, `computer.press(chord, { modifiers? })`, `computer.scroll(...)`, `computer.drag(...)`, `computer.waitFor(...)`, `computer.sleep(ms)`.',
+    '- For single atomic calls use `computer_state`, `computer_snapshot`, and `computer_action` (`press` accepts chord `"Cmd+Shift+G"` or `key` + `modifiers: ["cmd","shift"]`; `coord_space` is `"image"`, `"logical"`, or `"window"`).',
     scopeNote,
     '- If the user pauses control by pressing Esc, moving the mouse, or clicking Take Over on the floating HUD, stop acting immediately and wait for them to resume.',
   ].join('\n');
@@ -646,7 +647,10 @@ export const createComputerManager = ({
       }
       case 'press': {
         if (typeof args.key !== 'string' || !args.key.trim()) throw new Error('action="press" requires `key`.');
-        return `return await computer.press(${JSON.stringify(args.key.trim())});`;
+        const mods = Array.isArray(args.modifiers) && args.modifiers.length > 0 ? { modifiers: args.modifiers } : null;
+        return mods
+          ? `return await computer.press(${JSON.stringify(args.key.trim())}, ${JSON.stringify(mods)});`
+          : `return await computer.press(${JSON.stringify(args.key.trim())});`;
       }
       case 'scroll': {
         const opts = {

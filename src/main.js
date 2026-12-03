@@ -1430,6 +1430,12 @@ ipcMain.handle('browser:openChromeExtensionFolder', async () => {
   if (!existsSync(dir)) {
     return { ok: false, error: `Extension folder not found at ${dir}` };
   }
+  // Reveal the folder itself in Finder on macOS so users can drag it directly
+  // onto chrome://extensions or drop it into Chrome's Load unpacked picker.
+  if (process.platform === 'darwin' && typeof shell.showItemInFolder === 'function') {
+    shell.showItemInFolder(dir);
+    return { ok: true, path: dir };
+  }
   const err = await shell.openPath(dir);
   if (err) return { ok: false, error: err, path: dir };
   return { ok: true, path: dir };

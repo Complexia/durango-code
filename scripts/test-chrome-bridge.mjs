@@ -259,6 +259,51 @@ try {
     const copiedManifest = JSON.parse(await fs.readFile(path.join(stableExt, 'manifest.json'), 'utf8'));
     assert.equal(copiedManifest.name, 'Durango Code Browser Bridge');
 
+    // macOS .app bundle extension is also staged into userData/chrome-extension so
+    // Chrome's Load unpacked picker never hits a grayed-out opaque .app bundle.
+    const macBundleExtSrc = path.join(testRoot, 'Durango Code.app', 'Contents', 'Resources', 'chrome');
+    const macUserDataDir = path.join(testRoot, 'macUserData');
+    await fs.mkdir(macBundleExtSrc, { recursive: true });
+    await fs.writeFile(path.join(macBundleExtSrc, 'manifest.json'), JSON.stringify({ name: 'Test Ext', version: '1.0.0' }));
+    const macStableExt = await resolveStableChromeExtensionDir({
+      sourceDir: macBundleExtSrc,
+      userDataDir: macUserDataDir,
+      platform: 'darwin',
+    });
+    assert.equal(macStableExt, path.join(macUserDataDir, 'chrome-extension'));
+    assert.equal(
+      JSON.parse(await fs.readFile(path.join(macStableExt, 'manifest.json'), 'utf8')).version,
+      '1.0.0'
+    );
+    // Unchanged poll keeps existing staged file without rewriting it
+    const beforeMtime = (await fs.stat(path.join(macStableExt, 'manifest.json'))).mtimeMs;
+    await new Promise((r) => setTimeout(r, 20));
+    await resolveStableChromeExtensionDir({
+      sourceDir: macBundleExtSrc,
+      userDataDir: macUserDataDir,
+      platform: 'darwin',
+    });
+    const sameMtime = (await fs.stat(path.join(macStableExt, 'manifest.json'))).mtimeMs;
+    assert.equal(sameMtime, beforeMtime, 'unchanged staged extension should not be needlessly rewritten');
+    // Updated app bundle refreshes staged extension automatically
+    await fs.writeFile(path.join(macBundleExtSrc, 'manifest.json'), JSON.stringify({ name: 'Test Ext', version: '1.0.1' }));
+    await resolveStableChromeExtensionDir({
+      sourceDir: macBundleExtSrc,
+      userDataDir: macUserDataDir,
+      platform: 'darwin',
+    });
+    assert.equal(
+      JSON.parse(await fs.readFile(path.join(macStableExt, 'manifest.json'), 'utf8')).version,
+      '1.0.1'
+    );
+    // Non-bundle dev checkout on macOS stays in place
+    const macDevExt = await resolveStableChromeExtensionDir({
+      sourceDir: path.join(codeDir, 'extensions', 'chrome'),
+      userDataDir: macUserDataDir,
+      platform: 'darwin',
+    });
+    assert.equal(macDevExt, path.join(codeDir, 'extensions', 'chrome'));
+
     const afterStatus = getChromeExtensionStatus({
       userDataDir,
       platform: 'linux',

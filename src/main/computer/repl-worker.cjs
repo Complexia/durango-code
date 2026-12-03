@@ -273,10 +273,21 @@ function runComputerReplWorker(req) {
       });
 
       const computerApi = Object.freeze({
+        state(opts) { return callRpc('state', [opts]); },
         displays() { return callRpc('displays', []); },
         windows(opts) { return callRpc('windows', [opts]); },
         app(opts) { return callRpc('app', [opts]); },
-        snapshot(opts) { return callRpc('snapshot', [opts]); },
+        async snapshot(opts) {
+          const res = await callRpc('snapshot', [opts]);
+          if (res && typeof res === 'object' && Array.isArray(res.refs) && !Object.prototype.hasOwnProperty.call(res, 'elements')) {
+            Object.defineProperty(res, 'elements', {
+              enumerable: false,
+              configurable: true,
+              get() { return res.refs; },
+            });
+          }
+          return res;
+        },
         screenshot(opts) { return callRpc('screenshot', [opts]); },
         find(query) {
           assertVmActive();
@@ -288,7 +299,7 @@ function runComputerReplWorker(req) {
         drag(from, to, opts) { return callRpc('drag', [from, to, opts]); },
         scroll(targetOrCoords, opts) { return callRpc('scroll', [targetOrCoords, opts]); },
         type(text, opts) { return callRpc('type', [text, opts]); },
-        press(chord) { return callRpc('press', [chord]); },
+        press(chord, opts) { return callRpc('press', opts !== undefined ? [chord, opts] : [chord]); },
         async waitFor(matchOrFn, opts) {
           if (typeof matchOrFn === 'function') {
             const timeoutMs = Math.min(120000, Math.max(100, Number(opts && opts.timeoutMs) || 10000));

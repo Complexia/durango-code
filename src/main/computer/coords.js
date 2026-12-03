@@ -236,9 +236,10 @@ export const resolveTargetPoint = (
   if (!target || typeof target !== 'object' || !isFiniteNumber(target.x) || !isFiniteNumber(target.y)) {
     return null;
   }
+  const rawSpace = target.coordSpace === 'screen' ? 'logical' : target.coordSpace;
   const space =
-    target.coordSpace === 'image' || target.coordSpace === 'logical' || target.coordSpace === 'window'
-      ? target.coordSpace
+    rawSpace === 'image' || rawSpace === 'logical' || rawSpace === 'window'
+      ? rawSpace
       : defaultCoordSpace === 'image' && extractCaptureMeta(captureMeta)
         ? 'image'
         : 'logical';

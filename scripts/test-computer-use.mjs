@@ -41,7 +41,7 @@ import {
   normalizeDesktopControlSettings,
 } from '../src/main/computer/policy.js';
 import { createHelperClient } from '../src/main/computer/helper-client.js';
-import { createComputerReplManager, parseKeyChord } from '../src/main/computer/repl.js';
+import { createComputerReplManager, parseKeyChord, pickTargetWindow } from '../src/main/computer/repl.js';
 import { buildHudHtml, createComputerHud, isHudWindow } from '../src/main/computer/hud.js';
 import {
   fingerprintClaudeMcpServers,
@@ -1740,6 +1740,244 @@ setInterval(() => {}, 1000);
   assert.equal(callSignals.get('req-keep-running')?.aborted, false);
   assert.equal(res2.result.content[0].text, 'done:req-keep-running');
   assert.deepEqual(cancelledIds, ['req-cancel-me']);
+}
+
+// =============================================================================
+// 10. Ergonomics & reliability regressions (modifiers, single-object click,
+//     state/activate/screen/elements aliases, window filtering, sheet submit)
+// =============================================================================
+{
+  // parseKeyChord supports separate modifiers, object form, and validation
+  assert.deepEqual(parseKeyChord('g', { modifiers: ['cmd', 'shift'] }), { key: 'g', modifiers: ['cmd', 'shift'] });
+  assert.deepEqual(parseKeyChord('g', ['command', 'Shift']), { key: 'g', modifiers: ['cmd', 'shift'] });
+  assert.deepEqual(parseKeyChord({ key: 'g', modifiers: ['meta', 'shift'] }), { key: 'g', modifiers: ['cmd', 'shift'] });
+  assert.deepEqual(parseKeyChord('Cmd+g', { modifiers: ['cmd', 'shift'] }), { key: 'g', modifiers: ['cmd', 'shift'] });
+  assert.throws(() => parseKeyChord('g', { modifiers: ['hyper'] }), /Unknown modifier/);
+
+  // resolveTargetPoint normalizes coordSpace: "screen" -> "logical"
+  assert.deepEqual(resolveTargetPoint({ x: 857, y: 472, coordSpace: 'screen' }), {
+    x: 857,
+    y: 472,
+    coordSpace: 'logical',
+  });
+
+  // pickTargetWindow skips tiny helper windows when matching by app name
+  const chromeWindows = [
+    {
+      windowId: 10885,
+      pid: 1035,
+      app: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      title: 'Extensions - Google Chrome - Roma',
+      layer: 0,
+      onScreen: true,
+      bounds: { x: 0, y: 0, width: 66, height: 20 },
+    },
+    {
+      windowId: 17575,
+      pid: 1035,
+      app: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      title: '',
+      layer: 0,
+      onScreen: true,
+      bounds: { x: 627, y: 393, width: 460, height: 264 },
+    },
+    {
+      windowId: 45,
+      pid: 1035,
+      app: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      title: 'Extensions - Google Chrome',
+      layer: 0,
+      onScreen: true,
+      bounds: { x: 100, y: 40, width: 1528, height: 983 },
+    },
+  ];
+  assert.equal(pickTargetWindow(chromeWindows, 1035, { app: 'Google Chrome' })?.windowId, 17575);
+  assert.equal(
+    pickTargetWindow([chromeWindows[0]], 1035, { app: 'Google Chrome' })?.windowId,
+    10885,
+    'falls back to small window when no ordinary window exists'
+  );
+
+  // Prompt tips include REPL SDK & atomic action cheat sheet
+  const tips = computerToolTips({ enabled: true, toolLoading: 'always' });
+  assert.ok(tips.includes('computer.state'), 'prompt tips list computer.state');
+  assert.ok(tips.includes('computer.press'), 'prompt tips list computer.press');
+  assert.ok(tips.includes('coord_space'), 'prompt tips document coord_space');
+
+  // End-to-end REPL + atomic tool regressions
+  const recorded = [];
+  const ergoDriver = {
+    supported: true,
+    async displays() {
+      return { ok: true, displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1710, height: 1107 } }] };
+    },
+    async windows({ app } = {}) {
+      const list = app
+        ? chromeWindows.filter((w) => w.app.toLowerCase().includes(app.toLowerCase()))
+        : chromeWindows;
+      return { ok: true, activePid: 1035, windows: list };
+    },
+    async capture() {
+      return {
+        ok: true,
+        data: Buffer.from('fake-jpg').toString('base64'),
+        mimeType: 'image/jpeg',
+        imageWidth: 920,
+        imageHeight: 528,
+        scale: 2,
+        logicalBounds: { x: 627, y: 393, width: 460, height: 264 },
+        windowId: 17575,
+      };
+    },
+    async ax() {
+      return {
+        ok: true,
+        pid: 1035,
+        app: 'Google Chrome',
+        title: '',
+        windowBounds: { x: 627, y: 393, width: 460, height: 264 },
+        nodes: [
+          {
+            depth: 0,
+            role: 'AXTextField',
+            title: 'Go to the folder',
+            value: '/old/path',
+            editable: true,
+            focused: true,
+            actions: [], // no AXConfirm advertised (like macOS NSOpenPanel sheet)
+            frame: { x: 642, y: 400, width: 344, height: 22 },
+            path: [0, 0],
+          },
+          {
+            depth: 0,
+            role: 'AXCell',
+            title: 'chrome',
+            value: '',
+            actions: ['AXPress'],
+            frame: { x: 643, y: 461, width: 428, height: 22 },
+            path: [0, 1],
+          },
+        ],
+      };
+    },
+    async axAction(payload) {
+      recorded.push({ op: 'ax-action', payload });
+      return { ok: false, unsupported: true, fallbackRecommended: true };
+    },
+    async axSetValue(payload) {
+      recorded.push({ op: 'ax-set-value', payload });
+      return { ok: true };
+    },
+    async input(payload) {
+      recorded.push({ op: 'input', payload });
+      return { ok: true };
+    },
+    async app(payload) {
+      recorded.push({ op: 'app', payload });
+      return { ok: true, pid: 1035, app: 'Google Chrome', bundleId: 'com.google.Chrome' };
+    },
+    async clipboardGet() {
+      return { ok: true, text: '', hasNonText: false };
+    },
+    async clipboardSet() {
+      return { ok: true, changeCount: 1 };
+    },
+    startTakeoverWatcher() {},
+    stopTakeoverWatcher() {},
+    dispose() {},
+  };
+
+  const ergoMgr = createComputerManager({
+    driver: ergoDriver,
+    settings: { enabled: true, scopeMode: 'all-apps', showHud: false },
+  });
+  setComputerManager(ergoMgr);
+
+  try {
+    // 1. computer_action press forwards modifiers array
+    const pressRes = await runComputerTool(
+      'computer_action',
+      { action: 'press', key: 'g', modifiers: ['cmd', 'shift'] },
+      { threadId: 'ergo-1', accessMode: 'full-access' }
+    );
+    assert.equal(pressRes.ok, true);
+    const pressInput = recorded.findLast((c) => c.op === 'input' && c.payload.op === 'press');
+    assert.deepEqual(pressInput.payload.modifiers, ['cmd', 'shift']);
+    assert.equal(pressInput.payload.key, 'g');
+
+    // 2. computer_repl: press with modifiers, app activate alias, state(), snap.elements alias, single-object click
+    recorded.length = 0;
+    const replRes = await runComputerTool(
+      'computer_repl',
+      {
+        code: `
+          await computer.app({ action: "activate", bundleId: "com.google.Chrome" });
+          await computer.press("g", { modifiers: ["cmd", "shift"] });
+          const st = await computer.state({ app: "Google Chrome" });
+          const snap = await computer.snapshot({ app: "Google Chrome", screenshot: true, interactiveOnly: true });
+          const hasElementsAlias = Array.isArray(snap.elements) && snap.elements.length === snap.refs.length;
+          const elementsNotEnumerable = !Object.keys(snap).includes("elements");
+          const cell = snap.elements.find((e) => e.role === "cell");
+          const dbl = await computer.click({ ref: cell.ref, physical: true, double: true });
+          const field = snap.refs.find((e) => e.editable);
+          const typed = await computer.type("/Applications/Durango Code.app/Contents/Resources/chrome", {
+            ref: field.ref,
+            clear: true,
+            submit: true,
+          });
+          return {
+            windowId: snap.window.windowId,
+            stateWindows: st.windows.length,
+            hasElementsAlias,
+            elementsNotEnumerable,
+            dbl,
+            typed,
+          };
+        `,
+      },
+      { threadId: 'ergo-1', accessMode: 'full-access' }
+    );
+    assert.equal(replRes.ok, true, replRes.text);
+    const parsed = JSON.parse(replRes.text);
+    assert.equal(parsed.windowId, 17575, 'snapshot skips 66x20 helper window');
+    assert.equal(parsed.stateWindows, 3);
+    assert.equal(parsed.hasElementsAlias, true);
+    assert.equal(parsed.elementsNotEnumerable, true);
+    assert.equal(parsed.dbl.method, 'cgevent');
+    assert.equal(parsed.dbl.count, 2);
+    assert.equal(parsed.typed.method, 'ax-set-value');
+    assert.equal(parsed.typed.submitMethod, 'enter');
+
+    // Verify activate normalized to focus
+    const firstAppCall = recorded.find((c) => c.op === 'app');
+    assert.equal(firstAppCall.payload.action, 'focus');
+    // Verify press in REPL forwarded modifiers
+    const replPress = recorded.find((c) => c.op === 'input' && c.payload.op === 'press' && c.payload.key === 'g');
+    assert.deepEqual(replPress.payload.modifiers, ['cmd', 'shift']);
+    // Verify submit fallback focused app + clicked field + pressed Enter without wasting an unsupported AXConfirm call
+    const axConfirmCalls = recorded.filter((c) => c.op === 'ax-action' && c.payload.action === 'AXConfirm');
+    assert.equal(axConfirmCalls.length, 0);
+    const enterPress = recorded.findLast((c) => c.op === 'input' && c.payload.op === 'press');
+    assert.equal(enterPress.payload.key, 'Enter');
+
+    // 3. computer_action accepts coord_space: "screen"
+    const screenClick = await runComputerTool(
+      'computer_action',
+      { action: 'double_click', coord_space: 'screen', x: 857, y: 472 },
+      { threadId: 'ergo-1', accessMode: 'full-access' }
+    );
+    assert.equal(screenClick.ok, true, screenClick.text);
+    const lastClick = recorded.findLast((c) => c.op === 'input' && c.payload.op === 'click');
+    assert.equal(lastClick.payload.x, 857);
+    assert.equal(lastClick.payload.y, 472);
+    assert.equal(lastClick.payload.count, 2);
+  } finally {
+    ergoMgr.dispose();
+    setComputerManager(null);
+  }
 }
 
 console.log('computer-use tests passed');

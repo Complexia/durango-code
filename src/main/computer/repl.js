@@ -97,18 +97,44 @@ const KEY_ALIASES = {
   pagedown: 'PageDown',
 };
 
-/** Parses chords such as "Cmd+Shift+P", "Enter", or "Alt+Space" → `{ key, modifiers }`. */
-export const parseKeyChord = (chord) => {
-  const raw = String(chord ?? '').trim();
+/**
+ * Parses chords such as `"Cmd+Shift+P"`, `"Enter"`, `"Alt+Space"`, or
+ * `(key, { modifiers: ["cmd", "shift"] })` / `({ key, modifiers })` → `{ key, modifiers }`.
+ */
+export const parseKeyChord = (chord, extraModifiers = null) => {
+  let chordStr = chord;
+  let extra = extraModifiers;
+  if (chord && typeof chord === 'object' && !Array.isArray(chord)) {
+    chordStr = chord.key ?? chord.chord ?? '';
+    if (extra === null || extra === undefined) {
+      extra = chord.modifiers ?? null;
+    }
+  }
+  const raw = String(chordStr ?? '').trim();
   if (!raw) throw new Error('Key chord must be a non-empty string (e.g. "Enter", "Cmd+Space").');
   const parts = raw === '+' ? ['+'] : raw.split(/\+(?!$)/).map((part) => part.trim());
   const rawKey = parts.pop();
   if (!rawKey) throw new Error(`Invalid key chord: "${raw}".`);
   const modifiers = [];
-  for (const part of parts) {
-    const mod = MODIFIER_ALIASES[part.toLowerCase()];
-    if (!mod) throw new Error(`Unknown modifier "${part}" in key chord "${raw}".`);
+  const pushModifier = (token, sourceLabel) => {
+    const cleaned = String(token ?? '').trim().toLowerCase();
+    if (!cleaned) return;
+    const mod = MODIFIER_ALIASES[cleaned];
+    if (!mod) throw new Error(`Unknown modifier "${token}" in ${sourceLabel}.`);
     if (!modifiers.includes(mod)) modifiers.push(mod);
+  };
+  for (const part of parts) {
+    pushModifier(part, `key chord "${raw}"`);
+  }
+  const extraList = Array.isArray(extra)
+    ? extra
+    : extra && typeof extra === 'object' && Array.isArray(extra.modifiers)
+      ? extra.modifiers
+      : null;
+  if (extraList) {
+    for (const part of extraList) {
+      pushModifier(part, 'modifiers');
+    }
   }
   const lower = rawKey.toLowerCase();
   let key = KEY_ALIASES[lower] ?? null;
@@ -215,7 +241,10 @@ const normalizeWindowList = (listing) => {
   }));
 };
 
-const pickTargetWindow = (windows, activePid, { windowId, app, displayId } = {}) => {
+const isOrdinaryWindow = (w) =>
+  (w.layer ?? 0) === 0 && w.onScreen !== false && Boolean(w.bounds) && w.bounds.width > 50 && w.bounds.height > 50;
+
+export const pickTargetWindow = (windows, activePid, { windowId, app, displayId } = {}) => {
   if (!Array.isArray(windows) || windows.length === 0) return null;
   const pool =
     displayId !== undefined && displayId !== null
@@ -227,21 +256,23 @@ const pickTargetWindow = (windows, activePid, { windowId, app, displayId } = {})
   }
   if (typeof app === 'string' && app.trim()) {
     const needle = app.trim().replace(/\.app$/i, '').toLowerCase();
-    const exact = pool.find(
+    const exactMatches = pool.filter(
       (w) =>
         w.app.replace(/\.app$/i, '').toLowerCase() === needle ||
         w.bundleId.toLowerCase() === needle
     );
-    if (exact) return exact;
-    return (
-      pool.find(
-        (w) => w.app.toLowerCase().includes(needle) || w.bundleId.toLowerCase().includes(needle)
-      ) ?? null
+    if (exactMatches.length > 0) {
+      return exactMatches.find(isOrdinaryWindow) ?? exactMatches[0];
+    }
+    const subMatches = pool.filter(
+      (w) => w.app.toLowerCase().includes(needle) || w.bundleId.toLowerCase().includes(needle)
     );
+    if (subMatches.length > 0) {
+      return subMatches.find(isOrdinaryWindow) ?? subMatches[0];
+    }
+    return null;
   }
-  const ordinary = pool.filter(
-    (w) => (w.layer ?? 0) === 0 && w.onScreen !== false && w.bounds && w.bounds.width > 50 && w.bounds.height > 50
-  );
+  const ordinary = pool.filter(isOrdinaryWindow);
   if (activePid !== null && activePid !== undefined) {
     const active = ordinary.find((w) => w.pid === activePid);
     if (active) return active;
@@ -726,13 +757,42 @@ export const createComputerReplManager = ({
       };
     };
 
+    const ensureTargetAppFocused = async (entry, call) => {
+      if (!entry || entry.pid === null || entry.pid === undefined || typeof driver.app !== 'function') {
+        return false;
+      }
+      try {
+        await driver.app({ action: 'focus', pid: entry.pid }, { signal: call.signal });
+        assertActive(call);
+        return true;
+      } catch (err) {
+        if (call.signal?.aborted) throw err;
+        return false;
+      }
+    };
+
     const doClick = async (call, target, opts = {}) => {
       const settings = assertMutating(call);
       const resolved = resolveTarget(target);
-      const button = ['left', 'right', 'middle'].includes(opts.button) ? opts.button : 'left';
-      const count = opts.count === 3 ? 3 : opts.count === 2 || opts.double === true ? 2 : 1;
-      const modifiers = Array.isArray(opts.modifiers) ? opts.modifiers : [];
-      const physical = opts.physical === true;
+      // Accept single-object calls like `computer.click({ ref: "e12", physical: true, double: true })`
+      // while letting explicit 2nd-arg `opts` take precedence.
+      const mergedOpts =
+        target && typeof target === 'object'
+          ? {
+              ...(target.button !== undefined ? { button: target.button } : {}),
+              ...(target.count !== undefined ? { count: target.count } : {}),
+              ...(target.double !== undefined ? { double: target.double } : {}),
+              ...(target.modifiers !== undefined ? { modifiers: target.modifiers } : {}),
+              ...(target.physical !== undefined ? { physical: target.physical } : {}),
+              ...(opts && typeof opts === 'object' ? opts : {}),
+            }
+          : opts && typeof opts === 'object'
+            ? opts
+            : {};
+      const button = ['left', 'right', 'middle'].includes(mergedOpts.button) ? mergedOpts.button : 'left';
+      const count = mergedOpts.count === 3 ? 3 : mergedOpts.count === 2 || mergedOpts.double === true ? 2 : 1;
+      const modifiers = Array.isArray(mergedOpts.modifiers) ? mergedOpts.modifiers : [];
+      const physical = mergedOpts.physical === true;
 
       if (resolved.kind === 'ref') {
         const entry = resolved.entry;
@@ -786,6 +846,10 @@ export const createComputerReplManager = ({
         }
         const label = entry.label ? `${entry.role} "${entry.label}"` : entry.ref;
         recordAction(call, 'screen', `${count === 2 ? 'Double-click' : button === 'right' ? 'Right-click' : 'Click'} ${label}`);
+        if (count >= 2 || physical) {
+          const focused = await ensureTargetAppFocused(entry, call);
+          if (focused) await abortableSleep(40, call.signal);
+        }
         await driver.input(
           withAllowedApps(
             {
@@ -979,6 +1043,26 @@ export const createComputerReplManager = ({
     const dispatchRpc = async (call, method, args) => {
       assertActive(call);
       switch (method) {
+        case 'state': {
+          const opts = args[0] ?? {};
+          const [displaysRes, live] = await Promise.all([
+            driver.displays({ signal: call.signal }),
+            fetchLiveWindows(call, {
+              limit: Number.isInteger(opts?.limit) ? opts.limit : undefined,
+              app: typeof opts?.app === 'string' ? opts.app : undefined,
+            }),
+          ]);
+          assertActive(call);
+          const displays = Array.isArray(displaysRes?.displays)
+            ? displaysRes.displays.map((d) => ({ ...d }))
+            : [];
+          return {
+            displays,
+            activePid: live.activePid,
+            windows: live.windows,
+          };
+        }
+
         case 'displays': {
           const res = await driver.displays({ signal: call.signal });
           assertActive(call);
@@ -995,11 +1079,14 @@ export const createComputerReplManager = ({
         }
 
         case 'app': {
-          const opts = args[0] ?? {};
+          const rawOpts = args[0] ?? {};
           const settings = assertMutating(call);
-          if (!opts || typeof opts !== 'object' || !opts.action) {
+          if (!rawOpts || typeof rawOpts !== 'object' || !rawOpts.action) {
             throw new Error('computer.app requires { action: "launch" | "focus" | "hide" | "focus-window", ... }.');
           }
+          const rawAction = String(rawOpts.action).trim().toLowerCase();
+          const normalizedAction = rawAction === 'activate' ? 'focus' : rawAction;
+          const opts = { ...rawOpts, action: normalizedAction };
           if (settings.scopeMode === 'allowed-apps') {
             const hasWindowId = opts.windowId !== undefined && opts.windowId !== null;
             const hasPid = opts.pid !== undefined && opts.pid !== null;
@@ -1325,20 +1412,24 @@ export const createComputerReplManager = ({
               assertActive(call);
               if (axRes?.ok) {
                 const markedSensitive = noteSensitiveIfNeeded();
+                let submitMethod = null;
                 if (opts?.submit === true) {
-                  const confirmed = await driver.axAction(
-                    {
-                      pid: entry.pid,
-                      windowId: entry.windowId,
-                      windowBounds: entry.windowBounds,
-                      title: entry.title || undefined,
-                      path: entry.path,
-                      expectedRole: entry.rawRole,
-                      expectedTitle: entry.titleText || entry.label || undefined,
-                      action: 'AXConfirm',
-                    },
-                    { signal: call.signal }
-                  );
+                  const supportsAxConfirm = Array.isArray(entry.actions) && entry.actions.includes('AXConfirm');
+                  const confirmed = supportsAxConfirm
+                    ? await driver.axAction(
+                        {
+                          pid: entry.pid,
+                          windowId: entry.windowId,
+                          windowBounds: entry.windowBounds,
+                          title: entry.title || undefined,
+                          path: entry.path,
+                          expectedRole: entry.rawRole,
+                          expectedTitle: entry.titleText || entry.label || undefined,
+                          action: 'AXConfirm',
+                        },
+                        { signal: call.signal }
+                      )
+                    : null;
                   assertActive(call);
                   if (confirmed?.stale === true) {
                     const err = new Error(
@@ -1347,7 +1438,12 @@ export const createComputerReplManager = ({
                     err.code = 'STALE_REF';
                     throw err;
                   }
-                  if (!confirmed?.ok) {
+                  if (confirmed?.ok) {
+                    submitMethod = 'ax-confirm';
+                  } else {
+                    submitMethod = 'enter';
+                    const focused = await ensureTargetAppFocused(entry, call);
+                    if (focused) await abortableSleep(40, call.signal);
                     if (entry.logicalCenter) {
                       await driver.input(
                         withAllowedApps(
@@ -1356,6 +1452,7 @@ export const createComputerReplManager = ({
                         ),
                         { signal: call.signal }
                       );
+                      await abortableSleep(40, call.signal);
                     }
                     await driver.input(
                       withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings),
@@ -1369,6 +1466,7 @@ export const createComputerReplManager = ({
                   ref: entry.ref,
                   length: resolvedText.length,
                   secret: usedSecret,
+                  ...(submitMethod ? { submitMethod } : {}),
                   ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
                 };
               }
@@ -1388,6 +1486,10 @@ export const createComputerReplManager = ({
           }
 
           recordAction(call, 'screen', usedSecret ? 'Type [secret]' : `Type ${resolvedText.length} chars`);
+          if (entry) {
+            const focused = await ensureTargetAppFocused(entry, call);
+            if (focused) await abortableSleep(40, call.signal);
+          }
           if (entry?.logicalCenter) {
             await driver.input(
               withAllowedApps(
@@ -1397,6 +1499,7 @@ export const createComputerReplManager = ({
               { signal: call.signal }
             );
             assertActive(call);
+            await abortableSleep(40, call.signal);
           }
           if (opts?.clear === true) {
             await driver.input(withAllowedApps({ op: 'press', key: 'a', modifiers: ['cmd'] }, settings), {
@@ -1477,6 +1580,7 @@ export const createComputerReplManager = ({
           const markedSensitive = noteSensitiveIfNeeded();
 
           if (opts?.submit === true) {
+            await abortableSleep(30, call.signal);
             await driver.input(withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings), {
               signal: call.signal,
             });
@@ -1496,10 +1600,12 @@ export const createComputerReplManager = ({
 
         case 'press': {
           const chord = args[0];
+          const extra = args[1] ?? null;
           const settings = assertMutating(call);
-          const { key, modifiers } = parseKeyChord(chord);
+          const { key, modifiers } = parseKeyChord(chord, extra);
           await verifyLiveActiveAppScope(settings, call);
-          recordAction(call, 'screen', `Press ${chord}`);
+          const summary = modifiers.length > 0 ? `${modifiers.join('+')}+${key}` : key;
+          recordAction(call, 'screen', `Press ${summary}`);
           await driver.input(withAllowedApps({ op: 'press', key, modifiers }, settings), { signal: call.signal });
           assertActive(call);
           return { ok: true, key, modifiers };

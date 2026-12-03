@@ -122,8 +122,9 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
             through the unified <code>browser_*</code> tools — with isolated &ldquo;Durango&rdquo; tab groups, 1-click
             Take over / Hand back, and read-only protection on your existing tabs until you share one.
             <br />
-            Setup: click <strong>Install Native Host</strong>, then open <code>chrome://extensions</code>, enable
-            Developer mode, click <strong>Load unpacked</strong>, and select the opened extension folder.
+            Setup: click <strong>Install Native Host</strong>, open <code>chrome://extensions</code> with Developer
+            mode on, click <strong>Open Extension Folder</strong>, and drag the revealed folder onto the page (or click{' '}
+            <strong>Load unpacked</strong> and select it).
             {installError && (
               <>
                 <br />
