@@ -5,7 +5,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { create } from 'zustand';
 
 mock.module('../src/store', () => ({ useOrionStore: create(() => ({ threads: [] })) }));
-const { MarkdownContent } = await import('../src/app/markdown');
+const {
+  MarkdownBaseDirContext,
+  MarkdownContent,
+  StreamingMarkdownContent,
+  normalizeMarkdownLocalTargets,
+} = await import('../src/app/markdown');
+const { mentionedMediaPaths } = await import('../src/main/bot-reply-extras.js');
 
 const html = (content: string) => renderToStaticMarkup(<MarkdownContent content={content} />);
 const previews = (markup: string) =>
@@ -55,5 +61,121 @@ const inert = html(
 );
 assert.deepEqual(previews(inert), []);
 assert.equal(inert.match(/<img/g)?.length, 1, 'only the embedded image');
+
+const embeddedImgPaths = (markup: string) =>
+  [...markup.matchAll(/<img[^>]*class="markdown-media"[^>]*>/g)].map((match) =>
+    decodeURIComponent(/path=([^&"]+)/.exec(match[0])?.[1] ?? '')
+  );
+
+// Inline markdown image embeds whose local paths contain spaces (e.g. macOS
+// `Application Support/Orion/devices/screenshots/...` and Desktop screenshots
+// with spaces and U+202F narrow no-break spaces) must render as images rather
+// than raw `![alt](path)` text, in both static and streaming markdown.
+const deviceShot =
+  '/Users/complexia/Library/Application Support/Orion/devices/screenshots/dc-2f3d135ae5bf/2026-12-03T22-52-43-113Z.png';
+const desktopShot = '/Users/complexia/Desktop/Screenshot 2026-12-04 at 9.58.37\u202fAM.png';
+const spaceEmbedsMd = [
+  '### Screenshots',
+  '',
+  `![Signed-in Home composer — Dark Mode](${deviceShot})`,
+  '',
+  `![Desktop capture](${desktopShot})`,
+].join('\n');
+
+for (const markup of [
+  html(spaceEmbedsMd),
+  renderToStaticMarkup(<StreamingMarkdownContent content={spaceEmbedsMd} refLinks />),
+]) {
+  assert.deepEqual(embeddedImgPaths(markup), [deviceShot, desktopShot]);
+  assert.match(markup, /alt="Signed-in Home composer — Dark Mode"/);
+  assert.match(markup, /alt="Desktop capture"/);
+  assert.doesNotMatch(markup, /!\[Signed-in Home/, 'raw markdown image syntax must not leak into output');
+  assert.deepEqual(previews(markup), [], 'embedded images are not path previews');
+}
+
+// Embedding a spaced path AND mentioning it in a code span in the same message
+// must not render a duplicate preview image.
+const embedAndCode = html(`![Dark](${deviceShot}) saved at \`${deviceShot}\`.`);
+assert.deepEqual(embeddedImgPaths(embedAndCode), [deviceShot]);
+assert.deepEqual(previews(embedAndCode), []);
+
+// Balanced parens, optional titles, file://, ~/..., relative paths, Windows
+// backslash paths, nested alt brackets, linked images, and multiple per line.
+const parenShot = '/Users/me/Desktop/Screenshot (1).png';
+const fancy = renderToStaticMarkup(
+  <MarkdownBaseDirContext.Provider value={['/Users/me/repo']}>
+    <MarkdownContent
+      content={[
+        `![One](${parenShot} "Dark (Mode)") and ![Home [light]](~/Desktop/Light Mode.png 'Light')`,
+        '',
+        `![File URL](file://${deviceShot})`,
+        '',
+        '![Rel](./my shots/arch diagram.png) ![Bare](shots/dark mode.png)',
+        '',
+        '![Win](C:\\Users\\My Name\\_test\\shot.png)',
+        '',
+        `[![Linked](${deviceShot})](https://example.com)`,
+      ].join('\n')}
+    />
+  </MarkdownBaseDirContext.Provider>
+);
+assert.deepEqual(embeddedImgPaths(fancy), [
+  parenShot,
+  '~/Desktop/Light Mode.png',
+  deviceShot,
+  '/Users/me/repo/./my shots/arch diagram.png',
+  '/Users/me/repo/shots/dark mode.png',
+  'C:/Users/My Name/_test/shot.png',
+  deviceShot,
+]);
+assert.match(fancy, /title="Dark \(Mode\)"/);
+assert.match(fancy, /title="Light"/);
+assert.match(fancy, /alt="Home \[light\]"/);
+assert.match(fancy, /<a href="https:\/\/example\.com"><img class="markdown-media"/);
+
+// Local file links with spaces work too, while non-file parentheticals stay text.
+const fileLinks = html(
+  `Open [the spec](/Users/me/My Documents/spec.md#L10-L20) and [shot](${deviceShot}); leave [cmd](/help me) alone.`
+);
+assert.match(fileLinks, /<a href="\/Users\/me\/My%20Documents\/spec\.md#L10-L20">the spec<\/a>/);
+assert.match(fileLinks, /<a href="\/Users\/complexia\/Library\/Application%20Support\/Orion\/devices\/screenshots\/dc-2f3d135ae5bf\/2026-12-03T22-52-43-113Z\.png">shot<\/a>/);
+assert.deepEqual(previews(fileLinks), [deviceShot], 'linked media paths with spaces still get a preview');
+assert.match(fileLinks, /\[cmd\]\(\/help me\)/, 'non-file text is untouched');
+
+// Valid CommonMark titles without spaces in the destination and already
+// angle-bracketed destinations pass through unchanged.
+assert.equal(
+  normalizeMarkdownLocalTargets('![a](/tmp/shot.png "My caption") ![b](https://example.com/a.png "Web") ![c](</tmp/my shot.png>)'),
+  '![a](/tmp/shot.png "My caption") ![b](https://example.com/a.png "Web") ![c](</tmp/my shot.png>)'
+);
+
+// Code blocks (fenced, tilde, blockquoted) and inline code spans stay verbatim.
+const codeSafe = [
+  `Inline \`![shot](${deviceShot})\` and \`\`![shot](${deviceShot})\`\`.`,
+  '',
+  '```markdown',
+  `![shot](${deviceShot})`,
+  '```',
+  '',
+  '~~~',
+  `![shot](${deviceShot})`,
+  '~~~',
+  '',
+  '> ```md',
+  `> ![shot](${deviceShot})`,
+  '> ```',
+].join('\n');
+assert.equal(normalizeMarkdownLocalTargets(codeSafe), codeSafe);
+assert.equal(html(codeSafe).match(/<img/g), null, 'code examples never render images');
+
+// Bot reply media extraction handles embedded paths with spaces, angle brackets, parens, and titles.
+const botMentioned = mentionedMediaPaths(
+  [
+    `![Dark](${deviceShot})`,
+    `![Bracketed](<${desktopShot}>)`,
+    `![Parens](${parenShot} "Caption")`,
+  ].join('\n')
+);
+assert.deepEqual(botMentioned.paths, [deviceShot, desktopShot, parenShot]);
 
 console.log('media path preview tests passed');

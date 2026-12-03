@@ -37,8 +37,8 @@ export const ATTACH_FILES_TOOL = Object.freeze({
 
 const MEDIA_EXTENSIONS = 'apng|avif|gif|jpe?g|png|svg|webp|mp4|webm|mov|m4v';
 const MEDIA_NAME = new RegExp(`\\.(?:${MEDIA_EXTENSIONS})$`, 'i');
-// Markdown image embeds: ![alt](target) or ![alt](<target>).
-const EMBED = /!\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g;
+// Markdown image embeds: ![alt](target) or ![alt](<target>), including paths with spaces.
+const EMBED = /!\[[^\]\n]*\]\(\s*(?:<([^>\r\n]+)>|((?:[^()\r\n]|\([^()\r\n]*\))+?))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)/g;
 // Absolute (or ~/, file://) paths in prose or code spans, ending at whitespace or punctuation.
 const ABSOLUTE_PATH = /(?<=^|[\s(`'"])(?:file:\/\/|~\/|\/)[^\s`'"<>()[\]]+/g;
 // Bare file names (`a-inbox-list.png`), found next to a folder the text names.
@@ -73,8 +73,8 @@ export const mentionedMediaPaths = (text) => {
   const paths = [];
   const folders = [];
   for (const match of source.matchAll(EMBED)) {
-    const target = match[1];
-    if (/^(?:https?|data|blob):/i.test(target)) continue;
+    const target = (match[1] ?? match[2] ?? '').trim();
+    if (!target || /^(?:https?|data|blob):/i.test(target)) continue;
     if (target.startsWith('/') || target.startsWith('~/') || /^file:\/\//i.test(target)) paths.push(target);
   }
   for (const match of source.matchAll(ABSOLUTE_PATH)) {
@@ -154,7 +154,7 @@ export const messageMediaOf = (text, { home = os.homedir() } = {}) => {
     }
   };
   const stripped = String(text ?? '')
-    .replace(EMBED, (embed, target) => (isFile(target) ? '' : embed))
+    .replace(EMBED, (embed, angleTarget, bareTarget) => (isFile((angleTarget ?? bareTarget ?? '').trim()) ? '' : embed))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { text: stripped || String(text ?? ''), paths };
@@ -174,7 +174,9 @@ export const finishReplyFiles = async (text, replyFiles, { home = os.homedir() }
   if (!files.length) return { text, files };
   const attached = new Set(files.map((file) => file.path));
   const stripped = String(text ?? '')
-    .replace(EMBED, (embed, target) => (attached.has(path.normalize(resolveLocalPath(target, home))) ? '' : embed))
+    .replace(EMBED, (embed, angleTarget, bareTarget) =>
+      attached.has(path.normalize(resolveLocalPath((angleTarget ?? bareTarget ?? '').trim(), home))) ? '' : embed
+    )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { text: stripped, files };

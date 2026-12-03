@@ -4,7 +4,14 @@ import remarkGfm from 'remark-gfm';
 import { MessageCircle, MessageSquare } from 'lucide-react';
 import { toast } from 'sonner';
 import { type Thread, useOrionStore } from '../store';
-import { imageFileNamePattern, isLocalFilePath, localMediaSrc, remoteMediaSrc, videoFileNamePattern } from './attachments';
+import {
+  decodeMediaPath,
+  imageFileNamePattern,
+  isLocalFilePath,
+  localMediaSrc,
+  remoteMediaSrc,
+  videoFileNamePattern,
+} from './attachments';
 import { handleLightboxImageClick } from './imageLightbox';
 import { sourceAttachmentSrc, useSourceAttachmentAccount } from './sourceAttachments';
 import { resolveThreadReference, threadReferencePattern } from './promptContext';
@@ -32,7 +39,7 @@ const bareSourceLocationPattern = /^(?!(?:javascript|data|vbscript|https?|mailto
 // references through so MarkdownMedia can route them via orion-attachment.
 export const markdownUrlTransform = (url: string) =>
   /^(orion-attachment|orion-thread|durango-chat|file):/i.test(url) ||
-  /^[a-zA-Z]:[\\/]/.test(url) ||
+  /^[a-zA-Z]:(?:[\\/]|%5c)/i.test(url) ||
   bareSourceLocationPattern.test(url)
     ? url
     : defaultUrlTransform(url);
@@ -397,8 +404,10 @@ const collectMediaPaths = (node: MarkdownNode, paths: string[]) => {
   }
 };
 
+const mediaPathKey = (value: string) => decodeMediaPath(value);
+
 const collectImageUrls = (node: MarkdownNode, urls: Set<string>) => {
-  if (node.type === 'image' && node.url) urls.add(node.url);
+  if (node.type === 'image' && node.url) urls.add(mediaPathKey(node.url));
   for (const child of node.children ?? []) collectImageUrls(child, urls);
 };
 
@@ -411,8 +420,9 @@ const previewMediaPaths = (node: MarkdownNode, shown: Set<string>) => {
     const paths: string[] = [];
     collectMediaPaths(child, paths);
     for (const path of paths) {
-      if (shown.has(path)) continue;
-      shown.add(path);
+      const key = mediaPathKey(path);
+      if (shown.has(key)) continue;
+      shown.add(key);
       child.children?.push({
         type: 'image',
         url: path,
@@ -587,28 +597,258 @@ const botReplyRemarkPlugins = [remarkGfm, remarkBotRefs, remarkChatReferences, r
 const botReplyRemarkPluginsNoPathPreviews = [remarkGfm, remarkBotRefs, remarkChatReferences];
 const markdownRehypePlugins = [rehypeMarkdownTables];
 
+const localLinkExtensionPattern =
+  /\.[A-Za-z0-9]{1,10}(?:#[^\s]*|:\d+(?::\d+)?(?:-\d+(?::\d+)?)?)?$/;
+const explicitLocalPathPattern = /^(?:\/|~\/|file:\/\/|[a-zA-Z]:[\\/])/i;
+const relativePathPattern = /^\.\.?[\\/]/;
+const nonFileSchemePattern = /^(?:https?|mailto|tel|javascript|vbscript|data|blob):/i;
+const optionalTitlePattern =
+  /^(.*?\S)[ \t]+("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')$/;
+
+const maybeWrapLocalDestination = (inner: string, isImage: boolean): string => {
+  const trimmed = inner.trim();
+  if (!trimmed || trimmed.startsWith('<')) return inner;
+  const leadingLen = inner.length - inner.trimStart().length;
+  const trailingLen = inner.length - inner.trimEnd().length;
+  const leading = inner.slice(0, leadingLen);
+  const trailing = trailingLen > 0 ? inner.slice(inner.length - trailingLen) : '';
+
+  const titleMatch = optionalTitlePattern.exec(trimmed);
+  const rawDest = titleMatch ? titleMatch[1] : trimmed;
+  const titlePart = titleMatch ? ` ${titleMatch[2]}` : '';
+
+  const hasAsciiSpace = /[ \t]/.test(rawDest);
+  const isWindowsBackslash = /^[a-zA-Z]:\\/.test(rawDest);
+  if (!hasAsciiSpace && !isWindowsBackslash) return inner;
+  if (/[<>\r\n]/.test(rawDest) || nonFileSchemePattern.test(rawDest)) return inner;
+
+  const isExplicitLocal = explicitLocalPathPattern.test(rawDest);
+  const isRelative = relativePathPattern.test(rawDest);
+  const isMedia = imageFileNamePattern.test(rawDest) || videoFileNamePattern.test(rawDest);
+
+  const shouldWrap = isImage
+    ? isExplicitLocal || isRelative || isMedia
+    : /^file:\/\//i.test(rawDest) ||
+      ((isExplicitLocal || isRelative) && localLinkExtensionPattern.test(rawDest));
+  if (!shouldWrap) return inner;
+
+  const normalizedDest = isWindowsBackslash ? rawDest.replace(/\\/g, '/') : rawDest;
+  return `${leading}<${normalizedDest}>${titlePart}${trailing}`;
+};
+
+const scanDestinationCloseParen = (text: string, start: number): number => {
+  const isWinPath = /^[ \t]*[a-zA-Z]:\\/.test(text.slice(start, start + 16));
+  let parenDepth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') return -1;
+    if (!isWinPath && ch === '\\' && i + 1 < text.length && text[i + 1] !== '\n' && text[i + 1] !== '\r') {
+      i += 1;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && i > start && (text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '\n' && text[j] !== '\r') {
+        if (text[j] === '\\' && j + 1 < text.length) {
+          j += 2;
+          continue;
+        }
+        if (text[j] === ch) {
+          let k = j + 1;
+          while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k += 1;
+          if (text[k] === ')') return k;
+          break;
+        }
+        j += 1;
+      }
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')') {
+      if (parenDepth === 0) return i;
+      parenDepth -= 1;
+    }
+  }
+  return -1;
+};
+
+const findInlineCodeClose = (text: string, start: number, tickLen: number): number => {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === '\n' || text[i] === '\r') {
+      let j = i + (text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1);
+      while (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '>')) j += 1;
+      if (text[j] === '\n' || text[j] === '\r') return -1;
+      i = j;
+      continue;
+    }
+    if (text[i] === '`') {
+      let run = 1;
+      while (text[i + run] === '`') run += 1;
+      if (run === tickLen) return i;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+};
+
+const rewriteNonFencedSegment = (text: string): string => {
+  if (!text.includes('](')) return text;
+  let out = '';
+  let copyFrom = 0;
+  const brackets: boolean[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r') {
+      const step = ch === '\r' && text[i + 1] === '\n' ? 2 : 1;
+      let j = i + step;
+      while (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '>')) j += 1;
+      if (text[j] === '\n' || text[j] === '\r') brackets.length = 0;
+      i += step;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length && text[i + 1] !== '\n' && text[i + 1] !== '\r') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let tickLen = 1;
+      while (text[i + tickLen] === '`') tickLen += 1;
+      const closeAt = findInlineCodeClose(text, i + tickLen, tickLen);
+      i = closeAt >= 0 ? closeAt + tickLen : i + tickLen;
+      continue;
+    }
+    if (ch === '!' && text[i + 1] === '[') {
+      brackets.push(true);
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      brackets.push(false);
+      i += 1;
+      continue;
+    }
+    if (ch === ']' && brackets.length > 0) {
+      const isImage = brackets.pop()!;
+      if (text[i + 1] === '(') {
+        const closeParen = scanDestinationCloseParen(text, i + 2);
+        if (closeParen >= 0) {
+          const inner = text.slice(i + 2, closeParen);
+          const replaced = maybeWrapLocalDestination(inner, isImage);
+          if (replaced !== inner) {
+            out += text.slice(copyFrom, i + 2) + replaced;
+            copyFrom = closeParen;
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  return copyFrom === 0 ? text : out + text.slice(copyFrom);
+};
+
+const quoteInfoOf = (line: string) => {
+  let depth = 0;
+  let index = 0;
+  while (index < line.length) {
+    let spaces = 0;
+    while (spaces < 3 && line[index + spaces] === ' ') spaces += 1;
+    if (line[index + spaces] !== '>') break;
+    depth += 1;
+    index += spaces + 1;
+    if (line[index] === ' ') index += 1;
+  }
+  return { depth, rest: line.slice(index) };
+};
+
+/**
+ * CommonMark rejects bare link/image destinations containing ASCII spaces
+ * unless wrapped in `<…>`, so local paths like
+ * `/Users/me/Library/Application Support/Orion/devices/screenshots/…png`
+ * emitted by agents would render as raw `![alt](path)` text. Wrap those local
+ * targets in `<…>` outside fenced code blocks and inline code spans before
+ * ReactMarkdown parses them.
+ */
+export const normalizeMarkdownLocalTargets = (content: string): string => {
+  if (!content.includes('](')) return content;
+  const lines = content.split(/(\r\n|\n|\r)/);
+  let fence: { depth: number; char: '`' | '~'; len: number } | null = null;
+  let result = '';
+  let nonFenced = '';
+  let changed = false;
+
+  const flushNonFenced = () => {
+    if (!nonFenced) return;
+    const rewritten = rewriteNonFencedSegment(nonFenced);
+    if (rewritten !== nonFenced) changed = true;
+    result += rewritten;
+    nonFenced = '';
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 2) {
+    const line = lines[idx];
+    const eol = lines[idx + 1] ?? '';
+    const { depth, rest } = quoteInfoOf(line);
+
+    if (fence) {
+      if (depth < fence.depth) {
+        fence = null;
+      } else {
+        result += line + eol;
+        if (depth === fence.depth && isFenceClosingLine(rest, fence.char, fence.len)) {
+          fence = null;
+        }
+        continue;
+      }
+    }
+
+    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (openMatch && !(openMatch[1][0] === '`' && openMatch[2].includes('`'))) {
+      flushNonFenced();
+      fence = { depth, char: openMatch[1][0] as '`' | '~', len: openMatch[1].length };
+      result += line + eol;
+      continue;
+    }
+
+    nonFenced += line + eol;
+  }
+
+  flushNonFenced();
+  return changed ? result : content;
+};
+
 // The rendered blocks of one markdown document, without a container, so the
 // segments of a streaming message can share one `.markdown-content`.
-const MarkdownBlocks: React.FC<{ content: string; pathPreviews?: boolean; refLinks?: boolean }> = React.memo(({ content, pathPreviews = true, refLinks = false }) => (
-  <MarkdownSourceContext.Provider value={content}>
-    <ReactMarkdown
-      remarkPlugins={
-        refLinks
-          ? pathPreviews
-            ? botReplyRemarkPlugins
-            : botReplyRemarkPluginsNoPathPreviews
-          : pathPreviews
-            ? markdownRemarkPlugins
-            : markdownRemarkPluginsNoPathPreviews
-      }
-      rehypePlugins={markdownRehypePlugins}
-      urlTransform={markdownUrlTransform}
-      components={markdownComponents}
-    >
-      {content}
-    </ReactMarkdown>
-  </MarkdownSourceContext.Provider>
-));
+const MarkdownBlocks: React.FC<{ content: string; pathPreviews?: boolean; refLinks?: boolean }> = React.memo(({ content, pathPreviews = true, refLinks = false }) => {
+  const normalized = normalizeMarkdownLocalTargets(content);
+  return (
+    <MarkdownSourceContext.Provider value={normalized}>
+      <ReactMarkdown
+        remarkPlugins={
+          refLinks
+            ? pathPreviews
+              ? botReplyRemarkPlugins
+              : botReplyRemarkPluginsNoPathPreviews
+            : pathPreviews
+              ? markdownRemarkPlugins
+              : markdownRemarkPluginsNoPathPreviews
+        }
+        rehypePlugins={markdownRehypePlugins}
+        urlTransform={markdownUrlTransform}
+        components={markdownComponents}
+      >
+        {normalized}
+      </ReactMarkdown>
+    </MarkdownSourceContext.Provider>
+  );
+});
 
 /**
  * `refLinks`: a bot reply or an agent's message, whose change and thread ids
