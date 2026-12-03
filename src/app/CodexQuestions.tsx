@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { Check, MessageCircleQuestion } from 'lucide-react';
+import { Check, ChevronDown, MessageCircleQuestion } from 'lucide-react';
 import { useOrionStore } from '../store';
 import { ApprovalCard, type ExplainApproval } from './ApprovalCard';
 import { pendingInputCardText, recordBotThreadRequestResolution } from './botThreadRequests';
@@ -151,6 +151,11 @@ const QuestionCard = ({
   const answerFor = (id: string) => [...(answers[id] ?? []), ...(customAnswers[id]?.trim() ? [customAnswers[id]] : [])];
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [collapsed, setCollapsed] = useState(false);
+  const questionCount = request.questions.length;
+  const firstQuestion = request.questions[0];
+  const singleQuestion = questionCount === 1 ? firstQuestion : null;
+  const answeredCount = request.questions.filter((question) => answerFor(question.id).length > 0).length;
   const complete = request.questions.every(
     (question) => question.required === false || answerFor(question.id).length > 0
   );
@@ -229,70 +234,126 @@ const QuestionCard = ({
     );
   }
 
+  const bodyId = `codex-question-body-${request.runId}-${request.requestId}`;
+
   return (
-    <div className="codex-question-card">
-      <div className="codex-question-body">
-        {request.detail && <pre className="agent-request-detail">{request.detail}</pre>}
-        {request.questions.map((question) => (
-          <div key={question.id} className="codex-question">
-            <div className="codex-question-header">
-              <MessageCircleQuestion size={13} aria-hidden="true" />
-              <span>{question.header}</span>
-              {question.multiSelect && <small>Choose any</small>}
-            </div>
-            <label htmlFor={`codex-question-${request.requestId}-${question.id}`}>{question.question}</label>
-            {!!question.options?.length && !question.isSecret && (
-              <div className="codex-question-options" role="group" aria-label={question.header}>
-                {question.options.map((option) => {
-                  const selected = answers[question.id]?.includes(option.label) ?? false;
-                  return (
-                    <button
-                      key={option.label}
-                      type="button"
-                      aria-pressed={selected}
-                      disabled={sending}
-                      onClick={() => {
-                        if (!question.multiSelect) setCustomAnswers((current) => ({ ...current, [question.id]: '' }));
-                        setAnswers((current) => ({ ...current, [question.id]: question.multiSelect
-                          ? (current[question.id]?.includes(option.label)
-                            ? current[question.id].filter((value) => value !== option.label)
-                            : [...(current[question.id] ?? []), option.label])
-                          : [option.label] }));
-                      }}
-                    >
-                      <span className={`codex-question-mark${question.multiSelect ? ' multi' : ''}`} aria-hidden="true">
-                        {selected && <Check size={10} strokeWidth={3} />}
-                      </span>
-                      <span className="codex-question-option-text">
-                        <span>{option.label}</span>
-                        {option.description && <small>{option.description}</small>}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+    <div className={`codex-question-card${collapsed ? ' collapsed' : ''}`}>
+      <button
+        type="button"
+        className="codex-question-topbar"
+        aria-expanded={!collapsed}
+        aria-controls={bodyId}
+        title={collapsed ? 'Expand question' : 'Collapse to read conversation'}
+        onClick={() => setCollapsed((value) => !value)}
+      >
+        <MessageCircleQuestion size={13} className="codex-question-topbar-icon" aria-hidden="true" />
+        {collapsed ? (
+          <span className="codex-question-topbar-summary">
+            {singleQuestion ? (
+              <span>{singleQuestion.question || singleQuestion.header || 'Question'}</span>
+            ) : (
+              <>
+                <strong>{questionCount} questions</strong>
+                {firstQuestion?.question && (
+                  <span className="codex-question-topbar-preview">· {firstQuestion.question}</span>
+                )}
+              </>
             )}
-            {question.allowCustom !== false && <AnswerField
-              id={`codex-question-${request.requestId}-${question.id}`}
-              secret={question.isSecret}
-              placeholder={question.options?.length && !question.isSecret ? 'Or type your own answer…' : 'Your answer…'}
-              value={customAnswers[question.id] ?? ''}
-              disabled={sending}
-              onChange={(value) => {
-                if (!question.multiSelect) setAnswers((current) => ({ ...current, [question.id]: [] }));
-                setCustomAnswers((current) => ({ ...current, [question.id]: value }));
-              }}
-              onSubmit={() => void submit()}
-            />}
+          </span>
+        ) : (
+          <span className="codex-question-topbar-title">
+            {singleQuestion ? singleQuestion.header || 'Question' : `${questionCount} questions`}
+          </span>
+        )}
+        {collapsed && answeredCount > 0 ? (
+          <span className="codex-question-topbar-badge">
+            {questionCount > 1 ? `${answeredCount}/${questionCount} answered` : 'Answered'}
+          </span>
+        ) : !collapsed && singleQuestion?.multiSelect ? (
+          <small className="codex-question-topbar-meta">Choose any</small>
+        ) : !collapsed && questionCount > 1 && answeredCount > 0 ? (
+          <small className="codex-question-topbar-meta">
+            {answeredCount} of {questionCount} answered
+          </small>
+        ) : null}
+        <span className="codex-question-toggle-cue">
+          <span>{collapsed ? 'Show' : 'Hide'}</span>
+          <ChevronDown size={14} className={collapsed ? 'collapsed' : undefined} aria-hidden="true" />
+        </span>
+      </button>
+      {!collapsed && (
+        <>
+          <div id={bodyId} className="codex-question-body">
+            {request.detail && <pre className="agent-request-detail">{request.detail}</pre>}
+            {request.questions.map((question) => (
+              <div key={question.id} className="codex-question">
+                {!singleQuestion && (
+                  <div className="codex-question-header">
+                    <MessageCircleQuestion size={13} aria-hidden="true" />
+                    <span>{question.header}</span>
+                    {question.multiSelect && <small>Choose any</small>}
+                  </div>
+                )}
+                <label htmlFor={`codex-question-${request.requestId}-${question.id}`}>{question.question}</label>
+                {!!question.options?.length && !question.isSecret && (
+                  <div className="codex-question-options" role="group" aria-label={question.header}>
+                    {question.options.map((option) => {
+                      const selected = answers[question.id]?.includes(option.label) ?? false;
+                      return (
+                        <button
+                          key={option.label}
+                          type="button"
+                          aria-pressed={selected}
+                          disabled={sending}
+                          onClick={() => {
+                            if (!question.multiSelect) setCustomAnswers((current) => ({ ...current, [question.id]: '' }));
+                            setAnswers((current) => ({
+                              ...current,
+                              [question.id]: question.multiSelect
+                                ? current[question.id]?.includes(option.label)
+                                  ? current[question.id].filter((value) => value !== option.label)
+                                  : [...(current[question.id] ?? []), option.label]
+                                : [option.label],
+                            }));
+                          }}
+                        >
+                          <span className={`codex-question-mark${question.multiSelect ? ' multi' : ''}`} aria-hidden="true">
+                            {selected && <Check size={10} strokeWidth={3} />}
+                          </span>
+                          <span className="codex-question-option-text">
+                            <span>{option.label}</span>
+                            {option.description && <small>{option.description}</small>}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {question.allowCustom !== false && (
+                  <AnswerField
+                    id={`codex-question-${request.requestId}-${question.id}`}
+                    secret={question.isSecret}
+                    placeholder={question.options?.length && !question.isSecret ? 'Or type your own answer…' : 'Your answer…'}
+                    value={customAnswers[question.id] ?? ''}
+                    disabled={sending}
+                    onChange={(value) => {
+                      if (!question.multiSelect) setAnswers((current) => ({ ...current, [question.id]: [] }));
+                      setCustomAnswers((current) => ({ ...current, [question.id]: value }));
+                    }}
+                    onSubmit={() => void submit()}
+                  />
+                )}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <div className="codex-question-footer">
-        {error && <p role="alert">{error}</p>}
-        <button type="button" className="codex-question-submit" disabled={sending || !complete} onClick={() => void submit()}>
-          {sending ? 'Sending…' : request.questions.length > 1 ? 'Send answers' : 'Send answer'}
-        </button>
-      </div>
+          <div className="codex-question-footer">
+            {error && <p role="alert">{error}</p>}
+            <button type="button" className="codex-question-submit" disabled={sending || !complete} onClick={() => void submit()}>
+              {sending ? 'Sending…' : request.questions.length > 1 ? 'Send answers' : 'Send answer'}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 };

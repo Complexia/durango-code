@@ -160,6 +160,7 @@ export const ApprovalCard = ({
 }) => {
   const [explanation, setExplanation] = useState<ApprovalExplanation | null>(null);
   const [explaining, setExplaining] = useState(Boolean(explain));
+  const [collapsed, setCollapsed] = useState(false);
   useEffect(() => {
     if (!explain) {
       setExplaining(false);
@@ -185,105 +186,142 @@ export const ApprovalCard = ({
 
   const risk = explanation?.risk ?? null;
   return (
-    <div className={`codex-question-card approval-card${risk ? ` risk-${risk}` : ''}`}>
-      <div className="approval-head">
-        <span className="approval-icon" aria-hidden="true">
-          <ToolIcon approval={approval} />
-        </span>
-        <div className="approval-heading">
-          <div className="approval-title">{approval.title}</div>
-          {approval.purpose && <div className="approval-purpose">{approval.purpose}</div>}
-        </div>
-        <span className="approval-tool-chip" title={approval.toolName}>
-          {toolLabel(approval.toolName)}
-        </span>
-      </div>
-      <div className="approval-body">
-        {(explaining || explanation) && (
-          <section className="approval-explain" aria-live="polite">
-            <div className="approval-section-label">
-              <Sparkles size={12} aria-hidden="true" />
-              <span>What it will do</span>
-              {risk && <span className={`approval-risk risk-${risk}`}>{RISK_LABEL[risk]}</span>}
-            </div>
-            {explanation ? (
-              <>
-                <p>{explanation.summary}</p>
-                {explanation.partial && (
-                  <p className="approval-explain-partial">This call is long, so only its first part was explained. Check the rest below.</p>
-                )}
-                {explanation.steps.length > 0 && (
-                  <ol>
-                    {explanation.steps.map((step, index) => (
-                      <li key={index}>{step}</li>
-                    ))}
-                  </ol>
-                )}
-              </>
-            ) : (
-              <div className="approval-explain-loading" aria-label="Explaining this call">
-                <span />
-                <span />
-              </div>
-            )}
-          </section>
-        )}
-        {approval.reason && (
-          <div className="approval-reason">
-            <ShieldAlert size={14} aria-hidden="true" />
-            <div>
-              <strong>Why you're being asked</strong>
-              <span>{approval.reason}</span>
-            </div>
-          </div>
-        )}
-        {approval.warning && (
-          <div className="approval-reason">
-            <ShieldAlert size={14} aria-hidden="true" />
-            <div>
-              <strong>Security note</strong>
-              <span>{approval.warning}</span>
-            </div>
-          </div>
-        )}
-        {approval.command && <CodeBlock label="Command" text={approval.command} />}
-        {approval.path && <CodeBlock label="File" text={approval.path} />}
-        {approval.url && <CodeBlock label="URL" text={approval.url} />}
-        {approval.blockedPath && approval.blockedPath !== approval.path && (
-          <CodeBlock label="Outside the allowed folders" text={approval.blockedPath} />
-        )}
-        {approval.input && <CodeBlock label="Details" text={approval.input} />}
-      </div>
-      <div className="codex-question-footer approval-footer">
-        {error ? (
-          <p role="alert">{error}</p>
-        ) : (
-          <span className="approval-footnote">
-            {approval.allowForThread ? 'Allow once or for this thread' : 'Applies to this call only'}
-          </span>
-        )}
-        <button type="button" className="approval-deny" disabled={sending !== null} onClick={() => onAnswer('Deny')}>
-          {sending === 'Deny' ? 'Denying…' : 'Deny'}
-        </button>
-        {approval.allowForThread && (
-          <button
-            type="button"
-            className="approval-deny"
-            disabled={sending !== null}
-            onClick={() => onAnswer('Allow for this thread')}
-          >
-            {sending === 'Allow for this thread' ? 'Allowing…' : 'Allow for this thread'}
-          </button>
-        )}
+    <div className={`codex-question-card approval-card${risk ? ` risk-${risk}` : ''}${collapsed ? ' collapsed' : ''}`}>
+      {collapsed ? (
         <button
           type="button"
-          className="codex-question-submit approval-allow"
-          disabled={sending !== null}
-          onClick={() => onAnswer('Allow once')}
+          className="approval-head approval-head-collapsed"
+          aria-expanded={false}
+          title="Expand approval"
+          onClick={() => setCollapsed(false)}
         >
-          {sending === 'Allow once' ? 'Allowing…' : 'Allow once'}
+          <span className="approval-icon" aria-hidden="true">
+            <ToolIcon approval={approval} />
+          </span>
+          <span className="approval-heading">
+            <span className="approval-title">{approval.title}</span>
+          </span>
+          <span className="approval-tool-chip" title={approval.toolName}>
+            {toolLabel(approval.toolName)}
+          </span>
+          <span className="codex-question-toggle-cue">
+            <span>Show</span>
+            <ChevronDown size={14} className="collapsed" aria-hidden="true" />
+          </span>
         </button>
-      </div>
+      ) : (
+        <>
+          <div className="approval-head">
+            <span className="approval-icon" aria-hidden="true">
+              <ToolIcon approval={approval} />
+            </span>
+            <div className="approval-heading">
+              <div className="approval-title">{approval.title}</div>
+              {approval.purpose && <div className="approval-purpose">{approval.purpose}</div>}
+            </div>
+            <span className="approval-tool-chip" title={approval.toolName}>
+              {toolLabel(approval.toolName)}
+            </span>
+            <button
+              type="button"
+              className="codex-question-toggle-btn"
+              aria-expanded={true}
+              aria-label="Collapse approval"
+              title="Collapse to read conversation"
+              onClick={() => setCollapsed(true)}
+            >
+              <span>Hide</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="approval-body">
+            {(explaining || explanation) && (
+              <section className="approval-explain" aria-live="polite">
+                <div className="approval-section-label">
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>What it will do</span>
+                  {risk && <span className={`approval-risk risk-${risk}`}>{RISK_LABEL[risk]}</span>}
+                </div>
+                {explanation ? (
+                  <>
+                    <p>{explanation.summary}</p>
+                    {explanation.partial && (
+                      <p className="approval-explain-partial">This call is long, so only its first part was explained. Check the rest below.</p>
+                    )}
+                    {explanation.steps.length > 0 && (
+                      <ol>
+                        {explanation.steps.map((step, index) => (
+                          <li key={index}>{step}</li>
+                        ))}
+                      </ol>
+                    )}
+                  </>
+                ) : (
+                  <div className="approval-explain-loading" aria-label="Explaining this call">
+                    <span />
+                    <span />
+                  </div>
+                )}
+              </section>
+            )}
+            {approval.reason && (
+              <div className="approval-reason">
+                <ShieldAlert size={14} aria-hidden="true" />
+                <div>
+                  <strong>Why you're being asked</strong>
+                  <span>{approval.reason}</span>
+                </div>
+              </div>
+            )}
+            {approval.warning && (
+              <div className="approval-reason">
+                <ShieldAlert size={14} aria-hidden="true" />
+                <div>
+                  <strong>Security note</strong>
+                  <span>{approval.warning}</span>
+                </div>
+              </div>
+            )}
+            {approval.command && <CodeBlock label="Command" text={approval.command} />}
+            {approval.path && <CodeBlock label="File" text={approval.path} />}
+            {approval.url && <CodeBlock label="URL" text={approval.url} />}
+            {approval.blockedPath && approval.blockedPath !== approval.path && (
+              <CodeBlock label="Outside the allowed folders" text={approval.blockedPath} />
+            )}
+            {approval.input && <CodeBlock label="Details" text={approval.input} />}
+          </div>
+          <div className="codex-question-footer approval-footer">
+            {error ? (
+              <p role="alert">{error}</p>
+            ) : (
+              <span className="approval-footnote">
+                {approval.allowForThread ? 'Allow once or for this thread' : 'Applies to this call only'}
+              </span>
+            )}
+            <button type="button" className="approval-deny" disabled={sending !== null} onClick={() => onAnswer('Deny')}>
+              {sending === 'Deny' ? 'Denying…' : 'Deny'}
+            </button>
+            {approval.allowForThread && (
+              <button
+                type="button"
+                className="approval-deny"
+                disabled={sending !== null}
+                onClick={() => onAnswer('Allow for this thread')}
+              >
+                {sending === 'Allow for this thread' ? 'Allowing…' : 'Allow for this thread'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="codex-question-submit approval-allow"
+              disabled={sending !== null}
+              onClick={() => onAnswer('Allow once')}
+            >
+              {sending === 'Allow once' ? 'Allowing…' : 'Allow once'}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 };
