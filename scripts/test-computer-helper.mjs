@@ -1,0 +1,194 @@
+// Native macOS CUA helper (native/snapshot-helper/main.swift) tests:
+// version/capabilities, displays, windows, dry-run input validation/keycodes,
+// takeover-steps mouse & Escape detection, and live read-only capture/AX checks
+// when permissions are granted.
+//   node scripts/test-computer-helper.mjs
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { buildSnapshotHelper } from './build-snapshot-helper.mjs';
+
+if (process.platform !== 'darwin') {
+  console.log('skipping macOS computer helper tests on non-darwin platform');
+  process.exit(0);
+}
+
+let hasSwiftc = true;
+try {
+  execFileSync('xcrun', ['--find', 'swiftc'], { stdio: 'ignore' });
+} catch {
+  hasSwiftc = false;
+  console.warn('skipping computer helper tests: swiftc is not available');
+}
+
+if (hasSwiftc) {
+  const helper = buildSnapshotHelper({ ifNeeded: true, hostOnly: true, log: null });
+
+  const runJson = (args, stdinObj = null) => {
+    const out = execFileSync(helper, args, {
+      encoding: 'utf8',
+      ...(stdinObj !== null ? { input: JSON.stringify(stdinObj) } : {}),
+    });
+    return JSON.parse(String(out).trim());
+  };
+
+  // --- version & capabilities -----------------------------------------------
+  {
+    const v = runJson(['version']);
+    assert.equal(v.ok, true);
+    assert.equal(v.version, 2);
+    assert.ok(Array.isArray(v.capabilities));
+    for (const cap of ['snapshot', 'cua', 'ax-actions', 'screencapture', 'takeover-watch']) {
+      assert.ok(v.capabilities.includes(cap), `missing capability ${cap}`);
+    }
+  }
+
+  // --- displays -------------------------------------------------------------
+  {
+    const d = runJson(['displays']);
+    assert.equal(d.ok, true);
+    assert.ok(Array.isArray(d.displays) && d.displays.length >= 1);
+    const main = d.displays.find((item) => item.main) ?? d.displays[0];
+    assert.ok(main.scale >= 1);
+    assert.ok(main.bounds.width > 0 && main.bounds.height > 0);
+    assert.ok(main.visibleBounds.width > 0 && main.visibleBounds.height > 0);
+  }
+
+  // --- windows --------------------------------------------------------------
+  {
+    const w = runJson(['windows', '--limit', '20']);
+    assert.equal(w.ok, true);
+    assert.ok(Array.isArray(w.windows));
+    if (w.windows.length > 0) {
+      const sample = w.windows[0];
+      assert.equal(typeof sample.windowId, 'number');
+      assert.equal(typeof sample.pid, 'number');
+      assert.equal(typeof sample.app, 'string');
+      assert.equal(sample.app, sample.appName);
+      assert.equal(typeof sample.displayId, 'number');
+      assert.equal(typeof sample.focused, 'boolean');
+    }
+  }
+
+  // --- input dry-run (click, move, drag, scroll, type, press) ---------------
+  {
+    const click = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'click',
+      x: 120,
+      y: 240,
+      button: 'right',
+      count: 2,
+      modifiers: ['Cmd', 'Shift'],
+    });
+    assert.equal(click.ok, true);
+    assert.equal(click.dryRun, true);
+    assert.equal(click.button, 'right');
+    assert.equal(click.count, 2);
+    assert.ok(click.modifiers > 0);
+
+    const drag = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'drag',
+      fromX: 10,
+      fromY: 20,
+      toX: 300,
+      toY: 400,
+      durationMs: 320,
+    });
+    assert.equal(drag.ok, true);
+    assert.ok(drag.steps >= 4);
+
+    const scroll = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'scroll',
+      x: 100,
+      y: 100,
+      dx: -10,
+      dy: 120,
+    });
+    assert.equal(scroll.ok, true);
+    assert.equal(scroll.dy, 120);
+
+    const typed = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'type',
+      text: 'Hello 🌍\nLine 2',
+    });
+    assert.equal(typed.ok, true);
+    assert.equal(typed.length, 14);
+
+    const press = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'press',
+      key: 'Cmd+Shift+P',
+    });
+    assert.equal(press.ok, true);
+    assert.equal(press.key, 'p');
+    assert.equal(press.keyCode, 35);
+    assert.ok(press.modifiers > 0);
+
+    const enter = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'press',
+      key: 'Enter',
+    });
+    assert.equal(enter.ok, true);
+    assert.equal(enter.keyCode, 36);
+  }
+
+  // --- takeover-steps (synthetic cursor suppression vs user takeover) -------
+  {
+    const res = runJson(['takeover-steps', '--stdin-json'], {
+      threshold: 28,
+      steps: [
+        { x: 100, y: 100, nowMs: 0 },
+        // Small jitter below threshold: no takeover
+        { x: 110, y: 105, nowMs: 40 },
+        // Agent-expected jump to (500, 500): suppressed
+        { x: 500, y: 500, nowMs: 80, expect: { x: 500, y: 500, untilMs: 600 } },
+        // Point along drag path toward (800, 500): suppressed
+        { x: 650, y: 500, nowMs: 120, expect: { x: 800, y: 500, untilMs: 600 } },
+        { x: 800, y: 500, nowMs: 160, expect: { x: 800, y: 500, untilMs: 600 } },
+        // After expect expires, physical move > 28pt fires takeover
+        { x: 900, y: 500, nowMs: 700 },
+        // Pressing Escape fires takeover once (not while held)
+        { x: 900, y: 500, nowMs: 750, esc: true },
+        { x: 900, y: 500, nowMs: 800, esc: true },
+        // Releasing and pressing Escape again fires again
+        { x: 900, y: 500, nowMs: 850, esc: false },
+        { x: 900, y: 500, nowMs: 900, esc: true },
+      ],
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.events, [
+      { index: 5, reason: 'mouse' },
+      { index: 6, reason: 'escape' },
+      { index: 9, reason: 'escape' },
+    ]);
+  }
+
+  // --- capture smoke test (only when Screen Recording is granted) -----------
+  {
+    const winInfo = runJson(['windows', '--limit', '1']);
+    if (winInfo.screenRecording === true) {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-cua-cap-'));
+      try {
+        const outFile = path.join(tmpDir, 'screen.jpg');
+        const cap = runJson(['capture', '--stdin-json'], {
+          maxEdge: 640,
+          format: 'jpeg',
+          quality: 0.75,
+          out: outFile,
+        });
+        assert.equal(cap.ok, true);
+        assert.equal(cap.mimeType, 'image/jpeg');
+        assert.ok(cap.imageWidth > 0 && cap.imageWidth <= 640);
+        assert.ok(cap.imageHeight > 0 && cap.imageHeight <= 640);
+        assert.ok(cap.logicalBounds.width > 0 && cap.logicalBounds.height > 0);
+        const stat = await fs.stat(outFile);
+        assert.ok(stat.size > 500);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
+console.log('computer helper tests passed');

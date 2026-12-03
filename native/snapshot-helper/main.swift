@@ -1,27 +1,28 @@
-// Durango Code SnapShot helper (macOS).
+// Durango Code SnapShot & macOS Computer Use helper (macOS).
 //
-// A small command-line tool the desktop app runs to find the window the user
-// is working in, read its accessibility tree, and watch for the "both Shift
-// keys" trigger. Every command prints JSON lines on stdout and exits non-zero
+// A small command-line tool the desktop app runs to inspect windows and
+// displays, capture screenshots, read and act on macOS accessibility trees,
+// synthesize tagged keyboard/mouse input, and watch for modifier triggers or
+// user takeover. Every command prints JSON lines on stdout and exits non-zero
 // only on bad usage; failures are reported as {"ok":false,"error":"…"}.
 //
-//   watch-modifiers --pair shift [--interval-ms 50] [--parent-pid <pid>]
-//       Polls the modifier flag state (no event tap, so no Input Monitoring
-//       permission) and prints {"event":"trigger"} each time both keys of the
-//       pair go down together. Exits when its parent process goes away.
-//   windows [--limit 200]
-//       The on-screen windows front to back and the active app's pid; the
-//       app picks the window to capture.
-//   ax --pid <pid> [--window-bounds x,y,w,h] [--title <t>] [--max-nodes 2000]
-//      [--max-depth 40] [--deadline-ms 2500]
-//       The window's accessibility tree as a flat, depth-annotated node list.
-//       Frames are in global screen points; the app converts them to image
-//       pixels. Stops at the deadline and prints what it has with
-//       "truncated":true (at the latest 250 ms after it, even if the app hangs).
-//   trigger-steps --pair shift --polls L,LR,-,...
-//       Test hook: replays modifier polls through the watch-modifiers edge
-//       logic and prints the indexes that would fire.
+// Commands:
 //   version
+//   displays
+//   windows [--limit 200] [--app <nameOrBundleId>]
+//   capture --stdin-json
+//   ax --pid <pid> [--window-id <id>] [--window-bounds x,y,w,h] [--title <t>]
+//      [--max-nodes 2000] [--max-depth 40] [--deadline-ms 2500] [--interactive-only]
+//   ax-action --stdin-json
+//   ax-set-value --stdin-json
+//   input --stdin-json [--dry-run]
+//   app --stdin-json
+//   clipboard-get
+//   clipboard-set --stdin-json
+//   watch-modifiers --pair shift [--interval-ms 50] [--parent-pid <pid>]
+//   watch-takeover [--parent-pid <pid>] [--mouse-threshold 28] [--interval-ms 40]
+//   trigger-steps --pair shift --polls L,LR,-,...
+//   takeover-steps --stdin-json
 //
 // Built by scripts/build-snapshot-helper.mjs. TCC (Screen Recording,
 // Accessibility) attributes this process to the app that launched it.
@@ -30,8 +31,13 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
-let helperVersion = 1
+let helperVersion = 2
+let helperCapabilities = ["snapshot", "cua", "ax-actions", "screencapture", "takeover-watch"]
+// Magic tag stamped onto synthetic CGEventSourceUserData ("DURANGO" in ASCII).
+let durangoSyntheticEventTag: Int64 = 0x445552414E474F
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -47,22 +53,38 @@ func emit(_ object: [String: Any]) {
   fflush(stdout)
 }
 
-func fail(_ message: String, code: Int32 = 0) -> Never {
-  emit(["ok": false, "error": message])
+func fail(_ message: String, extra: [String: Any] = [:], code: Int32 = 0) -> Never {
+  var payload: [String: Any] = ["ok": false, "error": message]
+  for (key, value) in extra { payload[key] = value }
+  emit(payload)
   exit(code)
+}
+
+func readStdinJson() -> [String: Any] {
+  let data = FileHandle.standardInput.readDataToEndOfFile()
+  guard !data.isEmpty else { fail("expected JSON payload on stdin", code: 2) }
+  guard let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+        let dict = parsed as? [String: Any]
+  else {
+    fail("invalid JSON payload on stdin", code: 2)
+  }
+  return dict
 }
 
 // MARK: - Arguments
 
 struct Arguments {
   var values: [String: [String]] = [:]
+  var flags: Set<String> = []
 
   init(_ raw: ArraySlice<String>) {
     var key: String?
     for item in raw {
       if item.hasPrefix("--") {
-        key = String(item.dropFirst(2))
-        if values[key!] == nil { values[key!] = [] }
+        let name = String(item.dropFirst(2))
+        flags.insert(name)
+        if values[name] == nil { values[name] = [] }
+        key = name
       } else if let current = key {
         values[current, default: []].append(item)
         key = nil
@@ -70,14 +92,52 @@ struct Arguments {
     }
   }
 
+  func has(_ name: String) -> Bool { flags.contains(name) }
   func string(_ name: String) -> String? { values[name]?.last }
   func strings(_ name: String) -> [String] { values[name] ?? [] }
   func int(_ name: String, _ fallback: Int) -> Int { string(name).flatMap { Int($0) } ?? fallback }
+  func double(_ name: String, _ fallback: Double) -> Double { string(name).flatMap { Double($0) } ?? fallback }
   func doubles(_ name: String) -> [Double]? {
     guard let raw = string(name) else { return nil }
     let parts = raw.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
     return parts.count == 4 ? parts : nil
   }
+}
+
+func number(_ value: Any?) -> Double? {
+  if let n = value as? NSNumber { return n.doubleValue }
+  if let d = value as? Double { return d }
+  if let i = value as? Int { return Double(i) }
+  return nil
+}
+
+func intValue(_ value: Any?) -> Int? {
+  if let i = value as? Int { return i }
+  if let n = value as? NSNumber { return n.intValue }
+  return nil
+}
+
+func rectDict(_ rect: CGRect) -> [String: Double] {
+  [
+    "x": Double(rect.origin.x),
+    "y": Double(rect.origin.y),
+    "width": Double(rect.size.width),
+    "height": Double(rect.size.height),
+  ]
+}
+
+func parseRect(_ raw: Any?) -> CGRect? {
+  if let dict = raw as? [String: Any],
+     let x = number(dict["x"]), let y = number(dict["y"]),
+     let w = number(dict["width"]), let h = number(dict["height"]) {
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+  if let arr = raw as? [Any], arr.count == 4,
+     let x = number(arr[0]), let y = number(arr[1]),
+     let w = number(arr[2]), let h = number(arr[3]) {
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+  return nil
 }
 
 // MARK: - watch-modifiers
@@ -106,21 +166,6 @@ func parentAlive(_ pid: pid_t) -> Bool {
   return kill(pid, 0) == 0 || errno == EPERM
 }
 
-// One poll of the trigger. `bothDown` is the physical state of the pair (both
-// keys held, whatever else is held); the caller keeps it between polls. A
-// capture fires only on the transition into both-down, and only when no other
-// modifier is held at that moment:
-//
-//   was both down | both down now | other modifier | fire | why
-//   no            | no            | any            | no   | not pressed
-//   no            | yes           | no             | yes  | a fresh press of the pair
-//   no            | yes           | yes            | no   | part of a chord (Cmd+Shift+Shift)
-//   yes           | yes           | any            | no   | still held: releasing or adding
-//                 |               |                |      | Cmd/Ctrl/Opt doesn't re-trigger
-//   yes           | no            | any            | no   | a key of the pair went up: re-armed
-//
-// So after Cmd+Shift+Shift, releasing Cmd fires nothing, and after a capture,
-// pressing and releasing Cmd fires nothing; one of the pair has to go up first.
 func modifierTriggerStep(wasBothDown: Bool, flags: UInt64, both: UInt64, others: CGEventFlags)
   -> (fire: Bool, bothDown: Bool)
 {
@@ -159,11 +204,6 @@ func watchModifiers(_ args: Arguments) -> Never {
   }
 }
 
-// Test hook for modifierTriggerStep (scripts/test-snapshot.mjs): replays a
-// comma-separated list of polls and prints the indexes that fire. Each poll is
-// letters for the keys held: L/R the left/right key of the pair, C Command,
-// O Option, T Control (when not the pair), "-" nothing. Starts as the watcher
-// does, with the pair treated as already held.
 func triggerSteps(_ args: Arguments) -> Never {
   let (name, pair, others) = modifierPairSetup(args)
   let generic = independentModifiers[name]!.rawValue
@@ -190,24 +230,125 @@ func triggerSteps(_ args: Arguments) -> Never {
   exit(0)
 }
 
-// MARK: - windows
+// MARK: - displays
 
-func number(_ value: Any?) -> Double? {
-  if let n = value as? NSNumber { return n.doubleValue }
-  return nil
+struct DisplayInfo {
+  let id: CGDirectDisplayID
+  let main: Bool
+  let scale: Double
+  let bounds: CGRect
+  let visibleBounds: CGRect
 }
 
-// The on-screen windows front to back, with the active app's pid. The app
-// picks the window to capture (selectSnapShotWindow in
-// src/main/snapshot-format.js) so the rules stay testable.
+func collectDisplays() -> [DisplayInfo] {
+  var count: UInt32 = 0
+  CGGetActiveDisplayList(0, nil, &count)
+  if count == 0 { return [] }
+  var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+  CGGetActiveDisplayList(count, &ids, &count)
+
+  // Map NSScreen visibleFrame (AppKit bottom-left origin) to CG top-left origin.
+  let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+  var screenById: [CGDirectDisplayID: NSScreen] = [:]
+  for screen in NSScreen.screens {
+    if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+      screenById[CGDirectDisplayID(num.uint32Value)] = screen
+    }
+  }
+
+  return ids.prefix(Int(count)).map { id in
+    let bounds = CGDisplayBounds(id)
+    var scale: Double = 1.0
+    if let screen = screenById[id] {
+      scale = Double(screen.backingScaleFactor)
+    } else if let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 {
+      scale = Double(mode.pixelWidth) / Double(mode.width)
+    }
+    var visibleBounds = bounds
+    if let screen = screenById[id] {
+      let vf = screen.visibleFrame
+      visibleBounds = CGRect(
+        x: vf.origin.x,
+        y: mainHeight - (vf.origin.y + vf.size.height),
+        width: vf.size.width,
+        height: vf.size.height
+      )
+    }
+    return DisplayInfo(
+      id: id,
+      main: CGDisplayIsMain(id) != 0,
+      scale: scale,
+      bounds: bounds,
+      visibleBounds: visibleBounds
+    )
+  }
+}
+
+func displayIdContaining(_ rect: CGRect, displays: [DisplayInfo]) -> Int {
+  let center = CGPoint(x: rect.midX, y: rect.midY)
+  if let match = displays.first(where: { $0.bounds.contains(center) }) {
+    return Int(match.id)
+  }
+  if let overlap = displays.max(by: {
+    let a = $0.bounds.intersection(rect)
+    let b = $1.bounds.intersection(rect)
+    let areaA = a.isNull ? 0 : a.width * a.height
+    let areaB = b.isNull ? 0 : b.width * b.height
+    return areaA < areaB
+  }) {
+    return Int(overlap.id)
+  }
+  return Int(CGMainDisplayID())
+}
+
+func displaysCommand() -> Never {
+  let list = collectDisplays().map { info -> [String: Any] in
+    [
+      "id": Int(info.id),
+      "main": info.main,
+      "scale": info.scale,
+      "bounds": rectDict(info.bounds),
+      "visibleBounds": rectDict(info.visibleBounds),
+    ]
+  }
+  emit(["ok": true, "displays": list])
+  exit(0)
+}
+
+// MARK: - windows
+
+func cgWindowInfo(windowId: Int) -> (pid: pid_t, title: String, appName: String, bounds: CGRect)? {
+  guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]],
+        let info = list.first,
+        let pidVal = number(info[kCGWindowOwnerPID as String]),
+        let boundsDict = info[kCGWindowBounds as String] as? [String: Any]
+  else { return nil }
+  let rect = CGRect(
+    x: number(boundsDict["X"]) ?? 0,
+    y: number(boundsDict["Y"]) ?? 0,
+    width: number(boundsDict["Width"]) ?? 0,
+    height: number(boundsDict["Height"]) ?? 0
+  )
+  let pid = pid_t(pidVal)
+  let app = NSRunningApplication(processIdentifier: pid)
+  let appName = app?.localizedName ?? (info[kCGWindowOwnerName as String] as? String ?? "")
+  let title = info[kCGWindowName as String] as? String ?? ""
+  return (pid, title, appName, rect)
+}
+
 func windows(_ args: Arguments) -> Never {
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]]
   else { fail("could not read the window list") }
   let limit = max(1, min(500, args.int("limit", 200)))
+  let appFilter = args.string("app")?.lowercased()
+  let displays = collectDisplays()
+  let activePid = NSWorkspace.shared.frontmostApplication?.processIdentifier
   var apps: [pid_t: NSRunningApplication?] = [:]
+  var seenFocused = false
   var result: [[String: Any]] = []
-  for info in list.prefix(limit) {
+  for info in list {
+    if result.count >= limit { break }
     guard let windowId = number(info[kCGWindowNumber as String]),
           let pidValue = number(info[kCGWindowOwnerPID as String]),
           let bounds = info[kCGWindowBounds as String] as? [String: Any]
@@ -215,26 +356,212 @@ func windows(_ args: Arguments) -> Never {
     let pid = pid_t(pidValue)
     if apps[pid] == nil { apps[pid] = NSRunningApplication(processIdentifier: pid) }
     let app = apps[pid] ?? nil
+    let bundleId = app?.bundleIdentifier ?? ""
+    let appName = app?.localizedName ?? (info[kCGWindowOwnerName as String] as? String ?? "")
+    if let filter = appFilter, !filter.isEmpty {
+      if !appName.lowercased().contains(filter) && !bundleId.lowercased().contains(filter) {
+        continue
+      }
+    }
+    let layer = Int(number(info[kCGWindowLayer as String]) ?? 0)
+    let rect = CGRect(
+      x: number(bounds["X"]) ?? 0,
+      y: number(bounds["Y"]) ?? 0,
+      width: number(bounds["Width"]) ?? 0,
+      height: number(bounds["Height"]) ?? 0
+    )
+    let isFocused: Bool
+    if !seenFocused, let activePid, pid == activePid, layer == 0, rect.width > 50, rect.height > 50 {
+      isFocused = true
+      seenFocused = true
+    } else {
+      isFocused = false
+    }
     result.append([
       "windowId": Int(windowId),
       "pid": Int(pid),
-      "layer": Int(number(info[kCGWindowLayer as String]) ?? 0),
+      "layer": layer,
       "alpha": Double(number(info[kCGWindowAlpha as String]) ?? 1),
       "onScreen": (info[kCGWindowIsOnscreen as String] as? Bool) ?? true,
-      "bundleId": app?.bundleIdentifier ?? "",
-      "appName": app?.localizedName ?? (info[kCGWindowOwnerName as String] as? String ?? ""),
+      "focused": isFocused,
+      "displayId": displayIdContaining(rect, displays: displays),
+      "bundleId": bundleId,
+      "appName": appName,
+      "app": appName,
       "title": info[kCGWindowName as String] as? String ?? "",
-      "bounds": [
-        "x": Double(number(bounds["X"]) ?? 0),
-        "y": Double(number(bounds["Y"]) ?? 0),
-        "width": Double(number(bounds["Width"]) ?? 0),
-        "height": Double(number(bounds["Height"]) ?? 0),
-      ],
+      "bounds": rectDict(rect),
     ])
   }
   var output: [String: Any] = ["ok": true, "windows": result, "screenRecording": CGPreflightScreenCaptureAccess()]
-  if let active = NSWorkspace.shared.frontmostApplication?.processIdentifier { output["activePid"] = Int(active) }
+  if let activePid { output["activePid"] = Int(activePid) }
   emit(output)
+  exit(0)
+}
+
+// MARK: - capture
+
+func resizeImageIfNeeded(_ image: CGImage, maxEdge: Int) -> CGImage {
+  let w = image.width
+  let h = image.height
+  let longest = max(w, h)
+  guard maxEdge > 0, longest > maxEdge else { return image }
+  let ratio = Double(maxEdge) / Double(longest)
+  let newW = max(1, Int((Double(w) * ratio).rounded()))
+  let newH = max(1, Int((Double(h) * ratio).rounded()))
+  guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+        let ctx = CGContext(
+          data: nil,
+          width: newW,
+          height: newH,
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: colorSpace,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+  else { return image }
+  ctx.interpolationQuality = .high
+  ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+  return ctx.makeImage() ?? image
+}
+
+func writeImage(_ image: CGImage, to path: String, format: String, quality: Double) -> Bool {
+  let url = URL(fileURLWithPath: path)
+  let dir = url.deletingLastPathComponent()
+  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  let isPng = format.lowercased() == "png"
+  let uti = (isPng ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
+  guard let dest = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else { return false }
+  var props: [CFString: Any] = [:]
+  if !isPng {
+    props[kCGImageDestinationLossyCompressionQuality] = max(0.1, min(1.0, quality))
+  }
+  CGImageDestinationAddImage(dest, image, props as CFDictionary)
+  return CGImageDestinationFinalize(dest)
+}
+
+func fallbackScreencapture(args: [String]) -> CGImage? {
+  let tmp = FileManager.default.temporaryDirectory
+    .appendingPathComponent("durango-cap-\(UUID().uuidString).png")
+  defer { try? FileManager.default.removeItem(at: tmp) }
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+  proc.arguments = args + [tmp.path]
+  do {
+    try proc.run()
+    proc.waitUntilExit()
+  } catch {
+    return nil
+  }
+  guard proc.terminationStatus == 0,
+        let src = CGImageSourceCreateWithURL(tmp as CFURL, nil),
+        let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+  else { return nil }
+  return img
+}
+
+func captureCommand(_ args: Arguments) -> Never {
+  guard CGPreflightScreenCaptureAccess() else { fail("screen-recording-denied") }
+  let payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
+
+  guard let outPath = (payload["out"] as? String) ?? args.string("out"), !outPath.isEmpty else {
+    fail("capture requires an `out` file path", code: 2)
+  }
+  let windowId = intValue(payload["windowId"]) ?? args.string("window-id").flatMap { Int($0) }
+  let displayIdParam = intValue(payload["displayId"]) ?? args.string("display-id").flatMap { Int($0) }
+  let region = parseRect(payload["region"]) ?? args.doubles("region").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+  let maxEdge = max(64, min(4096, intValue(payload["maxEdge"]) ?? args.int("max-edge", 1440)))
+  let format = ((payload["format"] as? String) ?? args.string("format") ?? "jpeg").lowercased()
+  let quality = number(payload["quality"]) ?? args.double("quality", 0.82)
+
+  let displays = collectDisplays()
+  var captured: CGImage?
+  var logicalBounds = CGRect.zero
+  var resolvedDisplayId: Int? = displayIdParam
+  var scale: Double = 1.0
+
+  if let windowId {
+    guard let info = cgWindowInfo(windowId: windowId), info.bounds.width > 0, info.bounds.height > 0 else {
+      fail("window \(windowId) not found or has empty bounds")
+    }
+    logicalBounds = info.bounds
+    resolvedDisplayId = displayIdContaining(info.bounds, displays: displays)
+    if let d = displays.first(where: { Int($0.id) == resolvedDisplayId }) { scale = d.scale }
+    captured = CGWindowListCreateImage(
+      .null,
+      .optionIncludingWindow,
+      CGWindowID(windowId),
+      [.boundsIgnoreFraming, .bestResolution]
+    ) ?? fallbackScreencapture(args: ["-l", String(windowId), "-o", "-x"])
+    if let img = captured, let region, region.width > 0, region.height > 0 {
+      // Region is in global screen points or window-relative; if inside window bounds treat as global.
+      let sx = Double(img.width) / Double(logicalBounds.width)
+      let sy = Double(img.height) / Double(logicalBounds.height)
+      let relX = region.origin.x >= logicalBounds.origin.x ? (region.origin.x - logicalBounds.origin.x) : region.origin.x
+      let relY = region.origin.y >= logicalBounds.origin.y ? (region.origin.y - logicalBounds.origin.y) : region.origin.y
+      let cropRect = CGRect(
+        x: max(0, relX * sx),
+        y: max(0, relY * sy),
+        width: min(Double(img.width), region.width * sx),
+        height: min(Double(img.height), region.height * sy)
+      ).integral
+      if let cropped = img.cropping(to: cropRect) {
+        captured = cropped
+        logicalBounds = CGRect(
+          x: logicalBounds.origin.x + relX,
+          y: logicalBounds.origin.y + relY,
+          width: region.width,
+          height: region.height
+        )
+      }
+    }
+  } else {
+    let targetDisplay: DisplayInfo
+    if let did = displayIdParam, let found = displays.first(where: { Int($0.id) == did }) {
+      targetDisplay = found
+    } else if let main = displays.first(where: { $0.main }) ?? displays.first {
+      targetDisplay = main
+    } else {
+      fail("no active displays found")
+    }
+    resolvedDisplayId = Int(targetDisplay.id)
+    scale = targetDisplay.scale
+    if let region, region.width > 0, region.height > 0 {
+      logicalBounds = region
+      captured = CGWindowListCreateImage(region, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
+        ?? fallbackScreencapture(args: [
+          "-x", "-R",
+          "\(Int(region.origin.x)),\(Int(region.origin.y)),\(Int(region.width)),\(Int(region.height))",
+        ])
+    } else {
+      logicalBounds = targetDisplay.bounds
+      captured = CGDisplayCreateImage(targetDisplay.id)
+        ?? fallbackScreencapture(args: [
+          "-x", "-R",
+          "\(Int(targetDisplay.bounds.origin.x)),\(Int(targetDisplay.bounds.origin.y)),\(Int(targetDisplay.bounds.width)),\(Int(targetDisplay.bounds.height))",
+        ])
+    }
+  }
+
+  guard let rawImage = captured else {
+    fail("could not capture screen or window image (check Screen Recording permission)")
+  }
+  let finalImage = resizeImageIfNeeded(rawImage, maxEdge: maxEdge)
+  guard writeImage(finalImage, to: outPath, format: format, quality: quality) else {
+    fail("could not write captured image to \(outPath)")
+  }
+
+  var result: [String: Any] = [
+    "ok": true,
+    "path": outPath,
+    "mimeType": format == "png" ? "image/png" : "image/jpeg",
+    "imageWidth": finalImage.width,
+    "imageHeight": finalImage.height,
+    "logicalBounds": rectDict(logicalBounds),
+    "scale": scale,
+  ]
+  if let windowId { result["windowId"] = windowId }
+  if let resolvedDisplayId { result["displayId"] = resolvedDisplayId }
+  emit(result)
   exit(0)
 }
 
@@ -244,6 +571,22 @@ let nodeAttributes = [
   kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
   kAXValueAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXSelectedAttribute,
   kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+]
+
+let interestingAXActions: Set<String> = [
+  "AXPress", "AXConfirm", "AXShowMenu", "AXScrollToVisible", "AXRaise",
+  "AXIncrement", "AXDecrement", "AXPick", "AXCancel",
+]
+
+let interactiveRoles: Set<String> = [
+  "Button", "TextField", "TextArea", "CheckBox", "RadioButton", "PopUpButton",
+  "MenuButton", "MenuItem", "Tab", "TabButton", "Link", "Slider", "Switch",
+  "Toggle", "ComboBox", "SearchField", "DisclosureTriangle", "Incrementor",
+  "SegmentedControl", "ColorWell", "DateField", "Cell", "Row", "StaticText",
+]
+
+let editableRoles: Set<String> = [
+  "TextField", "TextArea", "ComboBox", "SearchField", "Slider", "CheckBox", "Switch", "DateField",
 ]
 
 let valueLimit = 500
@@ -296,13 +639,6 @@ func distance(_ frame: CGRect, _ bounds: CGRect) -> Double {
     + abs(frame.width - bounds.width) + abs(frame.height - bounds.height)
 }
 
-// Every AX read blocks until the target app answers or the element's
-// messaging timeout runs out (6 s by default), and the timeout set on one
-// element doesn't carry over to the windows and children read from it. So the
-// system-wide element gets a short default, and before each read the element's
-// timeout is cut to the time left before the deadline: a stalled window or
-// child costs at most what is left, and the tree collected so far still goes
-// out before the app's kill timeout.
 let axCallTimeout: Double = 0.75
 
 struct AXBudget {
@@ -310,7 +646,6 @@ struct AXBudget {
 
   var remaining: TimeInterval { deadline.timeIntervalSinceNow }
 
-  // false once the deadline has passed; the caller stops reading.
   func arm(_ element: AXUIElement) -> Bool {
     let left = remaining
     guard left > 0.01 else { return false }
@@ -319,13 +654,16 @@ struct AXBudget {
   }
 }
 
-// The nodes read so far. The traversal appends on the main thread; a watchdog
-// prints whatever is here if the main thread is still stuck in an AX call
-// shortly after the deadline. Whichever finishes first prints and exits while
-// holding the lock, so the output is printed exactly once.
 final class AXOutput {
   private let lock = NSLock()
   private var nodes: [[String: Any]] = []
+  private var meta: [String: Any] = [:]
+
+  func setMeta(_ extra: [String: Any]) {
+    lock.lock()
+    for (k, v) in extra { meta[k] = v }
+    lock.unlock()
+  }
 
   var count: Int {
     lock.lock()
@@ -347,18 +685,18 @@ final class AXOutput {
   func finish(truncated: Bool, emptyError: String? = nil) -> Never {
     lock.lock()
     if nodes.isEmpty, let emptyError { fail(emptyError) }
-    emit(["ok": true, "nodes": nodes, "truncated": truncated])
+    var payload: [String: Any] = ["ok": true, "nodes": nodes, "truncated": truncated]
+    for (k, v) in meta { payload[k] = v }
+    emit(payload)
     exit(0)
   }
 }
 
-// nil when no window matches; throws AXTimedOut when the app doesn't answer.
 struct AXTimedOut: Error {}
 
 func matchWindow(app: AXUIElement, bounds: CGRect?, title: String?, budget: AXBudget) throws -> AXUIElement? {
   guard budget.arm(app) else { throw AXTimedOut() }
   var list: AnyObject?
-  // A hung app fails here; don't spend the rest of the budget on it.
   if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &list) == .cannotComplete { throw AXTimedOut() }
   let windows = (list as? [AXUIElement]) ?? []
   if let bounds {
@@ -366,13 +704,12 @@ func matchWindow(app: AXUIElement, bounds: CGRect?, title: String?, budget: AXBu
     for window in windows {
       guard budget.arm(window) else { throw AXTimedOut() }
       guard let origin = axPoint(axCopy(window, kAXPositionAttribute)) else { continue }
-      // Re-arm: the position read may have used most of what was left.
       guard budget.arm(window) else { throw AXTimedOut() }
       guard let size = axSize(axCopy(window, kAXSizeAttribute)) else { continue }
       let score = distance(CGRect(origin: origin, size: size), bounds)
       if best == nil || score < best!.1 { best = (window, score) }
     }
-    if let best, best.1 <= 8 { return best.0 }
+    if let best, best.1 <= 12 { return best.0 }
   }
   if let title, !title.isEmpty {
     for window in windows {
@@ -387,43 +724,99 @@ func matchWindow(app: AXUIElement, bounds: CGRect?, title: String?, budget: AXBu
   return windows.first
 }
 
-// How long after the deadline the watchdog prints the partial tree when an AX
-// call ignores its timeout. The app's kill timeout must be longer than
-// deadline + this (src/main/snapshot.js: 2300 ms deadline, 3000 ms kill).
+func axActionNames(_ element: AXUIElement) -> [String] {
+  var names: CFArray?
+  guard AXUIElementCopyActionNames(element, &names) == .success,
+        let list = names as? [String]
+  else { return [] }
+  return list.filter { interestingAXActions.contains($0) }
+}
+
+func axValueEditable(_ element: AXUIElement) -> Bool {
+  var settable: DarwinBoolean = false
+  return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+}
+
+func walkAXPath(root: AXUIElement, path: [Int], budget: AXBudget) throws -> AXUIElement? {
+  var current = root
+  for idx in path {
+    guard idx >= 0, budget.arm(current) else { return nil }
+    var raw: AnyObject?
+    let status = AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &raw)
+    if status == .cannotComplete { throw AXTimedOut() }
+    guard status == .success, let children = raw as? [AXUIElement], idx < children.count else {
+      return nil
+    }
+    current = children[idx]
+  }
+  return current
+}
+
 let axWatchdogGrace: TimeInterval = 0.25
 
 func accessibilityTree(_ args: Arguments) -> Never {
-  guard let pidValue = args.string("pid").flatMap({ Int32($0) }) else { fail("--pid is required", code: 2) }
+  let windowIdArg = args.string("window-id").flatMap { Int($0) }
+  var pidValue = args.string("pid").flatMap { Int32($0) }
+  var bounds = args.doubles("window-bounds").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+  var titleArg = args.string("title")
+  var appName = ""
+
+  if let windowIdArg, let info = cgWindowInfo(windowId: windowIdArg) {
+    if pidValue == nil { pidValue = info.pid }
+    if bounds == nil { bounds = info.bounds }
+    if titleArg == nil && !info.title.isEmpty { titleArg = info.title }
+    appName = info.appName
+  }
+
+  guard let pid = pidValue else { fail("--pid or --window-id is required", code: 2) }
   guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+  if appName.isEmpty {
+    appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""
+  }
+
+  let interactiveOnly = args.has("interactive-only")
   let maxNodes = max(1, min(10000, args.int("max-nodes", 2000)))
   let maxDepth = max(1, min(200, args.int("max-depth", 40)))
   let budget = AXBudget(deadline: Date().addingTimeInterval(Double(max(100, args.int("deadline-ms", 2500))) / 1000))
-  let bounds = args.doubles("window-bounds").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
 
   let output = AXOutput()
+  output.setMeta(["pid": Int(pid), "app": appName])
   DispatchQueue.global(qos: .userInitiated).asyncAfter(wallDeadline: .now() + budget.remaining + axWatchdogGrace) {
     output.finish(truncated: true, emptyError: "ax-timeout")
   }
 
   AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
-  let app = AXUIElementCreateApplication(pidValue)
-  // Chromium and Electron apps build their tree only for assistive clients
-  // that ask for it. Unsupported apps ignore the attribute.
+  let app = AXUIElementCreateApplication(pid)
   if budget.arm(app) {
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
   }
 
   let found: AXUIElement?
   do {
-    found = try matchWindow(app: app, bounds: bounds, title: args.string("title"), budget: budget)
+    found = try matchWindow(app: app, bounds: bounds, title: titleArg, budget: budget)
   } catch {
     output.failOnce("ax-timeout")
   }
   guard let window = found else { output.failOnce("no-ax-window") }
 
+  var resolvedTitle = titleArg ?? ""
+  if budget.arm(window), let t = axCopy(window, kAXTitleAttribute) as? String, !t.isEmpty {
+    resolvedTitle = t
+  }
+  var resolvedWindowBounds = bounds
+  if resolvedWindowBounds == nil, budget.arm(window),
+     let origin = axPoint(axCopy(window, kAXPositionAttribute)),
+     budget.arm(window),
+     let size = axSize(axCopy(window, kAXSizeAttribute)) {
+    resolvedWindowBounds = CGRect(origin: origin, size: size)
+  }
+  var windowMeta: [String: Any] = ["title": resolvedTitle]
+  if let wb = resolvedWindowBounds { windowMeta["windowBounds"] = rectDict(wb) }
+  output.setMeta(windowMeta)
+
   var truncated = false
-  var stack: [(AXUIElement, Int)] = [(window, 0)]
-  while let (element, depth) = stack.popLast() {
+  var stack: [(AXUIElement, Int, [Int])] = [(window, 0, [])]
+  while let (element, depth, path) = stack.popLast() {
     if output.count >= maxNodes || !budget.arm(element) {
       truncated = true
       break
@@ -431,45 +824,806 @@ func accessibilityTree(_ args: Arguments) -> Never {
     var raw: CFArray?
     let status = AXUIElementCopyMultipleAttributeValues(element, nodeAttributes as CFArray, AXCopyMultipleAttributeOptions(), &raw)
     guard status == .success, let values = raw as? [AnyObject], values.count == nodeAttributes.count else {
-      // A node that timed out is missing with its subtree.
       if status == .cannotComplete { truncated = true }
       continue
     }
-    var node: [String: Any] = ["depth": depth]
-    if let role = values[0] as? String { node["role"] = stripAX(role) }
-    if let subrole = values[1] as? String { node["subrole"] = stripAX(subrole) }
-    if let title = describeValue(values[2]) { node["title"] = title }
-    if let description = describeValue(values[3]) { node["description"] = description }
-    if let value = describeValue(values[4]) { node["value"] = value }
-    if let enabled = values[5] as? Bool, !enabled { node["enabled"] = false }
-    if let focused = values[6] as? Bool, focused { node["focused"] = true }
-    if let selected = values[7] as? Bool, selected { node["selected"] = true }
-    if let origin = axPoint(values[8]), let size = axSize(values[9]) {
-      node["frame"] = [origin.x, origin.y, size.width, size.height].map { Double($0) }
+    let roleStr = (values[0] as? String).map(stripAX)
+    let subroleStr = (values[1] as? String).map(stripAX)
+    let titleStr = describeValue(values[2])
+    let descStr = describeValue(values[3])
+    let valueStr = describeValue(values[4])
+    let enabledBool = values[5] as? Bool
+    let focusedBool = values[6] as? Bool
+    let selectedBool = values[7] as? Bool
+    let frameOrigin = axPoint(values[8])
+    let frameSize = axSize(values[9])
+
+    var actions: [String] = []
+    var editable = false
+    let likelyInteractive = (roleStr.map { interactiveRoles.contains($0) } ?? false) || (focusedBool == true)
+    if likelyInteractive && budget.arm(element) {
+      actions = axActionNames(element)
+      if let r = roleStr, editableRoles.contains(r), budget.arm(element) {
+        editable = axValueEditable(element)
+      }
     }
-    output.append(node)
+
+    let keepNode: Bool
+    if !interactiveOnly {
+      keepNode = true
+    } else {
+      keepNode = depth == 0
+        || !actions.isEmpty
+        || editable
+        || (focusedBool == true)
+        || (roleStr.map { interactiveRoles.contains($0) } ?? false)
+        || titleStr != nil || descStr != nil || valueStr != nil
+    }
+
+    if keepNode {
+      var node: [String: Any] = ["depth": depth, "path": path]
+      if let roleStr { node["role"] = roleStr }
+      if let subroleStr { node["subrole"] = subroleStr }
+      if let titleStr { node["title"] = titleStr }
+      if let descStr { node["description"] = descStr }
+      if let valueStr { node["value"] = valueStr }
+      if let enabledBool, !enabledBool { node["enabled"] = false }
+      if let focusedBool, focusedBool { node["focused"] = true }
+      if let selectedBool, selectedBool { node["selected"] = true }
+      if editable { node["editable"] = true }
+      if !actions.isEmpty { node["actions"] = actions }
+      if let origin = frameOrigin, let size = frameSize {
+        node["frame"] = [origin.x, origin.y, size.width, size.height].map { Double($0) }
+      }
+      output.append(node)
+    }
+
     if depth + 1 > maxDepth {
       if !isAXError(values[10]), let children = values[10] as? [AnyObject], !children.isEmpty { truncated = true }
       continue
     }
     if !isAXError(values[10]), let children = values[10] as? [AXUIElement] {
-      for child in children.reversed() { stack.append((child, depth + 1)) }
+      for idx in stride(from: children.count - 1, through: 0, by: -1) {
+        stack.append((children[idx], depth + 1, path + [idx]))
+      }
     }
   }
   if !stack.isEmpty { truncated = true }
   output.finish(truncated: truncated)
 }
 
+// MARK: - ax-action & ax-set-value
+
+func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget: AXBudget) {
+  guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+  let windowId = intValue(payload["windowId"])
+  var pidVal = intValue(payload["pid"]).map { Int32($0) }
+  var bounds = parseRect(payload["windowBounds"])
+  var title = payload["title"] as? String
+  if let windowId, let info = cgWindowInfo(windowId: windowId) {
+    if pidVal == nil { pidVal = info.pid }
+    if bounds == nil { bounds = info.bounds }
+    if title == nil && !info.title.isEmpty { title = info.title }
+  }
+  guard let pid = pidVal else { fail("pid or windowId is required", code: 2) }
+  let path = (payload["path"] as? [Any])?.compactMap { intValue($0) } ?? []
+  let deadlineMs = max(200, min(10000, intValue(payload["deadlineMs"]) ?? 2500))
+  let budget = AXBudget(deadline: Date().addingTimeInterval(Double(deadlineMs) / 1000))
+
+  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
+  let app = AXUIElementCreateApplication(pid)
+  if budget.arm(app) {
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+  }
+
+  let window: AXUIElement?
+  do {
+    window = try matchWindow(app: app, bounds: bounds, title: title, budget: budget)
+  } catch {
+    fail("ax-timeout", extra: ["fallbackRecommended": true])
+  }
+  guard let matchedWindow = window else {
+    fail("no-ax-window", extra: ["fallbackRecommended": true])
+  }
+
+  let target: AXUIElement?
+  do {
+    target = try walkAXPath(root: matchedWindow, path: path, budget: budget)
+  } catch {
+    fail("ax-timeout", extra: ["fallbackRecommended": true])
+  }
+  guard let element = target else {
+    fail("stale-element: element path no longer exists", extra: ["fallbackRecommended": true])
+  }
+
+  if let expectedRole = payload["expectedRole"] as? String, !expectedRole.isEmpty, budget.arm(element) {
+    let actual = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX) ?? ""
+    if actual != stripAX(expectedRole) {
+      fail("stale-element: expected role \(stripAX(expectedRole)), got \(actual)", extra: ["fallbackRecommended": true])
+    }
+  }
+  return (element, budget)
+}
+
+func axActionCommand() -> Never {
+  let payload = readStdinJson()
+  guard let action = payload["action"] as? String, !action.isEmpty else {
+    fail("ax-action requires an `action` name", code: 2)
+  }
+  let (element, budget) = resolveAXTarget(payload)
+  guard budget.arm(element) else {
+    fail("ax-timeout", extra: ["fallbackRecommended": true])
+  }
+  let status = AXUIElementPerformAction(element, action as CFString)
+  if status == .success {
+    emit(["ok": true, "performed": action])
+    exit(0)
+  }
+  fail("AXUIElementPerformAction(\(action)) failed with code \(status.rawValue)", extra: [
+    "axError": Int(status.rawValue),
+    "fallbackRecommended": true,
+  ])
+}
+
+func axSetValueCommand() -> Never {
+  let payload = readStdinJson()
+  guard let value = payload["value"] as? String else {
+    fail("ax-set-value requires a string `value`", code: 2)
+  }
+  let (element, budget) = resolveAXTarget(payload)
+  guard budget.arm(element) else {
+    fail("ax-timeout", extra: ["fallbackRecommended": true])
+  }
+  var settable: DarwinBoolean = false
+  let check = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
+  guard check == .success, settable.boolValue else {
+    fail("element value is not settable via AX", extra: ["fallbackRecommended": true])
+  }
+  if budget.arm(element) {
+    _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+  }
+  guard budget.arm(element) else {
+    fail("ax-timeout", extra: ["fallbackRecommended": true])
+  }
+  let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+  if status == .success {
+    emit(["ok": true])
+    exit(0)
+  }
+  fail("AXUIElementSetAttributeValue failed with code \(status.rawValue)", extra: [
+    "axError": Int(status.rawValue),
+    "fallbackRecommended": true,
+  ])
+}
+
+// MARK: - input (CGEvent, tagged with durangoSyntheticEventTag)
+
+let virtualKeyCodes: [String: CGKeyCode] = [
+  "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+  "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+  "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+  "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
+  "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+  "m": 46, ".": 47, "tab": 48, "space": 49, " ": 49, "`": 50, "backspace": 51, "delete": 51,
+  "escape": 53, "esc": 53,
+  "f17": 64, "f18": 79, "f19": 80, "f20": 90,
+  "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103, "f13": 105,
+  "f16": 106, "f14": 107, "f10": 109, "f12": 111, "f15": 113,
+  "help": 114, "home": 115, "pageup": 116, "page_up": 116, "forwarddelete": 117, "del": 117,
+  "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "page_down": 121, "f1": 122,
+  "arrowleft": 123, "left": 123, "arrowright": 124, "right": 124,
+  "arrowdown": 125, "down": 125, "arrowup": 126, "up": 126,
+]
+
+func modifierFlags(from names: [String]?) -> CGEventFlags {
+  var flags = CGEventFlags()
+  for raw in names ?? [] {
+    switch raw.lowercased() {
+    case "cmd", "command", "meta", "super", "cmdorctrl", "commandorcontrol":
+      flags.insert(.maskCommand)
+    case "ctrl", "control":
+      flags.insert(.maskControl)
+    case "alt", "option", "opt":
+      flags.insert(.maskAlternate)
+    case "shift":
+      flags.insert(.maskShift)
+    case "fn", "function":
+      flags.insert(.maskSecondaryFn)
+    default:
+      break
+    }
+  }
+  return flags
+}
+
+func makeEventSource() -> CGEventSource? {
+  let src = CGEventSource(stateID: .hidSystemState)
+  src?.userData = durangoSyntheticEventTag
+  return src
+}
+
+func postEvent(_ event: CGEvent) {
+  event.setIntegerValueField(.eventSourceUserData, value: durangoSyntheticEventTag)
+  event.post(tap: .cghidEventTap)
+}
+
+func mouseTypes(button: String) -> (down: CGEventType, up: CGEventType, drag: CGEventType, cgButton: CGMouseButton) {
+  switch button.lowercased() {
+  case "right":
+    return (.rightMouseDown, .rightMouseUp, .rightMouseDragged, .right)
+  case "middle":
+    return (.otherMouseDown, .otherMouseUp, .otherMouseDragged, .center)
+  default:
+    return (.leftMouseDown, .leftMouseUp, .leftMouseDragged, .left)
+  }
+}
+
+func inputCommand(_ args: Arguments) -> Never {
+  let dryRun = args.has("dry-run")
+  let payload = readStdinJson()
+  guard let op = payload["op"] as? String else { fail("input requires an `op` field", code: 2) }
+  if !dryRun {
+    guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+  }
+
+  let source = dryRun ? nil : makeEventSource()
+
+  switch op {
+  case "move":
+    guard let x = number(payload["x"]), let y = number(payload["y"]) else {
+      fail("move requires numeric x and y", code: 2)
+    }
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "x": x, "y": y])
+      exit(0)
+    }
+    let pt = CGPoint(x: x, y: y)
+    if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+      postEvent(move)
+    }
+    emit(["ok": true, "op": op, "x": x, "y": y])
+    exit(0)
+
+  case "click":
+    guard let x = number(payload["x"]), let y = number(payload["y"]) else {
+      fail("click requires numeric x and y", code: 2)
+    }
+    let button = (payload["button"] as? String) ?? "left"
+    let count = max(1, min(3, intValue(payload["count"]) ?? 1))
+    let mods = modifierFlags(from: payload["modifiers"] as? [String])
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "x": x, "y": y, "button": button, "count": count, "modifiers": mods.rawValue])
+      exit(0)
+    }
+    let pt = CGPoint(x: x, y: y)
+    let types = mouseTypes(button: button)
+    if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: types.cgButton) {
+      if !mods.isEmpty { move.flags = mods }
+      postEvent(move)
+      usleep(12_000)
+    }
+    for clickIdx in 1...count {
+      if let down = CGEvent(mouseEventSource: source, mouseType: types.down, mouseCursorPosition: pt, mouseButton: types.cgButton),
+         let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: pt, mouseButton: types.cgButton) {
+        down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+        up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+        if !mods.isEmpty {
+          down.flags = mods
+          up.flags = mods
+        }
+        postEvent(down)
+        usleep(18_000)
+        postEvent(up)
+        if clickIdx < count { usleep(35_000) }
+      }
+    }
+    emit(["ok": true, "op": op, "x": x, "y": y, "button": button, "count": count])
+    exit(0)
+
+  case "drag":
+    guard let fromX = number(payload["fromX"]), let fromY = number(payload["fromY"]),
+          let toX = number(payload["toX"]), let toY = number(payload["toY"])
+    else { fail("drag requires fromX, fromY, toX, toY", code: 2) }
+    let durationMs = max(40, min(5000, intValue(payload["durationMs"]) ?? 220))
+    let button = (payload["button"] as? String) ?? "left"
+    let steps = max(4, min(60, durationMs / 16))
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "steps": steps, "button": button])
+      exit(0)
+    }
+    let types = mouseTypes(button: button)
+    let start = CGPoint(x: fromX, y: fromY)
+    let end = CGPoint(x: toX, y: toY)
+    if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: types.cgButton) {
+      postEvent(move)
+      usleep(15_000)
+    }
+    if let down = CGEvent(mouseEventSource: source, mouseType: types.down, mouseCursorPosition: start, mouseButton: types.cgButton) {
+      postEvent(down)
+      usleep(20_000)
+    }
+    let stepSleep = useconds_t((durationMs * 1000) / steps)
+    for step in 1...steps {
+      let t = Double(step) / Double(steps)
+      let pt = CGPoint(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
+      if let drag = CGEvent(mouseEventSource: source, mouseType: types.drag, mouseCursorPosition: pt, mouseButton: types.cgButton) {
+        postEvent(drag)
+      }
+      usleep(stepSleep)
+    }
+    if let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: end, mouseButton: types.cgButton) {
+      postEvent(up)
+    }
+    emit(["ok": true, "op": op, "steps": steps])
+    exit(0)
+
+  case "scroll":
+    let x = number(payload["x"])
+    let y = number(payload["y"])
+    let dx = Int32(number(payload["dx"]) ?? 0)
+    let dy = Int32(number(payload["dy"]) ?? 0)
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "dx": Int(dx), "dy": Int(dy)])
+      exit(0)
+    }
+    if let x, let y,
+       let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left) {
+      postEvent(move)
+      usleep(10_000)
+    }
+    // macOS CGEvent scroll wheel: positive wheel1 scrolls UP, negative scrolls DOWN.
+    // Invert standard web/screen dy (positive = down) to macOS wheel convention.
+    if let scroll = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0) {
+      postEvent(scroll)
+    }
+    emit(["ok": true, "op": op, "dx": Int(dx), "dy": Int(dy)])
+    exit(0)
+
+  case "type":
+    guard let text = payload["text"] as? String else { fail("type requires a string `text`", code: 2) }
+    let delayMs = max(0, min(100, intValue(payload["delayMs"]) ?? 4))
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "length": text.count])
+      exit(0)
+    }
+    // Split on newlines/tabs so Return/Tab synthesize proper key events, and
+    // feed other text in small UTF-16 chunks via CGEventKeyboardSetUnicodeString.
+    var buffer: [UniChar] = []
+    let flushBuffer = {
+      guard !buffer.isEmpty else { return }
+      var start = 0
+      while start < buffer.count {
+        let end = min(buffer.count, start + 16)
+        var slice = Array(buffer[start..<end])
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+          down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+          up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+          postEvent(down)
+          postEvent(up)
+        }
+        start = end
+        if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+      }
+      buffer.removeAll(keepingCapacity: true)
+    }
+    let tapSpecial: (CGKeyCode) -> Void = { keyCode in
+      flushBuffer()
+      if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+         let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+        postEvent(down)
+        postEvent(up)
+      }
+      if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+    }
+    for scalar in text.unicodeScalars {
+      if scalar == "\n" || scalar == "\r" {
+        tapSpecial(36)
+      } else if scalar == "\t" {
+        tapSpecial(48)
+      } else {
+        for unit in scalar.utf16 { buffer.append(unit) }
+      }
+    }
+    flushBuffer()
+    emit(["ok": true, "op": op, "length": text.count])
+    exit(0)
+
+  case "press":
+    guard let keyRaw = payload["key"] as? String, !keyRaw.isEmpty else {
+      fail("press requires a `key` string", code: 2)
+    }
+    // Allow either chord string ("Cmd+Shift+P") or key + separate modifiers array.
+    let parts = keyRaw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+    var modsList = (payload["modifiers"] as? [String]) ?? []
+    let keyToken: String
+    if parts.count > 1 {
+      modsList.append(contentsOf: parts.dropLast())
+      keyToken = parts.last!
+    } else {
+      keyToken = keyRaw
+    }
+    let normalizedKey = keyToken.lowercased()
+    guard let keyCode = virtualKeyCodes[normalizedKey] else {
+      fail("unknown key: \(keyToken)", code: 2)
+    }
+    var mods = modifierFlags(from: modsList)
+    if keyToken.count == 1, let first = keyToken.first, first.isUppercase, !mods.contains(.maskShift) {
+      mods.insert(.maskShift)
+    }
+    if dryRun {
+      emit(["ok": true, "dryRun": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode), "modifiers": mods.rawValue])
+      exit(0)
+    }
+    if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+       let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+      if !mods.isEmpty {
+        down.flags = mods
+        up.flags = mods
+      }
+      postEvent(down)
+      usleep(18_000)
+      postEvent(up)
+    }
+    emit(["ok": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode)])
+    exit(0)
+
+  default:
+    fail("unknown input op: \(op)", code: 2)
+  }
+}
+
+// MARK: - app
+
+func findRunningApp(pid: Int?, bundleId: String?, name: String?) -> NSRunningApplication? {
+  if let pid, let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+    return app
+  }
+  if let bundleId, !bundleId.isEmpty {
+    if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+      return app
+    }
+  }
+  if let name, !name.isEmpty {
+    let needle = name.lowercased()
+    if let exact = NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").lowercased() == needle }) {
+      return exact
+    }
+    if let partial = NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").lowercased().contains(needle) }) {
+      return partial
+    }
+  }
+  return nil
+}
+
+func resolveAppUrl(bundleId: String?, name: String?) -> URL? {
+  if let bundleId, !bundleId.isEmpty,
+     let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+    return url
+  }
+  if let name, !name.isEmpty {
+    let appFile = name.hasSuffix(".app") ? name : "\(name).app"
+    let candidates = [
+      URL(fileURLWithPath: "/Applications").appendingPathComponent(appFile),
+      URL(fileURLWithPath: "/System/Applications").appendingPathComponent(appFile),
+      URL(fileURLWithPath: "/System/Applications/Utilities").appendingPathComponent(appFile),
+      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").appendingPathComponent(appFile),
+    ]
+    for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+      return url
+    }
+  }
+  return nil
+}
+
+func appCommand() -> Never {
+  let payload = readStdinJson()
+  guard let action = payload["action"] as? String else { fail("app requires an `action` field", code: 2) }
+  let name = payload["name"] as? String
+  let bundleId = payload["bundleId"] as? String
+  let pidParam = intValue(payload["pid"])
+  let windowId = intValue(payload["windowId"])
+
+  switch action {
+  case "launch":
+    if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
+      running.activate(options: [.activateIgnoringOtherApps])
+      emit([
+        "ok": true,
+        "pid": Int(running.processIdentifier),
+        "app": running.localizedName ?? "",
+        "bundleId": running.bundleIdentifier ?? "",
+        "alreadyRunning": true,
+      ])
+      exit(0)
+    }
+    guard let url = resolveAppUrl(bundleId: bundleId, name: name) else {
+      fail("could not find application \(bundleId ?? name ?? "(unspecified)")")
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var launchedApp: NSRunningApplication?
+    var launchErr: Error?
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = true
+    NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in
+      launchedApp = app
+      launchErr = err
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 10)
+    if let err = launchErr { fail("failed to launch application: \(err.localizedDescription)") }
+    emit([
+      "ok": true,
+      "pid": Int(launchedApp?.processIdentifier ?? 0),
+      "app": launchedApp?.localizedName ?? (name ?? ""),
+      "bundleId": launchedApp?.bundleIdentifier ?? (bundleId ?? ""),
+    ])
+    exit(0)
+
+  case "focus":
+    if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
+      running.activate(options: [.activateIgnoringOtherApps])
+      emit([
+        "ok": true,
+        "pid": Int(running.processIdentifier),
+        "app": running.localizedName ?? "",
+        "bundleId": running.bundleIdentifier ?? "",
+      ])
+      exit(0)
+    }
+    fail("application is not running: \(bundleId ?? name ?? String(pidParam ?? 0))")
+
+  case "hide":
+    guard let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) else {
+      fail("application is not running")
+    }
+    running.hide()
+    emit(["ok": true, "pid": Int(running.processIdentifier), "app": running.localizedName ?? ""])
+    exit(0)
+
+  case "focus-window":
+    guard let windowId, let info = cgWindowInfo(windowId: windowId) else {
+      fail("window not found")
+    }
+    let running = NSRunningApplication(processIdentifier: info.pid)
+    running?.activate(options: [.activateIgnoringOtherApps])
+    if AXIsProcessTrusted() {
+      let budget = AXBudget(deadline: Date().addingTimeInterval(2.0))
+      let axApp = AXUIElementCreateApplication(info.pid)
+      if let axWin = try? matchWindow(app: axApp, bounds: info.bounds, title: info.title, budget: budget) {
+        _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+      }
+    }
+    emit([
+      "ok": true,
+      "windowId": windowId,
+      "pid": Int(info.pid),
+      "app": info.appName,
+      "bundleId": running?.bundleIdentifier ?? "",
+    ])
+    exit(0)
+
+  default:
+    fail("unknown app action: \(action)", code: 2)
+  }
+}
+
+// MARK: - clipboard
+
+func clipboardGetCommand() -> Never {
+  let text = NSPasteboard.general.string(forType: .string) ?? ""
+  emit(["ok": true, "text": text])
+  exit(0)
+}
+
+func clipboardSetCommand() -> Never {
+  let payload = readStdinJson()
+  guard let text = payload["text"] as? String else { fail("clipboard-set requires a string `text`", code: 2) }
+  let pb = NSPasteboard.general
+  pb.clearContents()
+  let ok = pb.setString(text, forType: .string)
+  if !ok { fail("could not write to clipboard") }
+  emit(["ok": true, "length": text.count])
+  exit(0)
+}
+
+// MARK: - watch-takeover (Escape + physical mouse move)
+
+struct ExpectedCursor {
+  let x: Double
+  let y: Double
+  let untilMs: Double
+}
+
+func pointDistance(_ a: CGPoint, _ b: CGPoint) -> Double {
+  hypot(Double(a.x - b.x), Double(a.y - b.y))
+}
+
+func takeoverCheckStep(
+  cursor: CGPoint,
+  lastCursor: CGPoint?,
+  escDown: Bool,
+  wasEscDown: Bool,
+  expected: ExpectedCursor?,
+  nowMs: Double,
+  threshold: Double
+) -> (reason: String?, nextCursor: CGPoint) {
+  if escDown && !wasEscDown {
+    return ("escape", cursor)
+  }
+  if let expected, nowMs <= expected.untilMs {
+    let expectedPt = CGPoint(x: expected.x, y: expected.y)
+    if pointDistance(cursor, expectedPt) <= max(threshold, 40) {
+      return (nil, cursor)
+    }
+    // Also tolerate points along the move from lastCursor to expectedPt during drags.
+    if let last = lastCursor {
+      let segLen = pointDistance(last, expectedPt)
+      if segLen > 1 {
+        let dStart = pointDistance(cursor, last)
+        let dEnd = pointDistance(cursor, expectedPt)
+        if dStart + dEnd <= segLen + threshold {
+          return (nil, cursor)
+        }
+      }
+    }
+  }
+  if let last = lastCursor, pointDistance(cursor, last) >= threshold {
+    return ("mouse", cursor)
+  }
+  return (nil, lastCursor ?? cursor)
+}
+
+func watchTakeover(_ args: Arguments) -> Never {
+  let parentPid = pid_t(args.int("parent-pid", Int(getppid())))
+  let threshold = max(8.0, min(400.0, args.double("mouse-threshold", 28.0)))
+  let interval = max(15, min(250, args.int("interval-ms", 40)))
+
+  signal(SIGPIPE, SIG_IGN)
+
+  let lock = NSLock()
+  var expected: ExpectedCursor? = nil
+  var paused = false
+  var shouldResetCursor = false
+  var stdinClosed = false
+
+  // Read control JSON lines from stdin on a background thread.
+  DispatchQueue.global(qos: .userInitiated).async {
+    while let line = readLine() {
+      guard let data = line.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { continue }
+      lock.lock()
+      if let exp = obj["expect"] as? [String: Any],
+         let x = number(exp["x"]), let y = number(exp["y"]) {
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let untilMs = number(exp["untilMs"]) ?? (nowMs + 1200)
+        expected = ExpectedCursor(x: x, y: y, untilMs: untilMs)
+      }
+      if let p = obj["pause"] as? Bool {
+        paused = p
+        if !p { shouldResetCursor = true }
+      }
+      if obj["reset"] as? Bool == true {
+        shouldResetCursor = true
+      }
+      lock.unlock()
+    }
+    lock.lock()
+    stdinClosed = true
+    lock.unlock()
+  }
+
+  emit(["event": "ready", "version": helperVersion, "threshold": threshold])
+  var lastCursor: CGPoint? = CGEvent(source: nil)?.location
+  var wasEscDown = CGEventSource.keyState(.combinedSessionState, key: 53)
+  var tick = 0
+
+  while true {
+    lock.lock()
+    let isPaused = paused
+    let closed = stdinClosed
+    let currentExpected = expected
+    if shouldResetCursor {
+      lastCursor = CGEvent(source: nil)?.location
+      shouldResetCursor = false
+    }
+    lock.unlock()
+
+    if closed { exit(0) }
+
+    if !isPaused, let cursor = CGEvent(source: nil)?.location {
+      let nowMs = Date().timeIntervalSince1970 * 1000
+      let escDown = CGEventSource.keyState(.combinedSessionState, key: 53)
+      let step = takeoverCheckStep(
+        cursor: cursor,
+        lastCursor: lastCursor,
+        escDown: escDown,
+        wasEscDown: wasEscDown,
+        expected: currentExpected,
+        nowMs: nowMs,
+        threshold: threshold
+      )
+      wasEscDown = escDown
+      lastCursor = step.nextCursor
+      if let reason = step.reason {
+        emit(["event": "takeover", "reason": reason, "at": nowMs])
+        // Update baseline so a single move doesn't spam events before host pauses us.
+        lastCursor = cursor
+      }
+    }
+
+    tick += 1
+    if tick % 15 == 0 && !parentAlive(parentPid) { exit(0) }
+    usleep(useconds_t(interval * 1000))
+  }
+}
+
+func takeoverStepsCommand() -> Never {
+  let payload = readStdinJson()
+  let threshold = number(payload["threshold"]) ?? 28.0
+  let steps = (payload["steps"] as? [[String: Any]]) ?? []
+  var lastCursor: CGPoint? = nil
+  var wasEscDown = false
+  var events: [[String: Any]] = []
+  for (index, item) in steps.enumerated() {
+    let cursor = CGPoint(x: number(item["x"]) ?? 0, y: number(item["y"]) ?? 0)
+    let escDown = (item["esc"] as? Bool) ?? false
+    let nowMs = number(item["nowMs"]) ?? Double(index * 50)
+    var expected: ExpectedCursor? = nil
+    if let exp = item["expect"] as? [String: Any],
+       let ex = number(exp["x"]), let ey = number(exp["y"]) {
+      expected = ExpectedCursor(x: ex, y: ey, untilMs: number(exp["untilMs"]) ?? (nowMs + 500))
+    }
+    let res = takeoverCheckStep(
+      cursor: cursor,
+      lastCursor: lastCursor,
+      escDown: escDown,
+      wasEscDown: wasEscDown,
+      expected: expected,
+      nowMs: nowMs,
+      threshold: threshold
+    )
+    wasEscDown = escDown
+    lastCursor = res.nextCursor
+    if let reason = res.reason {
+      events.append(["index": index, "reason": reason])
+      lastCursor = cursor
+    }
+  }
+  emit(["ok": true, "events": events])
+  exit(0)
+}
+
 // MARK: - main
 
 let argv = CommandLine.arguments
-guard argv.count >= 2 else { fail("usage: durango-snapshot <watch-modifiers|windows|ax|trigger-steps|version> [options]", code: 2) }
+guard argv.count >= 2 else {
+  fail(
+    "usage: durango-snapshot <version|displays|windows|capture|ax|ax-action|ax-set-value|input|app|clipboard-get|clipboard-set|watch-modifiers|watch-takeover|trigger-steps|takeover-steps> [options]",
+    code: 2
+  )
+}
 let args = Arguments(argv.dropFirst(2))
 switch argv[1] {
-case "watch-modifiers": watchModifiers(args)
+case "version":
+  emit(["ok": true, "version": helperVersion, "capabilities": helperCapabilities])
+  exit(0)
+case "displays": displaysCommand()
 case "windows": windows(args)
+case "capture": captureCommand(args)
 case "ax": accessibilityTree(args)
+case "ax-action": axActionCommand()
+case "ax-set-value": axSetValueCommand()
+case "input": inputCommand(args)
+case "app": appCommand()
+case "clipboard-get": clipboardGetCommand()
+case "clipboard-set": clipboardSetCommand()
+case "watch-modifiers": watchModifiers(args)
+case "watch-takeover": watchTakeover(args)
 case "trigger-steps": triggerSteps(args)
-case "version": emit(["ok": true, "version": helperVersion]); exit(0)
-default: fail("unknown command: \(argv[1])", code: 2)
+case "takeover-steps": takeoverStepsCommand()
+default:
+  fail("unknown command: \(argv[1])", code: 2)
 }
