@@ -79,7 +79,12 @@ import { DEVICE_TOOL_DESCRIPTIONS, DEVICE_TOOL_INPUT_SCHEMAS, DEVICE_TOOL_NAMES 
 import { ORION_DEVICE_TOOL_NAMES } from '../src/main/thread-reader-routing.js';
 import { VISUAL_TOOL_DESCRIPTIONS, VISUAL_TOOL_INPUT_SCHEMAS, VISUAL_TOOL_NAMES } from '../src/main/visual-tools.js';
 import { THEME_TOOL_DESCRIPTIONS, THEME_TOOL_INPUT_SCHEMAS } from '../src/main/theme-tools.js';
-import { orionThemeToolNamesForAccessMode } from '../src/main/thread-reader-routing.js';
+import { orionNotesToolNamesForAccessMode, orionThemeToolNamesForAccessMode } from '../src/main/thread-reader-routing.js';
+import {
+  NOTES_TOOL_NAMES,
+  noteIdFromArgument,
+  runNotesTool,
+} from '../src/main/durango-notes-tools.js';
 import {
   PROJECT_NOTES_TOOL_DESCRIPTION,
   createProjectFileReader,
@@ -1299,7 +1304,59 @@ try {
     // Theme tools come from the app (`__tools`), after the shim's own.
     const themeNames = orionThemeToolNamesForAccessMode('read-only');
     const appNames = orionAppToolNamesForAccessMode('read-only');
-    assert.deepEqual(shimTools.map((tool) => tool.name), [...ORION_BUILTIN_TOOL_NAMES, ...themeNames, ...appNames, 'project_notes', 'read_project_file']);
+    const notesNames = orionNotesToolNamesForAccessMode('read-only');
+    assert.deepEqual(shimTools.map((tool) => tool.name), [...ORION_BUILTIN_TOOL_NAMES, ...themeNames, ...appNames, 'project_notes', 'read_project_file', ...notesNames]);
+
+    // Durango Notes tools work over the bridge and honor read-only gating.
+    const bridgeNotesList = await call('tools/call', { name: 'list_notes', arguments: { query: 'roadmap' } });
+    assert.notEqual(bridgeNotesList.result.isError, true);
+    assert.match(bridgeNotesList.result.content[0].text, /Roadmap/);
+    const bridgeNoteRead = await call('tools/call', { name: 'read_note', arguments: { title: 'Roadmap' } });
+    assert.notEqual(bridgeNoteRead.result.isError, true);
+    assert.match(bridgeNoteRead.result.content[0].text, /Ship full Durango Notes support/);
+    const blockedCreate = await runNotesTool('create_note', { title: 'Blocked' }, { accessMode: 'read-only' });
+    assert.equal(blockedCreate.ok, false);
+    assert.match(blockedCreate.text, /Read only/);
+
+    // Full write lifecycle against the mock Durango client.
+    assert.equal(noteIdFromArgument('https://durango.sh/notes/note_abc'), 'note_abc');
+    assert.equal(noteIdFromArgument('/notes/note_xyz'), 'note_xyz');
+    const createdNote = await runNotesTool(
+      'create_note',
+      { title: 'Notes Spec', markdown: '# Spec', tags: ['docs'], projectName: 'durango' },
+      { accessMode: 'full-access' }
+    );
+    assert.equal(createdNote.ok, true);
+    assert.match(createdNote.text, /Created note: "Notes Spec"/);
+    const createdId = /id: ([^,)]+)/.exec(createdNote.text)[1];
+    assert.equal(
+      (await runNotesTool('update_note', { noteId: createdId, sectionHeading: 'Log', sectionContent: '- Added' }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal(
+      (await runNotesTool('append_daily_note', { date: '2026-12-05', heading: 'Focus', content: '- Ship notes' }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal(
+      (await runNotesTool('move_note', { noteId: createdId, parentId: 'mock-note-roadmap' }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal(
+      (await runNotesTool('link_note_task', { noteId: createdId, taskId: 'mock_task_1' }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal(
+      (await runNotesTool('link_note_task', { noteId: createdId, taskId: 'mock_task_1', unlink: true }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal((await runNotesTool('archive_note', { noteId: createdId }, { accessMode: 'full-access' })).ok, true);
+    assert.equal((await runNotesTool('restore_note', { noteId: createdId }, { accessMode: 'full-access' })).ok, true);
+    assert.equal((await runNotesTool('archive_note', { noteId: createdId, permanent: true }, { accessMode: 'full-access' })).ok, true);
+    assert.equal(
+      (await runNotesTool('import_notes', { items: [{ externalId: 'ext-1', title: 'Imported', markdown: '# Hi' }] }, { accessMode: 'full-access' })).ok,
+      true
+    );
+    assert.equal(NOTES_TOOL_NAMES.length, 10);
     const notesTool = shimTools.find((candidate) => candidate.name === 'project_notes');
     assert.equal(notesTool.description, PROJECT_NOTES_TOOL_DESCRIPTION, 'project_notes description matches project-notes-tool.js');
     const shimNotes = await call('tools/call', { name: 'project_notes', arguments: {} });

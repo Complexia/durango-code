@@ -50,3 +50,7 @@ durango-code pr push <number> --json
 durango-code pr view <number> --json
 durango-code pr merge <number> --merge --json
 ```
+
+## Durango Notes (`/notes`)
+
+Manage Durango Notes pages and daily notes directly with `durango-code notes` (`list`, `search`, `get`, `create`, `update --section`, `daily`, `move`, `archive [--permanent]`, `restore`, `link-task`, `unlink-task`, `import --md`). Run `durango-code notes --help` for full options.

@@ -26,6 +26,7 @@ import {
   runComputerTool,
 } from './computer-tools.js';
 import { PROJECT_NOTES_TOOL_NAMES, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
+import { NOTES_TOOL_NAMES, notesMcpToolDefinitions, runNotesTool } from './durango-notes-tools.js';
 import { BROWSER_TOOL_NAMES, browserMcpToolDefinitions, hasBuiltinBrowser, runBrowserTool, signedInBrowserFor } from './browser-tools.js';
 import { DEVICE_TOOL_NAMES, runDeviceTool } from './device-tools.js';
 import { MACHINE_TOOL_NAMES, machineMcpToolDefinitions, machineToolsAvailable, runMachineTool } from './machine-tools.js';
@@ -486,6 +487,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
         ...computerTools,
         // The thread's project notes (project-notes-tool.js).
         ...projectNotesToolDefinitions(),
+        // Durango Notes (/notes, durango-notes-tools.js).
+        ...notesMcpToolDefinitions(session.accessMode),
       ],
     });
   }
@@ -708,6 +711,13 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
     const { ok, text } = await runProjectNotesTool(tool, args, {
       projectId: session.projectId,
       projectPath: session.projectPath,
+    });
+    return finish(ok, text);
+  }
+  if (NOTES_TOOL_NAMES.includes(tool)) {
+    const { ok, text } = await runNotesTool(tool, args, {
+      accessMode: session.accessMode,
+      threadId: session.threadId,
     });
     return finish(ok, text);
   }

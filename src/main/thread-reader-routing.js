@@ -122,6 +122,26 @@ export const orionMachineToolNamesForAccessMode = (accessMode, { hopDepth = 0 } 
 // bridge, like the theme tools.
 export const ORION_PROJECT_NOTES_TOOL_NAMES = Object.freeze(['project_notes', 'read_project_file']);
 
+// Durango Notes (/notes, durango-notes-tools.js): list_notes and read_note only
+// read the user's own notes, so every mode approves them; the write tools modify
+// /notes, so Read only leaves them unapproved (and the tools themselves refuse
+// in that mode). Served through `__tools` for the bridge.
+export const ORION_NOTES_READ_TOOL_NAMES = Object.freeze(['list_notes', 'read_note']);
+export const ORION_NOTES_TOOL_NAMES = Object.freeze([
+  'list_notes',
+  'read_note',
+  'create_note',
+  'update_note',
+  'append_daily_note',
+  'move_note',
+  'archive_note',
+  'restore_note',
+  'link_note_task',
+  'import_notes',
+]);
+export const orionNotesToolNamesForAccessMode = (accessMode) =>
+  accessMode === 'read-only' ? ORION_NOTES_READ_TOOL_NAMES : ORION_NOTES_TOOL_NAMES;
+
 // load_tools (mcp-on-demand.js, mcp-bridge-shim.cjs) only returns tool
 // definitions and connects servers the user set up; their tools keep their
 // own approval. Claude pre-approves it in every mode too.
@@ -144,7 +164,8 @@ export const isPreapprovedOrionTool = (name, accessMode, { hopDepth = 0 } = {}) 
     orionThemeToolNamesForAccessMode(accessMode).includes(name) ||
     orionAppToolNamesForAccessMode(accessMode).includes(name) ||
     orionComputerToolNamesForAccessMode(accessMode).includes(name) ||
-    ORION_PROJECT_NOTES_TOOL_NAMES.includes(name));
+    ORION_PROJECT_NOTES_TOOL_NAMES.includes(name) ||
+    orionNotesToolNamesForAccessMode(accessMode).includes(name));
 
 const runPluginHelpCommand = (providerId) =>
   providerId === 'cursor'

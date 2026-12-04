@@ -736,20 +736,21 @@ const runLoadTools = async (args, all, { loadedTools, callOrion, compactTools = 
 // to 250 characters) next to the deferred `mcp__orion` namespace, whose
 // tools it does not list.
 const TOOL_AREAS = [
-  [/^spawn_subagent$/, 'subagents on other models'],
-  [/^read_thread$/, 'other threads'],
+  [/^spawn_subagent$/, 'subagents'],
+  [/^read_thread$/, 'threads'],
   [/^(search_chats|read_chat)$/, 'Durango Chat'],
-  [/^(recall_memory|remember)$/, 'user memory'],
+  [/^(recall_memory|remember)$/, 'memory'],
   [/^(request|resolve)_user_action$/, 'user actions'],
   [/^request_secret$/, 'secrets'],
   [/^show_html$/, 'HTML visuals'],
-  [/^browser_/, 'built-in browser'],
+  [/^browser_/, 'browser'],
   [/^device_/, 'simulators'],
-  [/^machine_/, 'other machines'],
+  [/^machine_/, 'machines'],
   [/_app_theme$|^generate_theme_media$/, 'app theme'],
   [/^app_(snapshot|click|type|press|scroll)$/, 'app window'],
-  [/^computer_/, 'native desktop control'],
+  [/^computer_/, 'desktop control'],
   [/^(project_notes|read_project_file)$/, 'project notes'],
+  [/^(list_notes|read_note|create_note|update_note|append_daily_note|move_note|archive_note|restore_note|link_note_task|import_notes)$/, 'Durango Notes'],
   [/^load_tools$/, 'connected apps'],
 ];
 const serverInstructions = (all) => {

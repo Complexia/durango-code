@@ -43,6 +43,7 @@ import {
   orionComputerToolNamesForAccessMode,
   orionDeviceToolNamesForAccessMode,
   orionMachineToolNamesForAccessMode,
+  orionNotesToolNamesForAccessMode,
   ORION_COMPUTER_READ_TOOL_NAMES,
   ORION_MACHINE_READ_TOOL_NAMES,
   ORION_MACHINE_TOOL_NAMES,
@@ -61,6 +62,7 @@ import {
   runComputerTool,
 } from './computer-tools.js';
 import { PROJECT_NOTES_PROMPT_HINT, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
+import { NOTES_PROMPT_HINT, notesMcpToolDefinitions, runNotesTool } from './durango-notes-tools.js';
 import { zodForJsonSchema, zodShapeForInputSchema } from './json-schema-zod.js';
 import { VISUAL_MAX_HEIGHT, VISUAL_MIN_HEIGHT, VISUAL_TOOL_DESCRIPTIONS, VISUAL_TOOL_INPUT_SCHEMAS, runVisualTool } from './visual-tools.js';
 import {
@@ -712,6 +714,7 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
         ? claudeComputerTools(tool, z, session)
         : []),
       ...claudeProjectNotesTools(tool, z, session),
+      ...claudeNotesTools(tool, z, session),
     ],
   });
 
@@ -797,6 +800,25 @@ const claudeProjectNotesTools = (tool, z, session) =>
           await runProjectNotesTool(definition.name, args, { projectId: session.projectId, projectPath: session.projectPath })
         ),
       { annotations: definition.annotations }
+    )
+  );
+
+// Durango Notes (/notes, durango-notes-tools.js holds the schemas; the bridge
+// lists the same ones through `__tools`).
+const claudeNotesTools = (tool, z, session) =>
+  notesMcpToolDefinitions(session.accessMode).map((definition) =>
+    tool(
+      definition.name,
+      definition.description,
+      zodShapeForInputSchema(z, definition.inputSchema),
+      async (args) =>
+        durangoToolResult(
+          await runNotesTool(definition.name, args, {
+            accessMode: session.accessMode,
+            threadId: session.threadId,
+          })
+        ),
+      ...(definition.annotations ? [{ annotations: definition.annotations }] : [])
     )
   );
 
@@ -2712,6 +2734,7 @@ export const createClaudeSdkSession = ({
                   ? orionComputerToolNamesForAccessMode(sdkOptions.accessMode)
                   : []),
                 ...ORION_PROJECT_NOTES_TOOL_NAMES,
+                ...orionNotesToolNamesForAccessMode(sdkOptions.accessMode),
                 ...(devicesEnabled ? orionDeviceToolNamesForAccessMode(sdkOptions.accessMode) : []),
                 ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode, { hopDepth: session.hopDepth }) : []),
                 'wait_for_background_tasks',
@@ -2786,6 +2809,7 @@ export const createClaudeSdkSession = ({
             THEME_TOOLS_PROMPT_HINT,
             APP_TOOLS_PROMPT_HINT,
             PROJECT_NOTES_PROMPT_HINT,
+            NOTES_PROMPT_HINT,
             ...(chromeEnabled ? [CLAUDE_CHROME_BROWSER_TIPS] : []),
             ...(builtinBrowser ? [builtinBrowserTips(signedInBrowserFor(sdkOptions.browser))] : []),
             ...(devicesEnabled ? [DEVICE_TOOLS_PROMPT_HINT] : []),

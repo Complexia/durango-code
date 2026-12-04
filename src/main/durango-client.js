@@ -1345,6 +1345,91 @@ export const createDurangoClient = ({
     async communityThemes({ q, sort, limit } = {}, { signal } = {}) {
       return publicGet('/themes', { query: { q, sort, limit }, signal });
     },
+    /** Durango Notes (/notes): list or full-text search. */
+    async listNotes({ q, kind, parentId, projectName, tag, favorite, includeArchived, limit } = {}, { signal } = {}) {
+      return request('GET', '/notes', {
+        query: {
+          q,
+          kind,
+          parentId,
+          projectName,
+          tag,
+          favorite: favorite === undefined ? undefined : String(favorite),
+          includeArchived: includeArchived ? 'true' : undefined,
+          limit,
+        },
+        signal,
+      });
+    },
+    /** Durango Notes: read full note detail by id. */
+    async getNote(noteId, { signal } = {}) {
+      const id = str(noteId).trim();
+      if (!id) throw new DurangoError('api', 'A note id is required.');
+      return request('GET', `/notes/${encodeURIComponent(id)}`, { signal });
+    },
+    /** Durango Notes: exact case-insensitive title lookup. */
+    async getNoteByTitle(title, { signal } = {}) {
+      const clean = str(title).trim();
+      if (!clean) throw new DurangoError('api', 'A note title is required.');
+      return request('GET', '/notes', { query: { title: clean }, signal });
+    },
+    /** Durango Notes: get or create a dated Daily Note ('today' or 'YYYY-MM-DD'). */
+    async getDailyNote(date, { signal } = {}) {
+      return request('GET', '/notes/daily', { query: { date }, signal });
+    },
+    /** Durango Notes: create a page or subpage. */
+    async createNote(payload, { signal } = {}) {
+      return request('POST', '/notes', { body: payload ?? {}, signal });
+    },
+    /** Durango Notes: update metadata, body, or a heading section. */
+    async updateNote(noteId, payload, { signal } = {}) {
+      const id = str(noteId).trim();
+      if (!id) throw new DurangoError('api', 'A note id is required.');
+      return request('PATCH', `/notes/${encodeURIComponent(id)}`, { body: payload ?? {}, signal });
+    },
+    /** Durango Notes: get-or-create a Daily Note and append/replace a section. */
+    async appendDailyNote(payload, { signal } = {}) {
+      return request('POST', '/notes/daily', { body: payload ?? {}, signal });
+    },
+    /** Durango Notes: move/re-parent/reorder a page. */
+    async moveNote(noteId, payload, { signal } = {}) {
+      const id = str(noteId).trim();
+      if (!id) throw new DurangoError('api', 'A note id is required.');
+      return request('POST', `/notes/${encodeURIComponent(id)}/move`, { body: payload ?? {}, signal });
+    },
+    /** Durango Notes: archive a note (and subpages), or permanently purge. */
+    async archiveNote(noteId, { permanent = false } = {}, { signal } = {}) {
+      const id = str(noteId).trim();
+      if (!id) throw new DurangoError('api', 'A note id is required.');
+      return request('DELETE', `/notes/${encodeURIComponent(id)}`, {
+        query: permanent ? { permanent: 'true' } : undefined,
+        signal,
+      });
+    },
+    /** Durango Notes: restore an archived note. */
+    async restoreNote(noteId, { signal } = {}) {
+      const id = str(noteId).trim();
+      if (!id) throw new DurangoError('api', 'A note id is required.');
+      return request('POST', `/notes/${encodeURIComponent(id)}/restore`, { signal });
+    },
+    /** Durango Notes: link a note and a task bidirectionally. */
+    async linkNoteTask(noteId, taskId, { signal } = {}) {
+      const id = str(noteId).trim();
+      const tid = str(taskId).trim();
+      if (!id || !tid) throw new DurangoError('api', 'Both noteId and taskId are required.');
+      return request('POST', `/notes/${encodeURIComponent(id)}/tasks`, { body: { taskId: tid }, signal });
+    },
+    /** Durango Notes: unlink a note and a task. */
+    async unlinkNoteTask(noteId, taskId, { signal } = {}) {
+      const id = str(noteId).trim();
+      const tid = str(taskId).trim();
+      if (!id || !tid) throw new DurangoError('api', 'Both noteId and taskId are required.');
+      return request('DELETE', `/notes/${encodeURIComponent(id)}/tasks`, { query: { taskId: tid }, signal });
+    },
+    /** Durango Notes: idempotent batch import. */
+    async importNotes(payload, { signal } = {}) {
+      return request('POST', '/notes/import', { body: payload ?? {}, signal });
+    },
   };
 };
 
@@ -1440,6 +1525,31 @@ const readMockBotLanes = (file) => {
 
 export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile = process.env.DURANGO_MOCK_BOT_LANES } = {}) => {
   const remembered = [];
+  const mockNotes = [
+    {
+      id: 'mock-note-roadmap',
+      parentId: null,
+      title: 'Roadmap',
+      icon: '🗺️',
+      kind: 'page',
+      dailyDate: null,
+      isFavorite: true,
+      projectName: 'durango',
+      tags: ['plan'],
+      properties: { Status: 'Active' },
+      excerpt: 'Quarterly priorities and architecture specs.',
+      markdown: '## Priorities\n\n- Ship full Durango Notes support',
+      revision: 1,
+      children: [],
+      ancestors: [],
+      backlinks: [],
+      linkedTasks: [],
+      archivedAt: null,
+      updatedAt: Date.now(),
+      path: '/notes/mock-note-roadmap',
+      url: `${DEFAULT_DURANGO_URL}/notes/mock-note-roadmap`,
+    },
+  ];
   const mockBots = readMockBotLanes(botLanesFile);
   const mockLanes = Array.isArray(mockBots?.lanes) ? [...mockBots.lanes] : [];
   const mockRunning = new Map(); // laneId -> its fixture (inbox to hand out)
@@ -1745,6 +1855,138 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
       const id = `mock-fact-${remembered.length + 1}`;
       remembered.push({ id, text: str(fact).trim(), kind: 'fact', source: 'code' });
       return { id };
+    },
+    async listNotes({ q } = {}) {
+      const query = str(q).trim().toLowerCase();
+      const notes = mockNotes.filter(
+        (n) => !n.archivedAt && (!query || n.title.toLowerCase().includes(query) || n.markdown.toLowerCase().includes(query))
+      );
+      return { notes, archivedCount: mockNotes.filter((n) => n.archivedAt).length };
+    },
+    async getNote(noteId) {
+      const found = mockNotes.find((n) => n.id === str(noteId).trim());
+      if (!found) throw new DurangoError('api', 'Note not found.', { status: 404, apiCode: 'note_not_found' });
+      return { note: found };
+    },
+    async getNoteByTitle(title) {
+      const needle = str(title).trim().toLowerCase();
+      const found = mockNotes.find((n) => !n.archivedAt && n.title.toLowerCase() === needle);
+      if (!found) throw new DurangoError('api', `Note "${title}" not found.`, { status: 404, apiCode: 'note_not_found' });
+      return { note: found };
+    },
+    async getDailyNote(date) {
+      const d = !date || date === 'today' ? '2026-12-05' : String(date);
+      let found = mockNotes.find((n) => n.kind === 'daily' && n.dailyDate === d);
+      if (!found) {
+        found = {
+          id: `mock-daily-${d}`,
+          parentId: null,
+          title: `Daily ${d}`,
+          icon: '📅',
+          kind: 'daily',
+          dailyDate: d,
+          isFavorite: false,
+          projectName: null,
+          tags: [],
+          properties: {},
+          markdown: '## Focus\n\n## Notes\n\n## Log\n',
+          revision: 1,
+          children: [],
+          ancestors: [],
+          backlinks: [],
+          linkedTasks: [],
+          archivedAt: null,
+          updatedAt: Date.now(),
+          path: `/notes/mock-daily-${d}`,
+          url: `${DEFAULT_DURANGO_URL}/notes/mock-daily-${d}`,
+        };
+        mockNotes.push(found);
+      }
+      return { note: found };
+    },
+    async createNote(payload = {}) {
+      const id = `mock-note-${mockNotes.length + 1}`;
+      const note = {
+        id,
+        parentId: payload.parentId ?? null,
+        title: str(payload.title) || 'Untitled',
+        icon: payload.icon ?? null,
+        kind: 'page',
+        dailyDate: null,
+        isFavorite: Boolean(payload.isFavorite),
+        projectName: payload.projectName ?? null,
+        tags: Array.isArray(payload.tags) ? payload.tags : [],
+        properties: payload.properties ?? {},
+        markdown: str(payload.markdown),
+        revision: 1,
+        children: [],
+        ancestors: [],
+        backlinks: [],
+        linkedTasks: [],
+        archivedAt: null,
+        updatedAt: Date.now(),
+        path: `/notes/${id}`,
+        url: `${DEFAULT_DURANGO_URL}/notes/${id}`,
+      };
+      mockNotes.push(note);
+      return { note };
+    },
+    async updateNote(noteId, payload = {}) {
+      const found = mockNotes.find((n) => n.id === str(noteId).trim());
+      if (!found) throw new DurangoError('api', 'Note not found.', { status: 404, apiCode: 'note_not_found' });
+      if (payload.title !== undefined) found.title = str(payload.title);
+      if (payload.markdown !== undefined) found.markdown = str(payload.markdown);
+      if (payload.sectionContent !== undefined) {
+        found.markdown = `${found.markdown}\n\n${payload.sectionHeading ? `## ${payload.sectionHeading}\n\n` : ''}${payload.sectionContent}`.trim();
+      }
+      found.revision += 1;
+      found.updatedAt = Date.now();
+      return { note: found };
+    },
+    async appendDailyNote(payload = {}) {
+      const { note } = await this.getDailyNote(payload.date);
+      note.markdown = `${note.markdown}\n${payload.heading ? `## ${payload.heading}\n` : ''}${str(payload.content)}`.trim();
+      note.revision += 1;
+      note.updatedAt = Date.now();
+      return { note };
+    },
+    async moveNote(noteId, payload = {}) {
+      const found = mockNotes.find((n) => n.id === str(noteId).trim());
+      if (!found) throw new DurangoError('api', 'Note not found.', { status: 404, apiCode: 'note_not_found' });
+      found.parentId = payload.parentId ?? null;
+      return { note: found };
+    },
+    async archiveNote(noteId, { permanent = false } = {}) {
+      const idx = mockNotes.findIndex((n) => n.id === str(noteId).trim());
+      if (idx === -1) throw new DurangoError('api', 'Note not found.', { status: 404, apiCode: 'note_not_found' });
+      if (permanent) {
+        const [removed] = mockNotes.splice(idx, 1);
+        return { deleted: true, deletedId: removed.id };
+      }
+      mockNotes[idx].archivedAt = Date.now();
+      return { archived: true, archivedIds: [mockNotes[idx].id] };
+    },
+    async restoreNote(noteId) {
+      const found = mockNotes.find((n) => n.id === str(noteId).trim());
+      if (!found) throw new DurangoError('api', 'Note not found.', { status: 404, apiCode: 'note_not_found' });
+      found.archivedAt = null;
+      return { note: found };
+    },
+    async linkNoteTask(noteId, taskId) {
+      return { ok: true, noteId: str(noteId), taskId: str(taskId) };
+    },
+    async unlinkNoteTask(noteId, taskId) {
+      return { ok: true, noteId: str(noteId), taskId: str(taskId) };
+    },
+    async importNotes(payload = {}) {
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const createdNotes = items.map((item, i) => ({
+        id: `mock-imported-${i + 1}`,
+        externalId: item.externalId ?? null,
+        title: str(item.title) || 'Untitled',
+        status: 'created',
+      }));
+      return { created: createdNotes.length, updated: 0, notes: createdNotes };
     },
   };
 };
