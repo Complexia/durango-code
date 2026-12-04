@@ -778,6 +778,7 @@ try {
     let closeShouldError = false;
     let scrollIntoViewCallsDuringAnnotate = 0;
     let trackingAnnotate = false;
+    const runtimeEvalExprs = [];
     const rpcLog = [];
     const mockTelemetryByTab = new Map();
 
@@ -996,6 +997,7 @@ try {
               }
             } else if (method === 'Runtime.evaluate') {
               const expr = String(params?.expression || '');
+              runtimeEvalExprs.push(expr);
               if (expr.includes('devicePixelRatio')) {
                 reply({ result: { type: 'number', value: 2 } });
                 idx = clientBuf.indexOf('\n');
@@ -1491,6 +1493,92 @@ try {
       );
       assert.equal(repl2.ok, true, repl2.text);
       assert.match(repl2.text, /"persistedCount":/);
+
+      // browser_repl ergonomics: page.evaluate(fn, arg?), setTimeout/clearTimeout, sleep(), and String(snap)
+      runtimeEvalExprs.length = 0;
+      const replErgonomics = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const snap = await page.snapshot();
+            const snapAsString = String(snap);
+            let clearedFired = false;
+            const cancelledId = setTimeout(() => { clearedFired = true; }, 10);
+            clearTimeout(cancelledId);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            await sleep(5);
+            await page.evaluate(() => document.title);
+            await page.evaluate((payload) => payload.tag, { tag: 'epc' });
+            let stringEvalBlocked = false;
+            try {
+              setTimeout('1 + 1', 0);
+            } catch (e) {
+              stringEvalBlocked = /function callback/i.test(String(e));
+            }
+            return {
+              snapHasText: snapAsString === snap.text && snap.text.length > 0,
+              clearedFired,
+              stringEvalBlocked,
+            };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(replErgonomics.ok, true, replErgonomics.text);
+      assert.match(replErgonomics.text, /"snapHasText": true/);
+      assert.match(replErgonomics.text, /"clearedFired": false/);
+      assert.match(replErgonomics.text, /"stringEvalBlocked": true/);
+      assert.ok(
+        runtimeEvalExprs.some((e) => e.includes('document.title') && e.endsWith('()')),
+        `expected function page.evaluate() serialization, got: ${JSON.stringify(runtimeEvalExprs)}`
+      );
+      assert.ok(
+        runtimeEvalExprs.some((e) => e.includes('payload.tag') && e.includes('{"tag":"epc"}')),
+        `expected parameterized page.evaluate(fn, arg) serialization, got: ${JSON.stringify(runtimeEvalExprs)}`
+      );
+
+      // Subframe Page.navigatedWithinDocument must NOT overwrite main tab.url (e.g., Gmail contacts hovercard iframe)
+      const tabC2 = bridge.findTab('c2');
+      assert.ok(tabC2, 'c2 exists');
+      tabC2.url = 'https://mail.google.com/mail/u/0/#inbox/abc';
+      tabC2.mainFrameId = null;
+      // Even before mainFrameId is known, cross-origin same-document nav must be ignored
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.navigatedWithinDocument',
+        params: { frameId: 'subframe-1', url: 'https://contacts.google.com/widget/hovercard/v/2#id=1' },
+      });
+      await sleep(30);
+      assert.equal(tabC2.url, 'https://mail.google.com/mail/u/0/#inbox/abc', 'cross-origin subframe hash nav must not overwrite tab.url');
+
+      // Once mainFrameId is known via Page.frameNavigated, any non-main frameId is ignored while main frameId updates
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.frameNavigated',
+        params: { frame: { id: 'main-frame-gmail', url: 'https://mail.google.com/mail/u/0/#inbox/abc' } },
+      });
+      await sleep(30);
+      assert.equal(tabC2.mainFrameId, 'main-frame-gmail');
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.navigatedWithinDocument',
+        params: { frameId: 'same-origin-subframe', url: 'https://mail.google.com/mail/u/0/subframe#x' },
+      });
+      await sleep(30);
+      assert.equal(tabC2.url, 'https://mail.google.com/mail/u/0/#inbox/abc', 'same-origin subframe nav must not overwrite tab.url');
+      connA.sendToBridge({
+        event: 'cdp_event',
+        tabId: tabC2.chromeTabId,
+        method: 'Page.navigatedWithinDocument',
+        params: { frameId: 'main-frame-gmail', url: 'https://mail.google.com/mail/u/0/#inbox/xyz' },
+      });
+      await sleep(30);
+      assert.equal(tabC2.url, 'https://mail.google.com/mail/u/0/#inbox/xyz', 'main-frame same-document nav should update tab.url');
+
       await disposeBrowserReplAll();
     }
 

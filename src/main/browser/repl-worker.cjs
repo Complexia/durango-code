@@ -23,6 +23,14 @@ function runBrowserReplWorker(req) {
   let activeCallId = null;
   let nextRpcId = 1;
   const pendingRpcs = new Map(); // rpcId -> { callId, settle }
+  const hostTimers = new Map(); // timerId -> NodeJS.Timeout
+
+  const clearAllHostTimers = () => {
+    for (const handle of hostTimers.values()) {
+      clearTimeout(handle);
+    }
+    hostTimers.clear();
+  };
 
   const rejectPendingForCall = (callId, message) => {
     for (const [rpcId, entry] of [...pendingRpcs.entries()]) {
@@ -223,6 +231,89 @@ function runBrowserReplWorker(req) {
 
       const doSleep = (ms) => callRpc('sleep', { ms });
 
+      const MAX_GUEST_TIMERS = 64;
+      const MAX_GUEST_TIMER_MS = 120000;
+      let nextTimerId = 1;
+      const activeTimers = new Map();
+
+      const guestClearTimeout = (id) => {
+        const numId = Number(id);
+        const entry = activeTimers.get(numId);
+        if (entry) {
+          entry.cancelled = true;
+          activeTimers.delete(numId);
+          try {
+            __host.clearTimer(numId);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const guestSetTimeout = (fn, ms, ...args) => {
+        if (typeof fn !== 'function') {
+          throw new TypeError('setTimeout requires a function callback (string evaluation is disabled).');
+        }
+        if (activeTimers.size >= MAX_GUEST_TIMERS) {
+          throw new Error('Too many active setTimeout timers in browser_repl.');
+        }
+        const id = nextTimerId++;
+        const entry = { cancelled: false };
+        activeTimers.set(id, entry);
+        const rawDelay = Number(ms);
+        const delay = Number.isFinite(rawDelay)
+          ? Math.min(MAX_GUEST_TIMER_MS, Math.max(0, Math.round(rawDelay)))
+          : 0;
+        __host.setTimer(id, delay, () => {
+          activeTimers.delete(id);
+          if (entry.cancelled || !__host.isActive()) return;
+          try {
+            fn(...args);
+          } catch {
+            // Keep timer callback failures isolated so the worker stays responsive.
+          }
+        });
+        return id;
+      };
+
+      const clearAllGuestTimers = () => {
+        for (const [id, entry] of activeTimers.entries()) {
+          entry.cancelled = true;
+          try {
+            __host.clearTimer(id);
+          } catch {
+            // ignore
+          }
+        }
+        activeTimers.clear();
+      };
+
+      const attachTextToString = (obj) => {
+        if (obj && typeof obj === 'object' && typeof obj.text === 'string') {
+          Object.defineProperty(obj, 'toString', {
+            value() {
+              return this.text;
+            },
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        return obj;
+      };
+
+      const serializeEvaluateExpression = (expression, hasArg, fnArg) => {
+        if (typeof expression === 'function') {
+          const fnSrc = Function.prototype.toString.call(expression);
+          if (hasArg) {
+            const encodedArg = encodeForRpc(fnArg, new WeakSet());
+            return '(' + fnSrc + ')(' + JSON.stringify(encodedArg === undefined ? null : encodedArg) + ')';
+          }
+          return '(' + fnSrc + ')()';
+        }
+        return expression;
+      };
+
       const browserApi = Object.freeze({
         status() {
           return runTool('browser_status', {});
@@ -264,8 +355,9 @@ function runBrowserReplWorker(req) {
           }
           return runTool('browser_navigate', withTab(args));
         },
-        snapshot(opts) {
-          return runTool('browser_snapshot', withTab(isPlainObj(opts) ? opts : {}));
+        async snapshot(opts) {
+          const res = await runTool('browser_snapshot', withTab(isPlainObj(opts) ? opts : {}));
+          return attachTextToString(res);
         },
         async find(query, opts) {
           let args;
@@ -285,10 +377,10 @@ function runBrowserReplWorker(req) {
             args = Object.assign({}, extra, { query, interactiveOnly });
           }
           const res = await runTool('browser_snapshot', withTab(args));
-          return {
+          return attachTextToString({
             text: res && typeof res.text === 'string' ? res.text : '',
             refs: res && Array.isArray(res.refs) ? res.refs : [],
-          };
+          });
         },
         click(refOrPt, opts) {
           let args;
@@ -366,17 +458,33 @@ function runBrowserReplWorker(req) {
           }
           return runTool('browser_upload', withTab(args));
         },
-        evaluate(expression, opts) {
+        evaluate(expression, argOrOpts, maybeOpts) {
           let args;
-          if (isPlainObj(expression) && opts === undefined) {
+          if (typeof expression === 'function') {
+            const hasFnArg = arguments.length >= 3 || (arguments.length === 2 && expression.length > 0);
+            const exprStr = serializeEvaluateExpression(expression, hasFnArg, argOrOpts);
+            const extraOpts = hasFnArg
+              ? isPlainObj(maybeOpts)
+                ? maybeOpts
+                : {}
+              : isPlainObj(argOrOpts)
+                ? argOrOpts
+                : {};
+            args = Object.assign({}, extraOpts, { expression: exprStr });
+          } else if (isPlainObj(expression) && argOrOpts === undefined) {
             args = Object.assign({}, expression);
+            if (typeof args.expression === 'function') {
+              args.expression = serializeEvaluateExpression(args.expression, false, undefined);
+            }
           } else {
-            args = Object.assign({}, isPlainObj(opts) ? opts : {}, { expression });
+            args = Object.assign({}, isPlainObj(argOrOpts) ? argOrOpts : {}, { expression });
           }
           return runTool('browser_evaluate', withTab(args));
         },
-        eval(expression, opts) {
-          return pageApi.evaluate(expression, opts);
+        eval(expression, argOrOpts, maybeOpts) {
+          if (arguments.length >= 3) return pageApi.evaluate(expression, argOrOpts, maybeOpts);
+          if (arguments.length === 2) return pageApi.evaluate(expression, argOrOpts);
+          return pageApi.evaluate(expression);
         },
         waitFor(opts) {
           const args =
@@ -432,6 +540,24 @@ function runBrowserReplWorker(req) {
         enumerable: true,
         configurable: false,
       });
+      Object.defineProperty(globalThis, 'sleep', {
+        value: doSleep,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      Object.defineProperty(globalThis, 'setTimeout', {
+        value: guestSetTimeout,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      Object.defineProperty(globalThis, 'clearTimeout', {
+        value: guestClearTimeout,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
 
       return {
         setActiveTab(tabId) {
@@ -442,6 +568,7 @@ function runBrowserReplWorker(req) {
         getActiveTab() {
           return activeTab;
         },
+        clearTimers: clearAllGuestTimers,
         serializeResult,
       };
     })`,
@@ -460,6 +587,31 @@ function runBrowserReplWorker(req) {
         level: String(level || 'log'),
         message: String(message ?? ''),
       });
+    },
+    setTimer(id, delayMs, onFire) {
+      if (!activeCallId) return;
+      const timerId = Number(id);
+      const ms = Number.isFinite(Number(delayMs)) ? Math.min(120000, Math.max(0, Math.round(Number(delayMs)))) : 0;
+      const callId = activeCallId;
+      const handle = setTimeout(() => {
+        hostTimers.delete(timerId);
+        if (activeCallId !== callId) return;
+        try {
+          onFire();
+        } catch {
+          // ignore
+        }
+      }, ms);
+      handle.unref?.();
+      hostTimers.set(timerId, handle);
+    },
+    clearTimer(id) {
+      const timerId = Number(id);
+      const handle = hostTimers.get(timerId);
+      if (handle) {
+        clearTimeout(handle);
+        hostTimers.delete(timerId);
+      }
     },
     rpc(method, payloadJson, settle) {
       if (!activeCallId) {
@@ -519,7 +671,16 @@ function runBrowserReplWorker(req) {
     'debugger', 'export', 'import',
   ]);
 
-  const RESERVED_GLOBALS = new Set(['browser', 'page', 'console', 'globalThis', 'undefined']);
+  const RESERVED_GLOBALS = new Set([
+    'browser',
+    'page',
+    'console',
+    'sleep',
+    'setTimeout',
+    'clearTimeout',
+    'globalThis',
+    'undefined',
+  ]);
 
   const isIdentStart = (ch) =>
     (ch >= 'a' && ch <= 'z') ||
@@ -1147,6 +1308,8 @@ function runBrowserReplWorker(req) {
         const promise = script.runInContext(context, { timeout: timeoutMs });
         const rawValue = await Promise.resolve(promise);
         const serialized = vmControls.serializeResult(rawValue);
+        vmControls.clearTimers();
+        clearAllHostTimers();
         rejectPendingForCall(callId, 'browser_repl invocation ended.');
         if (activeCallId === callId) activeCallId = null;
         sendMessage({
@@ -1158,6 +1321,8 @@ function runBrowserReplWorker(req) {
           activeTab: vmControls.getActiveTab(),
         });
       } catch (error) {
+        vmControls.clearTimers();
+        clearAllHostTimers();
         rejectPendingForCall(callId, 'browser_repl invocation ended.');
         if (activeCallId === callId) activeCallId = null;
         sendMessage({

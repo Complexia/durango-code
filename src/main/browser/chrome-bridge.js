@@ -794,6 +794,7 @@ export const createChromeBridge = ({
       attached = false;
       tab.autoAttachEnabled = false;
       tab.focusEmulated = false;
+      tab.mainFrameId = null;
       tab.enabledOopifSessions?.clear();
       if (isConnected()) {
         void rpc('cdp_detach', { tabId: tab.chromeTabId }, 3_000).catch(() => {});
@@ -1011,6 +1012,7 @@ export const createChromeBridge = ({
       },
       refs: createRefState(),
       telemetry: createTabTelemetry(),
+      mainFrameId: null,
       autoAttachEnabled: false,
       enabledOopifSessions: new Set(),
       oopifSessions: new Map(),
@@ -1433,6 +1435,7 @@ export const createChromeBridge = ({
         tab.cdp.markDetached();
         tab.autoAttachEnabled = false;
         tab.focusEmulated = false;
+        tab.mainFrameId = null;
         tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
@@ -1452,6 +1455,7 @@ export const createChromeBridge = ({
       if (!tab) return;
       const { method, params = {}, sessionId = null } = message;
       if (method === 'Page.frameNavigated' && !sessionId && !params.frame?.parentId) {
+        if (typeof params.frame?.id === 'string' && params.frame.id) tab.mainFrameId = params.frame.id;
         if (typeof params.frame?.url === 'string') tab.url = params.frame.url;
         if (tab.pendingPress) tab.pendingPress.cancel = true;
         tab.enabledOopifSessions.clear();
@@ -1462,8 +1466,24 @@ export const createChromeBridge = ({
         invalidateRefs(tab.refs, 'navigation');
         scheduleState();
       } else if (method === 'Page.navigatedWithinDocument' && !sessionId) {
-        if (typeof params.url === 'string') tab.url = params.url;
-        scheduleState();
+        if (typeof params.url === 'string' && params.url) {
+          let isMainFrameNav = true;
+          if (tab.mainFrameId && params.frameId && params.frameId !== tab.mainFrameId) {
+            isMainFrameNav = false;
+          } else if (!tab.mainFrameId && typeof tab.url === 'string' && /^https?:\/\//i.test(tab.url)) {
+            try {
+              const curOrigin = new URL(tab.url).origin;
+              const nextOrigin = new URL(params.url).origin;
+              if (curOrigin !== nextOrigin) isMainFrameNav = false;
+            } catch {
+              isMainFrameNav = false;
+            }
+          }
+          if (isMainFrameNav) {
+            tab.url = params.url;
+            scheduleState();
+          }
+        }
       } else if (method === 'Page.domContentEventFired' && !sessionId) {
         notifyNavigationEvent(tab, 'domcontentloaded');
       } else if (method === 'Page.loadEventFired' && !sessionId) {
