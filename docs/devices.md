@@ -39,9 +39,9 @@ descriptions and schemas in sync.
 | Tool | Does |
 |---|---|
 | `device_list {platform?}` | Devices (`id, name, platform, version, state`, open in this thread?) and per-platform availability with reasons. |
-| `device_open {deviceId?, platform?}` | Picks a device (booted first, else an iPhone), installs agent-device if needed, boots it, writes the launcher, returns the quick start and `{deviceId, command, session}`. |
+| `device_open {deviceId?, platform?}` | Picks a device (booted standard device first, else newest standard iPhone, avoiding specialty runtimes as defaults), installs agent-device if needed, boots it, writes the launcher, returns the quick start and `{deviceId, command, session}`. |
 | `device_screenshot {deviceId?}` | MCP image block (long edge ≤ 1568 px) plus the path of the full-size PNG; also updates the card. |
-| `device_close {deviceId?, shutdown?}` | Ends the agent-device session, removes the launcher, optionally shuts the device down (not if another thread still has it open). |
+| `device_close {deviceId?, shutdown?}` | Ends the agent-device session, removes the launcher, and shuts the device down when Durango Code booted it (unless `shutdown: false`) or when `shutdown: true` (never if another thread still has it open). |
 
 Pre-approval (`thread-reader-routing.js`): list and screenshot in every access
 mode; open and close outside Read only.
@@ -113,12 +113,15 @@ side uses `durangoToolContentResult`, the image-capable sibling of
   in `daemon.json`); the launcher probes it first and, when loopback is
   blocked, says a sandbox is the cause and to rerun with network access.
 - **Lifetimes:** launchers are pruned at app start; deleting a thread closes
-  its sessions; quitting ends every session and stops the daemon. Devices keep
-  running in both cases. Both also cancel the `device_open` calls still in
-  flight (installing or booting) and wait for them, so none registers or
-  leaves a launcher afterwards; quitting refuses later opens. A `device_open`
-  queued behind a close that shut its device down re-reads the device under
-  the lock and boots it again. The quit cleanup is one idempotent promise
+  its sessions; quitting ends every session and stops the daemon. Devices
+  Durango Code booted from shutdown are shut down automatically on close,
+  thread delete, cancelled boot, and quit (once no thread has them open), while
+  devices the user already had running stay up unless shut down explicitly.
+  Both thread delete and quit also cancel `device_open` calls still in flight
+  (installing or booting) and wait for them, so none registers or leaves a
+  launcher afterwards; quitting refuses later opens. A `device_open` queued
+  behind a close that shut its device down re-reads the device under the lock
+  and boots it again. The quit cleanup is one idempotent promise
   (`shutdownDevices` in `devices/device-ipc.js`) that both the ordinary and the
   updater quit barriers in `main.js` wait for, bounded at 10 s so a wedged
   agent-device cannot hold quit open.
@@ -135,11 +138,13 @@ available --json`, `boot` + `open -a Simulator` + `bootstatus -b`, `shutdown`,
 ### UI
 
 - `src/app/DevicesSettings.tsx`: the two switches, iOS/Android availability
-  with reasons, the device count, agent-device install state and button.
+  with reasons, running simulators/emulators with per-device **Shut down** and
+  **Shut down all** controls, and agent-device install state and button.
 - `src/app/DeviceCard.tsx`: a floating card at the top of a thread pane while
   that thread has a device open: name and OS, latest screenshot (pushed when
   the agent takes one, on Refresh, and every 2 s while expanded, Live is on and
-  the window is visible), Show in Simulator, Close, Shut down.
+  the window is visible), Show in Simulator, Close (also shuts down devices
+  Durango Code booted), and Shut down.
 
 ## Phase 2: live view and input (design)
 

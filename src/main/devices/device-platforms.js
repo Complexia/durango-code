@@ -32,15 +32,16 @@ const run = (command, args, { timeout = 30_000, encoding = 'utf8', maxBuffer = 3
 const RUNTIME_PREFIX = 'com.apple.CoreSimulator.SimRuntime.';
 
 /**
- * "com.apple.CoreSimulator.SimRuntime.iOS-26-3" → { os: 'iOS', version: '26.3' }.
- * Runtimes built for one device carry its model after the version
- * ("iOS-27-2-iPhone19-4" is iPhone Duo's own iOS 27.2) and parse the same way.
+ * "com.apple.CoreSimulator.SimRuntime.iOS-26-3" → { os: 'iOS', version: '26.3', variant: null }.
+ * Runtimes built for one specialty device carry its model after the version
+ * ("iOS-27-2-iPhone19-4" is iPhone Duo's own iOS 27.2) and report `variant` so
+ * default device selection can prefer standard iOS runtimes over specialty ones.
  */
 export const parseSimRuntime = (key) => {
   const name = String(key || '').startsWith(RUNTIME_PREFIX) ? key.slice(RUNTIME_PREFIX.length) : String(key || '');
-  const match = name.match(/^([A-Za-z]+)-(\d+(?:-\d+)*)(?:-[A-Za-z][\w-]*)?$/);
-  if (!match) return { os: name, version: '' };
-  return { os: match[1], version: match[2].replace(/-/g, '.') };
+  const match = name.match(/^([A-Za-z]+)-(\d+(?:-\d+)*)(?:-([A-Za-z][\w-]*))?$/);
+  if (!match) return { os: name, version: '', variant: null };
+  return { os: match[1], version: match[2].replace(/-/g, '.'), variant: match[3] ?? null };
 };
 
 const simState = (state) => {
@@ -52,9 +53,17 @@ const simState = (state) => {
   return value || 'unknown';
 };
 
+/** Extracts the numeric iPhone generation ("iPhone 18 Pro Max" → 18, "iPhone 17e" → 17, "iPhone Duo" → 0). */
+const iphoneGeneration = (name) => {
+  const match = String(name || '').match(/^iPhone\s+(\d+)/i);
+  return match ? Number(match[1]) : 0;
+};
+
 /**
  * Parses `xcrun simctl list devices --json` into iOS (and iPadOS) simulators
- * on available runtimes, booted first, then newest runtime, then name.
+ * on available runtimes: booted first, standard runtimes before device-specific
+ * specialty runtimes, newest runtime, phones before tablets, newest iPhone
+ * generation, then name.
  */
 export const parseSimctlDevices = (json) => {
   let parsed = json;
@@ -78,6 +87,7 @@ export const parseSimctlDevices = (json) => {
         version: runtime.version,
         state: simState(device.state),
         kind: /iPad/i.test(String(device.deviceTypeIdentifier ?? device.name ?? '')) ? 'tablet' : 'phone',
+        ...(runtime.variant ? { runtimeVariant: runtime.variant } : {}),
       });
     }
   }
@@ -85,8 +95,10 @@ export const parseSimctlDevices = (json) => {
   return devices.sort(
     (a, b) =>
       Number(b.state === 'booted') - Number(a.state === 'booted') ||
+      Number(Boolean(a.runtimeVariant)) - Number(Boolean(b.runtimeVariant)) ||
       versionKey(b.version).localeCompare(versionKey(a.version)) ||
       Number(a.kind === 'tablet') - Number(b.kind === 'tablet') ||
+      iphoneGeneration(b.name) - iphoneGeneration(a.name) ||
       a.name.localeCompare(b.name)
   );
 };

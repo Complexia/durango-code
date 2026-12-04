@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Download, RefreshCw, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Power, RefreshCw, XCircle } from 'lucide-react';
 import type { DeviceInfo, DevicePlatformAvailability, DeviceStatus } from '../types';
 
 // Settings → Devices: the two opt-ins for simulator tools, what this machine
@@ -30,6 +30,7 @@ const DevicesSettings: React.FC = () => {
   const [devices, setDevices] = React.useState<DeviceInfo[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [shuttingDown, setShuttingDown] = React.useState<string | null>(null);
   const mountedRef = React.useRef(true);
 
   React.useEffect(() => {
@@ -91,9 +92,44 @@ const DevicesSettings: React.FC = () => {
     }
   };
 
+  const shutdownOne = async (deviceId: string) => {
+    if (!window.orion?.shutdownDevice) return;
+    setShuttingDown(deviceId);
+    setError(null);
+    try {
+      const result = await window.orion.shutdownDevice({ deviceId });
+      if (!mountedRef.current) return;
+      if (!result.ok && result.error) setError(result.error);
+      await refresh();
+    } catch (caught) {
+      if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      if (mountedRef.current) setShuttingDown(null);
+    }
+  };
+
+  const shutdownAll = async () => {
+    if (!window.orion?.shutdownAllDevices) return;
+    setShuttingDown('all');
+    setError(null);
+    try {
+      const result = await window.orion.shutdownAllDevices();
+      if (!mountedRef.current) return;
+      if (!result.ok && result.error) setError(result.error);
+      await refresh();
+    } catch (caught) {
+      if (mountedRef.current) setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      if (mountedRef.current) setShuttingDown(null);
+    }
+  };
+
   const settings = status?.settings;
   const tool = status?.agentDevice;
-  const booted = devices?.filter((device) => device.state === 'booted') ?? [];
+  const running =
+    devices?.filter(
+      (device) => (device.state === 'booted' || device.state === 'booting') && device.kind !== 'physical'
+    ) ?? [];
 
   return (
     <>
@@ -143,20 +179,60 @@ const DevicesSettings: React.FC = () => {
         <Availability label={platformLabel.ios} value={status?.platforms.ios} />
         <Availability label={platformLabel.android} value={status?.platforms.android} />
         {settings?.useDevices && devices && (
-          <div className="setting-row">
-            <div className="setting-label">
-              <div className="setting-label-title">Devices</div>
-              <div className="setting-label-desc">
-                {devices.length === 0
-                  ? 'No simulators or emulators found.'
-                  : `${devices.length} found${booted.length ? `, running: ${booted.map((device) => device.name).join(', ')}` : ', none running'}.`}
+          <>
+            <div className="setting-row">
+              <div className="setting-label">
+                <div className="setting-label-title">Devices</div>
+                <div className="setting-label-desc">
+                  {devices.length === 0
+                    ? 'No simulators or emulators found.'
+                    : `${devices.length} found${running.length ? ` · ${running.length} running` : ' · none running'}.`}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {running.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn secondary small"
+                    disabled={shuttingDown !== null}
+                    onClick={() => void shutdownAll()}
+                  >
+                    <Power size={13} />
+                    {shuttingDown === 'all' ? 'Shutting down…' : 'Shut down all'}
+                  </button>
+                )}
+                <button type="button" className="btn secondary small" onClick={() => void refresh()}>
+                  <RefreshCw size={13} />
+                  Refresh
+                </button>
               </div>
             </div>
-            <button type="button" className="btn secondary small" onClick={() => void refresh()}>
-              <RefreshCw size={13} />
-              Refresh
-            </button>
-          </div>
+            {running.map((device) => (
+              <div key={device.id} className="setting-row">
+                <div className="setting-label">
+                  <div className="setting-label-title flex items-center gap-1.5">
+                    <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                    <span>{device.name}</span>
+                  </div>
+                  <div className="setting-label-desc">
+                    {device.platform === 'ios' ? 'iOS' : 'Android'}
+                    {device.version ? ` ${device.version}` : ''}
+                    {device.runtimeVariant ? ` · ${device.runtimeVariant} runtime` : ''}
+                    {device.state === 'booting' ? ' · booting' : ' · running'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn secondary small"
+                  disabled={shuttingDown !== null}
+                  onClick={() => void shutdownOne(device.id)}
+                >
+                  <Power size={13} />
+                  {shuttingDown === device.id ? 'Shutting down…' : 'Shut down'}
+                </button>
+              </div>
+            ))}
+          </>
         )}
       </div>
 

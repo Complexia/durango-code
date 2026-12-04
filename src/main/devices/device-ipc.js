@@ -9,6 +9,8 @@ import {
   pruneDeviceLaunchersOnStart,
   screenshotForUser,
   showOpenDevice,
+  shutdownAllDevicesForUser,
+  shutdownDeviceForUser,
 } from '../device-tools.js';
 
 // Renderer-facing device IPC (Settings → Devices and the per-thread device
@@ -84,12 +86,26 @@ export const registerDeviceIpc = (ipcMain) => {
     return showOpenDevice({ threadId: String(input?.threadId ?? ''), deviceId: String(input?.deviceId ?? '') });
   });
 
-  // Closing is always allowed, even with devices turned off.
-  ipcMain.handle('devices:close', (_event, input) =>
+  // Closing and shutting down are always allowed, even with devices turned off.
+  ipcMain.handle('devices:close', (event, input) =>
     closeDeviceForUser({
       threadId: String(input?.threadId ?? ''),
       deviceId: String(input?.deviceId ?? ''),
-      shutdown: input?.shutdown === true,
+      shutdown: typeof input?.shutdown === 'boolean' ? input.shutdown : undefined,
+      getSender: () => event.sender,
+    })
+  );
+
+  ipcMain.handle('devices:shutdown', (event, input) =>
+    shutdownDeviceForUser({
+      deviceId: String(input?.deviceId ?? ''),
+      getSender: () => event.sender,
+    })
+  );
+
+  ipcMain.handle('devices:shutdownAll', (event) =>
+    shutdownAllDevicesForUser({
+      getSender: () => event.sender,
     })
   );
 
@@ -110,10 +126,11 @@ export const DEVICE_SHUTDOWN_TIMEOUT_MS = 10_000;
 let shutdownPromise = null;
 
 /**
- * App quit: end agent-device sessions and stop its daemon (devices keep
- * running). Idempotent: every caller (the ordinary and the updater quit
- * barriers) gets the same promise. Never rejects, and settles within
- * `timeoutMs` so a wedged agent-device cannot hold quit open.
+ * App quit: end agent-device sessions, shut down simulators/emulators Durango
+ * Code booted, and stop its daemon (user-booted devices keep running).
+ * Idempotent: every caller (the ordinary and the updater quit barriers) gets
+ * the same promise. Never rejects, and settles within `timeoutMs` so a wedged
+ * agent-device cannot hold quit open.
  */
 export const shutdownDevices = ({ timeoutMs = DEVICE_SHUTDOWN_TIMEOUT_MS, closeAll = closeAllDevices } = {}) => {
   shutdownPromise ??= new Promise((resolve) => {

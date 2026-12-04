@@ -429,12 +429,15 @@ const deviceScreenshotTool = {
 const deviceCloseTool = {
   name: 'device_close',
   description:
-    "Close a device this thread opened: ends its agent-device session (quitting the app that session opened) and removes the launcher. Pass shutdown: true to also shut the simulator or emulator down. Without deviceId it closes this thread's only open device.",
+    "Close a device this thread opened: ends its agent-device session (quitting the app that session opened) and removes the launcher. Simulators or emulators booted by Durango Code are shut down automatically on close unless shutdown: false is passed; pass shutdown: true to shut down a device that was already running. Without deviceId it closes this thread's only open device.",
   inputSchema: {
     type: 'object',
     properties: {
       deviceId: { type: 'string', description: "Device id; defaults to this thread's only open device" },
-      shutdown: { type: 'boolean', description: 'Also shut the simulator or emulator down (default false)' },
+      shutdown: {
+        type: 'boolean',
+        description: 'Whether to shut the simulator or emulator down (defaults to true when Durango Code booted it, false otherwise)',
+      },
     },
     additionalProperties: false,
   },

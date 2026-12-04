@@ -112,9 +112,10 @@ export const DeviceCard: React.FC<{ threadId: string }> = ({ threadId }) => {
   const shot = deviceId ? shots[deviceId] : undefined;
   const { device } = active;
 
-  const close = async (shutdown: boolean) => {
+  const close = async (shutdown?: boolean) => {
     if (!window.orion?.closeDevice) return;
-    setBusy(shutdown ? 'shutdown' : 'close');
+    const willShutdown = shutdown ?? Boolean(active.bootedByUs);
+    setBusy(willShutdown ? 'shutdown' : 'close');
     try {
       const result = await window.orion.closeDevice({ threadId, deviceId: device.id, shutdown });
       if (!result.ok && result.error) setError(result.error);
@@ -135,6 +136,7 @@ export const DeviceCard: React.FC<{ threadId: string }> = ({ threadId }) => {
             <div className="truncate text-[10px] text-[#8a8a94]">
               {device.platform === 'ios' ? 'iOS' : 'Android'}
               {device.version ? ` ${device.version}` : ''}
+              {active.bootedByUs ? ' · stops on close' : ''}
               {open.length > 1 ? ` · ${open.length} open` : ''}
             </div>
           </div>
@@ -149,9 +151,13 @@ export const DeviceCard: React.FC<{ threadId: string }> = ({ threadId }) => {
           <button
             type="button"
             className="rounded p-1 text-[#a1a1aa] hover:bg-white/10 hover:text-white disabled:opacity-40"
-            title="Close (ends the agent's session; the device keeps running)"
+            title={
+              active.bootedByUs
+                ? 'Close and shut down (booted by Durango Code)'
+                : "Close (ends the agent's session; the device keeps running)"
+            }
             disabled={busy !== null}
-            onClick={() => void close(false)}
+            onClick={() => void close(undefined)}
           >
             <X size={14} />
           </button>

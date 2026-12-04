@@ -1602,6 +1602,7 @@ export type DeviceInfo = {
   state: string;
   kind?: 'phone' | 'tablet' | 'emulator' | 'physical';
   avd?: string | null;
+  runtimeVariant?: string | null;
 };
 
 export type DevicePlatformAvailability = { available: boolean; reason: string | null };
@@ -1623,7 +1624,13 @@ export type DeviceStatus = {
   };
 };
 
-export type OpenDevice = { device: DeviceInfo; session: string; command: string; openedAt: number };
+export type OpenDevice = {
+  device: DeviceInfo;
+  session: string;
+  command: string;
+  openedAt: number;
+  bootedByUs?: boolean;
+};
 
 export type DeviceEvent =
   | ({ type: 'opened'; threadId: string } & OpenDevice)
@@ -2760,8 +2767,11 @@ type OrionCodexBrowserIntegrationStatus = {
       showDevice: (input: { threadId: string; deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
       closeDevice: (input: { threadId: string; deviceId: string; shutdown?: boolean }) => Promise<{
         ok: boolean;
+        shutDown?: boolean;
         error?: string;
       }>;
+      shutdownDevice: (input: { deviceId: string }) => Promise<{ ok: boolean; error?: string }>;
+      shutdownAllDevices: () => Promise<{ ok: boolean; count: number; error?: string }>;
       closeThreadDevices: (threadId: string) => Promise<{ ok: boolean }>;
       onDeviceEvent: (callback: (event: DeviceEvent) => void) => () => void;
       getComputerUsePermissions: () => Promise<OrionComputerUsePermissions>;

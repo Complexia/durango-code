@@ -300,6 +300,8 @@ export const IPC_CHANNELS = {
     screenshot: 'devices:screenshot',
     show: 'devices:show',
     close: 'devices:close',
+    shutdown: 'devices:shutdown',
+    shutdownAll: 'devices:shutdownAll',
     closeThread: 'devices:closeThread',
   },
   app: {

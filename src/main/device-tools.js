@@ -69,8 +69,14 @@ const realDeps = { ...deps };
 //
 // Cleanup (thread delete, quit) also covers opens still in flight: it cancels
 // them (they then neither register nor keep a launcher; a device one of them
-// booted keeps running, as after a normal close) and waits for them to settle
-// before it resolves. Quit also refuses opens that start after it.
+// booted is shut down again if nothing else has it open) and waits for them to
+// settle before it resolves. Quit also refuses opens that start after it.
+//
+// Shutdown ownership: `bootedByUs` tracks devices Durango Code booted from a
+// shutdown state. Closing a device (tool, card X, thread delete, app quit)
+// shuts those down automatically once no thread has them open unless the caller
+// explicitly passes `shutdown: false`, while leaving devices the user already
+// had running untouched unless `shutdown: true` is passed.
 
 export const DEVICE_TOOL_NAMES = ORION_DEVICE_TOOL_NAMES;
 
@@ -82,7 +88,7 @@ export const DEVICE_TOOL_DESCRIPTIONS = Object.freeze({
   device_screenshot:
     'Take a screenshot of a device and return it as an image (also saved to a file whose path is returned). Without deviceId it uses the device this thread has open. Durango Code also shows it to the user.',
   device_close:
-    "Close a device this thread opened: ends its agent-device session (quitting the app that session opened) and removes the launcher. Pass shutdown: true to also shut the simulator or emulator down. Without deviceId it closes this thread's only open device.",
+    "Close a device this thread opened: ends its agent-device session (quitting the app that session opened) and removes the launcher. Simulators or emulators booted by Durango Code are shut down automatically on close unless shutdown: false is passed; pass shutdown: true to shut down a device that was already running. Without deviceId it closes this thread's only open device.",
 });
 
 export const DEVICE_TOOL_INPUT_SCHEMAS = Object.freeze({
@@ -119,7 +125,10 @@ export const DEVICE_TOOL_INPUT_SCHEMAS = Object.freeze({
     type: 'object',
     properties: {
       deviceId: { type: 'string', description: "Device id; defaults to this thread's only open device" },
-      shutdown: { type: 'boolean', description: 'Also shut the simulator or emulator down (default false)' },
+      shutdown: {
+        type: 'boolean',
+        description: 'Whether to shut the simulator or emulator down (defaults to true when Durango Code booted it, false otherwise)',
+      },
     },
     additionalProperties: false,
   },
@@ -169,9 +178,20 @@ export const quickStartText = ({ device, command, session }) => {
 
 // -------------------- Per-thread registry --------------------
 
-// threadId -> Map(deviceId -> { device, session, command, entry, openedAt, generation })
+// threadId -> Map(deviceId -> { device, session, command, entry, openedAt, bootedByUs, generation })
 const openDevices = new Map();
+// Device ids that Durango Code booted from shutdown (until shut down again).
+const bootedByUs = new Set();
 let generationSeq = 0;
+
+/** Drops ids that were shut down externally so later user-booted sessions are not auto-stopped. */
+const pruneBootedByUs = (devices) => {
+  for (const device of devices ?? []) {
+    if (device?.state === 'shutdown' && !isOpenAnywhere(device.id) && !deviceLocks.has(device.id)) {
+      bootedByUs.delete(device.id);
+    }
+  }
+};
 
 // deviceId -> tail of that device's open/close/shutdown chain.
 const deviceLocks = new Map();
@@ -218,6 +238,7 @@ const publicOpenDevice = (entry) => ({
   session: entry.session,
   command: entry.command,
   openedAt: entry.openedAt,
+  bootedByUs: Boolean(entry.bootedByUs),
 });
 
 export const listOpenDevices = (threadId) => openDevicesForThread(threadId).map(publicOpenDevice);
@@ -245,14 +266,15 @@ const sendDeviceEvent = (getSender, payload) => {
 
 let lastSender = null;
 /** Remembers the window that last ran a device tool, for user-side events. */
-const rememberSender = (getSender) => {
+export const rememberDeviceSender = (getSender) => {
   if (getSender) lastSender = getSender;
 };
+const rememberSender = rememberDeviceSender;
 
 const formatDevice = (device, threadId) => {
   const here = openDevices.get(threadId)?.has(device.id);
   const elsewhere = !here && otherOwner(threadId, device.id);
-  return `- ${device.name} — ${device.platform === 'ios' ? 'iOS' : 'Android'}${device.version ? ` ${device.version}` : ''}, ${device.state}${device.kind === 'physical' ? ', physical device' : ''}${here ? ', open in this thread' : ''}${elsewhere ? `, open in another thread (${elsewhere})` : ''} — id ${device.id}`;
+  return `- ${device.name} — ${device.platform === 'ios' ? 'iOS' : 'Android'}${device.version ? ` ${device.version}` : ''}, ${device.state}${device.runtimeVariant ? ` (${device.runtimeVariant} runtime)` : ''}${device.kind === 'physical' ? ', physical device' : ''}${here ? ', open in this thread' : ''}${elsewhere ? `, open in another thread (${elsewhere})` : ''} — id ${device.id}`;
 };
 
 const availabilityLine = (name, value) =>
@@ -270,17 +292,21 @@ const findDevice = (devices, deviceId) => {
 /**
  * Default device for device_open: one this thread already has open, else
  * (skipping devices other threads have open and physical devices) booted
- * first, then an iPhone, then any.
+ * standard devices first, then any booted device, then a standard iPhone
+ * simulator, then any standard device, and specialty runtimes last.
  */
 export const pickDefaultDevice = (devices, platform, { mine = new Set(), taken = new Set() } = {}) => {
   const matching = devices.filter((device) => !platform || device.platform === platform);
   const own = matching.find((device) => mine.has(device.id));
   if (own) return own;
   const candidates = matching.filter((device) => !taken.has(device.id) && device.kind !== 'physical');
+  const standard = (device) => !device.runtimeVariant;
   return (
-    candidates.find((device) => device.state === 'booted' && device.platform === 'ios') ??
+    candidates.find((device) => device.state === 'booted' && device.platform === 'ios' && standard(device)) ??
+    candidates.find((device) => device.state === 'booted' && standard(device)) ??
     candidates.find((device) => device.state === 'booted') ??
-    candidates.find((device) => device.platform === 'ios' && device.kind === 'phone') ??
+    candidates.find((device) => device.platform === 'ios' && device.kind === 'phone' && standard(device)) ??
+    candidates.find((device) => standard(device)) ??
     candidates[0] ??
     null
   );
@@ -364,31 +390,43 @@ const resolveTarget = async (threadId, deviceId, { requireOpen = false } = {}) =
   return device ? { device } : { error: `No device with id ${deviceId}. Call device_list to see the ids.` };
 };
 
+/** Removes one open record and cleans up its session/launcher (caller holds device lock). */
+const closeEntryUnlocked = async (threadId, record) => {
+  openDevices.get(threadId)?.delete(record.device.id);
+  if (openDevices.get(threadId)?.size === 0) openDevices.delete(threadId);
+  if (record.entry) {
+    await deps
+      .closeAgentDeviceSession(record.entry, {
+        platform: record.device.platform,
+        deviceId: record.device.id,
+        session: record.session,
+      })
+      .catch(() => {});
+  }
+  await deps.removeLauncher(record.session);
+};
+
 /**
- * Closes one registry record under its device's lock. Resolves to false (and
- * touches nothing) when the record is stale: it was closed, or closed and
- * reopened, while this call waited. Callers emit `closed` only on true.
+ * Closes one registry record under its device's lock. Resolves to
+ * `{ closed: false, shutDown: false }` (and touches nothing) when the record is
+ * stale: it was closed, or closed and reopened, while this call waited. Callers
+ * emit `closed` only when `closed` is true.
+ *
+ * When `shutdown` is omitted (`undefined`), devices Durango Code booted itself
+ * are shut down automatically once no thread has them open.
  */
-const closeEntry = (threadId, record, { shutdown = false } = {}) =>
+const closeEntry = (threadId, record, { shutdown } = {}) =>
   withDeviceLock(record.device.id, async () => {
-    if (!isCurrentRecord(threadId, record)) return false;
-    openDevices.get(threadId)?.delete(record.device.id);
-    if (openDevices.get(threadId)?.size === 0) openDevices.delete(threadId);
-    if (record.entry) {
-      await deps
-        .closeAgentDeviceSession(record.entry, {
-          platform: record.device.platform,
-          deviceId: record.device.id,
-          session: record.session,
-        })
-        .catch(() => {});
-    }
-    await deps.removeLauncher(record.session);
-    if (shutdown && !isOpenAnywhere(record.device.id)) {
+    if (!isCurrentRecord(threadId, record)) return { closed: false, shutDown: false };
+    await closeEntryUnlocked(threadId, record);
+    const shouldShutdown = shutdown === true || (shutdown !== false && bootedByUs.has(record.device.id));
+    if (shouldShutdown && !isOpenAnywhere(record.device.id)) {
+      bootedByUs.delete(record.device.id);
       shutdownSeq += 1;
       await deps.shutdownDevice(record.device);
+      return { closed: true, shutDown: true };
     }
-    return true;
+    return { closed: true, shutDown: false };
   });
 
 // -------------------- Tool handlers --------------------
@@ -398,6 +436,7 @@ const fail = (text) => ({ ok: false, text });
 const handleList = async (args, { threadId }) => {
   const platform = args?.platform === 'ios' || args?.platform === 'android' ? args.platform : undefined;
   const { devices, availability, errors } = await deps.listDevices({ platform });
+  pruneBootedByUs(devices);
   const lines = [
     availabilityLine('iOS Simulators', availability.ios),
     availabilityLine('Android Emulators', availability.android),
@@ -442,6 +481,7 @@ const openDevice = async (args, { threadId, getSender }, op) => {
   const platform = args?.platform === 'ios' || args?.platform === 'android' ? args.platform : undefined;
   const listedAt = shutdownSeq;
   const { devices, availability } = await deps.listDevices({ platform });
+  pruneBootedByUs(devices);
   const mine = new Set(openDevicesForThread(threadId).map((entry) => entry.device.id));
   const taken = new Set(devices.map((device) => device.id).filter((id) => otherOwner(threadId, id)));
   const alternativeTo = (device) =>
@@ -495,23 +535,34 @@ const openDevice = async (args, { threadId, getSender }, op) => {
     let target = device;
     if (shutdownSeq !== listedAt) {
       const { devices: current } = await deps.listDevices({ platform: device.platform });
+      pruneBootedByUs(current);
       target =
         current.find((candidate) => candidate.id === device.id) ??
         (device.avd ? current.find((candidate) => candidate.avd === device.avd) : undefined);
       if (!target) return fail(`${device.name} (id ${device.id}) is no longer available. Call device_list to see the devices.`);
       if (op.cancelled) return fail(CANCELLED_TEXT(device));
     }
+    const wasShutdown = target.state === 'shutdown';
     let bootedId;
     try {
       bootedId = await deps.bootDevice(target);
     } catch (error) {
       return fail(`Could not boot ${target.name}: ${error?.message ?? error}`);
     }
+    if (wasShutdown) bootedByUs.add(bootedId);
     const opened = { ...target, id: bootedId, state: 'booted' };
+    const shutdownIfCancelled = async () => {
+      if (wasShutdown && !isOpenAnywhere(opened.id)) {
+        bootedByUs.delete(opened.id);
+        shutdownSeq += 1;
+        await deps.shutdownDevice(opened).catch(() => {});
+      }
+      return fail(CANCELLED_TEXT(opened));
+    };
     const register = async () => {
-      // Cancelled by cleanup: register nothing and leave no launcher. A
-      // device this booted keeps running, as after a normal close.
-      if (op.cancelled) return fail(CANCELLED_TEXT(opened));
+      // Cancelled by cleanup: register nothing, leave no launcher, and shut
+      // down a device this open booted if nothing else is using it.
+      if (op.cancelled) return shutdownIfCancelled();
       const owner = otherOwner(threadId, opened.id);
       if (owner) return fail(inUseText(opened, owner, alternativeTo(opened)));
       let record = openDevices.get(threadId)?.get(opened.id);
@@ -519,7 +570,7 @@ const openDevice = async (args, { threadId, getSender }, op) => {
         const { session, command } = await deps.writeAgentDeviceLauncher({ threadId, device: opened, entry: entryPath });
         if (op.cancelled) {
           await deps.removeLauncher(session);
-          return fail(CANCELLED_TEXT(opened));
+          return shutdownIfCancelled();
         }
         record = {
           device: opened,
@@ -527,6 +578,7 @@ const openDevice = async (args, { threadId, getSender }, op) => {
           command,
           entry: entryPath,
           openedAt: Date.now(),
+          bootedByUs: bootedByUs.has(opened.id),
           generation: ++generationSeq,
         };
         if (!openDevices.has(threadId)) openDevices.set(threadId, new Map());
@@ -592,19 +644,20 @@ const handleClose = async (args, { threadId, getSender }) => {
     requireOpen: true,
   });
   if (target.error) return fail(target.error);
-  let closed;
+  const shutdown = typeof args?.shutdown === 'boolean' ? args.shutdown : undefined;
+  let result;
   try {
-    closed = await closeEntry(threadId, target.entry, { shutdown: args?.shutdown === true });
+    result = await closeEntry(threadId, target.entry, { shutdown });
   } catch (error) {
     sendDeviceEvent(getSender, { type: 'closed', threadId, deviceId: target.device.id });
     return fail(`Closed the session, but could not shut ${target.device.name} down: ${error?.message ?? error}`);
   }
   // Stale: another close (the user's, or a thread delete) got there first.
-  if (!closed) return { ok: true, text: `${target.device.name} was already closed.` };
+  if (!result.closed) return { ok: true, text: `${target.device.name} was already closed.` };
   sendDeviceEvent(getSender, { type: 'closed', threadId, deviceId: target.device.id });
   return {
     ok: true,
-    text: `Closed ${target.device.name}${args?.shutdown === true ? ' and shut it down' : ''}.`,
+    text: `Closed ${target.device.name}${result.shutDown ? ' and shut it down' : ''}.`,
   };
 };
 
@@ -636,17 +689,81 @@ export const runDeviceTool = async (name, args, { threadId, getSender, accessMod
 // -------------------- User-side (IPC) helpers --------------------
 
 /** Closes devices the user closes from the card; emits `closed` like the tool. */
-export const closeDeviceForUser = async ({ threadId, deviceId, shutdown = false }) => {
+export const closeDeviceForUser = async ({ threadId, deviceId, shutdown, getSender }) => {
+  rememberSender(getSender);
   const entry = openDevicesForThread(threadId).find((candidate) => candidate.device.id === deviceId);
   if (!entry) return { ok: false, error: 'That device is not open in this thread.' };
   let closed = true;
   try {
-    closed = await closeEntry(threadId, entry, { shutdown });
-    return { ok: true };
+    const result = await closeEntry(threadId, entry, {
+      shutdown: typeof shutdown === 'boolean' ? shutdown : undefined,
+    });
+    closed = result.closed;
+    return { ok: true, shutDown: result.shutDown };
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
   } finally {
-    if (closed) sendDeviceEvent(lastSender, { type: 'closed', threadId, deviceId });
+    if (closed) sendDeviceEvent(getSender ?? lastSender, { type: 'closed', threadId, deviceId });
+  }
+};
+
+/** Shuts down a running simulator or emulator (closing any open thread sessions for it). */
+const shutdownDeviceUnlocked = async (device, getSender) => {
+  const owners = [];
+  for (const [threadId, devices] of openDevices) {
+    const record = devices.get(device.id);
+    if (record) owners.push({ threadId, record });
+  }
+  for (const { threadId, record } of owners) {
+    await closeEntryUnlocked(threadId, record);
+    sendDeviceEvent(getSender ?? lastSender, { type: 'closed', threadId, deviceId: device.id });
+  }
+  bootedByUs.delete(device.id);
+  shutdownSeq += 1;
+  await deps.shutdownDevice(device);
+};
+
+/** User action (Settings → Devices): shut down one simulator or emulator by id. */
+export const shutdownDeviceForUser = async ({ deviceId, getSender }) => {
+  rememberSender(getSender);
+  const id = String(deviceId ?? '').trim();
+  if (!id) return { ok: false, error: 'Missing device id.' };
+  try {
+    const { devices } = await deps.listDevices();
+    pruneBootedByUs(devices);
+    const device = findDevice(devices, id);
+    if (!device) return { ok: false, error: `No device with id ${id}.` };
+    if (device.kind === 'physical') {
+      return { ok: false, error: 'Only simulators and emulators can be shut down; that is a physical device.' };
+    }
+    await withDeviceLock(device.id, () => shutdownDeviceUnlocked(device, getSender));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+};
+
+/** User action (Settings → Devices): shut down every running simulator and emulator. */
+export const shutdownAllDevicesForUser = async ({ getSender } = {}) => {
+  rememberSender(getSender);
+  try {
+    const { devices } = await deps.listDevices();
+    pruneBootedByUs(devices);
+    const running = devices.filter(
+      (device) => (device.state === 'booted' || device.state === 'booting') && device.kind !== 'physical'
+    );
+    const results = await Promise.allSettled(
+      running.map((device) => withDeviceLock(device.id, () => shutdownDeviceUnlocked(device, getSender)))
+    );
+    const errors = [];
+    let count = 0;
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') count += 1;
+      else errors.push(`${running[index].name}: ${result.reason?.message ?? result.reason}`);
+    });
+    return { ok: errors.length === 0, count, ...(errors.length ? { error: errors.join('; ') } : {}) };
+  } catch (error) {
+    return { ok: false, count: 0, error: error?.message ?? String(error) };
   }
 };
 
@@ -674,9 +791,10 @@ export const screenshotForUser = async ({ threadId, deviceId }) => {
 };
 
 /**
- * Thread deleted: end its sessions (devices keep running). Opens still in
- * flight for the thread are cancelled and awaited, so none registers or
- * leaves a launcher after this resolves.
+ * Thread deleted: end its sessions and shut down any devices Durango Code
+ * booted (devices the user already had running stay up). Opens still in flight
+ * for the thread are cancelled and awaited, so none registers or leaves a
+ * launcher after this resolves.
  */
 export const closeThreadDevices = async (threadId) => {
   const pending = cancelPendingOpens(threadId);
@@ -687,8 +805,9 @@ export const closeThreadDevices = async (threadId) => {
 };
 
 /**
- * App quit: end every session and stop agent-device's daemon. Devices keep
- * running. In-flight opens are cancelled and awaited; later ones are refused.
+ * App quit: end every session, shut down devices Durango Code booted, and stop
+ * agent-device's daemon (devices the user already had running stay up).
+ * In-flight opens are cancelled and awaited; later ones are refused.
  */
 export const closeAllDevices = async () => {
   quitting = true;
@@ -714,6 +833,7 @@ export const pruneDeviceLaunchersOnStart = () => pruneLaunchers(new Set());
 /** Test hooks. */
 export const resetDeviceRegistryForTests = () => {
   openDevices.clear();
+  bootedByUs.clear();
   deviceLocks.clear();
   pendingOpens.clear();
   daemonEntry = null;

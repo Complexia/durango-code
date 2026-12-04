@@ -1199,8 +1199,8 @@ const App: React.FC = () => {
     };
     setTasksCardStates(dropStale);
   }, [threads]);
-  // A deleted thread's devices: end its agent-device sessions (the simulators
-  // keep running). Main ignores threads that never opened one.
+  // A deleted thread's devices: end its agent-device sessions and shut down
+  // devices Durango Code booted. Main ignores threads that never opened one.
   const deviceThreadIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     const liveThreadIds = new Set(threads.map((thread) => thread.id));

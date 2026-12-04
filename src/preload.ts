@@ -357,6 +357,8 @@ const orionApi: OrionBridgeApi = {
   screenshotDevice: (input) => ipcRenderer.invoke(IPC_CHANNELS.devices.screenshot, input),
   showDevice: (input) => ipcRenderer.invoke(IPC_CHANNELS.devices.show, input),
   closeDevice: (input) => ipcRenderer.invoke(IPC_CHANNELS.devices.close, input),
+  shutdownDevice: (input) => ipcRenderer.invoke(IPC_CHANNELS.devices.shutdown, input),
+  shutdownAllDevices: () => ipcRenderer.invoke(IPC_CHANNELS.devices.shutdownAll),
   closeThreadDevices: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.devices.closeThread, threadId),
   onDeviceEvent: (callback) => subscribe(IPC_CHANNELS.agent.deviceEvent, callback),
 

@@ -67,6 +67,8 @@ import {
   restoreDeviceToolDepsForTests,
   runDeviceTool,
   setDeviceToolDepsForTests,
+  shutdownAllDevicesForUser,
+  shutdownDeviceForUser,
 } from '../src/main/device-tools.js';
 import { resetDeviceShutdownForTests, shutdownDevices } from '../src/main/devices/device-ipc.js';
 
@@ -104,12 +106,20 @@ try {
   assert.equal((await runDeviceTool('device_bogus', {}, { threadId: 't1' })).ok, false);
 
   // --- simctl / adb parsing -----------------------------------------------------------------
-  assert.deepEqual(parseSimRuntime('com.apple.CoreSimulator.SimRuntime.iOS-26-3'), { os: 'iOS', version: '26.3' });
-  assert.deepEqual(parseSimRuntime('com.apple.CoreSimulator.SimRuntime.watchOS-11-0'), { os: 'watchOS', version: '11.0' });
+  assert.deepEqual(parseSimRuntime('com.apple.CoreSimulator.SimRuntime.iOS-26-3'), {
+    os: 'iOS',
+    version: '26.3',
+    variant: null,
+  });
+  assert.deepEqual(parseSimRuntime('com.apple.CoreSimulator.SimRuntime.watchOS-11-0'), {
+    os: 'watchOS',
+    version: '11.0',
+    variant: null,
+  });
   assert.deepEqual(
     parseSimRuntime('com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4'),
-    { os: 'iOS', version: '27.2' },
-    'a device-specific runtime (iPhone Duo) is still iOS'
+    { os: 'iOS', version: '27.2', variant: 'iPhone19-4' },
+    'a device-specific runtime (iPhone Duo) is still iOS and records its specialty variant'
   );
   const simctl = {
     devices: {
@@ -118,11 +128,12 @@ try {
       ],
       'com.apple.CoreSimulator.SimRuntime.iOS-26-3': [
         { udid: 'PAD', name: 'iPad Air 11-inch (M3)', state: 'Shutdown', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3' },
-        { udid: 'NEW', name: 'iPhone 17', state: 'Shutdown', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' },
+        { udid: 'BUDGET', name: 'iPhone 17e', state: 'Shutdown', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17e' },
+        { udid: 'NEW', name: 'iPhone 18 Pro Max', state: 'Shutdown', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max' },
         { udid: 'GONE', name: 'iPhone X', state: 'Shutdown', isAvailable: false },
         { udid: 'BOOT', name: 'iPhone 17 Pro', state: 'Booted', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro' },
       ],
-      'com.apple.CoreSimulator.SimRuntime.iOS-26-3-iPhone19-4': [
+      'com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4': [
         { udid: 'DUO', name: 'iPhone Duo', state: 'Shutdown', isAvailable: true, deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo' },
       ],
       'com.apple.CoreSimulator.SimRuntime.watchOS-11-0': [
@@ -131,9 +142,14 @@ try {
     },
   };
   const sims = parseSimctlDevices(JSON.stringify(simctl));
-  assert.deepEqual(sims.map((device) => device.id), ['BOOT', 'NEW', 'DUO', 'PAD', 'OLD'], 'booted, newest runtime (a device-specific one too), phones before tablets, then name');
+  assert.deepEqual(
+    sims.map((device) => device.id),
+    ['BOOT', 'NEW', 'BUDGET', 'PAD', 'OLD', 'DUO'],
+    'booted first, standard runtimes before specialty runtimes, newest runtime, phones before tablets, newest iPhone generation, then name'
+  );
   assert.deepEqual(sims[0], { id: 'BOOT', name: 'iPhone 17 Pro', platform: 'ios', version: '26.3', state: 'booted', kind: 'phone' });
   assert.equal(sims.find((device) => device.id === 'PAD').kind, 'tablet');
+  assert.equal(sims.find((device) => device.id === 'DUO').runtimeVariant, 'iPhone19-4');
   assert.deepEqual(parseSimctlDevices('not json'), []);
   assert.deepEqual(parseSimctlDevices({}), []);
 
@@ -152,7 +168,32 @@ try {
     ['/sdk', '/Users/me/Library/Android/sdk']
   );
   assert.equal(pickDefaultDevice(sims).id, 'BOOT');
-  assert.equal(pickDefaultDevice(sims.filter((device) => device.state !== 'booted')).id, 'NEW');
+  assert.equal(pickDefaultDevice(sims.filter((device) => device.state !== 'booted')).id, 'NEW', 'prefers newest standard iPhone over older/specialty');
+  // Specialty runtimes are avoided as defaults even when newer or when a standard phone is already booted.
+  assert.equal(
+    pickDefaultDevice([
+      { id: 'DUO-BOOT', name: 'iPhone Duo', platform: 'ios', version: '27.2', state: 'booted', kind: 'phone', runtimeVariant: 'iPhone19-4' },
+      { id: 'STD-BOOT', name: 'iPhone 18 Pro Max', platform: 'ios', version: '27.2', state: 'booted', kind: 'phone' },
+    ]).id,
+    'STD-BOOT',
+    'prefers booted standard simulator over booted specialty simulator'
+  );
+  assert.equal(
+    pickDefaultDevice([
+      { id: 'DUO', name: 'iPhone Duo', platform: 'ios', version: '27.2', state: 'shutdown', kind: 'phone', runtimeVariant: 'iPhone19-4' },
+      { id: 'PAD', name: 'iPad Pro', platform: 'ios', version: '26.3', state: 'shutdown', kind: 'tablet' },
+      { id: 'OLD', name: 'iPhone 16', platform: 'ios', version: '18.2', state: 'shutdown', kind: 'phone' },
+    ]).id,
+    'OLD',
+    'prefers standard iPhone even on older iOS over specialty runtime and tablet'
+  );
+  assert.equal(
+    pickDefaultDevice([
+      { id: 'DUO', name: 'iPhone Duo', platform: 'ios', version: '27.2', state: 'shutdown', kind: 'phone', runtimeVariant: 'iPhone19-4' },
+    ]).id,
+    'DUO',
+    'falls back to specialty simulator only when no standard device exists'
+  );
   assert.equal(pickDefaultDevice(sims, 'android'), null);
 
   // --- Toolchain: staged install with a fake `bun add` --------------------------------------
@@ -610,14 +651,20 @@ console.log(JSON.stringify({ argv: process.argv.slice(2), env }));\n`
     // t1 calling device_open again without arguments gets its own device back.
     assert.match((await runDeviceTool('device_open', {}, ctx('t1'))).text, /"deviceId":"SIM-A"/);
     // Concurrent opens of one free device by two threads: exactly one wins.
-    await runDeviceTool('device_close', { deviceId: 'SIM-B' }, ctx('t2'));
+    // Closing a device Durango Code booted shuts it down automatically unless shutdown: false is passed.
+    calls.length = 0;
+    const closedBooted = await runDeviceTool('device_close', { deviceId: 'SIM-B' }, ctx('t2'));
+    assert.equal(closedBooted.ok, true);
+    assert.match(closedBooted.text, /shut it down/, 'auto-shuts down a simulator Durango Code booted');
+    assert.ok(calls.includes('shutdown SIM-B'));
     const [x, y] = await Promise.all([
       runDeviceTool('device_open', { deviceId: 'SIM-B' }, ctx('t4')),
       runDeviceTool('device_open', { deviceId: 'SIM-B' }, ctx('t5')),
     ]);
     assert.deepEqual([x.ok, y.ok].sort(), [false, true], 'one owner per device');
 
-    // Quit: closes everything once and stops the daemon; bounded and idempotent.
+    // Quit: closes everything once, shuts down Durango-booted devices (not user-booted ones),
+    // and stops the daemon; bounded and idempotent.
     calls.length = 0;
     resetDeviceShutdownForTests();
     const firstShutdown = shutdownDevices();
@@ -626,6 +673,8 @@ console.log(JSON.stringify({ argv: process.argv.slice(2), env }));\n`
     assert.deepEqual(listOpenDevices('t1'), []);
     assert.ok(calls.includes('daemon stop'));
     assert.equal(calls.filter((call) => call.startsWith('close ')).length, 2, 'both open devices closed');
+    assert.ok(calls.includes('shutdown SIM-B'), 'quit shuts down simulator Durango Code booted');
+    assert.ok(!calls.includes('shutdown SIM-A'), 'quit leaves user-booted simulator running');
     resetDeviceShutdownForTests();
     const started = Date.now();
     await shutdownDevices({ timeoutMs: 50, closeAll: () => new Promise(() => {}) });
@@ -698,10 +747,18 @@ console.log(JSON.stringify({ argv: process.argv.slice(2), env }));\n`
     );
     assert.equal(live[0].state, 'booted');
     assert.equal(listOpenDevices('t6')[0].device.state, 'booted');
+    assert.equal(listOpenDevices('t6')[0].bootedByUs, true, 'reopened from shutdown is tracked as bootedByUs');
+    // Explicit shutdown: false keeps a Durango-booted simulator running.
+    calls.length = 0;
+    const keptRunning = await runDeviceTool('device_close', { deviceId: 'SIM-C', shutdown: false }, ctx('t6'));
+    assert.equal(keptRunning.ok, true);
+    assert.ok(!calls.includes('shutdown SIM-C'), 'explicit shutdown: false keeps simulator running');
+    assert.equal(live[0].state, 'booted');
     await closeThreadDevices('t6');
 
     // Thread delete while an open is still booting: the open is cancelled and
-    // awaited; it registers nothing, writes no launcher and emits no event.
+    // awaited; it registers nothing, writes no launcher, emits no event, and
+    // shuts down the simulator it just booted.
     const sessionD = deviceSessionName('t7', 'SIM-D');
     gates.boot = deferred();
     const bootingOpen = runDeviceTool('device_open', { deviceId: 'SIM-D' }, ctx('t7'));
@@ -719,7 +776,33 @@ console.log(JSON.stringify({ argv: process.argv.slice(2), env }));\n`
     assert.deepEqual(listOpenDevices('t7'), [], 'nothing registered after cleanup');
     assert.equal(existsSync(path.join(targetsRoot(), sessionD)), false, 'no launcher after cleanup');
     assert.ok(!events.some((event) => event.startsWith('opened t7')), 'no opened event');
-    assert.ok(!calls.includes('shutdown SIM-D'), 'the booted device keeps running, as after a normal close');
+    assert.ok(calls.includes('shutdown SIM-D'), 'cancelled boot shuts down the simulator it booted');
+    assert.equal(live[1].state, 'shutdown');
+    // Settings shutdown controls: shut down one device and shut down all running devices
+    // (closing any open thread cards too).
+    assert.equal((await runDeviceTool('device_open', { deviceId: 'SIM-E' }, ctx('t8'))).ok, true);
+    events.length = 0;
+    calls.length = 0;
+    const oneStopped = await shutdownDeviceForUser({ deviceId: 'SIM-E', getSender: () => sender });
+    assert.equal(oneStopped.ok, true, oneStopped.error);
+    assert.ok(calls.includes('close SIM-E'), 'closes open session before shutting down');
+    assert.ok(calls.includes('shutdown SIM-E'), 'shuts down the requested simulator');
+    assert.ok(events.includes('closed t8 SIM-E'), 'notifies thread card that the device closed');
+    assert.deepEqual(listOpenDevices('t8'), []);
+    assert.equal(live[2].state, 'shutdown');
+    // Re-boot SIM-E and SIM-D, keep SIM-C booted, then shut down all at once.
+    live[0].state = 'booted';
+    live[1].state = 'booted';
+    live[2].state = 'booted';
+    assert.equal((await runDeviceTool('device_open', { deviceId: 'SIM-E' }, ctx('t8'))).ok, true);
+    calls.length = 0;
+    events.length = 0;
+    const allStopped = await shutdownAllDevicesForUser({ getSender: () => sender });
+    assert.equal(allStopped.ok, true, allStopped.error);
+    assert.equal(allStopped.count, 3, 'shut down all three running simulators');
+    assert.ok(events.includes('closed t8 SIM-E'), 'notifies open card on shutdown all');
+    assert.deepEqual(live.map((device) => device.state), ['shutdown', 'shutdown', 'shutdown']);
+    live[2].state = 'booted';
     // An open still installing agent-device when the thread goes never boots.
     gates.install = deferred();
     calls.length = 0;
