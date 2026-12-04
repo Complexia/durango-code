@@ -48,7 +48,11 @@ import {
 import { createProviderSignInWatch } from '../src/main/provider-sign-in-watch.js';
 import { antigravityVersionError } from '../src/main/antigravity-driver.js';
 import { antigravityFailureFromErrorText } from '../src/main/antigravity-turn-outcome.js';
-import { handleAntigravitySubagentLine } from '../src/main/antigravity-child-work.js';
+import {
+  antigravityChildReports,
+  createAntigravityChildReportCache,
+  handleAntigravitySubagentLine,
+} from '../src/main/antigravity-child-work.js';
 import { codexLimitsFromRateLimitsRead, grokWindowsFromBilling } from '../src/main/provider-usage-limits.js';
 
 let failures = 0;
@@ -3465,6 +3469,42 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
   });
   await tick(300);
   assert.match(wedgedAgent.events.fatal ?? '', /stopped responding|timed out/i, 'inactivity timeout fires when stale-command steer fails');
+});
+
+await check('fake: antigravityChildReports caches scanned inbox files and retries partial writes', async () => {
+  await withAgyHome(async ({ home }) => {
+    const sid = '11111111-2222-4333-8444-555555555555';
+    const sid2 = '22222222-2222-4333-8444-555555555555';
+    const cid1 = '33333333-2222-4333-8444-555555555555';
+    const cid2 = '44444444-2222-4333-8444-555555555555';
+    const messagesDir = (id) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'messages');
+    fs.mkdirSync(messagesDir(sid), { recursive: true });
+    fs.mkdirSync(messagesDir(sid2), { recursive: true });
+    fs.writeFileSync(path.join(messagesDir(sid), 'noise.json'), JSON.stringify({ id: 'noise', sender: 'system', content: 'hi' }));
+    fs.writeFileSync(path.join(messagesDir(sid), 'rep1.json'), JSON.stringify({ id: 'rep1', sender: cid1, content: 'First report' }));
+    fs.writeFileSync(path.join(messagesDir(sid), 'partial.json'), '{"sender":');
+
+    const cache = createAntigravityChildReportCache();
+    const first = await antigravityChildReports(sid, cache);
+    assert.equal(first.get(cid1), 'First report');
+    assert.equal(first.has(cid2), false);
+    assert.equal(cache.seenFiles.has('noise.json'), true);
+    assert.equal(cache.seenFiles.has('rep1.json'), true);
+    assert.equal(cache.seenFiles.has('partial.json'), false, 'partial/invalid JSON must not be marked seen');
+
+    // Mutating an already-seen file must NOT be re-read; completing partial.json IS read on the next tick.
+    fs.writeFileSync(path.join(messagesDir(sid), 'rep1.json'), 'NOT-JSON');
+    fs.writeFileSync(path.join(messagesDir(sid), 'partial.json'), JSON.stringify({ id: 'rep2', sender: cid2, content: 'Second report' }));
+    const second = await antigravityChildReports(sid, cache);
+    assert.equal(second.get(cid1), 'First report', 'cached report is preserved without re-reading');
+    assert.equal(second.get(cid2), 'Second report', 'previously partial file is read once valid');
+    assert.equal(cache.seenFiles.has('partial.json'), true);
+
+    // Switching parentSessionId resets the cache cleanly.
+    const other = await antigravityChildReports(sid2, cache);
+    assert.equal(other.size, 0);
+    assert.equal(cache.seenFiles.size, 0);
+  });
 });
 
 if (process.env.AGY_LIVE === '1') {

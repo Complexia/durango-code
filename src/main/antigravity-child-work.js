@@ -112,6 +112,39 @@ export const resolveAntigravityChild = async (parentSessionId, toolCallId) => {
 export const antigravityChildTranscriptPath = (childId) =>
   UUID.test(String(childId)) ? generated(childId, 'logs', 'transcript.jsonl') : null;
 
+export const createAntigravityChildReportCache = () => ({
+  sessionId: null,
+  seenFiles: new Set(),
+  reportsBySender: new Map(),
+});
+
+/**
+ * Reads newly written parent-inbox messages once and caches reports by sender
+ * id, so live subagent polling skips already-scanned immutable message files.
+ */
+export const antigravityChildReports = async (parentSessionId, cache = null) => {
+  if (!UUID.test(String(parentSessionId))) return new Map();
+  const state = cache ?? createAntigravityChildReportCache();
+  if (state.sessionId !== parentSessionId) {
+    state.sessionId = parentSessionId;
+    state.seenFiles.clear();
+    state.reportsBySender.clear();
+  }
+  for (const name of await listJson(generatedParts(parentSessionId, 'messages'))) {
+    if (state.seenFiles.has(name)) continue;
+    const message = await readJson(generatedParts(parentSessionId, 'messages', name));
+    if (!message || typeof message !== 'object') continue;
+    state.seenFiles.add(name);
+    if (typeof message.sender === 'string' && message.sender) {
+      state.reportsBySender.set(
+        message.sender,
+        typeof message.content === 'string' ? message.content : ''
+      );
+    }
+  }
+  return state.reportsBySender;
+};
+
 /** The child's report to the parent (its send_message), or null while it works. */
 export const antigravityChildReport = async (parentSessionId, childId) => {
   if (!UUID.test(String(parentSessionId)) || !UUID.test(String(childId))) return null;

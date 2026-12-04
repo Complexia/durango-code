@@ -24,9 +24,10 @@ import {
 } from './antigravity-turn-outcome.js';
 import {
   ANTIGRAVITY_SUBAGENT_TOOLS,
-  antigravityChildReport,
+  antigravityChildReports,
   antigravityChildState,
   antigravityPendingReply,
+  createAntigravityChildReportCache,
   resolveAntigravityChild,
 } from './antigravity-child-work.js';
 import {
@@ -365,6 +366,24 @@ export const createAntigravityAcpDriver = ({
     typeof externalNextRequestId === 'function' ? externalNextRequestId() : localNextRequestId++;
   const pendingRequests = new Map();
   const toolCalls = new Map();
+  const runningOutlivingCommands = new Map();
+  const runningBlockingTools = new Set();
+  const syncRunningToolTracking = (state) => {
+    if (!state?.id) return;
+    const active = (state.status === 'running' || state.status === 'waiting') && !antigravityIsDaemonTool(state);
+    if (!active) {
+      runningOutlivingCommands.delete(state.id);
+      runningBlockingTools.delete(state.id);
+      return;
+    }
+    if (antigravityCommandOutlivesPrompt(state)) {
+      runningOutlivingCommands.set(state.id, state);
+      runningBlockingTools.delete(state.id);
+    } else {
+      runningOutlivingCommands.delete(state.id);
+      runningBlockingTools.add(state.id);
+    }
+  };
   // session/load replays the whole prior conversation as session/update
   // notifications before its response resolves; Orion keeps its own
   // transcript, so the replay is suppressed.
@@ -394,6 +413,7 @@ export const createAntigravityAcpDriver = ({
   // Subagents launched this turn (by launch toolCallId) and live + post-prompt
   // completion polling.
   const children = new Map();
+  const childReportCache = createAntigravityChildReportCache();
   let childWatchTimer = null;
   let checkChildrenPromise = null;
   let settleTimer = null;
@@ -685,9 +705,10 @@ export const createAntigravityAcpDriver = ({
     }
     if (state.status === 'done' || state.status === 'error') {
       state.completedAt ??= Date.now();
-      if (![...toolCalls.values()].some((entry) => antigravityCommandOutlivesPrompt(entry))) {
-        staleCommandSteerFailed = false;
-      }
+    }
+    syncRunningToolTracking(state);
+    if (runningOutlivingCommands.size === 0) {
+      staleCommandSteerFailed = false;
     }
     // A launch that failed (or was denied) never starts a child to wait for.
     if (state.status === 'error' && children.has(id) && !children.get(id).done) {
@@ -1061,6 +1082,7 @@ export const createAntigravityAcpDriver = ({
         pending.toolState.status = allowed ? 'running' : 'error';
         if (allowed) pending.toolState.lastActivityAt = Date.now();
         if (!allowed) pending.toolState.output = 'Denied by user.';
+        syncRunningToolTracking(pending.toolState);
         emitToolActivity(pending.toolState, true);
       }
       lastUpdateAt = Date.now();
@@ -1307,6 +1329,7 @@ export const createAntigravityAcpDriver = ({
       });
       if (known) {
         known.status = 'waiting';
+        syncRunningToolTracking(known);
         emitToolActivity(known, true);
       }
       pendingUserInputs.set(message.id, {
@@ -1358,6 +1381,7 @@ export const createAntigravityAcpDriver = ({
             ? 'Auto'
             : 'Workspace write'
       } ${denialDetail} Switch to Full Access to allow it.`;
+      syncRunningToolTracking(known);
       emitToolActivity(known, true);
     }
   };
@@ -1388,15 +1412,8 @@ export const createAntigravityAcpDriver = ({
   };
 
   const hasActiveWorkForInactivity = () => {
-    if (pendingUserInputs.size > 0) return true;
-    for (const state of toolCalls.values()) {
-      if ((state.status === 'running' || state.status === 'waiting') && !antigravityIsDaemonTool(state)) {
-        if (staleCommandSteerFailed && antigravityCommandOutlivesPrompt(state)) continue;
-        return true;
-      }
-    }
-    if (hasRunningChildren()) return true;
-    return false;
+    if (pendingUserInputs.size > 0 || runningBlockingTools.size > 0 || hasRunningChildren()) return true;
+    return !staleCommandSteerFailed && runningOutlivingCommands.size > 0;
   };
 
   // While a turn is open, poll Antigravity subagent reports on disk so each
@@ -1494,27 +1511,21 @@ export const createAntigravityAcpDriver = ({
     ) {
       return;
     }
-    if (pendingUserInputs.size > 0 || hasRunningChildren()) return;
-    let hasBlockingNonCommandTool = false;
-    const runningCommands = [];
-    for (const state of toolCalls.values()) {
-      if (state.status !== 'running' && state.status !== 'waiting') continue;
-      if (antigravityIsDaemonTool(state)) continue;
-      if (antigravityCommandOutlivesPrompt(state)) {
-        runningCommands.push(state);
-      } else {
-        hasBlockingNonCommandTool = true;
-        break;
-      }
+    if (
+      pendingUserInputs.size > 0 ||
+      hasRunningChildren() ||
+      runningBlockingTools.size > 0 ||
+      runningOutlivingCommands.size === 0
+    ) {
+      return;
     }
-    if (hasBlockingNonCommandTool || runningCommands.length === 0) return;
 
     const now = Date.now();
     const effectiveIdleMs = Math.min(Math.max(0, staleCommandIdleMs), staleCommandTimeoutMs);
     const turnIdleDueInMs = effectiveIdleMs - (now - lastUpdateAt);
     const dueNow = [];
     let minCmdDueInMs = Infinity;
-    for (const cmd of runningCommands) {
+    for (const cmd of runningOutlivingCommands.values()) {
       const nudges = cmd.staleNudgeCount ?? 0;
       if (nudges >= maxStaleCommandNudges) continue;
       const multiplier =
@@ -2128,6 +2139,7 @@ export const createAntigravityAcpDriver = ({
   };
 
   const runCheckChildren = async () => {
+    let reports = null;
     for (const child of children.values()) {
       if (child.done) continue;
       child.childId ??= await resolveAntigravityChild(activeSessionId, child.id);
@@ -2143,7 +2155,8 @@ export const createAntigravityAcpDriver = ({
         if (Date.now() - child.unresolvedSince > UNRESOLVED_CHILD_MS) markChildDone(child, { status: 'error' });
         continue;
       }
-      const report = await antigravityChildReport(activeSessionId, child.childId);
+      reports ??= await antigravityChildReports(activeSessionId, childReportCache);
+      const report = reports.has(child.childId) ? reports.get(child.childId) : null;
       const state = report === null ? await antigravityChildState(activeSessionId, child.childId) : null;
       if (report !== null || state === 'KILLED') {
         markChildDone(child, {
