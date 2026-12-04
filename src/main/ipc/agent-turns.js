@@ -1444,7 +1444,9 @@ export function registerAgentTurnIpc({
                 orionMcp && computerSettingsForRuntime().enabled
                   ? computerToolTips(computerSettingsForRuntime())
                   : '',
-                ANTIGRAVITY_BACKGROUND_COMMAND_TIPS,
+                input.accessMode !== 'read-only' && input.accessMode !== 'plan'
+                  ? ANTIGRAVITY_BACKGROUND_COMMAND_TIPS
+                  : '',
               ]
                 .filter(Boolean)
                 .join('\n\n') || undefined,

@@ -27,6 +27,7 @@ import {
   antigravityChildReports,
   antigravityChildState,
   antigravityPendingReply,
+  antigravityTranscriptBusy,
   createAntigravityChildReportCache,
   resolveAntigravityChild,
 } from './antigravity-child-work.js';
@@ -374,14 +375,15 @@ export const createAntigravityAcpDriver = ({
     if (!active) {
       runningOutlivingCommands.delete(state.id);
       runningBlockingTools.delete(state.id);
-      return;
-    }
-    if (antigravityCommandOutlivesPrompt(state)) {
+    } else if (antigravityCommandOutlivesPrompt(state)) {
       runningOutlivingCommands.set(state.id, state);
       runningBlockingTools.delete(state.id);
     } else {
       runningOutlivingCommands.delete(state.id);
       runningBlockingTools.add(state.id);
+    }
+    if (runningOutlivingCommands.size === 0) {
+      staleCommandSteerFailed = false;
     }
   };
   // session/load replays the whole prior conversation as session/update
@@ -398,7 +400,11 @@ export const createAntigravityAcpDriver = ({
   let steeringSupported = Boolean(sessionState?.initialized && antigravityVersionError(agentVersion, '1.5.0') === null);
   let turnActive = false;
   let ended = false;
+  let cancelling = false;
   let sessionClosed = false;
+  let steerQueue = Promise.resolve();
+  let inFlightSteer = null;
+  let settleResult = null;
   let contextTokens = null;
   let contextWindow =
     typeof sessionState?.contextWindow === 'number' && sessionState.contextWindow > 0
@@ -584,7 +590,16 @@ export const createAntigravityAcpDriver = ({
       const launch = update.rawInput ?? update.args ?? {};
       const role = pickField(launch, ['role']) || 'Antigravity subagent';
       const childPrompt = pickField(launch, ['prompt']) || '';
-      children.set(id, { id, role, prompt: childPrompt, childId: null, done: false, launchedAt: now, unresolvedSince: null });
+      children.set(id, {
+        id,
+        role,
+        prompt: childPrompt,
+        childId: null,
+        done: false,
+        launchedAt: now,
+        unresolvedSince: null,
+        unresolvedPaused: false,
+      });
       state.subagentRole = role;
       callbacks.onSubagentSpawn?.({ id, role, prompt: childPrompt, parentSessionId: activeSessionId });
       ensureChildWatch();
@@ -706,10 +721,6 @@ export const createAntigravityAcpDriver = ({
     if (state.status === 'done' || state.status === 'error') {
       state.completedAt ??= Date.now();
     }
-    syncRunningToolTracking(state);
-    if (runningOutlivingCommands.size === 0) {
-      staleCommandSteerFailed = false;
-    }
     // A launch that failed (or was denied) never starts a child to wait for.
     if (state.status === 'error' && children.has(id) && !children.get(id).done) {
       markChildDone(children.get(id), { status: 'error' });
@@ -724,8 +735,9 @@ export const createAntigravityAcpDriver = ({
     if (nextMcpApp) state.mcpApp = nextMcpApp;
 
     refreshToolPresentation(state);
+    syncRunningToolTracking(state);
     emitToolActivity(state, created || state.status !== previousStatus || Boolean(nextMcpApp && !previousMcpApp));
-    if (turnActive && !settling && !ended) armStaleCommandTimer();
+    if (turnActive && !settling && !ended && !cancelling) armStaleCommandTimer();
   };
 
   const handlePlanUpdate = (entries) => {
@@ -1420,17 +1432,18 @@ export const createAntigravityAcpDriver = ({
   // subagent flips to done as soon as it finishes instead of waiting until
   // the parent turn closes.
   const ensureChildWatch = () => {
-    if (ended || childWatchTimer || !(childWatchPollMs > 0) || !hasRunningChildren()) return;
+    if (ended || cancelling || settling || childWatchTimer || checkChildrenPromise || !(childWatchPollMs > 0) || !hasRunningChildren()) {
+      return;
+    }
     const schedule = () => {
-      if (ended || !hasRunningChildren()) {
-        childWatchTimer = null;
+      if (ended || cancelling || settling || childWatchTimer || !hasRunningChildren()) {
         return;
       }
       childWatchTimer = setTimeout(() => {
         childWatchTimer = null;
-        if (ended || !hasRunningChildren()) return;
-        void checkChildren().finally(() => {
-          if (!ended && !settling && hasRunningChildren()) schedule();
+        if (ended || cancelling || settling || !hasRunningChildren()) return;
+        void checkChildren({ livePoll: true }).finally(() => {
+          if (!ended && !cancelling && !settling && !childWatchTimer && hasRunningChildren()) schedule();
         });
       }, Math.max(10, childWatchPollMs));
       childWatchTimer.unref?.();
@@ -1439,7 +1452,7 @@ export const createAntigravityAcpDriver = ({
   };
 
   const triggerStaleCommandCheckIn = async (staleCommands) => {
-    if (staleCommandCheckInFlight || ended || !turnActive || settling || !steeringSupported || !activeSessionId) return;
+    if (staleCommandCheckInFlight || ended || cancelling || !turnActive || settling || !steeringSupported || !activeSessionId) return;
     staleCommandCheckInFlight = true;
     const nudgeAt = Date.now();
     for (const cmd of staleCommands) {
@@ -1473,7 +1486,7 @@ export const createAntigravityAcpDriver = ({
     } finally {
       staleCommandCheckInFlight = false;
     }
-    if (ended || !turnActive || settling) return;
+    if (ended || cancelling || !turnActive || settling) return;
     if (steered) {
       staleCommandSteerFailed = false;
       staleCommandNudgeSeq += 1;
@@ -1501,6 +1514,7 @@ export const createAntigravityAcpDriver = ({
     clearStaleCommandTimer();
     if (
       ended ||
+      cancelling ||
       !turnActive ||
       settling ||
       !steeringSupported ||
@@ -1552,12 +1566,12 @@ export const createAntigravityAcpDriver = ({
 
   const armInactivityTimer = () => {
     clearInactivityTimer();
-    if (ended || !turnActive || settling || !(promptInactivityTimeoutMs > 0)) return;
+    if (ended || cancelling || !turnActive || settling || !(promptInactivityTimeoutMs > 0)) return;
     const elapsed = Date.now() - lastUpdateAt;
     const remaining = Math.max(10, promptInactivityTimeoutMs - elapsed);
     inactivityTimer = setTimeout(() => {
       inactivityTimer = null;
-      if (ended || !turnActive || settling) return;
+      if (ended || cancelling || !turnActive || settling) return;
       if (hasActiveWorkForInactivity()) {
         lastUpdateAt = Date.now();
         armInactivityTimer();
@@ -1579,6 +1593,7 @@ export const createAntigravityAcpDriver = ({
     if (settleTimer) clearTimeout(settleTimer);
     settleTimer = null;
     settling = false;
+    settleResult = null;
     commandHoldStartedAt = null;
     settleGeneration += 1;
   };
@@ -1654,6 +1669,10 @@ export const createAntigravityAcpDriver = ({
   // `--process-per-session` workers exit cleanly, then dispose.
   const cancel = async () => {
     if (ended) return true;
+    cancelling = true;
+    clearInactivityTimer();
+    clearStaleCommandTimer();
+    stopChildWatch();
     let settled = true;
     if (activeSessionId && turnActive && !settling) {
       write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: activeSessionId } });
@@ -1955,7 +1974,12 @@ export const createAntigravityAcpDriver = ({
   const followPrompt = async (sequence, pending) => {
     const response = await pending;
     addUsage(response.result?.usage);
-    if (sequence !== promptSequence || ended) return;
+    if (ended) return;
+    if (inFlightSteer && sequence === inFlightSteer.prevSequence) {
+      inFlightSteer.bufferedResponse = response;
+      return;
+    }
+    if (sequence !== promptSequence) return;
     await finishPrompt(response, sequence);
   };
 
@@ -1981,6 +2005,7 @@ export const createAntigravityAcpDriver = ({
   const finishPrompt = async (response, sequence) => {
     clearInactivityTimer();
     clearStaleCommandTimer();
+    stopChildWatch();
     flushToolEmits();
     if (response.error) return fail(response.error);
     const stopReason = response.result?.stopReason;
@@ -2126,39 +2151,51 @@ export const createAntigravityAcpDriver = ({
   let stalledChildren = 0;
 
   const markChildDone = (child, info) => {
-    if (child.done) return;
+    if (ended || child.done) return;
     child.done = true;
     child.doneAt = Date.now();
     lastUpdateAt = Date.now();
     callbacks.onSubagentDone?.(child.id, info);
     if (!hasRunningChildren()) stopChildWatch();
-    if (turnActive && !settling && !ended) {
+    if (turnActive && !settling && !ended && !cancelling) {
       armInactivityTimer();
       armStaleCommandTimer();
     }
   };
 
-  const runCheckChildren = async () => {
+  const runCheckChildren = async ({ livePoll = false } = {}) => {
     let reports = null;
     for (const child of children.values()) {
+      if (ended) return;
       if (child.done) continue;
       child.childId ??= await resolveAntigravityChild(activeSessionId, child.id);
+      if (ended) return;
       if (!child.childId) {
         const launchState = toolCalls.get(child.id);
         const launchPending =
           pendingUserInputs.size > 0 || launchState?.status === 'running' || launchState?.status === 'waiting';
         if (launchPending) {
           child.unresolvedSince = null;
+          child.unresolvedPaused = true;
           continue;
         }
-        child.unresolvedSince ??= launchState?.completedAt ?? child.launchedAt;
+        child.unresolvedSince ??= child.unresolvedPaused ? Date.now() : (launchState?.completedAt ?? child.launchedAt);
         if (Date.now() - child.unresolvedSince > UNRESOLVED_CHILD_MS) markChildDone(child, { status: 'error' });
         continue;
       }
       reports ??= await antigravityChildReports(activeSessionId, childReportCache);
+      if (ended) return;
       const report = reports.has(child.childId) ? reports.get(child.childId) : null;
       const state = report === null ? await antigravityChildState(activeSessionId, child.childId) : null;
+      if (ended) return;
       if (report !== null || state === 'KILLED') {
+        // During live polling, wait until the subagent finishes its current step
+        // so a mid-task progress send_message doesn't finalize a still-active child.
+        if (livePoll && report !== null && state !== 'KILLED' && (await antigravityTranscriptBusy(child.childId))) {
+          if (ended) return;
+          continue;
+        }
+        if (ended) return;
         markChildDone(child, {
           status: report !== null ? 'done' : 'error',
           ...(report ? { summary: report.slice(0, 4000) } : {}),
@@ -2174,6 +2211,7 @@ export const createAntigravityAcpDriver = ({
       // Seen waiting on two polls in a row, so a step agy is about to move
       // on from isn't mistaken for one nobody will answer.
       const work = await antigravityConversationWork(child.childId);
+      if (ended) return;
       if (pendingUserInputs.size > 0) {
         child.waitingPolls = 0;
         continue;
@@ -2186,9 +2224,9 @@ export const createAntigravityAcpDriver = ({
     }
   };
 
-  const checkChildren = () => {
+  const checkChildren = (options = {}) => {
     if (checkChildrenPromise) return checkChildrenPromise;
-    checkChildrenPromise = runCheckChildren().finally(() => {
+    checkChildrenPromise = runCheckChildren(options).finally(() => {
       checkChildrenPromise = null;
     });
     return checkChildrenPromise;
@@ -2212,6 +2250,7 @@ export const createAntigravityAcpDriver = ({
     flushToolEmits();
     for (const child of children.values()) {
       if (!child.done) {
+        child.done = true;
         const launchState = toolCalls.get(child.id);
         const status = launchState?.status === 'error' ? 'error' : unresolvedChildStatus;
         callbacks.onSubagentDone?.(child.id, { status });
@@ -2233,8 +2272,10 @@ export const createAntigravityAcpDriver = ({
   };
 
   const settleAfterPrompt = (result, initialWork = null) => {
+    stopChildWatch();
     turnActive = true;
     settling = true;
+    settleResult = result;
     settleGeneration += 1;
     const generation = settleGeneration;
     const current = () => !ended && settling && generation === settleGeneration;
@@ -2305,19 +2346,29 @@ export const createAntigravityAcpDriver = ({
   // refused steer at once; an accepted one only when the turn ends. False
   // when there is no running turn to take it (or agy keeps refusing it), so
   // the caller sends it as the next turn instead.
-  const steer = async (text, steerAttachments = [], { internal = false } = {}) => {
-    if (!steeringSupported || !turnActive || ended || !activeSessionId) return false;
+  const runSteer = async (text, steerAttachments = [], { internal = false } = {}) => {
+    if (!steeringSupported || !turnActive || ended || cancelling || !activeSessionId) return false;
     const prompt = await buildAcpPromptBlocks(text, steerAttachments, resolvePromptCapabilities());
+    const wasSettling = settling;
+    const priorSettleResult = settleResult;
+    let bufferedPrior = null;
     for (let attempt = 0; attempt < STEER_ATTEMPTS; attempt += 1) {
-      if (!turnActive || ended) return false;
+      if (!turnActive || ended || cancelling) break;
       const prevSequence = promptSequence;
       const sequence = ++promptSequence;
-      stopSettling();
+      const attemptState = { prevSequence, bufferedResponse: null };
+      inFlightSteer = attemptState;
+      if (settling) stopSettling();
       const pending = request('session/prompt', { sessionId: activeSessionId, prompt });
       const early = await Promise.race([
         pending,
         new Promise((resolve) => setTimeout(() => resolve(null), steerAcceptWaitMs)),
       ]);
+      if (inFlightSteer === attemptState) inFlightSteer = null;
+      if (attemptState.bufferedResponse && !bufferedPrior) {
+        bufferedPrior = { sequence: prevSequence, response: attemptState.bufferedResponse };
+      }
+      if (ended || cancelling || !turnActive) return false;
       if (early?.error && BUSY.test(early.error.message ?? '')) {
         if (promptSequence === sequence) promptSequence = prevSequence;
         await new Promise((resolve) => setTimeout(resolve, steerRetryDelayMs));
@@ -2325,7 +2376,7 @@ export const createAntigravityAcpDriver = ({
       }
       if (internal && early?.error) {
         if (promptSequence === sequence) promptSequence = prevSequence;
-        return false;
+        break;
       }
       if (textSeen) pendingTextBreak = true;
       if (!internal) lastSentPromptBlocks = prompt;
@@ -2336,7 +2387,20 @@ export const createAntigravityAcpDriver = ({
       void followPrompt(sequence, pending);
       return true;
     }
+    if (!ended && !cancelling) {
+      if (bufferedPrior && bufferedPrior.sequence === promptSequence) {
+        void finishPrompt(bufferedPrior.response, bufferedPrior.sequence);
+      } else if (wasSettling && !settling && priorSettleResult) {
+        settleAfterPrompt(priorSettleResult);
+      }
+    }
     return false;
+  };
+
+  const steer = (text, steerAttachments = [], options = {}) => {
+    const run = steerQueue.then(() => runSteer(text, steerAttachments, options));
+    steerQueue = run.then(() => undefined, () => undefined);
+    return run;
   };
 
   const handleMessage = (message) => {
@@ -2369,9 +2433,9 @@ export const createAntigravityAcpDriver = ({
 
     const kind = update.sessionUpdate;
     lastUpdateAt = Date.now();
-    if (turnActive && !settling) {
+    if (turnActive && !settling && !cancelling) {
       armInactivityTimer();
-      armStaleCommandTimer();
+      if (kind !== 'tool_call' && kind !== 'tool_call_update') armStaleCommandTimer();
     }
     // After the prompt ended, agy's own reply (to a subagent report) runs
     // until its closing usage_update. usage_update also carries context fill

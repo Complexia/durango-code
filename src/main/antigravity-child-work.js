@@ -21,6 +21,13 @@ import { antigravityToolLabel } from './antigravity-tool-labels.js';
 export const ANTIGRAVITY_SUBAGENT_TOOLS = new Set(['invoke_subagent', 'start_subagent']);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHILD_REPORT_MAX_CHARS = 4_000;
+const CHILD_REPORT_MAX_CORRUPT_RETRIES = 3;
+const copyReportText = (text) => {
+  if (typeof text !== 'string' || !text.length) return '';
+  const sliced = text.length > CHILD_REPORT_MAX_CHARS ? text.slice(0, CHILD_REPORT_MAX_CHARS) : text;
+  return Buffer.from(sliced, 'utf16le').toString('utf16le');
+};
 export const antigravityBrainDir = () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
 const generated = (conversationId, ...parts) =>
   path.join(antigravityBrainDir(), conversationId, '.system_generated', ...parts);
@@ -115,12 +122,15 @@ export const antigravityChildTranscriptPath = (childId) =>
 export const createAntigravityChildReportCache = () => ({
   sessionId: null,
   seenFiles: new Set(),
+  failedReads: new Map(),
   reportsBySender: new Map(),
 });
 
 /**
- * Reads newly written parent-inbox messages once and caches reports by sender
- * id, so live subagent polling skips already-scanned immutable message files.
+ * Reads newly written parent-inbox messages once and caches reports by UUID
+ * sender id (bounded to 4,000 chars), so live subagent polling skips
+ * already-scanned immutable message files while retrying transient partial
+ * writes up to a small cap.
  */
 export const antigravityChildReports = async (parentSessionId, cache = null) => {
   if (!UUID.test(String(parentSessionId))) return new Map();
@@ -128,18 +138,28 @@ export const antigravityChildReports = async (parentSessionId, cache = null) => 
   if (state.sessionId !== parentSessionId) {
     state.sessionId = parentSessionId;
     state.seenFiles.clear();
+    state.failedReads?.clear();
     state.reportsBySender.clear();
   }
-  for (const name of await listJson(generatedParts(parentSessionId, 'messages'))) {
+  state.failedReads ??= new Map();
+  const names = (await listJson(generatedParts(parentSessionId, 'messages'))).sort();
+  for (const name of names) {
     if (state.seenFiles.has(name)) continue;
     const message = await readJson(generatedParts(parentSessionId, 'messages', name));
-    if (!message || typeof message !== 'object') continue;
+    if (!message || typeof message !== 'object') {
+      const failures = (state.failedReads.get(name) ?? 0) + 1;
+      if (failures >= CHILD_REPORT_MAX_CORRUPT_RETRIES) {
+        state.failedReads.delete(name);
+        state.seenFiles.add(name);
+      } else {
+        state.failedReads.set(name, failures);
+      }
+      continue;
+    }
+    state.failedReads.delete(name);
     state.seenFiles.add(name);
-    if (typeof message.sender === 'string' && message.sender) {
-      state.reportsBySender.set(
-        message.sender,
-        typeof message.content === 'string' ? message.content : ''
-      );
+    if (typeof message.sender === 'string' && UUID.test(message.sender)) {
+      state.reportsBySender.set(message.sender, copyReportText(message.content));
     }
   }
   return state.reportsBySender;
@@ -191,6 +211,22 @@ const isWakingInboxMessage = (message) => {
 };
 
 /**
+ * True when a conversation's transcript ends on an active/non-terminal step
+ * (a tool call, its result, or a waking system message), meaning the agent is
+ * still mid-turn rather than resting after a final reply.
+ */
+export const antigravityTranscriptBusy = async (conversationId) => {
+  if (!UUID.test(String(conversationId))) return false;
+  const last = await lastTranscriptStep(conversationId);
+  if (!last) return false;
+  if (last.type === 'SYSTEM_MESSAGE') {
+    return !(typeof last.content === 'string' && last.content.includes('priority=MESSAGE_PRIORITY_LOW'));
+  }
+  if (last.type === 'GENERIC') return true;
+  return last.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls) && last.tool_calls.length > 0;
+};
+
+/**
  * agy is working on the conversation by itself, outside any prompt: it was
  * woken (a child's report, or a background command's "task finished" notice,
  * sits unread in its inbox, or its transcript ends on the delivered system
@@ -211,12 +247,7 @@ export const antigravityPendingReply = async (parentSessionId) => {
     if (read[stem] === true || (messageId && read[messageId] === true)) continue;
     if (isWakingInboxMessage(message)) return true;
   }
-  const last = await lastTranscriptStep(parentSessionId);
-  if (last?.type === 'SYSTEM_MESSAGE') {
-    return !(typeof last.content === 'string' && last.content.includes('priority=MESSAGE_PRIORITY_LOW'));
-  }
-  if (last?.type === 'GENERIC') return true;
-  return last?.type === 'PLANNER_RESPONSE' && Array.isArray(last.tool_calls) && last.tool_calls.length > 0;
+  return await antigravityTranscriptBusy(parentSessionId);
 };
 
 /** `ALIVE`, `KILLED`, … from the parent's child list; null when unknown. */

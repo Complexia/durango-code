@@ -3306,6 +3306,12 @@ await check('fake: quiet non-daemon background command triggers check-in steer s
   void agent.driver.start();
   await tick(25);
 
+  const waitFor = async (predicate, timeoutMs = 1000, stepMs = 15) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await tick(stepMs);
+    return predicate();
+  };
+
   // Agent launches a command that hangs in background, then finishes its reply.
   agent.notify({
     sessionUpdate: 'tool_call',
@@ -3318,8 +3324,11 @@ await check('fake: quiet non-daemon background command triggers check-in steer s
   agent.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All work is done.' } });
   agent.notify({ sessionUpdate: 'usage_update', used: 1000, size: 100000 });
 
-  await tick(220);
-  assert.equal(prompts.length, 2, 'check-in steer sent once turn and background command go quiet');
+  assert.equal(
+    await waitFor(() => prompts.length === 2 && agent.events.activities.has('antigravity-stale-command-1'), 1000),
+    true,
+    'check-in steer sent and activity emitted once turn and background command go quiet'
+  );
   const checkInText = prompts[1].map((block) => block.text ?? '').join('\n');
   assert.match(checkInText, /wrangler containers info abc123/);
   assert.match(checkInText, /manage_task/);
@@ -3331,13 +3340,19 @@ await check('fake: quiet non-daemon background command triggers check-in steer s
   agent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd-hang-1', name: 'run_command', kind: 'execute', status: 'cancelled' });
   agent.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Closed the hanging command.' } });
   p2.resolve({ stopReason: 'end_turn' });
-  await tick(40);
+  assert.equal(await waitFor(() => agent.events.turnEnds.length === 1, 500), true, 'turn completes cleanly once agent closes the hanging command');
   assert.equal(agent.events.fatal, null);
-  assert.equal(agent.events.turnEnds.length, 1, 'turn completes cleanly once agent closes the hanging command');
 });
 
 await check('fake: stale-command watchdog skips daemons/schedules/active subagents, caps nudges, and falls back on steer failure', async () => {
-  // 1. Daemons and schedule tools never trigger check-ins.
+  const waitFor = async (predicate, timeoutMs = 1000, stepMs = 15) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await tick(stepMs);
+    return predicate();
+  };
+
+  // 1. Daemons (including late IsDaemon update) and schedule tools never trigger check-ins;
+  //    fresh output defers check-ins on normal commands.
   const daemonPrompts = [];
   const pDaemon = deferred();
   const daemonAgent = fakeAgent({
@@ -3357,9 +3372,17 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
   });
   void daemonAgent.driver.start();
   await tick(25);
+  // Starts without rawInput, then updates to IsDaemon: true before timeout.
   daemonAgent.notify({
     sessionUpdate: 'tool_call',
-    toolCallId: 'cmd-daemon',
+    toolCallId: 'cmd-late-daemon',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+  });
+  daemonAgent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'cmd-late-daemon',
     name: 'run_command',
     kind: 'execute',
     status: 'in_progress',
@@ -3374,10 +3397,32 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
     rawInput: { DurationSeconds: 600, Prompt: 'check later' },
   });
   await tick(180);
-  assert.equal(daemonPrompts.length, 1, 'daemons and schedules must not trigger stale-command check-ins');
+  assert.equal(daemonPrompts.length, 1, 'daemons (even late-updated) and schedules must not trigger stale-command check-ins');
+
+  // Fresh command output keeps resetting the silence window.
+  daemonAgent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-chatty',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'cargo build' },
+  });
+  for (let i = 1; i <= 3; i += 1) {
+    await tick(45);
+    daemonAgent.notify({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'cmd-chatty',
+      name: 'run_command',
+      kind: 'execute',
+      status: 'in_progress',
+      rawOutput: `compiling step ${i}`,
+    });
+  }
+  assert.equal(daemonPrompts.length, 1, 'commands actively producing output must not trigger stale-command check-ins');
   daemonAgent.driver.dispose();
 
-  // 2. Active subagents defer stale-command check-ins; once subagent finishes, check-in fires and respects maxStaleCommandNudges.
+  // 2. Active subagents defer stale-command check-ins; once subagent finishes, check-in fires and strictly caps at maxStaleCommandNudges=1.
   await withAgyHome(async ({ home }) => {
     const sid = 'a1111111-2222-4333-8444-555555555555';
     const cid = 'b1111111-2222-4333-8444-555555555555';
@@ -3385,10 +3430,16 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
     fs.mkdirSync(brain(sid, 'subagents'), { recursive: true });
     fs.mkdirSync(brain(sid, 'messages'), { recursive: true });
     fs.mkdirSync(brain(cid, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(cid, 'logs'), { recursive: true });
     fs.writeFileSync(brain(sid, 'subagents', `${cid}.json`), JSON.stringify({ conversationId: cid, state: 'SUBAGENT_STATE_ALIVE' }));
     fs.writeFileSync(
       brain(cid, 'messages', 'launch.json'),
       JSON.stringify({ id: 'launch', sender: sid, sourceMetadata: { tool: { toolCall: { id: 'sub-wait' } } } })
+    );
+    // Child is mid-step (ended on a tool call), so a progress send_message must NOT prematurely finalize it.
+    fs.writeFileSync(
+      brain(cid, 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message' }] })}\n`
     );
 
     const prompts = [];
@@ -3397,7 +3448,7 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
       childWatchPollMs: 25,
       staleCommandTimeoutMs: 70,
       staleCommandIdleMs: 30,
-      maxStaleCommandNudges: 2,
+      maxStaleCommandNudges: 1,
       steerAcceptWaitMs: 20,
       steerRetryDelayMs: 15,
       respond: (method, params) => {
@@ -3426,13 +3477,22 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
     });
     subAgent.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-wait', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Worker', Prompt: 'work' } });
     subAgent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-wait', name: 'invoke_subagent', status: 'completed' });
-    await tick(140);
+    // Progress message while subagent is still mid-step keeps subagent running.
+    fs.writeFileSync(brain(sid, 'messages', 'rep.json'), JSON.stringify({ id: 'rep', sender: cid, content: 'Subagent done.' }));
+    await tick(120);
+    assert.equal(subAgent.events.done.length, 0, 'live polling waits while subagent transcript still has pending tool call');
     assert.equal(prompts.length, 1, 'no stale-command check-in while a subagent is still running');
 
-    // Finish subagent -> check-in fires after idle window, then backs off and caps at maxStaleCommandNudges=2.
-    fs.writeFileSync(brain(sid, 'messages', 'rep.json'), JSON.stringify({ id: 'rep', sender: cid, content: 'Subagent done.' }));
-    await tick(450);
-    assert.equal(prompts.length, 3, 'initial prompt + 2 capped check-in nudges');
+    // Subagent finishes its final step -> marks done live, then exactly 1 check-in fires (not 2 even past 3x backoff = 210ms).
+    fs.appendFileSync(
+      brain(cid, 'logs', 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Finished.' })}\n`
+    );
+    assert.equal(await waitFor(() => subAgent.events.done.length === 1, 600), true, 'subagent marks done once its step finishes');
+    assert.equal(await waitFor(() => prompts.length === 2, 600), true, 'first stale-command check-in fires after subagent finishes');
+    // Wait past the 3x backoff window (210ms) to prove maxStaleCommandNudges=1 actually caps nudges.
+    await tick(320);
+    assert.equal(prompts.length, 2, 'capped strictly at maxStaleCommandNudges=1 even past 2nd nudge deadline');
     subAgent.driver.dispose();
   });
 
@@ -3467,11 +3527,72 @@ await check('fake: stale-command watchdog skips daemons/schedules/active subagen
     status: 'in_progress',
     rawInput: { CommandLine: 'hung-binary' },
   });
-  await tick(300);
-  assert.match(wedgedAgent.events.fatal ?? '', /stopped responding|timed out/i, 'inactivity timeout fires when stale-command steer fails');
+  assert.equal(await waitFor(() => Boolean(wedgedAgent.events.fatal), 800), true, 'inactivity timeout fires when stale-command steer fails');
+  assert.match(wedgedAgent.events.fatal ?? '', /stopped responding|timed out/i);
+
+  // 4. cancel() suppresses stale-command check-ins during its cancel wait, and a rejected steer replays a prior prompt completion.
+  const pCancel = deferred();
+  let cancelPrompts = 0;
+  const cancelAgent = fakeAgent({
+    staleCommandTimeoutMs: 50,
+    staleCommandIdleMs: 20,
+    steerAcceptWaitMs: 20,
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-cancel-stale' };
+      if (method === 'session/set_model' || method === 'session/set_mode' || method === 'session/close') return {};
+      if (method === 'session/prompt') {
+        cancelPrompts += 1;
+        return pCancel.promise;
+      }
+      return {};
+    },
+  });
+  void cancelAgent.driver.start();
+  await tick(25);
+  cancelAgent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-cancel',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'sleep 100' },
+  });
+  const cancellingP = cancelAgent.driver.cancel();
+  await tick(90);
+  pCancel.resolve({ stopReason: 'cancelled' });
+  assert.equal(await cancellingP, true, 'cancel settles cleanly without interference from staleCommandTimer');
+  assert.equal(cancelPrompts, 1, 'no stale-command steer sent while cancelling');
+
+  // Prior prompt resolving during a rejected steer must replay completion instead of orphaning the turn.
+  const pPrior = deferred();
+  let replayCalls = 0;
+  const replayAgent = fakeAgent({
+    staleCommandTimeoutMs: 0,
+    steerAcceptWaitMs: 60,
+    steerRetryDelayMs: 10,
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-replay' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        replayCalls += 1;
+        if (replayCalls === 1) return pPrior.promise;
+        // Resolve the original prompt while the steer attempt is in-flight, then reject the steer with BUSY.
+        setTimeout(() => pPrior.resolve({ stopReason: 'end_turn' }), 10);
+        return new Promise((resolve) => setTimeout(() => resolve({ error: { message: 'already processing' } }), 25));
+      }
+      return {};
+    },
+  });
+  void replayAgent.driver.start();
+  await tick(25);
+  const steered = await replayAgent.driver.steer('late steer');
+  assert.equal(steered, false);
+  assert.equal(await waitFor(() => replayAgent.events.turnEnds.length === 1, 500), true, 'buffered prior prompt completion replays when steer is rejected');
 });
 
-await check('fake: antigravityChildReports caches scanned inbox files and retries partial writes', async () => {
+await check('fake: antigravityChildReports caches scanned inbox files, bounds content, and caps corrupt retries', async () => {
   await withAgyHome(async ({ home }) => {
     const sid = '11111111-2222-4333-8444-555555555555';
     const sid2 = '22222222-2222-4333-8444-555555555555';
@@ -3481,24 +3602,32 @@ await check('fake: antigravityChildReports caches scanned inbox files and retrie
     fs.mkdirSync(messagesDir(sid), { recursive: true });
     fs.mkdirSync(messagesDir(sid2), { recursive: true });
     fs.writeFileSync(path.join(messagesDir(sid), 'noise.json'), JSON.stringify({ id: 'noise', sender: 'system', content: 'hi' }));
-    fs.writeFileSync(path.join(messagesDir(sid), 'rep1.json'), JSON.stringify({ id: 'rep1', sender: cid1, content: 'First report' }));
+    fs.writeFileSync(path.join(messagesDir(sid), 'rep1.json'), JSON.stringify({ id: 'rep1', sender: cid1, content: 'A'.repeat(5000) }));
     fs.writeFileSync(path.join(messagesDir(sid), 'partial.json'), '{"sender":');
+    fs.writeFileSync(path.join(messagesDir(sid), 'corrupt.json'), '<<<broken>>>');
 
     const cache = createAntigravityChildReportCache();
     const first = await antigravityChildReports(sid, cache);
-    assert.equal(first.get(cid1), 'First report');
+    assert.equal(first.get(cid1)?.length, 4000, 'stored report is bounded to 4,000 chars');
+    assert.equal(first.has('system'), false, 'non-UUID senders are not stored in reportsBySender');
     assert.equal(first.has(cid2), false);
     assert.equal(cache.seenFiles.has('noise.json'), true);
     assert.equal(cache.seenFiles.has('rep1.json'), true);
-    assert.equal(cache.seenFiles.has('partial.json'), false, 'partial/invalid JSON must not be marked seen');
+    assert.equal(cache.seenFiles.has('partial.json'), false, 'partial/invalid JSON must not be marked seen on first failure');
+    assert.equal(cache.seenFiles.has('corrupt.json'), false);
 
     // Mutating an already-seen file must NOT be re-read; completing partial.json IS read on the next tick.
     fs.writeFileSync(path.join(messagesDir(sid), 'rep1.json'), 'NOT-JSON');
     fs.writeFileSync(path.join(messagesDir(sid), 'partial.json'), JSON.stringify({ id: 'rep2', sender: cid2, content: 'Second report' }));
     const second = await antigravityChildReports(sid, cache);
-    assert.equal(second.get(cid1), 'First report', 'cached report is preserved without re-reading');
+    assert.equal(second.get(cid1)?.length, 4000, 'cached report is preserved without re-reading');
     assert.equal(second.get(cid2), 'Second report', 'previously partial file is read once valid');
     assert.equal(cache.seenFiles.has('partial.json'), true);
+    assert.equal(cache.seenFiles.has('corrupt.json'), false, 'corrupt file still below retry cap');
+
+    // Third failed read marks permanently corrupt file seen so polling stops re-reading it.
+    await antigravityChildReports(sid, cache);
+    assert.equal(cache.seenFiles.has('corrupt.json'), true, 'permanently corrupt file marked seen after retry cap');
 
     // Switching parentSessionId resets the cache cleanly.
     const other = await antigravityChildReports(sid2, cache);
