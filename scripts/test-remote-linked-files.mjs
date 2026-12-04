@@ -10,12 +10,12 @@ import { register } from 'node:module';
 
 register('./remote-control-loader.mjs', import.meta.url);
 
-const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-remote-linked-files-'));
+const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'orion-remote-linked-files-')));
 process.env.ORION_TEST_USERDATA = path.join(tmpRoot, 'userdata');
 process.env.ANTIGRAVITY_CLI_HOME = path.join(tmpRoot, 'agy-home');
 
 const { remoteState, ATTACHMENT_CHUNK_BYTES } = await import('../src/main/remote/state.js');
-const { handleLinkedFileRead, resolveHostLinkedFileBaseDirs } = await import(
+const { handleLinkedFileRead, readLinkedFileChunk, resolveHostLinkedFileBaseDirs } = await import(
   '../src/main/remote/host-linked-files.js'
 );
 const {
@@ -366,6 +366,7 @@ try {
   // 8d. Attachment protocol handler serves remote PNG, Range video, and blocks framed SVG
   const attachmentHandler = createAttachmentProtocolHandler({
     getAttachmentDirectoryPath: () => path.join(tmpRoot, 'attachments'),
+    getRemoteAttachmentCacheDir: () => cacheDir,
     resolveRemoteMedia: (input) => fetchRemoteLinkedMedia(input),
   });
 
@@ -394,6 +395,221 @@ try {
   const secretUrl = `orion-attachment://remote/media?machineId=machine-omarchy&href=${encodeURIComponent(secretPath)}&threadId=host-thread-1`;
   const secretResp = await attachmentHandler(new Request(secretUrl));
   assert.equal(secretResp.status, 404);
+
+  // 9. Strict canonical root containment & fail-closed security checks
+  const outsideDir = path.join(tmpRoot, 'outside');
+  const attachDir = path.join(tmpRoot, 'host-attachments');
+  await Promise.all([
+    fs.mkdir(outsideDir, { recursive: true }),
+    fs.mkdir(attachDir, { recursive: true }),
+  ]);
+  const outsideSecret = path.join(outsideDir, 'credentials.txt');
+  const outsidePng = path.join(outsideDir, 'private.png');
+  const attachedNote = path.join(attachDir, 'attached.md');
+  await fs.writeFile(outsideSecret, 'DO_NOT_LEAK', 'utf-8');
+  await fs.writeFile(outsidePng, pngBytes);
+  await fs.writeFile(attachedNote, '# Attached note\n', 'utf-8');
+
+  const escapeTextLink = path.join(workspaceDir, 'escape-doc.md');
+  const escapeMediaLink = path.join(workspaceDir, 'escape-img.png');
+  await fs.symlink(outsideSecret, escapeTextLink);
+  await fs.symlink(outsidePng, escapeMediaLink);
+
+  // 9a. Path traversal (../) outside workspace/project roots is blocked
+  const traversalRes = await handleLinkedFileRead({
+    href: '../outside/credentials.txt',
+    threadId: 'host-thread-1',
+  });
+  assert.equal(traversalRes.ok, false, 'relative ../ traversal outside allowed roots must be blocked');
+
+  // 9b. Arbitrary absolute path & file:// URL outside allowed roots are blocked
+  const absOutsideRes = await handleLinkedFileRead({
+    href: outsideSecret,
+    threadId: 'host-thread-1',
+  });
+  assert.equal(absOutsideRes.ok, false, 'arbitrary absolute path outside allowed roots must be blocked');
+
+  const fileUrlOutsideRes = await handleLinkedFileRead({
+    href: `file://${outsideSecret}`,
+    threadId: 'host-thread-1',
+  });
+  assert.equal(fileUrlOutsideRes.ok, false, 'file:// URL outside allowed roots must be blocked');
+
+  const etcPasswdRes = await handleLinkedFileRead({
+    href: '/etc/passwd',
+    threadId: 'host-thread-1',
+  });
+  assert.equal(etcPasswdRes.ok, false, '/etc/passwd must be blocked');
+
+  // 9c. Caller-supplied baseDirs outside host-authoritative roots are ignored
+  const filteredDirs = await resolveHostLinkedFileBaseDirs({
+    threadId: 'host-thread-1',
+    baseDirs: [outsideDir, '/etc', nestedDir],
+  });
+  assert.ok(!filteredDirs.includes(outsideDir), 'untrusted outsideDir must be stripped from baseDirs');
+  assert.ok(!filteredDirs.includes('/etc'), 'untrusted /etc must be stripped from baseDirs');
+  assert.equal(filteredDirs[0], nestedDir, 'authorized nestedDir remains prioritized');
+
+  const untrustedBaseDirRes = await handleLinkedFileRead({
+    href: 'credentials.txt',
+    threadId: 'host-thread-1',
+    baseDirs: [outsideDir],
+  });
+  assert.equal(untrustedBaseDirRes.ok, false, 'untrusted caller baseDirs must not allow reading outside files');
+
+  // 9d. Symlinks inside workspace pointing outside allowed roots are blocked (both text & media)
+  const symlinkEscapeTextRes = await handleLinkedFileRead({
+    href: 'escape-doc.md',
+    threadId: 'host-thread-1',
+  });
+  assert.equal(symlinkEscapeTextRes.ok, false, 'symlink escaping workspace to outside text file must be blocked');
+
+  const symlinkEscapeMediaRes = await handleLinkedFileRead({
+    href: 'escape-img.png',
+    threadId: 'host-thread-1',
+    media: true,
+  });
+  assert.equal(symlinkEscapeMediaRes.ok, false, 'symlink escaping workspace to outside image must be blocked');
+
+  // 9e. Attachment dir returned by getAttachmentDirectoryPath is allowed when configured
+  const savedDeps = remoteState.deps;
+  remoteState.deps = { ...savedDeps, getAttachmentDirectoryPath: () => attachDir };
+  const attachedRes = await handleLinkedFileRead({
+    href: attachedNote,
+    threadId: 'host-thread-1',
+  });
+  assert.equal(attachedRes.ok, true);
+  assert.equal(Buffer.from(attachedRes.data, 'base64').toString('utf-8'), '# Attached note\n');
+
+  // 9f. Fail closed when host has NO allowed canonical roots
+  remoteState.deps = {};
+  const emptyRootsDirs = await resolveHostLinkedFileBaseDirs({
+    threadId: 'host-thread-1',
+    baseDirs: [workspaceDir, outsideDir],
+  });
+  assert.deepEqual(emptyRootsDirs, [], 'no allowed roots must fail closed with empty baseDirs');
+  const failClosedRes = await handleLinkedFileRead({
+    href: 'build_improvement_audit.md',
+    threadId: 'host-thread-1',
+    baseDirs: [workspaceDir],
+  });
+  assert.equal(failClosedRes.ok, false, 'no allowed roots must refuse all reads');
+  remoteState.deps = savedDeps;
+
+  // 10. Windows UNC & device path rejection before path.resolve / fs.realpath
+  for (const unsafeHref of [
+    '\\\\server\\share\\secret.txt',
+    '//server/share/secret.txt',
+    '\\\\?\\C:\\Windows\\win.ini',
+    '\\\\.\\pipe\\docker_engine',
+    '//?/C:/Windows/win.ini',
+    '//./pipe/docker_engine',
+    'file://server/share/secret.txt',
+    'file:////server/share/secret.txt',
+    '%5C%5Cserver%5Cshare%5Csecret.txt',
+  ]) {
+    const res = await handleLinkedFileRead({
+      href: unsafeHref,
+      threadId: 'host-thread-1',
+    });
+    assert.equal(res.ok, false, `unsafe Windows UNC/device href must be rejected: ${unsafeHref}`);
+  }
+
+  const uncFilteredDirs = await resolveHostLinkedFileBaseDirs({
+    threadId: 'host-thread-1',
+    baseDirs: ['\\\\server\\share', '//server/share', '\\\\?\\C:\\dir', nestedDir],
+  });
+  assert.equal(uncFilteredDirs[0], nestedDir, 'UNC/device baseDirs must be stripped before resolution');
+  assert.ok(!uncFilteredDirs.some((d) => d.includes('server') || d.includes('?')));
+
+  // 11. GROK_HOME environment override is honored for Grok session allowed roots
+  const prevGrokHome = process.env.GROK_HOME;
+  const customGrokHome = path.join(tmpRoot, 'custom-grok-home');
+  const grokSessionDir = path.join(
+    customGrokHome,
+    'sessions',
+    encodeURIComponent(workspaceDir),
+    'grok-sess-42'
+  );
+  await fs.mkdir(grokSessionDir, { recursive: true });
+  await fs.writeFile(path.join(grokSessionDir, 'grok-artifact.md'), '# From GROK_HOME\n', 'utf-8');
+  process.env.GROK_HOME = customGrokHome;
+  remoteState.deps = {
+    ...savedDeps,
+    readThreadsIndex: async () => ({
+      entries: [
+        {
+          id: 'host-thread-grok',
+          shell: {
+            id: 'host-thread-grok',
+            projectId: 'proj-1',
+            durangoWorkspace: { workingDir: workspaceDir, path: workspaceDir },
+            agentSessionIds: { grok: 'grok-sess-42' },
+          },
+        },
+      ],
+    }),
+  };
+  try {
+    const grokBaseDirs = await resolveHostLinkedFileBaseDirs({ threadId: 'host-thread-grok' });
+    assert.ok(grokBaseDirs.includes(grokSessionDir), 'GROK_HOME session dir must be included in allowed baseDirs');
+    const grokRead = await handleLinkedFileRead({
+      href: 'grok-artifact.md',
+      threadId: 'host-thread-grok',
+    });
+    assert.equal(grokRead.ok, true, 'linked file inside GROK_HOME session dir must be readable');
+    assert.equal(grokRead.path, path.join(grokSessionDir, 'grok-artifact.md'));
+    assert.equal(Buffer.from(grokRead.data, 'base64').toString('utf-8'), '# From GROK_HOME\n');
+  } finally {
+    if (prevGrokHome === undefined) delete process.env.GROK_HOME;
+    else process.env.GROK_HOME = prevGrokHome;
+    remoteState.deps = savedDeps;
+  }
+
+  // 12. bytesRead truncation safety (never zero-pad shrunk files; compute nextOffset from bytesRead)
+  {
+    const shrunkHandle = {
+      read: async (buf) => {
+        const content = Buffer.from('short-data', 'utf-8');
+        content.copy(buf, 0);
+        return { bytesRead: content.length };
+      },
+    };
+    const partial = await readLinkedFileChunk(shrunkHandle, { size: 100, offset: 0, chunkBytes: 100 });
+    assert.equal(partial.bytesRead, 10);
+    assert.equal(partial.slice.length, 10, 'buffer must be sliced to actual bytesRead (no zero padding)');
+    assert.equal(partial.slice.toString('utf-8'), 'short-data');
+    assert.equal(partial.nextOffset, 10, 'nextOffset must be computed from bytesRead');
+
+    const eofHandle = {
+      read: async () => ({ bytesRead: 0 }),
+    };
+    const eofChunk = await readLinkedFileChunk(eofHandle, { size: 100, offset: 10, chunkBytes: 90 });
+    assert.equal(eofChunk.bytesRead, 0);
+    assert.equal(eofChunk.slice.length, 0);
+    assert.equal(eofChunk.nextOffset, null, '0 bytesRead must terminate pagination (no infinite loop)');
+
+    const fullHandle = {
+      read: async (buf, _bufOff, len) => {
+        buf.fill(0x41, 0, len);
+        return { bytesRead: len };
+      },
+    };
+    const midChunk = await readLinkedFileChunk(fullHandle, { size: 100, offset: 0, chunkBytes: 40 });
+    assert.equal(midChunk.slice.length, 40);
+    assert.equal(midChunk.nextOffset, 40);
+    const lastChunk = await readLinkedFileChunk(fullHandle, { size: 100, offset: 60, chunkBytes: 40 });
+    assert.equal(lastChunk.slice.length, 40);
+    assert.equal(lastChunk.nextOffset, null);
+  }
+
+  // 13. O_NOFOLLOW + lstat dev/ino verification present in host-linked-files.js
+  const hostLinkedSource = await fs.readFile(
+    new URL('../src/main/remote/host-linked-files.js', import.meta.url),
+    'utf-8'
+  );
+  assert.match(hostLinkedSource, /O_NOFOLLOW/);
+  assert.match(hostLinkedSource, /stats\.dev !== lstats\.dev \|\|[\s\n]*stats\.ino !== lstats\.ino/);
 
   console.log('✓ remote linked files tests passed');
 } finally {

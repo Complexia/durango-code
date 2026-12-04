@@ -475,7 +475,7 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
       tools: [
         ...(hasBuiltinBrowser(session.browserMode) ? browserMcpToolDefinitions(session.accessMode) : []),
         // The user's other machines, while remote control can reach one.
-        ...(session.machinesEnabled ? machineMcpToolDefinitions(session.accessMode) : []),
+        ...(session.machinesEnabled ? machineMcpToolDefinitions(session.accessMode, { hopDepth: session.hopDepth }) : []),
         // The run's MCP servers load on demand (mcp-on-demand.js).
         ...onDemandMcpToolDefinitions(session.onDemandMcps?.names() ?? []),
         // Restyling Durango Code itself (theme-tools.js).
@@ -737,6 +737,8 @@ export const dispatchBridgeToolCall = async (session, tool, rawArgs, { signal: c
       threadId: session.threadId,
       providerId: session.providerId,
       modelId: session.modelId,
+      hopDepth: session.hopDepth,
+      remoteOriginChain: session.remoteOriginChain,
       // These providers can't be relied on to ask before a command
       // (Codex approves every orion tool): Full access only.
       requireFullAccess: true,
@@ -1321,6 +1323,8 @@ export const registerMcpBridgeForRun = async ({
   modelId,
   accessMode,
   browserMode = 'off',
+  hopDepth = 0,
+  remoteOriginChain = [],
   userServers = [],
   attachedServerIds = [],
 }) => {
@@ -1400,6 +1404,10 @@ export const registerMcpBridgeForRun = async ({
       attachedServerIds: Array.isArray(attachedServerIds) ? [...attachedServerIds] : [],
       // Fixed for the run, like the device tools (each call re-checks).
       machinesEnabled: machineToolsAvailable(),
+      hopDepth: Number.isFinite(Number(hopDepth)) && Number(hopDepth) > 0 ? Math.floor(Number(hopDepth)) : 0,
+      remoteOriginChain: Array.isArray(remoteOriginChain)
+        ? [...new Set(remoteOriginChain.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+        : [],
       // Aborted when the run ends: tool calls still in flight stop.
       abortController: new AbortController(),
       released: false,
@@ -1442,6 +1450,8 @@ export const registerMcpBridgeForRun = async ({
         modelId: nextModelId,
         accessMode: nextAccessMode,
         browserMode: nextBrowserMode,
+        hopDepth: nextHopDepth,
+        remoteOriginChain: nextRemoteOriginChain,
         getSender: nextGetSender,
       } = {}) => {
         if (!session.abortController.signal.aborted) {
@@ -1451,6 +1461,13 @@ export const registerMcpBridgeForRun = async ({
         if (nextModelId) session.modelId = nextModelId;
         if (nextAccessMode) session.accessMode = nextAccessMode;
         if (nextBrowserMode !== undefined) session.browserMode = nextBrowserMode;
+        session.hopDepth =
+          Number.isFinite(Number(nextHopDepth)) && Number(nextHopDepth) > 0
+            ? Math.floor(Number(nextHopDepth))
+            : 0;
+        session.remoteOriginChain = Array.isArray(nextRemoteOriginChain)
+          ? [...new Set(nextRemoteOriginChain.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+          : [];
         if (typeof nextGetSender === 'function') session.getSender = nextGetSender;
         session.turnGeneration = (session.turnGeneration ?? 0) + 1;
         session.abortController = new AbortController();

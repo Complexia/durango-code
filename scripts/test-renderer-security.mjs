@@ -19,6 +19,7 @@ import {
   rewriteIndexHtmlCsp,
 } from '../src/renderer-csp.js';
 import { createAttachmentProtocolHandler } from '../src/main/attachment-protocol.js';
+import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL, resolveDurangoWebUrl } from '../src/main/web-origin.js';
 import { rendererDevCspPlugin } from '../vite.renderer.config.mjs';
 import {
   MCP_APP_FRAME_PROTOCOL,
@@ -362,28 +363,40 @@ if (createdFrame.ok) {
 clearMcpAppFrames();
 clearMcpAppResourceHandles();
 
-// --- 5. orion-attachment:// realpath canonicalization & SVG hardening --------
+// --- 5. orion-attachment:// realpath canonicalization, root containment & SVG hardening --------
 {
   const tmpAttachRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-attach-sec-'));
   try {
     const attachDir = path.join(tmpAttachRoot, 'attachments');
+    const allowedProjectDir = path.join(tmpAttachRoot, 'project');
     const outsideDir = path.join(tmpAttachRoot, 'outside');
     await fs.mkdir(attachDir, { recursive: true });
+    await fs.mkdir(allowedProjectDir, { recursive: true });
     await fs.mkdir(outsideDir, { recursive: true });
 
     const savedTxt = path.join(attachDir, 'note.txt');
+    const projectTxt = path.join(allowedProjectDir, 'readme.txt');
+    const projectSvg = path.join(allowedProjectDir, 'vector.svg');
+    const projectPdf = path.join(allowedProjectDir, 'doc.pdf');
     const outsideSecret = path.join(outsideDir, 'secret.txt');
+    const outsidePng = path.join(outsideDir, 'private.png');
+    const outsideSvg = path.join(outsideDir, 'outside.svg');
     const escapeLink = path.join(attachDir, 'escaped.txt');
-    const svgFile = path.join(outsideDir, 'vector.svg');
-    const pdfFile = path.join(outsideDir, 'doc.pdf');
+    const escapeMediaLink = path.join(allowedProjectDir, 'escape.png');
+
     await fs.writeFile(savedTxt, 'hello attachment');
+    await fs.writeFile(projectTxt, 'project plain text');
+    await fs.writeFile(projectSvg, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    await fs.writeFile(projectPdf, '%PDF-1.7');
     await fs.writeFile(outsideSecret, 'top-secret');
+    await fs.writeFile(outsidePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await fs.writeFile(outsideSvg, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
     await fs.symlink(outsideSecret, escapeLink);
-    await fs.writeFile(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
-    await fs.writeFile(pdfFile, '%PDF-1.7');
+    await fs.symlink(outsidePng, escapeMediaLink);
 
     const handleAttachment = createAttachmentProtocolHandler({
       getAttachmentDirectoryPath: () => attachDir,
+      getAllowedLocalRoots: () => [allowedProjectDir],
     });
 
     // Symlink inside attachmentDir escaping to a non-media file is blocked (404).
@@ -391,6 +404,40 @@ clearMcpAppResourceHandles();
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(escapeLink)}`)
     );
     assert.equal(escapedResp.status, 404, 'symlink escaping attachmentDir must not be served');
+
+    // Arbitrary media files outside attachmentDir & allowed local roots are blocked (404).
+    const outsidePngResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(outsidePng)}`)
+    );
+    assert.equal(outsidePngResp.status, 404, 'media file outside allowed local roots must be blocked');
+
+    const outsideSvgResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(outsideSvg)}`, {
+        headers: { 'sec-fetch-dest': 'image' },
+      })
+    );
+    assert.equal(outsideSvgResp.status, 404, 'svg outside allowed local roots must be blocked');
+
+    // Symlink inside allowed project root pointing to outside media is blocked (404).
+    const escapeMediaResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(escapeMediaLink)}`)
+    );
+    assert.equal(escapeMediaResp.status, 404, 'symlink escaping allowed project root to outside media must be blocked');
+
+    // Non-media file inside allowed project root is still blocked (mediaPreviewExtensions enforced).
+    const projectTxtResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectTxt)}`)
+    );
+    assert.equal(projectTxtResp.status, 404, 'non-media file in project root must not be served');
+
+    // Omitting getAllowedLocalRoots fails closed for files outside attachmentDir.
+    const strictHandler = createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath: () => attachDir,
+    });
+    const noRootsResp = await strictHandler(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectPdf)}`)
+    );
+    assert.equal(noRootsResp.status, 404, 'without getAllowedLocalRoots, files outside attachmentDir must be blocked');
 
     // Legitimate saved attachment returns sandbox CSP + nosniff.
     const savedResp = await handleAttachment(
@@ -400,9 +447,9 @@ clearMcpAppResourceHandles();
     assert.equal(savedResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
     assert.equal(savedResp.headers.get('x-content-type-options'), 'nosniff');
 
-    // SVG image load is allowed with sandbox + frame-ancestors 'none' + X-Frame-Options: DENY + nosniff.
+    // SVG image load inside allowed root is allowed with sandbox + frame-ancestors 'none' + X-Frame-Options: DENY + nosniff.
     const svgImgResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(svgFile)}`, {
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectSvg)}`, {
         headers: { 'sec-fetch-dest': 'image' },
       })
     );
@@ -413,7 +460,7 @@ clearMcpAppResourceHandles();
 
     // Framing an SVG under orion-attachment:// is rejected with 403.
     const svgIframeResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(svgFile)}`, {
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectSvg)}`, {
         headers: { 'sec-fetch-dest': 'iframe' },
       })
     );
@@ -421,18 +468,158 @@ clearMcpAppResourceHandles();
     assert.equal(svgIframeResp.headers.get('x-frame-options'), 'DENY');
     assert.equal(svgIframeResp.headers.get('content-security-policy'), ATTACHMENT_SVG_RESPONSE_CSP);
 
-    // PDF iframe preview still loads with sandbox CSP + nosniff.
+    // PDF iframe preview inside allowed root still loads with sandbox CSP + nosniff.
     const pdfIframeResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(pdfFile)}`, {
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectPdf)}`, {
         headers: { 'sec-fetch-dest': 'iframe' },
       })
     );
     assert.equal(pdfIframeResp.status, 200);
     assert.equal(pdfIframeResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
     assert.equal(pdfIframeResp.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await pdfIframeResp.text(), '%PDF-1.7');
+
+    // Range streaming via opened FileHandle (206 partial + 416 out-of-range + 0-byte file).
+    const rangeOkResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(savedTxt)}`, {
+        headers: { range: 'bytes=0-4' },
+      })
+    );
+    assert.equal(rangeOkResp.status, 206);
+    assert.equal(await rangeOkResp.text(), 'hello');
+
+    const rangeBadResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(savedTxt)}`, {
+        headers: { range: 'bytes=999-1000' },
+      })
+    );
+    assert.equal(rangeBadResp.status, 416);
+
+    const emptyTxt = path.join(attachDir, 'empty.txt');
+    await fs.writeFile(emptyTxt, '');
+    const emptyResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(emptyTxt)}`)
+    );
+    assert.equal(emptyResp.status, 200);
+    assert.equal((await emptyResp.arrayBuffer()).byteLength, 0);
+
+    // Windows UNC and device paths are rejected BEFORE path.resolve / fs.realpath.
+    for (const unsafePath of [
+      '\\\\server\\share\\pic.png',
+      '//server/share/pic.png',
+      '\\\\?\\C:\\Windows\\win.ini',
+      '\\\\.\\pipe\\orion-mcp',
+      '//?/C:/Windows/win.ini',
+      '//./pipe/orion-mcp',
+    ]) {
+      const uncResp = await handleAttachment(
+        new Request(`orion-attachment://local/media?path=${encodeURIComponent(unsafePath)}`)
+      );
+      assert.equal(uncResp.status, 404, `unsafe Windows UNC/device path must be rejected: ${unsafePath}`);
+    }
+
+    // Remote cache dir containment on orion-attachment://remote.
+    const remoteCacheDir = path.join(attachDir, 'remote');
+    await fs.mkdir(remoteCacheDir, { recursive: true });
+    const cachedRemotePng = path.join(remoteCacheDir, 'cached.png');
+    const remoteEscapeLink = path.join(remoteCacheDir, 'escape.png');
+    await fs.writeFile(cachedRemotePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await fs.symlink(outsidePng, remoteEscapeLink);
+
+    let remoteResolvedPath = cachedRemotePng;
+    const remoteHandler = createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath: () => attachDir,
+      getRemoteAttachmentCacheDir: () => remoteCacheDir,
+      resolveRemoteMedia: async () => ({ ok: true, localPath: remoteResolvedPath }),
+    });
+
+    const remoteValidResp = await remoteHandler(
+      new Request('orion-attachment://remote/media?machineId=m1&href=shot.png')
+    );
+    assert.equal(remoteValidResp.status, 200, 'media strictly inside remote cache dir must be served');
+    assert.deepEqual(
+      Buffer.from(await remoteValidResp.arrayBuffer()),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    );
+
+    // Path outside remoteCacheDir (even if media extension) is blocked (404).
+    remoteResolvedPath = outsidePng;
+    const remoteOutsideResp = await remoteHandler(
+      new Request('orion-attachment://remote/media?machineId=m1&href=outside.png')
+    );
+    assert.equal(remoteOutsideResp.status, 404, 'remote media outside remoteCacheDir must be blocked');
+
+    // Symlink inside remoteCacheDir pointing outside remoteCacheDir is blocked (404).
+    remoteResolvedPath = remoteEscapeLink;
+    const remoteSymlinkResp = await remoteHandler(
+      new Request('orion-attachment://remote/media?machineId=m1&href=escape.png')
+    );
+    assert.equal(remoteSymlinkResp.status, 404, 'symlink escaping remoteCacheDir must be blocked');
+
+    // Windows UNC/device path returned by resolveRemoteMedia is blocked (404).
+    remoteResolvedPath = '\\\\server\\share\\evil.png';
+    const remoteUncResp = await remoteHandler(
+      new Request('orion-attachment://remote/media?machineId=m1&href=evil.png')
+    );
+    assert.equal(remoteUncResp.status, 404, 'UNC path returned by resolveRemoteMedia must be blocked');
+
+    // Omitting getRemoteAttachmentCacheDir fails closed (404) for orion-attachment://remote.
+    remoteResolvedPath = cachedRemotePng;
+    const remoteNoCacheDirHandler = createAttachmentProtocolHandler({
+      getAttachmentDirectoryPath: () => attachDir,
+      resolveRemoteMedia: async () => ({ ok: true, localPath: remoteResolvedPath }),
+    });
+    const remoteFailClosedResp = await remoteNoCacheDirHandler(
+      new Request('orion-attachment://remote/media?machineId=m1&href=shot.png')
+    );
+    assert.equal(
+      remoteFailClosedResp.status,
+      404,
+      'omitting getRemoteAttachmentCacheDir must fail closed for orion-attachment://remote'
+    );
+
+    // Verify O_NOFOLLOW, lstat dev/ino match, and handle.createReadStream (no path reopen).
+    const attachProtoSource = await fs.readFile(path.join(codeRoot, 'src/main/attachment-protocol.js'), 'utf8');
+    assert.match(attachProtoSource, /O_NOFOLLOW/);
+    assert.match(attachProtoSource, /stats\.dev !== lstats\.dev/);
+    assert.match(attachProtoSource, /fileHandle\.createReadStream\(\{\s*start,\s*end,\s*autoClose:\s*true\s*\}\)/);
+    assert.doesNotMatch(attachProtoSource, /\bcreateReadStream\s*\(\s*filePath\b/);
   } finally {
     await fs.rm(tmpAttachRoot, { recursive: true, force: true });
   }
+}
+
+// --- 6. Packaged web-origin env override guard & main.js security wiring -----
+{
+  assert.equal(
+    resolveDurangoWebUrl({
+      isPackaged: true,
+      env: { DURANGO_URL: 'https://evil.example', ORION_WEB_URL: 'https://evil2.example' },
+    }).toString(),
+    `${DEFAULT_PACKAGED_WEB_URL}/`,
+    'packaged builds must ignore DURANGO_URL and ORION_WEB_URL overrides'
+  );
+  assert.equal(
+    resolveDurangoWebUrl({
+      isPackaged: false,
+      env: { DURANGO_URL: 'http://127.0.0.1:3456/path?q=1#frag' },
+    }).toString(),
+    'http://127.0.0.1:3456/path',
+    'dev builds honor DURANGO_URL and strip query/hash'
+  );
+  assert.equal(
+    resolveDurangoWebUrl({ isPackaged: false, env: {} }).toString(),
+    `${DEFAULT_DEV_WEB_URL}/`,
+    'dev builds default to DEFAULT_DEV_WEB_URL'
+  );
+  assert.match(mainSource, /resolveDurangoWebUrl\(\{\s*isPackaged:\s*app\.isPackaged,\s*env:\s*process\.env\s*\}\)/);
+  assert.match(mainSource, /getAllowedLocalRoots:\s*getAllowedAttachmentLocalRoots/);
+  assert.match(mainSource, /getRemoteAttachmentCacheDir:\s*\(\)\s*=>\s*path\.join\(getAttachmentDirectoryPath\(\),\s*'remote'\)/);
+  assert.match(mainSource, /stopTurn:\s*\(input\)\s*=>\s*stopRemoteOwnedThreadTurn\(input\)/);
+  assert.match(mainSource, /error\.status\s*=\s*response\.status/);
+  assert.match(mainSource, /handleRemoteControlSystemSuspend\(\)/);
+  assert.match(mainSource, /handleRemoteControlSystemResume\(\)/);
+  assert.match(mainSource, /remotePairingProofRequest\('PUT',\s*\{\s*proof,\s*challenge,\s*machineId\s*\},\s*bearerToken/);
 }
 
 console.log(`Renderer security checks passed (${totalOpenExternalCalls} shell.openExternal sites audited).`);

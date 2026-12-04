@@ -33,7 +33,9 @@ if (
     role === 'established-disable-race' ||
     role === 'pairing-disable-race' ||
     role === 'pairing-retry-race' ||
-    role === 'firewall-and-identity'
+    role === 'firewall-and-identity' ||
+    role === 'pq-security-suite' ||
+    role === 'packaged-plaintext-migrate'
 ) {
   const { register } = await import('node:module');
   register('./remote-control-loader.mjs', import.meta.url);
@@ -87,6 +89,1729 @@ if (
       }
       return originalRename(...args);
     };
+  }
+
+  if (role === 'packaged-plaintext-migrate') {
+    const userData = process.env.ORION_TEST_USERDATA;
+    const stateFile = path.join(userData, 'orion-remote-control.json');
+    fs.mkdirSync(userData, { recursive: true });
+    const rawSecret = crypto.randomBytes(32).toString('base64');
+    fs.writeFileSync(
+      stateFile,
+      `${JSON.stringify({
+        version: 1,
+        machineId: 'packaged-migrate-host',
+        machineName: 'Packaged migrate host',
+        hostDevices: [
+          {
+            id: 'dev-plain',
+            name: 'Plain device',
+            userId,
+            secret: { encrypted: false, value: rawSecret },
+            pairedAt: '2026-08-01T00:00:00.000Z',
+            lastSeenAt: null,
+          },
+        ],
+        remoteMachines: [
+          {
+            id: 'mach-plain',
+            name: 'Plain machine',
+            host: '127.0.0.1',
+            port: 47615,
+            relay: false,
+            userId,
+            secret: { encrypted: false, value: rawSecret },
+            pairedAt: '2026-08-01T00:00:00.000Z',
+          },
+        ],
+      }, null, 2)}\n`
+    );
+    const { safeStorage } = await import('electron');
+    if (process.env.ORION_TEST_SAFE_STORAGE === '1') {
+      safeStorage.encryptString = (plain) => Buffer.from(`enc:${plain}`, 'utf8');
+      safeStorage.decryptString = (buf) => {
+        const s = buf.toString('utf8');
+        if (!s.startsWith('enc:')) throw new Error('corrupt ciphertext');
+        return s.slice(4);
+      };
+    }
+    await engine.initRemoteControl({
+      readSession: async () => ({ token: testSessionToken, user: { id: userId } }),
+      readStoreState: async () => ({}),
+      readThreadsFile: async () => ({ threads: [] }),
+      broadcast: () => 0,
+      dispatchRendererCommand: () => 0,
+      ...remoteAccountProofDeps,
+      getAppVersion: () => '0.0.0-test',
+    });
+    const state = engine.getRemoteControlState();
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    engine.shutdownRemoteControl();
+    send({ kind: 'packagedMigrateResult', state, persisted, rawSecret });
+    process.exit(0);
+  }
+
+  if (role === 'pq-security-suite') {
+    const net = await import('node:net');
+    const cryptoMod = await import('../src/main/remote-crypto.js');
+    const stateMod = await import('../src/main/remote/state.js');
+    const hostMod = await import('../src/main/remote/host-server.js');
+    const uploadsMod = await import('../src/main/remote/host-uploads.js');
+
+    const userData = process.env.ORION_TEST_USERDATA;
+    fs.mkdirSync(userData, { recursive: true });
+    const suitePort = Number(process.env.ORION_REMOTE_TEST_PORT);
+    const verifyTokensSeen = [];
+    const stopTurnCalls = [];
+    const dispatchedCommands = [];
+    const hopRestrictionCalls = [];
+    let flushRendererThreadsCount = 0;
+    let rendererOpen = true;
+    let rejectNextSteer = false;
+    let verifyPairingDelayMs = 0;
+    let verifyPairingCallCount = 0;
+    let diskFreeOverride = 2 * 1024 * 1024 * 1024;
+    let holdClaimedRun = false;
+    let resolveHeldRun = null;
+
+    const suiteThreads = [
+      {
+        id: 't-ro',
+        projectId: 'p1',
+        title: 'Read-only thread',
+        status: 'idle',
+        accessMode: 'read-only',
+        modelId: 'claude:sonnet',
+        createdAt: '2026-08-01T10:00:00.000Z',
+        messages: [],
+      },
+      {
+        id: 't-auto',
+        projectId: 'p1',
+        title: 'Auto thread',
+        status: 'idle',
+        accessMode: 'auto',
+        modelId: 'claude:sonnet',
+        createdAt: '2026-08-01T10:00:00.000Z',
+        messages: [],
+      },
+      {
+        id: 't-unknown',
+        projectId: 'p1',
+        title: 'Unknown mode thread',
+        status: 'idle',
+        accessMode: 'custom-sandbox-mode',
+        modelId: 'claude:sonnet',
+        createdAt: '2026-08-01T10:00:00.000Z',
+        messages: [],
+      },
+      {
+        id: 't-fa',
+        projectId: 'p1',
+        title: 'Full-access thread',
+        status: 'running',
+        accessMode: 'full-access',
+        modelId: 'claude:sonnet',
+        createdAt: '2026-08-01T10:00:00.000Z',
+        messages: [],
+      },
+    ];
+
+    await engine.initRemoteControl({
+      readSession: async () => ({ token: testSessionToken, user: { id: userId } }),
+      readStoreState: async () => ({ projects: [{ id: 'p1', name: 'orion', path: '/tmp/orion' }] }),
+      readThreadsFile: async () => ({ threads: suiteThreads }),
+      readThreadsIndex: async () => ({
+        entries: suiteThreads.map((t) => ({ id: t.id, hash: `h-${t.id}`, shell: t, summary: null })),
+      }),
+      readThreadById: async (id) => suiteThreads.find((t) => t.id === id) ?? null,
+      broadcast: () => (rendererOpen ? 1 : 0),
+      flushRendererThreads: () => {
+        flushRendererThreadsCount += 1;
+      },
+      applyRemoteHopRestriction: (threadId, info) => {
+        hopRestrictionCalls.push({ threadId, ...info });
+      },
+      stopTurn: (info) => {
+        stopTurnCalls.push(info);
+      },
+      dispatchRendererCommand: (payload) => {
+        if (!rendererOpen) return 0;
+        dispatchedCommands.push(payload.command);
+        const { commandId, command } = payload;
+        if (command.kind === 'runTurn' && holdClaimedRun) {
+          engine.claimRemoteCommand({ commandId, threadId: command.threadId ?? 't-active-revoked' });
+          resolveHeldRun = (ok) => engine.resolveRemoteCommand({ commandId, ok, threadId: command.threadId ?? 't-active-revoked' });
+          return 1;
+        }
+        if (command.kind === 'runTurn') {
+          engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId ?? 't-new' });
+        } else if (command.kind === 'steerTurn') {
+          if (rejectNextSteer) {
+            rejectNextSteer = false;
+            engine.resolveRemoteCommand({ commandId, ok: false, error: 'Cannot steer right now.' });
+            return 1;
+          }
+          const claim = engine.claimRemoteCommand({ commandId, threadId: command.threadId });
+          if (claim.ok) engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId });
+        } else if (command.kind === 'stopTurn' || command.kind === 'retryTurn' || command.kind === 'userAction') {
+          const claim = engine.claimRemoteCommand({ commandId, threadId: command.threadId });
+          if (claim.ok) engine.resolveRemoteCommand({ commandId, ok: true, threadId: command.threadId });
+        }
+        return 1;
+      },
+      createRemotePairingProof: remoteAccountProofDeps.createRemotePairingProof,
+      verifyRemotePairingProof: async (args) => {
+        verifyPairingCallCount += 1;
+        verifyTokensSeen.push(args.token ?? null);
+        if (verifyPairingDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, verifyPairingDelayMs));
+        }
+        return remoteAccountProofDeps.verifyRemotePairingProof(args);
+      },
+      getAttachmentDirectoryPath: () => path.join(userData, 'attachments'),
+      getRemoteAttachmentCacheDir: () => path.join(userData, 'remote-cache'),
+      freeDiskBytes: async () => diskFreeOverride,
+      getAppVersion: () => '0.0.0-test',
+    });
+
+    await engine.configureRemoteControl({ enabled: true, allowIncoming: true, port: suitePort });
+
+    // A. MITM server-first confirm oracle check: fake MITM host sends wrong serverConfirm;
+    // controller must abort WITHOUT sending any client confirm MAC!
+    {
+      let mitmSawClientConfirm = false;
+      const mitmServer = net.createServer((socket) => {
+        const ch = new cryptoMod.SecureChannel(socket, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        ch.onMessage((msg) => {
+          if (msg.t === 'hello') {
+            const enc = cryptoMod.mlKemEncapsulate(Buffer.from(msg.pqPub, 'base64'));
+            ch.send({
+              t: 'helloAck',
+              v: 2,
+              pub: eph.publicDer.toString('base64'),
+              pqCt: enc.cipherText.toString('base64'),
+              nonce: crypto.randomBytes(16).toString('base64'),
+            });
+            // MITM guesses wrong code -> sends bogus serverConfirm.
+            ch.send({ t: 'confirm', mac: crypto.randomBytes(32).toString('base64') });
+            return;
+          }
+          if (msg.t === 'confirm') mitmSawClientConfirm = true;
+        });
+      });
+      await new Promise((resolve) => mitmServer.listen(0, '127.0.0.1', resolve));
+      const mitmRes = await engine.pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: mitmServer.address().port,
+        code: 'ABCD-EFGH-JKMN',
+      });
+      await new Promise((resolve) => mitmServer.close(resolve));
+      assert.equal(mitmRes.ok, false);
+      assert.equal(mitmSawClientConfirm, false, 'controller must send ZERO confirm MACs to MITM without the code');
+    }
+
+    // B. Mutual account proof check: fake v2 host that omits hostAccountProof is rejected by controller.
+    {
+      const code = 'PQMN-RSTV-WXYZ';
+      const psk = cryptoMod.pairingCodeToPskV2(code);
+      const fakeHost = net.createServer((socket) => {
+        const ch = new cryptoMod.SecureChannel(socket, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        let keys = null;
+        let transcript = null;
+        let stage = 'hello';
+        ch.onMessage((msg, raw) => {
+          if (stage === 'hello') {
+            const enc = cryptoMod.mlKemEncapsulate(Buffer.from(msg.pqPub, 'base64'));
+            const ackRaw = ch.send({
+              t: 'helloAck',
+              v: 2,
+              pub: eph.publicDer.toString('base64'),
+              pqCt: enc.cipherText.toString('base64'),
+              nonce: crypto.randomBytes(16).toString('base64'),
+            });
+            transcript = cryptoMod.handshakeTranscriptV2(raw, ackRaw);
+            keys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              mlKemSharedSecret: enc.sharedSecret,
+              psk,
+              transcript,
+              isClient: false,
+            });
+            ch.send({ t: 'confirm', mac: cryptoMod.confirmationMac(keys.macKey, 'server', transcript).toString('base64') });
+            stage = 'confirm';
+            return;
+          }
+          if (stage === 'confirm') {
+            ch.enableEncryption({ ...keys, version: 2, isClient: false });
+            ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            ch.send({
+              t: 'pairChallenge',
+              host: { id: 'fake-no-proof-host', name: 'No Proof Host' },
+              challenge: crypto.randomBytes(32).toString('base64url'),
+            });
+            stage = 'pair';
+            return;
+          }
+          if (stage === 'pair' && msg.t === 'pair') {
+            assert.ok(typeof msg.controllerChallenge === 'string' && msg.controllerChallenge.length >= 32);
+            // Omit hostAccountProof on v2!
+            ch.send({
+              t: 'res',
+              reqId: msg.reqId,
+              ok: true,
+              host: { id: 'fake-no-proof-host', name: 'No Proof Host' },
+              userId,
+              secret: crypto.randomBytes(32).toString('base64'),
+            });
+            ch.close();
+          }
+        });
+      });
+      await new Promise((resolve) => fakeHost.listen(0, '127.0.0.1', resolve));
+      const noProofRes = await engine.pairWithRemoteHost({
+        host: '127.0.0.1',
+        port: fakeHost.address().port,
+        code,
+      });
+      await new Promise((resolve) => fakeHost.close(resolve));
+      assert.equal(noProofRes.ok, false, 'v2 controller must reject host omitting hostAccountProof');
+      assert.match(noProofRes.error, /account proof/i);
+    }
+
+    // C. Legacy v1 peer interop (unpinned controller connects to a v1-only host)
+    //    AND anti-downgrade pinning (pinned v2 machine refuses v1-only host).
+    {
+      const v1Secret = crypto.randomBytes(32);
+      const startV1Server = async (hostId) => {
+        const srv = net.createServer((socket) => {
+          const ch = new cryptoMod.SecureChannel(socket, { maxFrame: 4096 });
+          const eph = cryptoMod.createEphemeralKeyPair();
+          let stage = 'hello';
+          let transcript = null;
+          let keys = null;
+          ch.onMessage((msg, raw) => {
+            if (stage === 'hello') {
+              if (msg.v !== 1) {
+                ch.destroy();
+                return;
+              }
+              const ackRaw = ch.send({
+                t: 'helloAck',
+                v: 1,
+                pub: eph.publicDer.toString('base64'),
+                nonce: crypto.randomBytes(16).toString('base64'),
+              });
+              transcript = cryptoMod.handshakeTranscript(raw, ackRaw);
+              keys = cryptoMod.deriveHandshakeKeys({
+                privateKey: eph.privateKey,
+                peerPublicDer: Buffer.from(msg.pub, 'base64'),
+                psk: v1Secret,
+                transcript,
+                isClient: false,
+              });
+              stage = 'confirm';
+              return;
+            }
+            if (stage === 'confirm') {
+              ch.send({ t: 'confirm', mac: cryptoMod.confirmationMac(keys.macKey, 'server', transcript).toString('base64') });
+              ch.enableEncryption({ ...keys, version: 1, isClient: false });
+              ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+              ch.send({ t: 'welcome', machine: { id: hostId, name: 'Legacy V1 Host' }, userId, features: [] });
+              stage = 'ready';
+              return;
+            }
+            if (stage === 'ready' && msg.t === 'ping') {
+              ch.send({ t: 'res', reqId: msg.reqId, ok: true });
+            }
+          });
+        });
+        await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+        return srv;
+      };
+
+      const v1Srv = await startV1Server('legacy-v1-host');
+      const v1Port = v1Srv.address().port;
+      stateMod.remoteState.remoteMachines.push({
+        id: 'legacy-v1-host',
+        name: 'Legacy V1 Host',
+        host: '127.0.0.1',
+        port: v1Port,
+        relay: false,
+        lan: null,
+        userId,
+        secret: v1Secret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        minProtocolVersion: 1,
+      });
+      const v1Connect = await engine.connectRemoteMachine({ machineId: 'legacy-v1-host' });
+      assert.equal(v1Connect.ok, true, `unpinned v1 fallback failed: ${v1Connect.error}`);
+      const v1Entry = engine.getRemoteControlState().machines.find((m) => m.id === 'legacy-v1-host');
+      assert.equal(v1Entry.protocolVersion, 1);
+      assert.equal(v1Entry.pqSuite, null);
+      engine.disconnectRemoteMachine({ machineId: 'legacy-v1-host' });
+
+      // Now pin minProtocolVersion = 2 on the same machine: controller MUST refuse v1 fallback!
+      const pinnedMachine = stateMod.remoteState.remoteMachines.find((m) => m.id === 'legacy-v1-host');
+      pinnedMachine.minProtocolVersion = 2;
+      const pinnedConnect = await engine.connectRemoteMachine({ machineId: 'legacy-v1-host' });
+      assert.equal(pinnedConnect.ok, false, 'pinned v2 controller must refuse v1 fallback');
+      await new Promise((resolve) => v1Srv.close(resolve));
+    }
+
+    // D. Host-side anti-downgrade pinning, runTurn read-only escalation refusal,
+    //    steerTurn callerAccessMode enforcement, hopDepth/remoteOriginChain propagation,
+    //    and freeDiskBytes === null fail-closed.
+    {
+      const devSecret = crypto.randomBytes(32);
+      stateMod.remoteState.hostDevices.push({
+        id: 'pinned-v2-dev',
+        name: 'Pinned V2 Dev',
+        userId,
+        secret: devSecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: null,
+        minProtocolVersion: 2,
+      });
+
+      // Attempt v1 downgrade against host for pinned-v2-dev -> host must NOT
+      // leak pinned status via an early hello-stage close (L1), and MUST fail
+      // identically at confirm even when client proves with the real device secret!
+      const downSock = net.connect(suitePort, '127.0.0.1');
+      await new Promise((resolve) => downSock.on('connect', resolve));
+      const downCh = new cryptoMod.SecureChannel(downSock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+      const downEph = cryptoMod.createEphemeralKeyPair();
+      let downHelloRaw = null;
+      let sawHelloAck = false;
+      const downOutcome = await new Promise((resolve) => {
+        downCh.onMessage((m, raw) => {
+          if (m.t === 'helloAck') {
+            sawHelloAck = true;
+            const tr = cryptoMod.handshakeTranscript(downHelloRaw, raw);
+            const keys = cryptoMod.deriveHandshakeKeys({
+              privateKey: downEph.privateKey,
+              peerPublicDer: Buffer.from(m.pub, 'base64'),
+              psk: devSecret,
+              transcript: tr,
+              isClient: true,
+            });
+            downCh.send({
+              t: 'confirm',
+              mac: cryptoMod.confirmationMac(keys.macKey, 'client', tr).toString('base64'),
+            });
+            return;
+          }
+          if (m.t === 'confirm') resolve('confirmed');
+        });
+        downCh.onClose(() => resolve('closed'));
+        downHelloRaw = downCh.send({
+          t: 'hello',
+          v: 1,
+          mode: 'session',
+          deviceId: 'pinned-v2-dev',
+          pub: downEph.publicDer.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        setTimeout(() => resolve('timeout'), 2000);
+      });
+      assert.equal(sawHelloAck, true, 'v1 downgrade for pinned device should reply with helloAck to avoid deviceId enumeration');
+      assert.equal(downOutcome, 'closed', 'host must reject v1 downgrade at confirm even with valid secret');
+
+      // Connect properly on v2 as pinned-v2-dev.
+      const openV2Session = async (deviceId, secretBuf, { relay = false } = {}) => {
+        let clientCh;
+        if (relay) {
+          // In-memory duplex transport with ip: RELAY_SOURCE!
+          let hostOnData = null;
+          let hostOnClose = null;
+          let clientOnData = null;
+          let clientOnClose = null;
+          const hostTransport = {
+            kind: 'relay',
+            socket: null,
+            pendingWriteBytes: 0,
+            onData: (h) => {
+              hostOnData = h;
+            },
+            onClose: (h) => {
+              hostOnClose = h;
+            },
+            write: (buf) => {
+              queueMicrotask(() => clientOnData?.(Buffer.from(buf)));
+              return true;
+            },
+            close: () => queueMicrotask(() => { hostOnClose?.(); clientOnClose?.(); }),
+            destroy: (e) => queueMicrotask(() => { hostOnClose?.(e); clientOnClose?.(e); }),
+          };
+          const clientTransport = {
+            kind: 'relay',
+            socket: null,
+            pendingWriteBytes: 0,
+            onOpen: (h) => queueMicrotask(h),
+            onData: (h) => {
+              clientOnData = h;
+            },
+            onClose: (h) => {
+              clientOnClose = h;
+            },
+            write: (buf) => {
+              queueMicrotask(() => hostOnData?.(Buffer.from(buf)));
+              return true;
+            },
+            close: () => queueMicrotask(() => { clientOnClose?.(); hostOnClose?.(); }),
+            destroy: (e) => queueMicrotask(() => { clientOnClose?.(e); hostOnClose?.(e); }),
+          };
+          hostMod.handleInboundConnection(hostTransport, { ip: stateMod.RELAY_SOURCE });
+          clientCh = new cryptoMod.SecureChannel(clientTransport, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        } else {
+          const sock = net.connect(suitePort, '127.0.0.1');
+          await new Promise((resolve) => sock.on('connect', resolve));
+          clientCh = new cryptoMod.SecureChannel(sock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        }
+        const inbox = [];
+        const waiters = [];
+        const eph = cryptoMod.createEphemeralKeyPair();
+        const pq = cryptoMod.createEphemeralPqKeyPair();
+        let helloRaw = null;
+        let keys = null;
+        let transcript = null;
+        let stage = 'helloAck';
+        const pushMsg = (entry) => {
+          const w = waiters.shift();
+          if (w) w(entry);
+          else inbox.push(entry);
+        };
+        const nextMsg = () =>
+          inbox.length > 0 ? Promise.resolve(inbox.shift()) : new Promise((resolve) => waiters.push(resolve));
+        clientCh.onMessage((message, raw) => {
+          if (stage === 'helloAck') {
+            assert.equal(message.t, 'helloAck');
+            const ss = cryptoMod.mlKemDecapsulate(Buffer.from(message.pqCt, 'base64'), pq.secretKey);
+            transcript = cryptoMod.handshakeTranscriptV2(helloRaw, raw);
+            keys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(message.pub, 'base64'),
+              mlKemSharedSecret: ss,
+              psk: secretBuf,
+              transcript,
+              isClient: true,
+            });
+            clientCh.send({
+              t: 'confirm',
+              mac: cryptoMod.confirmationMac(keys.macKey, 'client', transcript).toString('base64'),
+            });
+            stage = 'confirm';
+            return;
+          }
+          if (stage === 'confirm') {
+            assert.equal(message.t, 'confirm');
+            clientCh.enableEncryption({ ...keys, version: 2, isClient: true });
+            clientCh.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            stage = 'ready';
+            return;
+          }
+          pushMsg({ message, raw });
+        });
+        helloRaw = clientCh.send({
+          t: 'hello',
+          v: 2,
+          mode: 'session',
+          deviceId,
+          pub: eph.publicDer.toString('base64'),
+          pqPub: pq.publicKey.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        const welcome = (await nextMsg()).message;
+        assert.equal(welcome.t, 'welcome');
+        const rpc = async (msg) => {
+          const reqId = crypto.randomUUID();
+          clientCh.send({ ...msg, reqId });
+          for (;;) {
+            const { message } = await nextMsg();
+            if (message.t === 'res' && message.reqId === reqId) return message;
+          }
+        };
+        return { channel: clientCh, rpc };
+      };
+
+      const { channel: ch, rpc } = await openV2Session('pinned-v2-dev', devSecret);
+
+      // 1. runTurn read-only escalation refusal
+      const escalated = await rpc({
+        t: 'runTurn',
+        threadId: 't-ro',
+        prompt: 'escalate me',
+        accessMode: 'full-access',
+      });
+      assert.equal(escalated.ok, false, 'runTurn must refuse escalating read-only thread to full-access');
+      assert.match(escalated.error, /escalate/i);
+
+      const sameMode = await rpc({
+        t: 'runTurn',
+        threadId: 't-ro',
+        prompt: 'stay read-only',
+        accessMode: 'read-only',
+        hopDepth: 2,
+        remoteOriginChain: ['machine-a', 'machine-b'],
+      });
+      assert.equal(sameMode.ok, true);
+      const lastRunCmd = dispatchedCommands.at(-1);
+      assert.equal(lastRunCmd.hopDepth, 2);
+      assert.deepEqual(lastRunCmd.remoteOriginChain, ['machine-a', 'machine-b', 'pinned-v2-dev']);
+
+      // H3: fromAgent: true with omitted/0 hopDepth enforces hopDepth >= 1 & appends authenticated deviceId!
+      const agentRun = await rpc({
+        t: 'runTurn',
+        threadId: 't-ro',
+        prompt: 'agent delegated without hopDepth',
+        fromAgent: true,
+        hopDepth: 0,
+      });
+      assert.equal(agentRun.ok, true);
+      const lastAgentRunCmd = dispatchedCommands.at(-1);
+      assert.equal(lastAgentRunCmd.hopDepth, 1);
+      assert.deepEqual(lastAgentRunCmd.remoteOriginChain, ['pinned-v2-dev']);
+
+      // H4: legacy 'auto' thread normalizes to 'workspace-write' (refuses 'full-access', allows 'workspace-write'),
+      // and unknown non-empty thread accessMode fails closed to 'read-only' on runTurn!
+      const autoEscalate = await rpc({
+        t: 'runTurn',
+        threadId: 't-auto',
+        prompt: 'escalate auto to full',
+        accessMode: 'full-access',
+      });
+      assert.equal(autoEscalate.ok, false, 'runTurn must refuse escalating legacy auto thread to full-access');
+      const autoSame = await rpc({
+        t: 'runTurn',
+        threadId: 't-auto',
+        prompt: 'keep workspace-write on auto',
+        accessMode: 'workspace-write',
+      });
+      assert.equal(autoSame.ok, true);
+      const unknownEscalate = await rpc({
+        t: 'runTurn',
+        threadId: 't-unknown',
+        prompt: 'escalate unknown mode',
+        accessMode: 'workspace-write',
+      });
+      assert.equal(unknownEscalate.ok, false, 'unknown non-empty thread accessMode must fail closed to read-only');
+
+      // 2. steerTurn callerAccessMode enforcement & H3/H4 claim-gated hop restriction
+      const badSteer = await rpc({
+        t: 'steerTurn',
+        threadId: 't-fa',
+        prompt: 'steer higher privilege thread',
+        callerAccessMode: 'read-only',
+      });
+      assert.equal(badSteer.ok, false, 'steerTurn must refuse steering thread with higher accessMode than caller');
+      assert.match(badSteer.error, /higher access/i);
+
+      // H4: steering unknown-mode thread with non-full-access caller must fail closed!
+      const unknownSteer = await rpc({
+        t: 'steerTurn',
+        threadId: 't-unknown',
+        prompt: 'steer unknown mode thread',
+        callerAccessMode: 'workspace-write',
+      });
+      assert.equal(unknownSteer.ok, false, 'steerTurn on unknown-mode thread must fail closed for non-full-access caller');
+
+      // H3: failed/rejected steerTurn MUST NOT call applyRemoteHopRestriction!
+      hopRestrictionCalls.length = 0;
+      rejectNextSteer = true;
+      const rejectedSteer = await rpc({
+        t: 'steerTurn',
+        threadId: 't-ro',
+        prompt: 'will fail claim',
+        fromAgent: true,
+        hopDepth: 2,
+        remoteOriginChain: ['machine-x'],
+      });
+      assert.equal(rejectedSteer.ok, false);
+      assert.equal(hopRestrictionCalls.length, 0, 'failed steerTurn must not mutate applyRemoteHopRestriction');
+
+      const goodSteer = await rpc({
+        t: 'steerTurn',
+        threadId: 't-ro',
+        prompt: 'steer read-only thread',
+        callerAccessMode: 'workspace-write',
+        hopDepth: 1,
+        remoteOriginChain: ['machine-a'],
+      });
+      assert.equal(goodSteer.ok, true);
+      const lastSteerCmd = dispatchedCommands.at(-1);
+      assert.equal(lastSteerCmd.hopDepth, 1);
+      assert.deepEqual(lastSteerCmd.remoteOriginChain, ['machine-a', 'pinned-v2-dev']);
+      assert.equal(hopRestrictionCalls.length, 1, 'claimed steerTurn must invoke applyRemoteHopRestriction');
+      assert.equal(hopRestrictionCalls[0].threadId, 't-ro');
+      assert.deepEqual(hopRestrictionCalls[0].remoteOriginChain, ['machine-a', 'pinned-v2-dev']);
+
+      // H3: steerTurn with fromAgent: true (omitting hopDepth) enforces hopDepth = 1 & appends deviceId!
+      const agentSteer = await rpc({
+        t: 'steerTurn',
+        threadId: 't-ro',
+        prompt: 'agent steer',
+        fromAgent: true,
+      });
+      assert.equal(agentSteer.ok, true);
+      const lastAgentSteerCmd = dispatchedCommands.at(-1);
+      assert.equal(lastAgentSteerCmd.hopDepth, 1);
+      assert.deepEqual(lastAgentSteerCmd.remoteOriginChain, ['pinned-v2-dev']);
+
+      // 3. freeDiskBytes === null must fail closed on uploadOpen
+      diskFreeOverride = null;
+      const openFail = await rpc({
+        t: 'uploadOpen',
+        name: 'test.bin',
+        mimeType: 'application/octet-stream',
+        size: 1024,
+      });
+      assert.equal(openFail.ok, false, 'uploadOpen must fail closed when freeDiskBytes returns null');
+      assert.match(openFail.error, /disk space/i);
+      diskFreeOverride = 2 * 1024 * 1024 * 1024;
+
+      // 4. Device revocation stops active turns & discards claimed uploads immediately!
+      const opened = await rpc({
+        t: 'uploadOpen',
+        name: 'revoked-upload.txt',
+        mimeType: 'text/plain',
+        size: 5,
+      });
+      assert.equal(opened.ok, true);
+      const chunked = await rpc({
+        t: 'uploadChunk',
+        uploadId: opened.uploadId,
+        offset: 0,
+        data: Buffer.from('hello').toString('base64'),
+      });
+      assert.equal(chunked.ok, true);
+      assert.equal(chunked.done, true);
+      const uploadedFilePath = chunked.path;
+      assert.equal(fs.existsSync(uploadedFilePath), true);
+
+      holdClaimedRun = true;
+      dispatchedCommands.length = 0;
+      stopTurnCalls.length = 0;
+      const runReqId = crypto.randomUUID();
+      ch.send({
+        t: 'runTurn',
+        reqId: runReqId,
+        projectId: 'p1',
+        prompt: 'active turn to revoke',
+        attachments: [{ uploadId: opened.uploadId, name: 'revoked-upload.txt' }],
+      });
+      // Wait for command to be claimed.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(typeof resolveHeldRun, 'function');
+
+      const revRes = await engine.revokeRemoteDevice({ deviceId: 'pinned-v2-dev' });
+      assert.equal(revRes.ok, true);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.ok(
+        stopTurnCalls.some((c) => c.threadId === 't-active-revoked' && c.deviceId === 'pinned-v2-dev'),
+        'revoking device must call deps.stopTurn for active threads initiated by that device'
+      );
+      assert.ok(
+        dispatchedCommands.some((c) => c.kind === 'stopTurn' && c.threadId === 't-active-revoked'),
+        'revoking device must dispatch renderer stopTurn for active threads'
+      );
+      // Claimed upload must be discarded immediately on failed settle after revocation!
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(uploadedFilePath), false, 'claimed upload must be deleted immediately on revocation');
+      ch.destroy();
+
+      // 5. Relay per-deviceId rate-limit isolation & >6 authenticated relay sessions!
+      const goodRelaySecret = crypto.randomBytes(32);
+      stateMod.remoteState.hostDevices.push({
+        id: 'good-relay-device',
+        name: 'Good Relay',
+        userId,
+        secret: goodRelaySecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: null,
+        minProtocolVersion: 2,
+      });
+      // Cause 12 failed handshakes for bad-relay-device over RELAY_SOURCE.
+      for (let i = 0; i < 12; i += 1) {
+        let hostOnData = null;
+        const tHost = {
+          kind: 'relay',
+          socket: null,
+          onData: (h) => { hostOnData = h; },
+          onClose: () => {},
+          write: () => true,
+          close: () => {},
+          destroy: () => {},
+        };
+        hostMod.handleInboundConnection(tHost, { ip: stateMod.RELAY_SOURCE });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        const pq = cryptoMod.createEphemeralPqKeyPair();
+        const helloPayload = Buffer.from(
+          JSON.stringify({
+            t: 'hello',
+            v: 2,
+            mode: 'session',
+            deviceId: 'bad-relay-device',
+            pub: eph.publicDer.toString('base64'),
+            pqPub: pq.publicKey.toString('base64'),
+            nonce: crypto.randomBytes(16).toString('base64'),
+          }),
+          'utf8'
+        );
+        const h1 = Buffer.alloc(4);
+        h1.writeUInt32BE(helloPayload.length);
+        hostOnData(Buffer.concat([h1, helloPayload]));
+        const confirmPayload = Buffer.from(JSON.stringify({ t: 'confirm', mac: crypto.randomBytes(32).toString('base64') }), 'utf8');
+        const h2 = Buffer.alloc(4);
+        h2.writeUInt32BE(confirmPayload.length);
+        hostOnData(Buffer.concat([h2, confirmPayload]));
+      }
+      // good-relay-device MUST still be able to open 7 concurrent relay sessions (not blocked by bad-relay-device or pre-auth cap of 6)!
+      const goodSessions = [];
+      for (let i = 0; i < 6; i += 1) {
+        goodSessions.push(await openV2Session('good-relay-device', goodRelaySecret, { relay: true }));
+      }
+      // Also a 2nd legitimate relay device can connect while 6 sessions of good-relay-device are active!
+      const secondRelaySecret = crypto.randomBytes(32);
+      stateMod.remoteState.hostDevices.push({
+        id: 'good-relay-device-2',
+        name: 'Good Relay 2',
+        userId,
+        secret: secondRelaySecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: null,
+        minProtocolVersion: 2,
+      });
+      const seventh = await openV2Session('good-relay-device-2', secondRelaySecret, { relay: true });
+      assert.equal((await seventh.rpc({ t: 'ping' })).ok, true);
+      for (const s of [...goodSessions, seventh]) s.channel.destroy();
+    }
+
+    // E. threadResponseFitsFrame & fitSnapshot bounds checks.
+    {
+      const maxFrame = cryptoMod.MAX_FRAME_BYTES;
+      const hugeThread = { id: 't-big', body: 'x'.repeat(maxFrame - 200) };
+      const bigDirectPayload = {
+        ok: true,
+        thread: hugeThread,
+        pendingUserActions: [{ id: 'a1', action: 'y'.repeat(500) }],
+        sidebarState: { settledAt: null, snoozedAt: null, pinnedAt: null },
+        storedVersion: 'v1',
+      };
+      assert.equal(
+        hostMod.threadResponseFitsFrame('req-1', bigDirectPayload),
+        false,
+        'threadResponseFitsFrame must account for full directPayload envelope + GCM overhead'
+      );
+      const smallDirectPayload = {
+        ok: true,
+        thread: { id: 't-small', body: 'ok' },
+        pendingUserActions: [],
+        sidebarState: { settledAt: null, snoozedAt: null, pinnedAt: null },
+      };
+      assert.equal(hostMod.threadResponseFitsFrame('req-1', smallDirectPayload), true);
+
+      // Massive snapshot must fit strictly under MAX_FRAME_BYTES - ENCRYPTED_FRAME_OVERHEAD_BYTES.
+      const hugeSnapshot = {
+        machine: { id: 'm1', name: 'Host' },
+        capturedAt: new Date().toISOString(),
+        projects: [{ id: 'p1', name: 'proj', path: '/tmp/proj', repoId: null }],
+        threads: Array.from({ length: 1200 }, (_, i) => ({
+          id: `t-${i}`,
+          projectId: 'p1',
+          parentThreadId: null,
+          subagent: false,
+          title: `Thread ${i} ${'T'.repeat(500)}`,
+          status: 'idle',
+          modelId: 'claude:sonnet',
+          createdAt: '2026-08-01T00:00:00.000Z',
+          updatedAt: `2026-08-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+          messageCount: i,
+          summary: { text: 'S'.repeat(8000) },
+          settings: { accessMode: 'full-access' },
+        })),
+      };
+      const fitted = hostMod.fitSnapshot(hugeSnapshot, { reqId: 'snap-1', maxBytes: 128 * 1024 });
+      const fittedBytes = Buffer.byteLength(
+        JSON.stringify({ t: 'res', reqId: 'snap-1', ok: true, snapshot: fitted }),
+        'utf8'
+      );
+      assert.ok(fittedBytes <= 128 * 1024, `fitSnapshot must fit within limit, got ${fittedBytes}`);
+      assert.ok(fitted.threads.length > 0 && fitted.threads.length < hugeSnapshot.threads.length);
+    }
+
+    // F. handleRemoteControlSystemResume: calls reconnectNow, clears failure caches, probes & closes dead sessions.
+    {
+      let reconnectNowCalled = 0;
+      stateMod.remoteState.relayListener = {
+        reconnectNow: () => {
+          reconnectNowCalled += 1;
+        },
+        stop: () => {},
+      };
+      stateMod.remoteState.lanFailures.set('m1', Date.now());
+      stateMod.remoteState.directFailures.set('m1', Date.now());
+      let deadDestroyed = false;
+      const deadSession = {
+        key: 'dead-machine',
+        transfer: false,
+        machineId: 'dead-machine',
+        route: 'direct',
+        ready: true,
+        pending: new Map(),
+        channel: {
+          closed: false,
+          send: () => {}, // blackholed: never answers ping!
+          destroy: () => {
+            deadDestroyed = true;
+          },
+        },
+        abortController: new AbortController(),
+      };
+      stateMod.remoteState.clientSessions.set('dead-machine', deadSession);
+      stateMod.remoteState.deps.resumePingTimeoutMs = 40;
+      engine.handleRemoteControlSystemSuspend();
+      engine.handleRemoteControlSystemResume();
+      assert.equal(reconnectNowCalled, 1, 'resume must call relayListener.reconnectNow()');
+      assert.equal(stateMod.remoteState.lanFailures.size, 0, 'resume must clear lanFailures');
+      assert.equal(stateMod.remoteState.directFailures.size, 0, 'resume must clear directFailures');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(deadDestroyed, true, 'resume must close sessions whose ping times out');
+      assert.equal(stateMod.remoteState.clientSessions.has('dead-machine'), false);
+      stateMod.remoteState.relayListener = null;
+    }
+
+    // Verify removeUnusedUploadFilesSync closes open file handles before rmSync.
+    {
+      const tmpUploadFile = path.join(userData, 'open-handle-orphan.bin');
+      const fsPromises = await import('node:fs/promises');
+      const handle = await fsPromises.open(tmpUploadFile, 'w');
+      stateMod.remoteState.deviceUploads.set(
+        'dev-cleanup',
+        new Map([['u1', { id: 'u1', deviceId: 'dev-cleanup', used: false, claimed: false, handle, path: tmpUploadFile }]])
+      );
+      uploadsMod.removeUnusedUploadFilesSync();
+      assert.equal(fs.existsSync(tmpUploadFile), false, 'removeUnusedUploadFilesSync must close handle and remove file');
+    }
+
+    // G. C1: On-path MitM cannot relay v2 accountProof OR hostAccountProof between two handshakes with different transcripts!
+    {
+      const pairing = engine.startRemotePairing();
+      assert.equal(pairing.ok, true);
+      const psk = cryptoMod.pairingCodeToPskV2(pairing.code);
+      // Active MitM terminates a v2 channel with the controller (transcript T_cm)
+      // and a separate v2 channel with the real host (transcript T_mh != T_cm),
+      // then relays pairChallenge and pair/accountProof across the two channels.
+      const mitmProxy = net.createServer((clientSock) => {
+        const hostSock = net.connect(suitePort, '127.0.0.1');
+        const cCh = new cryptoMod.SecureChannel(clientSock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const hCh = new cryptoMod.SecureChannel(hostSock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const cEph = cryptoMod.createEphemeralKeyPair();
+        const hEph = cryptoMod.createEphemeralKeyPair();
+        const hPq = cryptoMod.createEphemeralPqKeyPair();
+        let cKeys = null;
+        let cTranscript = null;
+        let cStage = 'hello';
+        let hHelloRaw = null;
+        let hKeys = null;
+        let hTranscript = null;
+        let hStage = 'helloAck';
+        let cReady = false;
+        let hReady = false;
+        const fromHostQueue = [];
+        const fromClientQueue = [];
+
+        const flushRelay = () => {
+          if (!cReady || !hReady) return;
+          while (fromHostQueue.length > 0) cCh.send(fromHostQueue.shift());
+          while (fromClientQueue.length > 0) hCh.send(fromClientQueue.shift());
+        };
+
+        hostSock.on('connect', () => {
+          hHelloRaw = hCh.send({
+            t: 'hello',
+            v: 2,
+            mode: 'pair',
+            pub: hEph.publicDer.toString('base64'),
+            pqPub: hPq.publicKey.toString('base64'),
+            nonce: crypto.randomBytes(16).toString('base64'),
+          });
+        });
+
+        hCh.onMessage((msg, raw) => {
+          if (hStage === 'helloAck') {
+            const ss = cryptoMod.mlKemDecapsulate(Buffer.from(msg.pqCt, 'base64'), hPq.secretKey);
+            hTranscript = cryptoMod.handshakeTranscriptV2(hHelloRaw, raw);
+            hKeys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: hEph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              mlKemSharedSecret: ss,
+              psk,
+              transcript: hTranscript,
+              isClient: true,
+            });
+            hStage = 'confirm';
+            return;
+          }
+          if (hStage === 'confirm') {
+            hCh.send({
+              t: 'confirm',
+              mac: cryptoMod.confirmationMac(hKeys.macKey, 'client', hTranscript).toString('base64'),
+            });
+            hCh.enableEncryption({ ...hKeys, version: 2, isClient: true });
+            hCh.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            hStage = 'ready';
+            hReady = true;
+            flushRelay();
+            return;
+          }
+          if (cReady) cCh.send(msg);
+          else fromHostQueue.push(msg);
+        });
+
+        cCh.onMessage((msg, raw) => {
+          if (cStage === 'hello') {
+            const enc = cryptoMod.mlKemEncapsulate(Buffer.from(msg.pqPub, 'base64'));
+            const ackRaw = cCh.send({
+              t: 'helloAck',
+              v: 2,
+              pub: cEph.publicDer.toString('base64'),
+              pqCt: enc.cipherText.toString('base64'),
+              nonce: crypto.randomBytes(16).toString('base64'),
+            });
+            cTranscript = cryptoMod.handshakeTranscriptV2(raw, ackRaw);
+            cKeys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: cEph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              mlKemSharedSecret: enc.sharedSecret,
+              psk,
+              transcript: cTranscript,
+              isClient: false,
+            });
+            cCh.send({
+              t: 'confirm',
+              mac: cryptoMod.confirmationMac(cKeys.macKey, 'server', cTranscript).toString('base64'),
+            });
+            cStage = 'confirm';
+            return;
+          }
+          if (cStage === 'confirm') {
+            cCh.enableEncryption({ ...cKeys, version: 2, isClient: false });
+            cCh.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            cStage = 'ready';
+            cReady = true;
+            flushRelay();
+            return;
+          }
+          if (hReady) hCh.send(msg);
+          else fromClientQueue.push(msg);
+        });
+        cCh.onClose(() => hCh.destroy());
+        hCh.onClose(() => cCh.destroy());
+      });
+      await new Promise((resolve) => mitmProxy.listen(0, '127.0.0.1', resolve));
+      // Victim controller (distinct deviceId from host) performs a genuine v2
+      // handshake with the MitM (transcript T_cm), mints its channel-bound
+      // accountProof against T_cm, and sends `pair`; MitM relays it to the real
+      // host (transcript T_mh != T_cm), which MUST reject the proof!
+      const victimSock = net.connect(mitmProxy.address().port, '127.0.0.1');
+      await new Promise((resolve) => victimSock.on('connect', resolve));
+      const victimCh = new cryptoMod.SecureChannel(victimSock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+      const vEph = cryptoMod.createEphemeralKeyPair();
+      const vPq = cryptoMod.createEphemeralPqKeyPair();
+      let vHelloRaw = null;
+      let vTr = null;
+      let vKeys = null;
+      let vStage = 'helloAck';
+      const mitmPairRes = await new Promise((resolve) => {
+        victimCh.onMessage(async (msg, raw) => {
+          if (vStage === 'helloAck') {
+            const ss = cryptoMod.mlKemDecapsulate(Buffer.from(msg.pqCt, 'base64'), vPq.secretKey);
+            vTr = cryptoMod.handshakeTranscriptV2(vHelloRaw, raw);
+            vKeys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: vEph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              mlKemSharedSecret: ss,
+              psk,
+              transcript: vTr,
+              isClient: true,
+            });
+            vStage = 'confirm';
+            return;
+          }
+          if (vStage === 'confirm') {
+            assert.equal(msg.t, 'confirm');
+            victimCh.send({
+              t: 'confirm',
+              mac: cryptoMod.confirmationMac(vKeys.macKey, 'client', vTr).toString('base64'),
+            });
+            victimCh.enableEncryption({ ...vKeys, version: 2, isClient: true });
+            victimCh.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            vStage = 'pair';
+            return;
+          }
+          if (msg.t === 'pairChallenge') {
+            const boundChallenge = cryptoMod.derivePairingProofChallengeV2('controller', vTr, msg.challenge);
+            const accountProof = await remoteAccountProofDeps.createRemotePairingProof({
+              token: testSessionToken,
+              challenge: boundChallenge,
+              machineId: msg.host.id,
+            });
+            victimCh.send({
+              t: 'pair',
+              reqId: 'mitm-pair-1',
+              device: { id: 'mitm-victim-controller', name: 'Victim Controller' },
+              accountProof,
+              controllerChallenge: crypto.randomBytes(32).toString('base64url'),
+            });
+            return;
+          }
+          if (msg.t === 'res') {
+            resolve(msg);
+          }
+        });
+        victimCh.onClose(() => resolve({ ok: false, error: 'closed' }));
+        vHelloRaw = victimCh.send({
+          t: 'hello',
+          v: 2,
+          mode: 'pair',
+          pub: vEph.publicDer.toString('base64'),
+          pqPub: vPq.publicKey.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+      });
+      victimCh.destroy();
+      await new Promise((resolve) => mitmProxy.close(resolve));
+      engine.cancelRemotePairing();
+      assert.equal(mitmPairRes.ok, false, 'host must reject v2 accountProof relayed across mismatched transcripts');
+      assert.match(mitmPairRes.error, /same Durango account/i);
+
+      // Reverse C1 + M2 + L7: fake v2 host sending unbound hostAccountProof, malformed secret, or non-confirm msg!
+      const runFakeV2Host = async (mode) => {
+        const code = 'PQMN-RSTV-WXY2';
+        const fakePsk = cryptoMod.pairingCodeToPskV2(code);
+        const srv = net.createServer((socket) => {
+          const ch = new cryptoMod.SecureChannel(socket, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+          const eph = cryptoMod.createEphemeralKeyPair();
+          let keys = null;
+          let transcript = null;
+          let stage = 'hello';
+          ch.onMessage(async (msg, raw) => {
+            if (stage === 'hello') {
+              const enc = cryptoMod.mlKemEncapsulate(Buffer.from(msg.pqPub, 'base64'));
+              const ackRaw = ch.send({
+                t: 'helloAck',
+                v: 2,
+                pub: eph.publicDer.toString('base64'),
+                pqCt: enc.cipherText.toString('base64'),
+                nonce: crypto.randomBytes(16).toString('base64'),
+              });
+              transcript = cryptoMod.handshakeTranscriptV2(raw, ackRaw);
+              keys = cryptoMod.deriveHandshakeKeysV2({
+                privateKey: eph.privateKey,
+                peerPublicDer: Buffer.from(msg.pub, 'base64'),
+                mlKemSharedSecret: enc.sharedSecret,
+                psk: fakePsk,
+                transcript,
+                isClient: false,
+              });
+              ch.send({
+                t: mode === 'bad-confirm-type' ? 'notConfirm' : 'confirm',
+                mac: cryptoMod.confirmationMac(keys.macKey, 'server', transcript).toString('base64'),
+              });
+              stage = 'confirm';
+              return;
+            }
+            if (stage === 'confirm') {
+              ch.enableEncryption({ ...keys, version: 2, isClient: false });
+              ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+              ch.send({
+                t: 'pairChallenge',
+                host: { id: `fake-host-${mode}`, name: 'Fake Host' },
+                challenge: crypto.randomBytes(32).toString('base64url'),
+              });
+              stage = 'pair';
+              return;
+            }
+            if (stage === 'pair' && msg.t === 'pair') {
+              const hostProofChallenge =
+                mode === 'unbound-host-proof'
+                  ? msg.controllerChallenge // raw challenge instead of transcript-bound!
+                  : cryptoMod.derivePairingProofChallengeV2('host', transcript, msg.controllerChallenge);
+              const hostAccountProof = await remoteAccountProofDeps.createRemotePairingProof({
+                token: testSessionToken,
+                challenge: hostProofChallenge,
+                machineId: msg.device.id,
+              });
+              ch.send({
+                t: 'res',
+                reqId: msg.reqId,
+                ok: true,
+                host: { id: `fake-host-${mode}`, name: 'Fake Host' },
+                userId,
+                secret: mode === 'bad-secret' ? 'not-32-bytes!' : crypto.randomBytes(32).toString('base64'),
+                hostAccountProof,
+              });
+              ch.close();
+            }
+          });
+        });
+        await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+        const res = await engine.pairWithRemoteHost({ host: '127.0.0.1', port: srv.address().port, code });
+        await new Promise((resolve) => srv.close(resolve));
+        return res;
+      };
+      const unboundHostRes = await runFakeV2Host('unbound-host-proof');
+      assert.equal(unboundHostRes.ok, false, 'v2 controller must reject unbound hostAccountProof');
+      const badSecretRes = await runFakeV2Host('bad-secret');
+      assert.equal(badSecretRes.ok, false, 'controller must reject malformed/non-32B secret');
+      const badConfirmTypeRes = await runFakeV2Host('bad-confirm-type');
+      assert.equal(badConfirmTypeRes.ok, false, 'client confirm handler must require t === "confirm"');
+    }
+
+    // H. H10: handleAttachmentRead rejects UNC/device paths, symlink escape, serves symlinked dir alias, slices bytesRead.
+    {
+      const attachDir = path.join(userData, 'attachments');
+      const outsideDir = path.join(userData, 'outside');
+      fs.mkdirSync(attachDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      const goodFile = path.join(attachDir, 'hello.txt');
+      fs.writeFileSync(goodFile, 'abcde');
+      const outsideFile = path.join(outsideDir, 'secret.txt');
+      fs.writeFileSync(outsideFile, 'top-secret');
+      const escapeLink = path.join(attachDir, 'escape-link.txt');
+      fs.symlinkSync(outsideFile, escapeLink);
+      const aliasDir = path.join(userData, 'attachments-alias');
+      fs.symlinkSync(attachDir, aliasDir);
+
+      for (const badPath of [
+        '\\\\server\\share\\file.txt',
+        '//server/share/file.txt',
+        '\\\\?\\C:\\Windows\\win.ini',
+        '\\\\.\\pipe\\test',
+        escapeLink,
+      ]) {
+        const res = await uploadsMod.handleAttachmentRead({ path: badPath, offset: 0 });
+        assert.equal(res.ok, false, `handleAttachmentRead must reject ${badPath}`);
+      }
+      // Symlinked parent alias (like macOS /var -> /private/var) MUST succeed!
+      const aliasRes = await uploadsMod.handleAttachmentRead({
+        path: path.join(aliasDir, 'hello.txt'),
+        offset: 0,
+      });
+      assert.equal(aliasRes.ok, true, `symlinked attachment dir alias should succeed: ${aliasRes.error}`);
+      assert.equal(Buffer.from(aliasRes.data, 'base64').toString('utf8'), 'abcde');
+      assert.equal(aliasRes.nextOffset, null);
+    }
+
+    // I. H5 (headless stopTurn on retryTurn + userAction reply), H14 (unfollow resets streamSeqs & pendingChunks),
+    //    M13 (user-input flushes renderer threads), and M11 (fetchRemoteLinkedFile forwards scope on chunk 2+).
+    {
+      const dev2Secret = crypto.randomBytes(32);
+      stateMod.remoteState.hostDevices.push({
+        id: 'track-turn-dev',
+        name: 'Track Turn Dev',
+        userId,
+        secret: dev2Secret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: null,
+        minProtocolVersion: 2,
+      });
+      const sock = net.connect(suitePort, '127.0.0.1');
+      await new Promise((resolve) => sock.on('connect', resolve));
+      const ch = new cryptoMod.SecureChannel(sock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+      const eph = cryptoMod.createEphemeralKeyPair();
+      const pq = cryptoMod.createEphemeralPqKeyPair();
+      let helloRaw = null;
+      let keys = null;
+      let transcript = null;
+      let stage = 'helloAck';
+      const receivedEvents = [];
+      const resWaiters = new Map();
+      ch.onMessage((msg, raw) => {
+        if (stage === 'helloAck') {
+          const ss = cryptoMod.mlKemDecapsulate(Buffer.from(msg.pqCt, 'base64'), pq.secretKey);
+          transcript = cryptoMod.handshakeTranscriptV2(helloRaw, raw);
+          keys = cryptoMod.deriveHandshakeKeysV2({
+            privateKey: eph.privateKey,
+            peerPublicDer: Buffer.from(msg.pub, 'base64'),
+            mlKemSharedSecret: ss,
+            psk: dev2Secret,
+            transcript,
+            isClient: true,
+          });
+          ch.send({ t: 'confirm', mac: cryptoMod.confirmationMac(keys.macKey, 'client', transcript).toString('base64') });
+          stage = 'confirm';
+          return;
+        }
+        if (stage === 'confirm') {
+          ch.enableEncryption({ ...keys, version: 2, isClient: true });
+          ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+          stage = 'ready';
+          return;
+        }
+        if (msg.t === 'res' && resWaiters.has(msg.reqId)) {
+          const r = resWaiters.get(msg.reqId);
+          resWaiters.delete(msg.reqId);
+          r(msg);
+        } else if (msg.t === 'event') {
+          receivedEvents.push(msg);
+        } else if (msg.t === 'welcome' && resWaiters.has('welcome')) {
+          const r = resWaiters.get('welcome');
+          resWaiters.delete('welcome');
+          r(msg);
+        }
+      });
+      const welcomeP = new Promise((resolve) => resWaiters.set('welcome', resolve));
+      helloRaw = ch.send({
+        t: 'hello',
+        v: 2,
+        mode: 'session',
+        deviceId: 'track-turn-dev',
+        pub: eph.publicDer.toString('base64'),
+        pqPub: pq.publicKey.toString('base64'),
+        nonce: crypto.randomBytes(16).toString('base64'),
+      });
+      await welcomeP;
+      const rpc = (msg) =>
+        new Promise((resolve) => {
+          const reqId = crypto.randomUUID();
+          resWaiters.set(reqId, resolve);
+          ch.send({ ...msg, reqId });
+        });
+
+      // H14: follow -> chunk 0 (seq 0) -> unfollow -> chunk 1 (dropped & resets streamSeqs) -> re-follow -> chunk 2 (seq 2!)
+      assert.equal((await rpc({ t: 'follow', threadIds: ['t-ro'] })).ok, true);
+      engine.noteAgentRunOutputMessage('run-h14', 'msg-h14', 't-ro');
+      engine.forwardAgentEventToRemote({ runId: 'run-h14', threadId: 't-ro', type: 'chunk', chunk: 'c0' });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal((await rpc({ t: 'follow', threadIds: [] })).ok, true);
+      engine.forwardAgentEventToRemote({ runId: 'run-h14', threadId: 't-ro', type: 'chunk', chunk: 'c1-unfollowed' });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal((await rpc({ t: 'follow', threadIds: ['t-ro'] })).ok, true);
+      engine.forwardAgentEventToRemote({ runId: 'run-h14', threadId: 't-ro', type: 'chunk', chunk: 'c2-refollowed' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const h14Seqs = receivedEvents
+        .filter((e) => e.kind === 'turnEvent' && e.payload?.runId === 'run-h14')
+        .map((e) => e.payload.streamSeq);
+      assert.deepEqual(h14Seqs, [0, 2], 're-following after unfollow must expose gap (seq 2, not 1)');
+
+      // M13: user-input event triggers flushRendererThreads!
+      const flushesBefore = flushRendererThreadsCount;
+      engine.forwardAgentEventToRemote({ runId: 'run-h14', threadId: 't-ro', type: 'user-input' });
+      assert.equal(flushRendererThreadsCount, flushesBefore + 1, 'user-input event must flush renderer threads');
+
+      // H5: retryTurn and userAction(reply) track active turns; revocation calls deps.stopTurn even with no renderer window!
+      assert.equal(
+        (await rpc({ t: 'retryTurn', threadId: 't-auto', messageId: 'm1', mode: 'retry' })).ok,
+        true
+      );
+      assert.equal(
+        (await rpc({ t: 'userAction', threadId: 't-unknown', actionId: 'ua1', op: 'reply', reply: 'go' })).ok,
+        true
+      );
+      stopTurnCalls.length = 0;
+      rendererOpen = false;
+      const rev2 = await engine.revokeRemoteDevice({ deviceId: 'track-turn-dev' });
+      rendererOpen = true;
+      assert.equal(rev2.ok, true);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.ok(
+        stopTurnCalls.some((c) => c.threadId === 't-auto' && c.deviceId === 'track-turn-dev'),
+        'revocation must call deps.stopTurn for active retryTurn even when renderer is closed'
+      );
+      assert.ok(
+        stopTurnCalls.some((c) => c.threadId === 't-unknown' && c.deviceId === 'track-turn-dev'),
+        'revocation must call deps.stopTurn for active userAction reply even when renderer is closed'
+      );
+      ch.destroy();
+
+      // M11: fetchRemoteLinkedFile forwards threadId, projectId, baseDirs on chunk 2+!
+      const controllerUploadsMod = await import('../src/main/remote/controller-uploads.js');
+      const linkedReqs = [];
+      const fullText = 'A'.repeat(16);
+      controllerUploadsMod.bindControllerUploadTransport({
+        ensureClientSession: async () => ({}),
+        clientRequest: async (_mid, req) => {
+          linkedReqs.push(req);
+          if (req.offset === 0) {
+            return {
+              ok: true,
+              path: '/tmp/proj/notes.md',
+              size: fullText.length,
+              offset: 0,
+              data: Buffer.from(fullText.slice(0, 8)).toString('base64'),
+              nextOffset: 8,
+              preview: false,
+            };
+          }
+          return {
+            ok: true,
+            path: '/tmp/proj/notes.md',
+            size: fullText.length,
+            offset: 8,
+            data: Buffer.from(fullText.slice(8)).toString('base64'),
+            nextOffset: null,
+            preview: false,
+          };
+        },
+      });
+      const linkedRes = await controllerUploadsMod.fetchRemoteLinkedFile({
+        machineId: 'm-linked',
+        href: 'notes.md',
+        threadId: 't-linked-1',
+        projectId: 'p-linked-1',
+        baseDirs: ['/tmp/proj'],
+      });
+      assert.equal(linkedRes.ok, true);
+      assert.equal(linkedRes.content, fullText);
+      assert.equal(linkedReqs.length, 2);
+      assert.equal(linkedReqs[1].threadId, 't-linked-1', 'chunk 2 must forward threadId');
+      assert.equal(linkedReqs[1].projectId, 'p-linked-1', 'chunk 2 must forward projectId');
+      assert.deepEqual(linkedReqs[1].baseDirs, ['/tmp/proj'], 'chunk 2 must forward baseDirs');
+    }
+
+    // J. M1 + L7: activeV2Sessions protects attempt #5 from late attempt #4 disconnect,
+    //    v2 confirm disconnect charges rate limit, parked v1 confirm rejected after 5 attempts,
+    //    and concurrent pair requests are blocked by pairingInFlight guard!
+    {
+      stateMod.remoteState.handshakeFailures.clear();
+      const pairing = engine.startRemotePairing();
+      assert.equal(pairing.ok, true);
+      const pskV2 = cryptoMod.pairingCodeToPskV2(pairing.code);
+      const pskV1 = cryptoMod.pairingCodeToPsk(pairing.code);
+
+      const openV2PairToConfirm = async () => {
+        const s = net.connect(suitePort, '127.0.0.1');
+        await new Promise((resolve) => s.on('connect', resolve));
+        const ch = new cryptoMod.SecureChannel(s, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        const pq = cryptoMod.createEphemeralPqKeyPair();
+        let hRaw = null;
+        let tr = null;
+        let keys = null;
+        const serverConfirmSeen = new Promise((resolve) => {
+          ch.onMessage((msg, raw) => {
+            if (msg.t === 'helloAck') {
+              const ss = cryptoMod.mlKemDecapsulate(Buffer.from(msg.pqCt, 'base64'), pq.secretKey);
+              tr = cryptoMod.handshakeTranscriptV2(hRaw, raw);
+              keys = cryptoMod.deriveHandshakeKeysV2({
+                privateKey: eph.privateKey,
+                peerPublicDer: Buffer.from(msg.pub, 'base64'),
+                mlKemSharedSecret: ss,
+                psk: pskV2,
+                transcript: tr,
+                isClient: true,
+              });
+            } else if (msg.t === 'confirm') {
+              resolve({ ch, tr, keys });
+            }
+          });
+        });
+        hRaw = ch.send({
+          t: 'hello',
+          v: 2,
+          mode: 'pair',
+          pub: eph.publicDer.toString('base64'),
+          pqPub: pq.publicKey.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        return await serverConfirmSeen;
+      };
+
+      // Park a v1 pair socket BEFORE attempts reach 5.
+      const parkedV1Sock = net.connect(suitePort, '127.0.0.1');
+      await new Promise((resolve) => parkedV1Sock.on('connect', resolve));
+      const parkedV1Ch = new cryptoMod.SecureChannel(parkedV1Sock, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+      const parkedV1Eph = cryptoMod.createEphemeralKeyPair();
+      let parkedV1HelloRaw = null;
+      const parkedV1Ready = new Promise((resolve) => {
+        parkedV1Ch.onMessage((msg, raw) => {
+          if (msg.t === 'helloAck') {
+            const tr = cryptoMod.handshakeTranscript(parkedV1HelloRaw, raw);
+            const keys = cryptoMod.deriveHandshakeKeys({
+              privateKey: parkedV1Eph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              psk: pskV1,
+              transcript: tr,
+              isClient: true,
+            });
+            resolve({ tr, keys });
+          }
+        });
+      });
+      parkedV1HelloRaw = parkedV1Ch.send({
+        t: 'hello',
+        v: 1,
+        mode: 'pair',
+        pub: parkedV1Eph.publicDer.toString('base64'),
+        nonce: crypto.randomBytes(16).toString('base64'),
+      });
+      const parkedV1 = await parkedV1Ready;
+
+      // Burn attempts 1, 2, 3 by disconnecting at confirm -> each must charge handshakeFailures!
+      for (let i = 0; i < 3; i += 1) {
+        const attempt = await openV2PairToConfirm();
+        attempt.ch.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const failCountAfter3 = [...stateMod.remoteState.handshakeFailures.values()].reduce(
+        (sum, entry) => sum + entry.count,
+        0
+      );
+      assert.ok(failCountAfter3 >= 3, `v2 confirm disconnects must charge handshakeFailures, got ${failCountAfter3}`);
+
+      // Open attempt #4 and attempt #5 concurrently!
+      const attempt4 = await openV2PairToConfirm();
+      const attempt5 = await openV2PairToConfirm();
+      assert.equal(stateMod.remoteState.pairing.attempts, 5);
+
+      // Parked v1 confirm MUST be rejected once attempts >= 5!
+      const parkedV1Closed = new Promise((resolve) => parkedV1Ch.onClose(() => resolve(true)));
+      parkedV1Ch.send({
+        t: 'confirm',
+        mac: cryptoMod.confirmationMac(parkedV1.keys.macKey, 'client', parkedV1.tr).toString('base64'),
+      });
+      assert.equal(await parkedV1Closed, true, 'parked v1 confirm must be rejected when attempts >= 5');
+
+      // Disconnect attempt #4 late: attempt #5 is still active so pairing MUST NOT be cancelled!
+      attempt4.ch.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      assert.ok(stateMod.remoteState.pairing !== null, 'late attempt #4 disconnect must not cancel in-flight attempt #5');
+
+      // L7: On attempt #5, complete confirm and send TWO concurrent `pair` frames while verifyRemotePairingProof awaits!
+      verifyPairingDelayMs = 60;
+      verifyPairingCallCount = 0;
+      const attempt5Res = new Promise((resolve) => {
+        attempt5.ch.onMessage(async (msg) => {
+          if (msg.t === 'pairChallenge') {
+            const proofChallenge = cryptoMod.derivePairingProofChallengeV2('controller', attempt5.tr, msg.challenge);
+            const proof = await remoteAccountProofDeps.createRemotePairingProof({
+              token: testSessionToken,
+              challenge: proofChallenge,
+              machineId: msg.host.id,
+            });
+            const ctrlChallenge = crypto.randomBytes(32).toString('base64url');
+            attempt5.ch.send({
+              t: 'pair',
+              reqId: 'pair-1',
+              device: { id: 'attempt-5-dev', name: 'Attempt 5 Dev' },
+              accountProof: proof,
+              controllerChallenge: ctrlChallenge,
+            });
+            // Re-entrant duplicate pair message while first is awaiting proof verification!
+            attempt5.ch.send({
+              t: 'pair',
+              reqId: 'pair-2',
+              device: { id: 'attempt-5-dev', name: 'Attempt 5 Dev' },
+              accountProof: proof,
+              controllerChallenge: ctrlChallenge,
+            });
+          } else if (msg.t === 'res') {
+            resolve(msg);
+          }
+        });
+      });
+      attempt5.ch.send({
+        t: 'confirm',
+        mac: cryptoMod.confirmationMac(attempt5.keys.macKey, 'client', attempt5.tr).toString('base64'),
+      });
+      attempt5.ch.enableEncryption({ ...attempt5.keys, version: 2, isClient: true });
+      attempt5.ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+      const res5 = await attempt5Res;
+      verifyPairingDelayMs = 0;
+      assert.equal(res5.ok, true, `attempt #5 must succeed despite late #4 disconnect: ${res5.error}`);
+      assert.equal(verifyPairingCallCount, 1, 'pairingInFlight guard must ignore concurrent duplicate pair frame');
+      attempt5.ch.destroy();
+    }
+
+    // K. H12 (v1FallbackCache skips v2 probe on 2nd reconnect for unpinned v1 host, ignored when pinned v2)
+    //    & H13 (heartbeat skips active transfer session with pending chunks).
+    {
+      const v1CacheSecret = crypto.randomBytes(32);
+      let v2HellosSeen = 0;
+      let v1HellosSeen = 0;
+      const v1CacheSrv = net.createServer((socket) => {
+        const ch = new cryptoMod.SecureChannel(socket, { maxFrame: 4096 });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        let stage = 'hello';
+        let tr = null;
+        let keys = null;
+        ch.onMessage((msg, raw) => {
+          if (stage === 'hello') {
+            if (msg.v !== 1) {
+              v2HellosSeen += 1;
+              ch.destroy();
+              return;
+            }
+            v1HellosSeen += 1;
+            const ackRaw = ch.send({
+              t: 'helloAck',
+              v: 1,
+              pub: eph.publicDer.toString('base64'),
+              nonce: crypto.randomBytes(16).toString('base64'),
+            });
+            tr = cryptoMod.handshakeTranscript(raw, ackRaw);
+            keys = cryptoMod.deriveHandshakeKeys({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              psk: v1CacheSecret,
+              transcript: tr,
+              isClient: false,
+            });
+            stage = 'confirm';
+            return;
+          }
+          if (stage === 'confirm') {
+            ch.send({ t: 'confirm', mac: cryptoMod.confirmationMac(keys.macKey, 'server', tr).toString('base64') });
+            ch.enableEncryption({ ...keys, version: 1, isClient: false });
+            ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            ch.send({ t: 'welcome', machine: { id: 'cached-v1-host', name: 'Cached V1 Host' }, userId, features: [] });
+            stage = 'ready';
+          }
+        });
+      });
+      await new Promise((resolve) => v1CacheSrv.listen(0, '127.0.0.1', resolve));
+      stateMod.remoteState.remoteMachines.push({
+        id: 'cached-v1-host',
+        name: 'Cached V1 Host',
+        host: '127.0.0.1',
+        port: v1CacheSrv.address().port,
+        relay: false,
+        lan: null,
+        userId,
+        secret: v1CacheSecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        minProtocolVersion: 1,
+      });
+      assert.equal((await engine.connectRemoteMachine({ machineId: 'cached-v1-host' })).ok, true);
+      assert.equal(v2HellosSeen, 1);
+      assert.equal(v1HellosSeen, 1);
+      engine.disconnectRemoteMachine({ machineId: 'cached-v1-host' });
+      // Second connect hits v1FallbackCache -> ZERO additional v2 hellos!
+      assert.equal((await engine.connectRemoteMachine({ machineId: 'cached-v1-host' })).ok, true);
+      assert.equal(v2HellosSeen, 1, 'v1FallbackCache should avoid re-probing v2 on immediate reconnect');
+      assert.equal(v1HellosSeen, 2);
+      engine.disconnectRemoteMachine({ machineId: 'cached-v1-host' });
+
+      // Pin minProtocolVersion = 2: cache MUST be strictly ignored!
+      stateMod.remoteState.remoteMachines.find((m) => m.id === 'cached-v1-host').minProtocolVersion = 2;
+      assert.equal((await engine.connectRemoteMachine({ machineId: 'cached-v1-host' })).ok, false);
+      assert.equal(v2HellosSeen, 2, 'v2-pinned machine must ignore v1FallbackCache');
+      assert.equal(v1HellosSeen, 2);
+      await new Promise((resolve) => v1CacheSrv.close(resolve));
+
+      // H13: active transfer session with pending upload chunk must NOT be killed by idle heartbeat!
+      stateMod.remoteState.deps.clientHeartbeatIdleMs = 25;
+      stateMod.remoteState.deps.clientHeartbeatTimeoutMs = 15;
+      const transferKey = stateMod.transferSessionKey('busy-upload-host');
+      const busyTransferSession = {
+        key: transferKey,
+        transfer: true,
+        machineId: 'busy-upload-host',
+        route: 'direct',
+        ready: true,
+        heartbeatTimer: null,
+        heartbeatInFlight: false,
+        pending: new Map([['chunk-1', { resolve: () => {}, reject: () => {}, timer: null }]]),
+        channel: {
+          closed: false,
+          send: () => {
+            throw new Error('heartbeat must not send ping on busy transfer session');
+          },
+          destroy: () => {
+            throw new Error('heartbeat must not destroy busy transfer session');
+          },
+        },
+        abortController: new AbortController(),
+      };
+      stateMod.remoteState.clientSessions.set(transferKey, busyTransferSession);
+      // Connect a real transfer session or verify via ensureClientSession? Test real transfer session against host!
+      stateMod.remoteState.clientSessions.delete(transferKey);
+      const tSecret = crypto.randomBytes(32);
+      stateMod.remoteState.hostDevices.push({
+        id: stateMod.remoteState.identity.machineId,
+        name: 'Self Test Controller',
+        userId,
+        secret: tSecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        lastSeenAt: null,
+        minProtocolVersion: 2,
+      });
+      stateMod.remoteState.remoteMachines.push({
+        id: 'h13-host',
+        name: 'H13 Host',
+        host: '127.0.0.1',
+        port: suitePort,
+        relay: false,
+        lan: null,
+        userId,
+        secret: tSecret.toString('base64'),
+        pairedAt: new Date().toISOString(),
+        minProtocolVersion: 2,
+      });
+      // Establish a real transfer session against a local mock host that ignores pings while upload is pending!
+      let h13PingsSeen = 0;
+      const h13Srv = net.createServer((socket) => {
+        const ch = new cryptoMod.SecureChannel(socket, { maxFrame: cryptoMod.HANDSHAKE_FRAME_BYTES });
+        const eph = cryptoMod.createEphemeralKeyPair();
+        let stage = 'hello';
+        let tr = null;
+        let keys = null;
+        ch.onMessage((msg, raw) => {
+          if (stage === 'hello') {
+            const enc = cryptoMod.mlKemEncapsulate(Buffer.from(msg.pqPub, 'base64'));
+            const ackRaw = ch.send({
+              t: 'helloAck',
+              v: 2,
+              pub: eph.publicDer.toString('base64'),
+              pqCt: enc.cipherText.toString('base64'),
+              nonce: crypto.randomBytes(16).toString('base64'),
+            });
+            tr = cryptoMod.handshakeTranscriptV2(raw, ackRaw);
+            keys = cryptoMod.deriveHandshakeKeysV2({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(msg.pub, 'base64'),
+              mlKemSharedSecret: enc.sharedSecret,
+              psk: tSecret,
+              transcript: tr,
+              isClient: false,
+            });
+            stage = 'confirm';
+            return;
+          }
+          if (stage === 'confirm') {
+            ch.send({ t: 'confirm', mac: cryptoMod.confirmationMac(keys.macKey, 'server', tr).toString('base64') });
+            ch.enableEncryption({ ...keys, version: 2, isClient: false });
+            ch.setMaxFrame(cryptoMod.MAX_FRAME_BYTES);
+            ch.send({ t: 'welcome', machine: { id: 'h13-host', name: 'H13 Host' }, userId, features: ['uploads2'] });
+            stage = 'ready';
+            return;
+          }
+          if (msg.t === 'ping') h13PingsSeen += 1;
+        });
+      });
+      await new Promise((resolve) => h13Srv.listen(0, '127.0.0.1', resolve));
+      stateMod.remoteState.remoteMachines.find((m) => m.id === 'h13-host').port = h13Srv.address().port;
+      const ctrlMod = await import('../src/main/remote/controller-client.js');
+      const transferSess = await ctrlMod.ensureClientSession('h13-host', { transfer: true });
+      // Simulate an in-flight upload chunk in pending map: heartbeat must skip probing!
+      transferSess.pending.set('slow-chunk', { resolve: () => {}, reject: () => {}, timer: null });
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      assert.equal(h13PingsSeen, 0, 'heartbeat must skip probing transfer session with pending upload requests');
+      assert.equal(transferSess.ready, true, 'busy transfer session must stay alive');
+      transferSess.pending.clear();
+      engine.disconnectRemoteMachine({ machineId: 'h13-host' });
+      await new Promise((resolve) => h13Srv.close(resolve));
+      delete stateMod.remoteState.deps.clientHeartbeatIdleMs;
+      delete stateMod.remoteState.deps.clientHeartbeatTimeoutMs;
+    }
+
+    engine.shutdownRemoteControl();
+    send({ kind: 'pqSecuritySuiteOk' });
+    process.exit(0);
   }
 
   if (role === 'persistence-race') {
@@ -1606,9 +3331,13 @@ if (
   // spent, a well-formed follow-up must be refused before handshake work.
   async () => {
     const net = await import('node:net');
-    const { REMOTE_PROTOCOL_VERSION, SecureChannel, createEphemeralKeyPair } = await import(
-      '../src/main/remote-crypto.js'
-    );
+    const {
+      HANDSHAKE_FRAME_BYTES,
+      REMOTE_PROTOCOL_VERSION,
+      SecureChannel,
+      createEphemeralKeyPair,
+      createEphemeralPqKeyPair,
+    } = await import('../src/main/remote-crypto.js');
     const malformedPort = port + 3;
     const malformedHost = spawnRole('host', {
       ORION_REMOTE_TEST_PORT: String(malformedPort),
@@ -1619,7 +3348,7 @@ if (
       const socket = net.connect(malformedPort, '127.0.0.1');
       socket.on('error', () => {});
       await new Promise((resolve) => socket.on('connect', resolve));
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
+      const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
       const closed = new Promise((resolve) => channel.onClose(() => resolve('closed')));
       channel.send({ t: 'invalidHello' });
       const outcome = await Promise.race([
@@ -1632,8 +3361,9 @@ if (
     const socket = net.connect(malformedPort, '127.0.0.1');
     socket.on('error', () => {});
     await new Promise((resolve) => socket.on('connect', resolve));
-    const channel = new SecureChannel(socket, { maxFrame: 4096 });
+    const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
     const eph = createEphemeralKeyPair();
+    const pq = createEphemeralPqKeyPair();
     const outcome = await new Promise((resolve) => {
       channel.onMessage((message) => {
         if (message.t === 'helloAck') resolve('ack');
@@ -1644,6 +3374,7 @@ if (
         v: REMOTE_PROTOCOL_VERSION,
         mode: 'pair',
         pub: eph.publicDer.toString('base64'),
+        pqPub: pq.publicKey.toString('base64'),
         nonce: crypto.randomBytes(16).toString('base64'),
       });
       setTimeout(() => resolve('timeout'), 2000);
@@ -1659,13 +3390,15 @@ if (
   async () => {
     const net = await import('node:net');
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
       macsEqual,
+      mlKemEncapsulate,
     } = await import('../src/main/remote-crypto.js');
     const fakePort = port + 2;
     const fakeHostId = 'slow-host';
@@ -1677,7 +3410,7 @@ if (
       markClientConfirmed = resolve;
     });
     const fakeServer = net.createServer((socket) => {
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
+      const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
       const eph = createEphemeralKeyPair();
       let stage = 'hello';
       let transcript = null;
@@ -1686,16 +3419,19 @@ if (
         if (stage === 'hello') {
           assert.equal(message.t, 'hello');
           assert.equal(message.v, REMOTE_PROTOCOL_VERSION);
+          const pqEnc = mlKemEncapsulate(Buffer.from(message.pqPub, 'base64'));
           const ackRaw = channel.send({
             t: 'helloAck',
             v: REMOTE_PROTOCOL_VERSION,
             pub: eph.publicDer.toString('base64'),
+            pqCt: pqEnc.cipherText.toString('base64'),
             nonce: crypto.randomBytes(16).toString('base64'),
           });
-          transcript = handshakeTranscript(raw, ackRaw);
-          keys = deriveHandshakeKeys({
+          transcript = handshakeTranscriptV2(raw, ackRaw);
+          keys = deriveHandshakeKeysV2({
             privateKey: eph.privateKey,
             peerPublicDer: Buffer.from(message.pub, 'base64'),
+            mlKemSharedSecret: pqEnc.sharedSecret,
             psk: secret,
             transcript,
             isClient: false,
@@ -1712,7 +3448,7 @@ if (
               t: 'confirm',
               mac: confirmationMac(keys.macKey, 'server', transcript).toString('base64'),
             });
-            channel.enableEncryption(keys);
+            channel.enableEncryption({ ...keys, version: 2, isClient: false });
             channel.setMaxFrame(8 * 1024 * 1024);
             channel.send({
               t: 'welcome',
@@ -1762,13 +3498,15 @@ if (
   async () => {
     const net = await import('node:net');
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
       macsEqual,
+      mlKemEncapsulate,
     } = await import('../src/main/remote-crypto.js');
     const fakePort = port + 16;
     const fakeHostId = 'established-host';
@@ -1782,7 +3520,7 @@ if (
       markSessionClosed = resolve;
     });
     const fakeServer = net.createServer((socket) => {
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
+      const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
       const eph = createEphemeralKeyPair();
       let stage = 'hello';
       let transcript = null;
@@ -1792,16 +3530,19 @@ if (
         if (stage === 'hello') {
           assert.equal(message.t, 'hello');
           assert.equal(message.v, REMOTE_PROTOCOL_VERSION);
+          const pqEnc = mlKemEncapsulate(Buffer.from(message.pqPub, 'base64'));
           const ackRaw = channel.send({
             t: 'helloAck',
             v: REMOTE_PROTOCOL_VERSION,
             pub: eph.publicDer.toString('base64'),
+            pqCt: pqEnc.cipherText.toString('base64'),
             nonce: crypto.randomBytes(16).toString('base64'),
           });
-          transcript = handshakeTranscript(raw, ackRaw);
-          keys = deriveHandshakeKeys({
+          transcript = handshakeTranscriptV2(raw, ackRaw);
+          keys = deriveHandshakeKeysV2({
             privateKey: eph.privateKey,
             peerPublicDer: Buffer.from(message.pub, 'base64'),
+            mlKemSharedSecret: pqEnc.sharedSecret,
             psk: secret,
             transcript,
             isClient: false,
@@ -1820,7 +3561,7 @@ if (
             t: 'confirm',
             mac: confirmationMac(keys.macKey, 'server', transcript).toString('base64'),
           });
-          channel.enableEncryption(keys);
+          channel.enableEncryption({ ...keys, version: 2, isClient: false });
           channel.setMaxFrame(8 * 1024 * 1024);
           channel.send({
             t: 'welcome',
@@ -2161,7 +3902,7 @@ if (
     ORION_REMOTE_TEST_MUTATE_LARGE_THREAD_DURING_FETCH: '1',
   });
   const ready = await host.waitFor('ready');
-  assert.match(ready.code, /^[A-Z2-9]{5}-[A-Z2-9]{5}$/);
+  assert.match(ready.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
 
   // Pairing is not a reusable client session, but the master switch still
   // owns it. Disable while the Orion account proof is pending and ensure the
@@ -2372,13 +4113,16 @@ if (
   {
     const net = await import('node:net');
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
+      createEphemeralPqKeyPair,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
       macsEqual,
+      mlKemDecapsulate,
     } = await import('../src/main/remote-crypto.js');
     const persisted = JSON.parse(
       fs.readFileSync(path.join(tmpRoot, 'host', 'orion-remote-control.json'), 'utf-8')
@@ -2387,8 +4131,9 @@ if (
 
     const socket = net.connect(port, '127.0.0.1');
     await new Promise((resolve) => socket.on('connect', resolve));
-    const channel = new SecureChannel(socket, { maxFrame: 4096 });
+    const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
     const eph = createEphemeralKeyPair();
+    const pq = createEphemeralPqKeyPair();
     const inbox = [];
     const waiters = [];
     channel.onMessage((message, raw) => {
@@ -2408,14 +4153,18 @@ if (
       mode: 'session',
       deviceId: device.id,
       pub: eph.publicDer.toString('base64'),
+      pqPub: pq.publicKey.toString('base64'),
       nonce: crypto.randomBytes(16).toString('base64'),
     });
     const ack = await nextMessage();
     assert.equal(ack.message.t, 'helloAck');
-    const transcript = handshakeTranscript(helloRaw, ack.raw);
-    const keys = deriveHandshakeKeys({
+    assert.equal(ack.message.v, REMOTE_PROTOCOL_VERSION);
+    const mlKemSharedSecret = mlKemDecapsulate(Buffer.from(ack.message.pqCt, 'base64'), pq.secretKey);
+    const transcript = handshakeTranscriptV2(helloRaw, ack.raw);
+    const keys = deriveHandshakeKeysV2({
       privateKey: eph.privateKey,
       peerPublicDer: Buffer.from(ack.message.pub, 'base64'),
+      mlKemSharedSecret,
       psk: Buffer.from(device.secret.value, 'base64'),
       transcript,
       isClient: true,
@@ -2428,9 +4177,12 @@ if (
         Buffer.from(String(confirm.message.mac ?? ''), 'base64')
       )
     );
-    channel.enableEncryption(keys);
+    channel.enableEncryption({ ...keys, version: 2, isClient: true });
     channel.setMaxFrame(8 * 1024 * 1024);
-    assert.equal((await nextMessage()).message.t, 'welcome');
+    const welcomeMsg = (await nextMessage()).message;
+    assert.equal(welcomeMsg.t, 'welcome');
+    assert.equal(welcomeMsg.protocolVersion, 2);
+    assert.equal(welcomeMsg.pqSuite, 'X25519+ML-KEM-1024');
 
     channel.send({ t: 'models', reqId: 'models-1' });
     const models = (await nextMessage()).message;
@@ -2558,46 +4310,53 @@ if (
   {
     const net = await import('node:net');
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
-      pairingCodeToPsk,
+      createEphemeralPqKeyPair,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
+      mlKemDecapsulate,
+      pairingCodeToPskV2,
     } = await import('../src/main/remote-crypto.js');
     host.send('pair-again');
     const challenged = await host.waitFor('ready');
     const socket = net.connect(port, '127.0.0.1');
     socket.on('error', () => {});
     await new Promise((resolve) => socket.on('connect', resolve));
-    const channel = new SecureChannel(socket, { maxFrame: 4096 });
+    const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
     const eph = createEphemeralKeyPair();
+    const pq = createEphemeralPqKeyPair();
     const closed = new Promise((resolve) => channel.onClose(() => resolve('closed')));
-    let markConfirmed;
-    const confirmed = new Promise((resolve) => {
-      markConfirmed = () => resolve('confirmed');
+    let markChallenged;
+    const gotPairChallenge = new Promise((resolve) => {
+      markChallenged = () => resolve('pairChallenge');
     });
     const helloRaw = channel.send({
       t: 'hello',
       v: REMOTE_PROTOCOL_VERSION,
       mode: 'pair',
       pub: eph.publicDer.toString('base64'),
+      pqPub: pq.publicKey.toString('base64'),
       nonce: crypto.randomBytes(16).toString('base64'),
     });
     const ack = await new Promise((resolve) => {
       channel.onMessage((message, raw) => {
         if (message.t === 'helloAck') resolve({ message, raw });
-        if (message.t === 'confirm') markConfirmed();
+        if (message.t === 'pairChallenge') markChallenged();
       });
       setTimeout(() => resolve(null), 3000);
     });
     assert.ok(ack, 'host should challenge the live pairing code');
-    const transcript = handshakeTranscript(helloRaw, ack.raw);
-    const keys = deriveHandshakeKeys({
+    const mlKemSharedSecret = mlKemDecapsulate(Buffer.from(ack.message.pqCt, 'base64'), pq.secretKey);
+    const transcript = handshakeTranscriptV2(helloRaw, ack.raw);
+    const keys = deriveHandshakeKeysV2({
       privateKey: eph.privateKey,
       peerPublicDer: Buffer.from(ack.message.pub, 'base64'),
-      psk: pairingCodeToPsk(challenged.code),
+      mlKemSharedSecret,
+      psk: pairingCodeToPskV2(challenged.code),
       transcript,
       isClient: true,
     });
@@ -2610,7 +4369,7 @@ if (
     });
     const outcome = await Promise.race([
       closed,
-      confirmed,
+      gotPairChallenge,
       new Promise((resolve) => setTimeout(() => resolve('survived'), 2500)),
     ]);
     assert.equal(outcome, 'closed', 'a retired pairing code must not be confirmed');
@@ -2625,12 +4384,15 @@ if (
   // after the user revokes it.
   {
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
+      createEphemeralPqKeyPair,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
+      mlKemDecapsulate,
     } = await import('../src/main/remote-crypto.js');
     const net = await import('node:net');
 
@@ -2642,8 +4404,9 @@ if (
 
     const socket = net.connect(port, '127.0.0.1');
     await new Promise((resolve) => socket.on('connect', resolve));
-    const channel = new SecureChannel(socket, { maxFrame: 4096 });
+    const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
     const eph = createEphemeralKeyPair();
+    const pq = createEphemeralPqKeyPair();
     const closed = new Promise((resolve) => channel.onClose(() => resolve('closed')));
     let welcomed = null;
 
@@ -2653,6 +4416,7 @@ if (
       mode: 'session',
       deviceId: device.id,
       pub: eph.publicDer.toString('base64'),
+      pqPub: pq.publicKey.toString('base64'),
       nonce: crypto.randomBytes(16).toString('base64'),
     });
     const ack = await new Promise((resolve) => {
@@ -2663,10 +4427,12 @@ if (
       setTimeout(() => resolve(null), 5000);
     });
     assert.ok(ack, 'host should answer hello');
-    const transcript = handshakeTranscript(helloRaw, ack.raw);
-    const keys = deriveHandshakeKeys({
+    const mlKemSharedSecret = mlKemDecapsulate(Buffer.from(ack.message.pqCt, 'base64'), pq.secretKey);
+    const transcript = handshakeTranscriptV2(helloRaw, ack.raw);
+    const keys = deriveHandshakeKeysV2({
       privateKey: eph.privateKey,
       peerPublicDer: Buffer.from(ack.message.pub, 'base64'),
+      mlKemSharedSecret,
       psk,
       transcript,
       isClient: true,
@@ -2686,12 +4452,18 @@ if (
     console.log('ok  revocation kills a connection parked before confirm');
   }
 
-  // Anonymous probes must not burn the pairing code.
+  // Anonymous v1 probes (which receive no serverConfirm) do not burn the
+  // pairing code; v2 probes (which receive serverConfirm immediately to close
+  // the MITM oracle) DO burn attempts and retire the code after 5 probes.
   {
     const net = await import('node:net');
-    const { REMOTE_PROTOCOL_VERSION, SecureChannel, createEphemeralKeyPair } = await import(
-      '../src/main/remote-crypto.js'
-    );
+    const {
+      HANDSHAKE_FRAME_BYTES,
+      REMOTE_PROTOCOL_VERSION,
+      SecureChannel,
+      createEphemeralKeyPair,
+      createEphemeralPqKeyPair,
+    } = await import('../src/main/remote-crypto.js');
     host.send('pair-again');
     const fresh = await host.waitFor('ready');
     await Promise.all(
@@ -2699,7 +4471,7 @@ if (
         const socket = net.connect(port, '127.0.0.1');
         socket.on('error', () => {});
         await new Promise((resolve) => socket.on('connect', resolve));
-        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
         const acked = new Promise((resolve) => {
           channel.onMessage((message) => {
             if (message.t === 'helloAck') resolve();
@@ -2710,7 +4482,7 @@ if (
         const eph = createEphemeralKeyPair();
         channel.send({
           t: 'hello',
-          v: REMOTE_PROTOCOL_VERSION,
+          v: 1,
           mode: 'pair',
           pub: eph.publicDer.toString('base64'),
           nonce: crypto.randomBytes(16).toString('base64'),
@@ -2721,9 +4493,42 @@ if (
     );
     host.send('state');
     const { state: after } = await host.waitFor('state');
-    assert.ok(after.host.pairing, 'anonymous probes must not destroy the pairing code');
+    assert.ok(after.host.pairing, 'anonymous v1 probes must not destroy the pairing code');
     assert.equal(after.host.pairing.code, fresh.code);
-    console.log('ok  anonymous probes cannot burn the pairing code');
+    console.log('ok  anonymous v1 probes cannot burn the pairing code');
+
+    // On v2, serverConfirm is sent before client confirm, so 5 v2 pair probes
+    // that disconnect immediately MUST burn all 5 attempts and retire the code!
+    for (let i = 0; i < 5; i += 1) {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      await new Promise((resolve) => socket.on('connect', resolve));
+      const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
+      const sawServerConfirm = new Promise((resolve) => {
+        channel.onMessage((message) => {
+          if (message.t === 'confirm') resolve(true);
+        });
+        channel.onClose(() => resolve(false));
+        setTimeout(() => resolve(false), 1000);
+      });
+      const eph = createEphemeralKeyPair();
+      const pq = createEphemeralPqKeyPair();
+      channel.send({
+        t: 'hello',
+        v: REMOTE_PROTOCOL_VERSION,
+        mode: 'pair',
+        pub: eph.publicDer.toString('base64'),
+        pqPub: pq.publicKey.toString('base64'),
+        nonce: crypto.randomBytes(16).toString('base64'),
+      });
+      assert.equal(await sawServerConfirm, true, 'v2 pair host must send serverConfirm first');
+      socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    host.send('state');
+    const { state: afterV2Probes } = await host.waitFor('state');
+    assert.equal(afterV2Probes.host.pairing, null, '5 v2 pair probes receiving serverConfirm must retire the code');
+    console.log('ok  v2 server-first confirm burns attempt budget even on immediate disconnect');
   }
 
   // Sockets parked BEFORE a code exists must not be able to burn it either:
@@ -2731,9 +4536,13 @@ if (
   // Only guesses against a live code may count against the attempt cap.
   {
     const net = await import('node:net');
-    const { REMOTE_PROTOCOL_VERSION, SecureChannel, createEphemeralKeyPair } = await import(
-      '../src/main/remote-crypto.js'
-    );
+    const {
+      HANDSHAKE_FRAME_BYTES,
+      REMOTE_PROTOCOL_VERSION,
+      SecureChannel,
+      createEphemeralKeyPair,
+      createEphemeralPqKeyPair,
+    } = await import('../src/main/remote-crypto.js');
     // Retire the current code so these connections say hello with none active
     // — that is the case the attempt cap must not charge them for.
     host.send('cancel-pairing');
@@ -2743,7 +4552,7 @@ if (
         const socket = net.connect(port, '127.0.0.1');
         socket.on('error', () => {});
         await new Promise((resolve) => socket.on('connect', resolve));
-        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
         let resolveAck;
         let resolveClosed;
         const closed = new Promise((resolve) => {
@@ -2767,11 +4576,13 @@ if (
           resolveClosed();
         });
         const eph = createEphemeralKeyPair();
+        const pq = createEphemeralPqKeyPair();
         channel.send({
           t: 'hello',
           v: REMOTE_PROTOCOL_VERSION,
           mode: 'pair',
           pub: eph.publicDer.toString('base64'),
+          pqPub: pq.publicKey.toString('base64'),
           nonce: crypto.randomBytes(16).toString('base64'),
         });
         await acked;
@@ -2803,16 +4614,20 @@ if (
   // attempt cap must follow the code that was actually challenged.
   {
     const net = await import('node:net');
-    const { REMOTE_PROTOCOL_VERSION, SecureChannel, createEphemeralKeyPair } = await import(
-      '../src/main/remote-crypto.js'
-    );
+    const {
+      HANDSHAKE_FRAME_BYTES,
+      REMOTE_PROTOCOL_VERSION,
+      SecureChannel,
+      createEphemeralKeyPair,
+      createEphemeralPqKeyPair,
+    } = await import('../src/main/remote-crypto.js');
     // A code is live now (previous block). Hello against it, then regenerate.
     const stale = await Promise.all(
       Array.from({ length: 5 }, async () => {
         const socket = net.connect(port, '127.0.0.1');
         socket.on('error', () => {});
         await new Promise((resolve) => socket.on('connect', resolve));
-        const channel = new SecureChannel(socket, { maxFrame: 4096 });
+        const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
         let resolveAck;
         let resolveClosed;
         const closed = new Promise((resolve) => {
@@ -2836,11 +4651,13 @@ if (
           resolveClosed();
         });
         const eph = createEphemeralKeyPair();
+        const pq = createEphemeralPqKeyPair();
         channel.send({
           t: 'hello',
           v: REMOTE_PROTOCOL_VERSION,
           mode: 'pair',
           pub: eph.publicDer.toString('base64'),
+          pqPub: pq.publicKey.toString('base64'),
           nonce: crypto.randomBytes(16).toString('base64'),
         });
         await acked;
@@ -2875,13 +4692,16 @@ if (
   {
     const net = await import('node:net');
     const {
+      HANDSHAKE_FRAME_BYTES,
       REMOTE_PROTOCOL_VERSION,
       SecureChannel,
       confirmationMac,
       createEphemeralKeyPair,
-      deriveHandshakeKeys,
-      handshakeTranscript,
-      pairingCodeToPsk,
+      createEphemeralPqKeyPair,
+      deriveHandshakeKeysV2,
+      handshakeTranscriptV2,
+      mlKemDecapsulate,
+      pairingCodeToPskV2,
     } = await import('../src/main/remote-crypto.js');
 
     const guessPort = port + 1;
@@ -2891,21 +4711,24 @@ if (
       ORION_REMOTE_TEST_PORT: String(guessPort),
     });
     await guessHost.waitFor('ready');
+    const wrongPsk = pairingCodeToPskV2('WRON-GCOD-EWRO');
     for (let index = 0; index < 5; index += 1) {
       const socket = net.connect(guessPort, '127.0.0.1');
       socket.on('error', () => {});
       await new Promise((resolve) => socket.on('connect', resolve));
-      const channel = new SecureChannel(socket, { maxFrame: 4096 });
+      const channel = new SecureChannel(socket, { maxFrame: HANDSHAKE_FRAME_BYTES });
       const closed = new Promise((resolve) => {
         channel.onClose(() => resolve());
         setTimeout(resolve, 1000);
       });
       const eph = createEphemeralKeyPair();
+      const pq = createEphemeralPqKeyPair();
       const helloRaw = channel.send({
         t: 'hello',
         v: REMOTE_PROTOCOL_VERSION,
         mode: 'pair',
         pub: eph.publicDer.toString('base64'),
+        pqPub: pq.publicKey.toString('base64'),
         nonce: crypto.randomBytes(16).toString('base64'),
       });
       // A real guess: a well-formed confirm derived from the WRONG code.
@@ -2916,11 +4739,13 @@ if (
         setTimeout(() => resolve(null), 3000);
       });
       if (!ack) break;
-      const transcript = handshakeTranscript(helloRaw, ack.raw);
-      const keys = deriveHandshakeKeys({
+      const mlKemSharedSecret = mlKemDecapsulate(Buffer.from(ack.message.pqCt, 'base64'), pq.secretKey);
+      const transcript = handshakeTranscriptV2(helloRaw, ack.raw);
+      const keys = deriveHandshakeKeysV2({
         privateKey: eph.privateKey,
         peerPublicDer: Buffer.from(ack.message.pub, 'base64'),
-        psk: pairingCodeToPsk('WRON-GCOD-EWRO-NGCO'),
+        mlKemSharedSecret,
+        psk: wrongPsk,
         transcript,
         isClient: true,
       });
@@ -3016,6 +4841,38 @@ if (
     assert.equal(written.length, 10, 'duplicate-offset chunk must not corrupt file size');
     assert.equal(written, 'helloworld');
     console.log('ok  pipelined duplicate-offset legacy attachment chunks are serialized cleanly');
+  }
+
+  // Packaged plaintext secret migration & fail-closed rejection, plus PQ/auth/revocation/frame/resume suite.
+  {
+    const failClosedPackaged = spawnRole('packaged-plaintext-migrate', {
+      ORION_TEST_PACKAGED: '1',
+      ORION_TEST_SAFE_STORAGE: '0',
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'packaged-plain-fail'),
+    });
+    const failRes = await failClosedPackaged.waitFor('packagedMigrateResult', 15_000);
+    assert.equal(failRes.state.available, false, 'packaged build without safeStorage must refuse plaintext secrets');
+    assert.equal(failRes.persisted.hostDevices[0].secret.encrypted, false, 'failed load must not corrupt file');
+
+    const migratePackaged = spawnRole('packaged-plaintext-migrate', {
+      ORION_TEST_PACKAGED: '1',
+      ORION_TEST_SAFE_STORAGE: '1',
+      ORION_TEST_STORAGE_BACKEND: 'gnome_libsecret',
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'packaged-plain-ok'),
+    });
+    const migRes = await migratePackaged.waitFor('packagedMigrateResult', 15_000);
+    assert.equal(migRes.state.available, true, 'packaged build with safeStorage must auto-migrate plaintext secrets');
+    assert.equal(migRes.persisted.hostDevices[0].secret.encrypted, true, 'host device secret must be re-encrypted on disk');
+    assert.equal(migRes.persisted.remoteMachines[0].secret.encrypted, true, 'remote machine secret must be re-encrypted on disk');
+    console.log('ok  packaged builds auto-migrate plaintext secrets with safeStorage and fail closed without it');
+
+    const suite = spawnRole('pq-security-suite', {
+      ORION_REMOTE_TEST_PORT: String(port + 25),
+      ORION_TEST_USERDATA: path.join(tmpRoot, 'pq-security-suite'),
+    });
+    const suiteRes = await suite.waitFor('pqSecuritySuiteOk', 30_000);
+    assert.equal(suiteRes.kind, 'pqSecuritySuiteOk');
+    console.log('ok  PQ MITM closure, mutual account proof, anti-downgrade, access guards, revocation stop, relay isolation, frame bounds, and resume probe');
   }
 
   host.send('exit');

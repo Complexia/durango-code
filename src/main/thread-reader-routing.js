@@ -101,8 +101,9 @@ export const orionDeviceToolNamesForAccessMode = (accessMode) =>
 
 // The user's other machines (machine-tools.js), offered while remote control
 // can reach one. Listing and reading are pre-approved in every mode; running
-// commands and agents there only in Full access, so Workspace write asks for
-// each (Read only refuses them in the tool itself).
+// commands and agents there only in Full access (machine_exec is never exposed
+// or allowed below Full access), and remote-spawned turns (hopDepth >= 1) only
+// get read-only machine tools.
 export const ORION_MACHINE_READ_TOOL_NAMES = Object.freeze(['machine_list', 'machine_threads', 'machine_read_thread']);
 export const ORION_MACHINE_TOOL_NAMES = Object.freeze([
   ...ORION_MACHINE_READ_TOOL_NAMES,
@@ -111,8 +112,10 @@ export const ORION_MACHINE_TOOL_NAMES = Object.freeze([
   'machine_steer_agent',
   'machine_stop_agent',
 ]);
-export const orionMachineToolNamesForAccessMode = (accessMode) =>
-  accessMode === 'full-access' ? ORION_MACHINE_TOOL_NAMES : ORION_MACHINE_READ_TOOL_NAMES;
+export const orionMachineToolNamesForAccessMode = (accessMode, { hopDepth = 0 } = {}) =>
+  accessMode === 'full-access' && !(Number(hopDepth) >= 1)
+    ? ORION_MACHINE_TOOL_NAMES
+    : ORION_MACHINE_READ_TOOL_NAMES;
 
 // The thread's project notes (project-notes-tool.js) only read the person's
 // own notes, so every mode approves them. Served through `__tools` for the
@@ -129,7 +132,7 @@ export const ORION_LOADER_TOOL_NAME = 'load_tools';
 export const ORION_WAIT_SUBAGENTS_TOOL_NAME = 'wait_subagents';
 
 /** `name` is the unqualified orion tool name (e.g. `read_chat`). */
-export const isPreapprovedOrionTool = (name, accessMode) =>
+export const isPreapprovedOrionTool = (name, accessMode, { hopDepth = 0 } = {}) =>
   typeof name === 'string' &&
   (name === ORION_LOADER_TOOL_NAME ||
     // Only waits for subagents the run already started (background-subagents.js).
@@ -137,7 +140,7 @@ export const isPreapprovedOrionTool = (name, accessMode) =>
     orionBuiltinToolNamesForAccessMode(accessMode).includes(name) ||
     (name.startsWith('browser_') && (accessMode !== 'read-only' || BROWSER_READ_TOOL_NAMES.includes(name))) ||
     orionDeviceToolNamesForAccessMode(accessMode).includes(name) ||
-    orionMachineToolNamesForAccessMode(accessMode).includes(name) ||
+    orionMachineToolNamesForAccessMode(accessMode, { hopDepth }).includes(name) ||
     orionThemeToolNamesForAccessMode(accessMode).includes(name) ||
     orionAppToolNamesForAccessMode(accessMode).includes(name) ||
     orionComputerToolNamesForAccessMode(accessMode).includes(name) ||

@@ -14,7 +14,7 @@ import { reloadWhenRendererGone } from './main/renderer-recovery.js';
 import { installProcessErrorHandlers } from './main/process-error-handlers.js';
 import { writeFileAtomic, writeFileAtomicSync } from './main/atomic-write.js';
 import { INTERNAL_APP_NAME, PRODUCT_DISPLAY_NAME, devUserDataPath } from './main/app-identity.js';
-import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL } from './main/web-origin.js';
+import { DEFAULT_DEV_WEB_URL, DEFAULT_PACKAGED_WEB_URL, resolveDurangoWebUrl } from './main/web-origin.js';
 import { migrateWorkspaceSyncSettings } from './app/workspaceSyncConsent.ts';
 import { BASE_UI_ZOOM_FACTOR, migrateAppearanceSettings, zoomFactorForUiScale } from './shared/ui-scale.ts';
 import { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, dialog, Menu, nativeImage, powerMonitor, protocol, safeStorage, shell, systemPreferences, webContents, webFrameMain } from 'electron';
@@ -28,9 +28,9 @@ import { spawn } from 'node:child_process';
 import { getWhatsNew, markWhatsNewSeen } from './main/whats-new.js';
 import { relaunchApp } from './main/linux-relaunch.js';
 import { appUpdateDownloadedVersion, appUpdateState, checkForAppUpdate, getAppIconPath, initializeAppUpdater, installDownloadedLinuxUpdate, invalidateAppUpdateDownload, publishAppUpdateState, scheduleAppUpdateChecks, waitForAppUpdateStagedForInstall } from './main/app-updater.js';
-import { claudeSdkSessions, disposeAllClaudeSdkSessions, invalidateClaudeBinaryCache } from './main/claude-driver.js';
+import { claudeSdkSessions, disposeAllClaudeSdkSessions, disposeClaudeSdkSessionAndWait, interruptClaudeSdkRun, invalidateClaudeBinaryCache } from './main/claude-driver.js';
 import { unwatchUserActions } from './main/user-actions.js';
-import { redactSecrets, startSecretFileSweeps } from './main/secret-requests.js';
+import { cancelSecretRequests, redactSecrets, startSecretFileSweeps } from './main/secret-requests.js';
 import { devServerUrlForPort, killDevServers, listDevServers } from './main/dev-servers.js';
 import { buildUsageReport, createUsageStore, latestCodexLimits } from './main/usage-stats.js';
 import { loadUsagePrices, refreshUsagePrices, usagePricesInfo } from './main/usage-pricing.js';
@@ -41,15 +41,16 @@ import { codexAppServerManager } from './main/codex-app-server-manager.js';
 import { codexGoalRunDrivers, codexSteerableRunDrivers } from './main/codex-driver.js';
 import { createCompletedCodexQuestions } from './main/codex-questions.js';
 import { getCurrentGitBranch } from './main/git-utils.js';
+import { fxSteerableRunDrivers } from './main/fx-driver.js';
 import { configureFxProvider, installFx, readFxConnections } from './main/fx-provider.js';
-import { antigravityRunDrivers } from './main/antigravity-driver.js';
+import { antigravityRunDrivers, cancelAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { clearCachedAntigravityAcpInfo, onCachedAntigravityPlanTierChanged, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
 import { readAntigravityOrchestratorConfig, writeAntigravityOrchestratorConfig } from './main/antigravity-settings.js';
 import { sweepOrphanAntigravityTempSessions } from './main/antigravity-session-files.js';
 import { guardVisualFrames } from './main/visual-tools.js';
 import { attachTextContextMenu } from './main/text-context-menu.js';
-import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, listMcpToolsFromBridgeSession, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
+import { callMcpToolFromBridgeSession, cancelPendingSubagentRequests, closeMcpBridge, listMcpToolsFromBridgeSession, mcpBridgeSessions, readMcpResourceFromBridgeSession, startLegacyMcpCleanup } from './main/mcp-bridge.js';
 import { DurangoError, createDurangoClient, createDurangoCredentials, createMockDurangoClient } from './main/durango-client.js';
 import { createProfileMemoryCache, durangoErrorText, setDurangoToolsClient } from './main/durango-tools.js';
 import { readImportableSessions, scanImportableSessions } from './main/session-import.js';
@@ -100,7 +101,7 @@ import browserReplWorkerSource from './main/browser/repl-worker.cjs?raw';
 import { fetchRelayApiJson, fetchRemotePairingProofJson } from './main/remote-api.js';
 import { externalWebUrl, openExternalWebUrl } from './main/linked-navigation.js';
 import { rendererCspResponseHeaders } from './renderer-csp.js';
-import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
+import { configureRemoteControl, fetchRemoteLinkedMedia, fetchRemoteThread, forwardAgentEventToRemote, handleRemoteControlSystemResume, handleRemoteControlSystemSuspend, initRemoteControl, migrateRemoteControlUserId, notifyRemoteAntigravityHealthChanged, notifyRemoteControlAccountChanged, notifyRemoteCommandRendererLost, notifyRemoteWorkspaceChanged, pushSkillToRemote, shutdownRemoteControl, waitForRemoteControlPersistence } from './main/remote-control.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
 import { setThreadReaderRemoteFetch } from './main/thread-reader.js';
@@ -398,18 +399,12 @@ const randomBase64Url = (byteLength = 32) => base64Url(crypto.randomBytes(byteLe
 
 const sha256Base64Url = (value) => base64Url(crypto.createHash('sha256').update(value).digest());
 
-const getDurangoWebUrl = () => {
-  // Packaged builds talk to durango.sh; development defaults to the local
-  // Durango dev server. DURANGO_URL (or the older ORION_WEB_URL) overrides
-  // either. Every HTTP API the desktop uses, the Durango API included, lives
-  // on this one origin.
-  const defaultWebUrl = app.isPackaged ? DEFAULT_PACKAGED_WEB_URL : DEFAULT_DEV_WEB_URL;
-  const rawUrl = process.env.DURANGO_URL || process.env.ORION_WEB_URL || defaultWebUrl;
-  const url = new URL(rawUrl);
-  url.hash = '';
-  url.search = '';
-  return url;
-};
+const getDurangoWebUrl = () =>
+  // Packaged builds always talk to durango.sh and ignore DURANGO_URL /
+  // ORION_WEB_URL overrides so untrusted env vars cannot redirect desktop auth
+  // or bearer tokens. Development defaults to the local Durango dev server and
+  // honors those overrides.
+  resolveDurangoWebUrl({ isPackaged: app.isPackaged, env: process.env });
 
 const remotePairingProofRequest = async (method, body, token, { signal } = {}) => {
   const { response, data } = await fetchRemotePairingProofJson({
@@ -438,9 +433,15 @@ const createRemotePairingProof = async ({ token, challenge, machineId, signal })
   return data.proof;
 };
 
-const verifyRemotePairingProof = async ({ proof, challenge, machineId, signal }) => {
+const verifyRemotePairingProof = async ({ proof, challenge, machineId, token, signal }) => {
   try {
-    const data = await remotePairingProofRequest('PUT', { proof, challenge, machineId }, null, { signal });
+    let bearerToken = typeof token === 'string' && token.trim() ? token.trim() : '';
+    if (!bearerToken) {
+      const session = await readAccountSession().catch(() => null);
+      bearerToken = typeof session?.token === 'string' && session.token.trim() ? session.token.trim() : '';
+    }
+    if (!bearerToken) return null;
+    const data = await remotePairingProofRequest('PUT', { proof, challenge, machineId }, bearerToken, { signal });
     return typeof data?.userId === 'string' && data.userId ? data.userId : null;
   } catch {
     return null;
@@ -471,12 +472,14 @@ const relayApiRequest = async (apiPath, body, { signal, method, allowNotFound = 
   });
   if (allowNotFound && response.status === 404) return null;
   if (!response.ok) {
-    throw new Error(
+    const error = new Error(
       data?.error ||
         (response.status === 404
           ? 'Durango Cloud does not support internet remote control yet.'
           : 'Durango Cloud refused the relay request.')
     );
+    error.status = response.status;
+    throw error;
   }
   return data;
 };
@@ -1509,10 +1512,54 @@ app.whenReady().then(async () => {
   protocol.handle(SOURCE_ATTACHMENT_PROTOCOL, sourceAttachments.handle);
   protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
 
+  const getAllowedAttachmentLocalRoots = async () => {
+    const roots = new Set();
+    const addRoot = (candidate) => {
+      if (typeof candidate !== 'string') return;
+      const trimmed = candidate.trim();
+      if (trimmed) roots.add(trimmed);
+    };
+
+    addRoot(getAttachmentDirectoryPath());
+    const homeDir = os.homedir();
+    const agyCliHome =
+      typeof process.env.ANTIGRAVITY_CLI_HOME === 'string' && process.env.ANTIGRAVITY_CLI_HOME.trim()
+        ? process.env.ANTIGRAVITY_CLI_HOME.trim()
+        : path.join(homeDir, '.gemini', 'antigravity-cli');
+    addRoot(path.join(path.resolve(agyCliHome), 'brain'));
+    const grokHome =
+      typeof process.env.GROK_HOME === 'string' && process.env.GROK_HOME.trim()
+        ? process.env.GROK_HOME.trim()
+        : path.join(homeDir, '.grok');
+    addRoot(path.join(path.resolve(grokHome), 'sessions'));
+    addRoot(path.join(homeDir, '.claude', 'projects'));
+    addRoot(path.join(homeDir, '.claude', 'plans'));
+    addRoot(path.join(homeDir, '.codex', 'sessions'));
+    addRoot(path.join(homeDir, '.durango', 'ws'));
+
+    const [state, threadsIndex] = await Promise.all([
+      readPersistedStoreState().catch(() => null),
+      readThreadsIndex().catch(() => null),
+    ]);
+    if (state) {
+      addRoot(state.noProject?.path);
+      for (const project of Array.isArray(state.projects) ? state.projects : []) {
+        addRoot(project?.path);
+      }
+    }
+    for (const entry of Array.isArray(threadsIndex?.entries) ? threadsIndex.entries : []) {
+      addRoot(entry?.shell?.durangoWorkspace?.workingDir);
+      addRoot(entry?.shell?.durangoWorkspace?.path);
+    }
+    return [...roots];
+  };
+
   protocol.handle(
     attachmentProtocol,
     createAttachmentProtocolHandler({
       getAttachmentDirectoryPath,
+      getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
+      getAllowedLocalRoots: getAllowedAttachmentLocalRoots,
       resolveRemoteMedia: async (input) => {
         await remoteControlReady;
         return fetchRemoteLinkedMedia(input);
@@ -1551,6 +1598,103 @@ app.whenReady().then(async () => {
       remoteAntigravityHealthCollector?.notifyPlanTierChanged?.();
     });
 
+    const stopRemoteOwnedThreadTurn = async (input) => {
+      const targetThreadId =
+        typeof input === 'string'
+          ? input.trim()
+          : typeof input?.threadId === 'string'
+            ? input.threadId.trim()
+            : '';
+      if (!targetThreadId) return false;
+      const stopReason =
+        typeof input === 'object' && typeof input?.reason === 'string' && input.reason.trim()
+          ? input.reason.trim()
+          : 'Remote control stopped.';
+      let stoppedAny = false;
+
+      for (const starting of startingAgentRuns.values()) {
+        if (starting?.threadId !== targetThreadId) continue;
+        starting.aborted = true;
+        starting.terminateBackground = true;
+        starting.abortError = stopReason;
+        starting.abortController?.abort(new Error(stopReason));
+        stoppedAny = true;
+      }
+
+      for (const bridgeSession of mcpBridgeSessions.values()) {
+        if (bridgeSession?.threadId !== targetThreadId) continue;
+        bridgeSession.turnGeneration = (bridgeSession.turnGeneration ?? 0) + 1;
+        if (!bridgeSession.abortController?.signal?.aborted) {
+          bridgeSession.abortController?.abort(new Error(stopReason));
+        }
+        cancelSecretRequests({ owner: bridgeSession });
+        stoppedAny = true;
+      }
+
+      const tasks = [];
+
+      const claudeSession = claudeSdkSessions.get(targetThreadId);
+      if (claudeSession) {
+        const claudeRunIds = [
+          ...new Set([
+            ...(Array.isArray(claudeSession.activeTurns)
+              ? claudeSession.activeTurns.map((turn) => turn?.runId).filter(Boolean)
+              : []),
+            ...(claudeSession.backgroundRunId ? [claudeSession.backgroundRunId] : []),
+          ]),
+        ];
+        stoppedAny = true;
+        if (claudeRunIds.length > 0) {
+          for (const runId of claudeRunIds) {
+            tasks.push(
+              interruptClaudeSdkRun(runId, { terminateBackground: true }).catch(() => false)
+            );
+          }
+        } else {
+          claudeSession.userInputs?.cancelAll?.();
+          tasks.push(disposeClaudeSdkSessionAndWait(targetThreadId).catch(() => false));
+        }
+      }
+
+      for (const [runId, run] of [...activeAgentRuns.entries()]) {
+        if (run?.threadId !== targetThreadId) continue;
+        stoppedAny = true;
+        stoppedAgentRuns.add(runId);
+        activeAgentRuns.delete(runId);
+        tasks.push(
+          (async () => {
+            try {
+              await codexSteerableRunDrivers.get(runId)?.dispose?.();
+            } catch {}
+            codexSteerableRunDrivers.delete(runId);
+            fxSteerableRunDrivers.delete(runId);
+            if (antigravityRunDrivers.has(runId)) {
+              try {
+                await cancelAntigravityRun(runId);
+              } catch {}
+              antigravityRunDrivers.delete(runId);
+            }
+            const goalDriver = codexGoalRunDrivers.get(runId);
+            if (goalDriver) {
+              codexGoalRunDrivers.delete(runId);
+              try {
+                await Promise.race([
+                  goalDriver.stopGoalRun(),
+                  new Promise((resolve) => setTimeout(resolve, 2000)),
+                ]);
+              } catch {}
+            }
+            await killAgentChild(run.child, run.threadId);
+          })()
+        );
+      }
+
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
+      }
+      return stoppedAny;
+    };
+
     return initRemoteControl({
       readSession: () => readAccountSession(),
       readStoreState: () => readPersistedStoreState(),
@@ -1562,6 +1706,35 @@ app.whenReady().then(async () => {
       getAntigravityHealth: (opts) => remoteAntigravityHealthCollector.getCachedSnapshot(opts),
       broadcast: (channel, payload) => sendToAllWindows(channel, payload),
       dispatchRendererCommand: (payload) => dispatchRemoteCommand(payload),
+      stopTurn: (input) => stopRemoteOwnedThreadTurn(input),
+      hasLiveRenderer: () => BrowserWindow.getAllWindows().some((win) => !win.isDestroyed()),
+      applyRemoteHopRestriction: (threadId, { hopDepth, remoteOriginChain } = {}) => {
+        const nextHop = Number.isFinite(Number(hopDepth)) && Number(hopDepth) > 0
+          ? Math.floor(Number(hopDepth))
+          : 0;
+        if (nextHop <= 0) return;
+        const incomingChain = Array.isArray(remoteOriginChain)
+          ? remoteOriginChain.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim())
+          : [];
+        const claudeSession = claudeSdkSessions.get(threadId);
+        if (claudeSession) {
+          claudeSession.hopDepth = Math.max(Number(claudeSession.hopDepth) || 0, nextHop);
+          if (incomingChain.length > 0) {
+            claudeSession.remoteOriginChain = [
+              ...new Set([...(Array.isArray(claudeSession.remoteOriginChain) ? claudeSession.remoteOriginChain : []), ...incomingChain]),
+            ];
+          }
+        }
+        for (const bridgeSession of mcpBridgeSessions.values()) {
+          if (bridgeSession?.threadId !== threadId) continue;
+          bridgeSession.hopDepth = Math.max(Number(bridgeSession.hopDepth) || 0, nextHop);
+          if (incomingChain.length > 0) {
+            bridgeSession.remoteOriginChain = [
+              ...new Set([...(Array.isArray(bridgeSession.remoteOriginChain) ? bridgeSession.remoteOriginChain : []), ...incomingChain]),
+            ];
+          }
+        }
+      },
       // A run a controller follows ended: the renderer saves its threads now
       // (controllers read the finished turn from the saved file).
       flushRendererThreads: () => sendToAllWindows('remote:flushThreads', null),
@@ -1750,6 +1923,7 @@ app.whenReady().then(async () => {
       deployWatcher.suspend();
       suspendWorkspaceSync();
       setOpenFileWatchersSuspended(true);
+      handleRemoteControlSystemSuspend();
     });
     powerMonitor.on('resume', () => {
       dispatchWorker.resume();
@@ -1757,6 +1931,7 @@ app.whenReady().then(async () => {
       deployWatcher.resume();
       resumeWorkspaceSync();
       setOpenFileWatchersSuspended(false);
+      handleRemoteControlSystemResume();
     });
 
     // Seed workspace sync, Durango dispatch, and deploy watcher from the

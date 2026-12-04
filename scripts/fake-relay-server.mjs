@@ -118,14 +118,21 @@ const decodeTicket = (value) => {
 /**
  * @param {{ pingIntervalMs?: number, dialTimeoutMs?: number }} options
  */
-export const startFakeRelay = async ({ pingIntervalMs = 30_000, dialTimeoutMs = 10_000 } = {}) => {
+export const startFakeRelay = async ({
+  pingIntervalMs = 30_000,
+  dialTimeoutMs = 10_000,
+  emitJoinToken = true,
+} = {}) => {
   const hosts = new Map(); // machineId -> { connection, ownerId, dials: Map }
+  const dialsByJoinToken = new Map(); // joinToken -> { machineId, streamId, entry, dial }
   const sockets = new Set();
   const stats = {
     upgrades: 0,
     hostSockets: 0,
     connects: 0,
     streams: 0,
+    joinTokenStreams: 0,
+    ticketStreams: 0,
     spliced: 0,
     pongs: 0,
     rejected: [],
@@ -267,6 +274,7 @@ export const startFakeRelay = async ({ pingIntervalMs = 30_000, dialTimeoutMs = 
         if (hosts.get(ticket.machineId) === entry) hosts.delete(ticket.machineId);
         for (const dial of entry.dials.values()) {
           clearTimeout(dial.timer);
+          if (dial.joinToken) dialsByJoinToken.delete(dial.joinToken);
           dial.controller.close(4404);
         }
         entry.dials.clear();
@@ -290,27 +298,49 @@ export const startFakeRelay = async ({ pingIntervalMs = 30_000, dialTimeoutMs = 
         return;
       }
       const streamId = crypto.randomUUID();
+      const joinToken = emitJoinToken ? crypto.randomBytes(24).toString('base64url') : null;
       const timer = setTimeout(() => {
         entry.dials.delete(streamId);
+        if (joinToken) dialsByJoinToken.delete(joinToken);
         stats.rejected.push({ path: url.pathname, code: 4408 });
         connection.close(4408);
       }, dialTimeoutMs);
       timer.unref?.();
-      entry.dials.set(streamId, { controller: connection, timer });
+      const dial = { controller: connection, timer, joinToken };
+      entry.dials.set(streamId, dial);
+      if (joinToken) dialsByJoinToken.set(joinToken, { machineId, streamId, entry, dial });
       connection.onClose = () => {
-        const dial = entry.dials.get(streamId);
-        if (!dial) return;
-        clearTimeout(dial.timer);
+        const current = entry.dials.get(streamId);
+        if (!current) return;
+        clearTimeout(current.timer);
         entry.dials.delete(streamId);
+        if (current.joinToken) dialsByJoinToken.delete(current.joinToken);
       };
-      entry.connection.sendJson({ t: 'dial', streamId });
+      entry.connection.sendJson(joinToken ? { t: 'dial', streamId, joinToken } : { t: 'dial', streamId });
       return;
     }
 
     if (url.pathname === '/v1/stream') {
       stats.streams += 1;
       const streamId = url.searchParams.get('stream') ?? '';
+      const joinToken = url.searchParams.get('joinToken');
       const connection = accept(request, socket);
+      if (joinToken) {
+        stats.joinTokenStreams += 1;
+        const bound = dialsByJoinToken.get(joinToken);
+        if (!bound || bound.streamId !== streamId || bound.entry.dials.get(streamId) !== bound.dial) {
+          stats.rejected.push({ path: url.pathname, code: 4401 });
+          connection.close(4401);
+          return;
+        }
+        dialsByJoinToken.delete(joinToken);
+        clearTimeout(bound.dial.timer);
+        bound.entry.dials.delete(streamId);
+        bound.dial.controller.onClose = null;
+        splice(bound.dial.controller, connection);
+        return;
+      }
+      stats.ticketStreams += 1;
       if (!ticket || ticket.role !== 'host') {
         stats.rejected.push({ path: url.pathname, code: 4401 });
         connection.close(4401);
@@ -324,6 +354,7 @@ export const startFakeRelay = async ({ pingIntervalMs = 30_000, dialTimeoutMs = 
         connection.close(4401);
         return;
       }
+      if (dial.joinToken) dialsByJoinToken.delete(dial.joinToken);
       clearTimeout(dial.timer);
       entry.dials.delete(streamId);
       dial.controller.onClose = null;
@@ -347,11 +378,13 @@ export const startFakeRelay = async ({ pingIntervalMs = 30_000, dialTimeoutMs = 
       for (const socket of [...sockets]) socket.destroy();
       sockets.clear();
       hosts.clear();
+      dialsByJoinToken.clear();
     },
     async stop() {
       for (const socket of [...sockets]) socket.destroy();
       sockets.clear();
       hosts.clear();
+      dialsByJoinToken.clear();
       await new Promise((resolve) => server.close(resolve));
     },
   };

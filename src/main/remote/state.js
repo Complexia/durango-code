@@ -5,7 +5,10 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { app, safeStorage } from 'electron';
 import { sanitizeRemoteAntigravityHealth } from '../../remote-antigravity-health.js';
+import { HANDSHAKE_FRAME_BYTES } from '../remote-crypto.js';
 import { createRelayListener } from '../remote-transport.js';
+
+export { HANDSHAKE_FRAME_BYTES };
 
 // Shared constants, persisted/runtime state, network/firewall helpers,
 // account & relay lifecycle, and reconcile loop for the remote-control engine.
@@ -31,7 +34,7 @@ export const FAIL_WINDOW_MS = 10 * 60 * 1000;
 // that fits a handshake (a few hundred bytes) until encryption is up.
 export const MAX_INBOUND_CONNECTIONS = 32;
 export const MAX_INBOUND_PER_IP = 6;
-export const HANDSHAKE_FRAME_BYTES = 4096;
+export const MAX_SESSIONS_PER_DEVICE = 6;
 // Large saved threads travel as independently requested chunks. Base64 grows
 // each chunk by a third; 4 MiB leaves ample room for the response envelope and
 // authenticated-encryption overhead under MAX_FRAME_BYTES.
@@ -83,6 +86,12 @@ export const TRANSFER_SESSION_IDLE_MS = 60_000;
 // before the relay, briefly, and not again for a while once it failed.
 export const LAN_CONNECT_TIMEOUT_MS = 1500;
 export const LAN_RETRY_AFTER_MS = 2 * 60 * 1000;
+export const DIRECT_RETRY_AFTER_MS = 2 * 60 * 1000;
+export const HAPPY_EYEBALLS_DELAY_MS = 1500;
+export const LAN_UPGRADE_CHECK_INTERVAL_MS = 2 * 60 * 1000;
+export const CLIENT_HEARTBEAT_IDLE_MS = 45_000;
+export const CLIENT_HEARTBEAT_TIMEOUT_MS = 5_000;
+export const RESUME_PING_TIMEOUT_MS = 3_000;
 export const MAX_LAN_ADDRESSES = 6;
 // Uploads one session may hold open (unfinished) at once.
 export const MAX_OPEN_UPLOADS = 16;
@@ -177,6 +186,11 @@ export const remoteState = {
   deviceUploads: new Map(),
   // Learned local-network routes that just failed: machineId -> when.
   lanFailures: new Map(),
+  // Direct TCP routes that just failed: machineId -> when.
+  directFailures: new Map(),
+  // Active turns initiated by each paired controller: deviceId -> Set<threadId>.
+  deviceActiveTurns: new Map(),
+  suspendedAt: null,
   // Pairing connections are intentionally separate from reusable client
   // sessions, but must still be lifecycle-owned so disabling Remote Control can
   // abort a handshake or an in-flight account-proof request.
@@ -204,6 +218,7 @@ export const remoteState = {
     removeUnusedUploadFilesSync: () => {},
     closeClientSession: () => {},
     cancelHostUploadTransfers: () => {},
+    probeClientSessionsOnResume: () => {},
   },
 };
 
@@ -228,10 +243,30 @@ export const sanitizeThreadSidebarState = (value) => {
 
 // Anything but a known access mode is dropped rather than failing the
 // request, so peers with a newer option set still get their turn started.
-export const sanitizeAccessMode = (value) =>
-  value === 'read-only' || value === 'workspace-write' || value === 'full-access'
+export const ACCESS_MODE_RANK = {
+  'read-only': 0,
+  'workspace-write': 1,
+  'full-access': 2,
+};
+
+export const sanitizeAccessMode = (value) => {
+  if (value === 'auto') return 'workspace-write';
+  return value === 'read-only' || value === 'workspace-write' || value === 'full-access'
     ? value
     : undefined;
+};
+
+export const sanitizeHopDepth = (value) =>
+  Number.isInteger(value) && value >= 0 && value <= 16 ? value : undefined;
+
+export const sanitizeRemoteOriginChain = (value) => {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const cleaned = value
+    .slice(0, 16)
+    .map((entry) => (typeof entry === 'string' ? entry.trim().slice(0, 128) : ''))
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned : undefined;
+};
 
 // Provider-agnostic reasoning effort on the wire. The renderer maps it onto
 // the thread field for the turn's model (codex / claude / grok). Unknown
@@ -312,6 +347,8 @@ const decryptSecret = (stored) => {
       return null;
     }
   }
+  // Never silently load plaintext secrets in packaged builds without safeStorage.
+  if (app.isPackaged && !canUseSafeStorage()) return null;
   return typeof stored.value === 'string' ? stored.value : null;
 };
 
@@ -321,6 +358,7 @@ export const loadPersistedState = async () => {
   remoteState.remoteMachines = [];
   remoteState.hostDeviceAuthorizationGenerations.clear();
   let needsInitialSave = false;
+  let needsPlaintextMigration = false;
   try {
     const raw = await fs.readFile(getRemoteStateFilePath(), 'utf-8');
     const parsed = JSON.parse(raw);
@@ -338,6 +376,11 @@ export const loadPersistedState = async () => {
           : os.hostname(),
     };
     for (const entry of Array.isArray(parsed?.hostDevices) ? parsed.hostDevices : []) {
+      if (app.isPackaged && entry?.secret && entry.secret.encrypted !== true) {
+        const persistenceErr = pairingPersistenceUnavailable();
+        if (persistenceErr) throw new Error(persistenceErr);
+        needsPlaintextMigration = true;
+      }
       const secret = decryptSecret(entry?.secret);
       if (!secret) throw new Error('A controller credential could not be decrypted.');
       if (typeof entry?.id !== 'string' || !entry.id) {
@@ -350,9 +393,16 @@ export const loadPersistedState = async () => {
         secret,
         pairedAt: typeof entry.pairedAt === 'string' ? entry.pairedAt : null,
         lastSeenAt: typeof entry.lastSeenAt === 'string' ? entry.lastSeenAt : null,
+        minProtocolVersion:
+          Number.isInteger(entry?.minProtocolVersion) && entry.minProtocolVersion >= 2 ? entry.minProtocolVersion : 1,
       });
     }
     for (const entry of Array.isArray(parsed?.remoteMachines) ? parsed.remoteMachines : []) {
+      if (app.isPackaged && entry?.secret && entry.secret.encrypted !== true) {
+        const persistenceErr = pairingPersistenceUnavailable();
+        if (persistenceErr) throw new Error(persistenceErr);
+        needsPlaintextMigration = true;
+      }
       const secret = decryptSecret(entry?.secret);
       // A machine paired over the relay has no address of its own — the
       // machine id IS the route. Entries written before relay support always
@@ -376,6 +426,8 @@ export const loadPersistedState = async () => {
         userId: typeof entry.userId === 'string' ? entry.userId : null,
         secret,
         pairedAt: typeof entry.pairedAt === 'string' ? entry.pairedAt : null,
+        minProtocolVersion:
+          Number.isInteger(entry?.minProtocolVersion) && entry.minProtocolVersion >= 2 ? entry.minProtocolVersion : 1,
       });
     }
   } catch (error) {
@@ -388,7 +440,9 @@ export const loadPersistedState = async () => {
       remoteState.hostDevices = [];
       remoteState.remoteMachines = [];
       remoteState.hostDeviceAuthorizationGenerations.clear();
-      remoteState.stateError = 'Could not read the remote control pairing file. Remote control is unavailable.';
+      remoteState.stateError =
+        pairingPersistenceUnavailable() ??
+        'Could not read the remote control pairing file. Remote control is unavailable.';
       remoteState.stateLoaded = true;
       return;
     }
@@ -399,18 +453,22 @@ export const loadPersistedState = async () => {
   }
   const persistenceError = pairingPersistenceUnavailable();
   if (persistenceError) {
+    remoteState.hostDevices = [];
+    remoteState.remoteMachines = [];
     remoteState.stateError = persistenceError;
     remoteState.stateLoaded = true;
     return;
   }
-  // A newly minted identity must be durable before the engine is exposed.
-  // A write failure disables remote control without preventing Orion itself
-  // from finishing startup.
-  if (needsInitialSave) {
+  // A newly minted identity or migrated plaintext secret must be durable
+  // before the engine is exposed. A write failure disables remote control
+  // without preventing Orion itself from finishing startup.
+  if (needsInitialSave || needsPlaintextMigration) {
     try {
       await savePersistedState();
     } catch {
       remoteState.identity = null;
+      remoteState.hostDevices = [];
+      remoteState.remoteMachines = [];
       remoteState.stateLoaded = true;
       return;
     }
@@ -439,6 +497,7 @@ const writePersistedState = async () => {
       secret: encryptSecret(device.secret),
       pairedAt: device.pairedAt,
       lastSeenAt: device.lastSeenAt,
+      ...(device.minProtocolVersion >= 2 ? { minProtocolVersion: device.minProtocolVersion } : {}),
     })),
     remoteMachines: remoteState.remoteMachines.map((machine) => ({
       id: machine.id,
@@ -450,6 +509,7 @@ const writePersistedState = async () => {
       userId: machine.userId,
       secret: encryptSecret(machine.secret),
       pairedAt: machine.pairedAt,
+      ...(machine.minProtocolVersion >= 2 ? { minProtocolVersion: machine.minProtocolVersion } : {}),
     })),
   };
   // Written through a temp file: a torn write here would cost every pairing on
@@ -662,17 +722,24 @@ export const readLocalAntigravityHealth = ({ triggerRefresh = false } = {}) => {
 
 const clientStatus = (machineId) => {
   const session = remoteState.clientSessions.get(machineId);
-  if (!session) return { status: 'offline', error: null };
+  if (!session) return { status: 'offline', error: null, protocolVersion: null, pqSuite: null };
   if (session.ready) {
     return {
       status: 'connected',
       route: session.route,
       error: null,
+      protocolVersion: session.protocolVersion ?? null,
+      pqSuite: session.pqSuite ?? null,
       ...(session.antigravityHealth ? { antigravity: session.antigravityHealth } : {}),
     };
   }
-  if (session.connecting) return { status: 'connecting', error: null };
-  return { status: session.lastError ? 'error' : 'offline', error: session.lastError };
+  if (session.connecting) return { status: 'connecting', error: null, protocolVersion: null, pqSuite: null };
+  return {
+    status: session.lastError ? 'error' : 'offline',
+    error: session.lastError,
+    protocolVersion: null,
+    pqSuite: null,
+  };
 };
 
 export const getRemoteControlState = () => {
@@ -690,9 +757,14 @@ export const getRemoteControlState = () => {
         (remoteState.stateLoaded ? 'Remote control could not start on this machine.' : null),
     };
   }
-  const connectedDeviceIds = [...remoteState.hostSessions]
-    .filter((session) => session.ready)
-    .map((session) => session.deviceId);
+  const activeHostSessionsByDevice = new Map();
+  for (const session of remoteState.hostSessions) {
+    if (!session.ready || !session.deviceId) continue;
+    const prev = activeHostSessionsByDevice.get(session.deviceId);
+    if (!prev || (session.protocolVersion ?? 0) > (prev.protocolVersion ?? 0)) {
+      activeHostSessionsByDevice.set(session.deviceId, session);
+    }
+  }
   const localAntigravity = readLocalAntigravityHealth({
     triggerRefresh: Boolean(remoteState.settings.enabled && remoteState.currentUserId),
   });
@@ -720,13 +792,18 @@ export const getRemoteControlState = () => {
         remoteState.pairing && remoteState.pairing.expiresAt > Date.now()
           ? { code: remoteState.pairing.code, expiresAt: new Date(remoteState.pairing.expiresAt).toISOString() }
           : null,
-      devices: remoteState.hostDevices.map((device) => ({
-        id: device.id,
-        name: device.name,
-        pairedAt: device.pairedAt,
-        lastSeenAt: device.lastSeenAt,
-        connected: connectedDeviceIds.includes(device.id),
-      })),
+      devices: remoteState.hostDevices.map((device) => {
+        const activeSession = activeHostSessionsByDevice.get(device.id) ?? null;
+        return {
+          id: device.id,
+          name: device.name,
+          pairedAt: device.pairedAt,
+          lastSeenAt: device.lastSeenAt,
+          connected: Boolean(activeSession),
+          protocolVersion: activeSession?.protocolVersion ?? null,
+          pqSuite: activeSession?.pqSuite ?? null,
+        };
+      }),
     },
     machines: remoteState.remoteMachines.map((machine) => ({
       id: machine.id,
@@ -1092,6 +1169,19 @@ export const notifyRemoteControlAccountChanged = (session, { reconcile: shouldRe
   }
   if (!remoteState.deps || !shouldReconcile) return;
   void reconcile();
+};
+
+export const handleRemoteControlSystemSuspend = () => {
+  remoteState.suspendedAt = Date.now();
+};
+
+export const handleRemoteControlSystemResume = () => {
+  remoteState.suspendedAt = null;
+  if (remoteState.shuttingDown || !remoteState.stateLoaded || !remoteState.identity) return;
+  remoteState.lanFailures.clear();
+  remoteState.directFailures.clear();
+  remoteState.relayListener?.reconnectNow?.();
+  remoteState.hooks.probeClientSessionsOnResume?.();
 };
 
 export const shutdownRemoteControl = () => {

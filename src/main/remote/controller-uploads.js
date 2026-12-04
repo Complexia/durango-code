@@ -562,7 +562,7 @@ export const uploadAttachmentsToHost = async (machineId, attachments) => {
  * so it stays known here too, unless the host no longer has it.
  */
 export const settleHostUploads = (uploads, { ok, error } = {}) => {
-  const lostOnHost = !ok && /did not finish uploading/i.test(String(error ?? ''));
+  const lostOnHost = !ok && /did not finish uploading|revoked|no longer authorized/i.test(String(error ?? ''));
   for (const upload of uploads) {
     const transfer = upload?.transfer;
     if (!transfer) continue;
@@ -742,15 +742,18 @@ export const fetchRemoteLinkedFile = async ({
       ? baseDirs.filter((dir) => typeof dir === 'string' && dir.trim()).slice(0, 16)
       : [];
     const mediaOnly = media === true;
+    const linkedScope = {
+      ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
+      ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+      ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
+    };
 
     let first;
     try {
       first = await clientRequestRef(targetMachineId, {
         t: 'linkedFileRead',
         href: requestedHref,
-        ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
-        ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
-        ...(cleanBaseDirs.length ? { baseDirs: cleanBaseDirs } : {}),
+        ...linkedScope,
         ...(mediaOnly ? { media: true } : {}),
         offset: 0,
       });
@@ -803,6 +806,7 @@ export const fetchRemoteLinkedFile = async ({
           response = await clientRequestRef(targetMachineId, {
             t: 'linkedFileRead',
             href: resolvedPath,
+            ...linkedScope,
             offset,
           });
         } catch (error) {
@@ -869,6 +873,7 @@ export const fetchRemoteLinkedFile = async ({
           response = await clientRequestRef(targetMachineId, {
             t: 'linkedFileRead',
             href: resolvedPath,
+            ...linkedScope,
             ...(mediaOnly ? { media: true } : {}),
             offset,
           });

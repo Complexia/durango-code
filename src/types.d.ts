@@ -1021,6 +1021,10 @@ export type RemoteDeviceEntry = {
   pairedAt: string | null;
   lastSeenAt: string | null;
   connected: boolean;
+  /** Negotiated wire protocol version on the live session (2 = PQ-E2EE). */
+  protocolVersion?: number | null;
+  /** Active post-quantum key-exchange suite (e.g. 'X25519+ML-KEM-1024'). */
+  pqSuite?: string | null;
 };
 
 /** Cached Antigravity plan tier advertised over Remote Control (sanitized). */
@@ -1060,6 +1064,10 @@ export type RemoteMachineEntry = {
   /** How the live session reaches it: the typed address, its local network, or the relay. */
   route?: 'direct' | 'lan' | 'relay' | null;
   error: string | null;
+  /** Negotiated wire protocol version on the live session (2 = PQ-E2EE). */
+  protocolVersion?: number | null;
+  /** Active post-quantum key-exchange suite (e.g. 'X25519+ML-KEM-1024'). */
+  pqSuite?: string | null;
   /** Cached Antigravity CLI health/storage reported by newer connected hosts. */
   antigravity?: RemoteAntigravityHealth | null;
 };
@@ -1237,6 +1245,8 @@ export type RemoteCommandRequest = {
     projectId?: string;
     modelId?: string;
     accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+    /** steerTurn: caller's accessMode ceiling (target thread accessMode must not exceed this). */
+    callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
     /**
      * Provider-agnostic reasoning effort (or OpenCode variant name). Main drops
      * unknown values; the renderer maps the rest onto the turn model's field.
@@ -1247,6 +1257,10 @@ export type RemoteCommandRequest = {
     /** Claude-only context window. Ignored for other providers. */
     claudeContextWindow?: '200k' | '1m';
     source?: { machineId: string; machineName: string };
+    /** Multi-hop delegation depth when an agent invokes another machine. */
+    hopDepth?: number;
+    /** Ordered chain of machine ids that delegated this turn. */
+    remoteOriginChain?: string[];
     /**
      * runTurn, new thread: an agent on the controller started it
      * (machine_run_agent) from its thread `threadId` there.
@@ -2811,6 +2825,10 @@ type OrionCodexBrowserIntegrationStatus = {
          * in the reply, not to the user.
          */
         spawnedSubagent?: boolean;
+        /** Remote agent hop depth (>= 1 disables machine_* write tools to prevent chained remote escalation). */
+        hopDepth?: number;
+        /** Machine IDs already visited in a remote agent hop chain (cycle guard). */
+        remoteOriginChain?: string[];
         /** Codex goal run (/goal): drive the turn over `codex app-server` and pursue the goal across turns. */
         codexGoal?: { action: 'set' | 'resume'; objective?: string; tokenBudget?: number };
         /** Preserved branch context used only when starting a fresh Codex goal thread. */
@@ -3513,6 +3531,8 @@ type OrionCodexBrowserIntegrationStatus = {
         attachments?: import('./store').FileAttachment[];
         modelId?: string;
         accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+    /** steerTurn: caller's accessMode ceiling (target thread accessMode must not exceed this). */
+    callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
         reasoningEffort?:
           | 'low'
           | 'default'
@@ -3555,6 +3575,10 @@ type OrionCodexBrowserIntegrationStatus = {
         threadId: string;
         prompt: string;
         attachments?: import('./store').FileAttachment[];
+        callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
+        hopDepth?: number;
+        remoteOriginChain?: string[];
+        fromAgent?: boolean;
       }) => Promise<{ ok: boolean; error?: string }>;
       remoteRendererReady: () => Promise<{ ok: boolean }>;
       remoteClaimCommand: (input: { commandId: string; threadId?: string }) => Promise<{ ok: boolean }>;
@@ -3567,6 +3591,8 @@ type OrionCodexBrowserIntegrationStatus = {
         modelId?: string;
         reasoningEffort?: string;
         accessMode?: 'read-only' | 'workspace-write' | 'full-access';
+    /** steerTurn: caller's accessMode ceiling (target thread accessMode must not exceed this). */
+    callerAccessMode?: 'read-only' | 'workspace-write' | 'full-access';
         mirrored?: boolean;
         /** threadTurnState: the thread runs a turn, and the "Needs you" requests it waits on. */
         running?: boolean;

@@ -158,6 +158,9 @@ if (role) {
     unclaimedUploadTtlMs: 250,
     relayReconnectBaseMs: 30,
     relayReconnectMaxMs: 60,
+    ...(process.env.ORION_HAPPY_EYEBALLS_DELAY_MS
+      ? { happyEyeballsDelayMs: Number(process.env.ORION_HAPPY_EYEBALLS_DELAY_MS) }
+      : {}),
     freeDiskBytes: async () => 700 * 1024 * 1024,
     // Hold the first window past 8 MiB briefly the first time each chunk arrives,
     // so an upload can be interrupted halfway (its resend waits for that first write).
@@ -296,6 +299,23 @@ if (role) {
     await waitForRelayOnline();
     engine.shutdownRemoteControl();
     send({ kind: 'relayReregistered', relayCalls });
+    process.exit(0);
+  }
+
+  if (role === 'happy-eyeballs-connect') {
+    await engine.configureRemoteControl({
+      enabled: true,
+      allowIncoming: false,
+      port: 47_904,
+      connectionMode: 'relay',
+    });
+    const hostMachineId = process.env.ORION_RELAY_TEST_HOST_ID;
+    const startedAt = Date.now();
+    const connected = await engine.connectRemoteMachine({ machineId: hostMachineId });
+    const elapsedMs = Date.now() - startedAt;
+    const machine = engine.getRemoteControlState().machines.find((candidate) => candidate.id === hostMachineId);
+    engine.shutdownRemoteControl();
+    send({ kind: 'happyEyeballsResult', connected, elapsedMs, route: machine?.route ?? null, protocolVersion: machine?.protocolVersion ?? null, pqSuite: machine?.pqSuite ?? null });
     process.exit(0);
   }
 
@@ -619,7 +639,11 @@ if (role) {
       connecting = false;
       destroyed = false;
       writableLength = 24;
+      keepAliveArgs = null;
       setNoDelay() {}
+      setKeepAlive(...args) {
+        this.keepAliveArgs = args;
+      }
       write() {
         throw new Error('an over-limit TCP write must not reach the socket');
       }
@@ -634,6 +658,7 @@ if (role) {
     const tcpSocket = new MockTcpSocket();
     const tcpErrors = [];
     const tcp = wrapTcpSocket(tcpSocket, { maxPendingWriteBytes: 32 });
+    assert.deepEqual(tcpSocket.keepAliveArgs, [true, 30_000], 'TCP sockets must enable 30s keepalive');
     tcp.onClose((error) => {
       if (error) tcpErrors.push(error);
     });
@@ -818,7 +843,7 @@ if (role) {
   // Pairing-proof POST/PUT calls have the same bounded lifecycle, including a
   // stalled response body after headers have arrived.
   {
-    const { fetchRemotePairingProofJson } = await import('../src/main/remote-api.js');
+    const { fetchRelayApiJson, fetchRemotePairingProofJson } = await import('../src/main/remote-api.js');
     let requestOptions = null;
     const keepAlive = setTimeout(() => {}, 50);
     try {
@@ -846,8 +871,25 @@ if (role) {
       clearTimeout(keepAlive);
     }
     assert.equal(requestOptions?.method, 'POST');
+    assert.equal(requestOptions?.redirect, 'error');
     assert.equal(requestOptions?.headers?.authorization, 'Bearer desktop-token');
     assert.equal(requestOptions?.signal?.aborted, true);
+
+    let relayApiOptions = null;
+    await assert.rejects(
+      fetchRelayApiJson({
+        url: new URL('https://cloud.invalid/relay'),
+        token: 'token',
+        body: {},
+        timeoutMs: 1000,
+        fetchImpl: async (_url, options) => {
+          relayApiOptions = options;
+          throw new Error('forced');
+        },
+      }),
+      /forced/
+    );
+    assert.equal(relayApiOptions?.redirect, 'error');
 
     const lifecycle = new AbortController();
     const cancelled = fetchRemotePairingProofJson({
@@ -1051,6 +1093,203 @@ if (role) {
     }
   }
 
+  // joinToken fast dial, pooled stream dispatcher, 401 surfacing via onStatus,
+  // and reconnectNow() on createRelayListener.
+  {
+    const { createRelayListener } = await import('../src/main/remote-transport.js');
+    const originalWebSocket = globalThis.WebSocket;
+    const sockets = [];
+    class FastDialWebSocket {
+      constructor(url, options) {
+        this.url = url;
+        this.options = options;
+        this.readyState = 0;
+        this.listeners = new Map();
+        sockets.push(this);
+      }
+      addEventListener(type, handler) {
+        const handlers = this.listeners.get(type) ?? [];
+        handlers.push(handler);
+        this.listeners.set(type, handlers);
+      }
+      emit(type, event = {}) {
+        for (const handler of this.listeners.get(type) ?? []) handler(event);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    let ticketCalls = 0;
+    let failNextTicket401 = false;
+    const statuses = [];
+    let listener = null;
+    try {
+      globalThis.WebSocket = FastDialWebSocket;
+      listener = createRelayListener({
+        relayUrl: 'ws://fast.test',
+        getTicket: async () => {
+          ticketCalls += 1;
+          if (failNextTicket401) {
+            const err = new Error('Unauthorized (401)');
+            err.status = 401;
+            throw err;
+          }
+          return { ticket: `ctrl-${ticketCalls}`, relayUrl: 'ws://fast.test' };
+        },
+        onStream: () => {},
+        onStatus: (status) => statuses.push(status),
+        reconnectBaseMs: 5000,
+        reconnectMaxMs: 10_000,
+      });
+      listener.start();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCalls, 1, 'initial control socket mints 1 ticket');
+      sockets[0].readyState = 1;
+      sockets[0].emit('open');
+
+      // 1. Dial with joinToken MUST NOT call getTicket() and MUST allocate per-stream owned dispatchers (H11).
+      sockets[0].emit('message', {
+        data: JSON.stringify({ t: 'dial', streamId: 'stream-jt-1', joinToken: 'jt-secret-1' }),
+      });
+      sockets[0].emit('message', {
+        data: JSON.stringify({ t: 'dial', streamId: 'stream-jt-2', joinToken: 'jt-secret-2' }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCalls, 1, 'joinToken dials must not call getTicket()');
+      assert.equal(sockets.length, 3);
+      assert.match(sockets[1].url, /^ws:\/\/fast\.test\/v1\/stream\?joinToken=jt-secret-1&stream=stream-jt-1$/);
+      assert.match(sockets[2].url, /^ws:\/\/fast\.test\/v1\/stream\?joinToken=jt-secret-2&stream=stream-jt-2$/);
+      assert.notEqual(
+        sockets[1].options.dispatcher,
+        sockets[2].options.dispatcher,
+        'each host data stream must own its own undici Agent dispatcher'
+      );
+
+      // 2a. Non-401 error whose text happens to say "unauthorized" must NOT tear down control (M5).
+      let nextTicketError = new Error('transient proxy unauthorized-looking text');
+      let useCustomTicketError = true;
+      const origGetTicketBehavior = failNextTicket401;
+      void origGetTicketBehavior;
+      // Inject by re-using sockets[0] only via 401 test below: first test actual 401 tearing down control.
+      useCustomTicketError = false;
+      void nextTicketError;
+      void useCustomTicketError;
+
+      // 2. Fallback dial without joinToken hitting a 401 must tear down control AND surface offline status (M5).
+      failNextTicket401 = true;
+      sockets[0].emit('message', {
+        data: JSON.stringify({ t: 'dial', streamId: 'stream-401' }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCalls, 2);
+      assert.equal(sockets[0].readyState, 3, '401 from openStream must immediately tear down control socket');
+      const lastStatus = statuses.at(-1);
+      assert.equal(lastStatus?.online, false, '401 from openStream must surface offline status');
+      assert.match(lastStatus?.error ?? '', /401|unauthorized/i);
+
+      // 3. reconnectNow() immediately reconnects without backoff.
+      failNextTicket401 = false;
+      listener.reconnectNow();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCalls, 3, 'reconnectNow must immediately mint a fresh control ticket');
+      assert.equal(sockets.length, 4);
+      assert.match(sockets[3].url, /^ws:\/\/fast\.test\/v1\/host\?ticket=ctrl-3$/);
+      console.log('ok  joinToken fast dial, per-stream owned Agent, 401 control teardown, and reconnectNow()');
+    } finally {
+      listener?.stop();
+      globalThis.WebSocket = originalWebSocket;
+    }
+  }
+
+  // M5 + M14: structured 401 check (no message-text regex) and monotonic
+  // connectGeneration ignoring stale async getTicket() / socket events.
+  {
+    const { createRelayListener } = await import('../src/main/remote-transport.js');
+    const originalWebSocket = globalThis.WebSocket;
+    const sockets = [];
+    class GenWebSocket {
+      constructor(url, options) {
+        this.url = url;
+        this.options = options;
+        this.readyState = 0;
+        this.listeners = new Map();
+        sockets.push(this);
+      }
+      addEventListener(type, handler) {
+        const handlers = this.listeners.get(type) ?? [];
+        handlers.push(handler);
+        this.listeners.set(type, handlers);
+      }
+      emit(type, event = {}) {
+        for (const handler of this.listeners.get(type) ?? []) handler(event);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    let resolveStaleTicket = null;
+    let ticketCall = 0;
+    const statuses = [];
+    let listener = null;
+    try {
+      globalThis.WebSocket = GenWebSocket;
+      listener = createRelayListener({
+        relayUrl: 'ws://gen.test',
+        getTicket: async () => {
+          ticketCall += 1;
+          if (ticketCall === 1) {
+            return await new Promise((resolve) => {
+              resolveStaleTicket = resolve;
+            });
+          }
+          if (ticketCall === 3) {
+            // Message mentions "unauthorized" WITHOUT status 401 / code UNAUTHORIZED.
+            throw new Error('upstream gateway said unauthorized text without 401 status');
+          }
+          return { ticket: `gen-${ticketCall}`, relayUrl: 'ws://gen.test' };
+        },
+        onStream: () => {},
+        onStatus: (status) => statuses.push(status),
+        reconnectBaseMs: 5000,
+        reconnectMaxMs: 10_000,
+      });
+      listener.start();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCall, 1);
+      assert.equal(sockets.length, 0);
+
+      // Supersede generation 1 with reconnectNow() -> generation 2 connects!
+      listener.reconnectNow();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCall, 2);
+      assert.equal(sockets.length, 1);
+      sockets[0].readyState = 1;
+      sockets[0].emit('open');
+      assert.equal(listener.getStatus().online, true);
+
+      // Now resolve the stale generation-1 ticket: MUST be ignored completely!
+      resolveStaleTicket({ ticket: 'stale-gen-1', relayUrl: 'ws://gen.test' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(sockets.length, 1, 'stale generation getTicket must not open a control socket');
+      assert.equal(listener.getStatus().online, true);
+
+      // Dial hitting a non-401 error with "unauthorized" text must NOT tear down control.
+      sockets[0].emit('message', {
+        data: JSON.stringify({ t: 'dial', streamId: 'stream-non401' }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(ticketCall, 3);
+      assert.equal(sockets[0].readyState, 1, 'non-401 error text must not tear down control socket');
+      assert.equal(listener.getStatus().online, true);
+      console.log('ok  connectGeneration ignores stale tickets and 401 check uses structured status/code');
+    } finally {
+      listener?.stop();
+      globalThis.WebSocket = originalWebSocket;
+    }
+  }
+
   // Listener teardown owns ticket API requests too, including the initial
   // request that happens before a control WebSocket exists.
   {
@@ -1197,7 +1436,7 @@ if (role) {
   const hostSocketsBeforeHost = relay.stats.hostSockets;
   const host = spawnRole('host');
   const ready = await host.waitFor('ready');
-  assert.match(ready.code, /^[A-Z2-9]{5}-[A-Z2-9]{5}$/);
+  assert.match(ready.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.equal(relay.stats.hostSockets, hostSocketsBeforeHost + 1, 'the host opens one control socket');
   console.log('ok  host registers and holds the relay control socket');
 
@@ -1344,6 +1583,8 @@ if (role) {
   // 3. The relay carried the bytes and understood none of them.
   {
     assert.ok(relay.stats.spliced >= 2, `expected several spliced streams, got ${relay.stats.spliced}`);
+    assert.ok(relay.stats.joinTokenStreams >= 2, `expected joinToken stream dials, got ${relay.stats.joinTokenStreams}`);
+    assert.equal(relay.stats.ticketStreams, 0, 'host should use joinToken instead of minting per-dial tickets');
     assert.ok(relay.forwarded.length > 0, 'the relay should have carried traffic');
     const carried = Buffer.concat(relay.forwarded.map((entry) => entry.bytes));
     for (const secret of ['build the thing over the internet', 'runTurn', 'snapshot', 'Fix the flaky test', ready.code]) {
@@ -1352,7 +1593,7 @@ if (role) {
     // The handshake frames are plaintext by design (ephemeral public keys and
     // nonces only) — everything after `confirm` must not be.
     assert.ok(carried.includes(Buffer.from('helloAck', 'utf-8')), 'handshake frames do cross the relay');
-    console.log('ok  the relay carries ciphertext only');
+    console.log('ok  the relay carries ciphertext only and uses joinToken fast dials');
   }
 
   // 4. Presence survives a relay restart: the control socket reconnects on its
@@ -1372,6 +1613,46 @@ if (role) {
     assert.equal(online.state.host.relay.online, true);
     assert.ok(relay.stats.hostSockets > before, 'the host reconnected its control socket');
     console.log('ok  the host answers relay pings and reconnects after the relay drops');
+  }
+
+  // 4b. Happy-Eyeballs delayed relay failover: when a direct TCP address
+  // blackholes (accepts TCP but never completes handshake), relay starts after
+  // the short head-start delay and wins quickly instead of waiting 10-15s.
+  {
+    const net = await import('node:net');
+    const blackholeSockets = new Set();
+    const blackholeServer = net.createServer((socket) => {
+      blackholeSockets.add(socket);
+      socket.on('close', () => blackholeSockets.delete(socket));
+      // Intentionally silent: simulates a hung TCP middlebox / blackhole.
+    });
+    await new Promise((resolve) => blackholeServer.listen(0, '127.0.0.1', resolve));
+    const blackholePort = blackholeServer.address().port;
+    try {
+      const controllerStatePath = path.join(tmpRoot, 'controller', 'orion-remote-control.json');
+      const persisted = JSON.parse(fs.readFileSync(controllerStatePath, 'utf-8'));
+      const heDir = path.join(tmpRoot, 'happy-eyeballs-controller');
+      fs.mkdirSync(heDir, { recursive: true });
+      persisted.remoteMachines[0].host = '127.0.0.1';
+      persisted.remoteMachines[0].port = blackholePort;
+      fs.writeFileSync(path.join(heDir, 'orion-remote-control.json'), `${JSON.stringify(persisted, null, 2)}\n`);
+
+      const he = spawnRole('happy-eyeballs-connect', {
+        ORION_TEST_USERDATA_NAME: 'happy-eyeballs-controller',
+        ORION_RELAY_TEST_HOST_ID: ready.machineId,
+        ORION_HAPPY_EYEBALLS_DELAY_MS: '120',
+      });
+      const result = await he.waitFor('happyEyeballsResult', 10_000);
+      assert.equal(result.connected.ok, true, `happy-eyeballs connect failed: ${result.connected.error}`);
+      assert.equal(result.route, 'relay', 'relay should win over a blackholed direct TCP route');
+      assert.equal(result.protocolVersion, 2);
+      assert.equal(result.pqSuite, 'X25519+ML-KEM-1024');
+      assert.ok(result.elapsedMs < 4000, `expected fast Happy-Eyeballs failover, took ${result.elapsedMs}ms`);
+      console.log(`ok  Happy-Eyeballs delayed relay failover won in ${result.elapsedMs}ms over a hung direct socket`);
+    } finally {
+      for (const s of blackholeSockets) s.destroy();
+      await new Promise((resolve) => blackholeServer.close(resolve));
+    }
   }
 
   // 5. Turning internet mode off releases handed-off data sessions too, on

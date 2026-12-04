@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,9 +15,66 @@ const isFrameDestination = (request) => {
   return FRAME_DESTINATIONS.has(fetchDest);
 };
 
+const isUnsafeWindowsPath = (value) => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^(?:\\\\|\/\/|\\\/|\/\\)/.test(trimmed)) return true;
+  if (/^\\\\[?.]\\/.test(trimmed) || /^\/\/[?.]\//.test(trimmed)) return true;
+  return false;
+};
+
+const openVerifiedRegularFile = async (canonicalCandidate) => {
+  if (!canonicalCandidate || isUnsafeWindowsPath(canonicalCandidate)) return null;
+  let handle = null;
+  try {
+    const flags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+    handle = await fs.open(canonicalCandidate, flags);
+    const [stats, lstats] = await Promise.all([handle.stat(), fs.lstat(canonicalCandidate)]);
+    if (
+      !stats.isFile() ||
+      !lstats.isFile() ||
+      stats.dev !== lstats.dev ||
+      stats.ino !== lstats.ino
+    ) {
+      await handle.close().catch(() => {});
+      return null;
+    }
+    return { handle, stats };
+  } catch {
+    await handle?.close().catch(() => {});
+    return null;
+  }
+};
+
 const isInsideDirectory = (candidate, directory) => {
-  const relative = path.relative(directory, candidate);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+  if (!candidate || !directory) return false;
+  const prefix = directory.endsWith(path.sep) ? directory : `${directory}${path.sep}`;
+  return candidate.startsWith(prefix);
+};
+
+const resolveCanonicalAllowedRoots = async (getAllowedLocalRoots) => {
+  if (typeof getAllowedLocalRoots !== 'function') return [];
+  let rawRoots = [];
+  try {
+    const value = await getAllowedLocalRoots();
+    if (Array.isArray(value)) rawRoots = value;
+  } catch {
+    return [];
+  }
+  const canonicalRoots = [];
+  for (const rawRoot of rawRoots) {
+    if (typeof rawRoot !== 'string') continue;
+    const trimmed = rawRoot.trim();
+    if (!trimmed || isUnsafeWindowsPath(trimmed)) continue;
+    const expanded = /^~[\\/]/.test(trimmed) ? path.join(os.homedir(), trimmed.slice(2)) : trimmed;
+    if (isUnsafeWindowsPath(expanded)) continue;
+    const canonical = await fs.realpath(path.resolve(expanded)).catch(() => null);
+    if (canonical && !isUnsafeWindowsPath(canonical) && !canonicalRoots.includes(canonical)) {
+      canonicalRoots.push(canonical);
+    }
+  }
+  return canonicalRoots;
 };
 
 const responseSecurityHeaders = (isSvg) => ({
@@ -28,15 +85,19 @@ const responseSecurityHeaders = (isSvg) => ({
 
 /**
  * Protocol handler for `orion-attachment://` requests.
- * Canonicalizes paths via `fs.realpath` so symlinks inside the attachment
- * directory cannot escape to arbitrary files, attaches sandbox/nosniff headers,
- * and prevents framing `.svg` documents. When `url.hostname === 'remote'`,
- * fetches media on demand from the paired remote host into the local cache.
+ * Canonicalizes paths via `fs.realpath` so symlinks cannot escape allowed
+ * directories (the attachment directory or host-authoritative local roots for
+ * media previews), attaches sandbox/nosniff headers, and prevents framing
+ * `.svg` documents. When `url.hostname === 'remote'`, fetches media on demand
+ * from the paired remote host into the local cache.
  */
 export const createAttachmentProtocolHandler = ({
   getAttachmentDirectoryPath,
+  getRemoteAttachmentCacheDir,
   resolveRemoteMedia,
+  getAllowedLocalRoots,
 }) => async (request) => {
+  let fileHandle = null;
   try {
     const url = new URL(request.url);
     let filePath = null;
@@ -61,16 +122,37 @@ export const createAttachmentProtocolHandler = ({
             ...(baseDirs.length ? { baseDirs } : {}),
             allowStaleCache: Boolean(request.headers.get('range')),
           });
-          if (resolved?.ok && resolved.localPath) {
-            const canonicalCandidate = await fs.realpath(resolved.localPath).catch(() => null);
+          const rawRemoteCacheDir =
+            typeof getRemoteAttachmentCacheDir === 'function' ? getRemoteAttachmentCacheDir() : null;
+          const canonicalRemoteCacheDir =
+            typeof rawRemoteCacheDir === 'string' &&
+            rawRemoteCacheDir.trim() &&
+            !isUnsafeWindowsPath(rawRemoteCacheDir)
+              ? await fs.realpath(path.resolve(rawRemoteCacheDir.trim())).catch(() => null)
+              : null;
+          if (
+            canonicalRemoteCacheDir &&
+            resolved?.ok &&
+            typeof resolved.localPath === 'string' &&
+            resolved.localPath.trim() &&
+            !isUnsafeWindowsPath(resolved.localPath)
+          ) {
+            const canonicalCandidate = await fs
+              .realpath(path.resolve(resolved.localPath.trim()))
+              .catch(() => null);
             const isMediaPreview =
               canonicalCandidate &&
               mediaPreviewExtensions.has(path.extname(canonicalCandidate).toLowerCase());
-            if (canonicalCandidate && isMediaPreview) {
-              const candidateStats = await fs.stat(canonicalCandidate).catch(() => null);
-              if (candidateStats?.isFile()) {
+            if (
+              canonicalCandidate &&
+              isMediaPreview &&
+              isInsideDirectory(canonicalCandidate, canonicalRemoteCacheDir)
+            ) {
+              const opened = await openVerifiedRegularFile(canonicalCandidate);
+              if (opened) {
                 filePath = canonicalCandidate;
-                stats = candidateStats;
+                fileHandle = opened.handle;
+                stats = opened.stats;
               }
             }
           }
@@ -79,42 +161,66 @@ export const createAttachmentProtocolHandler = ({
     } else {
       // The renderer may pass several `path` candidates for one media
       // reference (e.g. a relative markdown path resolved against the project
-      // dir and against the grok session dir) — serve the first that exists.
+      // dir and against the grok session dir) — serve the first that exists
+      // within the attachment directory or an authorized local root.
       const requestedPaths = url.searchParams.getAll('path');
-      const attachmentDir = path.resolve(getAttachmentDirectoryPath());
-      const canonicalAttachmentDir = await fs.realpath(attachmentDir).catch(() => attachmentDir);
-      const candidatePaths = requestedPaths.length
-        ? requestedPaths.map((requestedPath) =>
-            path.resolve(
-              /^~[\\/]/.test(requestedPath)
-                ? path.join(os.homedir(), requestedPath.slice(2))
-                : requestedPath
-            )
+      const rawAttachmentDir =
+        typeof getAttachmentDirectoryPath === 'function' ? getAttachmentDirectoryPath() : null;
+      const attachmentDir =
+        typeof rawAttachmentDir === 'string' &&
+        rawAttachmentDir.trim() &&
+        !isUnsafeWindowsPath(rawAttachmentDir)
+          ? path.resolve(rawAttachmentDir.trim())
+          : null;
+      const [canonicalAttachmentDir, canonicalAllowedRoots] = await Promise.all([
+        attachmentDir ? fs.realpath(attachmentDir).catch(() => null) : Promise.resolve(null),
+        resolveCanonicalAllowedRoots(getAllowedLocalRoots),
+      ]);
+      const candidatePaths = [];
+      if (requestedPaths.length) {
+        for (const requestedPath of requestedPaths) {
+          if (typeof requestedPath !== 'string') continue;
+          const trimmed = requestedPath.trim();
+          if (!trimmed || isUnsafeWindowsPath(trimmed)) continue;
+          const expanded = /^~[\\/]/.test(trimmed)
+            ? path.join(os.homedir(), trimmed.slice(2))
+            : trimmed;
+          if (isUnsafeWindowsPath(expanded)) continue;
+          candidatePaths.push(path.resolve(expanded));
+        }
+      } else if (attachmentDir) {
+        candidatePaths.push(
+          path.resolve(
+            attachmentDir,
+            path.basename(decodeURIComponent(url.pathname.replace(/^\/+/, '')))
           )
-        : [
-            path.resolve(
-              attachmentDir,
-              path.basename(decodeURIComponent(url.pathname.replace(/^\/+/, '')))
-            ),
-          ];
+        );
+      }
 
       for (const candidate of candidatePaths) {
+        if (isUnsafeWindowsPath(candidate)) continue;
         const canonicalCandidate = await fs.realpath(candidate).catch(() => null);
-        if (!canonicalCandidate) continue;
-        const isSavedAttachment = isInsideDirectory(canonicalCandidate, canonicalAttachmentDir);
+        if (!canonicalCandidate || isUnsafeWindowsPath(canonicalCandidate)) continue;
+        const isSavedAttachment = Boolean(
+          canonicalAttachmentDir && isInsideDirectory(canonicalCandidate, canonicalAttachmentDir)
+        );
+        const isInAllowedLocalRoot = canonicalAllowedRoots.some((root) =>
+          isInsideDirectory(canonicalCandidate, root)
+        );
         const isMediaPreview = mediaPreviewExtensions.has(
           path.extname(canonicalCandidate).toLowerCase()
         );
-        if (!isSavedAttachment && !isMediaPreview) continue;
-        const candidateStats = await fs.stat(canonicalCandidate).catch(() => null);
-        if (candidateStats?.isFile()) {
+        if (!isSavedAttachment && !(isInAllowedLocalRoot && isMediaPreview)) continue;
+        const opened = await openVerifiedRegularFile(canonicalCandidate);
+        if (opened) {
           filePath = canonicalCandidate;
-          stats = candidateStats;
+          fileHandle = opened.handle;
+          stats = opened.stats;
           break;
         }
       }
     }
-    if (!filePath) {
+    if (!filePath || !fileHandle) {
       return new Response('Not found', {
         status: 404,
         headers: {
@@ -177,10 +283,18 @@ export const createAttachmentProtocolHandler = ({
     }
     headers['content-length'] = String(end - start + 1);
 
-    return new Response(Readable.toWeb(createReadStream(filePath, { start, end })), {
-      status,
-      headers,
-    });
+    const stream = fileHandle.createReadStream({ start, end, autoClose: true });
+    try {
+      const response = new Response(Readable.toWeb(stream), {
+        status,
+        headers,
+      });
+      fileHandle = null;
+      return response;
+    } catch (error) {
+      stream.destroy();
+      throw error;
+    }
   } catch {
     return new Response('Not found', {
       status: 404,
@@ -190,5 +304,9 @@ export const createAttachmentProtocolHandler = ({
         ...responseSecurityHeaders(false),
       },
     });
+  } finally {
+    if (fileHandle) {
+      await fileHandle.close().catch(() => {});
+    }
   }
 };

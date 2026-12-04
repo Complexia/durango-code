@@ -626,6 +626,8 @@ export function registerAgentTurnIpc({
               providerId: model.providerId,
               modelId: model.id,
               accessMode: input.accessMode || 'full-access',
+              hopDepth: input.hopDepth,
+              remoteOriginChain: input.remoteOriginChain,
               browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
                 chromeConnected: isChromeBridgeConnected(),
               }),
@@ -670,6 +672,7 @@ export function registerAgentTurnIpc({
               servers: [...orionMcps.servers, ...accountMcps],
               projectId: typeof input.projectId === 'string' ? input.projectId : null,
               interactive: !input.spawnedSubagent,
+              remoteHopBucket: Number(input.hopDepth) >= 1 ? 1 : 0,
             }),
             resumeSessionId: input.resumeSessionId || null,
             createMcp: createRunOrionMcp,
@@ -678,6 +681,8 @@ export function registerAgentTurnIpc({
                 runId,
                 modelId: model.id,
                 accessMode: input.accessMode || 'full-access',
+                hopDepth: input.hopDepth,
+                remoteOriginChain: input.remoteOriginChain,
                 browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
                 chromeConnected: isChromeBridgeConnected(),
               }),

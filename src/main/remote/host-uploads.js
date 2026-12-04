@@ -123,11 +123,18 @@ const discardResumableUpload = (upload) => {
   })();
 };
 
-/** Every resumable upload not claimed by a running command (of one device, or all). */
+/** Every resumable upload not claimed by a running command (of one device, or all).
+ * Claimed uploads are marked revoked so a failed settle discards them immediately. */
 export const discardResumableUploads = (deviceId = null) => {
   for (const [owner, uploads] of [...remoteState.deviceUploads]) {
     if (deviceId && owner !== deviceId) continue;
-    for (const upload of [...uploads.values()]) if (!upload.claimed) discardResumableUpload(upload);
+    for (const upload of [...uploads.values()]) {
+      if (upload.claimed) {
+        upload.revoked = true;
+      } else {
+        discardResumableUpload(upload);
+      }
+    }
   }
 };
 
@@ -140,12 +147,31 @@ export const removeUnusedUploadFilesSync = () => {
   for (const uploads of remoteState.deviceUploads.values()) {
     for (const upload of uploads.values()) {
       if (upload.used || upload.claimed) continue;
+      const handle = upload.handle;
+      upload.handle = null;
+      if (handle) {
+        try {
+          if (typeof handle.fd === 'number' && handle.fd >= 0) fsSync.closeSync(handle.fd);
+        } catch {}
+        void handle.close?.().catch(() => {});
+      }
+      try {
+        fsSync.rmSync(upload.path, { force: true });
+      } catch {}
+    }
+  }
+  for (const session of remoteState.inboundConnections) {
+    for (const upload of session.uploads?.values?.() ?? []) {
+      if (upload.used || upload.claimed) continue;
       try {
         fsSync.rmSync(upload.path, { force: true });
       } catch {}
     }
   }
 };
+
+const isAuthorizedUploadDevice = (deviceId) =>
+  Boolean(deviceId && remoteState.hostDevices.some((device) => device.id === deviceId));
 
 const settleResumableUpload = (session, uploadId, succeeded) => {
   const upload = findResumableUpload(session, uploadId);
@@ -154,6 +180,8 @@ const settleResumableUpload = (session, uploadId, succeeded) => {
   if (succeeded) {
     // The transcript that references the file keeps it.
     upload.used = true;
+    discardResumableUpload(upload);
+  } else if (upload.revoked || !isAuthorizedUploadDevice(upload.deviceId)) {
     discardResumableUpload(upload);
   } else {
     scheduleResumableUploadExpiry(upload);
@@ -249,7 +277,14 @@ export const handleUploadOpen = async (session, message) => {
         if (other !== upload && !other.done) reserved += other.size - other.received;
       }
     }
-    if (Number.isFinite(free) && free - reserved < size + UPLOAD_DISK_HEADROOM_BYTES) {
+    if (!Number.isFinite(free)) {
+      discardResumableUpload(upload);
+      return {
+        ok: false,
+        error: `${remoteState.identity?.machineName ?? 'That machine'} could not determine free disk space for ${upload.name}.`,
+      };
+    }
+    if (free - reserved < size + UPLOAD_DISK_HEADROOM_BYTES) {
       discardResumableUpload(upload);
       return {
         ok: false,
@@ -484,28 +519,48 @@ export const handleAttachmentRead = async (message) => {
   if (typeof remoteState.deps?.getAttachmentDirectoryPath !== 'function') {
     return { ok: false, error: 'This machine cannot share attachments. Update Durango Code on it.' };
   }
+  const rawPath = typeof message?.path === 'string' ? message.path : '';
+  // Reject Windows UNC paths (\\server\share, //server/share) and device paths
+  // (\\?\..., \\.\...) before path.resolve/fs.realpath to avoid SMB/device I/O.
+  if (!rawPath || rawPath.includes('\0') || /^(?:\\\\|\/\/)/.test(rawPath) || /^\\\\[?.]\\/.test(rawPath)) {
+    return { ok: false, error: 'Not an attachment.' };
+  }
   const directory = path.resolve(remoteState.deps.getAttachmentDirectoryPath());
-  const requested = path.resolve(String(message?.path ?? ''));
-  if (!requested.startsWith(directory + path.sep)) return { ok: false, error: 'Not an attachment.' };
+  const candidate = path.resolve(rawPath);
   const offset = Number(message?.offset ?? 0);
   if (!Number.isSafeInteger(offset) || offset < 0) return { ok: false, error: 'Invalid offset.' };
   let handle;
   try {
-    const real = await fs.realpath(requested);
-    if (!real.startsWith((await fs.realpath(directory)) + path.sep)) return { ok: false, error: 'Not an attachment.' };
-    handle = await fs.open(real, 'r');
-    const { size } = await handle.stat();
+    const [canonicalAttachmentDir, canonicalCandidate] = await Promise.all([
+      fs.realpath(directory),
+      fs.realpath(candidate),
+    ]);
+    const dirPrefix = canonicalAttachmentDir.endsWith(path.sep)
+      ? canonicalAttachmentDir
+      : canonicalAttachmentDir + path.sep;
+    if (!canonicalCandidate.startsWith(dirPrefix)) return { ok: false, error: 'Not an attachment.' };
+    const openFlags = fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0);
+    handle = await fs.open(canonicalCandidate, openFlags);
+    const [stats, linkStats] = await Promise.all([handle.stat(), fs.lstat(canonicalCandidate)]);
+    if (!stats.isFile() || !linkStats.isFile() || stats.dev !== linkStats.dev || stats.ino !== linkStats.ino) {
+      return { ok: false, error: 'Not an attachment.' };
+    }
+    const { size } = stats;
     if (size > MAX_MIRRORED_ATTACHMENT_BYTES) return { ok: false, error: 'This attachment is too large to fetch.' };
     if (offset > size) return { ok: false, error: 'Invalid offset.' };
     const length = Math.min(ATTACHMENT_CHUNK_BYTES, size - offset);
     const buffer = Buffer.alloc(length);
-    if (length > 0) await handle.read(buffer, 0, length, offset);
+    let bytesRead = 0;
+    if (length > 0) {
+      ({ bytesRead } = await handle.read(buffer, 0, length, offset));
+    }
+    const chunk = buffer.subarray(0, bytesRead);
     return {
       ok: true,
       size,
       offset,
-      data: buffer.toString('base64'),
-      nextOffset: offset + length < size ? offset + length : null,
+      data: chunk.toString('base64'),
+      nextOffset: bytesRead === length && offset + bytesRead < size ? offset + bytesRead : null,
     };
   } catch {
     return { ok: false, error: 'Attachment not found on the host.' };

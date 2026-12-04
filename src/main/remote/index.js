@@ -20,6 +20,7 @@ import {
   clientRequest,
   closeClientSession,
   ensureClientSession,
+  probeClientSessionsOnResume,
 } from './controller-client.js';
 import {
   bindControllerUploadTransport,
@@ -35,6 +36,7 @@ remoteState.hooks.discardResumableUploads = discardResumableUploads;
 remoteState.hooks.removeUnusedUploadFilesSync = removeUnusedUploadFilesSync;
 remoteState.hooks.closeClientSession = closeClientSession;
 remoteState.hooks.cancelHostUploadTransfers = cancelHostUploadTransfers;
+remoteState.hooks.probeClientSessionsOnResume = probeClientSessionsOnResume;
 
 bindControllerUploadTransport({ ensureClientSession, clientRequest });
 
@@ -47,6 +49,8 @@ export {
   configureRemoteControl,
   deregisterRelayMachine,
   getRemoteControlState,
+  handleRemoteControlSystemResume,
+  handleRemoteControlSystemSuspend,
   initRemoteControl,
   migrateRemoteControlUserId,
   notifyRemoteControlAccountChanged,
@@ -59,6 +63,7 @@ export {
 export {
   cancelRemotePairing,
   claimRemoteCommand,
+  fitSnapshot,
   forgetAgentRunOutputMessage,
   forwardAgentEventToRemote,
   noteAgentRunOutputMessage,
@@ -68,6 +73,7 @@ export {
   resolveRemoteCommand,
   revokeRemoteDevice,
   startRemotePairing,
+  threadResponseFitsFrame,
 } from './host-server.js';
 
 export {

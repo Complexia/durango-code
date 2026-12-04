@@ -30,3 +30,19 @@ export const isSameWebOrigin = (left, right) => {
   const a = canonicalWebOrigin(left);
   return a !== null && a === canonicalWebOrigin(right);
 };
+
+/**
+ * Resolve the Durango web origin URL. Packaged builds always use
+ * `DEFAULT_PACKAGED_WEB_URL` and ignore `DURANGO_URL` / `ORION_WEB_URL`
+ * environment overrides so an untrusted env var cannot redirect desktop auth
+ * or bearer tokens to an attacker-controlled server.
+ */
+export const resolveDurangoWebUrl = ({ isPackaged = false, env = process.env } = {}) => {
+  const rawUrl = isPackaged
+    ? DEFAULT_PACKAGED_WEB_URL
+    : env?.DURANGO_URL || env?.ORION_WEB_URL || DEFAULT_DEV_WEB_URL;
+  const url = new URL(rawUrl);
+  url.hash = '';
+  url.search = '';
+  return url;
+};

@@ -44,6 +44,8 @@ import {
   orionDeviceToolNamesForAccessMode,
   orionMachineToolNamesForAccessMode,
   ORION_COMPUTER_READ_TOOL_NAMES,
+  ORION_MACHINE_READ_TOOL_NAMES,
+  ORION_MACHINE_TOOL_NAMES,
   ORION_PROJECT_NOTES_TOOL_NAMES,
 } from './thread-reader-routing.js';
 import { machineToolsAvailable, machineToolsForAccessMode, machineToolsPromptHint, runMachineTool } from './machine-tools.js';
@@ -801,7 +803,7 @@ const claudeProjectNotesTools = (tool, z, session) =>
 // The user's other machines (machine-tools.js holds the schemas; the bridge
 // lists the same ones), registered while remote control can reach one.
 const claudeMachineTools = (tool, z, session) =>
-  machineToolsForAccessMode(session.accessMode).map((definition) => {
+  machineToolsForAccessMode(session.accessMode, { hopDepth: session.hopDepth }).map((definition) => {
     const required = new Set(definition.inputSchema.required ?? []);
     const shape = {};
     for (const [key, property] of Object.entries(definition.inputSchema.properties ?? {})) {
@@ -829,6 +831,8 @@ const claudeMachineTools = (tool, z, session) =>
           threadId: session.threadId,
           providerId: 'claude',
           modelId: session.createParams?.model?.id,
+          hopDepth: session.hopDepth,
+          remoteOriginChain: session.remoteOriginChain,
           signal: controller.signal,
         }).then((outcome) => {
           stopped = outcome?.stopped === true;
@@ -2527,11 +2531,27 @@ export const syncClaudeOrionMcpServers = (session, servers = {}) =>
 export const loadClaudeOrionMcpServers = (session, apps) =>
   loadClaudeMcpServers(session, apps);
 
+const normalizeClaudeHopDepth = (value) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
+};
+
+const normalizeClaudeOriginChain = (chain) =>
+  Array.isArray(chain)
+    ? [...new Set(chain.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+    : [];
+
 export const buildClaudeSessionOptionsKey = (
   projectPath,
   sdkOptions,
-  desktopControl = computerSettingsForRuntime()
-) => JSON.stringify([projectPath, sdkOptions, desktopControl]);
+  desktopControl = computerSettingsForRuntime(),
+  hopDepth = 0
+) => {
+  const remoteHopBucket = normalizeClaudeHopDepth(hopDepth) >= 1 ? 1 : 0;
+  return remoteHopBucket > 0
+    ? JSON.stringify([projectPath, sdkOptions, desktopControl, remoteHopBucket])
+    : JSON.stringify([projectPath, sdkOptions, desktopControl]);
+};
 
 export const createClaudeSdkSession = ({
   sender,
@@ -2543,6 +2563,8 @@ export const createClaudeSdkSession = ({
   forkSession,
 }) => {
   const sdkOptions = claudeSdkOptionsForInput(model, input);
+  const hopDepth = normalizeClaudeHopDepth(input?.hopDepth);
+  const remoteOriginChain = normalizeClaudeOriginChain(input?.remoteOriginChain);
   const inputQueue = createClaudeInputQueue();
   const abortController = new AbortController();
   let resolveEnded;
@@ -2556,8 +2578,10 @@ export const createClaudeSdkSession = ({
     projectId: typeof input?.projectId === 'string' && input.projectId ? input.projectId : null,
     accessMode: sdkOptions.accessMode,
     browserMode: sdkOptions.browser,
+    hopDepth,
+    remoteOriginChain,
     sender,
-    optionsKey: buildClaudeSessionOptionsKey(projectPath, sdkOptions),
+    optionsKey: buildClaudeSessionOptionsKey(projectPath, sdkOptions, undefined, hopDepth),
     createParams: { sender, threadId, projectPath, model, input },
     resumeSessionId: resumeSessionId ?? null,
     sessionId: null,
@@ -2689,7 +2713,7 @@ export const createClaudeSdkSession = ({
                   : []),
                 ...ORION_PROJECT_NOTES_TOOL_NAMES,
                 ...(devicesEnabled ? orionDeviceToolNamesForAccessMode(sdkOptions.accessMode) : []),
-                ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode) : []),
+                ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode, { hopDepth: session.hopDepth }) : []),
                 'wait_for_background_tasks',
                 'load_tools',
                 ...(builtinBrowser
@@ -2711,14 +2735,32 @@ export const createClaudeSdkSession = ({
         // are trusted like Codex's pre-approved ones; Read only still asks.
         // Full access approves what Claude Code's own safety checks still ask
         // about (claude-env.js fullAccessApproves).
-        canUseTool: (toolName, toolInput, toolOptions) =>
-          (sdkOptions.accessMode !== 'read-only' &&
+        canUseTool: (toolName, toolInput, toolOptions) => {
+          if (
+            Number(session.hopDepth) >= 1 &&
+            typeof toolName === 'string' &&
+            toolName.startsWith('mcp__orion__')
+          ) {
+            const orionToolName = toolName.slice('mcp__orion__'.length);
+            if (
+              ORION_MACHINE_TOOL_NAMES.includes(orionToolName) &&
+              !ORION_MACHINE_READ_TOOL_NAMES.includes(orionToolName)
+            ) {
+              return Promise.resolve({
+                behavior: 'deny',
+                message:
+                  'Remote machine write tools are disabled in remote-spawned turns (hop depth >= 1).',
+              });
+            }
+          }
+          return (sdkOptions.accessMode !== 'read-only' &&
             Object.keys(session.orionMcpServers ?? {}).some((name) =>
               toolName.startsWith(`mcp__${name}__`)
             )) ||
-          fullAccessApproves(sdkOptions.accessMode, toolName, toolOptions)
+            fullAccessApproves(sdkOptions.accessMode, toolName, toolOptions)
             ? Promise.resolve({ behavior: 'allow', updatedInput: toolInput })
-            : session.userInputs.canUseTool(toolName, toolInput, toolOptions),
+            : session.userInputs.canUseTool(toolName, toolInput, toolOptions);
+        },
         includePartialMessages: true,
         // A predicted next prompt after each turn, offered in the empty
         // composer (Tab accepts). It reuses the turn's prompt cache, and the
@@ -2747,7 +2789,7 @@ export const createClaudeSdkSession = ({
             ...(chromeEnabled ? [CLAUDE_CHROME_BROWSER_TIPS] : []),
             ...(builtinBrowser ? [builtinBrowserTips(signedInBrowserFor(sdkOptions.browser))] : []),
             ...(devicesEnabled ? [DEVICE_TOOLS_PROMPT_HINT] : []),
-            ...(machinesEnabled ? [machineToolsPromptHint()] : []),
+            ...(machinesEnabled ? [machineToolsPromptHint({ accessMode: sdkOptions.accessMode, hopDepth: session.hopDepth })] : []),
             ...(desktopControl.enabled
               ? [
                   computerToolTips(desktopControl, {
@@ -2844,7 +2886,9 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
   }
 
   const sdkOptions = claudeSdkOptionsForInput(model, input);
-  const optionsKey = buildClaudeSessionOptionsKey(input.projectPath, sdkOptions);
+  const hopDepth = normalizeClaudeHopDepth(input?.hopDepth);
+  const remoteOriginChain = normalizeClaudeOriginChain(input?.remoteOriginChain);
+  const optionsKey = buildClaudeSessionOptionsKey(input.projectPath, sdkOptions, undefined, hopDepth);
   const existing = claudeSdkSessions.get(threadId);
   let session =
     existing && !existing.ended && !existing.disposed && existing.optionsKey === optionsKey
@@ -2853,6 +2897,8 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
   if (session) {
     session.sender = sender;
     session.createParams.sender = sender;
+    session.hopDepth = hopDepth;
+    session.remoteOriginChain = remoteOriginChain;
     // Claim the session before the startup awaits below (git snapshot): a
     // session idling near the eviction threshold must not be disposed out
     // from under a turn that is about to push into it — the push would land

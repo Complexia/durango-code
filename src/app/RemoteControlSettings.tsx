@@ -535,6 +535,14 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
                   <div className="setting-label-title">
                     {device.name}
                     {device.connected && <span className="remote-status-chip connected">Connected</span>}
+                    {device.connected && (device.protocolVersion === 2 || Boolean(device.pqSuite)) && (
+                      <span
+                        className="remote-status-chip connected"
+                        title={device.pqSuite ?? 'X25519+ML-KEM-1024'}
+                      >
+                        PQ-E2EE
+                      </span>
+                    )}
                   </div>
                   <div className="setting-label-desc">
                     {device.pairedAt ? `Paired ${formatCheckedTime(device.pairedAt)}.` : ''}
@@ -584,6 +592,14 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
                             ? 'Error'
                             : 'Offline'}
                     </span>
+                    {machine.status === 'connected' && (machine.protocolVersion === 2 || Boolean(machine.pqSuite)) && (
+                      <span
+                        className="remote-status-chip connected"
+                        title={machine.pqSuite ?? 'X25519+ML-KEM-1024'}
+                      >
+                        PQ-E2EE
+                      </span>
+                    )}
                   </div>
                   <div className="setting-label-desc">
                     {machine.status === 'connected' && machine.route === 'lan'

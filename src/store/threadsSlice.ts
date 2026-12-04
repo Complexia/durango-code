@@ -268,6 +268,12 @@ export const createThreadsSlice: OrionSliceCreator<ThreadsSlice> = (set, get) =>
       parentThreadId: options?.parentThreadId,
       spawnId: options?.spawnId,
       ...(options?.spawnedBy ? { spawnedBy: options.spawnedBy } : {}),
+      ...(typeof options?.remoteHopDepth === 'number' && options.remoteHopDepth >= 1
+        ? { remoteHopDepth: Math.floor(options.remoteHopDepth) }
+        : {}),
+      ...(Array.isArray(options?.remoteOriginChain) && options.remoteOriginChain.length > 0
+        ? { remoteOriginChain: options.remoteOriginChain }
+        : {}),
       hiddenFromRecent: options?.hiddenFromRecent,
       subagent: options?.subagent,
       // Subagents work in their driver's directory. A workspace the driver's

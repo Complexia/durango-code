@@ -30,6 +30,7 @@ export const fetchRemotePairingProofJson = async ({
   try {
     const response = await fetchImpl(url, {
       method,
+      redirect: 'error',
       headers: {
         'content-type': 'application/json',
         ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -88,6 +89,7 @@ export const fetchRelayApiJson = async ({
   try {
     const response = await fetchImpl(url, {
       method,
+      redirect: 'error',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,

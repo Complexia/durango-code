@@ -75,15 +75,22 @@ const slowPeerError = () => new Error('The remote connection is not reading data
  */
 export const wrapTcpSocket = (socket, { maxPendingWriteBytes = MAX_PENDING_WRITE_BYTES } = {}) => {
   socket.setNoDelay(true);
+  socket.setKeepAlive?.(true, 30_000);
   return {
     kind: 'tcp',
     socket,
+    get pendingWriteBytes() {
+      return Number.isFinite(socket.writableLength) ? socket.writableLength : 0;
+    },
     onOpen(handler) {
       if (socket.connecting) socket.on('connect', handler);
       else queueMicrotask(handler);
     },
     onData(handler) {
       socket.on('data', handler);
+    },
+    onDrain(handler) {
+      socket.on('drain', handler);
     },
     onClose(handler) {
       socket.on('error', handler);
@@ -161,6 +168,8 @@ const closeCodeMessage = (event) => {
       return 'That machine is not connected to the relay.';
     case 4408:
       return 'That machine did not answer through the relay in time.';
+    case 4429:
+      return 'Too many relay requests. Try again shortly.';
     case 1000:
     case 1005:
       return null;
@@ -187,17 +196,21 @@ const createWebSocketTransport = (
     openTimeoutMs = RELAY_OPEN_TIMEOUT_MS,
     closeGraceMs = CLOSE_GRACE_MS,
     maxPendingWriteBytes = MAX_PENDING_WRITE_BYTES,
+    dispatcher: sharedDispatcher = null,
   } = {}
 ) => {
-  const dispatcher = new Agent({
-    webSocket: {
-      maxFragments: 16,
-      maxPayloadSize: RELAY_DATA_MAX_PAYLOAD_BYTES,
-    },
-  });
+  const ownsDispatcher = !sharedDispatcher;
+  const dispatcher =
+    sharedDispatcher ??
+    new Agent({
+      webSocket: {
+        maxFragments: 16,
+        maxPayloadSize: RELAY_DATA_MAX_PAYLOAD_BYTES,
+      },
+    });
   let dispatcherDestroyed = false;
   const destroyDispatcher = () => {
-    if (dispatcherDestroyed) return;
+    if (!ownsDispatcher || dispatcherDestroyed) return;
     dispatcherDestroyed = true;
     void dispatcher.destroy().catch(() => {});
   };
@@ -322,13 +335,23 @@ const createWebSocketTransport = (
 
     socket.addEventListener('close', (event) => {
       const message = closeCodeMessage(event);
-      finish(message ? new Error(message) : null);
+      if (message) {
+        const err = new Error(message);
+        if (typeof event?.code === 'number') err.closeCode = event.code;
+        finish(err);
+      } else {
+        finish(null);
+      }
     });
   }
 
   return {
     kind: 'relay',
     socket: null,
+    get pendingWriteBytes() {
+      const socketBuffered = Number.isFinite(socket?.bufferedAmount) ? socket.bufferedAmount : 0;
+      return writeQueueBytes + socketBuffered;
+    },
     onOpen(handler) {
       openHandler = handler;
       if (opened) queueMicrotask(() => handler());
@@ -423,6 +446,7 @@ export const createRelayListener = ({
   reconnectRandom = Math.random,
 } = {}) => {
   let stopped = false;
+  let connectGeneration = 0;
   let control = null;
   let attempt = 0;
   let reconnectTimer = null;
@@ -432,6 +456,7 @@ export const createRelayListener = ({
   let reservedStreamSlots = 0;
   const ticketControllers = new Set();
   let controlDispatcher = null;
+  let controlRelayUrl = relayUrl ?? null;
   let controlHealthyTimer = null;
   let controlIdleTimer = null;
 
@@ -447,23 +472,31 @@ export const createRelayListener = ({
     controlIdleTimer = null;
   };
 
+  const teardownControl = (socket = control, { closeCode, closeReason } = {}) => {
+    if (!socket || control !== socket) return false;
+    clearControlHealthyTimer(socket);
+    clearControlIdleTimer(socket);
+    const dispatcher = controlDispatcher;
+    control = null;
+    controlDispatcher = null;
+    try {
+      if (closeCode !== undefined) socket.close(closeCode, closeReason);
+      else socket.close();
+    } catch {}
+    void dispatcher?.destroy().catch(() => {});
+    return true;
+  };
+
   // Liveness watchdog: the relay pings every 30s, so a control socket with no
   // inbound frames for idleTimeoutMs is half-open. `close` never fires for
   // those sockets — tear it down ourselves and let the backoff reconnect.
-  const armControlIdleTimer = (socket) => {
-    if (stopped || control !== socket) return;
+  const armControlIdleTimer = (socket, generation) => {
+    if (stopped || generation !== connectGeneration || control !== socket) return;
     clearControlIdleTimer(socket);
     const timer = setTimeout(() => {
-      if (stopped || control !== socket) return;
+      if (stopped || generation !== connectGeneration || control !== socket) return;
       controlIdleTimer = null;
-      clearControlHealthyTimer(socket);
-      const dispatcher = controlDispatcher;
-      control = null;
-      controlDispatcher = null;
-      try {
-        socket.close();
-      } catch {}
-      void dispatcher?.destroy().catch(() => {});
+      teardownControl(socket);
       publish(false, 'The relay connection went quiet; reconnecting.');
       scheduleReconnect();
     }, idleTimeoutMs);
@@ -500,15 +533,22 @@ export const createRelayListener = ({
     const randomValue = reconnectRandom();
     const jitter = Number.isFinite(randomValue) ? Math.min(1, Math.max(0, randomValue)) : 0;
     const delay = step / 2 + jitter * (step / 2);
+    const generation = connectGeneration;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
+      if (stopped || generation !== connectGeneration) return;
       void connect();
     }, delay);
     reconnectTimer.unref?.();
   };
 
-  const openStream = async (streamId) => {
-    if (stopped) return;
+  const isUnauthorizedError = (error) => {
+    const status = error?.status ?? error?.statusCode;
+    return status === 401 || error?.code === 'UNAUTHORIZED';
+  };
+
+  const openStream = async (streamId, joinToken = null, generation = connectGeneration) => {
+    if (stopped || generation !== connectGeneration) return;
     // Reserve before the first await. A hostile relay can deliver many `dial`
     // frames in one turn, while every ticket request is still pending; counting
     // only constructed transports would let all of them pass the cap.
@@ -521,17 +561,26 @@ export const createRelayListener = ({
       reservedStreamSlots -= 1;
     };
     try {
-      const issued = await issueTicket('host');
-      if (stopped) return;
-      const transport = createWebSocketTransport(
-        relayEndpoint(issued.relayUrl, '/v1/stream', { ticket: issued.ticket, stream: streamId })
-      );
+      let endpoint;
+      if (joinToken && controlRelayUrl) {
+        endpoint = relayEndpoint(controlRelayUrl, '/v1/stream', { joinToken, stream: streamId });
+      } else {
+        const issued = await issueTicket('host');
+        if (stopped || generation !== connectGeneration) return;
+        endpoint = relayEndpoint(issued.relayUrl, '/v1/stream', { ticket: issued.ticket, stream: streamId });
+      }
+      if (stopped || generation !== connectGeneration) return;
+      // Each host data WebSocket owns its own Agent dispatcher so aborting a
+      // stalled CONNECTING/CLOSING stream tears down the underlying socket.
+      const transport = createWebSocketTransport(endpoint);
       streams.add(transport);
       releaseReservation();
-      transport.onClose(() => streams.delete(transport));
+      transport.onClose(() => {
+        streams.delete(transport);
+      });
       transport.onOpen(() => {
         streams.delete(transport);
-        if (stopped) {
+        if (stopped || generation !== connectGeneration) {
           transport.destroy();
           return;
         }
@@ -541,7 +590,12 @@ export const createRelayListener = ({
           transport.destroy();
         }
       });
-    } catch {
+    } catch (error) {
+      if (!stopped && generation === connectGeneration && isUnauthorizedError(error)) {
+        teardownControl();
+        publish(false, error?.message ?? 'Relay authentication failed (401).');
+        scheduleReconnect();
+      }
       // Ticket and URL/transport failures both release the reserved slot in
       // `finally`, allowing later legitimate dials to proceed.
     } finally {
@@ -550,23 +604,13 @@ export const createRelayListener = ({
   };
 
   const rejectControlMessage = (socket, reason, code = 1008) => {
-    if (control !== socket) return;
-    clearControlHealthyTimer(socket);
-    clearControlIdleTimer(socket);
-    const dispatcher = controlDispatcher;
-    control = null;
-    controlDispatcher = null;
-    try {
-      socket.close(code, reason);
-    } catch {}
-    // This dispatcher owns exactly this control socket. Destroying it makes a
-    // protocol violation terminal even if the relay ignores the close frame.
-    void dispatcher?.destroy().catch(() => {});
+    if (!teardownControl(socket, { closeCode: code, closeReason: reason })) return;
     publish(false, reason);
     scheduleReconnect();
   };
 
-  const handleControlMessage = (socket, data) => {
+  const handleControlMessage = (socket, data, generation) => {
+    if (stopped || generation !== connectGeneration || control !== socket) return;
     if (typeof data !== 'string') {
       rejectControlMessage(socket, 'The relay sent a malformed control message.');
       return;
@@ -598,7 +642,11 @@ export const createRelayListener = ({
         rejectControlMessage(socket, 'The relay sent an invalid stream request.');
         return;
       }
-      void openStream(streamId);
+      const joinToken =
+        typeof message.joinToken === 'string' && message.joinToken.length > 0 && message.joinToken.length <= 1024
+          ? message.joinToken
+          : null;
+      void openStream(streamId, joinToken, generation);
       return;
     }
     rejectControlMessage(socket, 'The relay sent an unsupported control message.');
@@ -606,16 +654,18 @@ export const createRelayListener = ({
 
   const connect = async () => {
     if (stopped || control) return;
+    const generation = connectGeneration;
     let issued;
     try {
       issued = await issueTicket('host');
     } catch (error) {
-      if (stopped) return;
+      if (stopped || generation !== connectGeneration) return;
       publish(false, error?.message ?? String(error));
       scheduleReconnect();
       return;
     }
-    if (stopped || control) return;
+    if (stopped || control || generation !== connectGeneration) return;
+    controlRelayUrl = issued.relayUrl;
     const dispatcher = new Agent({
       webSocket: {
         maxFragments: 16,
@@ -629,6 +679,7 @@ export const createRelayListener = ({
       });
     } catch (error) {
       void dispatcher.destroy().catch(() => {});
+      if (stopped || generation !== connectGeneration) return;
       publish(false, error?.message ?? String(error));
       scheduleReconnect();
       return;
@@ -640,13 +691,8 @@ export const createRelayListener = ({
       openTimer = null;
       // Clear only the connection attempt this timer owns. A stale timeout may
       // never close or replace a newer control socket.
-      if (stopped || control !== socket || socket.readyState !== 0) return;
-      control = null;
-      if (controlDispatcher === dispatcher) controlDispatcher = null;
-      try {
-        socket.close();
-      } catch {}
-      void dispatcher.destroy().catch(() => {});
+      if (stopped || generation !== connectGeneration || control !== socket || socket.readyState !== 0) return;
+      teardownControl(socket);
       publish(false, 'The relay did not accept the control connection in time.');
       scheduleReconnect();
     }, openTimeoutMs);
@@ -654,25 +700,27 @@ export const createRelayListener = ({
     socket.addEventListener('open', () => {
       if (openTimer) clearTimeout(openTimer);
       openTimer = null;
-      if (stopped || control !== socket) {
+      if (stopped || generation !== connectGeneration || control !== socket) {
         try {
           socket.close();
         } catch {}
+        void dispatcher.destroy().catch(() => {});
         return;
       }
       const timer = setTimeout(() => {
-        if (stopped || control !== socket) return;
+        if (stopped || generation !== connectGeneration || control !== socket) return;
         attempt = 0;
         if (controlHealthyTimer?.socket === socket) controlHealthyTimer = null;
       }, Math.max(1, healthyConnectionMs));
       timer.unref?.();
       controlHealthyTimer = { socket, timer };
-      armControlIdleTimer(socket);
+      armControlIdleTimer(socket, generation);
       publish(true, null);
     });
     socket.addEventListener('message', (event) => {
-      armControlIdleTimer(socket);
-      handleControlMessage(socket, event.data);
+      if (stopped || generation !== connectGeneration || control !== socket) return;
+      armControlIdleTimer(socket, generation);
+      handleControlMessage(socket, event.data, generation);
     });
     socket.addEventListener('error', () => {});
     socket.addEventListener('close', (event) => {
@@ -681,7 +729,7 @@ export const createRelayListener = ({
       clearControlHealthyTimer(socket);
       clearControlIdleTimer(socket);
       void dispatcher.destroy().catch(() => {});
-      if (control !== socket) return;
+      if (stopped || generation !== connectGeneration || control !== socket) return;
       control = null;
       if (controlDispatcher === dispatcher) controlDispatcher = null;
       publish(false, closeCodeMessage(event));
@@ -694,24 +742,32 @@ export const createRelayListener = ({
       if (stopped) return;
       void connect();
     },
+    reconnectNow() {
+      if (stopped) return;
+      connectGeneration += 1;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      clearControlHealthyTimer();
+      clearControlIdleTimer();
+      attempt = 0;
+      for (const controller of ticketControllers) controller.abort(new Error('Relay reconnect requested.'));
+      ticketControllers.clear();
+      teardownControl();
+      publish(false, null);
+      void connect();
+    },
     stop() {
       stopped = true;
+      connectGeneration += 1;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = null;
       clearControlHealthyTimer();
       clearControlIdleTimer();
       for (const controller of ticketControllers) controller.abort(new Error('Relay listener stopped.'));
       ticketControllers.clear();
-      const socket = control;
-      const dispatcher = controlDispatcher;
-      control = null;
-      controlDispatcher = null;
-      if (socket) {
-        try {
-          socket.close();
-        } catch {}
-      }
-      void dispatcher?.destroy().catch(() => {});
+      teardownControl();
       for (const transport of [...streams]) transport.destroy();
       streams.clear();
       publish(false, null);

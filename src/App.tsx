@@ -882,6 +882,9 @@ const App: React.FC = () => {
           initialStatusText?: string;
           subagentReports?: BackgroundSubagentReport[];
           shouldCancel?: () => boolean;
+          hopDepth?: number;
+          remoteOriginChain?: string[];
+          preserveRemoteHop?: boolean;
         }
       ) => Promise<ThreadTurnStartResult>)
     | null
@@ -898,6 +901,36 @@ const App: React.FC = () => {
   // stored in thread.queuedMessages (so they never flash as user bubbles or
   // dump into the composer on Stop, and survive renderer reloads).
   const subagentReportThreadsRef = useRef(new Set<string>());
+  // Tracks active remote-delegated hop context per thread so subagents spawned
+  // from a remote-spawned or remote-steered turn inherit hopDepth & chain.
+  const remoteTurnHopByThreadRef = useRef(
+    new Map<string, { hopDepth: number; remoteOriginChain?: string[] }>()
+  );
+  // Bumped by stopThreadTree so an in-flight turn preflight aborts before runAgentTurn.
+  const stoppedPendingTurnGenRef = useRef(new Map<string, number>());
+  const existingRemoteHopForThread = useCallback(
+    (threadId: string, thread: Thread | undefined): { hopDepth: number; remoteOriginChain?: string[] } | null => {
+      const mem = remoteTurnHopByThreadRef.current.get(threadId);
+      const persistedDepth =
+        typeof thread?.remoteHopDepth === 'number' && thread.remoteHopDepth >= 1
+          ? Math.floor(thread.remoteHopDepth)
+          : 0;
+      const spawnedFloor = thread?.spawnedBy ? 1 : 0;
+      const hopDepth = Math.max(mem?.hopDepth ?? 0, persistedDepth, spawnedFloor);
+      if (hopDepth < 1) return null;
+      const mergedChain = [
+        ...new Set([
+          ...(Array.isArray(thread?.remoteOriginChain) ? thread.remoteOriginChain : []),
+          ...(mem?.remoteOriginChain ?? []),
+        ]),
+      ];
+      return {
+        hopDepth,
+        ...(mergedChain.length > 0 ? { remoteOriginChain: mergedChain } : {}),
+      };
+    },
+    []
+  );
   const takingSubagentReportsRef = useRef(new Set<string>());
   const subagentReportRetryAfterRef = useRef(new Map<string, number>());
   const subagentReportGenerationRef = useRef(new Map<string, number>());
@@ -3341,6 +3374,11 @@ const App: React.FC = () => {
   // hydration and every change, and mirror its state for the prompt box's
   // machine picker (the settings tab keeps its own subscription while mounted).
   const [remoteControlState, setRemoteControlState] = useState<RemoteControlState | null>(null);
+  const remoteControlStateRef = useRef<RemoteControlState | null>(null);
+  const updateRemoteControlState = useCallback((next: RemoteControlState | null) => {
+    remoteControlStateRef.current = next;
+    setRemoteControlState(next);
+  }, []);
   useEffect(() => {
     let cancelled = false;
     let unsubscribeHydration = () => {};
@@ -3366,18 +3404,18 @@ const App: React.FC = () => {
       await window.orion?.remoteControlConfigure?.(useOrionStore.getState().remoteControlSettings);
       if (cancelled) return;
       const state = await window.orion?.remoteControlGetState?.();
-      if (!cancelled) setRemoteControlState(state ?? null);
+      if (!cancelled) updateRemoteControlState(state ?? null);
     };
     void configure();
     return () => {
       cancelled = true;
       finishHydrationWait();
     };
-  }, [remoteControlSettings]);
+  }, [remoteControlSettings, updateRemoteControlState]);
   useEffect(() => {
-    const unsubscribe = window.orion?.onRemoteState?.((state) => setRemoteControlState(state));
+    const unsubscribe = window.orion?.onRemoteState?.((state) => updateRemoteControlState(state));
     return () => unsubscribe?.();
-  }, []);
+  }, [updateRemoteControlState]);
   const remoteMachines = remoteControlState?.machines ?? EMPTY_REMOTE_MACHINES;
   // The prompt box offers other machines once remote control is on, signed
   // in, and at least one machine is paired.
@@ -5234,6 +5272,9 @@ const App: React.FC = () => {
         initialStatusText?: string;
         subagentReports?: BackgroundSubagentReport[];
         shouldCancel?: () => boolean;
+        hopDepth?: number;
+        remoteOriginChain?: string[];
+        preserveRemoteHop?: boolean;
       }
     ): Promise<ThreadTurnStartResult> => {
       const omitUserMessage = turnOptions?.omitUserMessage === true;
@@ -5322,6 +5363,7 @@ const App: React.FC = () => {
                 : `${model.providerLabel} cannot read Durango chats with this installation`,
           };
         }
+        if (isCancelled()) return { ok: false, error: 'Cancelled.' };
       }
       if (mentionedThreads.length > 0) {
         // read_thread runs in main and reads the on-disk transcript snapshot.
@@ -5333,6 +5375,7 @@ const App: React.FC = () => {
             error: 'Referenced threads could not be saved before starting this turn',
           };
         }
+        if (isCancelled()) return { ok: false, error: 'Cancelled.' };
         // Capability probing and persistence both yield. Continue from the
         // current source thread so edits made during preflight are preserved.
         state = useOrionStore.getState();
@@ -5563,6 +5606,80 @@ const App: React.FC = () => {
       activeRunMetaRef.current.set(runId, runMeta);
       setActiveRunsByThread((current) => ({ ...current, [threadId]: runId }));
 
+      const shouldInheritRemoteHop =
+        isContinuation ||
+        omitUserMessage ||
+        Boolean(turnOptions?.subagentReports?.length) ||
+        turnOptions?.preserveRemoteHop === true;
+      const explicitHopDepth =
+        typeof turnOptions?.hopDepth === 'number' && turnOptions.hopDepth > 0
+          ? Math.floor(turnOptions.hopDepth)
+          : fromAgent === true
+            ? 1
+            : 0;
+      const explicitRemoteOriginChain =
+        Array.isArray(turnOptions?.remoteOriginChain) && turnOptions.remoteOriginChain.length > 0
+          ? turnOptions.remoteOriginChain
+          : undefined;
+      const inheritedRemoteHop = existingRemoteHopForThread(threadId, thread);
+      let effectiveHopDepth = 0;
+      let effectiveRemoteOriginChain: string[] | undefined;
+      if (explicitHopDepth > 0) {
+        effectiveHopDepth = Math.max(
+          explicitHopDepth,
+          shouldInheritRemoteHop ? (inheritedRemoteHop?.hopDepth ?? 0) : 0,
+          thread.spawnedBy ? 1 : 0
+        );
+        const mergedChain = [
+          ...new Set([
+            ...(shouldInheritRemoteHop ? (inheritedRemoteHop?.remoteOriginChain ?? []) : []),
+            ...(explicitRemoteOriginChain ?? []),
+          ]),
+        ];
+        effectiveRemoteOriginChain = mergedChain.length > 0 ? mergedChain : undefined;
+      } else if (shouldInheritRemoteHop) {
+        effectiveHopDepth = inheritedRemoteHop?.hopDepth ?? 0;
+        effectiveRemoteOriginChain = inheritedRemoteHop?.remoteOriginChain;
+      }
+      if (effectiveHopDepth > 0) {
+        remoteTurnHopByThreadRef.current.set(threadId, {
+          hopDepth: effectiveHopDepth,
+          ...(effectiveRemoteOriginChain ? { remoteOriginChain: effectiveRemoteOriginChain } : {}),
+        });
+        const chainChanged =
+          JSON.stringify(thread.remoteOriginChain ?? null) !== JSON.stringify(effectiveRemoteOriginChain ?? null);
+        if (thread.remoteHopDepth !== effectiveHopDepth || chainChanged) {
+          updateThread(threadId, {
+            remoteHopDepth: effectiveHopDepth,
+            remoteOriginChain: effectiveRemoteOriginChain,
+          });
+        }
+      } else {
+        remoteTurnHopByThreadRef.current.delete(threadId);
+        if (thread.remoteHopDepth !== undefined || thread.remoteOriginChain !== undefined) {
+          updateThread(threadId, {
+            remoteHopDepth: undefined,
+            remoteOriginChain: undefined,
+          });
+        }
+      }
+      if (isCancelled()) {
+        runOutputMessages.current.delete(runId);
+        activeRunMetaRef.current.delete(runId);
+        setActiveRunsByThread((current) => {
+          if (current[threadId] !== runId) return current;
+          const next = { ...current };
+          delete next[threadId];
+          return next;
+        });
+        updateThreadMessage(threadId, messageId, {
+          status: 'stopped',
+          completedAt: new Date().toISOString(),
+          statusText: 'Cancelled.',
+        });
+        updateThread(threadId, { status: 'idle' });
+        return { ok: false, error: 'Cancelled.' };
+      }
       const startup = window.orion
         .runAgentTurn({
           runId,
@@ -5646,6 +5763,10 @@ const App: React.FC = () => {
         ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
         // A turn an agent sent in a thread it created reports to that agent.
         ...(turnReportsToAgent(thread, fromAgent) ? { spawnedSubagent: true } : {}),
+        ...(effectiveHopDepth > 0 ? { hopDepth: effectiveHopDepth } : {}),
+        ...(effectiveRemoteOriginChain && effectiveRemoteOriginChain.length > 0
+          ? { remoteOriginChain: effectiveRemoteOriginChain }
+          : {}),
       })
         .catch((error): { ok: false; error: string } => ({
           ok: false,
@@ -5699,6 +5820,7 @@ const App: React.FC = () => {
       pushLinkedTaskStatus,
       refreshLinkedTasksBeforeDispatch,
       ensureThreadDurangoWorkspace,
+      existingRemoteHopForThread,
       stampBotThreadTurn,
     ]
   );
@@ -5728,6 +5850,9 @@ const App: React.FC = () => {
         initialStatusText?: string;
         subagentReports?: BackgroundSubagentReport[];
         shouldCancel?: () => boolean;
+        hopDepth?: number;
+        remoteOriginChain?: string[];
+        preserveRemoteHop?: boolean;
       }
     ): Promise<ThreadTurnStartResult> => {
       // A thread on another machine starts its turns there, whichever path
@@ -5920,7 +6045,7 @@ const App: React.FC = () => {
         undefined,
         undefined,
         retryTurnOptions?.continuation ? null : undefined,
-        retryTurnOptions
+        { ...(retryTurnOptions ?? {}), preserveRemoteHop: true }
       );
       if (result.ok === false) {
         updateThreadMessage(threadId, messageId, { retryable: true, resumeWith: mode });
@@ -6073,7 +6198,25 @@ const App: React.FC = () => {
       // The spawnId was persisted at creation so the completion watcher can't
       // miss a fast run. Async start failures set the thread status to
       // 'error', which the watcher reports.
-      const start = startTurnForThreadRef.current?.(childThreadId, request.prompt, []);
+      const inheritedRemoteHop = existingRemoteHopForThread(request.threadId, driverThread);
+      const start = startTurnForThreadRef.current?.(
+        childThreadId,
+        request.prompt,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        inheritedRemoteHop
+          ? {
+              hopDepth: inheritedRemoteHop.hopDepth,
+              ...(inheritedRemoteHop.remoteOriginChain
+                ? { remoteOriginChain: inheritedRemoteHop.remoteOriginChain }
+                : {}),
+            }
+          : undefined
+      );
       if (!start) {
         state.updateThread(childThreadId, { spawnId: undefined });
         report(false, 'The subagent turn could not start');
@@ -6910,6 +7053,7 @@ const App: React.FC = () => {
           ? {
               omitUserMessage: true,
               continuation: true,
+              preserveRemoteHop: true,
               initialActivities: [legacySubagentReportActivity(next.id, next.text)],
               initialStatusText: 'Continuing with subagent report.',
               subagentReports: [
@@ -6923,7 +7067,9 @@ const App: React.FC = () => {
                 },
               ],
             }
-          : undefined
+          : next.continuation
+            ? { continuation: true, preserveRemoteHop: true }
+            : undefined
       )
         .then(
           (result) => {
@@ -7034,6 +7180,7 @@ const App: React.FC = () => {
             {
               omitUserMessage: true,
               continuation: true,
+              preserveRemoteHop: true,
               initialActivities: activities,
               initialStatusText:
                 reports.length === 1
@@ -8508,6 +8655,9 @@ const App: React.FC = () => {
     const rootThread = state.threads.find((thread) => thread.id === rootThreadId);
     if (!rootThread) return false;
     const threadIds = descendantThreadIds(state.threads, rootThread.id);
+    for (const id of threadIds) {
+      stoppedPendingTurnGenRef.current.set(id, (stoppedPendingTurnGenRef.current.get(id) ?? 0) + 1);
+    }
     // Turns its agent started on other machines (machine_run_agent) stop
     // there, and their queued follow-ups go (or they'd start again once that
     // machine reports them idle); their mirrors here keep the status that
@@ -8863,6 +9013,23 @@ const App: React.FC = () => {
             patch.modelId = command.modelId;
           }
           if (requestedAccessMode && requestedAccessMode !== thread.accessMode) {
+            const accessRank: Record<string, number> = {
+              'read-only': 0,
+              'workspace-write': 1,
+              auto: 1,
+              'full-access': 2,
+            };
+            const currentMode =
+              typeof thread.accessMode === 'string' && thread.accessMode.trim() ? thread.accessMode.trim() : '';
+            const currentRank = currentMode ? (currentMode in accessRank ? accessRank[currentMode] : 0) : 2;
+            const requestedRank = requestedAccessMode in accessRank ? accessRank[requestedAccessMode] : 2;
+            if (requestedRank > currentRank) {
+              return {
+                ok: false,
+                threadId: thread.id,
+                error: 'Cannot escalate access mode on an existing thread remotely.',
+              };
+            }
             patch.accessMode = requestedAccessMode;
           }
           // Apply provider-specific agent settings against the model that will
@@ -8888,6 +9055,16 @@ const App: React.FC = () => {
         } else {
           const project = findProjectById(state, command.projectId);
           if (!project) return { ok: false, error: 'Project not found on this machine.' };
+          const initialRemoteHopDepth =
+            typeof command.hopDepth === 'number' && command.hopDepth >= 1
+              ? Math.floor(command.hopDepth)
+              : command.fromAgent === true || Boolean(command.spawnedBy)
+                ? 1
+                : undefined;
+          const initialRemoteOriginChain =
+            Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0
+              ? command.remoteOriginChain
+              : undefined;
           threadId = state.createThread(project.id, undefined, {
             ...(command.modelId && agentModelsRef.current.some((model) => model.id === command.modelId)
               ? { modelId: command.modelId }
@@ -8897,6 +9074,8 @@ const App: React.FC = () => {
             // subagent, not something the user started, so not in Recent here
             // either (still listed under its project).
             ...(command.spawnedBy ? { spawnedBy: command.spawnedBy, hiddenFromRecent: true } : {}),
+            ...(initialRemoteHopDepth !== undefined ? { remoteHopDepth: initialRemoteHopDepth } : {}),
+            ...(initialRemoteOriginChain ? { remoteOriginChain: initialRemoteOriginChain } : {}),
             select: false,
           });
           createdThread = true;
@@ -9160,17 +9339,53 @@ const App: React.FC = () => {
                           trigger: 'person' as const,
                           surface: command.source?.machineName?.trim() || 'remote',
                         });
+        const startGen = stoppedPendingTurnGenRef.current.get(threadId) ?? 0;
+        const sourceDeviceId = !command.durangoDispatch ? command.source?.machineId : undefined;
+        let remoteClaimed = false;
+        const claimRemoteRunStart = async (claimedId?: string) => {
+          const ok = await claimStart(claimedId);
+          if (ok) remoteClaimed = true;
+          return ok;
+        };
+        const isRemoteTurnCancelled = () => {
+          if ((stoppedPendingTurnGenRef.current.get(threadId) ?? 0) !== startGen) return true;
+          if (!remoteClaimed && !canPrepare()) return true;
+          if (sourceDeviceId) {
+            const liveRemote = remoteControlStateRef.current;
+            if (liveRemote?.available) {
+              if (!liveRemote.host?.enabled) return true;
+              if (!liveRemote.host.devices.some((device) => device.id === sourceDeviceId)) return true;
+            }
+          }
+          return false;
+        };
         const start = thread
           ? startTurnForThreadRef.current?.(
               threadId,
               promptText,
               // Files the controller sent, already saved here (main).
               Array.isArray(command.attachments) ? command.attachments : [],
-              claimStart,
+              claimRemoteRunStart,
               applyClaimedSettings,
               typeof command.context === 'string' ? command.context : undefined,
               command.fromAgent === true,
-              remoteBotTurnTrigger
+              remoteBotTurnTrigger,
+              {
+                shouldCancel: isRemoteTurnCancelled,
+                ...(typeof command.hopDepth === 'number' ||
+                (Array.isArray(command.remoteOriginChain) && command.remoteOriginChain.length > 0) ||
+                command.fromAgent === true
+                  ? {
+                      hopDepth:
+                        typeof command.hopDepth === 'number'
+                          ? command.hopDepth
+                          : command.fromAgent === true
+                            ? 1
+                            : undefined,
+                      remoteOriginChain: command.remoteOriginChain,
+                    }
+                  : {}),
+              }
             )
           : undefined;
         if (!start) {
@@ -9318,8 +9533,33 @@ const App: React.FC = () => {
         const promptText = (command.prompt ?? '').trim();
         const attachments = command.attachments ?? [];
         if (!promptText && attachments.length === 0) return { ok: false, error: 'Empty prompt.' };
-        if (!state.threads.some((candidate) => candidate.id === threadId)) {
+        const targetThread = state.threads.find((candidate) => candidate.id === threadId);
+        if (!targetThread) {
           return { ok: false, error: 'Thread not found on this machine.' };
+        }
+        if (command.callerAccessMode) {
+          const modeRank: Record<string, number> = {
+            'read-only': 0,
+            'workspace-write': 1,
+            auto: 1,
+            'full-access': 2,
+          };
+          const targetEffectiveMode =
+            typeof targetThread.accessMode === 'string' && targetThread.accessMode.trim()
+              ? targetThread.accessMode.trim()
+              : 'full-access';
+          const targetRank = targetEffectiveMode in modeRank ? modeRank[targetEffectiveMode] : 2;
+          const callerRank =
+            typeof command.callerAccessMode === 'string' && command.callerAccessMode in modeRank
+              ? modeRank[command.callerAccessMode]
+              : 0;
+          if (targetRank > callerRank) {
+            return {
+              ok: false,
+              threadId,
+              error: 'Cannot steer a thread with higher access permissions than the caller.',
+            };
+          }
         }
         if (!steerTargetForThread(threadId)) {
           return { ok: false, threadId, error: 'That turn cannot be steered.' };
@@ -9332,7 +9572,36 @@ const App: React.FC = () => {
         const outcome = await steeringCoordinatorRef.current.enqueue(threadId, (cancelled: () => boolean) =>
           performSteerWithContent(threadId, promptText, attachments, cancelled, {
             queueFallback: false,
-            beforeInject: async () => (claimed = await claimRemoteSideEffect(canPrepare, claimStart)),
+            beforeInject: async () => {
+              claimed = await claimRemoteSideEffect(canPrepare, () => claimStart(threadId));
+              if (claimed) {
+                const steerHopDepth =
+                  typeof command.hopDepth === 'number' && command.hopDepth >= 1
+                    ? Math.floor(command.hopDepth)
+                    : command.fromAgent === true
+                      ? 1
+                      : 0;
+                if (steerHopDepth >= 1) {
+                  const latestThread = useOrionStore
+                    .getState()
+                    .threads.find((candidate) => candidate.id === threadId);
+                  const prev = existingRemoteHopForThread(threadId, latestThread);
+                  const nextHopDepth = Math.max(prev?.hopDepth ?? 0, steerHopDepth);
+                  const mergedChain = [
+                    ...new Set([...(prev?.remoteOriginChain ?? []), ...(command.remoteOriginChain ?? [])]),
+                  ];
+                  remoteTurnHopByThreadRef.current.set(threadId, {
+                    hopDepth: nextHopDepth,
+                    ...(mergedChain.length > 0 ? { remoteOriginChain: mergedChain } : {}),
+                  });
+                  updateThread(threadId, {
+                    remoteHopDepth: nextHopDepth,
+                    ...(mergedChain.length > 0 ? { remoteOriginChain: mergedChain } : {}),
+                  });
+                }
+              }
+              return claimed;
+            },
             onValidationError: (message) => {
               validationError = message;
             },

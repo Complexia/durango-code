@@ -2,21 +2,29 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import {
   MAX_FRAME_BYTES,
+  PQ_SUITE_V2,
   REMOTE_PROTOCOL_VERSION,
   SecureChannel,
   confirmationMac,
   createEphemeralKeyPair,
+  decodeStrictBase64,
   deriveHandshakeKeys,
+  deriveHandshakeKeysV2,
+  derivePairingProofChallengeV2,
   generatePairingCode,
   handshakeTranscript,
+  handshakeTranscriptV2,
   macsEqual,
+  mlKemEncapsulate,
   pairingCodeToPsk,
+  pairingCodeToPskV2,
 } from '../remote-crypto.js';
 import { sanitizeRemoteAntigravityHealth } from '../../remote-antigravity-health.js';
 import { runExecCommand } from '../remote-exec.js';
 import { wrapTcpSocket } from '../remote-transport.js';
 import { optionalString } from '../lib/strings.js';
 import {
+  ACCESS_MODE_RANK,
   ENCRYPTED_FRAME_OVERHEAD_BYTES,
   FAIL_LIMIT,
   FAIL_WINDOW_MS,
@@ -25,10 +33,12 @@ import {
   HOST_FEATURES,
   MAX_INBOUND_CONNECTIONS,
   MAX_INBOUND_PER_IP,
+  MAX_SESSIONS_PER_DEVICE,
   MAX_THREAD_TRANSFER_BYTES,
   MAX_TURN_CONTEXT_CHARS,
   PAIRING_MAX_ATTEMPTS,
   PAIRING_TTL_MS,
+  RELAY_SOURCE,
   REQUEST_TIMEOUT_MS,
   RUN_TURN_TIMEOUT_MS,
   THREAD_CHUNK_BYTES,
@@ -48,9 +58,10 @@ import {
   sanitizeAccessMode,
   sanitizeClaudeContextWindow,
   sanitizeCodexServiceTier,
+  sanitizeHopDepth,
   sanitizeReasoningEffort,
+  sanitizeRemoteOriginChain,
   sanitizeThreadSidebarState,
-  savePersistedState,
 } from './state.js';
 import {
   discardResumableUploads,
@@ -70,28 +81,31 @@ import { handleLinkedFileRead } from './host-linked-files.js';
 // Host side: TCP server, pairing, inbound sessions, renderer command bridge,
 // request dispatcher, and host → controller push events.
 
-const registerHandshakeFailure = (ip) => {
-  if (!ip) return;
+const rateLimitKeyFor = (ip, deviceId = null) =>
+  ip === RELAY_SOURCE && deviceId ? `${RELAY_SOURCE}:${deviceId}` : ip;
+
+const registerHandshakeFailure = (key) => {
+  if (!key) return;
   const now = Date.now();
   // Sweep expired entries so a rotating source range can't grow the map for
   // the life of the process.
-  for (const [key, value] of remoteState.handshakeFailures) {
-    if (value.resetAt <= now) remoteState.handshakeFailures.delete(key);
+  for (const [entryKey, value] of remoteState.handshakeFailures) {
+    if (value.resetAt <= now) remoteState.handshakeFailures.delete(entryKey);
   }
-  const entry = remoteState.handshakeFailures.get(ip);
+  const entry = remoteState.handshakeFailures.get(key);
   if (!entry || entry.resetAt <= now) {
-    remoteState.handshakeFailures.set(ip, { count: 1, resetAt: now + FAIL_WINDOW_MS });
+    remoteState.handshakeFailures.set(key, { count: 1, resetAt: now + FAIL_WINDOW_MS });
   } else {
     entry.count += 1;
   }
 };
 
-const isRateLimited = (ip) => {
-  if (!ip) return false;
-  const entry = remoteState.handshakeFailures.get(ip);
+const isRateLimited = (key) => {
+  if (!key) return false;
+  const entry = remoteState.handshakeFailures.get(key);
   if (!entry) return false;
   if (entry.resetAt <= Date.now()) {
-    remoteState.handshakeFailures.delete(ip);
+    remoteState.handshakeFailures.delete(key);
     return false;
   }
   return entry.count >= FAIL_LIMIT;
@@ -145,7 +159,11 @@ export const startServer = (port) =>
 
 export const stopServer = () => {
   remoteState.hostAuthorizationGeneration += 1;
-  cancelPendingRendererCommands('Incoming remote control stopped.', { unclaimedOnly: true });
+  cancelPendingRendererCommands('Incoming remote control stopped.', {
+    unclaimedOnly: false,
+    includeInternalStop: remoteState.shuttingDown,
+  });
+  stopActiveDeviceTurns(null, 'Incoming remote control stopped.');
   const activeServer = remoteState.server;
   remoteState.server = null;
   if (activeServer) {
@@ -183,11 +201,16 @@ export const startRemotePairing = () => {
   }
   cancelRemotePairing();
   const code = generatePairingCode();
+  const pskV2 = pairingCodeToPskV2(code);
+  const pskV1 = pairingCodeToPsk(code);
   const nextPairing = {
     code,
-    psk: pairingCodeToPsk(code),
+    psk: pskV2,
+    pskV2,
+    pskV1,
     expiresAt: Date.now() + PAIRING_TTL_MS,
     attempts: 0,
+    activeV2Sessions: new Set(),
     timer: null,
   };
   nextPairing.timer = setTimeout(() => {
@@ -256,47 +279,88 @@ const activePairing = () => {
     cancelRemotePairing();
     return null;
   }
+  if (remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS) return null;
   return remoteState.pairing;
 };
 
 /**
- * Charge a failed code guess against the attempt cap. Only wrong-MAC failures
- * count: a peer that merely opens a connection proves nothing, and counting
- * those would let anyone on the network burn every code the user generates.
+ * Charge a pairing attempt against the exact code this connection challenged.
+ * On v2 pairing, this runs BEFORE sending serverConfirm (so an attacker who
+ * connects directly to the host still burns 1 of 5 attempts even if they
+ * disconnect before sending client confirm).
  */
-const consumePairingAttempt = (challengedPsk) => {
-  // Only the code this connection actually challenged may be charged. Without
-  // the identity check, a socket that said hello during code A's window but
-  // confirmed after the user regenerated would burn code B instead.
-  if (!remoteState.pairing || !challengedPsk || challengedPsk !== remoteState.pairing.psk) return;
+const consumePairingAttempt = (challengedPairing, { cancelIfExhausted = true } = {}) => {
+  if (!remoteState.pairing || !challengedPairing || challengedPairing !== remoteState.pairing) return;
   remoteState.pairing.attempts += 1;
-  if (remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS) cancelRemotePairing();
+  if (cancelIfExhausted && remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS) {
+    cancelRemotePairing();
+  }
 };
 
 const isActivePairingChallenge = (session) =>
   Boolean(
     remoteState.pairing &&
       remoteState.pairing.expiresAt > Date.now() &&
-      session.challengedPairingPsk &&
-      macsEqual(remoteState.pairing.psk, session.challengedPairingPsk)
+      session.challengedPairing &&
+      remoteState.pairing === session.challengedPairing &&
+      (session.protocolVersion === REMOTE_PROTOCOL_VERSION ||
+        remoteState.pairing.attempts < PAIRING_MAX_ATTEMPTS)
   );
 
 const validHello = (message) =>
   message?.t === 'hello' &&
-  message.v === REMOTE_PROTOCOL_VERSION &&
+  (message.v === 1 || message.v === REMOTE_PROTOCOL_VERSION) &&
   (message.mode === 'pair' || message.mode === 'session') &&
   typeof message.pub === 'string' &&
   message.pub.length <= 256 &&
+  (message.v !== REMOTE_PROTOCOL_VERSION ||
+    (typeof message.pqPub === 'string' && message.pqPub.length > 0 && message.pqPub.length <= 4096)) &&
   typeof message.nonce === 'string' &&
   message.nonce.length <= 128 &&
   (message.mode === 'pair' || (typeof message.deviceId === 'string' && message.deviceId.length <= 128));
 
-const inboundCountForIp = (ip) => {
+const preAuthInboundCountForIp = (ip) => {
   let count = 0;
   for (const session of remoteState.inboundConnections) {
-    if (session.ip === ip) count += 1;
+    if (session.ip === ip && !session.ready) count += 1;
   }
   return count;
+};
+
+const authenticatedCountForDevice = (deviceId) => {
+  let count = 0;
+  for (const session of remoteState.hostSessions) {
+    if (session.ready && session.deviceId === deviceId) count += 1;
+  }
+  return count;
+};
+
+const updateHostDeviceMetadata = (session, updates) => {
+  const deviceId = session?.deviceId;
+  if (!deviceId) return;
+  void mutatePersistedState({
+    mutate: () => {
+      const index = remoteState.hostDevices.findIndex((candidate) => candidate.id === deviceId);
+      if (index === -1) return { changed: false };
+      const current = remoteState.hostDevices[index];
+      const next = { ...current, ...updates };
+      const changed =
+        next.lastSeenAt !== current.lastSeenAt ||
+        (next.minProtocolVersion ?? 1) !== (current.minProtocolVersion ?? 1);
+      if (!changed) return { changed: false };
+      const nextDevices = remoteState.hostDevices.slice();
+      nextDevices[index] = next;
+      remoteState.hostDevices = nextDevices;
+      return { value: next };
+    },
+    afterPersist: (updated) => {
+      if (!updated) return;
+      for (const active of remoteState.hostSessions) {
+        if (active.deviceId === deviceId) active.device = updated;
+      }
+      if (session.deviceId === deviceId) session.device = updated;
+    },
+  }).catch(() => {});
 };
 
 /**
@@ -309,7 +373,7 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
   if (
     isRateLimited(ip) ||
     remoteState.inboundConnections.size >= MAX_INBOUND_CONNECTIONS ||
-    inboundCountForIp(ip) >= MAX_INBOUND_PER_IP
+    preAuthInboundCountForIp(ip) >= MAX_INBOUND_PER_IP
   ) {
     transport.destroy();
     return;
@@ -320,6 +384,8 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
     abortController: new AbortController(),
     ip,
     transportKind: transport.kind ?? 'unknown',
+    protocolVersion: null,
+    pqSuite: null,
     mode: null,
     deviceId: null,
     device: null,
@@ -330,29 +396,57 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
     keys: null,
     transcript: null,
     authRealPsk: false,
-    challengedPairingPsk: null,
+    challengedPairing: null,
+    serverConfirmSent: false,
+    pairingInFlight: false,
+    handshakeFailureCounted: false,
     // Chunked thread pulls in progress, one per thread (threadId → transfer).
     threadTransfers: new Map(),
     // Attachments the controller uploaded in this session: uploadId → file.
     uploads: new Map(),
     // Shell commands running for this controller (exec): execId → AbortController.
     execs: new Map(),
+    // Streaming chunk backpressure coalescing state.
+    pendingChunks: new Map(),
+    streamSeqs: new Map(),
   };
   // A peer that opens a slot and then says nothing is as much of an abuse as a
   // bad MAC — it just costs the attacker less. Count it, so repeat offenders
-  // hit the per-IP rate limit instead of holding the connection cap forever.
+  // hit the rate limit instead of holding the connection cap forever.
   const handshakeTimer = setTimeout(() => {
-    registerHandshakeFailure(ip);
+    registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
     channel.destroy();
   }, HANDSHAKE_TIMEOUT_MS);
   remoteState.inboundConnections.add(session);
 
   channel.onClose(() => {
     clearTimeout(handshakeTimer);
+    clearSessionPendingChunks(session);
     clearThreadTransfer(session);
     discardUnfinishedUploads(session);
     session.abortController.abort(new Error('The remote session closed.'));
     remoteState.inboundConnections.delete(session);
+    session.challengedPairing?.activeV2Sessions?.delete(session);
+    if (
+      session.mode === 'pair' &&
+      session.protocolVersion === REMOTE_PROTOCOL_VERSION &&
+      session.stage === 'confirm' &&
+      session.authRealPsk &&
+      !session.handshakeFailureCounted
+    ) {
+      session.handshakeFailureCounted = true;
+      registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
+    }
+    if (
+      session.mode === 'pair' &&
+      session.protocolVersion === REMOTE_PROTOCOL_VERSION &&
+      session.challengedPairing &&
+      session.challengedPairing === remoteState.pairing &&
+      remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS &&
+      remoteState.pairing.activeV2Sessions.size === 0
+    ) {
+      cancelRemotePairing();
+    }
     cancelPendingRendererCommands('The controlling device disconnected.', {
       unclaimedOnly: true,
       session,
@@ -367,24 +461,45 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
         channel.destroy();
         return;
       }
+      const version = message.v === REMOTE_PROTOCOL_VERSION ? REMOTE_PROTOCOL_VERSION : 1;
+      session.protocolVersion = version;
+      session.pqSuite = version === REMOTE_PROTOCOL_VERSION ? PQ_SUITE_V2 : null;
       session.mode = message.mode;
       session.helloRaw = Buffer.from(raw);
       let psk = null;
       if (message.mode === 'pair') {
         const current = activePairing();
         if (current) {
-          psk = current.psk;
+          psk = version === REMOTE_PROTOCOL_VERSION ? current.pskV2 : current.pskV1;
           session.authRealPsk = true;
           // Remember which code this connection was challenged against, so a
           // later failure charges that code and not its replacement.
-          session.challengedPairingPsk = current.psk;
+          session.challengedPairing = current;
         }
       } else {
         session.deviceId = message.deviceId;
+        if (isRateLimited(rateLimitKeyFor(ip, session.deviceId))) {
+          channel.destroy();
+          return;
+        }
         session.device = remoteState.hostDevices.find((device) => device.id === message.deviceId) ?? null;
-        if (session.device && remoteState.currentUserId && session.device.userId === remoteState.currentUserId) {
-          psk = Buffer.from(session.device.secret, 'base64');
-          session.authRealPsk = true;
+        // Anti-downgrade pinning: once a paired device has upgraded to v2,
+        // refuse any v1 session handshake without an early hello-stage close
+        // (substituting a random PSK so pinned deviceIds cannot be enumerated).
+        const downgradedPinnedDevice = Boolean(
+          version === 1 && session.device && (session.device.minProtocolVersion ?? 1) >= 2
+        );
+        if (
+          !downgradedPinnedDevice &&
+          session.device &&
+          remoteState.currentUserId &&
+          session.device.userId === remoteState.currentUserId
+        ) {
+          const decodedSecret = decodeStrictBase64(session.device.secret, 32);
+          if (decodedSecret) {
+            psk = decodedSecret;
+            session.authRealPsk = true;
+          }
         }
       }
       // Unknown device / no active pairing: continue with a random PSK so the
@@ -393,53 +508,122 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
 
       session.eph = createEphemeralKeyPair();
       const peerPublicDer = Buffer.from(message.pub, 'base64');
-      const ackRaw = channel.send({
-        t: 'helloAck',
-        v: REMOTE_PROTOCOL_VERSION,
-        pub: session.eph.publicDer.toString('base64'),
-        nonce: crypto.randomBytes(16).toString('base64'),
-      });
-      if (!ackRaw) return;
-      session.transcript = handshakeTranscript(session.helloRaw, ackRaw);
-      try {
-        session.keys = deriveHandshakeKeys({
-          privateKey: session.eph.privateKey,
-          peerPublicDer,
-          psk,
-          transcript: session.transcript,
-          isClient: false,
+      if (version === REMOTE_PROTOCOL_VERSION) {
+        let pqEnc;
+        try {
+          pqEnc = mlKemEncapsulate(Buffer.from(message.pqPub, 'base64'));
+        } catch {
+          registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
+          channel.destroy();
+          return;
+        }
+        const ackRaw = channel.send({
+          t: 'helloAck',
+          v: REMOTE_PROTOCOL_VERSION,
+          pub: session.eph.publicDer.toString('base64'),
+          pqCt: pqEnc.cipherText.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
         });
-      } catch {
-        registerHandshakeFailure(ip);
-        channel.destroy();
-        return;
+        if (!ackRaw) return;
+        session.transcript = handshakeTranscriptV2(session.helloRaw, ackRaw);
+        try {
+          session.keys = deriveHandshakeKeysV2({
+            privateKey: session.eph.privateKey,
+            peerPublicDer,
+            mlKemSharedSecret: pqEnc.sharedSecret,
+            psk,
+            transcript: session.transcript,
+            isClient: false,
+          });
+        } catch {
+          registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
+          channel.destroy();
+          return;
+        }
+        // On v2 pairing, the host commits to the code FIRST (server-first confirm),
+        // burning 1 of the 5 allowed attempts before emitting serverConfirm so a
+        // direct-to-host attacker cannot harvest unlimited MACs, while a MITM
+        // without the code gets ZERO MACs from the client.
+        if (session.mode === 'pair') {
+          if (session.authRealPsk) {
+            session.challengedPairing.activeV2Sessions.add(session);
+            consumePairingAttempt(session.challengedPairing, { cancelIfExhausted: false });
+          }
+          channel.send({
+            t: 'confirm',
+            mac: confirmationMac(session.keys.macKey, 'server', session.transcript).toString('base64'),
+          });
+          session.serverConfirmSent = true;
+        }
+      } else {
+        const ackRaw = channel.send({
+          t: 'helloAck',
+          v: 1,
+          pub: session.eph.publicDer.toString('base64'),
+          nonce: crypto.randomBytes(16).toString('base64'),
+        });
+        if (!ackRaw) return;
+        session.transcript = handshakeTranscript(session.helloRaw, ackRaw);
+        try {
+          session.keys = deriveHandshakeKeys({
+            privateKey: session.eph.privateKey,
+            peerPublicDer,
+            psk,
+            transcript: session.transcript,
+            isClient: false,
+          });
+        } catch {
+          registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
+          channel.destroy();
+          return;
+        }
       }
       session.stage = 'confirm';
       return;
     }
 
     if (session.stage === 'confirm') {
+      if (
+        session.mode === 'pair' &&
+        session.protocolVersion === 1 &&
+        session.challengedPairing &&
+        session.challengedPairing.attempts >= PAIRING_MAX_ATTEMPTS
+      ) {
+        channel.destroy();
+        return;
+      }
       const expected = confirmationMac(session.keys.macKey, 'client', session.transcript);
       let received = null;
       try {
         received = Buffer.from(String(message?.mac ?? ''), 'base64');
       } catch {}
-      if (!session.authRealPsk || !received || !macsEqual(expected, received)) {
+      if (message?.t !== 'confirm' || !session.authRealPsk || !received || !macsEqual(expected, received)) {
         // A pairing attempt while this machine shows no code can never
         // succeed and is what a controller pairing by code alone sends to
         // each of the account's machines in turn (pairByCode): don't let it
         // count toward the rate limit that relay connections share, or a few
         // mistyped codes would lock this machine out of the relay. Pairing
         // attempts against a live code, and session handshakes, still count.
-        const pairWithoutCode = session.mode === 'pair' && !session.challengedPairingPsk;
-        if (!pairWithoutCode) registerHandshakeFailure(ip);
-        // Charge the attempt cap only for a genuine guess at a live code:
-        // authRealPsk means a pairing was active when this connection said
-        // hello, so the host answered with the real code's PSK and the peer
-        // got it wrong. Without that condition, connections parked BEFORE the
-        // user ever pressed "Generate code" could burn the new code seconds
-        // after it appears.
-        if (session.mode === 'pair') consumePairingAttempt(session.challengedPairingPsk);
+        const pairWithoutCode = session.mode === 'pair' && !session.challengedPairing;
+        if (!pairWithoutCode && !session.handshakeFailureCounted) {
+          session.handshakeFailureCounted = true;
+          registerHandshakeFailure(rateLimitKeyFor(ip, session.deviceId));
+        }
+        if (session.mode === 'pair') {
+          if (session.protocolVersion === 1) {
+            consumePairingAttempt(session.challengedPairing);
+          } else {
+            session.challengedPairing?.activeV2Sessions?.delete(session);
+            if (
+              session.challengedPairing &&
+              session.challengedPairing === remoteState.pairing &&
+              remoteState.pairing.attempts >= PAIRING_MAX_ATTEMPTS &&
+              remoteState.pairing.activeV2Sessions.size === 0
+            ) {
+              cancelRemotePairing();
+            }
+          }
+        }
         channel.destroy();
         return;
       }
@@ -453,7 +637,9 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
           !hostAcceptingConnections() ||
           !remoteState.currentUserId ||
           !device ||
-          device.userId !== remoteState.currentUserId
+          device.userId !== remoteState.currentUserId ||
+          (session.protocolVersion === 1 && (device.minProtocolVersion ?? 1) >= 2) ||
+          authenticatedCountForDevice(device.id) >= MAX_SESSIONS_PER_DEVICE
         ) {
           channel.destroy();
           return;
@@ -463,11 +649,17 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
         channel.destroy();
         return;
       }
-      channel.send({
-        t: 'confirm',
-        mac: confirmationMac(session.keys.macKey, 'server', session.transcript).toString('base64'),
+      if (!session.serverConfirmSent) {
+        channel.send({
+          t: 'confirm',
+          mac: confirmationMac(session.keys.macKey, 'server', session.transcript).toString('base64'),
+        });
+      }
+      channel.enableEncryption({
+        ...session.keys,
+        version: session.protocolVersion,
+        isClient: false,
       });
-      channel.enableEncryption(session.keys);
       // Authenticated: allow full-size frames (thread transcripts).
       channel.setMaxFrame(MAX_FRAME_BYTES);
       clearTimeout(handshakeTimer);
@@ -485,9 +677,15 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
         });
       } else {
         session.ready = true;
-        session.device.lastSeenAt = new Date().toISOString();
-        void savePersistedState().catch(() => {});
         remoteState.hostSessions.add(session);
+        channel.transport?.onDrain?.(() => flushSessionPendingChunks(session));
+        const metadataUpdates = {
+          lastSeenAt: new Date().toISOString(),
+          ...(session.protocolVersion >= 2 && (session.device.minProtocolVersion ?? 1) < 2
+            ? { minProtocolVersion: session.protocolVersion }
+            : {}),
+        };
+        updateHostDeviceMetadata(session, metadataUpdates);
         const antigravityHealth = readLocalAntigravityHealth({ triggerRefresh: true });
         channel.send({
           t: 'welcome',
@@ -495,6 +693,8 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
           userId: remoteState.currentUserId,
           appVersion: remoteState.deps.getAppVersion?.() ?? null,
           features: HOST_FEATURES,
+          protocolVersion: session.protocolVersion,
+          pqSuite: session.pqSuite,
           // Where this machine listens on its own networks: a controller that
           // reached it through the relay tries these first next time.
           lan:
@@ -520,6 +720,8 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
 };
 
 const handlePairRequest = async (session, message) => {
+  if (session.pairingInFlight) return;
+  session.pairingInFlight = true;
   const ownsPairingSession = () =>
     remoteState.inboundConnections.has(session) &&
     session.stage === 'pairing' &&
@@ -535,23 +737,36 @@ const handlePairRequest = async (session, message) => {
   const deviceId = String(message?.device?.id ?? '');
   const deviceName = String(message?.device?.name ?? '').slice(0, 120) || 'Unknown device';
   const accountProof = String(message?.accountProof ?? '');
+  const controllerChallenge =
+    typeof message?.controllerChallenge === 'string' ? message.controllerChallenge.trim() : '';
   if (!deviceId || deviceId.length > 128) return fail('Invalid device id.');
   if (!accountProof || accountProof.length > 16_384 || !session.accountChallenge) {
     return fail('The controller did not provide a valid Durango account proof.');
   }
+  if (session.protocolVersion >= 2 && (!controllerChallenge || controllerChallenge.length < 16 || controllerChallenge.length > 256)) {
+    return fail('The controller did not provide a valid pairing challenge.');
+  }
+  const hostAccountSession = await refreshAccount();
+  if (!ownsPairingSession()) return;
+  if (!remoteState.currentUserId || !hostAccountSession?.token) return fail('The host is signed out.');
+  const expectedControllerChallenge =
+    session.protocolVersion === REMOTE_PROTOCOL_VERSION
+      ? derivePairingProofChallengeV2('controller', session.transcript, session.accountChallenge)
+      : session.accountChallenge;
   let controllerUserId = null;
   try {
     controllerUserId = await remoteState.deps.verifyRemotePairingProof({
       proof: accountProof,
-      challenge: session.accountChallenge,
+      challenge: expectedControllerChallenge,
       machineId: remoteState.identity.machineId,
+      token: hostAccountSession.token,
       signal: session.abortController.signal,
     });
   } catch {}
   if (!ownsPairingSession()) return;
-  await refreshAccount();
+  const hostAccountSessionAfter = await refreshAccount();
   if (!ownsPairingSession()) return;
-  if (!remoteState.currentUserId) return fail('The host is signed out.');
+  if (!remoteState.currentUserId || !hostAccountSessionAfter?.token) return fail('The host is signed out.');
   if (!controllerUserId || controllerUserId !== remoteState.currentUserId) {
     return fail('Both machines must be signed in to the same Durango account.');
   }
@@ -562,8 +777,40 @@ const handlePairRequest = async (session, message) => {
     return fail(error?.message ?? String(error));
   }
 
+  let hostAccountProof = null;
+  if (controllerChallenge) {
+    const hostProofChallenge =
+      session.protocolVersion === REMOTE_PROTOCOL_VERSION
+        ? derivePairingProofChallengeV2('host', session.transcript, controllerChallenge)
+        : controllerChallenge;
+    try {
+      hostAccountProof = await remoteState.deps.createRemotePairingProof({
+        token: hostAccountSessionAfter.token,
+        challenge: hostProofChallenge,
+        machineId: deviceId,
+        signal: session.abortController.signal,
+      });
+    } catch {
+      if (!ownsPairingSession()) return;
+      return fail('Could not authenticate the host Durango account.');
+    }
+    if (!ownsPairingSession()) return;
+    if (typeof hostAccountProof !== 'string' || !hostAccountProof) {
+      return fail('Could not authenticate the host Durango account.');
+    }
+  }
+
   const secret = crypto.randomBytes(32).toString('base64');
   const pairingUserId = remoteState.currentUserId;
+  const existingDevice = remoteState.hostDevices.find((device) => device.id === deviceId) ?? null;
+  const existingMinProtocolVersion = existingDevice?.minProtocolVersion ?? 1;
+  if (session.protocolVersion < existingMinProtocolVersion) {
+    return fail('Refused protocol downgrade while re-pairing a v2-pinned device.');
+  }
+  const minProtocolVersion = Math.max(
+    existingMinProtocolVersion,
+    session.protocolVersion >= 2 ? session.protocolVersion : 1
+  );
   const stillOwnsPairing = () => ownsPairingSession() && remoteState.currentUserId === pairingUserId;
   let outcome;
   try {
@@ -579,6 +826,7 @@ const handlePairRequest = async (session, message) => {
           secret,
           pairedAt: new Date().toISOString(),
           lastSeenAt: null,
+          minProtocolVersion,
         });
       },
       // No await may separate the final ownership check, delivery of the
@@ -595,6 +843,7 @@ const handlePairRequest = async (session, message) => {
           host: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
           userId: pairingUserId,
           secret,
+          ...(hostAccountProof ? { hostAccountProof } : {}),
         });
         cancelRemotePairing({ preserveSession: session });
         session.channel.close();
@@ -621,7 +870,8 @@ const currentHostSessionDevice = (session) => {
     session.channel?.closed ||
     !remoteState.hostSessions.has(session) ||
     !device ||
-    device !== session.device ||
+    !session.device ||
+    device.secret !== session.device.secret ||
     device.userId !== remoteState.currentUserId
   ) {
     return null;
@@ -632,7 +882,73 @@ const currentHostSessionDevice = (session) => {
 const hostDeviceAuthorizationGeneration = (deviceId) =>
   remoteState.hostDeviceAuthorizationGenerations.get(deviceId) ?? 0;
 
+const trackDeviceActiveTurn = (deviceId, threadId) => {
+  if (!deviceId || typeof threadId !== 'string' || !threadId) return;
+  let active = remoteState.deviceActiveTurns.get(deviceId);
+  if (!active) {
+    active = new Set();
+    remoteState.deviceActiveTurns.set(deviceId, active);
+  }
+  active.add(threadId);
+};
+
+const untrackActiveThread = (threadId) => {
+  if (typeof threadId !== 'string' || !threadId) return;
+  for (const [deviceId, threads] of [...remoteState.deviceActiveTurns]) {
+    if (threads.delete(threadId) && threads.size === 0) {
+      remoteState.deviceActiveTurns.delete(deviceId);
+    }
+  }
+};
+
+const dispatchInternalStopTurn = (threadId, deviceId) => {
+  if (remoteState.shuttingDown || typeof remoteState.deps?.dispatchRendererCommand !== 'function') return;
+  const commandId = crypto.randomUUID();
+  const expiresAt = Date.now() + REQUEST_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    remoteState.pendingRendererCommands.delete(commandId);
+  }, REQUEST_TIMEOUT_MS);
+  timer.unref?.();
+  remoteState.pendingRendererCommands.set(commandId, {
+    resolve: () => {},
+    timer,
+    claimed: false,
+    onClaim: null,
+    internalRevocationStop: true,
+    authorization: null,
+  });
+  const delivered = remoteState.deps.dispatchRendererCommand({
+    commandId,
+    expiresAt,
+    command: {
+      kind: 'stopTurn',
+      threadId,
+      source: { machineId: deviceId, machineName: 'Revoked device' },
+    },
+  });
+  if (delivered === 0) {
+    clearTimeout(timer);
+    remoteState.pendingRendererCommands.delete(commandId);
+  }
+};
+
+const stopActiveDeviceTurns = (deviceId = null, reason = 'Remote control stopped.') => {
+  const targets = [];
+  for (const [ownerDeviceId, threads] of [...remoteState.deviceActiveTurns]) {
+    if (deviceId && ownerDeviceId !== deviceId) continue;
+    for (const threadId of threads) targets.push({ ownerDeviceId, threadId });
+    remoteState.deviceActiveTurns.delete(ownerDeviceId);
+  }
+  for (const { ownerDeviceId, threadId } of targets) {
+    if (typeof remoteState.deps?.stopTurn === 'function') {
+      void Promise.resolve(remoteState.deps.stopTurn({ threadId, deviceId: ownerDeviceId, reason })).catch(() => {});
+    }
+    dispatchInternalStopTurn(threadId, ownerDeviceId);
+  }
+};
+
 const pendingRendererCommandIsAuthorized = (pending) => {
+  if (pending?.internalRevocationStop === true) return !remoteState.shuttingDown;
   const { authorization } = pending;
   const device = currentHostSessionDevice(authorization?.session);
   return Boolean(
@@ -652,9 +968,10 @@ const settlePendingRendererCommand = (commandId, pending, result) => {
 
 export const cancelPendingRendererCommands = (
   error,
-  { unclaimedOnly = false, session = null, deviceId = null } = {}
+  { unclaimedOnly = false, session = null, deviceId = null, includeInternalStop = false } = {}
 ) => {
   for (const [commandId, pending] of remoteState.pendingRendererCommands) {
+    if (pending.internalRevocationStop && !includeInternalStop) continue;
     if (unclaimedOnly && pending.claimed) continue;
     if (session && pending.authorization?.session !== session) continue;
     if (deviceId && pending.authorization?.deviceId !== deviceId) continue;
@@ -674,7 +991,8 @@ const retireHostDeviceAuthorization = (deviceId, reason) => {
     deviceId,
     hostDeviceAuthorizationGeneration(deviceId) + 1
   );
-  cancelPendingRendererCommands(reason, { unclaimedOnly: true, deviceId });
+  cancelPendingRendererCommands(reason, { unclaimedOnly: false, deviceId });
+  stopActiveDeviceTurns(deviceId, reason);
   // Includes established sessions and connections parked between hello and
   // confirm. Rotation/revocation retires the old credential everywhere.
   for (const session of [...remoteState.inboundConnections]) {
@@ -901,15 +1219,69 @@ const buildSnapshot = async () => {
 };
 
 // A frame larger than MAX_FRAME_BYTES ends the connection, so a host with
-// very many threads sends its snapshot without the listing details (counts
-// and times stay) rather than not at all.
+// very many threads progressively trims optional fields and older entries
+// until the full serialized response frame is guaranteed to fit.
 const SNAPSHOT_SOFT_LIMIT_BYTES = 6 * 1024 * 1024;
-const fitSnapshot = (snapshot) => {
-  if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= SNAPSHOT_SOFT_LIMIT_BYTES) return snapshot;
-  return {
+const FRAME_SAFETY_MARGIN_BYTES = 64;
+const SNAPSHOT_MAX_ENVELOPE_BYTES = MAX_FRAME_BYTES - ENCRYPTED_FRAME_OVERHEAD_BYTES - FRAME_SAFETY_MARGIN_BYTES;
+
+const snapshotResponseBytes = (reqId, snapshot) =>
+  Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ok: true, snapshot }), 'utf8');
+
+export const fitSnapshot = (snapshot, { reqId = null, maxBytes = SNAPSHOT_MAX_ENVELOPE_BYTES } = {}) => {
+  const limit = Math.max(1024, Math.min(maxBytes, SNAPSHOT_MAX_ENVELOPE_BYTES));
+  if (snapshotResponseBytes(reqId, snapshot) <= Math.min(SNAPSHOT_SOFT_LIMIT_BYTES, limit)) return snapshot;
+  const strippedSummary = {
     ...snapshot,
-    threads: snapshot.threads.map(({ summary: _summary, settings: _settings, ...thread }) => thread),
+    threads: (Array.isArray(snapshot.threads) ? snapshot.threads : []).map(
+      ({ summary: _summary, settings: _settings, ...thread }) => thread
+    ),
   };
+  if (snapshotResponseBytes(reqId, strippedSummary) <= limit) return strippedSummary;
+  const compactThreads = strippedSummary.threads.map((thread) => ({
+    id: thread.id,
+    projectId: thread.projectId,
+    parentThreadId: thread.parentThreadId ?? null,
+    subagent: Boolean(thread.subagent),
+    title: typeof thread.title === 'string' ? thread.title.slice(0, 120) : '',
+    status: thread.status,
+    modelId: thread.modelId,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+    messageCount: thread.messageCount,
+    ...(thread.waitingOnQuestion ? { waitingOnQuestion: true } : {}),
+  }));
+  const strippedMetadata = { ...strippedSummary, threads: compactThreads };
+  if (snapshotResponseBytes(reqId, strippedMetadata) <= limit) return strippedMetadata;
+  // Still over the frame ceiling: keep the most recently updated threads first
+  // via binary search so the response never exceeds MAX_FRAME_BYTES.
+  const sortedThreads = compactThreads
+    .slice()
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+  let projects = Array.isArray(strippedMetadata.projects) ? strippedMetadata.projects : [];
+  if (snapshotResponseBytes(reqId, { ...strippedMetadata, projects, threads: [] }) > limit) {
+    projects = projects.map((project) => ({
+      id: project.id,
+      name: String(project.name ?? '').slice(0, 80),
+      path: String(project.path ?? '').slice(0, 256),
+      repoId: project.repoId ?? null,
+    }));
+    while (
+      projects.length > 0 &&
+      snapshotResponseBytes(reqId, { ...strippedMetadata, projects, threads: [] }) > limit
+    ) {
+      projects = projects.slice(0, Math.floor(projects.length / 2));
+    }
+  }
+  let lo = 0;
+  let hi = sortedThreads.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = { ...strippedMetadata, projects, threads: sortedThreads.slice(0, mid) };
+    if (snapshotResponseBytes(reqId, candidate) <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return { ...strippedMetadata, projects, threads: sortedThreads.slice(0, lo) };
 };
 
 // Kept in sync with src/app/remote-control-policy.ts (remoteThreadRuntime):
@@ -1165,12 +1537,64 @@ const storedThreadVersion = async (threadId) => {
   }
 };
 
-const threadResponseFitsFrame = (reqId, serialized) =>
-  Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ok: true, thread: null }), 'utf8') -
-    Buffer.byteLength('null', 'utf8') +
-    serialized.length +
-    ENCRYPTED_FRAME_OVERHEAD_BYTES <=
-  MAX_FRAME_BYTES;
+export const threadResponseFitsFrame = (reqId, directPayload, { maxBytes = MAX_FRAME_BYTES } = {}) => {
+  const envelopeBytes = Buffer.byteLength(JSON.stringify({ t: 'res', reqId, ...directPayload }), 'utf8');
+  return envelopeBytes + ENCRYPTED_FRAME_OVERHEAD_BYTES + FRAME_SAFETY_MARGIN_BYTES <= maxBytes;
+};
+
+const resolveThreadAccessMode = (rawAccessMode, unknownFallback = 'read-only') => {
+  if (rawAccessMode === undefined || rawAccessMode === null || rawAccessMode === '') {
+    return 'full-access';
+  }
+  if (typeof rawAccessMode !== 'string') return unknownFallback;
+  const trimmed = rawAccessMode.trim();
+  if (!trimmed) return 'full-access';
+  return sanitizeAccessMode(trimmed) ?? unknownFallback;
+};
+
+const readHostThreadAccessMode = async (threadId, { unknownFallback = 'read-only' } = {}) => {
+  const id = typeof threadId === 'string' ? threadId.trim() : '';
+  if (!id) return null;
+  if (typeof remoteState.deps?.readThreadsIndex === 'function') {
+    try {
+      const index = await remoteState.deps.readThreadsIndex();
+      const entry = (index?.entries ?? []).find((candidate) => candidate?.id === id);
+      if (entry) {
+        const shell = entry?.shell ?? entry;
+        return resolveThreadAccessMode(shell?.accessMode, unknownFallback);
+      }
+    } catch {}
+  }
+  try {
+    let thread = null;
+    if (typeof remoteState.deps?.readThreadById === 'function') {
+      thread = await remoteState.deps.readThreadById(id);
+    } else if (typeof remoteState.deps?.readThreadsFile === 'function') {
+      const threadsFile = await remoteState.deps.readThreadsFile({ threadId: id });
+      thread = (threadsFile?.threads ?? []).find((candidate) => candidate?.id === id) ?? null;
+    }
+    if (!thread) return null;
+    return resolveThreadAccessMode(thread?.accessMode, unknownFallback);
+  } catch {
+    return null;
+  }
+};
+
+const resolveIncomingRemoteHop = (session, message) => {
+  const rawHopDepth = sanitizeHopDepth(message?.hopDepth);
+  const isAgentHop = message?.fromAgent === true || (rawHopDepth !== undefined && rawHopDepth >= 1);
+  if (!isAgentHop) {
+    return { hopDepth: undefined, remoteOriginChain: undefined };
+  }
+  const hopDepth = Math.max(1, rawHopDepth ?? 1);
+  const incomingChain = sanitizeRemoteOriginChain(message?.remoteOriginChain) ?? [];
+  const deviceId = typeof session?.deviceId === 'string' ? session.deviceId.trim().slice(0, 128) : '';
+  const mergedChain = deviceId ? [...new Set([...incomingChain, deviceId])].slice(-16) : incomingChain;
+  return {
+    hopDepth,
+    remoteOriginChain: mergedChain.length > 0 ? mergedChain : undefined,
+  };
+};
 
 // Shell commands running at once for one controller.
 const MAX_EXECS_PER_SESSION = 16;
@@ -1269,7 +1693,7 @@ const handleHostRequest = async (session, message) => {
         // polls kick off background TTL refreshes (pushing `hostHealth` once ready)
         // without delaying the snapshot response.
         readLocalAntigravityHealth({ triggerRefresh: true });
-        respond({ ok: true, snapshot: fitSnapshot(await buildSnapshot()) });
+        respond({ ok: true, snapshot: fitSnapshot(await buildSnapshot(), { reqId }) });
         return;
       case 'models':
         respond({ ok: true, models: buildModelCatalog(await remoteState.deps.listAgentModels()) });
@@ -1497,10 +1921,18 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: error?.message ?? String(error) });
           return;
         }
+        const targetThreadId = String(message?.threadId ?? '');
+        const onUserActionClaim = (completionTimeoutMs, claimedThreadId = null) => {
+          if (op === 'reply') {
+            const effectiveThreadId = claimedThreadId ?? targetThreadId;
+            if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+          }
+          acknowledgeClaim(completionTimeoutMs, claimedThreadId);
+        };
         const result = await requestRendererCommand(
           {
             kind: 'userAction',
-            threadId: String(message?.threadId ?? ''),
+            threadId: targetThreadId,
             actionId: String(message?.actionId ?? ''),
             op,
             ...(op === 'reply' ? { reply: String(message?.reply ?? '').slice(0, 200_000), attachments } : {}),
@@ -1520,8 +1952,13 @@ const handleHostRequest = async (session, message) => {
             ? Math.max(1, remoteState.deps.requestTimeoutMs)
             : REQUEST_TIMEOUT_MS,
           session,
-          acknowledgeClaim
+          onUserActionClaim
         );
+        if (op === 'reply' && result?.ok === true) {
+          const effectiveThreadId =
+            typeof result.threadId === 'string' && result.threadId ? result.threadId : targetThreadId;
+          if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+        }
         settleUploadedAttachments(session, attachments, result?.ok === true);
         respond(result);
         return;
@@ -1615,7 +2052,7 @@ const handleHostRequest = async (session, message) => {
         // controllers. Oversized transcripts use a pull-based byte transfer:
         // the controller requests the next chunk only after receiving this
         // one, so the host never queues the entire transcript to a slow peer.
-        if (message?.threadOffset === undefined && threadResponseFitsFrame(reqId, serialized)) {
+        if (message?.threadOffset === undefined && threadResponseFitsFrame(reqId, directPayload)) {
           respond(directPayload);
           return;
         }
@@ -1648,6 +2085,16 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: 'Empty prompt.' });
           return;
         }
+        const targetThreadId = typeof message?.threadId === 'string' ? message.threadId : undefined;
+        const requestedAccessMode = sanitizeAccessMode(message?.accessMode);
+        if (targetThreadId && requestedAccessMode) {
+          const existingAccessMode = await readHostThreadAccessMode(targetThreadId);
+          if (existingAccessMode && ACCESS_MODE_RANK[requestedAccessMode] > ACCESS_MODE_RANK[existingAccessMode]) {
+            respond({ ok: false, error: 'Cannot escalate access mode on an existing thread remotely.' });
+            return;
+          }
+        }
+        const { hopDepth, remoteOriginChain } = resolveIncomingRemoteHop(session, message);
         let attachments;
         try {
           attachments = resolveUploadedAttachments(session, message?.attachments);
@@ -1655,6 +2102,10 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: error?.message ?? String(error) });
           return;
         }
+        const onRunClaim = (completionTimeoutMs, claimedThreadId = null) => {
+          if (claimedThreadId) trackDeviceActiveTurn(session.deviceId, claimedThreadId);
+          acknowledgeClaim(completionTimeoutMs, claimedThreadId);
+        };
         const result = await requestRendererCommand(
           {
             kind: 'runTurn',
@@ -1666,14 +2117,16 @@ const handleHostRequest = async (session, message) => {
             ...(typeof message?.context === 'string' && message.context.trim()
               ? { context: message.context.slice(0, MAX_TURN_CONTEXT_CHARS) }
               : {}),
-            threadId: typeof message?.threadId === 'string' ? message.threadId : undefined,
+            threadId: targetThreadId,
             projectId: typeof message?.projectId === 'string' ? message.projectId : undefined,
             modelId: typeof message?.modelId === 'string' ? message.modelId : undefined,
-            accessMode: sanitizeAccessMode(message?.accessMode),
+            accessMode: requestedAccessMode,
             reasoningEffort: sanitizeReasoningEffort(message?.reasoningEffort),
             codexServiceTier: sanitizeCodexServiceTier(message?.codexServiceTier),
             claudeContextWindow: sanitizeClaudeContextWindow(message?.claudeContextWindow),
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+            ...(hopDepth !== undefined ? { hopDepth } : {}),
+            ...(remoteOriginChain ? { remoteOriginChain } : {}),
             // An agent of the controller sent this turn (machine_run_agent).
             // In a thread that agent created, its non-blocking questions go
             // back to that agent in the reply, not to a card here (App.tsx).
@@ -1697,8 +2150,11 @@ const handleHostRequest = async (session, message) => {
             ? Math.max(1, remoteState.deps.runTurnTimeoutMs)
             : RUN_TURN_TIMEOUT_MS,
           session,
-          acknowledgeClaim
+          onRunClaim
         );
+        if (result?.ok === true && typeof result.threadId === 'string' && result.threadId) {
+          trackDeviceActiveTurn(session.deviceId, result.threadId);
+        }
         settleUploadedAttachments(session, attachments, result?.ok === true);
         respond(result);
         return;
@@ -1733,6 +2189,28 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: 'Empty prompt.' });
           return;
         }
+        const targetThreadId = String(message?.threadId ?? '');
+        let callerAccessMode = null;
+        if (message?.callerAccessMode !== undefined && message?.callerAccessMode !== null) {
+          callerAccessMode = sanitizeAccessMode(message.callerAccessMode);
+          if (!callerAccessMode) {
+            respond({ ok: false, error: 'Invalid caller access mode.' });
+            return;
+          }
+          const targetAccessMode = await readHostThreadAccessMode(targetThreadId, { unknownFallback: 'full-access' });
+          if (targetAccessMode && ACCESS_MODE_RANK[targetAccessMode] > ACCESS_MODE_RANK[callerAccessMode]) {
+            respond({ ok: false, error: 'Cannot steer a thread with higher access permissions than the caller.' });
+            return;
+          }
+          // Fail closed if the thread's accessMode cannot be resolved from disk
+          // unless the caller is full-access (or the renderer enforces it live
+          // below — in headless/non-renderer setups, refuse non-full-access).
+          if (!targetAccessMode && callerAccessMode !== 'full-access' && !remoteState.deps?.hasLiveRenderer?.()) {
+            respond({ ok: false, error: 'Cannot verify target thread access permissions for steering.' });
+            return;
+          }
+        }
+        const { hopDepth, remoteOriginChain } = resolveIncomingRemoteHop(session, message);
         let attachments;
         try {
           attachments = resolveUploadedAttachments(session, message?.attachments);
@@ -1740,20 +2218,47 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: error?.message ?? String(error) });
           return;
         }
+        let hopRestrictionApplied = false;
+        const applySteerHopRestriction = (effectiveThreadId) => {
+          if (hopRestrictionApplied || hopDepth === undefined || hopDepth < 1 || !effectiveThreadId) return;
+          hopRestrictionApplied = true;
+          try {
+            remoteState.deps?.applyRemoteHopRestriction?.(effectiveThreadId, {
+              hopDepth,
+              remoteOriginChain,
+            });
+          } catch {}
+        };
+        const onSteerClaim = (completionTimeoutMs, claimedThreadId = null) => {
+          const effectiveThreadId = claimedThreadId ?? targetThreadId;
+          if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+          applySteerHopRestriction(effectiveThreadId);
+          acknowledgeClaim(completionTimeoutMs, claimedThreadId);
+        };
         const result = await requestRendererCommand(
           {
             kind: 'steerTurn',
-            threadId: String(message?.threadId ?? ''),
+            threadId: targetThreadId,
             prompt: prompt.slice(0, 200_000),
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(callerAccessMode ? { callerAccessMode } : {}),
+            ...(hopDepth !== undefined ? { hopDepth } : {}),
+            ...(remoteOriginChain ? { remoteOriginChain } : {}),
+            ...(message?.fromAgent === true ? { fromAgent: true } : {}),
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
           },
           Number.isFinite(remoteState.deps?.requestTimeoutMs)
             ? Math.max(1, remoteState.deps.requestTimeoutMs)
             : REQUEST_TIMEOUT_MS,
           session,
-          acknowledgeClaim
+          onSteerClaim
         );
+        if (result?.ok === true) {
+          const effectiveThreadId =
+            typeof result.threadId === 'string' && result.threadId ? result.threadId : targetThreadId;
+          if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+          applySteerHopRestriction(effectiveThreadId);
+        }
         settleUploadedAttachments(session, attachments, result?.ok === true);
         respond(result);
         return;
@@ -1771,10 +2276,11 @@ const handleHostRequest = async (session, message) => {
         return;
       }
       case 'stopTurn': {
+        const stopThreadId = String(message?.threadId ?? '');
         const result = await requestRendererCommand(
           {
             kind: 'stopTurn',
-            threadId: String(message?.threadId ?? ''),
+            threadId: stopThreadId,
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
           },
           Number.isFinite(remoteState.deps?.requestTimeoutMs)
@@ -1783,6 +2289,7 @@ const handleHostRequest = async (session, message) => {
           session,
           acknowledgeClaim
         );
+        if (result?.ok === true) untrackActiveThread(stopThreadId);
         respond(result);
         return;
       }
@@ -1794,6 +2301,11 @@ const handleHostRequest = async (session, message) => {
           respond({ ok: false, error: 'Invalid retry request.' });
           return;
         }
+        const onRetryClaim = (completionTimeoutMs, claimedThreadId = null) => {
+          const effectiveThreadId = claimedThreadId ?? threadId;
+          if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+          acknowledgeClaim(completionTimeoutMs, claimedThreadId);
+        };
         const result = await requestRendererCommand(
           {
             kind: 'retryTurn',
@@ -1806,8 +2318,13 @@ const handleHostRequest = async (session, message) => {
             ? Math.max(1, remoteState.deps.requestTimeoutMs)
             : REQUEST_TIMEOUT_MS,
           session,
-          acknowledgeClaim
+          onRetryClaim
         );
+        if (result?.ok === true) {
+          const effectiveThreadId =
+            typeof result.threadId === 'string' && result.threadId ? result.threadId : threadId;
+          if (effectiveThreadId) trackDeviceActiveTurn(session.deviceId, effectiveThreadId);
+        }
         respond(result);
         return;
       }
@@ -1854,11 +2371,49 @@ const pushToControllers = (payload) => {
 // ended, or a question asked or answered. The rest (streamed text, tool
 // activity) go only to controllers following that thread.
 const LIFECYCLE_EVENT_TYPES = new Set(['started', 'done', 'error', 'user-input']);
+const STREAM_COALESCE_HIGH_WATER_BYTES = 256 * 1024;
+const STREAM_COALESCE_FLUSH_MS = 50;
+const STREAM_COALESCE_MAX_CHUNK_CHARS = 1024 * 1024;
+
+const clearSessionPendingChunks = (session) => {
+  for (const entry of session.pendingChunks?.values?.() ?? []) {
+    clearTimeout(entry.timer);
+  }
+  session.pendingChunks?.clear?.();
+  session.streamSeqs?.clear?.();
+};
+
+const flushSessionPendingChunk = (session, key) => {
+  const entry = session.pendingChunks?.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  session.pendingChunks.delete(key);
+  if (session.ready && !session.channel.closed) {
+    session.channel.send(entry.wirePayload);
+  }
+};
+
+const flushSessionPendingChunks = (session) => {
+  if (!session.pendingChunks || session.pendingChunks.size === 0) return;
+  for (const key of [...session.pendingChunks.keys()]) {
+    flushSessionPendingChunk(session, key);
+  }
+};
+
+const nextSessionStreamSeq = (session, runId, globalSeqBeforeIncrement) => {
+  if (!session.streamSeqs) session.streamSeqs = new Map();
+  let seq = session.streamSeqs.get(runId);
+  if (seq === undefined) seq = globalSeqBeforeIncrement;
+  session.streamSeqs.set(runId, seq + 1);
+  return seq;
+};
 
 /**
  * Tap of agent turn events; forwarded so controllers can follow live runs.
  * A controller that named the threads it follows (`follow`) gets the stream
  * of those only; one that never did (app.durango.sh, older desktops) gets all.
+ * Under transport backpressure, consecutive text chunks per (threadId, runId)
+ * are coalesced and flushed when drained rather than overflowing the transport.
  */
 export const forwardAgentEventToRemote = (event) => {
   const runId = typeof event?.runId === 'string' ? event.runId : null;
@@ -1867,36 +2422,104 @@ export const forwardAgentEventToRemote = (event) => {
   const tracked = runId ? remoteState.runOutputs.get(runId) : undefined;
   const output = tracked && tracked.threadId === event?.threadId ? tracked : undefined;
   const ended = event?.type === 'done' || event?.type === 'error';
-  if (ended && runId) remoteState.runOutputs.delete(runId);
+  if (ended) {
+    if (runId) remoteState.runOutputs.delete(runId);
+    if (event?.threadId) untrackActiveThread(event.threadId);
+  }
   // Numbered whether or not a controller is connected, so a controller
   // that joins mid-run sees it did not get the message from its start.
   const streamed = event?.type === 'chunk' || event?.type === 'activity';
-  const streamSeq = output && streamed ? output.seq++ : undefined;
+  const globalSeqBefore = output && streamed ? output.seq : undefined;
+  if (output && streamed) output.seq += 1;
   if (remoteState.hostSessions.size === 0) return;
-  // The transcript message the run writes to here: a controller following
-  // the thread streams text and tool activity straight into its copy of it,
-  // as long as it got every one of them (streamSeq 0, 1, 2…).
-  const payload = {
-    t: 'event',
-    kind: 'turnEvent',
-    payload:
-      output && event?.threadId
-        ? { ...event, outputMessageId: output.messageId, ...(streamSeq !== undefined ? { streamSeq } : {}) }
-        : event,
-  };
+
   const lifecycle = LIFECYCLE_EVENT_TYPES.has(event?.type);
+  const chunkKey = `${event?.threadId ?? ''}\u0000${runId ?? ''}`;
+  const highWater = Number.isFinite(remoteState.deps?.streamCoalesceHighWaterBytes)
+    ? Math.max(0, remoteState.deps.streamCoalesceHighWaterBytes)
+    : STREAM_COALESCE_HIGH_WATER_BYTES;
   let followedHere = false;
+
   for (const session of remoteState.hostSessions) {
     if (!session.ready || session.channel.closed) continue;
     const followed = session.followedThreads;
     const following = !followed || followed.has(event?.threadId) || followed.has(event?.parentThreadId);
-    if (!following && !lifecycle) continue;
+    if (!following) {
+      if (streamed) {
+        if (runId) session.streamSeqs?.delete(runId);
+        if (event?.threadId && session.pendingChunks?.size) {
+          const prefix = `${event.threadId}\u0000`;
+          for (const [key, entry] of [...session.pendingChunks]) {
+            if (key.startsWith(prefix)) {
+              clearTimeout(entry.timer);
+              session.pendingChunks.delete(key);
+            }
+          }
+        }
+      }
+      if (!lifecycle) continue;
+    }
     if (following) followedHere = true;
+
+    const isCoalesceableChunk = event?.type === 'chunk' && typeof event.chunk === 'string';
+    const pendingBytes = Number.isFinite(session.channel.transport?.pendingWriteBytes)
+      ? session.channel.transport.pendingWriteBytes
+      : 0;
+
+    if (isCoalesceableChunk) {
+      const existing = session.pendingChunks?.get(chunkKey);
+      if (existing) {
+        if (existing.wirePayload.payload.chunk.length + event.chunk.length <= STREAM_COALESCE_MAX_CHUNK_CHARS) {
+          existing.wirePayload.payload.chunk += event.chunk;
+          continue;
+        }
+        flushSessionPendingChunk(session, chunkKey);
+      }
+      if (pendingBytes >= highWater) {
+        const sessionSeq =
+          output && runId && globalSeqBefore !== undefined
+            ? nextSessionStreamSeq(session, runId, globalSeqBefore)
+            : undefined;
+        const wirePayload = {
+          t: 'event',
+          kind: 'turnEvent',
+          payload:
+            output && event?.threadId
+              ? { ...event, outputMessageId: output.messageId, ...(sessionSeq !== undefined ? { streamSeq: sessionSeq } : {}) }
+              : { ...event },
+        };
+        const timer = setTimeout(() => flushSessionPendingChunk(session, chunkKey), STREAM_COALESCE_FLUSH_MS);
+        timer.unref?.();
+        session.pendingChunks.set(chunkKey, { wirePayload, timer });
+        continue;
+      }
+    } else {
+      // Flush any buffered chunks for this (threadId, runId) before non-chunk
+      // events (activity, done, error, etc.) so wire order stays intact.
+      flushSessionPendingChunk(session, chunkKey);
+    }
+
+    const sessionSeq =
+      output && streamed && runId && globalSeqBefore !== undefined
+        ? nextSessionStreamSeq(session, runId, globalSeqBefore)
+        : undefined;
+    const payload = {
+      t: 'event',
+      kind: 'turnEvent',
+      payload:
+        output && event?.threadId
+          ? { ...event, outputMessageId: output.messageId, ...(sessionSeq !== undefined ? { streamSeq: sessionSeq } : {}) }
+          : event,
+    };
     session.channel.send(payload);
+    if (ended && runId) session.streamSeqs?.delete(runId);
   }
-  // Controllers read a finished run from the saved threads file, which a
-  // running thread only reaches every few seconds: save it now.
-  if (ended && followedHere && event?.threadId) remoteState.deps?.flushRendererThreads?.();
+  // Controllers read a finished run (or a newly asked question/user-action)
+  // from the saved threads file, which a running thread only reaches every few
+  // seconds: save it now so waitForTurn / fetchThread sees it promptly.
+  if (((ended && followedHere) || event?.type === 'user-input') && event?.threadId) {
+    remoteState.deps?.flushRendererThreads?.();
+  }
 };
 
 const MAX_TRACKED_RUN_OUTPUTS = 256;

@@ -2,16 +2,24 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import {
   MAX_FRAME_BYTES,
-  PAIRING_CODE_LENGTH,
+  PAIRING_CODE_MIN_LENGTH,
+  PQ_SUITE_V2,
   REMOTE_PROTOCOL_VERSION,
   SecureChannel,
   confirmationMac,
   createEphemeralKeyPair,
+  createEphemeralPqKeyPair,
+  decodeStrictBase64,
   deriveHandshakeKeys,
+  deriveHandshakeKeysV2,
+  derivePairingProofChallengeV2,
   handshakeTranscript,
+  handshakeTranscriptV2,
   macsEqual,
+  mlKemDecapsulate,
   normalizePairingCode,
   pairingCodeToPsk,
+  pairingCodeToPskV2,
 } from '../remote-crypto.js';
 import { sanitizeRemoteAntigravityHealth } from '../../remote-antigravity-health.js';
 import { EXEC_MAX_TIMEOUT_MS } from '../remote-exec.js';
@@ -21,15 +29,21 @@ import {
   wrapTcpSocket,
 } from '../remote-transport.js';
 import {
+  CLIENT_HEARTBEAT_IDLE_MS,
+  CLIENT_HEARTBEAT_TIMEOUT_MS,
   CLIENT_RESPONSE_GRACE_MS,
+  DIRECT_RETRY_AFTER_MS,
   HANDSHAKE_FRAME_BYTES,
   HANDSHAKE_TIMEOUT_MS,
+  HAPPY_EYEBALLS_DELAY_MS,
   LAN_CONNECT_TIMEOUT_MS,
   LAN_RETRY_AFTER_MS,
+  LAN_UPGRADE_CHECK_INTERVAL_MS,
   MAX_THREAD_TRANSFER_BYTES,
   MAX_TURN_CONTEXT_CHARS,
   PAIR_BY_CODE_MIN_VERSION,
   REQUEST_TIMEOUT_MS,
+  RESUME_PING_TIMEOUT_MS,
   RUN_TURN_TIMEOUT_MS,
   SOURCE_CHECKOUT_TIMEOUT_MS,
   THREAD_CHUNK_BYTES,
@@ -44,10 +58,11 @@ import {
   sanitizeAccessMode,
   sanitizeClaudeContextWindow,
   sanitizeCodexServiceTier,
+  sanitizeHopDepth,
   sanitizeLanRoute,
   sanitizeReasoningEffort,
+  sanitizeRemoteOriginChain,
   sanitizeThreadSidebarState,
-  savePersistedState,
   transferSessionKey,
 } from './state.js';
 import {
@@ -59,12 +74,34 @@ import {
 // ---------------------------------------------------------------------------
 // Controller side: pair with hosts, maintain outbound sessions, proxy requests.
 
+// Short-lived, non-persisted memory of unpinned legacy v1 hosts so repeated
+// reconnects don't trip an un-updated v1 host's failed-handshake rate limiter.
+// Strictly ignored (and evicted) whenever `minProtocolVersion >= 2`.
+const V1_FALLBACK_CACHE_TTL_MS = 7 * 60 * 1000;
+const v1FallbackCache = new Map(); // machineId -> expiresAt
+
+const clearSessionTimers = (session) => {
+  if (session?.heartbeatTimer) {
+    clearTimeout(session.heartbeatTimer);
+    session.heartbeatTimer = null;
+  }
+  if (session?.lanUpgradeTimer) {
+    clearTimeout(session.lanUpgradeTimer);
+    session.lanUpgradeTimer = null;
+  }
+};
+
 export const closeClientSession = (key, reason) => {
   const session = remoteState.clientSessions.get(key);
   if (!session) return;
   remoteState.clientSessions.delete(key);
+  clearSessionTimers(session);
   if (reason) session.lastError = reason;
   session.abortController?.abort(new Error(reason ?? 'Disconnected.'));
+  for (const ch of [...(session.connectingChannels ?? [])]) {
+    ch.destroy();
+  }
+  session.connectingChannels?.clear?.();
   session.channel?.destroy();
   for (const pending of session.pending.values()) {
     clearTimeout(pending.timer);
@@ -80,14 +117,19 @@ const closeMachineSessions = (machineId, reason) => {
   closeClientSession(transferSessionKey(machineId), reason);
 };
 
-const clientSessionCanContinue = (machineId, session, machine) =>
-  !remoteState.shuttingDown &&
-  remoteState.settings.enabled &&
-  Boolean(remoteState.currentUserId) &&
-  (session.route !== 'relay' || relayEnabled()) &&
-  remoteState.clientSessions.get(session.key ?? machineId) === session &&
-  remoteState.remoteMachines.includes(machine) &&
-  (!machine.userId || machine.userId === remoteState.currentUserId);
+const clientSessionCanContinue = (machineId, session, machine, route = session.route) => {
+  const liveMachine = remoteState.remoteMachines.find((candidate) => candidate.id === machine?.id);
+  return (
+    !remoteState.shuttingDown &&
+    remoteState.settings.enabled &&
+    Boolean(remoteState.currentUserId) &&
+    (route !== 'relay' || relayEnabled()) &&
+    remoteState.clientSessions.get(session.key ?? machineId) === session &&
+    Boolean(liveMachine) &&
+    liveMachine.secret === machine.secret &&
+    (!liveMachine.userId || liveMachine.userId === remoteState.currentUserId)
+  );
+};
 
 const cancelledClientSessionError = () =>
   new Error(remoteState.settings.enabled ? 'The remote session was cancelled.' : 'Remote control is disabled in Settings.');
@@ -116,12 +158,18 @@ const lanCandidates = (machine) => {
 
 const clientRoutes = (machine) => {
   const routes = [];
-  if (machine.host && Number.isInteger(machine.port)) routes.push('direct');
+  const hasRelay = relayEnabled();
+  if (machine.host && Number.isInteger(machine.port)) {
+    const directFailedAt = remoteState.directFailures.get(machine.id);
+    if (!hasRelay || !(directFailedAt && Date.now() - directFailedAt < DIRECT_RETRY_AFTER_MS)) {
+      routes.push('direct');
+    }
+  }
   const failedAt = remoteState.lanFailures.get(machine.id);
   if (lanCandidates(machine).length > 0 && !(failedAt && Date.now() - failedAt < LAN_RETRY_AFTER_MS)) {
     routes.push('lan');
   }
-  if (relayEnabled()) routes.push('relay');
+  if (hasRelay) routes.push('relay');
   return routes;
 };
 
@@ -188,19 +236,35 @@ const createControllerTransport = async (route, { host, port, machineId, machine
  * onMessage. Queueing those frames and flushing them into the caller's handler
  * keeps that race from stalling the session until the request timeout.
  */
-const openChannel = async ({ createTransport, psk, mode, deviceId, onChannel }) => {
+const openChannel = async ({
+  createTransport,
+  psk,
+  mode,
+  deviceId,
+  protocolVersion = REMOTE_PROTOCOL_VERSION,
+  onChannel,
+}) => {
   const transport = await createTransport();
   return new Promise((resolve, reject) => {
     let settled = false;
-    const fail = (error) => {
+    const version = protocolVersion === 2 ? 2 : 1;
+    let helloSent = false;
+    let stage = 'helloAck';
+    const fail = (error, { preAuthProtocolReject = false } = {}) => {
       if (settled) return;
       settled = true;
-      reject(error instanceof Error ? error : new Error(String(error)));
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (preAuthProtocolReject) err.preAuthProtocolReject = true;
+      reject(err);
     };
     const channel = new SecureChannel(transport, { maxFrame: HANDSHAKE_FRAME_BYTES });
-    const handshakeTimer = setTimeout(() => channel.destroy(new Error('Handshake timed out.')), HANDSHAKE_TIMEOUT_MS);
+    const handshakeTimer = setTimeout(() => {
+      const err = new Error('Handshake timed out.');
+      err.nonFallback = true;
+      channel.destroy(err);
+    }, HANDSHAKE_TIMEOUT_MS);
     const eph = createEphemeralKeyPair();
-    let stage = 'helloAck';
+    const pqEph = version === 2 ? createEphemeralPqKeyPair() : null;
     let helloRaw = null;
     let transcript = null;
     let keys = null;
@@ -213,69 +277,148 @@ const openChannel = async ({ createTransport, psk, mode, deviceId, onChannel }) 
 
     channel.onClose((error) => {
       clearTimeout(handshakeTimer);
-      fail(error ?? new Error('The host closed the connection.'));
+      // Only fall back to v1 on a clean pre-auth peer close (e.g. a v1 host
+      // closing upon seeing hello.v === 2) or an explicit v === 1 helloAck.
+      // Timeouts and transport/relay errors (4401/4404/4408/4429, refused,
+      // etc.) must NEVER trigger v1 downgrade fallback.
+      const cleanPeerClose = !error;
+      const explicitV1Ack = error?.explicitV1Ack === true;
+      const isFallbackEligible =
+        version === 2 &&
+        helloSent &&
+        stage === 'helloAck' &&
+        !error?.nonFallback &&
+        (cleanPeerClose || explicitV1Ack);
+      if (!isFallbackEligible && error && !error.nonFallback) {
+        error.nonFallback = true;
+      }
+      fail(error ?? new Error('The host closed the connection.'), {
+        preAuthProtocolReject: isFallbackEligible,
+      });
     });
     try {
       onChannel?.(channel);
     } catch (error) {
-      channel.destroy(error instanceof Error ? error : new Error(String(error)));
+      const err = error instanceof Error ? error : new Error(String(error));
+      err.nonFallback = true;
+      channel.destroy(err);
     }
 
     transport.onOpen(() => {
       if (channel.closed) return;
+      helloSent = true;
       helloRaw = channel.send({
         t: 'hello',
-        v: REMOTE_PROTOCOL_VERSION,
+        v: version,
         mode,
         ...(mode === 'session' ? { deviceId } : {}),
         pub: eph.publicDer.toString('base64'),
+        ...(pqEph ? { pqPub: pqEph.publicKey.toString('base64') } : {}),
         nonce: crypto.randomBytes(16).toString('base64'),
       });
     });
 
     channel.onMessage((message, raw) => {
       if (stage === 'helloAck') {
-        if (message?.t !== 'helloAck' || message.v !== REMOTE_PROTOCOL_VERSION || typeof message.pub !== 'string') {
-          channel.destroy(new Error('Unexpected handshake response.'));
+        if (version === 2 && message?.t === 'helloAck' && message.v === 1) {
+          const err = new Error('Peer requested protocol v1.');
+          err.explicitV1Ack = true;
+          channel.destroy(err);
           return;
         }
-        transcript = handshakeTranscript(helloRaw, raw);
+        if (
+          message?.t !== 'helloAck' ||
+          message.v !== version ||
+          typeof message.pub !== 'string' ||
+          (version === 2 && typeof message.pqCt !== 'string')
+        ) {
+          const err = new Error('Unexpected handshake response.');
+          err.nonFallback = true;
+          channel.destroy(err);
+          return;
+        }
         try {
-          keys = deriveHandshakeKeys({
-            privateKey: eph.privateKey,
-            peerPublicDer: Buffer.from(message.pub, 'base64'),
-            psk,
-            transcript,
-            isClient: true,
-          });
+          if (version === 2) {
+            const mlKemSharedSecret = mlKemDecapsulate(Buffer.from(message.pqCt, 'base64'), pqEph.secretKey);
+            transcript = handshakeTranscriptV2(helloRaw, raw);
+            keys = deriveHandshakeKeysV2({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(message.pub, 'base64'),
+              mlKemSharedSecret,
+              psk,
+              transcript,
+              isClient: true,
+            });
+          } else {
+            transcript = handshakeTranscript(helloRaw, raw);
+            keys = deriveHandshakeKeys({
+              privateKey: eph.privateKey,
+              peerPublicDer: Buffer.from(message.pub, 'base64'),
+              psk,
+              transcript,
+              isClient: true,
+            });
+          }
         } catch {
-          channel.destroy(new Error('Handshake failed.'));
+          const err = new Error('Handshake failed.');
+          err.nonFallback = true;
+          channel.destroy(err);
           return;
         }
-        channel.send({
-          t: 'confirm',
-          mac: confirmationMac(keys.macKey, 'client', transcript).toString('base64'),
-        });
+        // On v2 pairing, the host commits FIRST (server-first confirm): wait
+        // to verify the host's MAC before sending the client's MAC so a MITM
+        // without the pairing code never gets a MAC to brute-force offline.
+        if (!(version === 2 && mode === 'pair')) {
+          channel.send({
+            t: 'confirm',
+            mac: confirmationMac(keys.macKey, 'client', transcript).toString('base64'),
+          });
+        }
         stage = 'confirm';
         return;
       }
       if (stage === 'confirm') {
+        if (message?.t !== 'confirm') {
+          const err = new Error('Unexpected handshake confirmation.');
+          err.nonFallback = true;
+          channel.destroy(err);
+          return;
+        }
         const expected = confirmationMac(keys.macKey, 'server', transcript);
         let received = null;
         try {
           received = Buffer.from(String(message?.mac ?? ''), 'base64');
         } catch {}
         if (!received || !macsEqual(expected, received)) {
-          channel.destroy(new Error('The host could not be authenticated.'));
+          const err = new Error('The host could not be authenticated.');
+          err.nonFallback = true;
+          channel.destroy(err);
           return;
         }
-        channel.enableEncryption(keys);
+        if (version === 2 && mode === 'pair') {
+          channel.send({
+            t: 'confirm',
+            mac: confirmationMac(keys.macKey, 'client', transcript).toString('base64'),
+          });
+        }
+        channel.enableEncryption({
+          ...keys,
+          version,
+          isClient: true,
+        });
         channel.setMaxFrame(MAX_FRAME_BYTES);
         clearTimeout(handshakeTimer);
         stage = 'ready';
         if (!settled) {
           settled = true;
-          resolve({ channel, transport, onReady });
+          resolve({
+            channel,
+            transport,
+            onReady,
+            transcript,
+            protocolVersion: version,
+            pqSuite: version === 2 ? PQ_SUITE_V2 : null,
+          });
         }
         return;
       }
@@ -285,6 +428,70 @@ const openChannel = async ({ createTransport, psk, mode, deviceId, onChannel }) 
       else readyQueue.push(message);
     });
   });
+};
+
+const openChannelWithFallback = async ({
+  createTransport,
+  pskV2,
+  pskV1,
+  mode,
+  deviceId,
+  minProtocolVersion = 1,
+  cacheKey = null,
+  canRetry,
+  onChannel,
+}) => {
+  if (cacheKey) {
+    const cachedUntil = v1FallbackCache.get(cacheKey);
+    if (cachedUntil !== undefined) {
+      if (minProtocolVersion >= 2 || cachedUntil <= Date.now()) {
+        v1FallbackCache.delete(cacheKey);
+      } else {
+        return await openChannel({
+          createTransport,
+          psk: pskV1 ?? pskV2,
+          mode,
+          deviceId,
+          protocolVersion: 1,
+          onChannel,
+        });
+      }
+    }
+  }
+  try {
+    const connection = await openChannel({
+      createTransport,
+      psk: pskV2,
+      mode,
+      deviceId,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      onChannel,
+    });
+    if (cacheKey) v1FallbackCache.delete(cacheKey);
+    return connection;
+  } catch (error) {
+    // Anti-downgrade pinning: once pinned to v2, never fall back to v1.
+    // Only retry v1 when an unpinned peer rejected our v2 hello pre-auth.
+    if (
+      minProtocolVersion >= 2 ||
+      error?.preAuthProtocolReject !== true ||
+      (canRetry && !canRetry())
+    ) {
+      throw error;
+    }
+    const v1Connection = await openChannel({
+      createTransport,
+      psk: pskV1 ?? pskV2,
+      mode,
+      deviceId,
+      protocolVersion: 1,
+      onChannel,
+    });
+    if (cacheKey && minProtocolVersion < 2) {
+      v1FallbackCache.set(cacheKey, Date.now() + V1_FALLBACK_CACHE_TTL_MS);
+    }
+    return v1Connection;
+  }
 };
 
 const outboundPairingCanContinue = (attempt) =>
@@ -356,7 +563,7 @@ const pairByCode = async (code) => {
         'Turn on “Connect over the internet” to pair with a code alone, or enter the other machine’s address.',
     };
   }
-  if (normalizePairingCode(code).length < PAIRING_CODE_LENGTH) {
+  if (normalizePairingCode(code).length < PAIRING_CODE_MIN_LENGTH) {
     return { ok: false, error: 'Enter the full pairing code shown on the other machine.' };
   }
   if (typeof remoteState.deps?.listRelayDevices !== 'function') {
@@ -390,11 +597,16 @@ const pairByCode = async (code) => {
           : 'None of your other machines is online over the internet. On the machine you want to control, turn on remote control and “Connect over the internet”, then generate a code.',
     };
   }
+  // Precompute scrypt v2 + v1 PSKs once across all candidate machines so
+  // pairing by code never re-runs scrypt per candidate.
+  const normalizedCode = normalizePairingCode(code);
+  const pskV2 = pairingCodeToPskV2(normalizedCode);
+  const pskV1 = pairingCodeToPsk(normalizedCode);
   // A machine that took the handshake (the code matched) and then failed says
   // why; that beats the handshake failures of the machines the code wasn't for.
   let specificError = null;
   for (const device of candidates) {
-    const result = await pairWithTarget({ machineId: device.machineId, code });
+    const result = await pairWithTarget({ machineId: device.machineId, code, pskV2, pskV1 });
     if (result.ok || result.cancelled || result.needsAuth) return result;
     if (result.error && !/^Could not pair:/.test(result.error)) specificError = result.error;
   }
@@ -404,7 +616,7 @@ const pairByCode = async (code) => {
   };
 };
 
-const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
+const pairWithTarget = async ({ host, port, code, machineId, pskV2: precomputedPskV2, pskV1: precomputedPskV1 } = {}) => {
   if (!remoteState.identity) {
     return { ok: false, error: remoteState.stateError ?? 'Remote control is unavailable on this machine.' };
   }
@@ -445,7 +657,7 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
       return { ok: false, error: 'Enter a valid port.' };
     }
   }
-  if (normalizedCode.length < PAIRING_CODE_LENGTH) return { ok: false, error: 'Enter the full pairing code.' };
+  if (normalizedCode.length < PAIRING_CODE_MIN_LENGTH) return { ok: false, error: 'Enter the full pairing code.' };
 
   // A retry supersedes any older controller-side attempt. Abort its transport
   // and Cloud proof request before registering the replacement owner.
@@ -459,8 +671,19 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
   remoteState.outboundPairingAttempts.add(attempt);
   try {
     let connection;
+    const existingMachine = targetMachineId
+      ? remoteState.remoteMachines.find((machine) => machine.id === targetMachineId) ?? null
+      : null;
+    const existingMinProtocolVersion = existingMachine?.minProtocolVersion ?? 1;
+    // v2 hosts exclusively generate 12-char pairing codes (v1 hosts generated
+    // 10-char codes), so a 12-char code or an already v2-pinned machine must
+    // never fall back to v1 pairing (closing MITM v1 pairing-code oracle downgrade).
+    const requiredPairingMinVersion =
+      existingMinProtocolVersion >= 2 || normalizedCode.length >= 12 ? 2 : 1;
     try {
-      connection = await openChannel({
+      const pskV2 = precomputedPskV2 ?? pairingCodeToPskV2(normalizedCode);
+      const pskV1 = precomputedPskV1 ?? pairingCodeToPsk(normalizedCode);
+      connection = await openChannelWithFallback({
         createTransport: () =>
           createControllerTransport(
             overRelay ? 'relay' : 'direct',
@@ -471,8 +694,11 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
             },
             attempt.abortController.signal
           ),
-        psk: pairingCodeToPsk(normalizedCode),
+        pskV2,
+        pskV1,
         mode: 'pair',
+        minProtocolVersion: requiredPairingMinVersion,
+        canRetry: () => outboundPairingCanContinue(attempt),
         onChannel: (channel) => {
           attempt.channel = channel;
           if (!outboundPairingCanContinue(attempt)) {
@@ -496,6 +722,7 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
     }
 
     const { channel, onReady } = connection;
+    const controllerChallenge = crypto.randomBytes(32).toString('base64url');
     const result = await new Promise((resolve) => {
       let requestSent = false;
       let settled = false;
@@ -531,10 +758,14 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
             return;
           }
           requestSent = true;
+          const controllerProofChallenge =
+            connection.protocolVersion === REMOTE_PROTOCOL_VERSION
+              ? derivePairingProofChallengeV2('controller', connection.transcript, challenge)
+              : challenge;
           void remoteState.deps
             .createRemotePairingProof({
               token: accountSession.token,
-              challenge,
+              challenge: controllerProofChallenge,
               machineId: hostMachineId,
               signal: attempt.abortController.signal,
             })
@@ -552,6 +783,7 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
                 reqId: crypto.randomUUID(),
                 device: { id: remoteState.identity.machineId, name: remoteState.identity.machineName },
                 accountProof,
+                controllerChallenge,
               });
             })
             .catch((error) => {
@@ -583,7 +815,11 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
     if (!remoteState.currentUserId || !refreshedSession?.token) {
       return { ok: false, error: 'The controlling machine signed out during pairing.', needsAuth: true };
     }
-    if (typeof result.secret !== 'string' || typeof result.host?.id !== 'string') {
+    if (
+      typeof result.secret !== 'string' ||
+      !decodeStrictBase64(result.secret, 32) ||
+      typeof result.host?.id !== 'string'
+    ) {
       return { ok: false, error: 'The host sent an invalid pairing response.' };
     }
     if (result.userId !== remoteState.currentUserId) {
@@ -591,6 +827,40 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
     }
     if (overRelay && result.host.id !== targetMachineId) {
       return { ok: false, error: 'The relay connected a different machine than the one requested.' };
+    }
+    // Mutual Durango account proof: required on v2 pairing, and verified
+    // whenever present on v1. On v2, channel-bound to `connection.transcript`.
+    const hostAccountProof = typeof result.hostAccountProof === 'string' ? result.hostAccountProof : '';
+    if (connection.protocolVersion >= 2 || hostAccountProof) {
+      if (!hostAccountProof || hostAccountProof.length > 16_384) {
+        return { ok: false, error: 'The host did not provide a valid Durango account proof.' };
+      }
+      const expectedHostChallenge =
+        connection.protocolVersion === REMOTE_PROTOCOL_VERSION
+          ? derivePairingProofChallengeV2('host', connection.transcript, controllerChallenge)
+          : controllerChallenge;
+      let verifiedHostUserId = null;
+      try {
+        verifiedHostUserId = await remoteState.deps.verifyRemotePairingProof({
+          proof: hostAccountProof,
+          challenge: expectedHostChallenge,
+          machineId: remoteState.identity.machineId,
+          token: refreshedSession.token,
+          signal: attempt.abortController.signal,
+        });
+      } catch {}
+      if (!outboundPairingCanContinue(attempt)) return cancelledOutboundPairingResult(attempt);
+      if (!verifiedHostUserId || verifiedHostUserId !== remoteState.currentUserId) {
+        return { ok: false, error: 'The host could not be authenticated on your Durango account.' };
+      }
+    }
+    const priorMachine = remoteState.remoteMachines.find((machine) => machine.id === result.host.id);
+    const minProtocolVersion = Math.max(
+      priorMachine?.minProtocolVersion ?? 1,
+      connection.protocolVersion >= 2 ? connection.protocolVersion : 1
+    );
+    if (connection.protocolVersion < minProtocolVersion) {
+      return { ok: false, error: 'Refused protocol downgrade while re-pairing a v2-pinned machine.' };
     }
     let outcome;
     try {
@@ -608,6 +878,7 @@ const pairWithTarget = async ({ host, port, code, machineId } = {}) => {
             userId: result.userId,
             secret: result.secret,
             pairedAt: new Date().toISOString(),
+            minProtocolVersion,
           });
           remoteState.remoteMachines = nextMachines;
         },
@@ -651,10 +922,415 @@ export const removeRemoteMachine = async ({ machineId } = {}) => {
     return { ok: false, error: error?.message ?? String(error) };
   }
   if (!outcome.value?.found) return { ok: false, error: 'Machine not found.' };
+  v1FallbackCache.delete(id);
   cancelHostUploadTransfers('This machine was removed.', id);
   closeMachineSessions(id, null);
   publishState();
   return { ok: true };
+};
+
+const updateRemoteMachineMetadata = (machineId, updates) => {
+  void mutatePersistedState({
+    mutate: () => {
+      const index = remoteState.remoteMachines.findIndex((candidate) => candidate.id === machineId);
+      if (index === -1) return { changed: false };
+      const current = remoteState.remoteMachines[index];
+      const next = { ...current, ...updates };
+      const changed =
+        next.name !== current.name ||
+        JSON.stringify(next.lan ?? null) !== JSON.stringify(current.lan ?? null) ||
+        (next.minProtocolVersion ?? 1) !== (current.minProtocolVersion ?? 1);
+      if (!changed) return { changed: false };
+      const nextMachines = remoteState.remoteMachines.slice();
+      nextMachines[index] = next;
+      remoteState.remoteMachines = nextMachines;
+      return { value: next };
+    },
+    afterPersist: () => publishState(),
+  }).catch(() => {});
+};
+
+const sendSessionRequest = (
+  session,
+  message,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  { extendOnClaim = false, onDispatch, onClaimed } = {}
+) => {
+  if (
+    !remoteState.settings.enabled ||
+    (session.route === 'relay' && !relayEnabled()) ||
+    remoteState.clientSessions.get(session.key) !== session ||
+    !session.ready ||
+    !session.channel ||
+    session.channel.closed
+  ) {
+    return Promise.reject(
+      new Error(
+        remoteState.settings.enabled ? 'The remote session was cancelled.' : 'Remote control is disabled in Settings.'
+      )
+    );
+  }
+  resetSessionHeartbeat(session);
+  return new Promise((resolve, reject) => {
+    const reqId = crypto.randomUUID();
+    let pending = null;
+    const onTimeout = () => {
+      if (session.pending.get(reqId) !== pending) return;
+      session.pending.delete(reqId);
+      reject(new Error('The host did not respond in time.'));
+    };
+    const timer = setTimeout(onTimeout, timeoutMs);
+    pending = { resolve, reject, timer, onTimeout, extendOnClaim, claimed: false, onClaimed };
+    session.pending.set(reqId, pending);
+    session.channel.send({ ...message, reqId });
+    onDispatch?.();
+  });
+};
+
+const probeSessionHeartbeat = async (session) => {
+  if (
+    !session.ready ||
+    session.heartbeatInFlight ||
+    remoteState.clientSessions.get(session.key) !== session ||
+    !session.channel ||
+    session.channel.closed
+  ) {
+    return;
+  }
+  // Never kill an active resumable upload transfer session with a 5s ping
+  // while chunks are actively in flight over a slow link.
+  if (session.transfer && session.pending.size > 0) {
+    resetSessionHeartbeat(session);
+    return;
+  }
+  session.heartbeatInFlight = true;
+  const timeoutMs = Number.isFinite(remoteState.deps?.clientHeartbeatTimeoutMs)
+    ? Math.max(1, remoteState.deps.clientHeartbeatTimeoutMs)
+    : CLIENT_HEARTBEAT_TIMEOUT_MS;
+  try {
+    const response = await sendSessionRequest(session, { t: 'ping' }, timeoutMs);
+    if (response?.ok && response.health?.antigravity !== undefined) {
+      const nextHealth = sanitizeRemoteAntigravityHealth(response.health.antigravity);
+      if (JSON.stringify(nextHealth) !== JSON.stringify(session.antigravityHealth ?? null)) {
+        session.antigravityHealth = nextHealth;
+        publishState();
+      }
+    }
+  } catch {
+    if (remoteState.clientSessions.get(session.key) === session) {
+      closeClientSession(session.key, 'Connection timed out.');
+    }
+  } finally {
+    session.heartbeatInFlight = false;
+    if (remoteState.clientSessions.get(session.key) === session && session.ready) {
+      resetSessionHeartbeat(session);
+    }
+  }
+};
+
+const resetSessionHeartbeat = (session) => {
+  if (session.heartbeatTimer) {
+    clearTimeout(session.heartbeatTimer);
+    session.heartbeatTimer = null;
+  }
+  if (
+    !session.ready ||
+    session.heartbeatInFlight ||
+    !session.channel ||
+    session.channel.closed ||
+    remoteState.clientSessions.get(session.key) !== session
+  ) {
+    return;
+  }
+  const idleMs = Number.isFinite(remoteState.deps?.clientHeartbeatIdleMs)
+    ? Math.max(1, remoteState.deps.clientHeartbeatIdleMs)
+    : CLIENT_HEARTBEAT_IDLE_MS;
+  session.heartbeatTimer = setTimeout(() => {
+    session.heartbeatTimer = null;
+    void probeSessionHeartbeat(session);
+  }, idleMs);
+  session.heartbeatTimer.unref?.();
+};
+
+const scheduleLanUpgradeCheck = (session) => {
+  if (session.lanUpgradeTimer) {
+    clearTimeout(session.lanUpgradeTimer);
+    session.lanUpgradeTimer = null;
+  }
+  if (
+    session.transfer ||
+    session.route !== 'relay' ||
+    !session.ready ||
+    remoteState.clientSessions.get(session.key) !== session
+  ) {
+    return;
+  }
+  const intervalMs = Number.isFinite(remoteState.deps?.lanUpgradeCheckIntervalMs)
+    ? Math.max(10, remoteState.deps.lanUpgradeCheckIntervalMs)
+    : LAN_UPGRADE_CHECK_INTERVAL_MS;
+  session.lanUpgradeTimer = setTimeout(() => {
+    session.lanUpgradeTimer = null;
+    if (remoteState.clientSessions.get(session.key) !== session || !session.ready || session.route !== 'relay') {
+      return;
+    }
+    const machine = remoteState.remoteMachines.find((candidate) => candidate.id === session.machineId);
+    const candidates = machine ? lanCandidates(machine) : [];
+    if (!machine || candidates.length === 0) return;
+    const timeoutMs = Number.isFinite(remoteState.deps?.lanConnectTimeoutMs)
+      ? remoteState.deps.lanConnectTimeoutMs
+      : LAN_CONNECT_TIMEOUT_MS;
+    let probeSucceeded = false;
+    void connectFirstAddress(candidates, machine.lan.port, timeoutMs, session.abortController.signal)
+      .then((probeSocket) => {
+        probeSocket.destroy();
+        probeSucceeded = true;
+        remoteState.lanFailures.delete(machine.id);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (
+          !probeSucceeded &&
+          remoteState.clientSessions.get(session.key) === session &&
+          session.ready &&
+          session.route === 'relay'
+        ) {
+          scheduleLanUpgradeCheck(session);
+        }
+      });
+  }, intervalMs);
+  session.lanUpgradeTimer.unref?.();
+};
+
+/**
+ * Called on OS powerMonitor resume: probe every active outbound session with a
+ * short ping; tear down and reconnect any that silently died during sleep.
+ */
+export const probeClientSessionsOnResume = () => {
+  const timeoutMs = Number.isFinite(remoteState.deps?.resumePingTimeoutMs)
+    ? Math.max(1, remoteState.deps.resumePingTimeoutMs)
+    : RESUME_PING_TIMEOUT_MS;
+  for (const [key, session] of [...remoteState.clientSessions]) {
+    if (!session.ready || !session.channel || session.channel.closed) continue;
+    void sendSessionRequest(session, { t: 'ping' }, timeoutMs).catch(() => {
+      if (remoteState.clientSessions.get(key) !== session) return;
+      const machineId = session.machineId;
+      const isTransfer = session.transfer;
+      closeClientSession(key, 'Connection lost during sleep.');
+      if (
+        !isTransfer &&
+        !remoteState.shuttingDown &&
+        remoteState.settings.enabled &&
+        remoteState.currentUserId &&
+        remoteState.remoteMachines.some((candidate) => candidate.id === machineId)
+      ) {
+        void ensureClientSession(machineId).catch(() => {});
+      }
+    });
+  }
+};
+
+const attemptClientRoute = async (route, routeSignal, machineId, session, machine) => {
+  if (routeSignal?.aborted || !clientSessionCanContinue(machineId, session, machine, route)) {
+    throw cancelledClientSessionError();
+  }
+  const secretPsk = decodeStrictBase64(machine.secret, 32);
+  if (!secretPsk) {
+    throw new Error('Stored remote machine secret is invalid.');
+  }
+  let routeChannel = null;
+  const onAbort = () => {
+    routeChannel?.destroy(cancelledClientSessionError());
+  };
+  routeSignal?.addEventListener?.('abort', onAbort, { once: true });
+  try {
+    const connection = await openChannelWithFallback({
+      createTransport: () =>
+        createControllerTransport(
+          route,
+          {
+            host: machine.host,
+            port: machine.port,
+            machineId: machine.id,
+            machine,
+          },
+          routeSignal
+        ),
+      pskV2: secretPsk,
+      pskV1: secretPsk,
+      mode: 'session',
+      deviceId: remoteState.identity.machineId,
+      minProtocolVersion: machine.minProtocolVersion ?? 1,
+      cacheKey: machine.id,
+      canRetry: () => !routeSignal?.aborted && clientSessionCanContinue(machineId, session, machine, route),
+      onChannel: (channel) => {
+        if (routeSignal?.aborted || !clientSessionCanContinue(machineId, session, machine, route)) {
+          throw cancelledClientSessionError();
+        }
+        if (routeChannel && routeChannel !== channel) {
+          session.connectingChannels.delete(routeChannel);
+        }
+        routeChannel = channel;
+        session.connectingChannels.add(channel);
+        session.channel = channel;
+      },
+    });
+    if (routeSignal?.aborted || !clientSessionCanContinue(machineId, session, machine, route)) {
+      connection.channel.destroy();
+      throw cancelledClientSessionError();
+    }
+    return { route, connection };
+  } finally {
+    routeSignal?.removeEventListener?.('abort', onAbort);
+    if (routeChannel) session.connectingChannels.delete(routeChannel);
+  }
+};
+
+const connectClientRoutes = async (machineId, session, machine, routes) => {
+  const localRoutes = routes.filter((route) => route !== 'relay');
+  const hasRelay = routes.includes('relay');
+  if (localRoutes.length === 0 || !hasRelay) {
+    let lastError = new Error('No route to this machine. Add its address, or switch to internet mode.');
+    for (const route of routes) {
+      session.route = route;
+      if (!clientSessionCanContinue(machineId, session, machine, route)) {
+        lastError = cancelledClientSessionError();
+        break;
+      }
+      try {
+        const result = await attemptClientRoute(route, session.abortController.signal, machineId, session, machine);
+        if (route === 'lan') remoteState.lanFailures.delete(machine.id);
+        if (route === 'direct') remoteState.directFailures.delete(machine.id);
+        return result;
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        if (!clientSessionCanContinue(machineId, session, machine, route)) break;
+        if (route === 'lan') remoteState.lanFailures.set(machine.id, Date.now());
+        if (route === 'direct') remoteState.directFailures.set(machine.id, Date.now());
+      }
+    }
+    throw lastError;
+  }
+
+  // Happy-Eyeballs style delayed relay dial: give direct/LAN routes a short
+  // head-start so a TCP blackhole never stalls failover for 10s; start relay
+  // immediately if all local routes fail fast, and close whichever loses.
+  const delayMs = Number.isFinite(remoteState.deps?.happyEyeballsDelayMs)
+    ? Math.max(0, remoteState.deps.happyEyeballsDelayMs)
+    : HAPPY_EYEBALLS_DELAY_MS;
+  return new Promise((resolve, reject) => {
+    const localAbort = new AbortController();
+    const relayAbort = new AbortController();
+    const onParentAbort = () => {
+      const reason = session.abortController.signal.reason ?? cancelledClientSessionError();
+      localAbort.abort(reason);
+      relayAbort.abort(reason);
+    };
+    if (session.abortController.signal.aborted) onParentAbort();
+    else session.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+    let settled = false;
+    let localDone = false;
+    let relayStarted = false;
+    let relayDone = false;
+    let activeLocalRoute = null;
+    let lastError = new Error('No route to this machine. Add its address, or switch to internet mode.');
+    let relayDelayTimer = null;
+
+    const cleanup = () => {
+      if (relayDelayTimer) {
+        clearTimeout(relayDelayTimer);
+        relayDelayTimer = null;
+      }
+      session.abortController.signal.removeEventListener('abort', onParentAbort);
+    };
+
+    const finishSuccess = (winner) => {
+      if (settled) {
+        winner.connection.channel.destroy();
+        return;
+      }
+      settled = true;
+      cleanup();
+      if (winner.route === 'relay') {
+        if (activeLocalRoute === 'lan') remoteState.lanFailures.set(machine.id, Date.now());
+        if (activeLocalRoute === 'direct') remoteState.directFailures.set(machine.id, Date.now());
+        localAbort.abort(new Error('Relay route connected first.'));
+      } else {
+        if (winner.route === 'lan') remoteState.lanFailures.delete(machine.id);
+        if (winner.route === 'direct') remoteState.directFailures.delete(machine.id);
+        relayAbort.abort(new Error('Local route connected first.'));
+      }
+      session.route = winner.route;
+      resolve(winner);
+    };
+
+    const maybeFinishFailure = () => {
+      if (settled || !localDone || !relayDone) return;
+      settled = true;
+      cleanup();
+      reject(lastError);
+    };
+
+    const startRelay = () => {
+      if (settled || relayStarted) return;
+      relayStarted = true;
+      if (relayDelayTimer) {
+        clearTimeout(relayDelayTimer);
+        relayDelayTimer = null;
+      }
+      if (!clientSessionCanContinue(machineId, session, machine, 'relay')) {
+        relayDone = true;
+        maybeFinishFailure();
+        return;
+      }
+      void attemptClientRoute('relay', relayAbort.signal, machineId, session, machine)
+        .then((result) => finishSuccess(result))
+        .catch((error) => {
+          if (!settled) lastError = error instanceof Error ? error : new Error(String(error));
+          relayDone = true;
+          maybeFinishFailure();
+        });
+    };
+
+    relayDelayTimer = setTimeout(() => {
+      relayDelayTimer = null;
+      startRelay();
+    }, delayMs);
+    relayDelayTimer.unref?.();
+
+    void (async () => {
+      for (const route of localRoutes) {
+        if (settled || localAbort.signal.aborted) break;
+        activeLocalRoute = route;
+        try {
+          const result = await attemptClientRoute(route, localAbort.signal, machineId, session, machine);
+          finishSuccess(result);
+          return;
+        } catch (error) {
+          if (!settled) {
+            lastError = error instanceof Error ? error : new Error(String(error));
+            if (clientSessionCanContinue(machineId, session, machine, route)) {
+              if (route === 'lan') remoteState.lanFailures.set(machine.id, Date.now());
+              if (route === 'direct') remoteState.directFailures.set(machine.id, Date.now());
+            } else {
+              break;
+            }
+          }
+        }
+      }
+      activeLocalRoute = null;
+      localDone = true;
+      if (!settled) {
+        if (!clientSessionCanContinue(machineId, session, machine, 'relay')) {
+          relayDone = true;
+          maybeFinishFailure();
+        } else {
+          startRelay();
+          maybeFinishFailure();
+        }
+      }
+    })();
+  });
 };
 
 /**
@@ -687,7 +1363,13 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     machineId,
     hostFeatures: new Set(),
     antigravityHealth: null,
+    protocolVersion: null,
+    pqSuite: null,
     channel: null,
+    connectingChannels: new Set(),
+    heartbeatTimer: null,
+    heartbeatInFlight: false,
+    lanUpgradeTimer: null,
     ready: false,
     connecting: true,
     lastError: null,
@@ -703,44 +1385,12 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     const routes = clientRoutes(machine);
     let connection = null;
     let lastError = new Error('No route to this machine. Add its address, or switch to internet mode.');
-    for (const route of routes) {
-      session.route = route;
-      if (!clientSessionCanContinue(machineId, session, machine)) {
-        lastError = cancelledClientSessionError();
-        break;
-      }
-      try {
-        connection = await openChannel({
-          createTransport: () =>
-            createControllerTransport(
-              route,
-              {
-                host: machine.host,
-                port: machine.port,
-                machineId: machine.id,
-                machine,
-              },
-              session.abortController.signal
-            ),
-          psk: Buffer.from(machine.secret, 'base64'),
-          mode: 'session',
-          deviceId: remoteState.identity.machineId,
-          // Attach before the handshake resolves so reconciliation can destroy a
-          // parked socket immediately when Remote Control is switched off.
-          onChannel: (channel) => {
-            if (!clientSessionCanContinue(machineId, session, machine)) throw cancelledClientSessionError();
-            session.channel = channel;
-          },
-        });
-        if (route === 'lan') remoteState.lanFailures.delete(machine.id);
-        break;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        // A cancelled session is not a routing failure — do not try the next
-        // route after remote control has been switched off underneath us.
-        if (!clientSessionCanContinue(machineId, session, machine)) break;
-        if (route === 'lan') remoteState.lanFailures.set(machine.id, Date.now());
-      }
+    try {
+      const connected = await connectClientRoutes(machineId, session, machine, routes);
+      session.route = connected.route;
+      connection = connected.connection;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
     }
     if (!connection) {
       session.connecting = false;
@@ -751,6 +1401,8 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     }
 
     const { channel, onReady } = connection;
+    session.protocolVersion = connection.protocolVersion ?? 1;
+    session.pqSuite = connection.pqSuite ?? null;
     // Re-check after the awaited handshake as defense in depth: the master
     // switch, account, or pairing ownership may have changed as it completed.
     if (!clientSessionCanContinue(machineId, session, machine)) {
@@ -808,6 +1460,7 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
 
     // Session is live: route responses and pushed events.
     routeMessage = (message) => {
+      resetSessionHeartbeat(session);
       if (message?.t === 'claimed' && typeof message.reqId === 'string') {
         const pending = session.pending.get(message.reqId);
         if (
@@ -865,6 +1518,7 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     session.antigravityHealth = sanitizeRemoteAntigravityHealth(welcome.health?.antigravity);
     while (beforeRouter.length > 0) routeMessage(beforeRouter.shift());
     channel.onClose(() => {
+      clearSessionTimers(session);
       if (remoteState.clientSessions.get(key) === session) {
         remoteState.clientSessions.delete(key);
         session.ready = false;
@@ -888,32 +1542,31 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     session.hostFeatures = new Set(
       (Array.isArray(welcome.features) ? welcome.features : []).slice(0, 32).map(String)
     );
-    // Refresh the display name and the local route we hold for the host.
-    const previous = { name: machine.name, lan: machine.lan };
-    let changed = false;
+    // Refresh display name, learned local route, and v2 anti-downgrade pin
+    // through serialized persisted-state mutations.
+    const metadataUpdates = {};
     if (typeof welcome.machine?.name === 'string' && welcome.machine.name && welcome.machine.name !== machine.name) {
-      machine.name = welcome.machine.name.slice(0, 120);
-      changed = true;
+      metadataUpdates.name = welcome.machine.name.slice(0, 120);
     }
     if (session.hostFeatures.has('lan')) {
       const lan = sanitizeLanRoute(welcome.lan);
       if (JSON.stringify(lan) !== JSON.stringify(machine.lan ?? null)) {
-        machine.lan = lan;
+        metadataUpdates.lan = lan;
         remoteState.lanFailures.delete(machine.id);
-        changed = true;
       }
     }
-    if (changed) {
-      void savePersistedState().catch(() => {
-        machine.name = previous.name;
-        machine.lan = previous.lan;
-        publishState();
-      });
+    if (session.protocolVersion >= 2 && (machine.minProtocolVersion ?? 1) < 2) {
+      metadataUpdates.minProtocolVersion = session.protocolVersion;
+    }
+    if (Object.keys(metadataUpdates).length > 0) {
+      updateRemoteMachineMetadata(machine.id, metadataUpdates);
     }
 
     session.ready = true;
     session.connecting = false;
     session.connectPromise = null;
+    resetSessionHeartbeat(session);
+    scheduleLanUpgradeCheck(session);
     publishState();
     return session;
   })();
@@ -933,31 +1586,7 @@ export const clientRequest = async (
   // `await ensureClientSession` yields even for an already-ready session. The
   // settings/account reconciliation may close it during that gap, so dispatch
   // must verify live ownership instead of sending on the stale object.
-  if (
-    !remoteState.settings.enabled ||
-    (session.route === 'relay' && !relayEnabled()) ||
-    remoteState.clientSessions.get(session.key) !== session ||
-    !session.ready ||
-    !session.channel
-  ) {
-    throw new Error(
-      remoteState.settings.enabled ? 'The remote session was cancelled.' : 'Remote control is disabled in Settings.'
-    );
-  }
-  return new Promise((resolve, reject) => {
-    const reqId = crypto.randomUUID();
-    let pending = null;
-    const onTimeout = () => {
-      if (session.pending.get(reqId) !== pending) return;
-      session.pending.delete(reqId);
-      reject(new Error('The host did not respond in time.'));
-    };
-    const timer = setTimeout(onTimeout, timeoutMs);
-    pending = { resolve, reject, timer, onTimeout, extendOnClaim, claimed: false, onClaimed };
-    session.pending.set(reqId, pending);
-    session.channel.send({ ...message, reqId });
-    onDispatch?.();
-  });
+  return sendSessionRequest(session, message, timeoutMs, { extendOnClaim, onDispatch, onClaimed });
 };
 
 const clientErrorResult = (error) => ({ ok: false, error: error?.message ?? String(error) });
@@ -1111,6 +1740,8 @@ export const runRemoteTurn = async ({
   claudeContextWindow,
   spawnedBy,
   fromAgent,
+  hopDepth,
+  remoteOriginChain,
   turnKey,
 } = {}) => {
   try {
@@ -1119,6 +1750,8 @@ export const runRemoteTurn = async ({
     const requestedReasoningEffort = sanitizeReasoningEffort(reasoningEffort);
     const requestedCodexServiceTier = sanitizeCodexServiceTier(codexServiceTier);
     const requestedClaudeContextWindow = sanitizeClaudeContextWindow(claudeContextWindow);
+    const requestedHopDepth = sanitizeHopDepth(hopDepth);
+    const requestedOriginChain = sanitizeRemoteOriginChain(remoteOriginChain);
     // The turn's files go first (often already there: the prompt box started
     // them); the turn names them by upload id.
     const uploaded = (await uploadAttachmentsToHost(targetMachineId, attachments)).map(
@@ -1144,6 +1777,8 @@ export const runRemoteTurn = async ({
           ...(requestedReasoningEffort ? { reasoningEffort: requestedReasoningEffort } : {}),
           ...(requestedCodexServiceTier ? { codexServiceTier: requestedCodexServiceTier } : {}),
           ...(requestedClaudeContextWindow ? { claudeContextWindow: requestedClaudeContextWindow } : {}),
+          ...(requestedHopDepth !== undefined ? { hopDepth: requestedHopDepth } : {}),
+          ...(requestedOriginChain ? { remoteOriginChain: requestedOriginChain } : {}),
           ...(uploaded.length > 0
             ? {
                 attachments: uploaded.map(({ uploadId, name, snapshot }) => ({
@@ -1383,9 +2018,21 @@ export const checkoutRemoteSource = async ({ machineId, repoId, name } = {}) => 
  * Send a message into a host thread's running turn ("Steer now"). ok = it is
  * in the turn; anything else stays the controller's to send later.
  */
-export const steerRemoteTurn = async ({ machineId, threadId, prompt, attachments } = {}) => {
+export const steerRemoteTurn = async ({
+  machineId,
+  threadId,
+  prompt,
+  attachments,
+  callerAccessMode,
+  hopDepth,
+  remoteOriginChain,
+  fromAgent,
+} = {}) => {
   try {
     const targetMachineId = String(machineId ?? '');
+    const requestedCallerAccessMode = sanitizeAccessMode(callerAccessMode);
+    const requestedHopDepth = sanitizeHopDepth(hopDepth);
+    const requestedOriginChain = sanitizeRemoteOriginChain(remoteOriginChain);
     const uploaded = (await uploadAttachmentsToHost(targetMachineId, attachments)).map(
       ({ uploadId, transfer, attachment }) => ({
         uploadId,
@@ -1402,6 +2049,10 @@ export const steerRemoteTurn = async ({ machineId, threadId, prompt, attachments
           t: 'steerTurn',
           threadId: String(threadId ?? ''),
           prompt: String(prompt ?? ''),
+          ...(requestedCallerAccessMode ? { callerAccessMode: requestedCallerAccessMode } : {}),
+          ...(requestedHopDepth !== undefined ? { hopDepth: requestedHopDepth } : {}),
+          ...(requestedOriginChain ? { remoteOriginChain: requestedOriginChain } : {}),
+          ...(fromAgent === true ? { fromAgent: true } : {}),
           ...(uploaded.length > 0
             ? { attachments: uploaded.map(({ transfer: _transfer, ...attachment }) => attachment) }
             : {}),

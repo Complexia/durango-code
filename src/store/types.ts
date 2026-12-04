@@ -857,6 +857,10 @@ export type Thread = {
    * and kept out of Recent here.
    */
   spawnedBy?: ThreadSpawnedBy;
+  /** Persisted multi-hop remote delegation depth (threads created/run/steered remotely). */
+  remoteHopDepth?: number;
+  /** Persisted chain of remote machine ids that delegated work to this thread. */
+  remoteOriginChain?: string[];
   /** Set when this thread is a provider-native subagent's live transcript (read-only). */
   subagent?: NativeSubagentInfo;
   /** Native subagent metadata retained by an editable branch copy. */
@@ -1306,6 +1310,10 @@ export interface OrionState {
       select?: boolean;
       /** Started by an agent on a paired machine (machine_run_agent). */
       spawnedBy?: ThreadSpawnedBy;
+      /** Persisted remote multi-hop delegation depth. */
+      remoteHopDepth?: number;
+      /** Persisted remote multi-hop origin chain. */
+      remoteOriginChain?: string[];
     }
   ) => string; // returns new thread id
   /**
