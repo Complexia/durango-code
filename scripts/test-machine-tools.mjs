@@ -71,6 +71,9 @@ const remote = {
   runRemoteTurn: async (input) => {
     calls.push({ kind: 'runTurn', input });
     const threadId = input.threadId ?? 't-new';
+    if (threadId === 't-already-running') {
+      return { ok: false, error: 'That thread is already running a turn.' };
+    }
     hostThreads.set(threadId, {
       id: threadId,
       title: 'Install bun',
@@ -148,7 +151,10 @@ const remote = {
         listener({ machineId: 'm-omarchy', kind: 'turnEvent', payload: { type: 'done', threadId } });
       }
       setTimeout(() => {
-        hostThreads.set(threadId, {
+        if (threadId === 't-already-running') {
+      return { ok: false, error: 'That thread is already running a turn.' };
+    }
+    hostThreads.set(threadId, {
           ...hostThreads.get(threadId),
           status: 'done',
           messages: [{ role: 'user', content: input.prompt }, { role: 'agent', content: 'bun 1.3 installed.', status: 'done' }],
@@ -156,6 +162,51 @@ const remote = {
       }, 300);
     }, 50);
     return { ok: true, threadId };
+  },
+  steerRemoteTurn: async (input) => {
+    calls.push({ kind: 'steer', input });
+    if (input.threadId === 't-unsteerable') {
+      return { ok: false, error: 'That turn cannot be steered.' };
+    }
+    if (input.threadId === 't-steer-wait') {
+      // Simulate host steering an empty running bubble that repositions after
+      // the new steered user message, with the same prompt text as an earlier
+      // user message.
+      const before = hostThreads.get('t-steer-wait');
+      const withoutTrailingEmpty = before.messages.slice(0, -1);
+      setTimeout(() => {
+        hostThreads.set('t-steer-wait', {
+          ...before,
+          status: 'done',
+          messages: [
+            ...withoutTrailingEmpty,
+            { role: 'user', content: input.prompt, steer: true },
+            { role: 'agent', content: 'Approved and landed.', status: 'done' },
+          ],
+        });
+        for (const listener of listeners) {
+          listener({ machineId: 'm-omarchy', kind: 'turnEvent', payload: { type: 'done', threadId: input.threadId } });
+        }
+      }, 50);
+    }
+    if (input.threadId === 't-steer-stopped') {
+      const before = hostThreads.get('t-steer-stopped');
+      setTimeout(() => {
+        hostThreads.set('t-steer-stopped', {
+          ...before,
+          status: 'stopped',
+          messages: [
+            ...before.messages,
+            { role: 'user', content: input.prompt, steer: true },
+            { role: 'agent', content: 'Stopped mid-way.', status: 'stopped' },
+          ],
+        });
+        for (const listener of listeners) {
+          listener({ machineId: 'm-omarchy', kind: 'turnEvent', payload: { type: 'done', threadId: input.threadId } });
+        }
+      }, 50);
+    }
+    return { ok: true };
   },
   stopRemoteTurn: async (input) => {
     calls.push({ kind: 'stop', input });
@@ -199,7 +250,12 @@ process.on('unhandledRejection', (error) => {
   assert.equal(isPreapprovedOrionTool('machine_list', 'read-only'), true);
   assert.equal(isPreapprovedOrionTool('machine_exec', 'workspace-write'), false, 'Workspace write asks before commands there');
   assert.equal(isPreapprovedOrionTool('machine_exec', 'full-access'), true);
+  assert.equal(isPreapprovedOrionTool('machine_steer_agent', 'read-only'), false);
+  assert.equal(isPreapprovedOrionTool('machine_steer_agent', 'workspace-write'), false);
+  assert.equal(isPreapprovedOrionTool('machine_steer_agent', 'full-access'), true);
+  assert.ok(machineMcpToolDefinitions('full-access').some((tool) => tool.name === 'machine_steer_agent'));
   assert.match(machineToolsPromptHint(), /This machine is MacBook.*omarchy, Studio Mac/s);
+  assert.match(machineToolsPromptHint(), /machine_steer_agent/);
   console.log('ok  machine tools listed and pre-approved by access mode');
 }
 
@@ -495,6 +551,125 @@ process.on('unhandledRejection', (error) => {
   const stop = await runMachineTool('machine_stop_agent', { machine: 'omarchy', thread_id: 't-run' }, full);
   assert.equal(stop.ok, true);
   console.log('ok  machine_read_thread and machine_stop_agent');
+}
+
+// machine_steer_agent: live steering mid-turn (immediate + wait: true + edge cases).
+{
+  calls = [];
+  const refusedRo = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-run', prompt: 'Go ahead and land.' },
+    { accessMode: 'read-only' }
+  );
+  assert.equal(refusedRo.ok, false);
+  assert.match(refusedRo.text, /not available in Read only/);
+
+  const refusedBridge = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-run', prompt: 'Go ahead and land.' },
+    { accessMode: 'workspace-write', requireFullAccess: true }
+  );
+  assert.equal(refusedBridge.ok, false);
+  assert.match(refusedBridge.text, /needs Full access/);
+  assert.equal(calls.length, 0);
+
+  // Default (wait: false): injects steer immediately and returns confirmation.
+  const immediate = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-run', prompt: 'Pre-approved for durango.toml, land it.' },
+    full
+  );
+  assert.equal(immediate.ok, true, immediate.text);
+  assert.match(immediate.text, /Steered the running turn in thread t-run on omarchy/);
+  assert.deepEqual(calls.at(-1), {
+    kind: 'steer',
+    input: { machineId: 'm-omarchy', threadId: 't-run', prompt: 'Pre-approved for durango.toml, land it.' },
+  });
+
+  // Host refuses steer: surfaces the error and suggests machine_run_agent.
+  const failed = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-unsteerable', prompt: 'Still there?' },
+    full
+  );
+  assert.equal(failed.ok, false);
+  assert.match(failed.text, /That turn cannot be steered\./);
+  assert.match(failed.text, /machine_run_agent/);
+
+  // machine_run_agent on a thread already running a turn hints machine_steer_agent.
+  const busyRun = await runMachineTool(
+    'machine_run_agent',
+    { machine: 'omarchy', thread_id: 't-already-running', prompt: 'Update', wait: false },
+    full
+  );
+  assert.equal(busyRun.ok, false);
+  assert.match(busyRun.text, /already running a turn/);
+  assert.match(busyRun.text, /machine_steer_agent/);
+
+  // wait: true handles repositioned empty running bubble AND identical prompt text.
+  hostThreads.set('t-steer-wait', {
+    id: 't-steer-wait',
+    title: 'Cargo workspace',
+    status: 'running',
+    modelId: 'claude:opus',
+    createdAt: '2026-11-12T00:00:00Z',
+    messages: [
+      { role: 'user', content: 'Land it' },
+      { role: 'agent', content: '', status: 'running' },
+    ],
+  });
+  const waited = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-steer-wait', prompt: 'Land it', wait: true },
+    full
+  );
+  assert.equal(waited.ok, true, waited.text);
+  assert.match(waited.text, /The turn on omarchy finished — thread "Cargo workspace" \(id: t-steer-wait\)/);
+  assert.match(waited.text, /Approved and landed\./);
+  assert.equal(listeners.size, 0, 'the event listener is removed after steered wait');
+
+  // wait: true marks stopped turns with stopped: true.
+  hostThreads.set('t-steer-stopped', {
+    id: 't-steer-stopped',
+    title: 'Stopped steer',
+    status: 'running',
+    modelId: 'claude:opus',
+    createdAt: '2026-11-12T00:00:00Z',
+    messages: [
+      { role: 'user', content: 'Start' },
+      { role: 'agent', content: 'Working', status: 'running' },
+    ],
+  });
+  const steeredStopped = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-steer-stopped', prompt: 'Hurry up', wait: true },
+    full
+  );
+  assert.equal(steeredStopped.ok, true, steeredStopped.text);
+  assert.equal(steeredStopped.stopped, true);
+  assert.match(steeredStopped.text, /was stopped/);
+
+  // Aborted before sending sends nothing.
+  calls = [];
+  const aborted = new AbortController();
+  aborted.abort();
+  const notSent = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-run', prompt: 'never sent' },
+    { ...full, signal: aborted.signal }
+  );
+  assert.equal(notSent.ok, false);
+  assert.equal(calls.filter((call) => call.kind === 'steer').length, 0);
+
+  // wait: true requires readable thread first.
+  const unreadable = await runMachineTool(
+    'machine_steer_agent',
+    { machine: 'omarchy', thread_id: 't-missing', prompt: 'hi', wait: true },
+    full
+  );
+  assert.equal(unreadable.ok, false);
+  assert.match(unreadable.text, /Could not read thread t-missing on omarchy/);
+  console.log('ok  machine_steer_agent');
 }
 
 // Nothing paired / remote control off.

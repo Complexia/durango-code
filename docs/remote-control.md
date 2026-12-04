@@ -140,6 +140,7 @@ thread itself runs on:
 | `machine_read_thread` | One of its transcripts (same pages as `read_thread`) |
 | `machine_exec` | A shell command there (`exec`, `src/main/remote-exec.js`): exit code, stdout, stderr; optional project folder, cwd, stdin, timeout (120 s default, 600 s max) |
 | `machine_run_agent` | An agent turn there: a new thread (the caller's project there by default, resolved like the machine picker's, cloning a Durango Source repository if needed) or a follow-up (`thread_id`). Waits for the turn's end (the host's pushed `done`/`error` event, with a slow poll as a fallback) and returns the final reply, unless `wait: false` |
+| `machine_steer_agent` | Steers a running agent turn there mid-flight without stopping it (`steerTurn`). Returns once delivered by default; `wait: true` waits for the steered turn's end and returns its reply |
 | `machine_stop_agent` | Stops a turn there |
 
 Threads an agent starts there show in this machine's sidebar like the host's

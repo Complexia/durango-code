@@ -7,6 +7,7 @@ import {
   fetchRemoteThread,
   getRemoteControlState,
   runRemoteTurn,
+  steerRemoteTurn,
   stopRemoteTurn,
 } from './remote-control.js';
 import { formatThreadForAgent } from './thread-reader.js';
@@ -25,6 +26,7 @@ import { ORION_MACHINE_READ_TOOL_NAMES, ORION_MACHINE_TOOL_NAMES } from './threa
 //   machine_read_thread  one of its transcripts
 //   machine_exec         a shell command there (`exec`, remote-exec.js)
 //   machine_run_agent    an agent turn there: a new thread, or a follow-up in one
+//   machine_steer_agent  steer a running turn there mid-flight
 //   machine_stop_agent   stop a turn running there
 //
 // Offered while remote control is on and a machine is paired
@@ -72,6 +74,7 @@ let deps = {
     fetchRemoteThread,
     getRemoteControlState,
     runRemoteTurn,
+    steerRemoteTurn,
     stopRemoteTurn,
   },
 };
@@ -105,14 +108,14 @@ export const MACHINE_TOOL_DEFINITIONS = Object.freeze([
     name: 'machine_list',
     readOnly: true,
     description:
-      "List the user's other computers this Durango Code can reach (machines paired in Settings → Remote Control): name, id, whether each is connected, and the projects on it. Use the machine_* tools to work on them: run shell commands (machine_exec), start or continue agent threads there (machine_run_agent), and read their threads. Call it first when the user mentions another machine by name (\"on omarchy\", \"my Linux box\") or when work has to happen where a file, service or device lives. These tools work whether or not this thread itself runs on another machine.",
+      "List the user's other computers this Durango Code can reach (machines paired in Settings → Remote Control): name, id, whether each is connected, and the projects on it. Use the machine_* tools to work on them: run shell commands (machine_exec), start or continue agent threads there (machine_run_agent), steer running turns mid-flight (machine_steer_agent), and read their threads. Call it first when the user mentions another machine by name (\"on omarchy\", \"my Linux box\") or when work has to happen where a file, service or device lives. These tools work whether or not this thread itself runs on another machine.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'machine_threads',
     readOnly: true,
     description:
-      "List the Durango Code threads on another machine, most recently active first: id, title, status (running, done…), project, model, and whether one waits on the user. Read one with machine_read_thread; continue one with machine_run_agent and its thread_id.",
+      "List the Durango Code threads on another machine, most recently active first: id, title, status (running, done…), project, model, and whether one waits on the user. Read one with machine_read_thread; continue an idle one with machine_run_agent or steer a running one mid-turn with machine_steer_agent.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -189,7 +192,7 @@ export const MACHINE_TOOL_DEFINITIONS = Object.freeze([
     name: 'machine_run_agent',
     readOnly: false,
     description:
-      "Run a Durango Code agent turn on another of the user's machines: a new thread there (in a project there), or a follow-up in one of its threads (thread_id). The agent works there with that machine's files, tools and logins; a thread you start shows here as a subagent of this thread (not in the user's sidebar). By default this waits until the turn ends and returns the agent's final reply; pass wait: false to start it and move on (check on it later with machine_read_thread). Give a complete, self-contained prompt: that agent does not see this conversation. Without project, a new thread runs in this thread's project there (the same Durango Source repository, cloned there if missing, else a project of the same name).",
+      "Run a Durango Code agent turn on another of the user's machines: a new thread there (in a project there), or a follow-up in one of its idle threads (thread_id; to message a thread that is already running mid-turn, use machine_steer_agent instead). The agent works there with that machine's files, tools and logins; a thread you start shows here as a subagent of this thread (not in the user's sidebar). By default this waits until the turn ends and returns the agent's final reply; pass wait: false to start it and move on (check on it later with machine_read_thread). Give a complete, self-contained prompt: that agent does not see this conversation. Without project, a new thread runs in this thread's project there (the same Durango Source repository, cloned there if missing, else a project of the same name).",
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,6 +220,26 @@ export const MACHINE_TOOL_DEFINITIONS = Object.freeze([
         },
       },
       required: ['prompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'machine_steer_agent',
+    readOnly: false,
+    description:
+      "Steer a running agent turn on another machine mid-flight without stopping it: injects a message directly into the active turn (like clicking Steer). Fails if the thread is not running or its model does not support live steering (if the turn already ended, use machine_run_agent instead). Returns once the steer is delivered by default; pass wait: true to wait for the steered turn to end and return its final reply.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machine: machineProp,
+        thread_id: { type: 'string', description: 'Running thread id on that machine' },
+        prompt: { type: 'string', description: 'The steering message to inject into the running turn' },
+        wait: {
+          type: 'boolean',
+          description: 'Wait for the steered turn to end and return its final reply (default false)',
+        },
+      },
+      required: ['thread_id', 'prompt'],
       additionalProperties: false,
     },
   },
@@ -255,7 +278,7 @@ export const machineToolsPromptHint = () => {
   const names = (state?.machines ?? []).map((machine) => machine.name).filter(Boolean);
   return [
     '# Other machines (Durango Code)',
-    `This machine is ${state?.machineName ?? 'this computer'}. You can also reach the user's other machines${names.length ? ` (${names.join(', ')})` : ''} with the mcp__orion__machine_* tools: run shell commands there (machine_exec), run agent threads there (machine_run_agent), and read their threads. When work belongs on another machine, do it there with these tools instead of saying you cannot reach it.`,
+    `This machine is ${state?.machineName ?? 'this computer'}. You can also reach the user's other machines${names.length ? ` (${names.join(', ')})` : ''} with the mcp__orion__machine_* tools: run shell commands there (machine_exec), run or steer agent threads there (machine_run_agent, machine_steer_agent), and read their threads. When work belongs on another machine, do it there with these tools instead of saying you cannot reach it.`,
   ].join('\n');
 };
 
@@ -611,13 +634,17 @@ export const remoteThreadSpawner = (machineId, hostThreadId) =>
  * after it (the transcript length before the turn started), so an earlier
  * message with the same text is not taken for it.
  */
-const replyAfterPrompt = (thread, prompt, fromIndex = 0) => {
+const replyAfterPrompt = (thread, prompt, fromIndex = 0, { requireSteer = false } = {}) => {
   const messages = Array.isArray(thread?.messages) ? thread.messages : [];
   const wanted = String(prompt ?? '').trim();
   let start = -1;
   for (let index = Math.max(0, fromIndex); index < messages.length; index += 1) {
     const message = messages[index];
-    if (message?.role === 'user' && String(message.content ?? '').trim() === wanted) {
+    if (
+      message?.role === 'user' &&
+      (!requireSteer || message.steer === true) &&
+      String(message.content ?? '').trim() === wanted
+    ) {
       start = index;
       break;
     }
@@ -657,10 +684,23 @@ const replyAfterPrompt = (thread, prompt, fromIndex = 0) => {
   };
 };
 
+/**
+ * Lowest message index where a steer injected right now can land: right after
+ * the last existing user message, because steering an empty running agent
+ * bubble repositions that bubble below the new steered message.
+ */
+const steerFromIndex = (thread) => {
+  const messages = Array.isArray(thread?.messages) ? thread.messages : [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === 'user') return index + 1;
+  }
+  return 0;
+};
+
 /** This turn's reply once it has ended (a later turn may already be running). */
-const turnEnded = (thread, prompt, fromIndex) => {
+const turnEnded = (thread, prompt, fromIndex, options) => {
   if (!thread) return null;
-  const reply = replyAfterPrompt(thread, prompt, fromIndex);
+  const reply = replyAfterPrompt(thread, prompt, fromIndex, options);
   return reply?.finished && (reply.laterTurn || thread.status !== 'running') ? reply : null;
 };
 
@@ -682,7 +722,7 @@ const sleep = (ms, signal) =>
  * thread, or { stopped } when this run was stopped or the machine stayed
  * unreachable. `ended` holds threads whose end event already came.
  */
-const waitForTurn = async ({ machine, threadId, prompt, fromIndex, signal, ended, onEnd }) => {
+const waitForTurn = async ({ machine, threadId, prompt, fromIndex, signal, ended, onEnd, requireSteer = false }) => {
   let failedPolls = 0;
   for (;;) {
     if (signal?.aborted) return { stopped: 'This run was stopped; the turn there keeps running.' };
@@ -713,7 +753,7 @@ const waitForTurn = async ({ machine, threadId, prompt, fromIndex, signal, ended
         break;
       }
       failedPolls = 0;
-      if (turnEnded(thread, prompt, fromIndex)) return { thread };
+      if (turnEnded(thread, prompt, fromIndex, { requireSteer })) return { thread };
       if (eventSaysEnded) await sleep(1_000, signal);
     }
     if (eventSaysEnded) {
@@ -726,20 +766,21 @@ const waitForTurn = async ({ machine, threadId, prompt, fromIndex, signal, ended
   }
 };
 
-const lastTurnReply = (thread, prompt, fromIndex) => {
-  const reply = replyAfterPrompt(thread, prompt, fromIndex);
+const lastTurnReply = (thread, prompt, fromIndex, options) => {
+  const reply = replyAfterPrompt(thread, prompt, fromIndex, options);
   return reply?.replies.at(-1) ?? [...(thread.messages ?? [])].reverse().find((message) => message?.role === 'agent');
 };
 
-const turnWasStopped = (thread, prompt, fromIndex) => lastTurnReply(thread, prompt, fromIndex)?.status === 'stopped';
+const turnWasStopped = (thread, prompt, fromIndex, options) =>
+  lastTurnReply(thread, prompt, fromIndex, options)?.status === 'stopped';
 
-const formatTurnResult = (machine, thread, prompt, fromIndex) => {
-  const last = lastTurnReply(thread, prompt, fromIndex);
+const formatTurnResult = (machine, thread, prompt, fromIndex, options) => {
+  const last = lastTurnReply(thread, prompt, fromIndex, options);
   const status = last?.status === 'error' ? 'failed' : last?.status === 'stopped' ? 'was stopped' : 'finished';
   // Every part of the turn's reply, not only the last: a question the agent
   // there asked this agent (not shown to the user there) may be in an
   // earlier part, and a steer from the user there splits the reply.
-  const parts = replyAfterPrompt(thread, prompt, fromIndex)?.parts ?? [];
+  const parts = replyAfterPrompt(thread, prompt, fromIndex, options)?.parts ?? [];
   const content = (parts.some((part) => part.reply) ? parts : [{ reply: last }])
     .map((part) =>
       part.reply
@@ -862,7 +903,12 @@ const machineRunAgent = async (args, context) => {
       fromAgent: true,
     });
     if (!started.ok || !started.threadId) {
-      return fail(`Could not start the turn on ${machine.name}: ${started.error ?? 'no thread was started.'}`);
+      const errorText = started.error ?? 'no thread was started.';
+      const hint =
+        threadId && /already running/i.test(String(errorText))
+          ? ' Use machine_steer_agent to steer the running turn mid-flight, or machine_stop_agent to stop it.'
+          : '';
+      return fail(`Could not start the turn on ${machine.name}: ${errorText}${hint}`);
     }
     if (!threadId && typeof context?.threadId === 'string' && context.threadId) {
       spawnedRemoteThreads.set(spawnKey(machine.id, started.threadId), context.threadId);
@@ -871,7 +917,7 @@ const machineRunAgent = async (args, context) => {
     if (!wait) {
       return {
         ok: true,
-        text: `Started a turn on ${machine.name} in ${where}.${threadId ? '' : ' It shows here as a subagent of this thread.'} Check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}").`,
+        text: `Started a turn on ${machine.name} in ${where}.${threadId ? '' : ' It shows here as a subagent of this thread.'} Check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${started.threadId}"), or steer it mid-turn with machine_steer_agent.`,
       };
     }
     const outcome = await waitForTurn({
@@ -900,6 +946,78 @@ const machineRunAgent = async (args, context) => {
   }
 };
 
+const machineSteerAgent = async (args, context) => {
+  const refused = refuseReadOnly('machine_steer_agent', context);
+  if (refused) return refused;
+  const { machine, error } = resolveMachine(args.machine);
+  if (!machine) return fail(error);
+  const threadId = String(args.thread_id ?? '').trim();
+  if (!threadId) return fail('machine_steer_agent requires `thread_id`.');
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) return fail('machine_steer_agent requires a `prompt`.');
+
+  const wait = args.wait === true;
+  let fromIndex = 0;
+  if (wait) {
+    const { thread: before, error: beforeError } = await fetchThread(machine, threadId);
+    if (!before) return fail(`Could not read thread ${threadId} on ${machine.name}: ${beforeError}`);
+    fromIndex = steerFromIndex(before);
+  }
+  if (context?.signal?.aborted) return fail('This run was stopped; the steer was not sent.');
+
+  const ended = new Set();
+  const onEnd = new Set();
+  const unsubscribe = wait
+    ? deps.remote.addRemoteEventListener((event) => {
+        if (event?.machineId !== machine.id || event.kind !== 'turnEvent') return;
+        const payload = event.payload;
+        if ((payload?.type === 'done' || payload?.type === 'error') && typeof payload.threadId === 'string') {
+          ended.add(payload.threadId);
+          for (const resolve of [...onEnd]) resolve();
+        }
+      })
+    : () => {};
+  try {
+    const result = await deps.remote.steerRemoteTurn({ machineId: machine.id, threadId, prompt });
+    if (!result.ok) {
+      const errorText = result.error ?? 'steer failed.';
+      const hint = /cannot be steered/i.test(String(errorText))
+        ? ' If the turn already ended, send a follow-up with machine_run_agent instead.'
+        : '';
+      return fail(`Could not steer thread ${threadId} on ${machine.name}: ${errorText}${hint}`);
+    }
+    if (!wait) {
+      return {
+        ok: true,
+        text: `Steered the running turn in thread ${threadId} on ${machine.name}. Check on it with machine_read_thread (machine: "${machine.name}", thread_id: "${threadId}").`,
+      };
+    }
+    const outcome = await waitForTurn({
+      machine,
+      threadId,
+      prompt,
+      fromIndex,
+      signal: context?.signal,
+      ended,
+      onEnd,
+      requireSteer: true,
+    });
+    if (outcome.stopped) {
+      return {
+        ok: false,
+        text: `${outcome.stopped} Steered thread ${threadId} on ${machine.name}; check on it with machine_read_thread.`,
+      };
+    }
+    return {
+      ok: true,
+      text: formatTurnResult(machine, outcome.thread, prompt, fromIndex, { requireSteer: true }),
+      ...(turnWasStopped(outcome.thread, prompt, fromIndex, { requireSteer: true }) ? { stopped: true } : {}),
+    };
+  } finally {
+    unsubscribe();
+  }
+};
+
 const machineStopAgent = async (args, context) => {
   const refused = refuseReadOnly('machine_stop_agent', context);
   if (refused) return refused;
@@ -919,6 +1037,7 @@ const HANDLERS = {
   machine_read_thread: machineReadThread,
   machine_exec: machineExec,
   machine_run_agent: machineRunAgent,
+  machine_steer_agent: machineSteerAgent,
   machine_stop_agent: machineStopAgent,
 };
 

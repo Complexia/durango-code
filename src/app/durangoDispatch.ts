@@ -1014,6 +1014,7 @@ const SELF_WAIT_TOOLS = new Set([
   'spawn_subagent',
   'wait_subagents',
   'machine_run_agent',
+  'machine_steer_agent',
   'browser_wait_for',
   'ScheduleWakeup',
 ]);

@@ -836,11 +836,17 @@ const claudeMachineTools = (tool, z, session) =>
         });
         // Waiting on an agent turn there: a steer stops the wait, not the
         // agent (steerClaudeSdkRun).
-        if (definition.name !== 'machine_run_agent' || args?.wait === false) return result;
+        const waitsOnRemoteTurn =
+          (definition.name === 'machine_run_agent' && args?.wait !== false) ||
+          (definition.name === 'machine_steer_agent' && args?.wait === true);
+        if (!waitsOnRemoteTurn) return result;
         const where = typeof args?.machine === 'string' && args.machine ? args.machine : 'the other machine';
         return runClaudeDetachableCall(session, result, {
-          detachedText: `The agent turn on ${where} is still running. The user sent you a message while you waited, so Durango Code stopped waiting without stopping that agent. Its final reply reaches you on its own when the turn ends; check on it meanwhile with machine_threads and machine_read_thread.`,
-          reportLabel: `The agent turn you started on ${where}`,
+          detachedText: `The agent turn on ${where} is still running. The user sent you a message while you waited, so Durango Code stopped waiting without stopping that agent. Its final reply reaches you on its own when the turn ends; check on it meanwhile with machine_threads and machine_read_thread, or steer it mid-turn with machine_steer_agent.`,
+          reportLabel:
+            definition.name === 'machine_steer_agent'
+              ? `The agent turn you steered on ${where}`
+              : `The agent turn you started on ${where}`,
           onDetach: () => {
             detached = true;
           },
