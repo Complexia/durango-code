@@ -369,15 +369,20 @@ clearMcpAppResourceHandles();
   try {
     const attachDir = path.join(tmpAttachRoot, 'attachments');
     const allowedProjectDir = path.join(tmpAttachRoot, 'project');
+    const themesDir = path.join(tmpAttachRoot, 'themes');
+    const themeAssetDir = path.join(themesDir, 't-sample-theme');
     const outsideDir = path.join(tmpAttachRoot, 'outside');
     await fs.mkdir(attachDir, { recursive: true });
     await fs.mkdir(allowedProjectDir, { recursive: true });
+    await fs.mkdir(themeAssetDir, { recursive: true });
     await fs.mkdir(outsideDir, { recursive: true });
 
     const savedTxt = path.join(attachDir, 'note.txt');
     const projectTxt = path.join(allowedProjectDir, 'readme.txt');
     const projectSvg = path.join(allowedProjectDir, 'vector.svg');
     const projectPdf = path.join(allowedProjectDir, 'doc.pdf');
+    const themeBackdropJpg = path.join(themeAssetDir, 'backdrop-test.jpg');
+    const themeManifestJson = path.join(themeAssetDir, 'theme.json');
     const outsideSecret = path.join(outsideDir, 'secret.txt');
     const outsidePng = path.join(outsideDir, 'private.png');
     const outsideSvg = path.join(outsideDir, 'outside.svg');
@@ -388,6 +393,8 @@ clearMcpAppResourceHandles();
     await fs.writeFile(projectTxt, 'project plain text');
     await fs.writeFile(projectSvg, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
     await fs.writeFile(projectPdf, '%PDF-1.7');
+    await fs.writeFile(themeBackdropJpg, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    await fs.writeFile(themeManifestJson, '{"id":"t-sample-theme"}');
     await fs.writeFile(outsideSecret, 'top-secret');
     await fs.writeFile(outsidePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
     await fs.writeFile(outsideSvg, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
@@ -396,7 +403,7 @@ clearMcpAppResourceHandles();
 
     const handleAttachment = createAttachmentProtocolHandler({
       getAttachmentDirectoryPath: () => attachDir,
-      getAllowedLocalRoots: () => [allowedProjectDir],
+      getAllowedLocalRoots: () => [allowedProjectDir, themesDir],
     });
 
     // Symlink inside attachmentDir escaping to a non-media file is blocked (404).
@@ -438,6 +445,18 @@ clearMcpAppResourceHandles();
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectPdf)}`)
     );
     assert.equal(noRootsResp.status, 404, 'without getAllowedLocalRoots, files outside attachmentDir must be blocked');
+
+    // Theme backdrop media inside themesDir is served, while theme.json remains blocked.
+    const themeBackdropResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(themeBackdropJpg)}&rev=5`)
+    );
+    assert.equal(themeBackdropResp.status, 200, 'theme backdrop image inside themes root must be served');
+    assert.equal(themeBackdropResp.headers.get('content-type'), 'image/jpeg');
+
+    const themeManifestResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(themeManifestJson)}`)
+    );
+    assert.equal(themeManifestResp.status, 404, 'non-media theme.json inside themes root must remain blocked');
 
     // Legitimate saved attachment returns sandbox CSP + nosniff.
     const savedResp = await handleAttachment(
@@ -614,6 +633,10 @@ clearMcpAppResourceHandles();
   );
   assert.match(mainSource, /resolveDurangoWebUrl\(\{\s*isPackaged:\s*app\.isPackaged,\s*env:\s*process\.env\s*\}\)/);
   assert.match(mainSource, /getAllowedLocalRoots:\s*getAllowedAttachmentLocalRoots/);
+  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'themes'\)\)/);
+  assert.match(mainSource, /addRoot\(browserScreenshotsDirectory\(\)\)/);
+  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'devices',\s*'screenshots'\)\)/);
+  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'bots',\s*'staged-attachments'\)\)/);
   assert.match(mainSource, /getRemoteAttachmentCacheDir:\s*\(\)\s*=>\s*path\.join\(getAttachmentDirectoryPath\(\),\s*'remote'\)/);
   assert.match(mainSource, /stopTurn:\s*\(input\)\s*=>\s*stopRemoteOwnedThreadTurn\(input\)/);
   assert.match(mainSource, /error\.status\s*=\s*response\.status/);
