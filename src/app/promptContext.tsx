@@ -1,112 +1,20 @@
 import {
-  type FileAttachment,
   type InstructionsSettings,
-  type LinkedBoardTask,
   type Message,
   type ProviderId,
   type Thread,
   type ThreadDurangoWorkspace,
 } from '../store';
 import { type AgentModel } from '../agentCatalog';
-import type { OrionBoardTask } from '../types';
 import { formatSubagentReportContext } from '../subagent-reports.js';
 import { getThreadActivityTime } from './time';
-
-export const linkedTaskFromBoardTask = (task: OrionBoardTask): LinkedBoardTask => ({
-  id: task.id,
-  title: task.title,
-  description: task.description,
-  attachments: (task.attachments ?? []).map((attachment) => ({
-    id: attachment.id,
-    name: attachment.fileName,
-    mimeType: attachment.contentType,
-    size: attachment.size,
-    path: attachment.localPath,
-    downloadError: attachment.downloadError,
-  })),
-  injected: false,
-});
-
-export const linkedTaskAttachments = (tasks: LinkedBoardTask[]): FileAttachment[] =>
-  tasks.flatMap((task) =>
-    (task.attachments ?? [])
-      .filter((attachment) => Boolean(attachment.path))
-      .map((attachment) => ({
-        id: `board-${task.id}-${attachment.id}`,
-        name: attachment.name,
-        path: attachment.path!,
-        mimeType: attachment.mimeType,
-        size: attachment.size,
-      }))
-  );
-
-const linkedTaskBody = (task: LinkedBoardTask, lines: string[]) => {
-  const description = task.description.trim();
-  if (description) {
-    lines.push('', 'Description:', description);
-  }
-  const taskAttachments = task.attachments ?? [];
-  if (taskAttachments.length > 0) {
-    lines.push('', 'Attachments:');
-    taskAttachments.forEach((attachment, index) => {
-      if (attachment.path) {
-        lines.push(`${index + 1}. ${attachment.name} (${attachment.mimeType}): ${attachment.path}`);
-      } else {
-        lines.push(
-          `${index + 1}. ${attachment.name} (${attachment.mimeType}): unavailable locally${
-            attachment.downloadError ? ` — ${attachment.downloadError}` : ''
-          }`
-        );
-      }
-    });
-  }
-};
-
-// Context block prepended to the first agent turn carrying a thread's linked
-// Durango Tasks (formerly the Durango Code board), so the agent knows what cards it's working on and can read
-// local copies of every board attachment. A thread may link any number of
-// cards; they are all presented together as one body of work.
-export const buildLinkedTaskContext = (tasks: LinkedBoardTask[], hasUserMessage: boolean) => {
-  if (tasks.length === 0) return '';
-  const multiple = tasks.length > 1;
-  const noun = multiple ? 'tasks' : 'task';
-  const pronoun = multiple ? 'them' : 'it';
-  const lines = multiple
-    ? [`## Linked tasks from Durango Tasks`, `${tasks.length} tasks are linked to this thread.`]
-    : ['## Linked task from Durango Tasks', `Title: ${tasks[0].title}`];
-  if (multiple) {
-    tasks.forEach((task, index) => {
-      lines.push('', `### Task ${index + 1}: ${task.title}`);
-      linkedTaskBody(task, lines);
-    });
-  } else {
-    linkedTaskBody(tasks[0], lines);
-  }
-  if (tasks.some((task) => (task.attachments ?? []).length > 0)) {
-    lines.push('', 'Treat these attachments as part of the task context and inspect them as needed.');
-  }
-  if (hasUserMessage) {
-    lines.push(
-      '',
-      `This thread is linked to the ${noun} above; treat ${pronoun} as the goal of the work. The user message follows.`,
-      '',
-      '---'
-    );
-  } else {
-    lines.push(
-      '',
-      `This thread is linked to the ${noun} above; treat ${pronoun} as the goal of the work and carry ${pronoun} out.`
-    );
-  }
-  return lines.join('\n');
-};
 
 // Codex's dedicated reviewer is displayed inline on the resumed thread, but
 // the reviewer model itself does not inherit prior turns. Carry Orion's recent
 // transcript explicitly so references such as "the issues you found" resolve
 // the same way they do in the surrounding chat.
 export const REVIEW_THREAD_CONTEXT_MAX_CHARS = 80_000;
-export const buildReviewThreadContext = (thread: Pick<Thread, 'linkedTasks'>, messages: Message[]) => {
+export const buildReviewThreadContext = (_thread: Record<string, unknown>, messages: Message[]) => {
   const entries = messages
     .filter(
       (message) =>
@@ -140,7 +48,6 @@ export const buildReviewThreadContext = (thread: Pick<Thread, 'linkedTasks'>, me
   }
 
   const sections: string[] = [];
-  if (thread.linkedTasks?.length) sections.push(buildLinkedTaskContext(thread.linkedTasks, false));
   if (selected.length > 0) {
     sections.push(
       [
@@ -643,21 +550,6 @@ export const buildThreadMentionsContext = (
     }),
     '[/Thread mentions]',
   ].join('\n');
-
-export const linkedTaskStatusLabel = (status?: string) => {
-  switch (status) {
-    case 'running':
-      return 'In progress';
-    case 'finished':
-      return 'In review';
-    case 'done':
-      return 'Done';
-    case 'error':
-      return 'Error';
-    default:
-      return 'Linked';
-  }
-};
 
 // Fresh agent sessions in a Durango workspace learn about it, so project
 // instructions that say "create a workspace first" are satisfied rather than

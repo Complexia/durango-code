@@ -136,7 +136,6 @@ export const ORION_NOTES_TOOL_NAMES = Object.freeze([
   'move_note',
   'archive_note',
   'restore_note',
-  'link_note_task',
   'import_notes',
 ]);
 export const orionNotesToolNamesForAccessMode = (accessMode) =>

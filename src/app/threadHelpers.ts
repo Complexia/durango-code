@@ -6,7 +6,6 @@ import {
   findProjectById,
   isNoProjectId,
   type FileAttachment,
-  type LinkedBoardTask,
   type Message,
   type Project,
   type Thread,
@@ -16,7 +15,6 @@ import type { RemoteMachineEntry } from '../types';
 import { workspaceCommandsFromActivities } from './durangoWorkspaceCommand';
 import type { PendingTurn } from './pendingTurns';
 import { pendingUserActions } from './threadLists';
-import { linkedTaskAttachments } from './promptContext';
 import {
   detachThreadDurangoWorkspace,
   managedThreadDurangoWorkspace,
@@ -75,11 +73,10 @@ export const loadThreadMessages = async (threadId: string): Promise<Message[] | 
 export const pendingTurnPlaceholders = (
   thread: Thread,
   promptText: string,
-  attachments: FileAttachment[],
-  linkedTasks: LinkedBoardTask[]
+  attachments: FileAttachment[]
 ): PendingTurn | null => {
   const content = promptText || (attachments.length > 0 ? 'Attached file' : '');
-  if (!content && linkedTasks.length === 0) return null;
+  if (!content) return null;
   const sentAt = new Date().toISOString();
   return {
     userMessage: {
@@ -87,16 +84,7 @@ export const pendingTurnPlaceholders = (
       ts: sentAt,
       role: 'user',
       content,
-      attachments: [...linkedTaskAttachments(linkedTasks), ...attachments],
-      ...(linkedTasks.length > 0
-        ? {
-            linkedTasks: linkedTasks.map((task) => ({
-              id: task.id,
-              title: task.title,
-              description: task.description,
-            })),
-          }
-        : {}),
+      attachments: [...attachments],
     },
     runMessage: {
       id: crypto.randomUUID(),
@@ -137,7 +125,7 @@ export type ThreadTurnStartResult =
 
 // Which group of the composer's overflow menu is expanded, when the controls
 // row is too narrow to show them as separate chips. One at a time.
-export type ComposerMenuSection = 'agent' | 'access' | 'tasks' | 'skills' | null;
+export type ComposerMenuSection = 'agent' | 'access' | 'skills' | null;
 
 // Width the composer controls need before they start colliding, estimated from
 // the labels they will render rather than measured: the collapsed row can't
@@ -418,7 +406,6 @@ export const threadShellSignature = (thread: Thread): string => {
     JSON.stringify(thread.subagent ?? null),
     JSON.stringify(thread.inheritedSubagent ?? null),
     JSON.stringify(thread.goal ?? null),
-    JSON.stringify(thread.linkedTasks ?? null),
     // The machine it runs on (prompt box picker, sidebar label).
     JSON.stringify(thread.remote ?? null),
     // Pinned user actions (request_user_action) and their row tint.

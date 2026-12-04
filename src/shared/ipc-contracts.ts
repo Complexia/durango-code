@@ -242,14 +242,6 @@ export const IPC_CHANNELS = {
     precheckCloudDeploy: 'cloud:deployPrecheck',
     openExternalUrl: 'app:openExternalUrl',
   },
-  tasks: {
-    openWeb: 'tasks:openWeb',
-    list: 'tasks:list',
-    get: 'tasks:get',
-    link: 'tasks:link',
-    unlink: 'tasks:unlink',
-    threadStatus: 'tasks:threadStatus',
-  },
   orchestration: {
     subagentResult: 'orchestration:subagentResult',
     subagentStarted: 'orchestration:subagentStarted',

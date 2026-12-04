@@ -84,33 +84,6 @@ try {
 
   thread.messages = [
     {
-      role: 'user',
-      content: '',
-      linkedTasks: [
-        {
-          id: 'task-1',
-          title: 'Preserve linked task prompts',
-          description: 'Make linked-task-only turns readable from another thread.',
-        },
-        {
-          id: 'task-2',
-          title: 'Keep the second task visible',
-          description: 'Include every originating task title and description.',
-        },
-      ],
-    },
-  ];
-  await persistThread();
-  const linkedTaskPrompt = await readThreadForAgent({ thread_id: thread.id });
-  assert.match(linkedTaskPrompt, /Linked board tasks \(2\):/);
-  assert.match(linkedTaskPrompt, /Preserve linked task prompts/);
-  assert.match(linkedTaskPrompt, /Make linked-task-only turns readable from another thread\./);
-  assert.match(linkedTaskPrompt, /Keep the second task visible/);
-  assert.match(linkedTaskPrompt, /Include every originating task title and description\./);
-  assert.doesNotMatch(linkedTaskPrompt, /\(empty message\)/);
-
-  thread.messages = [
-    {
       role: 'agent',
       content: 'Large metadata page',
       changedFiles: Array.from({ length: 2000 }, (_, index) => ({
@@ -129,10 +102,6 @@ try {
     {
       role: 'agent',
       content: 'Bound every repeated metadata collection.',
-      linkedTasks: Array.from({ length: 12 }, (_, index) => ({
-        title: `Task ${index + 1}`,
-        description: `Description ${index + 1}`,
-      })),
       attachments: Array.from({ length: 25 }, (_, index) => ({
         name: `attachment-${index + 1}.png`,
         path: `/tmp/attachment-${index + 1}.png`,
@@ -145,7 +114,6 @@ try {
   ];
   await persistThread();
   const boundedCollections = await readThreadForAgent({ thread_id: thread.id });
-  assert.match(boundedCollections, /…2 more linked tasks omitted/);
   assert.match(boundedCollections, /…5 more attachments omitted/);
   assert.match(boundedCollections, /…10 more changed files omitted/);
 

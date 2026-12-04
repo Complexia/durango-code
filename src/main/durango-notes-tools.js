@@ -3,11 +3,11 @@ import { durangoErrorText, getDurangoToolsClient } from './durango-tools.js';
 
 // Durango Notes tools on Durango Code's built-in `orion` MCP server
 // (list_notes, read_note, create_note, update_note, append_daily_note,
-// move_note, archive_note, restore_note, link_note_task, import_notes).
+// move_note, archive_note, restore_note, import_notes).
 //
 // Unlike `project_notes` (the per-project bot brief/files panel), these operate
 // on the user's Durango Notes knowledge base at /notes (nested Markdown pages,
-// dated daily notes, tags, properties, backlinks, and linked Durango Tasks).
+// dated daily notes, tags, properties, and backlinks).
 //
 // Claude runs register them on the in-process SDK server (claude-driver.js);
 // every other provider gets them dynamically from the bridge's `__tools`
@@ -21,7 +21,6 @@ export const NOTES_WRITE_TOOL_NAMES = Object.freeze([
   'move_note',
   'archive_note',
   'restore_note',
-  'link_note_task',
   'import_notes',
 ]);
 export const NOTES_TOOL_NAMES = Object.freeze([...NOTES_READ_TOOL_NAMES, ...NOTES_WRITE_TOOL_NAMES]);
@@ -195,20 +194,6 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
     },
   },
   {
-    name: 'link_note_task',
-    description: 'Link a Durango Note and a Durango Task bidirectionally (or pass unlink: true to remove the link).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        noteId: { type: 'string', description: 'Note id or durango.sh/notes/<id> URL.' },
-        taskId: { type: 'string', description: 'Durango Task id.' },
-        unlink: { type: 'boolean', description: 'Pass true to remove the link instead of creating it.' },
-      },
-      required: ['noteId', 'taskId'],
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'import_notes',
     description:
       'Idempotently batch-import Markdown or Notion pages into Durango Notes (/notes). Matching externalId updates in place without duplicating and resolves parentExternalId nesting.',
@@ -257,7 +242,7 @@ export const notesMcpToolDefinitions = (accessMode) =>
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const NOTES_PROMPT_HINT = [
   '# Durango Notes (/notes)',
-  'You have direct access to the user\'s Durango Notes knowledge base (/notes and /notes/daily) through `mcp__orion__list_notes`, `mcp__orion__read_note`, `mcp__orion__create_note`, `mcp__orion__update_note`, `mcp__orion__append_daily_note`, `mcp__orion__move_note`, `mcp__orion__archive_note`, `mcp__orion__restore_note`, `mcp__orion__link_note_task`, and `mcp__orion__import_notes`. Always use these tools to read, create, update, organize, or log to `/notes` instead of opening `/notes` in a browser.',
+  'You have direct access to the user\'s Durango Notes knowledge base (/notes and /notes/daily) through `mcp__orion__list_notes`, `mcp__orion__read_note`, `mcp__orion__create_note`, `mcp__orion__update_note`, `mcp__orion__append_daily_note`, `mcp__orion__move_note`, `mcp__orion__archive_note`, `mcp__orion__restore_note`, and `mcp__orion__import_notes`. Always use these tools to read, create, update, organize, or log to `/notes` instead of opening `/notes` in a browser.',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
@@ -513,18 +498,6 @@ export const runNotesTool = async (name, rawArgs, { accessMode, threadId } = {})
         if (!id) return { ok: false, text: 'restore_note requires a noteId.' };
         const result = await client.restoreNote(id);
         return { ok: true, text: formatNoteAction('Restored note', result?.note) };
-      }
-
-      case 'link_note_task': {
-        const id = noteIdFromArgument(args.noteId);
-        const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
-        if (!id || !taskId) return { ok: false, text: 'link_note_task requires both noteId and taskId.' };
-        if (args.unlink === true) {
-          await client.unlinkNoteTask(id, taskId);
-          return { ok: true, text: `Unlinked note ${id} from task ${taskId}.` };
-        }
-        await client.linkNoteTask(id, taskId);
-        return { ok: true, text: `Linked note ${id} and task ${taskId} bidirectionally.` };
       }
 
       case 'import_notes': {

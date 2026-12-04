@@ -1951,7 +1951,6 @@ app.whenReady().then(async () => {
         }
         if (getDispatchConfigureSeq() === 0 && state?.durangoSettings) {
           await configureDurango({
-            useDurangoTasks: state.durangoSettings.useDurangoTasks,
             dispatch: state.durangoSettings.dispatch,
             deployWatcher: state.durangoSettings.deployWatcher,
             projects: state.projects,

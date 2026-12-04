@@ -175,7 +175,6 @@ export const defaultDurangoDispatchSettings: DurangoDispatchSettings = {
 
 export const defaultDurangoSettings: DurangoSettings = {
   includeProfileMemory: false,
-  useDurangoTasks: true,
   dispatch: defaultDurangoDispatchSettings,
   deployWatcher: defaultDurangoDeployWatcherSettings,
 };

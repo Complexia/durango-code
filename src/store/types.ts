@@ -216,13 +216,7 @@ export type DurangoSettings = {
    * memory is otherwise pull-based through the recall_memory tool.
    */
   includeProfileMemory: boolean;
-  /**
-   * Linked tasks come from Durango Tasks (durango.sh/tasks). Off switches the
-   * task picker back to the legacy Durango Code web board (rollback; the
-   * DURANGO_TASKS=0 env var does the same).
-   */
-  useDurangoTasks: boolean;
-  /** "Allow Durango Chat and Tasks to start agents on this Mac" (main: durango-dispatch.js). */
+  /** "Allow Durango Chat to start agents on this Mac" (main: durango-dispatch.js). */
   dispatch: DurangoDispatchSettings;
   /** "Deploy changes landed elsewhere" (main: durango-deploy-watcher.js). */
   deployWatcher: DurangoDeployWatcherSettings;
@@ -503,8 +497,6 @@ export type Message = {
     status: 'pending' | 'stopping' | 'stopped' | 'settled' | 'error';
     error?: string;
   };
-  /** Board-task chips shown on the user message whose turn sent those tasks to the agent. */
-  linkedTasks?: Array<Pick<LinkedBoardTask, 'id' | 'title' | 'description'>>;
   /** A user message steered into a running turn (⌘⏎): it doesn't start new work. */
   steer?: boolean;
   /** Provider record identity preserved on imported messages for stable re-sync alignment. */
@@ -623,30 +615,6 @@ export type NativeSubagentInfo = {
   prompt?: string;
   /** Final output summary, when the provider reports one. */
   summary?: string;
-};
-
-// A kanban card from the Orion web board linked to this thread — a thread can
-// carry any number of them. Title and description plus attachment paths are
-// snapshotted at link time (refreshed just before injection) and fed to the
-// agent on the first turn that carries them.
-export type LinkedBoardTaskAttachment = {
-  id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  path?: string;
-  downloadError?: string;
-};
-
-export type LinkedBoardTask = {
-  id: string;
-  title: string;
-  description: string;
-  attachments?: LinkedBoardTaskAttachment[];
-  /** True once the task context has been injected into an agent turn. */
-  injected?: boolean;
-  /** Last thread status pushed to the board (running | finished | done | error). */
-  lastStatus?: string;
 };
 
 export type BotThreadTurn = {
@@ -875,8 +843,6 @@ export type Thread = {
   spawnId?: string;
   /** Follow-ups submitted while a run was in flight; dispatched in order when the run ends. */
   queuedMessages?: QueuedMessage[];
-  /** Kanban cards on the Orion web board driving/driven by this thread, in link order. */
-  linkedTasks?: LinkedBoardTask[];
   /**
    * Things the agent asked the user to do outside the chat (request_user_action),
    * oldest first. While any is pending the thread reads as needing the user and

@@ -65,7 +65,7 @@ import ThemeSlot from './themes/ThemeSlot';
 // dropdowns, and the send/queue/steer/stop buttons. It owns everything that
 // changes per keystroke, so typing re-renders this component only. The draft
 // itself lives in the ComposerDraftController (App reads it at event time);
-// App-owned chrome (task chips, MCP chips, model/settings controls) comes in
+// App-owned chrome (MCP chips, model/settings controls) comes in
 // as ready-made nodes, which React skips when only the composer re-renders.
 
 // One row of the composer's @-mention dropdown. The root level offers the
@@ -173,9 +173,7 @@ export type ComposerProps = {
   isSending: boolean;
   steerSupported: boolean;
   steerReady: boolean;
-  pendingLinkedTaskCount: number;
   // App-owned rows and controls.
-  taskRow?: ReactNode;
   mcpRow?: ReactNode;
   // The controls row's own chips (model picker, settings, attach), before the
   // send buttons.
@@ -219,8 +217,6 @@ export const Composer = React.memo(function Composer({
   isSending,
   steerSupported,
   steerReady,
-  pendingLinkedTaskCount,
-  taskRow,
   mcpRow,
   children,
   controlsClassName,
@@ -265,7 +261,6 @@ export const Composer = React.memo(function Composer({
       if (key.startsWith(`${threadId}\n`) && !present.has(key)) prepared.delete(key);
     }
   }, [chatAttachments, remoteMachineId, threadId]);
-  const hasPendingLinkedTasks = pendingLinkedTaskCount > 0;
   const hasDraftContent = !!chatInput.trim() || chatAttachments.length > 0;
   // Offered only where the default placeholder would show, so it never hides
   // a run's state, a workspace notice, or a draft the user started.
@@ -275,7 +270,6 @@ export const Composer = React.memo(function Composer({
     chatAttachments.length === 0 &&
     !isSending &&
     !starting &&
-    !hasPendingLinkedTasks &&
     !isTerminalThread &&
     !isNativeSubagentThread &&
     !workspaceUnavailable &&
@@ -1237,7 +1231,6 @@ export const Composer = React.memo(function Composer({
           ))}
         </div>
       )}
-      {taskRow}
       {mcpRow}
       {!slashMenuOpen && completedSlash && (
         <div className="composer-btw-hint">
@@ -1562,11 +1555,7 @@ export const Composer = React.memo(function Composer({
                     ? 'Starting the agent…'
                     : chatAttachments.length > 0
                       ? `Ask something about the attached ${attachmentKindLabel(chatAttachments)}...`
-                      : hasPendingLinkedTasks
-                        ? `Add details (optional) — send starts on the linked ${
-                            pendingLinkedTaskCount > 1 ? 'tasks' : 'task'
-                          }...`
-                        : 'Describe what you want the agent to do...'
+                      : 'Describe what you want the agent to do...'
         }
         value={chatInput}
         onChange={(e) => {
@@ -1637,7 +1626,7 @@ export const Composer = React.memo(function Composer({
             type="button"
             className="send-button"
             onClick={() => onSend()}
-            disabled={starting || (!hasDraftContent && !hasPendingLinkedTasks) || !modelAvailable}
+            disabled={starting || !hasDraftContent || !modelAvailable}
             title={starting ? 'Starting the agent…' : 'Send'}
             aria-label={starting ? 'Starting agent' : 'Send message'}
           >

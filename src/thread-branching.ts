@@ -17,7 +17,6 @@ const cloneMessages = (messages: Message[]): Message[] =>
     })),
     changedFiles: message.changedFiles?.map((file) => ({ ...file })),
     stats: message.stats ? { ...message.stats } : undefined,
-    linkedTasks: message.linkedTasks?.map((task) => ({ ...task })),
   }));
 
 // Codex collaboration children and Grok ACP subagents are backed by their own

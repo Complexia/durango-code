@@ -11,7 +11,6 @@ import { createClaudeInputQueue, loadClaudeSdk, loadZod, resolveClaudeBinary } f
 import { spawnCodexServerProcess } from '../codex-server-process.js';
 import { registerBotToolsBridge, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { DurangoError, accountKeyOf } from '../durango-client.js';
-import { createBoardTasks, durangoTasksEnabled } from '../board-tasks.js';
 import { createDispatchWorker, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
 import { BOT_MCP_SERVER, createBotReplyWorker, createBotSessionStore, createClaudeLaneRunner, createClaudeOneShot, createWarmClaudeProcesses, normalizeBotSettings } from '../bot-replies.js';
 import { createBotAttachmentManager } from '../bot-attachments.js';
@@ -23,9 +22,7 @@ import { clipMiddle, compactFileLinks } from '../../report-clip.js';
 import { botThreadTitle } from '../bot-thread-title.js';
 import { createDeployWatcher, createSourceConfigFetcher, createSourceDeploysFetcher, normalizeDeployWatcherSettings, startBundledDeployRunner } from '../durango-deploy-watcher.js';
 import { readThreadById, readThreadsIndex } from '../thread-storage.js';
-import { sanitizeAttachmentName } from '../media.js';
 import { antigravityReasoningEffortForModel, antigravityWireModelId, clampReasoningEffort, codexReasoningEffortForModel, getAgentModels, listAgentModelsWithAvailability, onAgentModelsChanged } from '../models.js';
-import { getAttachmentDirectoryPath } from '../paths.js';
 import { killAgentChild } from '../run-registry.js';
 import { execFileAsync, shellPathSyncPromise, spawnSpecForArgv } from '../shell-env.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
@@ -61,43 +58,6 @@ export function registerDurangoIpc({
   verifyAccountSession,
   getBotsIpc,
 }) {
-  // --- Linked tasks: Durango Tasks (legacy: the Durango Code web board) ----------
-  // src/main/board-tasks.js. DURANGO_TASKS=0, or turning off "Use Durango Tasks"
-  // in Settings → Durango, falls back to the legacy board's /api/tasks*.
-
-  const requireAccountToken = async () => {
-    const session = await readAccountSession();
-    return session?.token ?? null;
-  };
-
-  let useDurangoTasksSetting = true;
-  const boardTasks = createBoardTasks({
-    useDurango: () => durangoTasksEnabled({ setting: useDurangoTasksSetting }),
-    durango: durangoClient,
-    readToken: requireAccountToken,
-    webOrigin: () => getDurangoWebUrl(),
-    attachmentDir: () => getAttachmentDirectoryPath(),
-    sanitizeName: sanitizeAttachmentName,
-    legacyErrorMessage: cloudErrorMessage,
-  });
-
-  ipcMain.handle('tasks:list', () => boardTasks.list());
-  ipcMain.handle('tasks:get', (_event, rawTaskId) => boardTasks.get(rawTaskId));
-  ipcMain.handle('tasks:link', (_event, input) => boardTasks.link(input));
-  ipcMain.handle('tasks:unlink', (_event, input) => boardTasks.unlink(input));
-  ipcMain.handle('tasks:threadStatus', (_event, input) => boardTasks.threadStatus(input));
-  // "Open in Durango": durango.sh/tasks (or the legacy web board).
-  ipcMain.handle('tasks:openWeb', async () => {
-    try {
-      const url = externalWebUrl(await boardTasks.webUrl());
-      if (!url) return { ok: false, error: 'Durango Tasks has no web address.' };
-      await shell.openExternal(url);
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error?.message ?? String(error) };
-    }
-  });
-
   // --- Durango Chat dispatch: agents started from chat (Phase 5) -------------------
   // src/main/durango-dispatch.js runs the claim loop; threads are created by
   // the renderer through the remote-control command bridge (same runTurn path
@@ -344,14 +304,13 @@ export function registerDurangoIpc({
           origin:
             (typeof dispatch.bot === 'string' && dispatch.bot.trim()) || (typeof dispatch.botId === 'string' && dispatch.botId.trim())
               ? 'bot'
-              : dispatch.origin === 'tasks' || dispatch.origin === 'api'
-                ? dispatch.origin
+              : dispatch.origin === 'api'
+                ? 'api'
                 : 'chat',
           ...(dispatch.botId ? { botId: dispatch.botId } : {}),
           ...(typeof dispatch.bot === 'string' && dispatch.bot.trim() ? { botName: dispatch.bot.trim().slice(0, 80) } : {}),
           sourceLabel: dispatchSourceLabel(dispatch),
           followUp: Boolean(threadId),
-          taskId: dispatch.taskId,
           sourceUrl: dispatchSourceUrl(dispatch),
           requestedAccessMode: dispatch.accessMode,
         },
@@ -1018,7 +977,6 @@ export function registerDurangoIpc({
   let dispatchConfigureSeq = 0;
   const configureDurango = async (input) => {
     const seq = ++dispatchConfigureSeq;
-    if (typeof input?.useDurangoTasks === 'boolean') useDurangoTasksSetting = input.useDurangoTasks;
     const settings = normalizeDispatchSettings(input?.dispatch);
     configuredProjects = Array.isArray(input?.projects) ? input.projects : [];
     botMachineInfoCache = null;

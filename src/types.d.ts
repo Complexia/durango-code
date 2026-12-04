@@ -1277,13 +1277,13 @@ export type RemoteCommandRequest = {
     /**
      * Set when Durango started this run (dispatch worker in main): the
      * renderer creates the thread exactly like a remote runTurn (or, for a
-     * follow-up, runs a turn in `threadId`), links the task, and adds a
-     * visible "started remotely" note.
+     * follow-up, runs a turn in `threadId`), and adds a visible "started
+     * remotely" note.
      */
     durangoDispatch?: {
       id: string;
-      /** Started from a chat, with Run in Durango Code on a task, or through the API (Durango MCP). */
-      origin?: 'chat' | 'tasks' | 'api' | 'bot';
+      /** Started from a chat, a bot, or through the API (Durango MCP). */
+      origin?: 'chat' | 'api' | 'bot';
       /** When `origin === 'bot'`, the starter bot's id (stable across renames). */
       botId?: string | null;
       /** When `origin === 'bot'`, the starter bot's display name. */
@@ -1294,7 +1294,6 @@ export type RemoteCommandRequest = {
       followUp?: boolean;
       /** The new thread's title (a bot's task title). */
       title?: string;
-      taskId: string | null;
       sourceUrl: string | null;
       requestedAccessMode: 'ask' | 'auto-edit' | null;
     };
@@ -1433,68 +1432,6 @@ type OrionCloudPullResult = {
 };
 }
 
-export type OrionBoardColumn = {
-  id: string;
-  name: string;
-  role: 'todo' | 'in_progress' | 'review' | 'done' | null;
-  position: number;
-};
-
-export type OrionBoardAttachment = {
-  id: string;
-  fileName: string;
-  /** Durango Tasks also sends the display name (same value as fileName). */
-  name?: string;
-  contentType: string;
-  size: number;
-  createdAt: string;
-  /** Local copy downloaded by Orion Desktop for agent access. */
-  localPath?: string;
-  downloadError?: string;
-};
-
-export type OrionBoardTask = {
-  id: string;
-  columnId: string;
-  title: string;
-  description: string;
-  position: number;
-  attachments: OrionBoardAttachment[];
-  linked: {
-    threadId: string;
-    threadTitle: string | null;
-    projectName: string | null;
-    status: string;
-    linkedAt: string | null;
-  } | null;
-  createdAt: string;
-  updatedAt: string;
-  /**
-   * Durango Tasks: the pre-migration Durango Code board id of an imported
-   * task. Threads linked before the switch still hold that id.
-   */
-  legacyId?: string | null;
-  /** Durango Tasks: the task on durango.sh. */
-  url?: string;
-};
-
-type OrionBoardResult = {
-  ok: boolean;
-  error?: string;
-  needsAuth?: boolean;
-  columns?: OrionBoardColumn[];
-  tasks?: OrionBoardTask[];
-};
-
-type OrionTaskActionResult = {
-  ok: boolean;
-  error?: string;
-  needsAuth?: boolean;
-  /** The task was unlinked or relinked on the web — drop the local link. */
-  stale?: boolean;
-  task?: OrionBoardTask;
-};
-
 type OrionAccountState = {
   authenticated: boolean;
   user: {
@@ -1526,7 +1463,7 @@ type DurangoChatSummary = {
 
 type DurangoErrorCode = 'not_signed_in' | 'not_connected' | 'network' | 'api';
 
-/** Settings → Durango → "Allow Durango Chat and Tasks to start agents on this Mac". */
+/** Settings → Durango → "Allow Durango Chat to start agents on this Mac". */
 type DurangoDispatchSettingsInput = {
   enabled: boolean;
   /** null = every project. */
@@ -2731,23 +2668,6 @@ type OrionCodexBrowserIntegrationStatus = {
         projectPath: string
       ) => Promise<{ ok: boolean; app?: OrionCloudApp | null; error?: string }>;
       precheckCloudDeploy: (projectPath: string) => Promise<OrionCloudDeployPrecheck>;
-      listBoardTasks: () => Promise<OrionBoardResult>;
-      getBoardTask: (taskId: string) => Promise<OrionTaskActionResult>;
-      linkBoardTask: (input: {
-        taskId: string;
-        threadId: string;
-        threadTitle?: string;
-        projectName?: string;
-      }) => Promise<OrionTaskActionResult>;
-      unlinkBoardTask: (input: { taskId: string; threadId: string }) => Promise<OrionTaskActionResult>;
-      updateBoardTaskThreadStatus: (input: {
-        taskId: string;
-        threadId: string;
-        status: 'running' | 'finished' | 'done' | 'error';
-        notes?: string;
-      }) => Promise<OrionTaskActionResult>;
-      /** Opens Durango Tasks (durango.sh/tasks) in the browser. */
-      openBoardTasksWeb: () => Promise<{ ok: boolean; error?: string }>;
       setDeviceSettings: (patch: Partial<DeviceSettings>) => Promise<DeviceSettings>;
       getDeviceStatus: () => Promise<DeviceStatus>;
       installAgentDevice: () => Promise<{ ok: boolean; error?: string; status: DeviceStatus }>;
@@ -3250,7 +3170,6 @@ type OrionCodexBrowserIntegrationStatus = {
         block: string;
       }>;
       durangoConfigure: (input: {
-        useDurangoTasks: boolean;
         dispatch: DurangoDispatchSettingsInput;
         deployWatcher: DurangoDeployWatcherSettingsInput;
         /** Durango bots on this computer (Settings → Durango; main: bot-replies.js). */

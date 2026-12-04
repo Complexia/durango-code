@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Copy, List, Pencil, Search, Sparkles, SquareKanban, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Copy, List, Pencil, Search, Sparkles, Terminal, X, Zap } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type LinkedBoardTask, type Message, type Thread, useOrionStore } from '../store';
+import { findThread, isNoProjectId, STEERED_RUN_CAPTION, threadRecordOf, type AgentActivity, type BtwExchange, type Message, type Thread, useOrionStore } from '../store';
 import type { AgentModel } from '../agentCatalog';
 import { agentProviders } from '../agentCatalog';
 import { HtmlVisual } from './HtmlVisual';
@@ -23,7 +23,6 @@ import {
   StreamingMarkdownContent,
   ThreadReferenceText,
 } from './markdown';
-import { linkedTaskStatusLabel } from './promptContext';
 import { usePendingTurn } from './pendingTurns';
 import {
   pendingRemoteSteerMessage,
@@ -672,11 +671,6 @@ export type ChatMessageProps = {
   workSince?: string;
   /** Whether work owned by this turn is still live, including background agents. */
   runRunning?: boolean;
-  /** The thread's currently linked tasks, for live status on the message's task chips. */
-  liveTasks?: LinkedBoardTask[];
-  taskBusy?: boolean;
-  onMarkTaskDone?: (taskId: string) => void;
-  onUnlinkTask?: (taskId: string) => void;
   btwExchanges?: BtwExchange[];
   renderBtwAside?: (exchange: BtwExchange) => React.ReactNode;
   onAuthenticateProvider?: (providerId: string) => void;
@@ -693,10 +687,6 @@ export const ChatMessage = React.memo(function ChatMessage({
   message,
   workSince,
   runRunning,
-  liveTasks,
-  taskBusy,
-  onMarkTaskDone,
-  onUnlinkTask,
   btwExchanges,
   renderBtwAside,
   onAuthenticateProvider,
@@ -708,7 +698,6 @@ export const ChatMessage = React.memo(function ChatMessage({
   onEdit,
 }: ChatMessageProps) {
   const attachments = message.attachments ?? [];
-  const messageTasks = message.linkedTasks ?? [];
   const backgroundIntervention = message.claudeBackgroundIntervention;
 
   if (message.kind === 'claude-background-intervention' && backgroundIntervention) {
@@ -775,44 +764,6 @@ export const ChatMessage = React.memo(function ChatMessage({
         <StreamingMarkdownContent content={message.content} refLinks />
       ) : (
         <>
-          {messageTasks.map((messageTask) => {
-            // Live status/actions only while the chip's task is still linked to
-            // the thread; after an unlink it renders as a static snapshot.
-            const liveMessageTask = liveTasks?.find((task) => task.id === messageTask.id);
-            return (
-              <div
-                key={messageTask.id}
-                className={`composer-task-chip message-task-chip status-${liveMessageTask?.lastStatus ?? 'linked'}`}
-                title={messageTask.description || messageTask.title}
-              >
-                <SquareKanban size={13} />
-                <span className="composer-task-title">{messageTask.title}</span>
-                <span className="composer-task-status">
-                  {liveMessageTask ? linkedTaskStatusLabel(liveMessageTask.lastStatus) : 'Linked'}
-                </span>
-                {liveMessageTask && liveMessageTask.lastStatus !== 'done' && !taskBusy && onMarkTaskDone && (
-                  <button
-                    type="button"
-                    className="composer-task-action done"
-                    onClick={() => onMarkTaskDone(messageTask.id)}
-                    title="Mark the task as done on the board"
-                  >
-                    <CircleCheck size={13} />
-                  </button>
-                )}
-                {liveMessageTask && onUnlinkTask && (
-                  <button
-                    type="button"
-                    className="composer-task-action"
-                    onClick={() => onUnlinkTask(messageTask.id)}
-                    title="Unlink task"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
           {message.content && (
             <div className="whitespace-pre-wrap break-words">
               <ThreadReferenceText text={message.content} />
@@ -870,11 +821,6 @@ export type AgentRunGroupProps = {
   /** Whether the run's driver reports reads at all (reportsSteerReads). */
   reportsReads?: boolean;
   renderBtwAside?: (exchange: BtwExchange) => React.ReactNode;
-  /** For steered messages' task chips: set only when one carries tasks. */
-  liveTasks?: LinkedBoardTask[];
-  taskBusy?: boolean;
-  onMarkTaskDone?: (taskId: string) => void;
-  onUnlinkTask?: (taskId: string) => void;
   onAuthenticateProvider?: (providerId: string) => void;
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
@@ -907,10 +853,6 @@ export const AgentRunGroup = React.memo(
     steersRead = 0,
     reportsReads = false,
     renderBtwAside,
-    liveTasks,
-    taskBusy,
-    onMarkTaskDone,
-    onUnlinkTask,
     onAuthenticateProvider,
     authenticatingProviderId,
     onContinueRetryableError,
@@ -971,13 +913,7 @@ export const AgentRunGroup = React.memo(
           const receipt = !reportsReads ? 'sent' : steerNumber <= steersRead ? 'seen' : 'pending';
           return (
             <React.Fragment key={part.id}>
-              <ChatMessage
-                message={part}
-                liveTasks={part.linkedTasks?.length ? liveTasks : undefined}
-                taskBusy={part.linkedTasks?.length ? taskBusy : undefined}
-                onMarkTaskDone={onMarkTaskDone}
-                onUnlinkTask={onUnlinkTask}
-              />
+              <ChatMessage message={part} />
               {running && <SteeredMessageReceipt state={receipt} />}
               {renderBtwAside && btwAsides[index]?.map(renderBtwAside)}
             </React.Fragment>
@@ -1110,8 +1046,6 @@ export type ChatTranscriptProps = {
   onMoveTasksCard: (threadId: string, position: { x: number; y: number }) => void;
   onToggleTasksCard: (threadId: string) => void;
   onDismissTasksCard: (threadId: string, messageId: string) => void;
-  onMarkTaskDone: (threadId: string, taskId: string) => void;
-  onUnlinkTask: (threadId: string, taskId: string) => void;
   onDismissBtwExchange: (threadId: string, exchangeId: string) => void;
   onAuthenticateProvider: (providerId: string) => void;
   onContinueRetryableError?: (threadId: string, messageId: string, mode: 'continue' | 'retry') => void;
@@ -1232,8 +1166,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   onMoveTasksCard,
   onToggleTasksCard,
   onDismissTasksCard,
-  onMarkTaskDone,
-  onUnlinkTask,
   onDismissBtwExchange,
   onAuthenticateProvider,
   onContinueRetryableError,
@@ -1921,10 +1853,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     setWindowStartId,
   ]);
 
-  const handleMarkTaskDone = useCallback(
-    (taskId: string) => onMarkTaskDone(threadId, taskId),
-    [onMarkTaskDone, threadId]
-  );
   const handleEditMessage = useCallback(
     (messageId: string) => onEditMessage?.(threadId, messageId),
     [onEditMessage, threadId]
@@ -1946,10 +1874,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
     thread?.status !== 'running' &&
     !thread?.remote &&
     !thread?.subagent;
-  const handleUnlinkTask = useCallback(
-    (taskId: string) => onUnlinkTask(threadId, taskId),
-    [onUnlinkTask, threadId]
-  );
   const handleDiscardClaudeBackgroundTasks = useCallback(
     (messageId: string, runId: string) =>
       onDiscardClaudeBackgroundTasks(threadId, messageId, runId),
@@ -2229,7 +2153,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
               if (item.kind === 'run') {
                 const { parts } = item;
                 const firstRun = parts.find((part) => part.kind === 'agent-run');
-                const hasTasks = parts.some((part) => (part.linkedTasks?.length ?? 0) > 0);
                 const live =
                   thread.status === 'running' && !!latestAgentRun && parts.includes(latestAgentRun);
                 return (
@@ -2242,10 +2165,6 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                     workSince={firstRun ? workSinceIso(messages, firstRun) : undefined}
                     liveRunId={live ? latestAgentRun.id : undefined}
                     renderBtwAside={renderBtwAside}
-                    liveTasks={hasTasks ? thread.linkedTasks : undefined}
-                    taskBusy={hasTasks ? isSending : undefined}
-                    onMarkTaskDone={handleMarkTaskDone}
-                    onUnlinkTask={handleUnlinkTask}
                     onAuthenticateProvider={onAuthenticateProvider}
                     authenticatingProviderId={
                       parts.some((part) => part.authProviderId) ? authenticatingProviderId : undefined
@@ -2270,16 +2189,11 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                 );
               }
               const { message } = item;
-              const hasTasks = (message.linkedTasks?.length ?? 0) > 0;
               return (
                 <React.Fragment key={message.id}>
                   <ChatMessage
                     message={message}
                     onEdit={canEditMessages ? handleEditMessage : undefined}
-                    liveTasks={hasTasks ? thread.linkedTasks : undefined}
-                    taskBusy={hasTasks ? isSending : undefined}
-                    onMarkTaskDone={handleMarkTaskDone}
-                    onUnlinkTask={handleUnlinkTask}
                     onDiscardClaudeBackgroundTasks={handleDiscardClaudeBackgroundTasks}
                   />
                   {btwAsidesByAnchor.get(message.id)?.map(renderBtwAside)}

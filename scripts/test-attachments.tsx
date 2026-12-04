@@ -22,7 +22,6 @@ import {
   isVideoFilePath,
 } from '../src/app/codeFiles';
 import { stepLightboxIndex, useImageLightbox } from '../src/app/imageLightbox';
-import { linkedTaskAttachments } from '../src/app/promptContext';
 import {
   ensureMediaExtension,
   getMimeTypeForMediaPath,
@@ -68,25 +67,6 @@ assert.equal(
   'image/png',
   'Copied extensionless media must retain a path-derived content type'
 );
-
-const boardAttachments = linkedTaskAttachments([
-  {
-    id: 'task-1',
-    title: 'Read the spec',
-    description: '',
-    injected: false,
-    attachments: [
-      {
-        id: 'attachment-1',
-        name: 'spec.pdf',
-        path: '/tmp/spec.pdf',
-        mimeType: 'application/pdf',
-        size: 42,
-      },
-    ],
-  },
-]);
-assert.equal(boardAttachments[0]?.name, 'spec.pdf', 'Board PDFs must stay attached to the turn');
 
 // Code tab preview predicates and URL encoding.
 assert.equal(isPdfFilePath('/tmp/Report.PDF'), true);

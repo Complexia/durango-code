@@ -418,7 +418,7 @@ export function useAppLifecycleAndAuth({
     void window.orion?.workspaceSyncConfigure?.(useOrionStore.getState().workspaceSyncSettings);
   }, [storeHydrated, workspaceSyncSettings]);
 
-  // Durango Tasks backend and Durango Chat dispatch live in main; push the
+  // Durango Chat dispatch lives in main; push the
   // settings and the project list (for machine registration) on hydration
   // and on every change. The signature keeps unrelated project edits (icons,
   // ordering) from re-registering the machine.
@@ -433,7 +433,6 @@ export function useAppLifecycleAndAuth({
     const settings = { ...defaultDurangoSettings, ...state.durangoSettings };
     void window.orion
       .durangoConfigure({
-        useDurangoTasks: settings.useDurangoTasks !== false,
         dispatch: { ...defaultDurangoDispatchSettings, ...settings.dispatch },
         deployWatcher: { ...defaultDurangoDeployWatcherSettings, ...settings.deployWatcher },
         bots: { ...defaultDurangoBotsSettings, ...settings.bots },

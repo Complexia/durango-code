@@ -1341,14 +1341,6 @@ try {
       (await runNotesTool('move_note', { noteId: createdId, parentId: 'mock-note-roadmap' }, { accessMode: 'full-access' })).ok,
       true
     );
-    assert.equal(
-      (await runNotesTool('link_note_task', { noteId: createdId, taskId: 'mock_task_1' }, { accessMode: 'full-access' })).ok,
-      true
-    );
-    assert.equal(
-      (await runNotesTool('link_note_task', { noteId: createdId, taskId: 'mock_task_1', unlink: true }, { accessMode: 'full-access' })).ok,
-      true
-    );
     assert.equal((await runNotesTool('archive_note', { noteId: createdId }, { accessMode: 'full-access' })).ok, true);
     assert.equal((await runNotesTool('restore_note', { noteId: createdId }, { accessMode: 'full-access' })).ok, true);
     assert.equal((await runNotesTool('archive_note', { noteId: createdId, permanent: true }, { accessMode: 'full-access' })).ok, true);
@@ -1356,7 +1348,7 @@ try {
       (await runNotesTool('import_notes', { items: [{ externalId: 'ext-1', title: 'Imported', markdown: '# Hi' }] }, { accessMode: 'full-access' })).ok,
       true
     );
-    assert.equal(NOTES_TOOL_NAMES.length, 10);
+    assert.equal(NOTES_TOOL_NAMES.length, 9);
     const notesTool = shimTools.find((candidate) => candidate.name === 'project_notes');
     assert.equal(notesTool.description, PROJECT_NOTES_TOOL_DESCRIPTION, 'project_notes description matches project-notes-tool.js');
     const shimNotes = await call('tools/call', { name: 'project_notes', arguments: {} });

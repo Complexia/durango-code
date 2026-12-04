@@ -750,7 +750,7 @@ const TOOL_AREAS = [
   [/^app_(snapshot|click|type|press|scroll)$/, 'app window'],
   [/^computer_/, 'desktop control'],
   [/^(project_notes|read_project_file)$/, 'project notes'],
-  [/^(list_notes|read_note|create_note|update_note|append_daily_note|move_note|archive_note|restore_note|link_note_task|import_notes)$/, 'Durango Notes'],
+  [/^(list_notes|read_note|create_note|update_note|append_daily_note|move_note|archive_note|restore_note|import_notes)$/, 'Durango Notes'],
   [/^load_tools$/, 'connected apps'],
 ];
 const serverInstructions = (all) => {

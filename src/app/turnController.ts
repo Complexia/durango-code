@@ -12,7 +12,6 @@ import {
   isNoProjectId,
   STEERED_RUN_CAPTION,
   type FileAttachment,
-  type LinkedBoardTask,
   type Message,
   type Thread,
   type ThreadTranscript,
@@ -44,7 +43,6 @@ export type RunOutputMessageEntry = { threadId: string; messageId: string; model
 
 export type PreparedSteeredMessage = {
   userContent: string;
-  tasksToInject: LinkedBoardTask[];
   turnAttachments: FileAttachment[];
 };
 
@@ -59,12 +57,6 @@ export interface RecordSteeredMessageDeps {
   updateThreadTranscript: (
     threadId: string,
     updater: (transcript: ThreadTranscript) => ThreadTranscript
-  ) => void;
-  pushLinkedTaskStatus: (
-    threadId: string,
-    status: 'running' | 'finished' | 'done' | 'error',
-    notes?: string,
-    taskIds?: string[]
   ) => void;
   addMessageToThread: (threadId: string, message: Omit<Message, 'id' | 'ts'>) => string;
   steeredRunCaption?: string;
@@ -130,31 +122,11 @@ export function createRecordSteeredMessage(deps: RecordSteeredMessageDeps) {
           : {}),
       });
     }
-    if (prepared.tasksToInject.length > 0) {
-      const injectedIds = new Set(prepared.tasksToInject.map((task) => task.id));
-      const currentLinkedTasks =
-        deps.getThreads().find((thread) => thread.id === threadId)?.linkedTasks ?? [];
-      deps.updateThread(threadId, {
-        linkedTasks: currentLinkedTasks.map((task) =>
-          injectedIds.has(task.id) ? { ...task, injected: true } : task
-        ),
-      });
-      deps.pushLinkedTaskStatus(threadId, 'running');
-    }
     deps.addMessageToThread(threadId, {
       role: 'user',
       content: prepared.userContent,
       attachments: prepared.turnAttachments,
       steer: true,
-      ...(prepared.tasksToInject.length > 0
-        ? {
-            linkedTasks: prepared.tasksToInject.map((task) => ({
-              id: task.id,
-              title: task.title,
-              description: task.description,
-            })),
-          }
-        : {}),
     });
     if (splitMessage && moveSplitMessage) {
       // Same run, same bubble — it just hasn't streamed anything yet, so
@@ -228,7 +200,6 @@ export function createAnswerAsyncQuestion(deps: AnswerAsyncQuestionDeps) {
       if (accepted === 'delivered') {
         deps.recordSteeredMessage(request.threadId, request.runId, {
           userContent: text,
-          tasksToInject: [],
           turnAttachments: [],
         });
       } else {

@@ -25,7 +25,6 @@ const MAX_OUTPUT_CHARS = 48_000;
 const MAX_ACTIVITIES_SHOWN = 12;
 const MAX_ACTIVITY_INPUT_CHARS = 2000;
 const MAX_ACTIVITY_OUTPUT_CHARS = 4000;
-const MAX_LINKED_TASKS_SHOWN = 10;
 const MAX_ATTACHMENTS_SHOWN = 20;
 const MAX_CHANGED_FILES_SHOWN = 50;
 
@@ -141,18 +140,6 @@ const formatMessage = (
   }
   const detailLines = [];
   if (startChar === 0 && detailsBudget > 0) {
-    const linkedTasks = Array.isArray(message.linkedTasks) ? message.linkedTasks : [];
-    if (linkedTasks.length > 0) {
-      detailLines.push(`Linked board ${linkedTasks.length === 1 ? 'task' : `tasks (${linkedTasks.length})`}:`);
-      for (const task of linkedTasks.slice(0, MAX_LINKED_TASKS_SHOWN)) {
-        detailLines.push(`- ${truncate(task?.title || '(untitled task)', 500)}`);
-        const description = truncateBlock(task?.description, 4000, 'task description');
-        if (description) detailLines.push(indentBlock(description));
-      }
-      if (linkedTasks.length > MAX_LINKED_TASKS_SHOWN) {
-        detailLines.push(`- …${linkedTasks.length - MAX_LINKED_TASKS_SHOWN} more linked tasks omitted`);
-      }
-    }
     const activities = Array.isArray(message.activities) ? message.activities : [];
     if (activities.length > 0) {
       detailLines.push(`Tool activity (${activities.length} steps):`);

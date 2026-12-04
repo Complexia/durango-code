@@ -14,7 +14,6 @@ import {
 import { migrateWorkspaceSyncSettings } from '../app/workspaceSyncConsent';
 import { resolveOnboardingCompletedOnMerge } from '../app/onboarding';
 import type {
-  LinkedBoardTask,
   Message,
   OrionState,
   ProviderId,
@@ -415,30 +414,6 @@ const interruptedAtStartup = new Set<string>();
 const transcriptsWrittenThisSession = new Set<string>();
 let sessionStartedAt = new Date().toISOString();
 
-// Threads and their user messages used to hold at most one board task in a
-// `linkedTask` field; both now hold a `linkedTasks` list. Rewrite the legacy
-// shape so old transcripts keep their chips and their board link.
-type LegacyLinkedTaskMessage = Message & {
-  linkedTask?: Pick<LinkedBoardTask, 'id' | 'title' | 'description'>;
-};
-
-const migrateLegacyLinkedTaskShell = (thread: Thread): Thread => {
-  const legacy = thread as Thread & { linkedTask?: LinkedBoardTask };
-  if (!legacy.linkedTask || legacy.linkedTasks) return thread;
-  const { linkedTask, ...rest } = legacy;
-  return { ...rest, linkedTasks: [linkedTask] };
-};
-
-const migrateLegacyLinkedTaskMessages = (messages: Message[]): Message[] => {
-  const legacy = messages as LegacyLinkedTaskMessage[];
-  if (!legacy.some((message) => message.linkedTask && !message.linkedTasks)) return messages;
-  return legacy.map((message) => {
-    if (!message.linkedTask || message.linkedTasks) return message;
-    const { linkedTask, ...rest } = message;
-    return { ...rest, linkedTasks: [linkedTask] };
-  });
-};
-
 // Agent runs can't survive an app restart — the CLI processes die with the
 // app — so any thread rehydrated as 'running' is a leftover from the
 // previous session. Left alone it pins the run status bar forever, because
@@ -446,8 +421,7 @@ const migrateLegacyLinkedTaskMessages = (messages: Message[]): Message[] => {
 // session. Its transcript is corrected when it loads
 // (restoreTranscriptFromPreviousRun).
 const restoreShellFromPreviousRun = (input: Thread): Thread => {
-  // Threads used to carry a single board task; they now carry a list.
-  let thread = migrateLegacyLinkedTaskShell(input);
+  let thread = input;
   // Epics were removed; drop the grouping older builds persisted.
   if ('epicId' in thread) {
     const { epicId: _epicId, ...rest } = thread as Thread & { epicId?: unknown };
@@ -495,8 +469,6 @@ const restoreTranscriptFromPreviousRun = (
   restartedAt: string
 ): ThreadTranscript => {
   let result = transcript;
-  const migrated = migrateLegacyLinkedTaskMessages(transcript.messages);
-  if (migrated !== transcript.messages) result = { ...result, messages: migrated };
   const stale = wasRunning || result.messages.some((message) => message.status === 'running');
   if (stale) {
     const lastAgentRun = wasRunning

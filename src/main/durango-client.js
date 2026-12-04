@@ -4,7 +4,7 @@ import { DEFAULT_PACKAGED_WEB_URL, isSameWebOrigin } from './web-origin.js';
 // Durango (durango.sh) access for the desktop: a scoped `dgo_` API key minted
 // with the desktop session (/api/desktop-auth/durango-key, contracts.md §8)
 // and a small client for the Durango public API (/api/v1, contracts.md §7):
-// chats/memory, Durango Tasks, and the dispatch endpoints the Durango Chat
+// chats/memory and the dispatch endpoints the Durango Chat
 // dispatch worker polls. Both live on the desktop's web origin (web-origin.js).
 //
 // The key is a device credential like the repository token: only the main
@@ -340,7 +340,6 @@ const normalizeFact = (fact) => ({
 // the round trip on top.
 export const DISPATCH_CLAIM_WAIT_MS = 25_000;
 const DISPATCH_CLAIM_TIMEOUT_MS = DISPATCH_CLAIM_WAIT_MS + 15_000;
-const ATTACHMENT_TIMEOUT_MS = 60_000;
 
 // An account connector (durango.sh Settings → Connectors) as an MCP server.
 // Only Durango's connector proxy path is accepted, rebuilt on the origin this
@@ -397,10 +396,8 @@ const normalizeDispatch = (dispatch) => {
   const source = dispatch.sourceChat && typeof dispatch.sourceChat === 'object' ? dispatch.sourceChat : null;
   return {
     id: dispatch.id,
-    origin: dispatch.origin === 'tasks' || dispatch.origin === 'api' ? dispatch.origin : 'chat',
+    origin: dispatch.origin === 'api' ? 'api' : 'chat',
     prompt: str(dispatch.prompt),
-    taskId: optional(dispatch.taskId),
-    taskUrl: optional(dispatch.taskUrl),
     project: { id: optional(project.id), name: optional(project.name), repoId: optional(project.repoId) },
     modelId: optional(dispatch.modelId),
     /** Provider-agnostic effort ("low" … "max"); the renderer checks it against the turn's model. */
@@ -643,84 +640,14 @@ export const createDurangoClient = ({
       ? keylessRequest(method, apiPath, { ...options, headers: { 'x-durango-theme-owner': anonymousKey } })
       : request(method, apiPath, options);
 
-  const taskPath = (taskId) => {
-    const id = str(taskId).trim();
-    if (!id) throw new DurangoError('api', 'A task id is required.');
-    return `/tasks/${encodeURIComponent(id)}`;
-  };
-
   const baseUrl = async () => {
     const credential = await credentials.peek().catch(() => null);
     return credential?.baseUrl ?? resolveDurangoBaseUrl(webOrigin());
   };
 
   return {
-    /** Durango origin for links (`/tasks`, chats); never mints a key. */
+    /** Durango origin for links (chats, notes); never mints a key. */
     baseUrl,
-    // --- Durango Tasks (contracts §7) -----------------------------------------
-    async listTasks({ status, projectName, q } = {}) {
-      const data = await request('GET', '/tasks', { query: { status, projectName, q } });
-      return {
-        columns: Array.isArray(data.columns) ? data.columns : [],
-        tasks: Array.isArray(data.tasks) ? data.tasks : [],
-      };
-    },
-    /** `taskId` may be a Durango task id or a pre-migration Durango Code board id. */
-    async getTask(taskId) {
-      const data = await request('GET', taskPath(taskId));
-      return { task: data.task ?? null };
-    },
-    /** `{ action: "link" | "unlink" | "thread-status", ... }` → `{ task }`; a stale link is a 409. */
-    async taskAction(taskId, body) {
-      const data = await request('POST', taskPath(taskId), { body });
-      return { task: data.task ?? null };
-    },
-    /**
-     * Bytes of one task attachment: the short-lived `url` Durango returned
-     * with the task (no credentials sent), else the API download route with
-     * this device's key (307 to a fresh URL).
-     */
-    async downloadTaskAttachment(taskId, attachment) {
-      const direct = typeof attachment?.url === 'string' ? attachment.url : null;
-      let target = null;
-      if (direct) {
-        try {
-          const url = new URL(direct);
-          if (url.protocol === 'https:' || (!isPackaged() && url.protocol === 'http:')) target = url;
-        } catch {}
-      }
-      let response;
-      if (target) {
-        try {
-          response = await fetchImpl(target, { signal: AbortSignal.timeout(ATTACHMENT_TIMEOUT_MS) });
-        } catch (error) {
-          throw networkError('Durango', error);
-        }
-        if (response.ok) return Buffer.from(await response.arrayBuffer());
-        // An expired presigned URL: fall back to the API route below.
-      }
-      const session = await readSession();
-      if (!session?.token) throw notSignedIn();
-      const credential = await credentials.get();
-      const url = new URL(
-        `/api/v1${taskPath(taskId)}/attachments/${encodeURIComponent(str(attachment?.id))}`,
-        credential.baseUrl
-      );
-      try {
-        // fetch drops the Authorization header on the cross-origin redirect
-        // to storage, so the key never reaches the object store.
-        response = await fetchImpl(url, {
-          headers: { authorization: `Bearer ${credential.key}` },
-          signal: AbortSignal.timeout(ATTACHMENT_TIMEOUT_MS),
-        });
-      } catch (error) {
-        throw networkError('Durango', error);
-      }
-      if (!response.ok) {
-        throw new DurangoError('api', `Attachment download failed (${response.status}).`, { status: response.status });
-      }
-      return Buffer.from(await response.arrayBuffer());
-    },
     // --- Dispatch: agents started from Durango Chat (contracts §7) -----------
     async registerMachine({ machineId, name, platform, projects, capabilities, models, modelsTruncated }) {
       await request('POST', '/code/machines', {
@@ -1412,20 +1339,6 @@ export const createDurangoClient = ({
       if (!id) throw new DurangoError('api', 'A note id is required.');
       return request('POST', `/notes/${encodeURIComponent(id)}/restore`, { signal });
     },
-    /** Durango Notes: link a note and a task bidirectionally. */
-    async linkNoteTask(noteId, taskId, { signal } = {}) {
-      const id = str(noteId).trim();
-      const tid = str(taskId).trim();
-      if (!id || !tid) throw new DurangoError('api', 'Both noteId and taskId are required.');
-      return request('POST', `/notes/${encodeURIComponent(id)}/tasks`, { body: { taskId: tid }, signal });
-    },
-    /** Durango Notes: unlink a note and a task. */
-    async unlinkNoteTask(noteId, taskId, { signal } = {}) {
-      const id = str(noteId).trim();
-      const tid = str(taskId).trim();
-      if (!id || !tid) throw new DurangoError('api', 'Both noteId and taskId are required.');
-      return request('DELETE', `/notes/${encodeURIComponent(id)}/tasks`, { query: { taskId: tid }, signal });
-    },
     /** Durango Notes: idempotent batch import. */
     async importNotes(payload, { signal } = {}) {
       return request('POST', '/notes/import', { body: payload ?? {}, signal });
@@ -1472,39 +1385,6 @@ const MOCK_MESSAGES = {
     { id: 'm2', role: 'assistant', content: 'Phase 1: ledger table. Phase 2: metering. Phase 3: migrate plans.', createdAt: '2026-10-12T16:20:00.000Z' },
   ],
 };
-
-const MOCK_TASK_COLUMNS = [
-  { id: 'col_todo', name: 'To do', title: 'To do', role: 'todo', position: 0 },
-  { id: 'col_progress', name: 'In progress', title: 'In progress', role: 'in_progress', position: 1 },
-  { id: 'col_review', name: 'In review', title: 'In review', role: 'review', position: 2 },
-  { id: 'col_done', name: 'Done', title: 'Done', role: 'done', position: 3 },
-];
-
-const mockTask = (id, columnId, title, description, extra = {}) => ({
-  id,
-  columnId,
-  title,
-  description,
-  position: 0,
-  attachments: [],
-  agentNotes: null,
-  linked: null,
-  createdAt: '2026-10-10T09:00:00.000Z',
-  updatedAt: '2026-10-12T09:00:00.000Z',
-  status: MOCK_TASK_COLUMNS.find((column) => column.id === columnId)?.role ?? null,
-  labels: [],
-  priority: null,
-  projectName: null,
-  repoId: null,
-  prUrl: null,
-  isDraft: false,
-  source: { kind: 'chat' },
-  legacyId: null,
-  url: `${DEFAULT_DURANGO_URL}/tasks?task=${id}`,
-  ...extra,
-});
-
-const MOCK_THREAD_COLUMN = { running: 'col_progress', finished: 'col_review', done: 'col_done' };
 
 // DURANGO_MOCK_BOT_LANES=<file.json> (with DURANGO_MOCK=1): bot replies to
 // offer, one after the other, for checking machine replies end to end on real
@@ -1559,15 +1439,6 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
       appendFileSync(mockBots.log, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
     } catch {}
   };
-  const tasks = [
-    mockTask('mock_task_1', 'col_todo', 'Fix the futuremail signup bug', 'Signup fails when the email has a plus sign.', {
-      projectName: 'futuremail',
-      legacyId: 'orion_task_legacy_1',
-    }),
-    mockTask('mock_task_2', 'col_todo', 'Write the billing migration', 'Move metered usage to credits.'),
-    mockTask('mock_task_3', 'col_progress', 'Onboarding copy pass', 'Short, friendly, no exclamation marks.'),
-  ];
-  const findTask = (taskId) => tasks.find((task) => task.id === taskId || task.legacyId === taskId) ?? null;
   const machines = new Map();
   // One fake dispatch per process (DURANGO_MOCK=1): offered to the first
   // registered machine a few seconds after it starts polling.
@@ -1586,44 +1457,6 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
     reports,
     async baseUrl() {
       return DEFAULT_DURANGO_URL;
-    },
-    async listTasks() {
-      return { columns: MOCK_TASK_COLUMNS, tasks: tasks.map((task) => ({ ...task })) };
-    },
-    async getTask(taskId) {
-      const task = findTask(taskId);
-      if (!task) throw new DurangoError('api', 'Task not found.', { status: 404, apiCode: 'task_not_found' });
-      return { task: { ...task } };
-    },
-    async taskAction(taskId, body) {
-      const task = findTask(taskId);
-      if (!task) throw new DurangoError('api', 'Task not found.', { status: 404, apiCode: 'task_not_found' });
-      const stale = () => new DurangoError('api', 'Thread is not linked to this task.', { status: 409, apiCode: 'stale_link' });
-      if (body?.action === 'link') {
-        task.linked = {
-          threadId: str(body.threadId),
-          threadTitle: body.threadTitle ?? null,
-          projectName: body.projectName ?? null,
-          status: 'idle',
-          linkedAt: new Date().toISOString(),
-        };
-        task.agentNotes = null;
-      } else if (body?.action === 'unlink') {
-        if (body.threadId && task.linked && task.linked.threadId !== body.threadId) throw stale();
-        task.linked = null;
-      } else if (body?.action === 'thread-status') {
-        if (!task.linked || task.linked.threadId !== body.threadId) throw stale();
-        task.linked.status = str(body.status);
-        if (MOCK_THREAD_COLUMN[body.status]) task.columnId = MOCK_THREAD_COLUMN[body.status];
-        if (body.status === 'finished' && typeof body.agentNotes === 'string') task.agentNotes = body.agentNotes;
-      } else {
-        throw new DurangoError('api', 'Unknown action.', { status: 400, apiCode: 'invalid_request' });
-      }
-      task.updatedAt = new Date().toISOString();
-      return { task: { ...task } };
-    },
-    async downloadTaskAttachment() {
-      return Buffer.from('mock attachment');
     },
     async registerMachine(machine) {
       machines.set(machine.machineId, machine);
@@ -1648,7 +1481,6 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
             dispatch: normalizeDispatch({
               id: 'mock_dispatch_1',
               prompt: 'Look around this project and summarize what it does in three bullet points. Do not change any files.',
-              taskId: 'mock_task_1',
               project: { id: project.id, name: project.name, repoId: project.repoId ?? null },
               modelId: null,
               accessMode: 'ask',

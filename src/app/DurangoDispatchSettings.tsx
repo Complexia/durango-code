@@ -10,9 +10,8 @@ import type { DurangoDispatchState } from '../types';
 import { SelectMenu } from './SelectMenu';
 import { accessModeOptions } from './promptContext';
 
-// Settings → Durango: "Allow Durango Chat and Tasks to start agents on this Mac"
-// (merge plan Phase 5; main: src/main/durango-dispatch.js) and the Durango
-// Tasks rollback switch.
+// Settings → Durango: "Allow Durango Chat to start agents on this Mac"
+// (merge plan Phase 5; main: src/main/durango-dispatch.js).
 
 const statusText = (state: DurangoDispatchState | null, authenticated: boolean) => {
   if (!authenticated) return 'Sign in to your Durango account to use this.';
@@ -25,7 +24,7 @@ const statusText = (state: DurangoDispatchState | null, authenticated: boolean) 
       : '';
   switch (state.status) {
     case 'listening':
-      return `Waiting for agents from Durango Chat and Tasks${running}`;
+      return `Waiting for agents from Durango Chat${running}`;
     case 'busy':
       return `At the limit of agents from Durango${running}`;
     case 'offline':
@@ -89,10 +88,10 @@ export const DurangoDispatchSettings: React.FC<{
     <>
       <div className="setting-row">
         <div className="setting-label">
-          <div className="setting-label-title">Allow Durango Chat and Tasks to start agents on this Mac</div>
+          <div className="setting-label-title">Allow Durango Chat to start agents on this Mac</div>
           <div className="setting-label-desc">
-            Off by default. When on, you can ask Durango Chat to fix or build something, press Run in
-            Durango Code on a task in Durango Tasks, or use an app connected to your Durango account
+            Off by default. When on, you can ask Durango Chat to fix or build something, run a spec
+            from Durango Notes, or use an app connected to your Durango account
             through the Durango MCP server; this Mac picks it up, starts a new thread in the matching
             project (or continues the thread a follow-up names), and reports the result back. You get
             a notification for every agent started this way.
@@ -100,7 +99,7 @@ export const DurangoDispatchSettings: React.FC<{
             {!authenticated && ' Requires signing in to your Durango account.'}
           </div>
         </div>
-        <label className="provider-toggle" title="Let Durango Chat and Tasks start agents on this Mac">
+        <label className="provider-toggle" title="Let Durango Chat start agents on this Mac">
           <input
             type="checkbox"
             checked={dispatch.enabled}
@@ -117,7 +116,7 @@ export const DurangoDispatchSettings: React.FC<{
             <div className="setting-label">
               <div className="setting-label-title">Access for agents started from Durango</div>
               <div className="setting-label-desc">
-                What an agent started from Durango Chat or Tasks may do. Tasks runs get this level; Durango can
+                What an agent started from Durango Chat or Notes may do. Durango can
                 ask for less, never more. Claude asks before every Bash command in Workspace write.
                 Prompts from chat can quote chat history or memory, so Read only is safest: the
                 agent investigates and proposes changes without editing files.
@@ -214,24 +213,6 @@ export const DurangoDispatchSettings: React.FC<{
           </div>
         </>
       )}
-
-      <div className="setting-row">
-        <div className="setting-label">
-          <div className="setting-label-title">Use Durango Tasks for linked tasks</div>
-          <div className="setting-label-desc">
-            On by default: the composer's task picker links tasks from Durango Tasks
-            (durango.sh/tasks). Turn off only to go back to the old Durango Code web board.
-          </div>
-        </div>
-        <label className="provider-toggle" title="Link tasks from Durango Tasks">
-          <input
-            type="checkbox"
-            checked={durangoSettings.useDurangoTasks !== false}
-            onChange={(e) => setDurangoSettings({ useDurangoTasks: e.target.checked })}
-          />
-          <span />
-        </label>
-      </div>
     </>
   );
 };

@@ -275,14 +275,6 @@ const orionApi: OrionBridgeApi = {
   precheckCloudDeploy: (projectPath) => ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.precheckCloudDeploy, projectPath),
   openExternalUrl: (url) => ipcRenderer.invoke(IPC_CHANNELS.accountAndCloud.openExternalUrl, url),
 
-  // Linked tasks: Durango Tasks (legacy: the Durango Code web board)
-  openBoardTasksWeb: () => ipcRenderer.invoke(IPC_CHANNELS.tasks.openWeb),
-  listBoardTasks: () => ipcRenderer.invoke(IPC_CHANNELS.tasks.list),
-  getBoardTask: (taskId) => ipcRenderer.invoke(IPC_CHANNELS.tasks.get, taskId),
-  linkBoardTask: (input) => ipcRenderer.invoke(IPC_CHANNELS.tasks.link, input),
-  unlinkBoardTask: (input) => ipcRenderer.invoke(IPC_CHANNELS.tasks.unlink, input),
-  updateBoardTaskThreadStatus: (input) => ipcRenderer.invoke(IPC_CHANNELS.tasks.threadStatus, input),
-
   // Orchestration (Orion pseudo-model subagent spawns)
   reportSubagentResult: (payload) => ipcRenderer.invoke(IPC_CHANNELS.orchestration.subagentResult, payload),
   reportSubagentStarted: (payload) => ipcRenderer.invoke(IPC_CHANNELS.orchestration.subagentStarted, payload),

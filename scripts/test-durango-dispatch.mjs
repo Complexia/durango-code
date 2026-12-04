@@ -1,7 +1,6 @@
-// Durango Tasks switch (src/main/board-tasks.js), the Durango client's tasks
-// and dispatch methods (src/main/durango-client.js) and the Durango Chat
-// dispatch worker (src/main/durango-dispatch.js), against a fake Durango
-// server on localhost. Also the renderer's dispatch outcome helper.
+// The Durango client's dispatch methods (src/main/durango-client.js) and
+// the Durango Chat dispatch worker (src/main/durango-dispatch.js), against a
+// fake Durango server on localhost. Also the renderer's dispatch outcome helper.
 //
 //   node --no-warnings --experimental-strip-types scripts/test-durango-dispatch.mjs
 import assert from 'node:assert/strict';
@@ -11,7 +10,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { DurangoError, createDurangoClient } from '../src/main/durango-client.js';
-import { createBoardTasks, durangoTasksEnabled } from '../src/main/board-tasks.js';
 import {
   DISPATCH_SUMMARY_MAX_CHARS,
   buildDispatchPrompt,
@@ -129,23 +127,6 @@ const credentials = {
 };
 const client = createDurangoClient({ credentials, readSession: async () => session.value, isPackaged: () => false, webOrigin: () => base });
 
-const wireTask = (overrides = {}) => ({
-  id: 'jd7task1',
-  columnId: 'col_todo',
-  title: 'Fix signup',
-  description: 'Plus signs break signup.',
-  position: 0,
-  attachments: [],
-  agentNotes: null,
-  linked: null,
-  createdAt: '2026-10-10T00:00:00.000Z',
-  updatedAt: '2026-10-11T00:00:00.000Z',
-  status: 'todo',
-  legacyId: null,
-  url: 'https://durango.sh/tasks?task=jd7task1',
-  ...overrides,
-});
-
 let failures = 0;
 const liveWorkers = new Set();
 const test = async (name, fn) => {
@@ -169,157 +150,6 @@ const test = async (name, fn) => {
 };
 
 try {
-  // ======================================================================================
-  // Tasks switch
-  // ======================================================================================
-
-  const attachmentDir = path.join(testRoot, 'attachments');
-  const boardTasks = (options = {}) =>
-    createBoardTasks({
-      useDurango: () => durangoTasksEnabled({ env: options.env ?? {}, setting: options.setting }),
-      durango: client,
-      readToken: async () => session.value?.token ?? null,
-      webOrigin: () => `${base}/`,
-      attachmentDir: () => attachmentDir,
-      legacyErrorMessage: (error) => error?.message ?? String(error),
-    });
-
-  await test('feature flag: DURANGO_TASKS=0 or the setting falls back to the legacy board', () => {
-    assert.equal(durangoTasksEnabled({ env: {} }), true);
-    assert.equal(durangoTasksEnabled({ env: { DURANGO_TASKS: '1' } }), true);
-    assert.equal(durangoTasksEnabled({ env: { DURANGO_TASKS: '0' } }), false);
-    assert.equal(durangoTasksEnabled({ env: { DURANGO_TASKS: ' 0 ' } }), false);
-    assert.equal(durangoTasksEnabled({ env: {}, setting: false }), false);
-    assert.equal(durangoTasksEnabled({ env: {}, setting: true }), true);
-  });
-
-  await test('tasks:list reads GET /api/v1/tasks with the Durango key (board-compatible shape)', async () => {
-    server.on('GET', '/api/v1/tasks', () => ({
-      json: { columns: [{ id: 'col_todo', name: 'To do', title: 'To do', role: 'todo', position: 0 }], tasks: [wireTask()] },
-    }));
-    const result = await boardTasks().list();
-    assert.equal(result.ok, true);
-    assert.equal(result.columns[0].name, 'To do');
-    assert.equal(result.tasks[0].id, 'jd7task1');
-    assert.equal(server.requests[0].auth, 'Bearer dgo_test');
-  });
-
-  await test('tasks:get accepts a legacy board id and downloads attachments to attachments/board-…', async () => {
-    const bytes = Buffer.from('hello attachment');
-    server.on('GET', '/api/v1/tasks/orion_legacy_1', () => ({
-      json: {
-        task: wireTask({
-          legacyId: 'orion_legacy_1',
-          attachments: [
-            { id: 'att1', fileName: 'spec.txt', name: 'spec.txt', contentType: 'text/plain', size: bytes.length, createdAt: '2026-10-10T00:00:00.000Z', url: `${base}/storage/att1?sig=1`, apiUrl: `${base}/api/v1/tasks/jd7task1/attachments/att1` },
-          ],
-        }),
-      },
-    }));
-    server.on('GET', '/storage/att1', (req) => {
-      assert.equal(req.headers.authorization, undefined, 'the presigned URL is fetched without the Durango key');
-      return { body: bytes };
-    });
-    const result = await boardTasks().get('orion_legacy_1');
-    assert.equal(result.ok, true);
-    assert.equal(result.task.id, 'jd7task1', 'Durango answers with its own id');
-    const attachment = result.task.attachments[0];
-    assert.equal(attachment.localPath, path.join(attachmentDir, 'board-jd7task1-att1-spec.txt'));
-    assert.equal(await fs.readFile(attachment.localPath, 'utf8'), 'hello attachment');
-    assert.equal(attachment.url, undefined, 'presigned URLs never reach the renderer');
-    assert.equal(attachment.apiUrl, undefined);
-  });
-
-  await test('expired presigned attachment URL falls back to the API download route', async () => {
-    const bytes = Buffer.from('fresh bytes');
-    server.on('GET', '/api/v1/tasks/jd7task2', () => ({
-      json: { task: wireTask({ id: 'jd7task2', attachments: [{ id: 'att2', fileName: 'a.png', name: 'a.png', contentType: 'image/png', size: bytes.length, createdAt: 'x', url: `${base}/storage/expired` }] }) },
-    }));
-    server.on('GET', '/storage/expired', () => ({ status: 403, body: 'expired' }));
-    server.on('GET', '/api/v1/tasks/jd7task2/attachments/att2', (req) => {
-      assert.equal(req.headers.authorization, 'Bearer dgo_test');
-      return { status: 307, headers: { location: `${base}/storage/fresh` } };
-    });
-    server.on('GET', '/storage/fresh', () => ({ body: bytes }));
-    const result = await boardTasks().get('jd7task2');
-    assert.equal(result.task.attachments[0].downloadError, undefined);
-    assert.equal(await fs.readFile(result.task.attachments[0].localPath, 'utf8'), 'fresh bytes');
-  });
-
-  await test('tasks:get 404 → stale; signed out → needsAuth (no request)', async () => {
-    server.on('GET', '/api/v1/tasks/gone', () => ({ status: 404, json: durangoErrorBody('Task not found.', 'task_not_found') }));
-    const gone = await boardTasks().get('gone');
-    assert.deepEqual(gone, { ok: false, stale: true, error: 'Task not found.' });
-    const saved = session.value;
-    session.value = null;
-    try {
-      const list = await boardTasks().list();
-      assert.equal(list.needsAuth, true);
-      const get = await boardTasks().get('x');
-      assert.equal(get.needsAuth, true);
-      assert.equal(server.requests.length, 1, 'only the 404 request was made');
-    } finally {
-      session.value = saved;
-    }
-  });
-
-  await test('tasks:link / thread-status / unlink post the contract bodies; 409 → stale', async () => {
-    server.on('POST', '/api/v1/tasks/jd7task1',
-      (_req, body) => {
-        assert.deepEqual(body, { action: 'link', threadId: 'thread-1', threadTitle: 'Fix signup', projectName: 'futuremail' });
-        return { json: { task: wireTask({ linked: { threadId: 'thread-1', threadTitle: 'Fix signup', projectName: 'futuremail', status: 'idle', linkedAt: 'x' } }) } };
-      },
-      (_req, body) => {
-        assert.deepEqual(body, { action: 'thread-status', threadId: 'thread-1', status: 'finished', agentNotes: 'Done: fixed.' });
-        return { json: { task: wireTask({ columnId: 'col_review' }) } };
-      },
-      () => ({ status: 409, json: durangoErrorBody('Thread is not linked to this task.', 'stale_link') }),
-      (_req, body) => {
-        assert.deepEqual(body, { action: 'unlink', threadId: 'thread-1' });
-        return { status: 409, json: durangoErrorBody('Thread is not linked to this task.', 'stale_link') };
-      }
-    );
-    const tasks = boardTasks();
-    const linked = await tasks.link({ taskId: 'jd7task1', threadId: 'thread-1', threadTitle: 'Fix signup', projectName: 'futuremail' });
-    assert.equal(linked.ok, true);
-    assert.equal(linked.task.linked.threadId, 'thread-1');
-    const status = await tasks.threadStatus({ taskId: 'jd7task1', threadId: 'thread-1', status: 'finished', notes: 'Done: fixed.' });
-    assert.equal(status.ok, true);
-    const stale = await tasks.threadStatus({ taskId: 'jd7task1', threadId: 'thread-1', status: 'running' });
-    assert.deepEqual(stale, { ok: false, stale: true, error: 'Thread is not linked to this task.' }, 'reads error.message from the /api/v1 envelope');
-    const unlinked = await tasks.unlink({ taskId: 'jd7task1', threadId: 'thread-1' });
-    assert.equal(unlinked.stale, true, 'a 409 unlink drops the local side without an error toast');
-    assert.equal(await tasks.link({ taskId: '', threadId: 'x' }).then((r) => r.error), 'Missing task or thread id.');
-  });
-
-  await test('fallback: DURANGO_TASKS=0 uses orion-next /api/tasks* with the desktop session', async () => {
-    server.on('GET', '/api/tasks', (req) => {
-      assert.equal(req.headers.authorization, 'Bearer desktop-session');
-      return { json: { columns: [{ id: 'c', name: 'Todo', role: 'todo', position: 0 }], tasks: [] } };
-    });
-    server.on('POST', '/api/tasks/old1',
-      (_req, body) => {
-        assert.deepEqual(body, { action: 'thread-status', threadId: 't', status: 'finished', notes: 'n' }, 'legacy body keeps `notes`');
-        return { status: 409, json: { error: 'Thread is not linked to this task.' } };
-      },
-      (_req, body) => {
-        assert.deepEqual(body, { action: 'unlink' });
-        return { json: { task: wireTask({ id: 'old1' }) } };
-      }
-    );
-    const tasks = boardTasks({ env: { DURANGO_TASKS: '0' } });
-    assert.equal((await tasks.list()).columns[0].name, 'Todo');
-    assert.deepEqual(await tasks.threadStatus({ taskId: 'old1', threadId: 't', status: 'finished', notes: 'n' }), {
-      ok: false,
-      stale: true,
-      error: 'Thread is not linked to this task.',
-    });
-    assert.equal((await tasks.unlink({ taskId: 'old1', threadId: 't' })).ok, true);
-    assert.equal(await tasks.webUrl(), `${base}/board`);
-    assert.equal(await boardTasks().webUrl(), `${base}/tasks`, '"Open in Durango" goes to Durango Tasks');
-    assert.ok(server.requests.every((request) => !request.path.startsWith('/api/v1/')), 'no Durango calls on the legacy path');
-  });
-
   // ======================================================================================
   // Dispatch: pure helpers
   // ======================================================================================
@@ -385,10 +215,6 @@ try {
       '[Started from Durango Chat: https://durango.sh/c/abc]\n\nfix it'
     );
     assert.equal(buildDispatchPrompt({ prompt: 'x', sourceChat: null }), '[Started from Durango Chat]\n\nx');
-    assert.equal(
-      buildDispatchPrompt({ origin: 'tasks', prompt: 'Work on it', taskUrl: 'https://durango.sh/tasks?task=t1', sourceChat: null }),
-      '[Started from Durango Tasks: https://durango.sh/tasks?task=t1]\n\nWork on it'
-    );
   });
 
   // ======================================================================================
@@ -406,7 +232,6 @@ try {
   const dispatchWire = (overrides = {}) => ({
     id: 'disp_1',
     prompt: 'Fix the signup bug',
-    taskId: 'jd7task1',
     project: { id: null, name: 'futuremail', repoId: 'repo_fm' },
     modelId: null,
     accessMode: 'auto-edit',
@@ -591,7 +416,6 @@ try {
     assert.ok(!canCheckoutDispatch({ project: { repoId: 'r' }, threadId: 't' }, null, true), 'follow-ups need their thread');
     assert.ok(!canCheckoutDispatch({ project: { repoId: 'r' } }, null, false));
     assert.ok(canCheckoutDispatch({ origin: 'api', project: { repoId: 'repo_new' } }, null, true), 'API runs clone with this machine sign-in');
-    assert.ok(canCheckoutDispatch({ origin: 'tasks', project: { repoId: 'repo_new' } }, null, true));
     assert.deepEqual(
       buildMachinePayload({ machineId: 'm', name: 'omarchy', platform: 'linux', projects: [], sourceCheckout: true }).capabilities,
       ['thread-follow-up', 'model-choice', 'project-notes', SOURCE_CHECKOUT_CAPABILITY, API_SOURCE_CHECKOUT_CAPABILITY]
@@ -1036,10 +860,10 @@ try {
 
   await test('client: claim normalizes the Dispatch type and maps errors', async () => {
     server.on('POST', '/api/v1/code/dispatches/claim', () => ({
-      json: { dispatch: { id: 'd', prompt: 'p', taskId: null, project: { id: null, name: 'x', repoId: null }, modelId: '', accessMode: 'weird', sourceChat: null, createdAt: 'now' } },
+      json: { dispatch: { id: 'd', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: '', accessMode: 'weird', sourceChat: null, createdAt: 'now' } },
     }));
     const { dispatch } = await client.claimDispatch({ machineId: 'm' });
-    assert.deepEqual(dispatch, { id: 'd', origin: 'chat', prompt: 'p', taskId: null, taskUrl: null, project: { id: null, name: 'x', repoId: null }, modelId: null, reasoningEffort: null, accessMode: null, sourceChat: null, threadId: null, sourceLabel: null, bot: null, botId: null, createdAt: 'now' });
+    assert.deepEqual(dispatch, { id: 'd', origin: 'chat', prompt: 'p', project: { id: null, name: 'x', repoId: null }, modelId: null, reasoningEffort: null, accessMode: null, sourceChat: null, threadId: null, sourceLabel: null, bot: null, botId: null, createdAt: 'now' });
     server.on('POST', '/api/v1/code/dispatches/claim', () => ({
       json: { dispatch: { id: 'd2', origin: 'api', prompt: 'more', project: {}, threadId: 'thread-9', sourceLabel: 'Grok (MCP)' } },
     }));

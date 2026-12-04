@@ -34,7 +34,6 @@ import {
   RefreshCw,
   AppWindow,
   SquareArrowOutUpRight,
-  SquareKanban,
   CircleCheck,
   Menu,
   SlidersHorizontal,
@@ -75,7 +74,6 @@ import {
   type BtwExchange,
   type ChangedFileSummary,
   type FileAttachment,
-  type LinkedBoardTask,
   type Message,
   type Project,
   type ProviderId,
@@ -196,7 +194,6 @@ import { ImageLightbox } from './app/imageLightbox';
 import { ProjectBadge } from './app/ProjectBadge';
 import DurangoWorkspaceControl from './app/DurangoWorkspaceControl';
 import { createFocusCooldown, isSameGitState } from './app/focusCooldown';
-import { TaskPickerPopover } from './app/TaskPickerPopover';
 import { ActiveSkillsPopover } from './app/ActiveSkillsPopover';
 import {
   Composer,
@@ -261,7 +258,6 @@ import {
   antigravityAccessModeOptions,
   buildDurangoWorkspaceContext,
   buildGeneralInstructionsContext,
-  buildLinkedTaskContext,
   buildModelMentionsContext,
   buildReviewThreadContext,
   buildEditedThreadContext,
@@ -269,9 +265,6 @@ import {
   buildSubagentThreadTitle,
   buildThreadMentionsContext,
   formatScopedInstructionsBody,
-  linkedTaskFromBoardTask,
-  linkedTaskAttachments,
-  linkedTaskStatusLabel,
   parseModelMentions,
   parseThreadMentions,
   resolveScopedInstructions,
@@ -420,7 +413,6 @@ import {
   createSteerHelpers,
 } from './app/turnController';
 import { useAppLifecycleAndAuth } from './app/hooks/useAppLifecycleAndAuth';
-import { useBoardTasks } from './app/hooks/useBoardTasks';
 import { useRootFileDrop } from './app/hooks/useRootFileDrop';
 import { useSourceAndCloudActions } from './app/hooks/useSourceAndCloudActions';
 const slugifySkillName = (value?: string): string => {
@@ -1006,8 +998,6 @@ const App: React.FC = () => {
   );
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const utilityModelPickerRef = useRef<HTMLDivElement>(null);
-  const taskPickerRef = useRef<HTMLDivElement>(null);
-  const [taskPickerOpen, setTaskPickerOpen] = useState(false);
   const skillsPickerRef = useRef<HTMLDivElement>(null);
   const [skillsPopoverOpen, setSkillsPopoverOpen] = useState(false);
   const [composerSkills, setComposerSkills] = useState<SkillEntry[]>([]);
@@ -3503,27 +3493,6 @@ const App: React.FC = () => {
   }, [utilityModelPickerOpen]);
 
   useEffect(() => {
-    if (!taskPickerOpen) return undefined;
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!taskPickerRef.current?.contains(event.target as Node)) {
-        setTaskPickerOpen(false);
-      }
-    };
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setTaskPickerOpen(false);
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [taskPickerOpen]);
-
-  useEffect(() => {
     if (!skillsPopoverOpen) return undefined;
 
     const handlePointerDown = (event: MouseEvent) => {
@@ -3784,17 +3753,6 @@ const App: React.FC = () => {
     return 1500;
   };
 
-  // --- Linked board tasks (Orion web kanban) -----------------------------------
-  const {
-    dropLinkedTask,
-    pushLinkedTaskStatus,
-    unlinkTaskFromThread,
-    markLinkedTaskDone,
-    toggleTaskOnSelectedThread,
-    refreshLinkedTaskSnapshot,
-    refreshLinkedTasksBeforeDispatch,
-  } = useBoardTasks({ updateThread });
-
   // Desktop notification when a thread finishes. Suppressed while the user is
   // already looking at that thread in any visible pane. Sound rides on the OS
   // notification via `silent`, so there is no separate audio path to keep in
@@ -3844,15 +3802,6 @@ const App: React.FC = () => {
           terminalActivityAt: new Date().toISOString(),
         });
         notifyThreadFinished(event.threadId, 'done');
-        const stillRunning = (thread.linkedTasks ?? []).filter((task) => task.lastStatus === 'running');
-        if (stillRunning.length > 0) {
-          pushLinkedTaskStatus(
-            event.threadId,
-            'finished',
-            undefined,
-            stillRunning.map((task) => task.id)
-          );
-        }
         return;
       }
       if (event.kind === 'started') {
@@ -3869,17 +3818,6 @@ const App: React.FC = () => {
         status: 'running',
         terminalActivityAt: new Date().toISOString(),
       });
-      if (event.kind === 'prompt') {
-        const notRunning = (thread.linkedTasks ?? []).filter((task) => task.injected && task.lastStatus !== 'running');
-        if (notRunning.length > 0) {
-          pushLinkedTaskStatus(
-            event.threadId,
-            'running',
-            undefined,
-            notRunning.map((task) => task.id)
-          );
-        }
-      }
     });
     const offExit = window.orion.onTerminalExit((event) => {
       const thread = useOrionStore.getState().threads.find((t) => t.id === event.threadId);
@@ -3892,43 +3830,12 @@ const App: React.FC = () => {
       if (thread.status === 'running') {
         notifyThreadFinished(event.threadId, failed ? 'error' : 'done');
       }
-      if (thread.linkedTasks?.length) {
-        pushLinkedTaskStatus(event.threadId, failed ? 'error' : 'finished');
-      }
     });
     return () => {
       offActivity?.();
       offExit?.();
     };
-  }, [notifyThreadFinished, pushLinkedTaskStatus, updateThread]);
-
-  // Cards linked but not yet sent to the agent: the ones the composer shows as
-  // removable chips and the next turn will inject.
-  const pendingLinkedTasks = useMemo(
-    () => (selectedThread?.linkedTasks ?? []).filter((task) => !task.injected),
-    [selectedThread?.linkedTasks]
-  );
-  const hasPendingLinkedTasks = pendingLinkedTasks.length > 0;
-  // Every card linked to the thread, injected or not — the picker's selection
-  // state and the composer's board button read from these.
-  const linkedTaskIds = useMemo(
-    () => (selectedThread?.linkedTasks ?? []).map((task) => task.id),
-    [selectedThread?.linkedTasks]
-  );
-  const linkedTasksLabel = selectedThread?.linkedTasks?.length
-    ? `Linked ${selectedThread.linkedTasks.length === 1 ? 'task' : 'tasks'}: ${selectedThread.linkedTasks
-        .map((task) => task.title)
-        .join(', ')}`
-    : 'Link tasks from Durango Tasks';
-  // Signature of that set, so selecting a thread re-refreshes only when it
-  // actually changed (not on every status push).
-  const pendingLinkedTaskKey = pendingLinkedTasks.map((task) => task.id).join(':');
-
-  useEffect(() => {
-    const threadId = selectedThread?.id;
-    if (!threadId || !pendingLinkedTaskKey) return;
-    void refreshLinkedTasksBeforeDispatch(threadId);
-  }, [selectedThread?.id, pendingLinkedTaskKey, refreshLinkedTasksBeforeDispatch]);
+  }, [notifyThreadFinished, updateThread]);
 
   const flushTextChunkBuffers = useCallback(() => {
     if (chunkBuffers.current.size === 0) return;
@@ -4133,7 +4040,6 @@ const App: React.FC = () => {
         const lastRun = [...threadMessages].reverse().find((m) => m.kind === 'agent-run');
         updateThread(event.threadId, { status: 'done' });
         notifyThreadFinished(event.threadId, 'done');
-        pushLinkedTaskStatus(event.threadId, 'finished', lastRun?.content.trim() || undefined);
         if (lastRun && lastRun.status === 'done') {
           updateThreadMessage(event.threadId, lastRun.id, {
             statusText: 'Finished.',
@@ -4423,7 +4329,6 @@ const App: React.FC = () => {
             [event.threadId]: event.runId,
           }));
           updateThread(event.threadId, { status: 'running' });
-          pushLinkedTaskStatus(event.threadId, 'running');
         }
         return;
       }
@@ -4583,12 +4488,6 @@ const App: React.FC = () => {
           useOrionStore
             .getState()
             .completeInProgressPlanEntries(tracked.threadId, tracked.messageId);
-          // Turn finished — surface the work on the board (In Review column)
-          // with the response the user sees in this completed agent message.
-          const finalResponse = loadedMessages(tracked.threadId)
-            ?.find((message) => message.id === tracked.messageId)
-            ?.content.trim();
-          pushLinkedTaskStatus(tracked.threadId, 'finished', finalResponse || undefined);
         }
         runOutputMessages.current.delete(event.runId);
         const pendingTitle = pendingNativeTitles.current.get(tracked.threadId);
@@ -4645,7 +4544,6 @@ const App: React.FC = () => {
         });
         updateThread(tracked.threadId, { status: 'error' });
         notifyThreadFinished(tracked.threadId, 'error');
-        pushLinkedTaskStatus(tracked.threadId, 'error');
         pendingNativeTitles.current.delete(tracked.threadId);
         runOutputMessages.current.delete(event.runId);
         clearActiveRun(event.runId);
@@ -4692,7 +4590,6 @@ const App: React.FC = () => {
     enqueueBufferedActivity,
     flushChunkBuffers,
     notifyThreadFinished,
-    pushLinkedTaskStatus,
     resolveUtilityTurn,
     setThreadAgentSession,
     updateBtwExchange,
@@ -5282,8 +5179,6 @@ const App: React.FC = () => {
       const initialActivities = turnOptions?.initialActivities;
       const isCancelled = () => turnOptions?.shouldCancel?.() === true;
       if (isCancelled()) return { ok: false, error: 'Cancelled.' };
-      await refreshLinkedTasksBeforeDispatch(threadId);
-      if (isCancelled()) return { ok: false, error: 'Cancelled.' };
       if (claimStart && !(await claimRemoteThreadStart(() => claimStart(threadId), applyClaimedSettings))) {
         return { ok: false, error: 'The remote command expired before the turn started.' };
       }
@@ -5399,19 +5294,10 @@ const App: React.FC = () => {
         thread = refreshedThread;
       }
 
-      // First turn carrying linked board tasks: the tasks themselves are the
-      // prompt, so an empty draft is fine — their titles and descriptions
-      // become the agent context (later turns resume the same session, so the
-      // agent already has them). Derive this after asynchronous preflight so
-      // newly linked tasks are neither omitted nor overwritten.
-      const tasksToInject = omitUserMessage
-        ? []
-        : (thread.linkedTasks ?? []).filter((task) => !task.injected);
-      if (!promptText && attachments.length === 0 && tasksToInject.length === 0) {
+      if (!promptText && attachments.length === 0) {
         return { ok: false, error: 'Type a message first' };
       }
-      const taskAttachments = linkedTaskAttachments(tasksToInject);
-      const turnAttachments = [...taskAttachments, ...attachments];
+      const turnAttachments = [...attachments];
       const userContent = promptText || (attachments.length > 0 ? 'Attached file' : '');
       let agentPrompt = buildPromptWithAttachments(promptText, attachments);
       // Claude and Antigravity expand slash commands (/goal, /compact, …) only
@@ -5425,15 +5311,6 @@ const App: React.FC = () => {
           agentPrompt = addPromptContext(agentPrompt, context, preserveSlashCommandStart);
         }
       };
-      if (tasksToInject.length > 0) {
-        addAgentContext(buildLinkedTaskContext(tasksToInject, Boolean(agentPrompt)));
-        const injectedIds = new Set(tasksToInject.map((task) => task.id));
-        updateThread(threadId, {
-          linkedTasks: (thread.linkedTasks ?? []).map((task) =>
-            injectedIds.has(task.id) ? { ...task, injected: true } : task
-          ),
-        });
-      }
       // Inherited children normally fork their own provider session. If the
       // user picks another model/provider (or the native provider exposed no
       // independently resumable session), carry the visible child transcript
@@ -5508,7 +5385,7 @@ const App: React.FC = () => {
 
       // Auto-generate a relevant thread title from the first user message (like Codex / T3 Code)
       if (!omitUserMessage && thread.summary.messageCount === 0 && isDefaultTitle(thread.title)) {
-        const titleSeed = userContent || tasksToInject[0]?.title || '';
+        const titleSeed = userContent;
         const initialTitle = deriveTitle(titleSeed);
         const expectedTitle = isPlausibleTitle(initialTitle) ? initialTitle : thread.title;
         if (isPlausibleTitle(initialTitle)) {
@@ -5554,19 +5431,9 @@ const App: React.FC = () => {
           role: 'user',
           content: userContent,
           attachments: turnAttachments,
-          ...(tasksToInject.length > 0
-            ? {
-                linkedTasks: tasksToInject.map((task) => ({
-                  id: task.id,
-                  title: task.title,
-                  description: task.description,
-                })),
-              }
-            : {}),
         });
       }
       updateThread(threadId, { status: 'running' });
-      pushLinkedTaskStatus(threadId, 'running');
       stampBotThreadTurn(threadId, promptText, isContinuation ? null : botTurnTrigger);
 
       const subagentReportRefs = turnOptions?.subagentReports?.length
@@ -5817,8 +5684,6 @@ const App: React.FC = () => {
       updateThread,
       updateThreadMessage,
       clearActiveRun,
-      pushLinkedTaskStatus,
-      refreshLinkedTasksBeforeDispatch,
       ensureThreadDurangoWorkspace,
       existingRemoteHopForThread,
       stampBotThreadTurn,
@@ -7554,61 +7419,18 @@ const App: React.FC = () => {
     if (pendingTurnStartsRef.current.has(threadId)) return { ok: false, error: 'This thread is already starting a turn.' };
     pendingTurnStartsRef.current.add(threadId);
     stopRemoteAfterStartRef.current.delete(threadId);
-    // Linked tasks not sent yet go with this turn, as on a local thread: the
-    // agent there gets them as context and the prompt box drops their chips.
-    // Their snapshots are refreshed first so the agent sees the current card.
-    await refreshLinkedTasksBeforeDispatch(threadId).catch(() => undefined);
-    const tasksToInject = (
-      useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.linkedTasks ?? []
-    ).filter((task) => !task.injected);
-    if (!promptText && attachments.length === 0 && tasksToInject.length === 0) {
+    if (!promptText && attachments.length === 0) {
       pendingTurnStartsRef.current.delete(threadId);
       return { ok: false, error: 'Type a message first' };
     }
-    const injectedTaskIds = new Set(tasksToInject.map((task) => task.id));
-    const setTasksInjected = (injected: boolean) => {
-      if (injectedTaskIds.size === 0) return;
-      const current = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.linkedTasks;
-      if (!current?.some((task) => injectedTaskIds.has(task.id))) return;
-      updateThread(threadId, {
-        linkedTasks: current.map((task) => (injectedTaskIds.has(task.id) ? { ...task, injected } : task)),
-      });
-    };
-    // Their files are uploaded with the turn and listed in the prompt there
-    // with that machine's paths, so the context leaves out this machine's.
-    const taskAttachments = linkedTaskAttachments(tasksToInject);
-    const turnAttachments = [...taskAttachments, ...attachments];
-    const taskContext =
-      tasksToInject.length > 0
-        ? buildLinkedTaskContext(
-            tasksToInject.map((task) => ({ ...task, attachments: [] })),
-            true
-          )
-        : '';
-    // That machine refuses an empty prompt: tasks sent alone ask for them.
-    const turnPrompt =
-      promptText ||
-      (tasksToInject.length === 1
-        ? `Work on the linked task: ${tasksToInject[0].title}`
-        : tasksToInject.length > 1
-          ? `Work on the ${tasksToInject.length} linked tasks.`
-          : '');
+    const turnAttachments = [...attachments];
+    const turnPrompt = promptText;
     const agentModel = findAgentModel(agentModelsRef.current, thread.modelId);
     const userMessageId = addMessageToThread(threadId, {
       role: 'user',
       content: turnPrompt,
       ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
-      ...(tasksToInject.length > 0
-        ? {
-            linkedTasks: tasksToInject.map((task) => ({
-              id: task.id,
-              title: task.title,
-              description: task.description,
-            })),
-          }
-        : {}),
     });
-    setTasksInjected(true);
     const derivedTitle = isDefaultTitle(thread.title) && promptText ? deriveTitle(promptText) : null;
     if (derivedTitle && isPlausibleTitle(derivedTitle)) updateThread(threadId, { title: derivedTitle });
     // Working from the moment it is sent, like a local turn: reaching that
@@ -7639,8 +7461,6 @@ const App: React.FC = () => {
       }
       stopRemoteAfterStartRef.current.delete(threadId);
       remoteThreadSync.clearStarted(threadId);
-      // Not sent: the tasks go back to the prompt box.
-      setTasksInjected(false);
     };
     let unsubscribeClaim: (() => void) | undefined;
     try {
@@ -7705,9 +7525,7 @@ const App: React.FC = () => {
         ...(remote.threadId ? { threadId: remote.threadId } : { projectId: hostProjectId }),
         turnKey,
         prompt: hostPrompt,
-        ...(mentionContext || taskContext
-          ? { context: [mentionContext, taskContext].filter(Boolean).join('\n\n') }
-          : {}),
+        ...(mentionContext ? { context: mentionContext } : {}),
         // Uploaded to that machine first (main).
         ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
         // Only what changed here (all of it for a new thread there), so a
@@ -7794,15 +7612,6 @@ const App: React.FC = () => {
           remoteThreadSync.markStarted(threadId);
         }
       }
-      if (injectedTaskIds.size > 0) {
-        pushLinkedTaskStatus(threadId, 'running', undefined, [...injectedTaskIds]);
-        // Stopped while starting, or already over: the watcher for the end of
-        // remote turns saw no running task, so settle them here.
-        const after = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId)?.status;
-        if (after && after !== 'running') {
-          pushLinkedTaskStatus(threadId, after === 'error' ? 'error' : 'finished', undefined, [...injectedTaskIds]);
-        }
-      }
       return { ok: true };
     } catch (error) {
       dropUserMessage();
@@ -7830,10 +7639,7 @@ const App: React.FC = () => {
     const draftText = forcedText ?? draft.text;
     const draftAttachments = draft.attachments;
     const promptText = draftText.trim();
-    // Freshly linked board tasks can be sent on their own — the cards are the
-    // prompt. Mid-run they can't (queued follow-ups need their own text).
-    const canSendLinkedTasksAlone = !isSending && hasPendingLinkedTasks;
-    if (!promptText && draftAttachments.length === 0 && !canSendLinkedTasksAlone) return;
+    if (!promptText && draftAttachments.length === 0) return;
 
     if (selectedThreadWorkspaceUnavailable) {
       toast.error(
@@ -7885,9 +7691,7 @@ const App: React.FC = () => {
     if (selectedThread.remote) {
       const machineName = selectedThread.remote.machineName;
       const remoteStarting = selectedThread.status === 'running' || pendingTurnStartsRef.current.has(selectedThreadId);
-      // Linked tasks alone start a turn there too, but a queued follow-up
-      // needs its own text.
-      if (!promptText && draftAttachments.length === 0 && (remoteStarting || !hasPendingLinkedTasks)) return;
+      if (!promptText && draftAttachments.length === 0) return;
       if (remoteStarting) {
         pinThreadToBottom(selectedThreadId);
         queueMessageToThread(selectedThreadId, { text: promptText, attachments: draftAttachments });
@@ -7917,20 +7721,8 @@ const App: React.FC = () => {
       const submittedThreadId = selectedThreadId;
       const submittedInput = draftText;
       const submittedAttachments = draftAttachments;
-      // Clear before the linked-task refresh so edits made during that wait
-      // belong to the current composer and are never erased by this submission.
       composerDraft.clear();
       composerDraft.flush();
-      pendingTurnStartsRef.current.add(selectedThreadId);
-      try {
-        await refreshLinkedTasksBeforeDispatch(submittedThreadId);
-      } catch (error) {
-        restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
-        toast.error(error instanceof Error ? error.message : 'The linked tasks could not be refreshed');
-        return;
-      } finally {
-        pendingTurnStartsRef.current.delete(submittedThreadId);
-      }
       const currentThread = useOrionStore.getState().threads.find((thread) => thread.id === submittedThreadId);
       if (currentThread && workspaceRemovalThreadIdsRef.current.has(currentThread.id)) {
         restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
@@ -7944,15 +7736,7 @@ const App: React.FC = () => {
         toast.error(TRANSCRIPT_UNAVAILABLE_ERROR);
         return;
       }
-      const tasksToInject = (currentThread?.linkedTasks ?? []).filter((task) => !task.injected);
       let text = buildPromptWithAttachments(promptText, submittedAttachments);
-      if (tasksToInject.length > 0) {
-        text = addPromptContext(
-          text,
-          buildLinkedTaskContext(tasksToInject, Boolean(text)),
-          true
-        );
-      }
       if (currentThread) {
         const inheritedContext = inheritedSubagentResumeContext(currentThread, currentMessages, 'claude');
         if (inheritedContext) text = addPromptContext(text, inheritedContext, true);
@@ -7982,24 +7766,6 @@ const App: React.FC = () => {
         restoreTerminalDraft();
         toast.error(result?.error ?? 'The Claude Code terminal is not running.');
         return;
-      }
-      if (tasksToInject.length > 0) {
-        const injectedIds = new Set(tasksToInject.map((task) => task.id));
-        const currentLinkedTasks =
-          useOrionStore.getState().threads.find((thread) => thread.id === submittedThreadId)?.linkedTasks ?? [];
-        if (currentLinkedTasks.some((task) => injectedIds.has(task.id) && !task.injected)) {
-          updateThread(submittedThreadId, {
-            linkedTasks: currentLinkedTasks.map((task) =>
-              injectedIds.has(task.id) ? { ...task, injected: true } : task
-            ),
-          });
-        }
-        pushLinkedTaskStatus(
-          submittedThreadId,
-          'running',
-          undefined,
-          tasksToInject.map((task) => task.id)
-        );
       }
       // Terminal threads have no transcript, so seed the sidebar title from
       // the first prompt sent through the composer.
@@ -8186,8 +7952,7 @@ const App: React.FC = () => {
     const shownTurn = pendingTurnPlaceholders(
       findThread(useOrionStore.getState().threads, submittedThreadId) ?? selectedThread,
       promptText,
-      submittedAttachments,
-      pendingLinkedTasks
+      submittedAttachments
     );
     if (shownTurn) {
       pinThreadToBottom(submittedThreadId);
@@ -8355,7 +8120,6 @@ const App: React.FC = () => {
     updateThread,
     updateThreadTranscript: (threadId, updater) =>
       useOrionStore.getState().updateThreadTranscript(threadId, updater),
-    pushLinkedTaskStatus,
     addMessageToThread,
   });
 
@@ -8399,16 +8163,11 @@ const App: React.FC = () => {
     let prepared:
       | {
           agentPrompt: string;
-          tasksToInject: LinkedBoardTask[];
           turnAttachments: FileAttachment[];
           userContent: string;
         }
       | undefined;
     try {
-      // Steering is still a real dispatch: refresh newly linked Board tasks
-      // and resolve mention tokens exactly as an ordinary turn does before
-      // handing the text to Claude's live input stream.
-      await refreshLinkedTasksBeforeDispatch(threadId);
       if (cancelled()) return 'cancelled';
       if (activeRunsByThreadRef.current[threadId] !== target.runId) {
         return queueForTurnEnd();
@@ -8452,9 +8211,7 @@ const App: React.FC = () => {
       if (!threadMessages || activeRunsByThreadRef.current[threadId] !== target.runId) {
         return queueForTurnEnd();
       }
-      const tasksToInject = (thread.linkedTasks ?? []).filter((task) => !task.injected);
-      const taskAttachments = linkedTaskAttachments(tasksToInject);
-      const turnAttachments = [...taskAttachments, ...attachments];
+      const turnAttachments = [...attachments];
       let agentPrompt = buildPromptWithAttachments(promptText, attachments);
       const preserveSlashCommandStart = promptText.trimStart().startsWith('/');
       const addAgentContext = (context: string | null) => {
@@ -8462,9 +8219,6 @@ const App: React.FC = () => {
           agentPrompt = addPromptContext(agentPrompt, context, preserveSlashCommandStart);
         }
       };
-      if (tasksToInject.length > 0) {
-        addAgentContext(buildLinkedTaskContext(tasksToInject, Boolean(agentPrompt)));
-      }
       addAgentContext(
         inheritedSubagentResumeContext(thread, threadMessages, target.agentModel.providerId)
       );
@@ -8493,7 +8247,6 @@ const App: React.FC = () => {
       }
       prepared = {
         agentPrompt,
-        tasksToInject,
         turnAttachments,
         userContent: promptText || (attachments.length > 0 ? 'Attached file' : ''),
       };
@@ -8885,7 +8638,6 @@ const App: React.FC = () => {
           .find((candidate) => candidate.kind === 'agent-run');
         updateThread(threadId, { status: 'done' });
         notifyThreadFinished(threadId, 'done');
-        pushLinkedTaskStatus(threadId, 'finished', lastRun?.content.trim() || undefined);
         if (lastRun?.status === 'done') {
           updateThreadMessage(threadId, lastRun.id, {
             statusText: result.alreadySettled
@@ -8898,7 +8650,6 @@ const App: React.FC = () => {
     [
       clearActiveRun,
       notifyThreadFinished,
-      pushLinkedTaskStatus,
       updateThread,
       updateThreadMessage,
     ]
@@ -9186,20 +8937,15 @@ const App: React.FC = () => {
                         trigger: 'external' as const,
                         surface: command.durangoDispatch.sourceLabel?.trim() || 'a connected app (API)',
                       }
-                    : command.durangoDispatch?.origin === 'tasks'
+                    : command.durangoDispatch?.origin === 'chat'
                       ? {
-                          trigger: 'external' as const,
-                          surface: command.durangoDispatch.sourceLabel?.trim() || 'Durango Tasks',
+                          trigger: 'person' as const,
+                          surface: command.durangoDispatch.sourceLabel?.trim() || 'Durango Chat',
                         }
-                      : command.durangoDispatch?.origin === 'chat'
-                        ? {
-                            trigger: 'person' as const,
-                            surface: command.durangoDispatch.sourceLabel?.trim() || 'Durango Chat',
-                          }
-                        : {
-                            trigger: 'person' as const,
-                            surface: command.source?.machineName?.trim() || 'remote',
-                          });
+                      : {
+                          trigger: 'person' as const,
+                          surface: command.source?.machineName?.trim() || 'remote',
+                        });
           const result = await startReviewForThread(threadId, promptText, reviewCommand.review, reviewBotTrigger);
           if (!result.ok && createdThread) useOrionStore.getState().deleteThread(threadId);
           return result.ok
@@ -9207,23 +8953,20 @@ const App: React.FC = () => {
             : { ok: false, ...(createdThread ? {} : { threadId }), error: result.error };
         }
         // Durango dispatch (main: durango-dispatch.js): a fresh thread, or a
-        // follow-up in an existing one (from the API / Durango MCP). For a
-        // fresh thread, link the chat's task first so this turn carries its
-        // context and the card's status automation follows the run. Either
-        // way, leave a visible note that the turn came from outside.
+        // follow-up in an existing one (from the API / Durango MCP). Leave a
+        // visible note that the turn came from outside.
         const dispatch =
           command.durangoDispatch && thread && (createdThread || command.durangoDispatch.followUp)
             ? command.durangoDispatch
             : null;
         const dispatchSource =
           dispatch?.sourceLabel ??
-          (dispatch?.origin === 'bot' ? 'your bot' : dispatch?.origin === 'tasks' ? 'Durango Tasks' : 'Durango Chat');
+          (dispatch?.origin === 'bot' ? 'your bot' : 'Durango Chat');
         // A follow-up's outcome is its own run, not the thread's first one.
         const dispatchRunOffset =
           dispatch && !createdThread
             ? thread!.summary.agentRunCount
             : 0;
-        let dispatchLinkedTaskId: string | null = null;
         if (dispatch && !createdThread) {
           const accessLabel =
             accessModeOptions.find((option) => option.value === (requestedAccessMode ?? thread!.accessMode))?.label ??
@@ -9235,7 +8978,6 @@ const App: React.FC = () => {
               `Access: ${accessLabel}. Review the changes before you ship them.`,
           });
         } else if (dispatch) {
-          const project = findProjectById(useOrionStore.getState(), thread!.projectId);
           // A bot's thread is titled after its task (threads from older versions start with a project-notes block).
           const firstLine =
             dispatch.title?.trim() ||
@@ -9244,30 +8986,7 @@ const App: React.FC = () => {
               .split('\n')
               .map((line) => line.trim())
               .find((line) => line && !/^\[(Started|Sent) from /.test(line)) ?? '');
-          let title = firstLine.length > 60 ? `${firstLine.slice(0, 59).trimEnd()}…` : firstLine;
-          let linkNote = '';
-          if (dispatch.taskId && window.orion?.linkBoardTask) {
-            const linked = await window.orion
-              .linkBoardTask({
-                taskId: dispatch.taskId,
-                threadId,
-                threadTitle: title || thread!.title,
-                projectName: project?.name,
-              })
-              .catch((error: unknown) => ({
-                ok: false as const,
-                error: error instanceof Error ? error.message : String(error),
-                task: undefined,
-              }));
-            if (linked.ok && linked.task) {
-              const linkedTask = linkedTaskFromBoardTask(linked.task);
-              dispatchLinkedTaskId = linkedTask.id;
-              title = linkedTask.title || title;
-              updateThread(threadId, { linkedTasks: [linkedTask] });
-            } else {
-              linkNote = ` Could not link the Durango task: ${linked.error ?? 'unknown error'}.`;
-            }
-          }
+          const title = firstLine.length > 60 ? `${firstLine.slice(0, 59).trimEnd()}…` : firstLine;
           if (title) updateThread(threadId, { title });
           // A bot's thread: record which bot started it.
           if (dispatch.origin === 'bot') {
@@ -9296,19 +9015,11 @@ const App: React.FC = () => {
               `Access: ${accessLabel}${askedForEdits ? ' (this Mac\'s limit for agents started from Durango)' : ''}. ` +
               (dispatch.origin === 'bot'
                 ? 'The prompt came from your bot; review the changes before you ship them.'
-                : dispatch.origin === 'tasks'
-                ? 'The prompt came from the task; review the changes before you ship them.'
                 : dispatch.origin === 'api'
                   ? 'The prompt came from an app connected to your Durango account; review the changes before you ship them.'
-                  : 'The prompt came from your chat and may quote chat or memory content; review the changes before you ship them.') +
-              linkNote,
+                  : 'The prompt came from your chat and may quote chat or memory content; review the changes before you ship them.'),
           });
         }
-        const unlinkDispatchTask = () => {
-          if (dispatchLinkedTaskId) {
-            void window.orion?.unlinkBoardTask?.({ taskId: dispatchLinkedTaskId, threadId }).catch(() => {});
-          }
-        };
         const remoteBotTurnTrigger =
           dispatch?.origin === 'bot'
             ? null
@@ -9325,20 +9036,15 @@ const App: React.FC = () => {
                       trigger: 'external' as const,
                       surface: dispatch.sourceLabel?.trim() || 'a connected app (API)',
                     }
-                  : dispatch?.origin === 'tasks'
+                  : dispatch?.origin === 'chat'
                     ? {
-                        trigger: 'external' as const,
-                        surface: dispatch.sourceLabel?.trim() || 'Durango Tasks',
+                        trigger: 'person' as const,
+                        surface: dispatch.sourceLabel?.trim() || 'Durango Chat',
                       }
-                    : dispatch?.origin === 'chat'
-                      ? {
-                          trigger: 'person' as const,
-                          surface: dispatch.sourceLabel?.trim() || 'Durango Chat',
-                        }
-                      : {
-                          trigger: 'person' as const,
-                          surface: command.source?.machineName?.trim() || 'remote',
-                        });
+                    : {
+                        trigger: 'person' as const,
+                        surface: command.source?.machineName?.trim() || 'remote',
+                      });
         const startGen = stoppedPendingTurnGenRef.current.get(threadId) ?? 0;
         const sourceDeviceId = !command.durangoDispatch ? command.source?.machineId : undefined;
         let remoteClaimed = false;
@@ -9390,7 +9096,6 @@ const App: React.FC = () => {
           : undefined;
         if (!start) {
           if (createdThread) {
-            unlinkDispatchTask();
             useOrionStore.getState().deleteThread(threadId);
           }
           return { ok: false, error: 'The agent turn could not start.' };
@@ -9400,7 +9105,6 @@ const App: React.FC = () => {
           result = await start;
         } catch (error) {
           if (createdThread) {
-            unlinkDispatchTask();
             useOrionStore.getState().deleteThread(threadId);
           }
           return {
@@ -9409,7 +9113,6 @@ const App: React.FC = () => {
           };
         }
         if (!result.ok && createdThread) {
-          unlinkDispatchTask();
           useOrionStore.getState().deleteThread(threadId);
         }
         if (result.ok && dispatch) {
@@ -10132,30 +9835,6 @@ const App: React.FC = () => {
     [onSecretAnswer, onUserActionDismiss, onUserActionDone, onUserActionReply, onUserActionWatch]
   );
 
-  // A thread on another machine ends its turn there and its synced copy
-  // brings the new status here: the linked tasks that turn carried leave
-  // "running" on the board, as they do when a local turn ends.
-  useEffect(
-    () =>
-      useOrionStore.subscribe((state, previous) => {
-        if (state.threads === previous.threads) return;
-        for (const thread of state.threads) {
-          if (!thread.remote || thread.status === 'running') continue;
-          const running = (thread.linkedTasks ?? []).filter((task) => task.lastStatus === 'running');
-          if (running.length === 0) continue;
-          const before = previous.threads.find((candidate) => candidate.id === thread.id);
-          if (before?.status !== 'running') continue;
-          pushLinkedTaskStatus(
-            thread.id,
-            thread.status === 'error' ? 'error' : 'finished',
-            undefined,
-            running.map((task) => task.id)
-          );
-        }
-      }),
-    [pushLinkedTaskStatus]
-  );
-
   // Clicking the "Durango Chat started an agent" notification.
   useEffect(
     () =>
@@ -10717,7 +10396,6 @@ const App: React.FC = () => {
     if (composerControlsCompact) {
       setCodexSettingsOpen(false);
       setAccessModeOpen(false);
-      setTaskPickerOpen(false);
       setSkillsPopoverOpen(false);
     } else {
       setComposerMenuOpen(false);
@@ -11451,48 +11129,6 @@ const App: React.FC = () => {
         isSending={composerIsSending}
         steerSupported={steerSupported}
         steerReady={steerReady}
-        pendingLinkedTaskCount={pendingLinkedTasks.length}
-        taskRow={
-          <>
-            {hasPendingLinkedTasks && (
-              <div className="composer-task-row">
-                {pendingLinkedTasks.map((linkedTask) => (
-                  <div
-                    key={linkedTask.id}
-                    className={`composer-task-chip status-${linkedTask.lastStatus ?? 'linked'}`}
-                    title={linkedTask.description || linkedTask.title}
-                  >
-                    <SquareKanban size={13} />
-                    <span className="composer-task-title">{linkedTask.title}</span>
-                    <span className="composer-task-status">
-                      {linkedTaskStatusLabel(linkedTask.lastStatus)}
-                    </span>
-                    {linkedTask.lastStatus !== 'done' && !isSending && (
-                      <button
-                        type="button"
-                        className="composer-task-action done"
-                        onClick={() => markLinkedTaskDone(selectedThread.id, linkedTask.id)}
-                        title="Mark the task as done in Durango Tasks"
-                        aria-label={`Mark ${linkedTask.title} as done`}
-                      >
-                        <CircleCheck size={13} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="composer-task-action"
-                      onClick={() => unlinkTaskFromThread(selectedThread.id, linkedTask.id)}
-                      title="Unlink task"
-                      aria-label={`Unlink ${linkedTask.title}`}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        }
         mcpRow={
           <>
             {attachedOrionMcps.length > 0 && selectedThread && !isTerminalThread && (
@@ -11691,9 +11327,6 @@ const App: React.FC = () => {
                 title={`Options — ${agentSettingsSummary} · ${selectedAccessModeLabel}`}
               >
                 <Menu size={16} />
-                {linkedTaskIds.length > 0 && (
-                  <span className="task-link-count">{linkedTaskIds.length}</span>
-                )}
               </button>
 
               {composerMenuOpen &&
@@ -11766,43 +11399,6 @@ const App: React.FC = () => {
                         <div className="composer-menu-panel">{accessModeList}</div>
                       )}
                     </div>
-
-                    {!isTerminalThread && (
-                      <div className="composer-menu-group">
-                        <button
-                          type="button"
-                          className={`composer-menu-row ${composerMenuSection === 'tasks' ? 'open' : ''}`}
-                          onClick={() =>
-                            setComposerMenuSection((section) =>
-                              section === 'tasks' ? null : 'tasks'
-                            )
-                          }
-                          title={linkedTasksLabel}
-                        >
-                          <SquareKanban size={14} />
-                          <span className="composer-menu-row-label">Durango Tasks</span>
-                          <span className="composer-menu-row-value">
-                            {linkedTaskIds.length > 0 ? `${linkedTaskIds.length} linked` : 'None'}
-                          </span>
-                          <ChevronDown
-                            size={13}
-                            className={`model-trigger-chevron ${
-                              composerMenuSection === 'tasks' ? 'open' : ''
-                            }`}
-                          />
-                        </button>
-                        {composerMenuSection === 'tasks' && (
-                          <div className="composer-menu-panel embedded-picker">
-                            <TaskPickerPopover
-                              linkedTaskIds={linkedTaskIds}
-                              authenticated={accountState.authenticated}
-                              onSignIn={() => void handleStartAccountAuth()}
-                              onPick={toggleTaskOnSelectedThread}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
 
                     {!isTerminalThread && selectedThreadSkillProvider && (
                       <div className="composer-menu-group">
@@ -11947,31 +11543,6 @@ const App: React.FC = () => {
                   <div className="access-mode-popover">{accessModeList}</div>
                 )}
               </div>
-
-              {!isTerminalThread && (
-                <div className="task-picker-anchor" ref={taskPickerRef}>
-                  <button
-                    type="button"
-                    className={`model-trigger task-link-trigger ${linkedTaskIds.length > 0 ? 'linked' : ''}`}
-                    onClick={() => setTaskPickerOpen((open) => !open)}
-                    title={linkedTasksLabel}
-                    aria-label={linkedTasksLabel}
-                  >
-                    <SquareKanban size={15} />
-                    {linkedTaskIds.length > 1 && (
-                      <span className="task-link-count">{linkedTaskIds.length}</span>
-                    )}
-                  </button>
-                  {taskPickerOpen && (
-                    <TaskPickerPopover
-                      linkedTaskIds={linkedTaskIds}
-                      authenticated={accountState.authenticated}
-                      onSignIn={() => void handleStartAccountAuth()}
-                      onPick={toggleTaskOnSelectedThread}
-                    />
-                  )}
-                </div>
-              )}
 
               {!isTerminalThread && selectedThreadSkillProvider && (
                 <div className="task-picker-anchor" ref={skillsPickerRef}>
@@ -12174,8 +11745,6 @@ const App: React.FC = () => {
                           onMoveTasksCard={moveTasksCard}
                           onToggleTasksCard={toggleTasksCard}
                           onDismissTasksCard={dismissTasksCard}
-                          onMarkTaskDone={markLinkedTaskDone}
-                          onUnlinkTask={unlinkTaskFromThread}
                           onDismissBtwExchange={dismissBtwExchange}
                           onAuthenticateProvider={handleAuthenticateProvider}
                           onContinueRetryableError={handleContinueRetryableError}

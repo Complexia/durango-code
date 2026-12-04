@@ -23,7 +23,7 @@ assert.equal(asyncAnswerText(multiple, { 0: ['B'], 1: ['Mac', 'Linux'] }), 'Whic
 // Execute the renderer's shared recording path with a live run, then with a
 // run that completed before acknowledgement. Neither case may resend input.
 for (const running of [true, false]) {
-  const thread: any = { id: 'thread', messages: [{ id: 'agent', role: 'agent', content: 'Working', status: running ? 'running' : 'done' }], linkedTasks: [] };
+  const thread: any = { id: 'thread', messages: [{ id: 'agent', role: 'agent', content: 'Working', status: running ? 'running' : 'done' }] };
   const tracked = new Map<string, RunOutputMessageEntry>(running ? [['run', { threadId: 'thread', messageId: 'agent' }]] : []);
   let nextId = 0;
   const record = createRecordSteeredMessage({
@@ -36,14 +36,13 @@ for (const running of [true, false]) {
     updateThreadMessage: (_threadId: string, id: string, patch: object) => Object.assign(thread.messages.find((message: any) => message.id === id), patch),
     updateThread: (_threadId: string, patch: object) => Object.assign(thread, patch),
     updateThreadTranscript: () => {},
-    pushLinkedTaskStatus: () => {},
     addMessageToThread: (_threadId: string, message: object) => {
       const id = `new-${++nextId}`;
       thread.messages.push({ id, ...message });
       return id;
     },
   });
-  record('thread', 'run', { userContent: 'Which design?\nB', tasksToInject: [], turnAttachments: [] });
+  record('thread', 'run', { userContent: 'Which design?\nB', turnAttachments: [] });
   assert.equal(thread.messages.filter((message: any) => message.role === 'user').length, 1);
   assert.equal(thread.messages[1].content, 'Which design?\nB');
   assert.equal(thread.messages[0].status, 'done');

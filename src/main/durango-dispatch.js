@@ -300,14 +300,13 @@ export const buildMachinePayload = ({
 };
 
 /**
- * Where a dispatch was started: Run in Durango Code on a task, a chat, or the
- * API (labelled with the key's name, e.g. "Grok (MCP)").
+ * Where a dispatch was started: a chat, a bot, or the API (labelled with the
+ * key's name, e.g. "Grok (MCP)").
  */
 export const dispatchSourceLabel = (dispatch) => {
   // A bot's task from Durango (a reply in the cloud or on another machine).
   if (typeof dispatch?.bot === 'string' && dispatch.bot.trim()) return `your bot ${dispatch.bot.trim().slice(0, 80)}`;
   if (typeof dispatch?.botId === 'string' && dispatch.botId.trim()) return 'your bot';
-  if (dispatch?.origin === 'tasks') return 'Durango Tasks';
   if (dispatch?.origin === 'api') {
     const label = String(dispatch?.sourceLabel ?? '').trim().slice(0, 80);
     return label ? `${label} via Durango` : 'the Durango API';
@@ -315,9 +314,8 @@ export const dispatchSourceLabel = (dispatch) => {
   return 'Durango Chat';
 };
 
-/** The page the run was started from (the task, or the chat). */
-export const dispatchSourceUrl = (dispatch) =>
-  (dispatch?.origin === 'tasks' ? dispatch?.taskUrl : dispatch?.sourceChat?.url) ?? null;
+/** The page the run was started from (the chat). */
+export const dispatchSourceUrl = (dispatch) => dispatch?.sourceChat?.url ?? null;
 
 /** The turn's prompt: a provenance header, then what the user asked. */
 export const buildDispatchPrompt = (dispatch) => {
