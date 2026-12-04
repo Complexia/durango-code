@@ -116,6 +116,51 @@ export const clean = (value, max = NAME_MAX) => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
+export const sanitizeUrl = (url) => {
+  const cleaned = String(url ?? '')
+    .replace(INVISIBLE_CHARS_RE, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+  return cleaned || 'about:blank';
+};
+
+const mergeText = (items) => {
+  const merged = [];
+  for (const item of items) {
+    const last = merged[merged.length - 1];
+    if (item.text !== undefined && last?.text !== undefined) {
+      last.text = clean(`${last.text} ${item.text}`, PLAIN_TEXT_MAX);
+    } else {
+      merged.push(item.text !== undefined ? { text: item.text } : item);
+    }
+  }
+  return merged;
+};
+
+const describeShadowProps = (propsObj, rawValue, masked) => {
+  const parts = [];
+  if (propsObj && typeof propsObj === 'object') {
+    if (propsObj.level !== undefined && propsObj.level !== null) parts.push(`[level=${propsObj.level}]`);
+    const checked = propsObj.checked;
+    if (checked === 'true' || checked === true) parts.push('[checked]');
+    else if (checked === 'mixed') parts.push('[checked=mixed]');
+    const pressed = propsObj.pressed;
+    if (pressed === 'true' || pressed === true) parts.push('[pressed]');
+    const expanded = propsObj.expanded;
+    if (expanded === true || expanded === 'true') parts.push('[expanded]');
+    else if (expanded === false || expanded === 'false') parts.push('[collapsed]');
+    for (const name of BOOLEAN_PROPS) {
+      const value = propsObj[name];
+      if (value === true || value === 'true') parts.push(`[${name}]`);
+    }
+  }
+  if (rawValue !== undefined && rawValue !== null && rawValue !== '') {
+    const value = masked ? '••••••' : clean(rawValue, NAME_MAX);
+    if (value) parts.push(`[value=${JSON.stringify(value)}]`);
+  }
+  return parts;
+};
+
 const propertyMap = (node) => {
   const map = new Map();
   for (const property of node.properties ?? []) {
@@ -305,19 +350,6 @@ export const buildSnapshot = ({
     return mergeText(items);
   };
 
-  const mergeText = (items) => {
-    const merged = [];
-    for (const item of items) {
-      const last = merged[merged.length - 1];
-      if (item.text !== undefined && last?.text !== undefined) {
-        last.text = clean(`${last.text} ${item.text}`, PLAIN_TEXT_MAX);
-      } else {
-        merged.push(item.text !== undefined ? { text: item.text } : item);
-      }
-    }
-    return merged;
-  };
-
   // Build the full tree first so refs are allocated in consistent document order
   // and stay registered even when the serialized output is filtered.
   const allItems = [...buildTree(nodes)];
@@ -331,6 +363,100 @@ export const buildSnapshot = ({
     allItems.push({ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children });
   }
 
+  return formatSnapshotItems({
+    tabId,
+    url,
+    title,
+    allItems,
+    refCount,
+    maxChars,
+    notes,
+    interactiveOnly,
+    query,
+  });
+};
+
+/**
+ * Formats a structured tree produced by the Shadow Engine (`__durangoShadow.snapshot()`)
+ * through the exact same filtering, header/notes formatting, URL sanitization,
+ * plain-text budget, truncation, and ref allocation rules as CDP `buildSnapshot`.
+ */
+export const buildSnapshotFromShadowTree = ({
+  tabId,
+  url,
+  title,
+  tree = [],
+  allocateRef,
+  maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  notes = [],
+  interactiveOnly = false,
+  query = '',
+}) => {
+  let refCount = 0;
+
+  const visitList = (nodes) => {
+    const items = [];
+    for (const node of nodes ?? []) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.t !== undefined || node.text !== undefined) {
+        const text = clean(node.t ?? node.text, PLAIN_TEXT_MAX);
+        if (text) items.push({ text });
+        continue;
+      }
+      const role = String(node.r ?? node.role ?? '');
+      if (SKIPPED_ROLES.has(role)) continue;
+      if (DOCUMENT_ROLES.has(role)) {
+        items.push(...visitList(node.c ?? node.children));
+        continue;
+      }
+      const name = clean(node.n ?? node.name);
+      const masked = Boolean(node.m ?? node.masked);
+      const propParts = describeShadowProps(node.p ?? node.props, node.v ?? node.value, masked);
+      if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) {
+        items.push(...visitList(node.c ?? node.children));
+        continue;
+      }
+      const shadowId = typeof node.id === 'number' ? node.id : typeof node.sid === 'number' ? node.sid : undefined;
+      const ref =
+        shadowId !== undefined && allocateRef
+          ? allocateRef(null, { shadowId })
+          : null;
+      if (ref) refCount += 1;
+      let children = visitList(node.c ?? node.children);
+      if (name && children.length > 0 && children.every((item) => item.text !== undefined)) {
+        const joined = clean(children.map((item) => item.text).join(' '), TEXT_MAX);
+        if (joined === name || name.includes(joined) || joined.includes(name)) children = [];
+      }
+      items.push({ role: role || 'unknown', name, ref, props: propParts, children });
+    }
+    return mergeText(items);
+  };
+
+  const allItems = visitList(tree);
+  return formatSnapshotItems({
+    tabId,
+    url,
+    title,
+    allItems,
+    refCount,
+    maxChars,
+    notes,
+    interactiveOnly,
+    query,
+  });
+};
+
+const formatSnapshotItems = ({
+  tabId,
+  url,
+  title,
+  allItems,
+  refCount,
+  maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  notes = [],
+  interactiveOnly = false,
+  query = '',
+}) => {
   const queryRaw = typeof query === 'string' ? query : '';
   const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
   let visibleItems = allItems;
@@ -341,7 +467,7 @@ export const buildSnapshot = ({
     visibleItems = filterInteractive(visibleItems, null);
   }
 
-  const resolvedUrl = url || 'about:blank';
+  const resolvedUrl = sanitizeUrl(url);
   const cleanTitle = clean(title) || '';
   const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)}`, ...notes];
   const budget = clampSnapshotMaxChars(maxChars);

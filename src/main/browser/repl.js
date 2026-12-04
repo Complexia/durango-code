@@ -52,7 +52,6 @@ const ALLOWED_TOOLS = new Set([
 const STRING_RETURN_TOOLS = new Set([
   'browser_status',
   'browser_console',
-  'browser_network',
   'browser_resize',
   'browser_close',
 ]);
@@ -78,6 +77,9 @@ const CAMEL_TO_SNAKE = Object.freeze({
   textGone: 'text_gone',
   urlIncludes: 'url_includes',
   failedOnly: 'failed_only',
+  jsonOnly: 'json_only',
+  requestId: 'request_id',
+  includeBody: 'include_body',
   promptText: 'prompt_text',
   includeUserTabs: 'include_user_tabs',
 });
@@ -629,6 +631,48 @@ export const createBrowserReplManager = ({
 
       if (STRING_RETURN_TOOLS.has(toolName)) {
         return text;
+      }
+
+      if (toolName === 'browser_network') {
+        const data = scrubbedResult?.data && typeof scrubbedResult.data === 'object' ? scrubbedResult.data : null;
+        const entries = Array.isArray(data?.entries)
+          ? data.entries.map((entry) => {
+              const mapped = {
+                requestId: entry.requestId ?? '',
+                method: entry.method ?? 'GET',
+                url: entry.url ?? '',
+                status: entry.status ?? null,
+                statusText: entry.statusText ?? '',
+                type: entry.type ?? '',
+                mimeType: entry.mimeType ?? '',
+                ok: entry.ok ?? null,
+                failed: entry.failed === true,
+                ...(entry.errorText ? { errorText: entry.errorText } : {}),
+                hasJsonBody: entry.hasJsonBody === true,
+                ...(entry.jsonShape ? { shape: entry.jsonShape, jsonShape: entry.jsonShape } : {}),
+                ...(entry.byteLength !== undefined ? { byteLength: entry.byteLength } : {}),
+                ...(entry.slice ? { slice: entry.slice } : {}),
+                ...(entry.pathFound !== undefined ? { pathFound: entry.pathFound } : {}),
+              };
+              if (entry.jsonBody !== undefined) {
+                mapped.json = entry.jsonBody;
+                mapped.body = entry.jsonBody;
+              }
+              return mapped;
+            })
+          : [];
+        const out = {
+          text,
+          mode: data?.mode || 'list',
+          entries,
+          totalCount: data?.totalCount ?? entries.length,
+          matchedCount: data?.matchedCount ?? entries.length,
+        };
+        if (entries.length === 1 && entries[0].json !== undefined) {
+          out.json = entries[0].json;
+          out.body = entries[0].body;
+        }
+        return out;
       }
 
       if (toolName === 'browser_open') {

@@ -27,6 +27,14 @@ import {
   navigationTimeout,
   settlePendingPress,
 } from './actions.js';
+import { redactSecrets } from '../secret-requests.js';
+import { createChromeWsServer } from './ws-transport.js';
+import {
+  createInFlightNetworkTracker,
+  redactJsonSecrets,
+  sanitizeCapturedUrl,
+} from './network-capture.js';
+import { invalidateShadowEngine } from './shadow-engine.js';
 
 export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 // Deterministic extension ID derived from the RSA-2048 public key in
@@ -36,6 +44,7 @@ export const MAX_HOST_TO_EXTENSION_BYTES = 1024 * 1024;
 
 const UNIX_SOCKET_MAX_PATH_BYTES = 100;
 const RPC_DEFAULT_TIMEOUT_MS = 15_000;
+const WS_DROP_RPC_GRACE_MS = 250;
 const AUTH_HANDSHAKE_TIMEOUT_MS = 5_000;
 const RECONNECT_GRACE_MS = 10 * 60_000;
 const MAX_INCOMING_LINE_CHARS = 32 * 1024 * 1024;
@@ -588,6 +597,7 @@ export const createChromeBridge = ({
   reconnectGraceMs = RECONNECT_GRACE_MS,
 } = {}) => {
   const expectedAuthToken = String(authToken || '').trim() || crypto.randomBytes(32).toString('hex');
+  let wsToken = crypto.randomBytes(32).toString('hex');
 
   let server = null;
   let activeSocket = null;
@@ -606,6 +616,8 @@ export const createChromeBridge = ({
   // Preserves agent tab ownership and IDs across brief extension disconnects,
   // keyed by `${profileId}:${chromeTabId}` so profiles can never collide.
   const disconnectedTabRegistry = new Map();
+
+  let wsServer = null;
 
   const rememberIdleClosedTab = (id) => {
     idleClosedTabIds.delete(id);
@@ -648,6 +660,7 @@ export const createChromeBridge = ({
     id: tab.id,
     backend: 'chrome',
     chromeTabId: tab.chromeTabId,
+    inAgentWindow: Boolean(tab.inAgentWindow),
     threadId: tab.threadId,
     agentId: tab.agentId,
     ownerKey: tab.ownerKey,
@@ -665,6 +678,8 @@ export const createChromeBridge = ({
     const all = [...tabs.values()];
     return {
       connected: isConnected(),
+      wsPort: wsServer?.port ?? null,
+      wsConnected: Boolean(wsServer?.isConnected()),
       profileId: activeProfileId,
       extensionVersion: connectedExtensionVersion,
       tabCount: all.length,
@@ -688,9 +703,16 @@ export const createChromeBridge = ({
   const rejectAllPending = (reason) => {
     for (const [id, entry] of pendingRpc.entries()) {
       clearTimeout(entry.timer);
+      clearTimeout(entry.dropTimer);
       pendingRpc.delete(id);
       entry.reject(new Error(reason));
     }
+  };
+
+  const rotateWsToken = () => {
+    wsToken = crypto.randomBytes(32).toString('hex');
+    wsServer?.setAuthToken?.(wsToken);
+    return wsToken;
   };
 
   const rpc = (method, params = {}, timeoutMs = rpcTimeoutMs) => {
@@ -701,21 +723,43 @@ export const createChromeBridge = ({
     }
     const id = nextRpcId++;
     const payload = JSON.stringify({ id, method, params });
-    if (Buffer.byteLength(payload, 'utf8') > MAX_HOST_TO_EXTENSION_BYTES) {
+    const useWs = Boolean(wsServer?.isConnected());
+    if (!useWs && Buffer.byteLength(payload, 'utf8') > MAX_HOST_TO_EXTENSION_BYTES) {
       return Promise.reject(
         new Error(`Chrome extension RPC "${method}" exceeds Chrome's 1 MiB native messaging limit.`)
       );
     }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const entry = {
+        resolve,
+        reject,
+        timer: null,
+        dropTimer: null,
+        transport: 'native',
+        method,
+      };
+      entry.timer = setTimeout(() => {
+        clearTimeout(entry.dropTimer);
         pendingRpc.delete(id);
         reject(new Error(`Chrome extension RPC "${method}" timed out after ${Math.round(timeoutMs / 1000)} s.`));
       }, timeoutMs);
-      pendingRpc.set(id, { resolve, reject, timer });
+      pendingRpc.set(id, entry);
       try {
-        activeSocket.write(`${payload}\n`);
+        let sentViaWs = false;
+        if (useWs) {
+          sentViaWs = wsServer.send(payload);
+        }
+        if (sentViaWs) {
+          entry.transport = 'ws';
+        } else {
+          if (Buffer.byteLength(payload, 'utf8') > MAX_HOST_TO_EXTENSION_BYTES) {
+            throw new Error(`Chrome extension RPC "${method}" exceeds Chrome's 1 MiB native messaging limit.`);
+          }
+          activeSocket.write(`${payload}\n`);
+        }
       } catch (error) {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
+        clearTimeout(entry.dropTimer);
         pendingRpc.delete(id);
         reject(error);
       }
@@ -855,6 +899,8 @@ export const createChromeBridge = ({
     }
     tab.pendingPress = null;
     tab.dialog = null;
+    invalidateShadowEngine(tab);
+    tab.inFlightNetwork?.clear();
     tab.focusEmulated = false;
     tab.enabledOopifSessions?.clear();
     tab.secretTaintedNodes?.clear();
@@ -906,6 +952,7 @@ export const createChromeBridge = ({
       if (typeof raw.loading === 'boolean') tab.loading = raw.loading;
       if (typeof raw.active === 'boolean') tab.active = raw.active;
       if (typeof raw.windowId === 'number') tab.windowId = raw.windowId;
+      if (typeof raw.inAgentWindow === 'boolean') tab.inAgentWindow = raw.inAgentWindow;
 
       // Apply authoritative ownership overrides (fixes onCreated racing ahead
       // of open_tab returning its authoritative agent ownership).
@@ -985,6 +1032,7 @@ export const createChromeBridge = ({
       backend: 'chrome',
       chromeTabId: raw.tabId,
       windowId: raw.windowId ?? null,
+      inAgentWindow: Boolean(raw.inAgentWindow),
       ownerKey: merged.ownerKey ?? USER_OWNER,
       threadId: merged.threadId ?? null,
       agentId: merged.agentId ?? null,
@@ -1012,7 +1060,10 @@ export const createChromeBridge = ({
         return this.loading;
       },
       refs: createRefState(),
-      telemetry: createTabTelemetry(),
+      shadowWorld: null,
+      shadowLastTree: null,
+      telemetry: createTabTelemetry({ redactString: (text) => redactSecrets(text) }),
+      inFlightNetwork: createInFlightNetworkTracker(),
       mainFrameId: null,
       autoAttachEnabled: false,
       enabledOopifSessions: new Set(),
@@ -1047,12 +1098,19 @@ export const createChromeBridge = ({
       if (tab.controller === 'user') throw new Error(`The user is controlling tab ${tab.id}; wait or ask them.`);
     };
 
+    tab.getInFlightNetworkState = () => tab.inFlightNetwork.getState();
+    tab.waitForNetworkQuiet = (opts) => tab.inFlightNetwork.waitForQuiet(opts);
+    tab.captureFast = async ({ format = 'jpeg', quality = 70, clip = null, preferVisibleTab = false } = {}) =>
+      rpc('capture_tab', { tabId: tab.chromeTabId, format, quality, clip, preferVisibleTab }, 10_000);
+
     tab.ensureAwake = async () => {
       if (tab.controller !== 'agent' || !tabs.has(tab.id) || !isConnected()) return;
-      if (!tab.active) {
+      // Only activate tabs inside Durango's dedicated background agent window —
+      // NEVER switch tabs or steal focus inside the user's own Chrome window!
+      if (tab.inAgentWindow === true && !tab.active) {
         await rpc('activate_tab', { tabId: tab.chromeTabId }, 2_000)
-          .then(() => {
-            markTabActive(tab);
+          .then((res) => {
+            if (!res?.skippedUserWindow && !res?.skippedUserControlledTab) markTabActive(tab);
           })
           .catch(() => {});
       }
@@ -1094,25 +1152,46 @@ export const createChromeBridge = ({
       return tab.telemetry.getConsole({ level, clear });
     };
 
-    tab.getNetwork = async ({ failedOnly = false, clear = false } = {}) => {
+    const scrubNetworkEntry = (entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const next = {
+        ...entry,
+        url: sanitizeCapturedUrl(entry.url || '', { redactString: (text) => redactSecrets(text) }),
+      };
+      if (next.jsonBody !== undefined) {
+        next.jsonBody = redactJsonSecrets(next.jsonBody, { redactString: (text) => redactSecrets(text) });
+      }
+      return redactSecrets(next);
+    };
+
+    tab.getNetwork = async ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
+      const targetReqId = requestId !== null && requestId !== undefined ? String(requestId).trim() : '';
       if (isConnected()) {
         try {
-          const res = await rpc(
-            'get_telemetry',
-            { tabId: tab.chromeTabId, kind: 'network', failedOnly, clear },
-            3_000
-          );
+          const rpcParams = {
+            tabId: tab.chromeTabId,
+            kind: 'network',
+            failedOnly,
+            clear,
+            ...(includeBody ? { includeBody: true } : {}),
+            ...(targetReqId ? { requestId: targetReqId } : {}),
+          };
+          const res = await rpc('get_telemetry', rpcParams, 5_000);
           if (Array.isArray(res?.entries)) {
             const local = tab.telemetry.getNetwork({ failedOnly, clear });
-            if (local.length === 0) return res.entries;
-            if (res.entries.length === 0) return local;
-            return [...res.entries, ...local].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+            const combined =
+              local.length === 0
+                ? res.entries
+                : res.entries.length === 0
+                  ? local
+                  : [...res.entries, ...local].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+            return combined.map(scrubNetworkEntry);
           }
         } catch (error) {
           if (!/unknown method/i.test(String(error?.message || error))) throw error;
         }
       }
-      return tab.telemetry.getNetwork({ failedOnly, clear });
+      return tab.telemetry.getNetwork({ failedOnly, clear }).map(scrubNetworkEntry);
     };
 
     tab.waitForLoadSettle = (maxMs = 2_000) => {
@@ -1308,6 +1387,7 @@ export const createChromeBridge = ({
       const entry = pendingRpc.get(message.id);
       pendingRpc.delete(message.id);
       clearTimeout(entry.timer);
+      clearTimeout(entry.dropTimer);
       if (message.ok === false) {
         entry.reject(new Error(String(message.error || 'Chrome extension RPC failed.')));
       } else {
@@ -1329,10 +1409,31 @@ export const createChromeBridge = ({
       connectedExtensionVersion =
         typeof message.version === 'string' && message.version.trim() ? message.version.trim() : null;
       syncTabs(message.tabs, { profileId });
+      wsServer?.dropClient(1000, 'Session rotated');
+      const nextWsToken = rotateWsToken();
       try {
-        activeSocket?.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId })}\n`);
+        const ack = {
+          event: 'hello_ack',
+          ok: true,
+          profileId,
+          ...(wsServer?.port ? { wsPort: wsServer.port, wsToken: nextWsToken } : {}),
+        };
+        activeSocket?.write(`${JSON.stringify(ack)}\n`);
       } catch {}
       scheduleState();
+      return;
+    }
+
+    if (event === 'net_activity') {
+      const id = chromeToDurangoId.get(message.tabId);
+      const tab = id ? tabs.get(id) : null;
+      if (tab) {
+        if (message.phase === 'start') {
+          tab.inFlightNetwork.onRequestStart(message.requestId, message.type, message.url);
+        } else if (message.phase === 'end') {
+          tab.inFlightNetwork.onRequestEnd(message.requestId);
+        }
+      }
       return;
     }
 
@@ -1442,6 +1543,8 @@ export const createChromeBridge = ({
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.dialog = null;
+        invalidateShadowEngine(tab);
+        tab.inFlightNetwork?.clear();
         invalidateRefs(tab.refs, 'detached');
         if (message.reason === 'canceled_by_user') {
           tab.controller = 'user';
@@ -1481,6 +1584,8 @@ export const createChromeBridge = ({
         tab.oopifOwnerNodes.clear();
         tab.secretTaintedNodes?.clear();
         tab.secretTaintedByEval = false;
+        invalidateShadowEngine(tab);
+        tab.inFlightNetwork?.clear();
         invalidateRefs(tab.refs, 'navigation');
         scheduleState();
       } else if (method === 'Page.navigatedWithinDocument' && !sessionId) {
@@ -1523,10 +1628,14 @@ export const createChromeBridge = ({
         tab.telemetry.recordConsole(params);
       } else if (method === 'Network.requestWillBeSent') {
         tab.telemetry.recordNetworkRequest(params);
+        tab.inFlightNetwork.onRequestStart(params?.requestId, params?.type, params?.request?.url);
       } else if (method === 'Network.responseReceived') {
         tab.telemetry.recordNetworkResponse(params);
+      } else if (method === 'Network.loadingFinished') {
+        tab.inFlightNetwork.onRequestEnd(params?.requestId);
       } else if (method === 'Network.loadingFailed') {
         tab.telemetry.recordNetworkFailed(params);
+        tab.inFlightNetwork.onRequestEnd(params?.requestId);
       } else if (method === 'Target.attachedToTarget') {
         if (params?.sessionId && params?.targetInfo) {
           tab.oopifSessions.set(params.sessionId, {
@@ -1577,6 +1686,7 @@ export const createChromeBridge = ({
       // ownership state across the handoff before closing the stale socket.
       const previous = activeSocket;
       snapshotTabsForReconnect(activeProfileId);
+      wsServer?.dropClient(1000, 'Replaced by newer connection');
       activeSocket = null;
       connectedExtensionVersion = null;
       rejectAllPending('Replaced by a newer Chrome extension connection.');
@@ -1592,8 +1702,16 @@ export const createChromeBridge = ({
         ? helloMessage.version.trim()
         : null;
     syncTabs(helloMessage.tabs, { profileId: incomingProfileId });
+    wsServer?.dropClient(1000, 'Session rotated');
+    const nextWsToken = rotateWsToken();
     try {
-      socket.write(`${JSON.stringify({ event: 'hello_ack', ok: true, profileId: incomingProfileId })}\n`);
+      const ack = {
+        event: 'hello_ack',
+        ok: true,
+        profileId: incomingProfileId,
+        ...(wsServer?.port ? { wsPort: wsServer.port, wsToken: nextWsToken } : {}),
+      };
+      socket.write(`${JSON.stringify(ack)}\n`);
     } catch {}
     scheduleState();
     return true;
@@ -1696,6 +1814,8 @@ export const createChromeBridge = ({
       clearTimeout(authTimer);
       if (activeSocket === socket) {
         snapshotTabsForReconnect(activeProfileId);
+        wsServer?.dropClient(1000, 'Native Messaging disconnected');
+        rotateWsToken();
         activeSocket = null;
         activeProfileId = null;
         connectedExtensionVersion = null;
@@ -1710,22 +1830,62 @@ export const createChromeBridge = ({
     socket.on('error', onEnd);
   };
 
+  wsServer = createChromeWsServer({
+    authToken: wsToken,
+    expectedExtensionId: DURANGO_CHROME_EXTENSION_ID,
+    onAuthenticated: ({ profileId }) => {
+      if (!isConnected() || !activeProfileId || !profileId || profileId !== activeProfileId) {
+        return false;
+      }
+      scheduleState();
+      return true;
+    },
+    onMessage: (message) => {
+      handleMessage(message, null);
+    },
+    onClose: () => {
+      // Only WS dropped; Native Messaging socket may still be alive. Give in-flight
+      // WS-sent RPCs a brief grace window in case a reply was already written onto
+      // the Native Messaging fallback channel, then reject instead of hanging 15s.
+      for (const [id, entry] of pendingRpc.entries()) {
+        if (entry.transport === 'ws' && !entry.dropTimer) {
+          entry.dropTimer = setTimeout(() => {
+            if (!pendingRpc.has(id)) return;
+            pendingRpc.delete(id);
+            clearTimeout(entry.timer);
+            entry.reject(
+              new Error(`Chrome extension WebSocket disconnected while awaiting RPC "${entry.method}".`)
+            );
+          }, WS_DROP_RPC_GRACE_MS);
+          entry.dropTimer.unref?.();
+        }
+      }
+      scheduleState();
+    },
+  });
+
   const start = async () => {
     if (server || !socketPath) return;
     if (process.platform !== 'win32') {
       await ensureVerifiedOwnerDir(path.dirname(socketPath));
       await fs.unlink(socketPath).catch(() => {});
     }
+    await wsServer.start();
     const nextServer = net.createServer(attachSocket);
-    await new Promise((resolve, reject) => {
-      const onError = (error) => reject(error);
-      nextServer.once('error', onError);
-      nextServer.listen(socketPath, () => {
-        nextServer.off('error', onError);
-        nextServer.on('error', (error) => console.error('Chrome bridge server error:', error));
-        resolve();
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => reject(error);
+        nextServer.once('error', onError);
+        nextServer.listen(socketPath, () => {
+          nextServer.off('error', onError);
+          nextServer.on('error', (error) => console.error('Chrome bridge server error:', error));
+          resolve();
+        });
       });
-    });
+    } catch (error) {
+      await wsServer.close().catch(() => {});
+      throw error;
+    }
     if (process.platform !== 'win32') {
       await fs.chmod(socketPath, 0o600).catch(() => {});
     }
@@ -1740,12 +1900,14 @@ export const createChromeBridge = ({
     rejectAllPending('Durango Code is shutting down.');
     for (const tab of [...tabs.values()]) {
       if (tab.idleCloseTimer) clearTimeout(tab.idleCloseTimer);
+      tab.inFlightNetwork?.clear();
     }
     tabs.clear();
     chromeToDurangoId.clear();
     disconnectedTabRegistry.clear();
     activeProfileId = null;
     connectedExtensionVersion = null;
+    await wsServer?.close().catch(() => {});
     if (activeSocket) {
       try {
         activeSocket.destroy();
@@ -1901,7 +2063,7 @@ export const createChromeBridge = ({
 
     const res = await rpc('open_tab', {
       url: 'about:blank',
-      active: true,
+      active: false,
       ownerKey,
       threadId: caller.threadId,
       agentId: caller.agentId ?? null,
@@ -1922,7 +2084,7 @@ export const createChromeBridge = ({
     });
     touch(tab, caller);
     if (targetUrl === 'about:blank') {
-      return { tab, text: `Opened Chrome tab ${tab.id} (blank, in your signed-in Chrome "Durango" group).` };
+      return { tab, text: `Opened Chrome tab ${tab.id} (blank, in Durango's background Chrome window).` };
     }
     try {
       const navigation = await runOnTab(
@@ -1979,6 +2141,10 @@ export const createChromeBridge = ({
   return {
     socketPath,
     authToken: expectedAuthToken,
+    get wsPort() {
+      return wsServer?.port ?? null;
+    },
+    isWsConnected: () => Boolean(wsServer?.isConnected()),
     tabs,
     get parents() {
       return parents;

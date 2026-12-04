@@ -207,6 +207,7 @@ export const createRefState = () => ({
   first: 1,
   map: new Map(),
   sessions: new Map(),
+  shadowIds: new Map(),
   byNode: new Map(),
   invalidated: null,
   navigatedBefore: 0,
@@ -216,21 +217,36 @@ export const createRefState = () => ({
 /** Starts a new snapshot generation; returns an allocator for its refs. */
 export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
   refs.generation += 1;
-  const shouldPreserve = preserveExisting && !refs.invalidated && refs.map.size > 0;
+  const prevShadowSize = refs.shadowIds?.size ?? 0;
+  const shouldPreserve = preserveExisting && !refs.invalidated && (refs.map.size > 0 || prevShadowSize > 0);
   const prevByNode = shouldPreserve ? (refs.byNode ?? new Map()) : null;
   if (!shouldPreserve) {
     refs.first = refs.next;
   }
   refs.map = new Map();
   refs.sessions = new Map();
+  refs.shadowIds = new Map();
   refs.byNode = new Map();
   refs.invalidated = null;
-  return (backendNodeId, sessionId = null) => {
-    const nodeKey = `${sessionId || ''}:${backendNodeId}`;
+  return (backendNodeId, sessionIdOrOpts = null) => {
+    let sessionId = null;
+    let shadowId;
+    if (typeof sessionIdOrOpts === 'string') {
+      sessionId = sessionIdOrOpts;
+    } else if (sessionIdOrOpts && typeof sessionIdOrOpts === 'object') {
+      sessionId = sessionIdOrOpts.sessionId ?? null;
+      if (sessionIdOrOpts.shadowId !== undefined && sessionIdOrOpts.shadowId !== null) {
+        shadowId = sessionIdOrOpts.shadowId;
+      }
+    }
+    const nodeKey =
+      shadowId !== undefined
+        ? `shadow:${shadowId}`
+        : `${sessionId || ''}:${backendNodeId}`;
     let ref;
     if (prevByNode && prevByNode.has(nodeKey)) {
       const existing = prevByNode.get(nodeKey);
-      if (existing && !refs.map.has(existing)) {
+      if (existing && !refs.map.has(existing) && !refs.shadowIds.has(existing)) {
         ref = existing;
       }
     }
@@ -238,7 +254,12 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
       ref = `e${refs.next}`;
       refs.next += 1;
     }
-    refs.map.set(ref, backendNodeId);
+    if (backendNodeId !== undefined && backendNodeId !== null) {
+      refs.map.set(ref, backendNodeId);
+    }
+    if (shadowId !== undefined) {
+      refs.shadowIds.set(ref, shadowId);
+    }
     if (!refs.byNode.has(nodeKey)) refs.byNode.set(nodeKey, ref);
     if (sessionId) refs.sessions.set(ref, sessionId);
     return ref;
@@ -248,6 +269,7 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
 export const invalidateRefs = (refs, reason) => {
   refs.map = new Map();
   refs.sessions = new Map();
+  refs.shadowIds = new Map();
   refs.byNode = new Map();
   refs.first = refs.next;
   refs.invalidated = reason;
@@ -258,16 +280,23 @@ export const invalidateRefs = (refs, reason) => {
   }
 };
 
-/** Resolves a ref to its backendDOMNodeId (and optional OOPIF sessionId) or explains why it can't. */
+/** Resolves a ref to its backendDOMNodeId / shadowId (and optional OOPIF sessionId) or explains why it can't. */
 export const resolveRef = (refs, ref) => {
   const value = String(ref ?? '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
   const match = /^e(\d+)$/.exec(value);
   if (!match) return { ok: false, reason: `"${ref}" is not a snapshot ref (refs look like e12).` };
-  if (refs.map.has(value)) {
+  const hasBackend = refs.map.has(value);
+  const hasShadow = Boolean(refs.shadowIds?.has(value));
+  if (hasBackend || hasShadow) {
+    const backendNodeId = hasBackend ? refs.map.get(value) : undefined;
     const sessionId = refs.sessions?.get(value);
-    return sessionId
-      ? { ok: true, backendNodeId: refs.map.get(value), sessionId }
-      : { ok: true, backendNodeId: refs.map.get(value) };
+    const shadowId = hasShadow ? refs.shadowIds.get(value) : undefined;
+    return {
+      ok: true,
+      backendNodeId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(shadowId !== undefined ? { shadowId } : {}),
+    };
   }
   const number = Number(match[1]);
   if (refs.generation === 0) return { ok: false, reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };

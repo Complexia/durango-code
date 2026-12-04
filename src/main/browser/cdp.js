@@ -27,6 +27,7 @@ export const createCdp = (
     onConsole,
     onNetworkRequest,
     onNetworkResponse,
+    onNetworkFinished,
     onNetworkFailed,
     onTargetAttached,
     onTargetDetached,
@@ -76,6 +77,8 @@ export const createCdp = (
       onNetworkRequest?.(params);
     } else if (method === 'Network.responseReceived') {
       onNetworkResponse?.(params);
+    } else if (method === 'Network.loadingFinished') {
+      onNetworkFinished?.(params);
     } else if (method === 'Network.loadingFailed') {
       onNetworkFailed?.(params);
     } else if (method === 'Target.attachedToTarget') {

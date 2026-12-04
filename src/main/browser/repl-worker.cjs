@@ -536,8 +536,15 @@ function runBrowserReplWorker(req) {
         console(opts) {
           return runTool('browser_console', withTab(isPlainObj(opts) ? opts : {}));
         },
-        network(opts) {
-          return runTool('browser_network', withTab(isPlainObj(opts) ? opts : {}));
+        async network(opts) {
+          const args =
+            typeof opts === 'string'
+              ? { urlIncludes: opts }
+              : isPlainObj(opts)
+                ? Object.assign({}, opts)
+                : {};
+          const res = await runTool('browser_network', withTab(args));
+          return attachTextToString(res);
         },
         resize(opts) {
           return runTool('browser_resize', withTab(isPlainObj(opts) ? opts : {}));

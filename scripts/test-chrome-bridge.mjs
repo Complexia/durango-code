@@ -378,11 +378,18 @@ try {
     const fakeTabs = new Map([
       [10, { id: 10, windowId: 1, url: 'https://mail.example.com', title: 'Mail', active: true, status: 'complete' }],
     ]);
+    const fakeWindows = new Map([[1, { id: 1, focused: true }]]);
+    let nextFakeWindowId = 2;
     let nextFakeTabId = 50;
     const groupedTabs = [];
+    const groupCalls = [];
     const detachedCalls = [];
     const sendCommandCalls = [];
+    const windowCreateCalls = [];
+    const windowUpdateCalls = [];
+    const tabUpdateCalls = [];
     let removeShouldFail = false;
+    let delayedResponseBodyResolve = null;
 
     const listeners = {
       onEvent: [],
@@ -390,6 +397,9 @@ try {
       onRemoved: [],
       onUpdated: [],
       onCreated: [],
+      onAttached: [],
+      onActivated: [],
+      onWindowRemoved: [],
       onMessage: [],
       onAlarm: [],
       onInstalled: [],
@@ -474,23 +484,72 @@ try {
           query: async () => [],
           update: async () => {},
         },
+        windows: {
+          create: async (opts = {}) => {
+            windowCreateCalls.push(opts);
+            const winId = nextFakeWindowId++;
+            const tab = {
+              id: nextFakeTabId++,
+              windowId: winId,
+              url: opts.url || 'about:blank',
+              title: '',
+              active: true,
+              status: 'loading',
+            };
+            fakeWindows.set(winId, { id: winId, focused: Boolean(opts.focused), tabs: [tab] });
+            fakeTabs.set(tab.id, tab);
+            for (const fn of listeners.onCreated) fn(tab);
+            return { id: winId, focused: Boolean(opts.focused), tabs: [tab] };
+          },
+          get: async (winId) => {
+            const win = fakeWindows.get(winId);
+            if (!win) throw new Error(`No window ${winId}`);
+            return win;
+          },
+          update: async (winId, opts) => {
+            windowUpdateCalls.push({ winId, opts });
+            const win = fakeWindows.get(winId);
+            if (win && typeof opts?.focused === 'boolean') win.focused = opts.focused;
+            return win;
+          },
+          onRemoved: { addListener: (fn) => listeners.onWindowRemoved.push(fn) },
+        },
         tabs: {
-          query: async () => [...fakeTabs.values()],
+          query: async (filter = {}) =>
+            [...fakeTabs.values()].filter((t) =>
+              filter && typeof filter.windowId === 'number' ? t.windowId === filter.windowId : true
+            ),
           get: async (id) => {
             const t = fakeTabs.get(id);
             if (!t) throw new Error(`No tab ${id}`);
             return t;
           },
-          create: async ({ url, active }) => {
-            const tab = { id: nextFakeTabId++, windowId: 1, url, title: '', active: Boolean(active), status: 'loading' };
+          create: async ({ url, active, windowId = 1 }) => {
+            const tab = { id: nextFakeTabId++, windowId, url, title: '', active: Boolean(active), status: 'loading' };
+            if (active) {
+              for (const other of fakeTabs.values()) {
+                if (other.windowId === windowId) other.active = false;
+              }
+            }
             fakeTabs.set(tab.id, tab);
             // Fire chrome.tabs.onCreated BEFORE tabs.create resolves (the real Chrome race!)
             for (const fn of listeners.onCreated) fn(tab);
             return tab;
           },
-          group: async ({ tabIds }) => {
+          group: async ({ tabIds, groupId, createProperties } = {}) => {
+            groupCalls.push({ tabIds: [...tabIds], groupId, createProperties });
             groupedTabs.push(...tabIds);
-            return 1;
+            // Simulate real Chrome: without createProperties.windowId, Chrome creates
+            // the new group in WINDOW_ID_CURRENT (user window 1) and moves the tabs there!
+            if (groupId === undefined) {
+              const targetWindowId =
+                typeof createProperties?.windowId === 'number' ? createProperties.windowId : 1;
+              for (const id of tabIds) {
+                const t = fakeTabs.get(id);
+                if (t) t.windowId = targetWindowId;
+              }
+            }
+            return groupId ?? 1;
           },
           remove: async (tabId) => {
             if (removeShouldFail) throw new Error('Tab cannot be closed right now');
@@ -498,13 +557,23 @@ try {
             for (const fn of listeners.onRemoved) fn(tabId);
           },
           update: async (tabId, props) => {
+            tabUpdateCalls.push({ tabId, props });
             const t = fakeTabs.get(tabId);
-            if (t && props.url) t.url = props.url;
+            if (t) {
+              if (props.url) t.url = props.url;
+              if (props.active === true) {
+                for (const other of fakeTabs.values()) {
+                  if (other.windowId === t.windowId) other.active = other.id === tabId;
+                }
+              }
+            }
             return t;
           },
           onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
           onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
           onCreated: { addListener: (fn) => listeners.onCreated.push(fn) },
+          onAttached: { addListener: (fn) => listeners.onAttached.push(fn) },
+          onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
         },
         debugger: {
           attach: async () => {},
@@ -513,6 +582,35 @@ try {
           },
           sendCommand: async (target, method, params) => {
             sendCommandCalls.push({ target, method, params });
+            if (method === 'Network.getResponseBody' && params?.requestId === 'bg-json-1') {
+              return {
+                body: JSON.stringify({
+                  items: [{ id: 1, name: 'Order Alpha' }],
+                  authorization: 'Bearer bg-secret-token-xyz',
+                  access_token: 'tok-leak-999',
+                  token: 'plain-tok-999',
+                  session_id: 'sess-999',
+                  cookies: 'all=cookies',
+                  credentials: 'cred-999',
+                  passphrase: 'pass-phrase-999',
+                  'x-api-key': 'xak-999',
+                  'x-auth-token': 'xat-999',
+                  signing_secret: 'sig-sec-999',
+                  webhook_secret: 'wh-sec-999',
+                  secret_key: 'sk-999',
+                  api_key: ['sk', 'live', 'secret', '123'].join('_'),
+                  password: 'hunter2-bg',
+                  cookie: 'sid=secret-cookie',
+                  ref: 'dsr_abcdef0123456789abcdef0123456789',
+                }),
+                base64Encoded: false,
+              };
+            }
+            if (method === 'Network.getResponseBody' && params?.requestId === 'bg-json-race') {
+              return new Promise((resolve) => {
+                delayedResponseBodyResolve = resolve;
+              });
+            }
             return { ok: true };
           },
           onEvent: { addListener: (fn) => listeners.onEvent.push(fn) },
@@ -545,10 +643,13 @@ try {
     port3.deliver({ event: 'hello_ack', ok: true, profileId: firstProfileId });
     await sleep(10);
 
-    // open_tab suppresses premature user onCreated emission
+    // Concurrent open_tab calls when agentWindowId is null serialize initial window
+    // creation into ONE dedicated background window and keep tabs inside agentWindowId
+    // via chrome.tabs.group({ createProperties: { windowId } }).
     const postedBeforeOpen = port3.posted.length;
     port3.deliver({ id: 1, method: 'open_tab', params: { url: 'https://dash.example.com', ownerKey: 'thread-a', threadId: 'thread-a' } });
-    await sleep(30);
+    port3.deliver({ id: 100, method: 'open_tab', params: { url: 'https://concurrent.example.com', ownerKey: 'thread-a', threadId: 'thread-a' } });
+    await sleep(45);
     const afterOpenMsgs = port3.posted.slice(postedBeforeOpen);
     assert.equal(
       afterOpenMsgs.some((m) => m.event === 'tab_updated' && m.tab?.agentOwned === false),
@@ -556,10 +657,162 @@ try {
       'background.js never emits premature agentOwned:false onCreated during open_tab'
     );
     const openReply = afterOpenMsgs.find((m) => m.id === 1);
+    const concurrentOpenReply = afterOpenMsgs.find((m) => m.id === 100);
     assert.equal(openReply.ok, true);
+    assert.equal(concurrentOpenReply?.ok, true);
     const agentTabId = openReply.result.tab.tabId;
+    const concurrentAgentTabId = concurrentOpenReply.result.tab.tabId;
+    const agentWinId = openReply.result.tab.windowId;
     assert.equal(openReply.result.tab.agentOwned, true);
+    assert.equal(openReply.result.tab.inAgentWindow, true, 'open_tab places agent tab in dedicated background window');
+    assert.notEqual(agentWinId, 1, 'agent window is separate from user window 1');
+    assert.equal(concurrentOpenReply.result.tab.windowId, agentWinId, 'concurrent open_tab shares single agentWindowId');
+    assert.equal(windowCreateCalls.length, 1, 'concurrent open_tab created dedicated agent Chrome window only ONCE');
+    assert.equal(windowCreateCalls[0].focused, false, 'dedicated agent window is created unfocused');
+    assert.equal(fakeTabs.get(agentTabId).windowId, agentWinId, 'addToDurangoGroup keeps tab inside agentWindowId (never moved to user window 1)');
+    assert.equal(groupCalls[0]?.createProperties?.windowId, agentWinId, 'chrome.tabs.group passed createProperties.windowId');
+    assert.equal(fakeTabs.get(10).active, true, 'user active tab in window 1 was NOT hijacked');
     assert.ok(groupedTabs.includes(agentTabId), 'agent tab placed in Durango group');
+    // Close the extra concurrent tab so the remaining assertions stay focused
+    port3.deliver({ id: 1001, method: 'close_tab', params: { tabId: concurrentAgentTabId } });
+    await sleep(20);
+
+    // Second open_tab reuses the same dedicated agent window without creating a second window or stealing focus
+    port3.deliver({ id: 101, method: 'open_tab', params: { url: 'https://second.example.com', ownerKey: 'thread-a', threadId: 'thread-a' } });
+    await sleep(30);
+    const secondOpenReply = port3.posted.find((m) => m.id === 101);
+    assert.equal(secondOpenReply?.ok, true);
+    const secondAgentTabId = secondOpenReply.result.tab.tabId;
+    assert.equal(secondOpenReply.result.tab.windowId, agentWinId, 'second agent tab reuses existing agent window');
+    assert.equal(secondOpenReply.result.tab.inAgentWindow, true);
+    assert.equal(windowCreateCalls.length, 1, 'no second agent window created');
+    assert.equal(fakeTabs.get(10).active, true, 'user active tab in window 1 remains untouched');
+
+    // User-controlled active tab inside agentWindowId is protected from open_tab / activate_tab stealing focus
+    await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_set_controller', tabId: secondAgentTabId, controller: 'user' }, {}, resolve);
+    });
+    const tabUpdatesBeforeProtectedAct = tabUpdateCalls.length;
+    port3.deliver({ id: 1020, method: 'activate_tab', params: { tabId: agentTabId } });
+    await sleep(20);
+    const protectedActReply = port3.posted.find((m) => m.id === 1020);
+    assert.equal(protectedActReply?.ok, true);
+    assert.equal(protectedActReply?.result?.skippedUserControlledTab, true, 'activate_tab refuses to switch away from user-controlled active tab in agentWindowId');
+    assert.equal(tabUpdateCalls.length, tabUpdatesBeforeProtectedAct, 'chrome.tabs.update not called when user controls active tab in agentWindowId');
+    // Restore controller to agent for next assertions
+    await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: 'popup_set_controller', tabId: secondAgentTabId, controller: 'agent' }, {}, resolve);
+    });
+
+    // activate_tab inside agent window activates tab WITHOUT focusing window; refused in user window (skippedUserWindow)
+    const tabUpdatesBeforeAct = tabUpdateCalls.length;
+    const winUpdatesBeforeAct = windowUpdateCalls.length;
+    port3.deliver({ id: 102, method: 'activate_tab', params: { tabId: agentTabId } });
+    await sleep(20);
+    const actAgentReply = port3.posted.find((m) => m.id === 102);
+    assert.equal(actAgentReply?.ok, true);
+    assert.equal(actAgentReply?.result?.active, true);
+    assert.notEqual(actAgentReply?.result?.skippedUserWindow, true);
+    assert.equal(tabUpdateCalls.length, tabUpdatesBeforeAct + 1, 'activate_tab updates tab inside agent window');
+    assert.equal(windowUpdateCalls.length, winUpdatesBeforeAct, 'activate_tab NEVER focuses Chrome window');
+
+    // Moving a tab between windows via chrome.tabs.onAttached updates inAgentWindow cleanly
+    fakeTabs.get(secondAgentTabId).windowId = 1;
+    for (const fn of listeners.onAttached) fn(secondAgentTabId, { newWindowId: 1 });
+    await sleep(20);
+    const attachedToUserEv = port3.posted.findLast((m) => m.event === 'tab_updated' && m.tabId === secondAgentTabId);
+    assert.equal(attachedToUserEv?.tab?.inAgentWindow, false, 'onAttached to user window marks inAgentWindow: false');
+    // activate_tab on a tab now in user window 1 refuses to switch user tabs!
+    const tabUpdatesBeforeUserAct = tabUpdateCalls.length;
+    port3.deliver({ id: 103, method: 'activate_tab', params: { tabId: secondAgentTabId } });
+    await sleep(20);
+    const actUserWinReply = port3.posted.find((m) => m.id === 103);
+    assert.equal(actUserWinReply?.ok, true);
+    assert.equal(actUserWinReply?.result?.skippedUserWindow, true, 'activate_tab skips user window');
+    assert.equal(tabUpdateCalls.length, tabUpdatesBeforeUserAct, 'activate_tab did not call chrome.tabs.update in user window');
+
+    // Clean up second agent tab before continuing
+    port3.deliver({ id: 104, method: 'close_tab', params: { tabId: secondAgentTabId } });
+    await sleep(20);
+
+    // Passive JSON capture & secret redaction in background.js BEFORE storage
+    port3.deliver({ id: 105, method: 'cdp_attach', params: { tabId: agentTabId } });
+    await sleep(15);
+    for (const fn of listeners.onEvent) {
+      fn({ tabId: agentTabId }, 'Network.requestWillBeSent', {
+        requestId: 'bg-json-1',
+        type: 'Fetch',
+        request: { method: 'GET', url: 'https://api.example.com/orders?token=secret-q&page=1' },
+      });
+      fn({ tabId: agentTabId }, 'Network.responseReceived', {
+        requestId: 'bg-json-1',
+        type: 'Fetch',
+        response: { url: 'https://api.example.com/orders?token=secret-q&page=1', status: 200, statusText: 'OK', mimeType: 'application/json' },
+      });
+      fn({ tabId: agentTabId }, 'Network.loadingFinished', {
+        requestId: 'bg-json-1',
+        encodedDataLength: 256,
+      });
+    }
+    await sleep(25);
+    port3.deliver({ id: 106, method: 'get_telemetry', params: { tabId: agentTabId, kind: 'network', includeBody: true } });
+    await sleep(20);
+    const bgTelReply = port3.posted.find((m) => m.id === 106);
+    assert.equal(bgTelReply?.ok, true);
+    const bgJsonEntry = bgTelReply.result.entries.find((e) => e.requestId === 'bg-json-1');
+    assert.ok(bgJsonEntry, 'background.js captured JSON network entry');
+    assert.equal(bgJsonEntry.hasJsonBody, true);
+    assert.equal(bgJsonEntry.jsonShape?.rowCount, 1);
+    assert.match(bgJsonEntry.url, /token=\[redacted\]/, 'background.js redacts sensitive query param before storage');
+    assert.doesNotMatch(bgJsonEntry.url, /secret-q/);
+    assert.equal(bgJsonEntry.jsonBody.authorization, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.access_token, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.token, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.session_id, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.cookies, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.credentials, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.passphrase, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody['x-api-key'], '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody['x-auth-token'], '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.signing_secret, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.webhook_secret, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.secret_key, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.api_key, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.password, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.cookie, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.ref, '[redacted]');
+    assert.equal(bgJsonEntry.jsonBody.items[0].name, 'Order Alpha');
+
+    // captureEpoch race: in-flight Network.getResponseBody resolving AFTER clear: true is discarded!
+    for (const fn of listeners.onEvent) {
+      fn({ tabId: agentTabId }, 'Network.requestWillBeSent', {
+        requestId: 'bg-json-race',
+        type: 'Fetch',
+        request: { method: 'GET', url: 'https://api.example.com/slow' },
+      });
+      fn({ tabId: agentTabId }, 'Network.responseReceived', {
+        requestId: 'bg-json-race',
+        type: 'Fetch',
+        response: { url: 'https://api.example.com/slow', status: 200, statusText: 'OK', mimeType: 'application/json' },
+      });
+      fn({ tabId: agentTabId }, 'Network.loadingFinished', {
+        requestId: 'bg-json-race',
+        encodedDataLength: 64,
+      });
+    }
+    await sleep(10);
+    assert.ok(typeof delayedResponseBodyResolve === 'function', 'slow getResponseBody in flight');
+    port3.deliver({ id: 1061, method: 'get_telemetry', params: { tabId: agentTabId, kind: 'network', clear: true } });
+    await sleep(15);
+    // Now resolve the stale in-flight getResponseBody AFTER clear: true
+    delayedResponseBodyResolve({ body: JSON.stringify({ stale: true }), base64Encoded: false });
+    delayedResponseBodyResolve = null;
+    await sleep(15);
+    port3.deliver({ id: 1062, method: 'get_telemetry', params: { tabId: agentTabId, kind: 'network', includeBody: true } });
+    await sleep(15);
+    const afterClearTel = port3.posted.find((m) => m.id === 1062);
+    assert.equal(afterClearTel?.ok, true);
+    assert.equal(afterClearTel.result.entries.length, 0, 'stale in-flight getResponseBody discarded after clear: true');
 
     // Agent-opened popup from agent-controlled tab inherits agent ownership + group
     const popupTab = { id: 77, windowId: 1, url: 'https://oauth.example.com', title: 'OAuth', openerTabId: agentTabId, status: 'loading' };
@@ -816,6 +1069,8 @@ try {
             const targetTab = mockTabs.get(req.params.tabId);
             if (!targetTab) {
               failRpc(`No tab ${req.params.tabId}`);
+            } else if (!targetTab.inAgentWindow) {
+              reply({ tabId: targetTab.tabId, active: Boolean(targetTab.active), skippedUserWindow: true });
             } else {
               for (const other of mockTabs.values()) {
                 if (other.windowId === targetTab.windowId) other.active = other.tabId === targetTab.tabId;
@@ -834,23 +1089,32 @@ try {
               reply({ entries });
             } else {
               let entries = req.params.failedOnly ? bucket.network.filter((e) => e.failed) : [...bucket.network];
+              if (req.params.requestId) {
+                entries = entries.filter((e) => String(e.requestId) === String(req.params.requestId));
+              }
+              if (!req.params.includeBody && !req.params.requestId) {
+                entries = entries.map((e) => {
+                  const copy = { ...e };
+                  delete copy.jsonBody;
+                  return copy;
+                });
+              }
               if (req.params.clear) bucket.network = [];
               reply({ entries });
             }
           } else if (req.method === 'open_tab') {
             const tabId = nextChromeTabId++;
-            const active = req.params.active === true;
-            if (active) {
-              for (const other of mockTabs.values()) {
-                if (other.windowId === 1) other.active = false;
-              }
+            // Simulate dedicated unfocused agent window (windowId: 2) so user window 1 stays untouched!
+            for (const other of mockTabs.values()) {
+              if (other.windowId === 2) other.active = false;
             }
             const tab = {
               tabId,
-              windowId: 1,
+              windowId: 2,
+              inAgentWindow: true,
               url: req.params.url || 'about:blank',
               title: 'New Tab',
-              active,
+              active: true,
               loading: false,
               agentOwned: true,
               controller: 'agent',
@@ -863,7 +1127,7 @@ try {
                 event: 'tab_updated',
                 tabId,
                 changeInfo: { status: 'loading' },
-                tab: { tabId, windowId: 1, url: 'about:blank', title: '', loading: true, agentOwned: false, controller: 'user', sharedByUser: false },
+                tab: { tabId, windowId: 2, inAgentWindow: true, url: 'about:blank', title: '', loading: true, agentOwned: false, controller: 'user', sharedByUser: false },
               });
               setTimeout(() => reply({ tab }), 20);
             } else {
@@ -1200,26 +1464,28 @@ try {
     assert.match(opened.text, /Opened Chrome tab c2/);
     assert.match(opened.text, /Tab c2 ·/, 'browser_open returns inline accessibility outline by default');
     const openRpc = rpcLog.findLast((r) => r.method === 'open_tab');
-    assert.equal(openRpc?.params?.active, true, 'openTabForAgent opens agent Chrome tab active to prevent hidden-tab stalls');
+    assert.equal(openRpc?.params?.active, false, 'openTabForAgent passes active: false so user Chrome window is never hijacked');
     const c2Tab = bridge.findTab('c2');
-    assert.equal(c2Tab.active, true, 'c2 marked active after open_tab');
+    assert.equal(c2Tab.inAgentWindow, true, 'c2 marked inAgentWindow after open_tab');
+    assert.equal(c2Tab.active, true, 'c2 marked active inside dedicated agent window');
+    assert.equal(bridge.findTab('c1')?.active, true, 'user tab c1 in window 1 remains active');
     assert.equal(c2Tab.openedBy, 'agent', 'early onCreated race resolved to openedBy=agent');
     assert.equal(c2Tab.ownerKey, 'thread-a', 'early onCreated race resolved to ownerKey=thread-a');
     assert.equal(c2Tab.threadId, 'thread-a');
     assert.equal(c2Tab.controller, 'agent');
     assert.ok(c2Tab.idleCloseTimer, 'idle close timer armed on raced tab');
 
-    // Tab activation tracking + ensureAwake activates inactive agent tab before visual actions
+    // Tab activation tracking + ensureAwake activates inactive tab ONLY inside agent window (skips user window!)
     {
-      connA.sendToBridge({ event: 'tab_activated', tabId: 100, windowId: 1 });
+      connA.sendToBridge({ event: 'tab_activated', tabId: 201, windowId: 2 });
       await sleep(25);
-      assert.equal(c2Tab.active, false, 'tab_activated for sibling tab marks c2 inactive');
+      assert.equal(c2Tab.active, false, 'tab_activated for sibling in agent window marks c2 inactive');
       const activateCountBefore = rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 200).length;
       const clickAwake = await runBrowserTool('browser_click', { tab: 'c2', x: 10, y: 10, snapshot: false }, CHROME_CTX);
       assert.equal(clickAwake.ok, true);
       assert.doesNotMatch(clickAwake.text, /Tab c2 ·/, 'snapshot: false omits inline outline');
       const activateCountAfter = rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 200).length;
-      assert.equal(activateCountAfter, activateCountBefore + 1, 'ensureAwake called activate_tab for inactive Chrome tab');
+      assert.equal(activateCountAfter, activateCountBefore + 1, 'ensureAwake called activate_tab for inactive tab inside agent window');
       assert.equal(c2Tab.active, true, 'c2 marked active after ensureAwake');
 
       // Already active -> no redundant activate_tab RPC
@@ -1231,9 +1497,27 @@ try {
         activateCountAfter,
         'no redundant activate_tab when tab is already active'
       );
+
+      // Tab in user window (inAgentWindow === false) -> ensureAwake NEVER calls activate_tab!
+      connA.sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: true, controller: 'agent' });
+      await sleep(25);
+      const c1Tab = bridge.findTab('c1');
+      c1Tab.active = false;
+      assert.equal(c1Tab.inAgentWindow, false);
+      const userWinActBefore = rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 100).length;
+      const clickUserWinTab = await runBrowserTool('browser_click', { tab: 'c1', x: 20, y: 20, snapshot: false }, CHROME_CTX);
+      assert.equal(clickUserWinTab.ok, true);
+      assert.equal(
+        rpcLog.filter((r) => r.method === 'activate_tab' && r.params.tabId === 100).length,
+        userWinActBefore,
+        'ensureAwake never calls activate_tab on a tab in the user window'
+      );
+      connA.sendToBridge({ event: 'tab_shared_changed', tabId: 100, sharedByUser: false, controller: 'user' });
+      c1Tab.active = true;
+      await sleep(25);
     }
 
-    // Buffered extension telemetry via get_telemetry RPC
+    // Buffered extension telemetry via get_telemetry RPC + Network-First Read querying & redaction
     {
       mockTelemetryByTab.set(200, {
         console: [
@@ -1241,7 +1525,30 @@ try {
           { ts: Date.now(), level: 'error', text: 'boom error', url: 'https://dash.example.com/app.js', line: 42 },
         ],
         network: [
-          { requestId: '1', ts: Date.now(), method: 'GET', url: 'https://dash.example.com/ok', type: 'Fetch', status: 200, statusText: 'OK', mimeType: 'application/json', ok: true, failed: false, errorText: '' },
+          {
+            requestId: '1',
+            ts: Date.now(),
+            method: 'GET',
+            url: 'https://dash.example.com/api/orders?api_key=leak-key-123&page=1',
+            type: 'Fetch',
+            status: 200,
+            statusText: 'OK',
+            mimeType: 'application/json',
+            ok: true,
+            failed: false,
+            errorText: '',
+            hasJsonBody: true,
+            jsonShape: { kind: 'object', keys: ['items', 'token'], collectionPath: 'items', rowCount: 3, sampleKeys: ['id', 'customer'] },
+            jsonBody: {
+              items: [
+                { id: 'ord-1', customer: 'Alice', total: 42 },
+                { id: 'ord-2', customer: 'Bob', total: 88 },
+                { id: 'ord-3', customer: 'Carol', total: 15 },
+              ],
+              authorization: 'Bearer chrome-secret-xyz',
+              access_token: ['tok', 'chrome', 'secret'].join('-'),
+            },
+          },
           { requestId: '2', ts: Date.now(), method: 'POST', url: 'https://dash.example.com/fail', type: 'Fetch', status: 500, statusText: 'Internal Error', mimeType: 'application/json', ok: false, failed: true, errorText: '' },
         ],
       });
@@ -1249,10 +1556,62 @@ try {
       assert.equal(consoleErr.ok, true);
       assert.match(consoleErr.text, /boom error/);
       assert.doesNotMatch(consoleErr.text, /hello from worker buffer/);
+
+      // Network-First Read: json_only + url_includes + request_id + path + offset/limit + redaction
+      const netJsonList = await runBrowserTool('browser_network', { tab: 'c2', json_only: true, url_includes: '/api/orders' }, CHROME_CTX);
+      assert.equal(netJsonList.ok, true);
+      assert.match(netJsonList.text, /\[1\] GET 200 OK https:\/\/dash\.example\.com\/api\/orders\?api_key=\[redacted\]&page=1/);
+      assert.match(netJsonList.text, /\[JSON: 3 rows/);
+      assert.doesNotMatch(netJsonList.text, /leak-key-123/);
+
+      const netSlice = await runBrowserTool(
+        'browser_network',
+        { tab: 'c2', request_id: '1', path: 'items', offset: 1, limit: 1 },
+        CHROME_CTX
+      );
+      assert.equal(netSlice.ok, true);
+      assert.match(netSlice.text, /"customer": "Bob"/);
+      assert.doesNotMatch(netSlice.text, /"customer": "Alice"/);
+
+      const netFullBody = await runBrowserTool('browser_network', { tab: 'c2', request_id: '1' }, CHROME_CTX);
+      assert.equal(netFullBody.ok, true);
+      assert.doesNotMatch(netFullBody.text, /chrome-secret-xyz|tok-chrome-secret/);
+      assert.match(netFullBody.text, /"authorization": "\[redacted\]"/);
+
+      const netQuery = await runBrowserTool('browser_network', { tab: 'c2', query: 'Carol' }, CHROME_CTX);
+      assert.equal(netQuery.ok, true);
+      assert.match(netQuery.text, /\/api\/orders/);
+
+      // page.network() in browser_repl returns structured scrubbed JSON entries cleanly
+      const replNet = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const res = await page.network({ jsonOnly: true, urlIncludes: '/api/orders', includeBody: true });
+            const single = await page.network({ requestId: '1', path: 'items', offset: 0, limit: 2 });
+            return {
+              count: res.entries.length,
+              firstCustomer: res.entries[0]?.json?.items?.[0]?.customer,
+              redactedAuth: res.entries[0]?.body?.authorization,
+              slicedCount: single.json?.length,
+              hasText: String(res).includes('/api/orders'),
+            };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(replNet.ok, true, replNet.text);
+      assert.match(replNet.text, /"count": 1/);
+      assert.match(replNet.text, /"firstCustomer": "Alice"/);
+      assert.match(replNet.text, /"redactedAuth": "\[redacted\]"/);
+      assert.match(replNet.text, /"slicedCount": 2/);
+      assert.match(replNet.text, /"hasText": true/);
+
       const netFail = await runBrowserTool('browser_network', { tab: 'c2', failed_only: true, clear: true }, CHROME_CTX);
       assert.equal(netFail.ok, true);
       assert.match(netFail.text, /POST 500 Internal Error https:\/\/dash\.example\.com\/fail/);
-      assert.doesNotMatch(netFail.text, /\/ok/);
+      assert.doesNotMatch(netFail.text, /\/api\/orders/);
       const netAfterClear = await runBrowserTool('browser_network', { tab: 'c2' }, CHROME_CTX);
       assert.match(netAfterClear.text, /No network requests recorded/);
     }
@@ -1585,14 +1944,14 @@ try {
       });
       assert.doesNotMatch(interactiveSnap.text, /TAIL_MARKER/, 'normal interactive pages keep 400-char text cap');
 
-      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.1.0')
+      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.0')
       const extStatus = getChromeExtensionStatus({
         userDataDir: path.join(testRoot, 'userData'),
         bridge,
         extensionDir: path.resolve('extensions', 'chrome'),
       });
       assert.equal(extStatus.extensionVersion, '1.0.0');
-      assert.equal(extStatus.expectedExtensionVersion, '1.1.0');
+      assert.equal(extStatus.expectedExtensionVersion, '1.2.0');
       assert.equal(extStatus.extensionOutdated, true);
       assert.match(extStatus.detail, /reload extension/i);
 

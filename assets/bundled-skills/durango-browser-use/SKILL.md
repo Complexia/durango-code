@@ -19,12 +19,14 @@ Use the browser for what only the browser can see or do: signed-in web dashboard
 
 ## 2. Route to the right browser and batch actions
 
-- **Signed-in sites & dashboards:** pass `target: "chrome"` to `browser_open` so you use the user's signed-in Chrome (never ask the user to sign in inside the built-in browser when Chrome is available).
+- **Signed-in sites & dashboards:** pass `target: "chrome"` to `browser_open` so you use the user's signed-in Chrome (never ask the user to sign in inside the built-in browser when Chrome is available). Agent Chrome tabs run in a dedicated background Chrome window without hijacking the user's active Chrome tab or stealing window focus.
 - **Local dev servers & public previews:** use the default `builtin` panel.
+- **Prefer Network-First Read for data-heavy SPAs & dashboards:** JSON/GraphQL API responses are passively captured (with auth/secrets auto-redacted). Before writing DOM-scraping scripts for virtualized tables or admin grids, call `browser_network({ json_only: true })` (or filter with `url_includes`) to see captured endpoints and shapes, then read structured data directly via `browser_network({ request_id, path, offset, limit })` or `await page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`.
 - **Skip redundant snapshots:** `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_press`, `browser_select`, and `browser_dialog` already return an updated outline (or compact diff) with stable refs. Only call `browser_snapshot` when you need a screenshot or a filtered lookup (`interactive_only: true` / `query`).
 - **Batch multi-step work:** use `browser_fill` for forms and `browser_repl` for predictable multi-step flows (tab sequences, pagination, extraction) instead of firing dozens of individual `browser_evaluate` calls.
 - **`browser_repl` quick contract:**
   - `page.snapshot(...)` and `page.find(query)` return `{ text, refs }` (an object, not a raw string). Read `snap.text` or iterate `snap.refs` (`{ ref, role, name, line }`).
+  - `page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, clear? })` returns `{ text, entries, mode, totalCount, matchedCount, json?, body? }` with parsed, redacted JSON bodies on `entry.json` / `entry.body` (and top-level `res.json` when inspecting a single request).
   - `page.evaluate(fnOrExpr, arg?)` accepts either a JS expression string or a function `() => ...`.
   - Use `page.sleep(ms)` / `sleep(ms)` / `setTimeout` for short waits, and `page.waitFor(...)` for page state.
 

@@ -6,7 +6,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { beginRefGeneration, resolveRef } from './policy.js';
-import { buildSnapshot, diffSnapshot } from './snapshot.js';
+import { buildSnapshot, buildSnapshotFromShadowTree, diffSnapshot } from './snapshot.js';
+import {
+  formatCapturedNetworkOutput,
+  queryCapturedNetwork,
+  sanitizeCapturedUrl,
+} from './network-capture.js';
+import {
+  isShadowEngineAttached,
+  resolveShadowBackendNodeId,
+  resolveShadowObjectId,
+  shadowFillBatch,
+  shadowPrepareClick,
+  shadowPrepareTextInput,
+  shadowRemoveOverlay,
+  shadowRenderOverlays,
+  shadowScrollIntoView,
+  shadowSelectOption,
+  shadowSettle,
+  shadowSnapshot,
+} from './shadow-engine.js';
 
 const isInsidePath = (child, parent) => {
   const relative = path.relative(parent, child);
@@ -92,6 +111,7 @@ const formatRemoteArg = (arg) => {
 export const createTabTelemetry = ({
   maxConsole = TELEMETRY_MAX_ENTRIES,
   maxNetwork = TELEMETRY_MAX_ENTRIES,
+  redactString,
 } = {}) => {
   let consoleEntries = [];
   let networkEntries = [];
@@ -120,7 +140,7 @@ export const createTabTelemetry = ({
       requestId,
       ts: Date.now(),
       method: String(params.request?.method || 'GET'),
-      url: String(params.request?.url || ''),
+      url: sanitizeCapturedUrl(params.request?.url || '', { redactString }),
       type: String(params.type || ''),
       status: null,
       statusText: '',
@@ -151,7 +171,7 @@ export const createTabTelemetry = ({
         requestId,
         ts: Date.now(),
         method: 'GET',
-        url: String(response.url || ''),
+        url: sanitizeCapturedUrl(response.url || '', { redactString }),
         type: String(params.type || ''),
         status: null,
         statusText: '',
@@ -239,6 +259,13 @@ const flattenFrames = (frameTree) => {
 
 const maskedNodeIds = async (tab, sessionId = null) => {
   const ids = new Set();
+  if (tab?.secretTaintedNodes && tab.secretTaintedNodes.size > 0) {
+    for (const entry of tab.secretTaintedNodes.values()) {
+      if (typeof entry?.backendNodeId === 'number' && (entry.sessionId ?? null) === (sessionId ?? null)) {
+        ids.add(entry.backendNodeId);
+      }
+    }
+  }
   try {
     const { root } = await sendCdp(tab, 'DOM.getDocument', { depth: 0 }, 2_000, sessionId);
     const { nodeIds } = await sendCdp(
@@ -262,12 +289,118 @@ const maskedNodeIds = async (tab, sessionId = null) => {
   return ids;
 };
 
+const isTaintMatchingShadowWorld = (tab, entry) => {
+  if (!entry || typeof entry.shadowId !== 'number' || entry.sessionId) return false;
+  const sw = tab?.shadowWorld;
+  if (!sw || typeof sw.contextId !== 'number') return false;
+  if (typeof entry.shadowWorldEpoch !== 'number' || entry.shadowWorldEpoch !== sw.epoch) return false;
+  if (typeof entry.shadowContextId === 'number' && entry.shadowContextId !== sw.contextId) return false;
+  return true;
+};
+
+const hasStaleNonPasswordShadowTaint = (tab) => {
+  if (!tab?.secretTaintedNodes || tab.secretTaintedNodes.size === 0) return false;
+  for (const entry of tab.secretTaintedNodes.values()) {
+    if (!entry || entry.isPassword) continue;
+    if (typeof entry.shadowId === 'number' && !entry.sessionId) {
+      if (!isTaintMatchingShadowWorld(tab, entry)) return true;
+    } else if (typeof entry.backendNodeId === 'number' && !entry.sessionId) {
+      // CDP-only non-password taint in main frame cannot be tracked by shadowId.
+      return true;
+    }
+  }
+  return false;
+};
+
+const collectShadowSecretTaintedSids = (tab) => {
+  if (!tab?.secretTaintedNodes || tab.secretTaintedNodes.size === 0) return [];
+  const sids = [];
+  for (const entry of tab.secretTaintedNodes.values()) {
+    if (isTaintMatchingShadowWorld(tab, entry)) sids.push(entry.shadowId);
+  }
+  return sids;
+};
+
 export const snapshotTab = async (
   tab,
   { maxChars, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false } = {}
 ) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
+
+  // Fast path: persistent isolated-world Shadow Engine (~1-3ms, <1ms when unchanged).
+  // Falls back cleanly to CDP Accessibility.getFullAXTree when iframes/OOPIFs exist,
+  // a JS dialog is open, a Chrome tab is read-only/user-controlled (where the extension
+  // guards Runtime.evaluate), or Shadow Engine is unavailable (e.g. unit-test mocks).
+  const canUseShadowEngine =
+    !tab.dialog &&
+    (!tab.oopifSessions || tab.oopifSessions.size === 0) &&
+    !(tab.backend === 'chrome' && (tab.controller === 'user' || (tab.openedBy === 'user' && !tab.sharedByUser))) &&
+    !hasStaleNonPasswordShadowTaint(tab);
+  if (canUseShadowEngine) {
+    const curEpoch = tab.navEpoch ?? 0;
+    const cached = tab.shadowLastTree;
+    const knownVersion = cached && cached.navEpoch === curEpoch ? cached.version : 0;
+    const shadowSnap = await shadowSnapshot(tab, {
+      knownVersion,
+      secretTaintedSids: collectShadowSecretTaintedSids(tab),
+      force: Boolean(tab.shadowDirty),
+    });
+    if (shadowSnap && shadowSnap.iframeCount === 0) {
+      tab.shadowDirty = false;
+      const postEpoch = tab.navEpoch ?? 0;
+      let tree = null;
+      if (shadowSnap.unchanged && cached && cached.navEpoch === postEpoch && cached.version === shadowSnap.version) {
+        tree = cached.tree;
+      } else if (Array.isArray(shadowSnap.tree)) {
+        tree = shadowSnap.tree;
+        tab.shadowLastTree = {
+          version: shadowSnap.version,
+          navEpoch: postEpoch,
+          tree,
+          url: shadowSnap.url,
+          title: shadowSnap.title,
+        };
+      }
+      if (tree) {
+        if (tab.backend === 'chrome') {
+          if (typeof shadowSnap.url === 'string' && shadowSnap.url && shadowSnap.url !== 'about:blank') {
+            tab.url = shadowSnap.url;
+          }
+          if (typeof shadowSnap.title === 'string') {
+            tab.title = shadowSnap.title;
+          }
+        }
+        tab.oopifOwnerNodes = new Map();
+        const allocateRef = beginRefGeneration(tab.refs, { preserveExisting: preserveRefs });
+        const normalizedQuery = typeof query === 'string' ? query : '';
+        const isUnfiltered = !interactiveOnly && !normalizedQuery.trim();
+        const prevSnapshot = diff && isUnfiltered ? tab.lastSnapshot : null;
+        const snapshot = buildSnapshotFromShadowTree({
+          tabId: tab.id,
+          url: shadowSnap.url || getTabUrl(tab),
+          title: shadowSnap.title ?? getTabTitle(tab),
+          tree,
+          allocateRef,
+          maxChars,
+          notes,
+          interactiveOnly: Boolean(interactiveOnly),
+          query: normalizedQuery,
+        });
+        if (isUnfiltered) {
+          tab.lastSnapshot = snapshot;
+        }
+        if (prevSnapshot) {
+          const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
+          if (diffed) {
+            return { ...snapshot, text: diffed.text, isDiff: true, unchanged: Boolean(diffed.unchanged) };
+          }
+        }
+        return snapshot;
+      }
+    }
+  }
+
   const extraFrames = [];
   const oopifOwnerNodes = new Map(); // sessionId -> { backendNodeId, parentSessionId }
   const usedOopifSessions = new Set();
@@ -520,7 +653,35 @@ export const snapshotTab = async (
 const targetForRef = (tab, ref) => {
   const resolved = resolveRef(tab.refs, ref);
   if (!resolved.ok) throw new Error(resolved.reason);
-  return { backendNodeId: resolved.backendNodeId, sessionId: resolved.sessionId ?? null };
+  return {
+    backendNodeId: resolved.backendNodeId,
+    sessionId: resolved.sessionId ?? null,
+    shadowId: resolved.shadowId,
+  };
+};
+
+const resolveBackendNodeIdForTarget = async (tab, target, ref) => {
+  if (typeof target.backendNodeId === 'number') return target.backendNodeId;
+  if (typeof target.shadowId === 'number' && !target.sessionId) {
+    const resolvedId = await resolveShadowBackendNodeId(tab, target.shadowId);
+    if (typeof resolvedId === 'number') return resolvedId;
+  }
+  throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+};
+
+const resolveObjectForTarget = async (tab, target, ref) => {
+  if (typeof target.shadowId === 'number' && !target.sessionId && isShadowEngineAttached(tab)) {
+    const resolved = await resolveShadowObjectId(tab, target.shadowId);
+    if (resolved?.objectId) return { objectId: resolved.objectId, release: true };
+  }
+  const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+  const objectId = await resolveObject(tab, backendNodeId, ref, target.sessionId);
+  return { objectId, release: false };
+};
+
+const releaseRemoteObject = (tab, objectId, release) => {
+  if (!release || !objectId || !tab?.cdp?.send) return;
+  tab.cdp.send('Runtime.releaseObject', { objectId }, 1_000).catch(() => {});
 };
 
 const resolveObject = async (tab, backendNodeId, ref, sessionId = null) => {
@@ -711,7 +872,39 @@ const RESOLVE_CLICK_POINT = `function (checkOcclusion) {
 
 // Scrolls the element into view and returns its viewport center point.
 const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => {
-  const { backendNodeId, sessionId } = targetForRef(tab, ref);
+  const target = targetForRef(tab, ref);
+  const { sessionId, shadowId } = target;
+  let { backendNodeId } = target;
+
+  // 1-shot Shadow Engine path (~1-2ms, O(1) lookup, also returns mutationSeq for settle).
+  if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
+    const shadowRes = await shadowPrepareClick(tab, shadowId, { checkOcclusion });
+    if (shadowRes) {
+      if (shadowRes.detached) {
+        throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+      }
+      if (shadowRes.covered) {
+        throw new Error(
+          `Element ${ref} is covered by ${shadowRes.covering} at (${shadowRes.x}, ${shadowRes.y}); the click would land on it. Close or scroll past the overlay, or click at x/y to click it anyway.`
+        );
+      }
+      if (shadowRes.empty) {
+        throw new Error(`Element ${ref} has no visible box to click.`);
+      }
+      if (shadowRes.ok && Number.isFinite(shadowRes.x) && Number.isFinite(shadowRes.y)) {
+        return {
+          x: shadowRes.x,
+          y: shadowRes.y,
+          backendNodeId,
+          sessionId,
+          shadowId,
+          mutationSeq: shadowRes.mutationSeq,
+        };
+      }
+    }
+  }
+
+  backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
 
   // Fast 1-shot in-page path for main-frame elements (2 CDP calls instead of
   // 6-7, avoiding DOM.getNodeForLocation stalls and "unknown node" false positives).
@@ -893,18 +1086,15 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
   await cdp.attach?.().catch(() => {});
   await waitOutHiddenFirstPaintGuard(tab);
   tab.markAgentInput?.();
-  // On Chrome tabs (!hasWebContents), pipeline mouseMoved into mousePressed
-  // without awaiting mouseMoved: in Chromium, awaiting mouseMoved on a
-  // background or macOS-occluded Chrome tab can stall 5-6 s waiting for
-  // BeginMainFrame coalescing, whereas sending mousePressed immediately flushes
-  // it. On built-in Electron WebContentsViews (already woken with
-  // backgroundThrottling: false), awaiting mouseMoved completes immediately and
-  // avoids RenderWidgetHost dropping concurrent mousePressed events right after
-  // a cross-process navigation.
+  // Pipeline mouseMoved into mousePressed without awaiting mouseMoved on Chrome
+  // tabs or hidden built-in views: in Chromium, awaiting mouseMoved on a
+  // background, occluded, or hidden tab can stall waiting for BeginMainFrame
+  // coalescing (hitting the 1s timeout on repeated clicks), whereas sending
+  // mousePressed immediately flushes it on the same ordered CDP session.
   const movePromise = cdp
     .send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mask }, 1_000)
     .catch(() => {});
-  if (hasWebContents(tab)) {
+  if (hasWebContents(tab) && tab.visible) {
     await movePromise;
   }
   for (let count = 1; count <= (double ? 2 : 1); count += 1) {
@@ -958,13 +1148,17 @@ const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref 
     try {
       const busyNodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
       for (const node of busyNodes) {
-        if (node.getAttribute('aria-busy') === 'true') return true;
+        if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') continue;
+        const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+        if (style && (style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none' || style.opacity === '0')) continue;
         const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-        if (rect && rect.width > 0 && rect.height > 0) {
-          const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
-          if (!style || (style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0')) {
-            return true;
-          }
+        if (!rect) continue;
+        if (node.getAttribute('aria-busy') === 'true') {
+          if (rect.width > 0 || rect.height > 0) return true;
+          continue;
+        }
+        if (node.getAttribute('role') === 'progressbar' && !node.hasAttribute('aria-valuenow') && rect.width > 0 && rect.height > 0) {
+          return true;
         }
       }
     } catch {}
@@ -1060,10 +1254,12 @@ const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref 
 const NAV_INTERRUPTED_RE =
   /execution context was destroyed|cannot find context|inspected target navigated|frame was detached|no frame for given id/i;
 
-const captureNavState = (tab) => ({
+const captureNavState = (tab, { beforeMutationSeq = null } = {}) => ({
   beforeUrl: getTabUrl(tab),
   beforeGen: tab?.refs?.generation ?? 0,
   beforeNavEpoch: tab?.navEpoch ?? 0,
+  beforeNet: typeof tab?.getInFlightNetworkState === 'function' ? tab.getInFlightNetworkState() : null,
+  beforeMutationSeq,
 });
 
 const didNavigationStart = (tab, before) =>
@@ -1071,6 +1267,16 @@ const didNavigationStart = (tab, before) =>
   (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen) ||
   (before.beforeNavEpoch !== null && (tab?.navEpoch ?? 0) !== before.beforeNavEpoch) ||
   (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl);
+
+const applyPageMetadata = (tab, meta) => {
+  if (tab.backend !== 'chrome' || !meta || typeof meta !== 'object') return;
+  if (typeof meta.url === 'string' && meta.url && meta.url !== 'about:blank') {
+    tab.url = meta.url;
+  }
+  if (typeof meta.title === 'string') {
+    tab.title = meta.title;
+  }
+};
 
 const syncTabMetadataFromPage = async (tab) => {
   if (tab.backend !== 'chrome' || !tab.cdp?.send || tab.dialog) return;
@@ -1165,63 +1371,143 @@ const waitForNavigationToStartLoading = async (tab, before, maxWaitMs = 250) => 
   }
 };
 
-// After an action that may navigate or trigger an SPA transition, give the page
-// a brief bounded window to start and settle so the reply reflects the new state.
+const waitForNavComplete = async (tab, before, deadline) => {
+  await waitForNavigationToStartLoading(tab, before, Math.min(250, deadline - Date.now()));
+  const remaining = deadline - Date.now();
+  if (isTabLoading(tab) && remaining > 0) {
+    await waitForTabLoad(tab, remaining);
+  }
+  if (!tab.dialog && deadline - Date.now() > 0) {
+    await waitForDocumentReady(tab, deadline - Date.now());
+  }
+};
+
+// After an action that may navigate or trigger an SPA transition, settle with
+// true frame + mutation + triggered-network quiescence (no fixed 50ms sleep).
 const settleAfterAction = async (
   tab,
   maxMs = 5_000,
-  { waitForSpa = true, expectNavigation = false, beforeUrl = null, beforeGen = null, beforeNavEpoch = null } = {}
+  {
+    waitForSpa = true,
+    expectNavigation = false,
+    beforeUrl = null,
+    beforeGen = null,
+    beforeNavEpoch = null,
+    beforeNet = null,
+    beforeMutationSeq = null,
+  } = {}
 ) => {
   const deadline = Date.now() + maxMs;
   const before = { beforeUrl, beforeGen, beforeNavEpoch };
-  await sleep(50);
   if (tab.dialog) return;
   if (didNavigationStart(tab, before)) {
-    await waitForNavigationToStartLoading(tab, before, Math.min(250, deadline - Date.now()));
-    const remaining = deadline - Date.now();
-    if (isTabLoading(tab) && remaining > 0) {
-      await waitForTabLoad(tab, remaining);
-    }
-    if (!tab.dialog && deadline - Date.now() > 0) {
-      await waitForDocumentReady(tab, deadline - Date.now());
-    }
+    await waitForNavComplete(tab, before, deadline);
     return;
   }
   if (waitForSpa && !tab.dialog && tab.cdp?.send) {
-    const initialWaitMs = expectNavigation ? 250 : 60;
-    const maxWaitMs = expectNavigation ? 900 : 700;
+    const initialWaitMs = expectNavigation ? 120 : 20;
+    const maxWaitMs = expectNavigation ? 900 : 500;
     let spaOutcome = 'none';
     let navInterrupted = false;
-    try {
-      const evalRes = await tab.cdp.send(
-        'Runtime.evaluate',
-        {
-          expression: buildSpaSettleScript({ initialWaitMs, maxWaitMs, beforeHref: beforeUrl || '' }),
-          awaitPromise: true,
-          returnByValue: true,
-          timeout: maxWaitMs + 250,
-        },
-        maxWaitMs + 500
-      );
-      if (typeof evalRes?.result?.value === 'string') {
-        spaOutcome = evalRes.result.value;
-      }
-    } catch (err) {
-      if (NAV_INTERRUPTED_RE.test(String(err?.message ?? err))) {
+    let metadataSynced = false;
+
+    if (isShadowEngineAttached(tab)) {
+      const shadowRes = await shadowSettle(tab, {
+        beforeMutationSeq,
+        beforeHref: beforeUrl || '',
+        initialWaitMs,
+        quietMs: 15,
+        maxWaitMs,
+      });
+      if (shadowRes?.navInterrupted) {
         navInterrupted = true;
+      } else if (shadowRes && typeof shadowRes.status === 'string') {
+        spaOutcome = shadowRes.status;
+        if (spaOutcome === 'mutated') {
+          applyPageMetadata(tab, shadowRes);
+          metadataSynced = true;
+        }
+      }
+    } else {
+      try {
+        const evalRes = await tab.cdp.send(
+          'Runtime.evaluate',
+          {
+            expression: buildSpaSettleScript({
+              initialWaitMs: expectNavigation ? 120 : 25,
+              maxWaitMs,
+              beforeHref: beforeUrl || '',
+            }),
+            awaitPromise: true,
+            returnByValue: true,
+            timeout: maxWaitMs + 250,
+          },
+          maxWaitMs + 500
+        );
+        if (typeof evalRes?.result?.value === 'string') {
+          spaOutcome = evalRes.result.value;
+        }
+      } catch (err) {
+        if (NAV_INTERRUPTED_RE.test(String(err?.message ?? err))) {
+          navInterrupted = true;
+        }
       }
     }
+
     if (tab.dialog) return;
     if (navInterrupted || spaOutcome === 'navigating' || spaOutcome === 'loading' || didNavigationStart(tab, before)) {
-      await waitForNavigationToStartLoading(tab, before, Math.min(250, deadline - Date.now()));
-      const remaining = deadline - Date.now();
-      if (isTabLoading(tab) && remaining > 0) {
-        await waitForTabLoad(tab, remaining);
+      await waitForNavComplete(tab, before, deadline);
+      return;
+    }
+
+    // If the action triggered new XHR/Fetch requests, wait for them to finish
+    // and then let the page commit one render frame for the response.
+    if (
+      typeof tab.waitForNetworkQuiet === 'function' &&
+      beforeNet &&
+      typeof beforeNet.seq === 'number'
+    ) {
+      const afterNet = typeof tab.getInFlightNetworkState === 'function' ? tab.getInFlightNetworkState() : null;
+      if (afterNet && afterNet.seq > beforeNet.seq) {
+        const netCap = expectNavigation ? 2_500 : 1_500;
+        const netBudget = Math.min(netCap, Math.max(0, deadline - Date.now()));
+        if (netBudget > 20) {
+          await tab
+            .waitForNetworkQuiet({ afterSeq: beforeNet.seq, maxWaitMs: netBudget, quietMs: 25 })
+            .catch(() => {});
+          if (tab.dialog) return;
+          if (didNavigationStart(tab, before)) {
+            await waitForNavComplete(tab, before, deadline);
+            return;
+          }
+          if (isShadowEngineAttached(tab) && deadline - Date.now() > 20) {
+            const postNet = await shadowSettle(tab, {
+              beforeMutationSeq: null,
+              beforeHref: getTabUrl(tab),
+              initialWaitMs: 16,
+              quietMs: 15,
+              maxWaitMs: Math.min(180, deadline - Date.now()),
+            });
+            if (tab.dialog) return;
+            if (
+              postNet?.navInterrupted ||
+              postNet?.status === 'navigating' ||
+              postNet?.status === 'loading' ||
+              didNavigationStart(tab, before)
+            ) {
+              await waitForNavComplete(tab, before, deadline);
+              return;
+            }
+            if (postNet) {
+              applyPageMetadata(tab, postNet);
+              metadataSynced = true;
+            }
+          }
+        }
       }
-      if (!tab.dialog && deadline - Date.now() > 0) {
-        await waitForDocumentReady(tab, deadline - Date.now());
-      }
-    } else if (spaOutcome === 'mutated') {
+    }
+
+    if (spaOutcome === 'mutated' && !metadataSynced) {
       await syncTabMetadataFromPage(tab);
     }
   }
@@ -1234,7 +1520,9 @@ export const clickAction = async (tab, args) => {
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : await elementPointForRef(tab, args.ref, { checkOcclusion: true });
-  const before = captureNavState(tab);
+  const before = captureNavState(tab, {
+    beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
+  });
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
   await settleAfterAction(tab, 5_000, before);
   const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
@@ -1290,9 +1578,15 @@ export const scrollAction = async (tab, args) => {
   await tab.ensureAwake?.();
   if (args.into_view === true) {
     if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
-    const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+    const target = targetForRef(tab, args.ref);
     tab.markAgentInput?.();
-    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
+    if (typeof target.shadowId === 'number' && !target.sessionId && isShadowEngineAttached(tab)) {
+      const res = await shadowScrollIntoView(tab, target.shadowId);
+      if (res?.detached) throw new Error(`Element ${args.ref} is no longer on the page. Take a new browser_snapshot.`);
+      if (res?.ok) return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
+    }
+    const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, args.ref);
+    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, target.sessionId);
     return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
   }
 
@@ -1395,14 +1689,15 @@ export const uploadAction = async (tab, args, caller = null) => {
     }
     resolvedPaths.push(realPath);
   }
-  const { backendNodeId, sessionId } = targetForRef(tab, args.ref);
+  const target = targetForRef(tab, args.ref);
+  const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, args.ref);
   tab.markAgentInput?.();
   await sendCdp(
     tab,
     'DOM.setFileInputFiles',
     { backendNodeId, files: resolvedPaths },
     undefined,
-    sessionId
+    target.sessionId
   );
   const names = resolvedPaths.map((p) => path.basename(p)).join(', ');
   return `Uploaded ${resolvedPaths.length} file${resolvedPaths.length === 1 ? '' : 's'} (${names}) to ${args.ref} in tab ${tab.id}.`;
@@ -1426,23 +1721,76 @@ export const consoleAction = async (tab, args = {}) => {
   return [`Console messages in tab ${tab.id} (${entries.length}):`, ...lines].join('\n');
 };
 
-export const networkAction = async (tab, args = {}) => {
-  const options = { failedOnly: args.failed_only === true, clear: args.clear === true };
+const normalizeNetworkArgs = (args = {}) => {
+  const failedOnly = args.failed_only === true || args.failedOnly === true;
+  const urlIncludes =
+    typeof args.url_includes === 'string'
+      ? args.url_includes
+      : typeof args.urlIncludes === 'string'
+        ? args.urlIncludes
+        : '';
+  const method = typeof args.method === 'string' ? args.method : '';
+  const jsonOnly = args.json_only === true || args.jsonOnly === true;
+  const rawReqId = args.request_id !== undefined ? args.request_id : args.requestId;
+  const requestId = rawReqId !== null && rawReqId !== undefined ? String(rawReqId).trim() : '';
+  const dotPath = typeof args.path === 'string' ? args.path : '';
+  const query = typeof args.query === 'string' ? args.query : '';
+  const limit = args.limit !== undefined && args.limit !== null ? args.limit : null;
+  const offset = args.offset !== undefined && args.offset !== null ? args.offset : 0;
+  const includeBody = args.include_body === true || args.includeBody === true;
+  const clear = args.clear === true;
+  return {
+    failedOnly,
+    urlIncludes,
+    method,
+    jsonOnly,
+    requestId,
+    path: dotPath,
+    query,
+    limit,
+    offset,
+    includeBody,
+    clear,
+  };
+};
+
+export const queryTabNetwork = async (tab, args = {}, { redact } = {}) => {
+  const opts = normalizeNetworkArgs(args);
+  const needsBody = Boolean(opts.includeBody || opts.requestId || opts.path || opts.query);
+  const fetchOptions = {
+    failedOnly: opts.failedOnly,
+    clear: opts.clear,
+    includeBody: needsBody,
+    requestId: opts.requestId || null,
+  };
   const entries =
     typeof tab.getNetwork === 'function'
-      ? await tab.getNetwork(options)
-      : (tab.telemetry?.getNetwork(options) ?? []);
-  if (entries.length === 0) {
-    return args.failed_only
-      ? `No failed network requests recorded in tab ${tab.id}.`
-      : `No network requests recorded in tab ${tab.id}.`;
-  }
-  const lines = entries.map((entry) => {
-    const status = entry.status !== null ? `${entry.status}${entry.statusText ? ` ${entry.statusText}` : ''}` : entry.failed ? 'FAILED' : 'pending';
-    const extra = [entry.type, entry.errorText].filter(Boolean).join(' · ');
-    return `${entry.method} ${status} ${entry.url}${extra ? ` (${extra})` : ''}`;
+      ? await tab.getNetwork(fetchOptions)
+      : (tab.telemetry?.getNetwork({ failedOnly: opts.failedOnly, clear: opts.clear }) ?? []);
+  const redactString = typeof redact === 'function' ? redact : undefined;
+  const result = queryCapturedNetwork(entries, {
+    failedOnly: opts.failedOnly,
+    urlIncludes: opts.urlIncludes,
+    method: opts.method,
+    jsonOnly: opts.jsonOnly,
+    requestId: opts.requestId,
+    path: opts.path,
+    query: opts.query,
+    limit: opts.limit,
+    offset: opts.offset,
+    includeBody: opts.includeBody,
+    redactString,
   });
-  return [`Network requests in tab ${tab.id} (${entries.length}):`, ...lines].join('\n');
+  const text = formatCapturedNetworkOutput(result, {
+    tabId: tab.id,
+    redactString,
+  });
+  return { text, result };
+};
+
+export const networkAction = async (tab, args = {}, opts = {}) => {
+  const { text } = await queryTabNetwork(tab, args, opts);
+  return text;
 };
 
 // ---- Keyboard ------------------------------------------------------------------
@@ -1590,15 +1938,34 @@ const EDITABLE_CHECK = `function (clear) {
 }`;
 
 const fillTextField = async (tab, { ref, text, clear = false, secretTyped = false }) => {
-  const { backendNodeId, sessionId } = targetForRef(tab, ref);
-  try {
-    await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
-  } catch {}
-  const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
-  try {
-    await sendCdp(tab, 'DOM.focus', { backendNodeId }, undefined, sessionId);
-  } catch {}
-  const check = await callOn(tab, objectId, EDITABLE_CHECK, [clear], sessionId);
+  const target = targetForRef(tab, ref);
+  const { sessionId, shadowId } = target;
+  let { backendNodeId } = target;
+  let check = null;
+
+  // 1-shot Shadow Engine preparation (scroll-if-offscreen + editable check + focus + select + secret taint).
+  if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
+    const prep = await shadowPrepareTextInput(tab, shadowId, { clear, isSecret: secretTyped });
+    if (prep?.detached) {
+      throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+    }
+    if (prep) {
+      check = prep;
+    }
+  }
+
+  if (!check) {
+    backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+    try {
+      await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
+    } catch {}
+    const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
+    try {
+      await sendCdp(tab, 'DOM.focus', { backendNodeId }, undefined, sessionId);
+    } catch {}
+    check = await callOn(tab, objectId, EDITABLE_CHECK, [clear], sessionId);
+  }
+
   if (!check?.ok) {
     throw new Error(
       check?.disabled
@@ -1625,10 +1992,22 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
   }
   if (secretTyped) {
     if (!tab.secretTaintedNodes) tab.secretTaintedNodes = new Map();
-    tab.secretTaintedNodes.set(`${sessionId || ''}:${backendNodeId}`, {
-      backendNodeId,
+    const isPassword = Boolean(check.isPassword);
+    const isShadowRef = typeof shadowId === 'number' && !sessionId;
+    const shadowWorldEpoch = isShadowRef ? (tab.shadowWorld?.epoch ?? null) : null;
+    const shadowContextId = isShadowRef ? (tab.shadowWorld?.contextId ?? null) : null;
+    if (!isPassword && isShadowRef && typeof backendNodeId !== 'number') {
+      const resolvedId = await resolveShadowBackendNodeId(tab, shadowId).catch(() => null);
+      if (typeof resolvedId === 'number') backendNodeId = resolvedId;
+    }
+    const key = isShadowRef ? `shadow:${shadowId}` : `${sessionId || ''}:${backendNodeId}`;
+    tab.secretTaintedNodes.set(key, {
+      ...(typeof backendNodeId === 'number' ? { backendNodeId } : {}),
+      ...(typeof shadowId === 'number' ? { shadowId } : {}),
+      ...(shadowWorldEpoch !== null ? { shadowWorldEpoch } : {}),
+      ...(shadowContextId !== null ? { shadowContextId } : {}),
       sessionId,
-      isPassword: Boolean(check.isPassword),
+      isPassword,
     });
   }
   return check;
@@ -2114,27 +2493,68 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
 const selectFieldOptions = async (tab, { ref, values }) => {
   const normalized = Array.isArray(values) ? values : values !== undefined ? [values] : [];
   if (normalized.length === 0) throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
-  const { backendNodeId, sessionId } = targetForRef(tab, ref);
-  const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
-  tab.markAgentInput?.();
-  const result = await callOn(tab, objectId, SELECT_OPTIONS, [normalized], sessionId);
-  if (!result?.ok) {
-    if (result?.disabled) {
+  const target = targetForRef(tab, ref);
+  const { sessionId, shadowId } = target;
+
+  // 1-shot Shadow Engine path for main-frame shadow refs.
+  if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
+    tab.markAgentInput?.();
+    const shadowRes = await shadowSelectOption(tab, shadowId, normalized);
+    if (shadowRes?.detached) {
+      throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+    }
+    if (shadowRes) {
+      if (!shadowRes.ok) {
+        if (shadowRes.disabled) {
+          throw new Error(
+            shadowRes.isCustomDropdown ? `Element ${ref} is disabled.` : `The <select> ${ref} is disabled.`
+          );
+        }
+        if (shadowRes.isCustomDropdown) {
+          const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
+          try {
+            return await selectCustomDropdown(tab, { ref, objectId, sessionId: null, normalized, result: shadowRes });
+          } finally {
+            releaseRemoteObject(tab, objectId, release);
+          }
+        }
+        throw new Error(
+          `Element ${ref} is a ${shadowRes.tag}${shadowRes.role ? ` (role ${shadowRes.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
+        );
+      }
+      if (shadowRes.matched.length === 0) {
+        throw new Error(
+          `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(shadowRes.available)}.`
+        );
+      }
+      return shadowRes.matched;
+    }
+  }
+
+  const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
+  try {
+    tab.markAgentInput?.();
+    const result = await callOn(tab, objectId, SELECT_OPTIONS, [normalized], sessionId);
+    if (!result?.ok) {
+      if (result?.disabled) {
+        throw new Error(
+          result?.isCustomDropdown ? `Element ${ref} is disabled.` : `The <select> ${ref} is disabled.`
+        );
+      }
+      if (result?.isCustomDropdown) {
+        return await selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+      }
       throw new Error(
-        result?.isCustomDropdown ? `Element ${ref} is disabled.` : `The <select> ${ref} is disabled.`
+        `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
       );
     }
-    if (result?.isCustomDropdown) {
-      return selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+    if (result.matched.length === 0) {
+      throw new Error(`No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(result.available)}.`);
     }
-    throw new Error(
-      `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
-    );
+    return result.matched;
+  } finally {
+    releaseRemoteObject(tab, objectId, release);
   }
-  if (result.matched.length === 0) {
-    throw new Error(`No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(result.available)}.`);
-  }
-  return result.matched;
 };
 
 export const selectAction = async (tab, args) => {
@@ -2167,6 +2587,47 @@ const CHECK_TOGGLE_STATE = `function () {
 
 export const FILL_MAX_FIELDS = 50;
 
+const runSingleFillField = async (tab, field, argsSecretTyped) => {
+  const ref = field.ref.trim();
+  if (typeof field.value === 'string') {
+    const secretTyped = Boolean(field[Symbol.for('durango.secretTyped')] || argsSecretTyped);
+    await fillTextField(tab, {
+      ref,
+      text: field.value,
+      clear: field.clear !== false,
+      secretTyped,
+    });
+    return secretTyped ? `${ref}=the secret` : ref;
+  }
+  if (field.values !== undefined) {
+    await selectFieldOptions(tab, { ref, values: field.values });
+    return ref;
+  }
+  if (typeof field.checked === 'boolean') {
+    const target = targetForRef(tab, ref);
+    const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
+    let state;
+    try {
+      state = await callOn(tab, objectId, CHECK_TOGGLE_STATE, [], target.sessionId);
+    } finally {
+      releaseRemoteObject(tab, objectId, release);
+    }
+    if (!state?.ok) {
+      throw new Error(
+        state?.disabled
+          ? `Element ${ref} is disabled.`
+          : `Element ${ref} (${state?.tag}${state?.type ? ` type=${state.type}` : ''}${state?.role ? ` role=${state.role}` : ''}) is not a checkbox, switch, or radio control.`
+      );
+    }
+    if (state.checked !== field.checked) {
+      const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
+      await dispatchClick(tab, point);
+    }
+    return ref;
+  }
+  throw new Error(`Field ${ref} needs \`value\` (string), \`values\` (for <select>), or \`checked\` (boolean).`);
+};
+
 export const fillAction = async (tab, args) => {
   if (!Array.isArray(args?.fields) || args.fields.length === 0) {
     throw new Error('browser_fill needs a non-empty `fields` array.');
@@ -2178,42 +2639,133 @@ export const fillAction = async (tab, args) => {
   const argsSecretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
   const filledLabels = [];
 
-  for (const field of args.fields) {
-    if (!field || typeof field !== 'object' || typeof field.ref !== 'string' || !field.ref.trim()) {
+  let index = 0;
+  while (index < args.fields.length) {
+    const firstField = args.fields[index];
+    if (!firstField || typeof firstField !== 'object' || typeof firstField.ref !== 'string' || !firstField.ref.trim()) {
       throw new Error('Each entry in `fields` needs a `ref` from browser_snapshot.');
     }
-    const ref = field.ref.trim();
-    if (typeof field.value === 'string') {
-      const secretTyped = Boolean(field[Symbol.for('durango.secretTyped')] || argsSecretTyped);
-      await fillTextField(tab, {
-        ref,
-        text: field.value,
-        clear: field.clear !== false,
-        secretTyped,
-      });
-      filledLabels.push(secretTyped ? `${ref}=the secret` : ref);
-    } else if (field.values !== undefined) {
-      await selectFieldOptions(tab, { ref, values: field.values });
-      filledLabels.push(ref);
-    } else if (typeof field.checked === 'boolean') {
-      const { backendNodeId, sessionId } = targetForRef(tab, ref);
-      const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
-      const state = await callOn(tab, objectId, CHECK_TOGGLE_STATE, [], sessionId);
-      if (!state?.ok) {
-        throw new Error(
-          state?.disabled
-            ? `Element ${ref} is disabled.`
-            : `Element ${ref} (${state?.tag}${state?.type ? ` type=${state.type}` : ''}${state?.role ? ` role=${state.role}` : ''}) is not a checkbox, switch, or radio control.`
-        );
+
+    // Batch contiguous main-frame Shadow Engine fields into a single isolated-world round-trip.
+    if (isShadowEngineAttached(tab)) {
+      const batchOps = [];
+      for (let j = index; j < args.fields.length; j += 1) {
+        const field = args.fields[j];
+        if (!field || typeof field !== 'object' || typeof field.ref !== 'string' || !field.ref.trim()) {
+          if (batchOps.length === 0) {
+            throw new Error('Each entry in `fields` needs a `ref` from browser_snapshot.');
+          }
+          break;
+        }
+        const ref = field.ref.trim();
+        const resolved = resolveRef(tab.refs, ref);
+        if (!resolved.ok || typeof resolved.shadowId !== 'number' || resolved.sessionId) {
+          break;
+        }
+        if (typeof field.value === 'string') {
+          const isSecret = Boolean(field[Symbol.for('durango.secretTyped')] || argsSecretTyped);
+          batchOps.push({
+            ref,
+            sid: resolved.shadowId,
+            kind: 'text',
+            value: field.value,
+            clear: field.clear !== false,
+            isSecret,
+          });
+        } else if (field.values !== undefined) {
+          const normalized = Array.isArray(field.values) ? field.values : [field.values];
+          if (normalized.length === 0) {
+            if (batchOps.length === 0) {
+              throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
+            }
+            break;
+          }
+          batchOps.push({ ref, sid: resolved.shadowId, kind: 'select', values: normalized });
+        } else if (typeof field.checked === 'boolean') {
+          batchOps.push({ ref, sid: resolved.shadowId, kind: 'toggle', checked: field.checked });
+        } else {
+          if (batchOps.length === 0) {
+            throw new Error(`Field ${ref} needs \`value\` (string), \`values\` (for <select>), or \`checked\` (boolean).`);
+          }
+          break;
+        }
       }
-      if (state.checked !== field.checked) {
-        const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
-        await dispatchClick(tab, point);
+
+      if (batchOps.length > 0) {
+        tab.markAgentInput?.();
+        const batchRes = await shadowFillBatch(tab, batchOps);
+        if (batchRes && Array.isArray(batchRes.results) && batchRes.results.length > 0) {
+          let needsFallbackAtCurrent = false;
+          for (let k = 0; k < batchRes.results.length; k += 1) {
+            const r = batchRes.results[k];
+            const op = batchOps[k];
+            if (r.ok) {
+              if (op.isSecret) {
+                if (!tab.secretTaintedNodes) tab.secretTaintedNodes = new Map();
+                const isPassword = Boolean(r.isPassword);
+                const shadowWorldEpoch = tab.shadowWorld?.epoch ?? null;
+                const shadowContextId = tab.shadowWorld?.contextId ?? null;
+                let resolvedBackendId = null;
+                if (!isPassword) {
+                  resolvedBackendId = await resolveShadowBackendNodeId(tab, op.sid).catch(() => null);
+                }
+                tab.secretTaintedNodes.set(`shadow:${op.sid}`, {
+                  ...(typeof resolvedBackendId === 'number' ? { backendNodeId: resolvedBackendId } : {}),
+                  shadowId: op.sid,
+                  ...(shadowWorldEpoch !== null ? { shadowWorldEpoch } : {}),
+                  ...(shadowContextId !== null ? { shadowContextId } : {}),
+                  sessionId: null,
+                  isPassword,
+                });
+              }
+              filledLabels.push(op.isSecret ? `${op.ref}=the secret` : op.ref);
+              index += 1;
+              if (tab.dialog) break;
+              continue;
+            }
+            if (r.fallback) {
+              needsFallbackAtCurrent = true;
+              break;
+            }
+            if (r.detached) {
+              throw new Error(`Element ${op.ref} is no longer on the page. Take a new browser_snapshot.`);
+            }
+            if (r.disabled) {
+              throw new Error(
+                op.kind === 'select'
+                  ? `The <select> ${op.ref} is disabled.`
+                  : op.kind === 'text'
+                    ? `Element ${op.ref} is disabled or read-only.`
+                    : `Element ${op.ref} is disabled.`
+              );
+            }
+            if (r.error === 'not_editable') {
+              throw new Error(
+                `Element ${op.ref} (${r.tag}${r.type ? ` type=${r.type}` : ''}) does not take text. Pick a textbox ref from browser_snapshot.`
+              );
+            }
+            if (r.error === 'no_match') {
+              throw new Error(
+                `No option of ${op.ref} matches ${JSON.stringify(op.values)}. Options: ${JSON.stringify(r.available ?? [])}.`
+              );
+            }
+            if (r.error === 'not_toggle') {
+              throw new Error(
+                `Element ${op.ref} (${r.tag}${r.type ? ` type=${r.type}` : ''}${r.role ? ` role=${r.role}` : ''}) is not a checkbox, switch, or radio control.`
+              );
+            }
+            needsFallbackAtCurrent = true;
+            break;
+          }
+          if (tab.dialog) break;
+          if (!needsFallbackAtCurrent) continue;
+        }
       }
-      filledLabels.push(ref);
-    } else {
-      throw new Error(`Field ${ref} needs \`value\` (string), \`values\` (for <select>), or \`checked\` (boolean).`);
     }
+
+    const label = await runSingleFillField(tab, args.fields[index], argsSecretTyped);
+    filledLabels.push(label);
+    index += 1;
     if (tab.dialog) break;
   }
 
@@ -2222,7 +2774,9 @@ export const fillAction = async (tab, args) => {
     if (typeof args.submit_ref === 'string' && args.submit_ref.trim()) {
       const submitRef = args.submit_ref.trim();
       const point = await elementPointForRef(tab, submitRef, { checkOcclusion: true });
-      const before = captureNavState(tab);
+      const before = captureNavState(tab, {
+        beforeMutationSeq: typeof point.mutationSeq === 'number' ? point.mutationSeq : null,
+      });
       await dispatchClick(tab, point);
       await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
       submitSuffix = ` and clicked ${submitRef}`;
@@ -2251,17 +2805,26 @@ export const evaluateAction = async (tab, args) => {
   if (args[Symbol.for('durango.secretTyped')]) {
     tab.secretTaintedByEval = true;
   }
-  const { result, exceptionDetails } = await tab.cdp.send(
-    'Runtime.evaluate',
-    {
-      expression: args.expression,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: true,
-      timeout,
-    },
-    timeout + 2_000
-  );
+  let result;
+  let exceptionDetails;
+  try {
+    ({ result, exceptionDetails } = await tab.cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: args.expression,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+        timeout,
+      },
+      timeout + 2_000
+    ));
+  } finally {
+    // Page scripts evaluated directly may mutate DOM/form values without triggering
+    // MutationObserver attributes (e.g. programmatic `.value`/`.checked` changes).
+    tab.shadowDirty = true;
+    tab.shadowLastTree = null;
+  }
   if (exceptionDetails) {
     throw new Error(
       `The expression threw: ${exceptionDetails.exception?.description || exceptionDetails.text || 'unknown error'}`
@@ -2380,30 +2943,38 @@ const CHECK_SECRET_NODE = `function () {
   return { connected: true, isPassword, hasValue };
 }`;
 
-const injectSecretMaskOverlay = async (tab) => {
+const SECRET_MASK_REFUSAL_MSG =
+  'Screenshot refused: a secret (dsr_…) was typed into a non-password field on this page and could not be safely masked before persisting pixels. Clear the field or navigate away first.';
+
+const injectSecretMaskOverlay = async (tab, entriesOverride = null) => {
   if (tab.secretTaintedByEval) {
     throw new Error(
       'Screenshot refused: a secret (dsr_…) was passed to browser_evaluate on this page and cannot be safely masked before persisting screenshot pixels. Navigate to another page first.'
     );
   }
-  if (!tab.secretTaintedNodes || tab.secretTaintedNodes.size === 0) {
+  const entries = entriesOverride ?? (tab.secretTaintedNodes ? [...tab.secretTaintedNodes.entries()] : []);
+  if (entries.length === 0) {
     return { overlayId: null, maskedCount: 0 };
   }
 
   const boxes = [];
   let unmaskedRisk = false;
-  for (const [key, entry] of [...tab.secretTaintedNodes.entries()]) {
+  for (const [key, entry] of entries) {
     const { backendNodeId, sessionId } = entry;
     let isPassword = Boolean(entry.isPassword);
+    if (typeof backendNodeId !== 'number') {
+      if (!isPassword) unmaskedRisk = true;
+      continue;
+    }
     try {
       const { object } = await sendCdp(tab, 'DOM.resolveNode', { backendNodeId }, 1_500, sessionId);
       if (!object?.objectId) {
-        tab.secretTaintedNodes.delete(key);
+        tab.secretTaintedNodes?.delete(key);
         continue;
       }
       const info = await callOn(tab, object.objectId, CHECK_SECRET_NODE, [], sessionId).catch(() => null);
       if (info && info.connected === false) {
-        tab.secretTaintedNodes.delete(key);
+        tab.secretTaintedNodes?.delete(key);
         continue;
       }
       if (info && typeof info.isPassword === 'boolean') {
@@ -2439,9 +3010,7 @@ const injectSecretMaskOverlay = async (tab) => {
   }
 
   if (unmaskedRisk) {
-    throw new Error(
-      'Screenshot refused: a secret (dsr_…) was typed into a non-password field on this page and could not be safely masked before persisting pixels. Clear the field or navigate away first.'
-    );
+    throw new Error(SECRET_MASK_REFUSAL_MSG);
   }
   if (boxes.length === 0) return { overlayId: null, maskedCount: 0 };
 
@@ -2464,9 +3033,7 @@ const injectSecretMaskOverlay = async (tab) => {
     .send('Runtime.evaluate', { expression: expr, returnByValue: true }, 3_000)
     .catch(() => null);
   if (evalRes?.result?.value !== true) {
-    throw new Error(
-      'Screenshot refused: a secret (dsr_…) was typed into a non-password field on this page and could not be safely masked before persisting pixels. Clear the field or navigate away first.'
-    );
+    throw new Error(SECRET_MASK_REFUSAL_MSG);
   }
   return { overlayId, maskedCount: boxes.length };
 };
@@ -2477,28 +3044,46 @@ const removeOverlayById = async (tab, overlayId) => {
   await tab.cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, 2_000).catch(() => {});
 };
 
+// Resolves bounding boxes for CDP/OOPIF refs in parallel (never calls scrollIntoView).
+const collectCdpAnnotationBoxes = async (tab, entries) => {
+  if (!entries || entries.length === 0) return [];
+  const offsetCache = new Map();
+  const getOffset = (sessionId) => {
+    const key = sessionId || '';
+    if (!offsetCache.has(key)) {
+      offsetCache.set(key, oopifOffsetFor(tab, sessionId, { scrollIntoView: false }));
+    }
+    return offsetCache.get(key);
+  };
+  const results = await Promise.all(
+    entries.map(async ([ref, backendNodeId]) => {
+      const sessionId = tab.refs?.sessions?.get(ref) ?? null;
+      try {
+        const [{ quads }, offset] = await Promise.all([
+          sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, 1_000, sessionId),
+          getOffset(sessionId),
+        ]);
+        const box = boundsOfQuads(quads);
+        if (!box || !offset) return null;
+        return {
+          ref,
+          x: Math.round(box.x + offset.x),
+          y: Math.round(box.y + offset.y),
+          w: Math.round(box.width),
+          h: Math.round(box.height),
+        };
+      } catch {
+        return null;
+      }
+    })
+  );
+  return results.filter(Boolean);
+};
+
 const injectAnnotationOverlay = async (tab) => {
   const entries = [...(tab.refs?.map?.entries() ?? [])].slice(0, ANNOTATE_MAX_REFS);
   if (entries.length === 0) return null;
-  const boxes = [];
-  for (const [ref, backendNodeId] of entries) {
-    const sessionId = tab.refs?.sessions?.get(ref) ?? null;
-    try {
-      const { quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, 1_000, sessionId);
-      const box = boundsOfQuads(quads);
-      if (!box) continue;
-      // Read-only purity: never call scrollIntoView while annotating a snapshot.
-      const offset = await oopifOffsetFor(tab, sessionId, { scrollIntoView: false });
-      if (!offset) continue;
-      boxes.push({
-        ref,
-        x: Math.round(box.x + offset.x),
-        y: Math.round(box.y + offset.y),
-        w: Math.round(box.width),
-        h: Math.round(box.height),
-      });
-    } catch {}
-  }
+  const boxes = await collectCdpAnnotationBoxes(tab, entries);
   if (boxes.length === 0) return null;
   const overlayId = uniqueOverlayId('annotate');
   const expr = `(() => {
@@ -2553,6 +3138,23 @@ const jpegDimensions = (buf) => {
   return null;
 };
 
+const clipFromViewport = (viewport, maxWidth = SCREENSHOT_MAX_WIDTH) => {
+  if (!viewport || !(maxWidth > 0)) return null;
+  const vw = Number(viewport.width);
+  const vh = Number(viewport.height);
+  const rawDpr = Number(viewport.dpr);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
+  if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+    const scale = Math.min(1, maxWidth / (vw * dpr));
+    if (scale < 0.99) {
+      const vx = Number.isFinite(viewport.scrollX) ? Math.max(0, viewport.scrollX) : 0;
+      const vy = Number.isFinite(viewport.scrollY) ? Math.max(0, viewport.scrollY) : 0;
+      return { x: vx, y: vy, width: vw, height: vh, scale };
+    }
+  }
+  return null;
+};
+
 // Computes a CDP Page.captureScreenshot `clip` that scales HiDPI / wide
 // viewports down to `maxWidth` CSS-scaled output pixels, or null when no
 // scaling is needed (or metrics are unavailable).
@@ -2583,12 +3185,96 @@ export const computeCdpScreenshotClip = async (tab, maxWidth = SCREENSHOT_MAX_WI
 
 export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
   await tab.ensureAwake?.();
-  const { overlayId: secretMaskOverlayId, maskedCount } = await injectSecretMaskOverlay(tab);
+  if (tab.secretTaintedByEval) {
+    throw new Error(
+      'Screenshot refused: a secret (dsr_…) was passed to browser_evaluate on this page and cannot be safely masked before persisting screenshot pixels. Navigate to another page first.'
+    );
+  }
+
+  let shadowOverlayId = null;
+  let secretMaskOverlayId = null;
   let annotateOverlayId = null;
+  let maskedCount = 0;
+  let shadowViewport = null;
+
   try {
-    if (annotate) {
-      annotateOverlayId = await injectAnnotationOverlay(tab);
+    const useShadowOverlays = !tab.dialog && isShadowEngineAttached(tab);
+    if (useShadowOverlays) {
+      const shadowTaintedSids = [];
+      const cdpTaintedEntries = [];
+      if (tab.secretTaintedNodes && tab.secretTaintedNodes.size > 0) {
+        for (const [key, entry] of tab.secretTaintedNodes.entries()) {
+          if (typeof entry?.shadowId === 'number' && !entry.sessionId) {
+            if (isTaintMatchingShadowWorld(tab, entry)) {
+              shadowTaintedSids.push(entry.shadowId);
+            } else if (typeof entry.backendNodeId === 'number') {
+              cdpTaintedEntries.push([key, entry]);
+            } else if (!entry.isPassword) {
+              // Stale shadowId from a previous isolated world with no backendNodeId fallback: fail CLOSED.
+              throw new Error(SECRET_MASK_REFUSAL_MSG);
+            }
+          } else {
+            cdpTaintedEntries.push([key, entry]);
+          }
+        }
+      }
+      if (cdpTaintedEntries.length > 0) {
+        const cdpMask = await injectSecretMaskOverlay(tab, cdpTaintedEntries);
+        secretMaskOverlayId = cdpMask.overlayId;
+        maskedCount += cdpMask.maskedCount;
+      }
+
+      const annotateEntries = [];
+      const cdpAnnotateEntries = [];
+      if (annotate) {
+        const shadowMap = tab.refs?.shadowIds;
+        if (shadowMap && shadowMap.size > 0) {
+          for (const [ref, sid] of shadowMap.entries()) {
+            if (annotateEntries.length >= ANNOTATE_MAX_REFS) break;
+            annotateEntries.push({ ref, sid });
+          }
+        }
+        const remaining = ANNOTATE_MAX_REFS - annotateEntries.length;
+        if (remaining > 0 && tab.refs?.map?.size > 0) {
+          for (const [ref, backendNodeId] of tab.refs.map.entries()) {
+            if (shadowMap?.has(ref)) continue;
+            if (cdpAnnotateEntries.length >= remaining) break;
+            cdpAnnotateEntries.push([ref, backendNodeId]);
+          }
+        }
+      }
+
+      const extraAnnotateBoxes =
+        cdpAnnotateEntries.length > 0 ? await collectCdpAnnotationBoxes(tab, cdpAnnotateEntries) : [];
+
+      const overlayRes = await shadowRenderOverlays(tab, {
+        overlayId: uniqueOverlayId('overlay'),
+        annotateEntries,
+        secretTaintedSids: shadowTaintedSids,
+        extraAnnotateBoxes,
+      });
+
+      if (!overlayRes || overlayRes.unmaskedRisk) {
+        if (shadowTaintedSids.length > 0) {
+          throw new Error(SECRET_MASK_REFUSAL_MSG);
+        }
+        if (annotate) {
+          annotateOverlayId = await injectAnnotationOverlay(tab);
+        }
+      } else {
+        shadowOverlayId = overlayRes.overlayId || null;
+        maskedCount += overlayRes.maskedCount || 0;
+        shadowViewport = overlayRes.viewport || null;
+      }
+    } else {
+      const cdpMask = await injectSecretMaskOverlay(tab);
+      secretMaskOverlayId = cdpMask.overlayId;
+      maskedCount += cdpMask.maskedCount;
+      if (annotate) {
+        annotateOverlayId = await injectAnnotationOverlay(tab);
+      }
     }
+
     if (hasWebContents(tab)) {
       const wc = tab.view.webContents;
       // stayHidden: a tab that is not on screen still paints for the capture.
@@ -2630,17 +3316,60 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       }
     }
 
-    // Pure CDP path (Chrome extension tabs, and fallback when capturePage fails/stalls).
-    const clip = await computeCdpScreenshotClip(tab, SCREENSHOT_MAX_WIDTH);
+    // Compute HiDPI clip once: 0 CDP calls when Shadow Engine returned viewport metrics.
+    const clip = shadowViewport
+      ? clipFromViewport(shadowViewport, SCREENSHOT_MAX_WIDTH)
+      : await computeCdpScreenshotClip(tab, SCREENSHOT_MAX_WIDTH);
+
+    // Fast Chrome compositor path (`capture_tab` RPC via Chrome extension) when available.
+    // Disable `preferVisibleTab` whenever any overlay or secret mask is active so
+    // `Page.captureScreenshot` triggers BeginMainFrame paint/commit before capturing pixels.
+    if (!hasWebContents(tab) && typeof tab.captureFast === 'function') {
+      const hasOverlay = Boolean(shadowOverlayId || secretMaskOverlayId || annotateOverlayId || maskedCount > 0);
+      const fast = await tab
+        .captureFast({
+          format: 'jpeg',
+          quality: 70,
+          clip,
+          preferVisibleTab: Boolean(tab.active) && !hasOverlay,
+        })
+        .catch(() => null);
+      const rawFast = typeof fast === 'string' ? fast : typeof fast?.data === 'string' ? fast.data : '';
+      const fastData = rawFast.replace(/^data:image\/[^;]+;base64,/, '');
+      if (fastData) {
+        const jpeg = Buffer.from(fastData, 'base64');
+        let filePath = '';
+        if (directory) {
+          await fs.mkdir(directory, { recursive: true });
+          filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
+          await fs.writeFile(filePath, jpeg);
+        }
+        const dims = jpegDimensions(jpeg) || {
+          width: shadowViewport?.width ?? tab.viewport?.width ?? 1280,
+          height: shadowViewport?.height ?? tab.viewport?.height ?? 800,
+        };
+        return {
+          filePath,
+          data: fastData,
+          mimeType: 'image/jpeg',
+          width: dims.width,
+          height: dims.height,
+          maskedSecret: maskedCount > 0,
+        };
+      }
+    }
+
+    // Pure CDP path (Chrome extension tabs, and fallback when capturePage/captureFast fails/stalls).
     const cdpTimeout = hasWebContents(tab) ? 5_000 : undefined;
+    const baseShotParams = { format: 'jpeg', quality: 70, optimizeForSpeed: true, fromSurface: true };
     let shot = null;
     if (clip) {
       shot = await tab.cdp
-        .send('Page.captureScreenshot', { format: 'jpeg', quality: 70, clip }, cdpTimeout)
+        .send('Page.captureScreenshot', { ...baseShotParams, clip }, cdpTimeout)
         .catch(() => null);
     }
     if (!shot?.data) {
-      shot = await tab.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 70 }, cdpTimeout);
+      shot = await tab.cdp.send('Page.captureScreenshot', baseShotParams, cdpTimeout);
     }
     const data = String(shot?.data ?? '');
     if (!data) throw new Error('The page has not painted yet; try again in a moment.');
@@ -2652,8 +3381,8 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       await fs.writeFile(filePath, jpeg);
     }
     const dims = jpegDimensions(jpeg) || {
-      width: tab.viewport?.width ?? 1280,
-      height: tab.viewport?.height ?? 800,
+      width: shadowViewport?.width ?? tab.viewport?.width ?? 1280,
+      height: shadowViewport?.height ?? tab.viewport?.height ?? 800,
     };
     return {
       filePath,
@@ -2664,6 +3393,10 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       maskedSecret: maskedCount > 0,
     };
   } finally {
+    if (shadowOverlayId) {
+      const removed = await shadowRemoveOverlay(tab, shadowOverlayId);
+      if (!removed) await removeOverlayById(tab, shadowOverlayId);
+    }
     if (annotateOverlayId) {
       await removeOverlayById(tab, annotateOverlayId);
     }

@@ -1,0 +1,1821 @@
+// Persistent isolated-world "Shadow Engine" for Durango Code's browser backend.
+// Pure Node ESM (no Electron imports) so unit tests can load it directly.
+//
+// Security invariant:
+// - Injected ONLY into a dedicated CDP isolated world created with
+//   `Page.createIsolatedWorld({ frameId, worldName: 'durango_shadow_v1', grantUniveralAccess: false })`.
+// - ZERO globals exposed to main-world `window`, ZERO custom properties attached
+//   to DOM elements (uses WeakMap/WeakRef), ZERO bridge back to page JavaScript.
+
+export const SHADOW_WORLD_NAME = 'durango_shadow_v1';
+
+const SHADOW_CONTEXT_ERROR_RE =
+  /execution context was destroyed|cannot find context|inspected target navigated|frame was detached|no frame for given id|unique context id not found|context with specified id/i;
+
+export const isShadowContextError = (err) =>
+  SHADOW_CONTEXT_ERROR_RE.test(String(err?.message ?? err ?? ''));
+
+// Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
+export const SHADOW_RUNTIME_SOURCE = `(() => {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 1) {
+    if (typeof globalThis.__durangoShadow.onReuse === 'function') {
+      globalThis.__durangoShadow.onReuse();
+    }
+    return { ok: true, version: 1, reused: true };
+  }
+
+  const PLAIN_TEXT_MAX = 8000;
+  const NAME_MAX = 220;
+  const MAX_WALK_NODES = 15000;
+  const MAX_PRUNE_SIZE = 4000;
+  const MAX_TRACKED_FORM_CONTROLS = 500;
+
+  const protoGetAttr =
+    typeof Element === 'function' && Element.prototype && typeof Element.prototype.getAttribute === 'function'
+      ? Element.prototype.getAttribute
+      : null;
+  const protoHasAttr =
+    typeof Element === 'function' && Element.prototype && typeof Element.prototype.hasAttribute === 'function'
+      ? Element.prototype.hasAttribute
+      : null;
+  const protoTagNameGetter =
+    typeof Element === 'function' && Element.prototype
+      ? Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get || null
+      : null;
+  const protoChildNodesGetter =
+    typeof Node === 'function' && Node.prototype
+      ? Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes')?.get || null
+      : null;
+
+  const safeGetAttr = (el, name) => {
+    if (!el) return null;
+    if (protoGetAttr) {
+      try { return protoGetAttr.call(el, name); } catch {}
+    }
+    return typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+  };
+  const safeHasAttr = (el, name) => {
+    if (!el) return false;
+    if (protoHasAttr) {
+      try { return protoHasAttr.call(el, name); } catch {}
+    }
+    return typeof el.hasAttribute === 'function' ? el.hasAttribute(name) : false;
+  };
+  const safeTagName = (el) => {
+    if (!el) return '';
+    if (protoTagNameGetter) {
+      try {
+        const t = protoTagNameGetter.call(el);
+        if (typeof t === 'string') return t;
+      } catch {}
+    }
+    return typeof el.tagName === 'string' ? el.tagName : '';
+  };
+  const safeChildNodes = (node) => {
+    if (!node) return [];
+    if (protoChildNodesGetter) {
+      try { return protoChildNodesGetter.call(node); } catch {}
+    }
+    return node.childNodes && typeof node.childNodes.length === 'number' ? node.childNodes : [];
+  };
+  const safeTitle = (el) => {
+    if (!el) return '';
+    if (typeof el.title === 'string') return el.title;
+    const attr = safeGetAttr(el, 'title');
+    return typeof attr === 'string' ? attr : '';
+  };
+
+  const SKIP_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'HEAD', 'TITLE', 'BASE',
+    'BR', 'WBR', 'PARAM', 'SOURCE', 'TRACK', 'MAP',
+  ]);
+  const SVG_SHAPE_TAGS = new Set([
+    'DEFS', 'CLIPPATH', 'LINEARGRADIENT', 'RADIALGRADIENT', 'SYMBOL', 'PATH', 'CIRCLE',
+    'RECT', 'LINE', 'POLYGON', 'POLYLINE', 'ELLIPSE', 'G', 'USE', 'MASK', 'PATTERN',
+    'FILTER', 'FEGAUSSIANBLUR', 'FEOFFSET', 'FEBLEND', 'FECOLORMATRIX', 'DESC',
+  ]);
+  const TRANSPARENT_ROLES = new Set([
+    'generic', 'none', 'presentation', 'paragraph', 'div', 'section', 'label',
+    'strong', 'emphasis', 'mark', 'time', 'code', 'superscript', 'subscript',
+  ]);
+  const NAME_FROM_CONTENT_ROLES = new Set([
+    'button', 'link', 'heading', 'option', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'treeitem', 'checkbox', 'radio', 'switch', 'columnheader',
+    'rowheader', 'cell', 'legend',
+  ]);
+  const LANDMARK_SECTION_ANCESTORS = new Set(['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION']);
+  const BLOCKED_TEXT_INPUT_TYPES = new Set([
+    'checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden',
+  ]);
+  const VALID_ROLES = new Set([
+    'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button',
+    'caption', 'cell', 'checkbox', 'code', 'columnheader', 'combobox', 'complementary',
+    'contentinfo', 'definition', 'deletion', 'dialog', 'directory', 'document', 'emphasis',
+    'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading', 'img',
+    'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'mark', 'marquee',
+    'math', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'meter',
+    'navigation', 'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar',
+    'radio', 'radiogroup', 'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search',
+    'searchbox', 'separator', 'slider', 'spinbutton', 'status', 'strong', 'subscript',
+    'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel', 'term', 'textbox',
+    'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
+  ]);
+
+  let nextSid = 1;
+  const elToSid = new WeakMap();
+  const sidToRef = new Map();
+  const detachedSids = new Set();
+  const taintedSids = new Set();
+
+  let mutationSeq = 0;
+  let lastMutationAt = 0;
+  let dirty = true;
+  let snapshotVersion = 0;
+  let lastSnapshotCache = null;
+  let lastActiveEl = null;
+  let trackedFormControls = [];
+  let formFingerprintOverflow = false;
+  let pageHidden = false;
+  let observedRoot = null;
+  let observer = null;
+  let observedShadowRoots = new WeakSet();
+  const settleListeners = new Set();
+
+  const OBSERVER_OPTS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: [
+      'aria-busy', 'aria-expanded', 'aria-checked', 'aria-selected',
+      'aria-disabled', 'aria-hidden', 'aria-label', 'aria-labelledby',
+      'aria-pressed', 'aria-readonly', 'aria-required', 'aria-modal',
+      'aria-valuetext', 'aria-valuenow', 'aria-level', 'aria-multiselectable',
+      'class', 'style', 'disabled', 'open', 'checked', 'value', 'hidden',
+      'readonly', 'required', 'placeholder', 'alt', 'href', 'inert',
+      'contenteditable', 'data-state', 'role', 'type', 'title', 'scope', 'list',
+    ],
+  };
+
+  const pruneRefsIfNeeded = () => {
+    if (sidToRef.size <= MAX_PRUNE_SIZE) return;
+    for (const [sid, weak] of sidToRef.entries()) {
+      const el = weak.deref();
+      if (!el || !el.isConnected) {
+        sidToRef.delete(sid);
+        detachedSids.add(sid);
+        taintedSids.delete(sid);
+      }
+    }
+    if (detachedSids.size > MAX_PRUNE_SIZE * 2) {
+      let drop = detachedSids.size - MAX_PRUNE_SIZE;
+      for (const oldSid of detachedSids) {
+        detachedSids.delete(oldSid);
+        if (--drop <= 0) break;
+      }
+    }
+  };
+
+  const sidFor = (el) => {
+    let sid = elToSid.get(el);
+    if (sid !== undefined) {
+      if (!sidToRef.has(sid)) sidToRef.set(sid, new WeakRef(el));
+      detachedSids.delete(sid);
+      return sid;
+    }
+    sid = nextSid++;
+    elToSid.set(el, sid);
+    sidToRef.set(sid, new WeakRef(el));
+    if (sidToRef.size > MAX_PRUNE_SIZE) pruneRefsIfNeeded();
+    return sid;
+  };
+
+  const getElement = (sid) => {
+    const id = Number(sid);
+    if (!Number.isFinite(id)) return null;
+    const weak = sidToRef.get(id);
+    if (!weak) return null;
+    const el = weak.deref();
+    if (!el || !el.isConnected) {
+      sidToRef.delete(id);
+      detachedSids.add(id);
+      return null;
+    }
+    return el;
+  };
+
+  const isOurOverlayNode = (node) =>
+    Boolean(node && node.nodeType === 1 && typeof node.id === 'string' && node.id.startsWith('__durango_'));
+
+  const notifyMutation = () => {
+    mutationSeq += 1;
+    lastMutationAt = Date.now();
+    dirty = true;
+    for (const fn of settleListeners) {
+      try { fn('mutation'); } catch {}
+    }
+  };
+
+  const observeShadowRoot = (sr) => {
+    if (!sr || !observer || observedShadowRoots.has(sr)) return;
+    observedShadowRoots.add(sr);
+    try {
+      observer.observe(sr, OBSERVER_OPTS);
+    } catch {}
+  };
+
+  const ensureObserver = () => {
+    const root = document.documentElement || document.body;
+    if (!root || typeof MutationObserver !== 'function') return;
+    if (observedRoot === root && observer) return;
+    if (observer) {
+      try { observer.disconnect(); } catch {}
+    }
+    observedRoot = root;
+    observedShadowRoots = new WeakSet();
+    observer = new MutationObserver((records) => {
+      let relevant = false;
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
+        if (isOurOverlayNode(rec.target)) continue;
+        if (rec.type === 'childList') {
+          let nonOverlay = false;
+          for (let j = 0; j < rec.addedNodes.length; j += 1) {
+            if (!isOurOverlayNode(rec.addedNodes[j])) { nonOverlay = true; break; }
+          }
+          if (!nonOverlay) {
+            for (let j = 0; j < rec.removedNodes.length; j += 1) {
+              if (!isOurOverlayNode(rec.removedNodes[j])) { nonOverlay = true; break; }
+            }
+          }
+          if (!nonOverlay) continue;
+        }
+        relevant = true;
+        break;
+      }
+      if (relevant) notifyMutation();
+    });
+    try {
+      observer.observe(root, OBSERVER_OPTS);
+    } catch {}
+  };
+
+  ensureObserver();
+
+  try {
+    const markInteractiveChange = () => { dirty = true; mutationSeq += 1; lastMutationAt = Date.now(); };
+    document.addEventListener('input', markInteractiveChange, { capture: true, passive: true });
+    document.addEventListener('change', markInteractiveChange, { capture: true, passive: true });
+    document.addEventListener('focusin', () => { dirty = true; }, { capture: true, passive: true });
+    document.addEventListener('focusout', () => { dirty = true; }, { capture: true, passive: true });
+    window.addEventListener('pagehide', () => {
+      pageHidden = true;
+      for (const fn of settleListeners) {
+        try { fn('pagehide'); } catch {}
+      }
+    }, { capture: true });
+    window.addEventListener('pageshow', () => {
+      pageHidden = false;
+      dirty = true;
+    }, { capture: true });
+  } catch {}
+
+  const cleanText = (str, max = NAME_MAX) => {
+    const s = String(str ?? '').replace(/[\\u200B-\\u200D\\uFEFF\\u00AD\\u2060]/g, '').replace(/\\s+/g, ' ').trim();
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+  };
+
+  const getDeepActiveElement = () => {
+    let active = document.activeElement;
+    const seen = new Set();
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && !seen.has(active.shadowRoot)) {
+      seen.add(active.shadowRoot);
+      active = active.shadowRoot.activeElement;
+    }
+    return active || null;
+  };
+
+  const getElementByIdInRoot = (el, id) => {
+    if (!id) return null;
+    try {
+      const root = el.getRootNode ? el.getRootNode() : document;
+      if (root && typeof root.getElementById === 'function') {
+        const found = root.getElementById(id);
+        if (found) return found;
+      }
+    } catch {}
+    return document.getElementById(id);
+  };
+
+  const extractVisibleText = (node, skipEl = null, depth = 0) => {
+    if (!node || node === skipEl || depth > 12) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = safeTagName(node);
+    if (SKIP_TAGS.has(tag)) return '';
+    if (safeHasAttr(node, 'hidden') || safeGetAttr(node, 'aria-hidden') === 'true') return '';
+    if (tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA') {
+      if (skipEl && node !== skipEl) return '';
+      return '';
+    }
+    let out = '';
+    if (node.shadowRoot) observeShadowRoot(node.shadowRoot);
+    const children = node.shadowRoot ? safeChildNodes(node.shadowRoot) : safeChildNodes(node);
+    for (let i = 0; i < children.length; i += 1) {
+      const part = extractVisibleText(children[i], skipEl, depth + 1);
+      if (part) out += (out ? ' ' : '') + part;
+      if (out.length > NAME_MAX * 2) break;
+    }
+    return out;
+  };
+
+  const hasSectioningAncestor = (el) => {
+    let cur = el.parentElement;
+    while (cur) {
+      if (LANDMARK_SECTION_ANCESTORS.has(safeTagName(cur))) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const computeRole = (el) => {
+    const rawRole = safeGetAttr(el, 'role');
+    if (rawRole) {
+      const tokens = rawRole.trim().toLowerCase().split(/\\s+/);
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (VALID_ROLES.has(tokens[i])) return tokens[i];
+      }
+    }
+    const tag = safeTagName(el);
+    switch (tag) {
+      case 'A': return safeHasAttr(el, 'href') ? 'link' : 'generic';
+      case 'AREA': return safeHasAttr(el, 'href') ? 'link' : '';
+      case 'BUTTON': return 'button';
+      case 'SUMMARY': return 'button';
+      case 'INPUT': {
+        const t = (el.type || 'text').toLowerCase();
+        if (t === 'hidden') return '';
+        if (t === 'button' || t === 'submit' || t === 'reset' || t === 'image' || t === 'file') return 'button';
+        if (t === 'checkbox') return 'checkbox';
+        if (t === 'radio') return 'radio';
+        if (t === 'range') return 'slider';
+        if (t === 'number') return 'spinbutton';
+        if (t === 'search') return 'searchbox';
+        return safeHasAttr(el, 'list') ? 'combobox' : 'textbox';
+      }
+      case 'TEXTAREA': return 'textbox';
+      case 'SELECT': return (el.multiple || (el.size && el.size > 1)) ? 'listbox' : 'combobox';
+      case 'OPTION': return 'option';
+      case 'H1': case 'H2': case 'H3': case 'H4': case 'H5': case 'H6': return 'heading';
+      case 'NAV': return 'navigation';
+      case 'MAIN': return 'main';
+      case 'HEADER': return hasSectioningAncestor(el) ? 'generic' : 'banner';
+      case 'FOOTER': return hasSectioningAncestor(el) ? 'generic' : 'contentinfo';
+      case 'ASIDE': return 'complementary';
+      case 'FORM': return 'form';
+      case 'ARTICLE': return 'article';
+      case 'SECTION': return (safeHasAttr(el, 'aria-label') || safeHasAttr(el, 'aria-labelledby')) ? 'region' : 'generic';
+      case 'DIALOG': return el.open ? 'dialog' : '';
+      case 'UL': case 'OL': case 'MENU': return 'list';
+      case 'LI': return 'listitem';
+      case 'TABLE': return 'table';
+      case 'TR': return 'row';
+      case 'TH': return safeGetAttr(el, 'scope') === 'row' ? 'rowheader' : 'columnheader';
+      case 'TD': return 'cell';
+      case 'IMG': return safeGetAttr(el, 'alt') === '' ? 'none' : 'img';
+      case 'PROGRESS': return 'progressbar';
+      case 'METER': return 'meter';
+      case 'HR': return 'separator';
+      case 'PRE': return 'pre';
+      case 'DETAILS': return 'group';
+      case 'FIELDSET': return 'group';
+      case 'LEGEND': return 'legend';
+      case 'OUTPUT': return 'status';
+      case 'SVG': return (safeHasAttr(el, 'aria-label') || safeHasAttr(el, 'aria-labelledby')) ? 'img' : '';
+      default:
+        if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) {
+          return 'textbox';
+        }
+        return 'generic';
+    }
+  };
+
+  const computeName = (el, role) => {
+    const labelledBy = safeGetAttr(el, 'aria-labelledby');
+    if (labelledBy) {
+      const ids = labelledBy.trim().split(/\\s+/);
+      const parts = [];
+      for (let i = 0; i < ids.length; i += 1) {
+        const refEl = getElementByIdInRoot(el, ids[i]);
+        if (refEl) {
+          const t = cleanText(extractVisibleText(refEl, null, 0));
+          if (t) parts.push(t);
+        }
+      }
+      if (parts.length > 0) return cleanText(parts.join(' '));
+    }
+    const ariaLabel = safeGetAttr(el, 'aria-label');
+    if (ariaLabel) {
+      const cleaned = cleanText(ariaLabel);
+      if (cleaned) return cleaned;
+    }
+    const tag = safeTagName(el);
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'METER' || tag === 'PROGRESS' || tag === 'OUTPUT') {
+      if (el.labels && el.labels.length > 0) {
+        const parts = [];
+        for (let i = 0; i < el.labels.length; i += 1) {
+          const t = cleanText(extractVisibleText(el.labels[i], el, 0));
+          if (t) parts.push(t);
+        }
+        if (parts.length > 0) return cleanText(parts.join(' '));
+      }
+      if (tag === 'INPUT') {
+        const type = (el.type || 'text').toLowerCase();
+        if (type === 'submit' || type === 'button' || type === 'reset') {
+          const val = cleanText(el.value || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : ''));
+          if (val) return val;
+        }
+        if (type === 'image') {
+          const alt = cleanText(el.alt || safeTitle(el) || 'Submit');
+          if (alt) return alt;
+        }
+      }
+      if (typeof el.placeholder === 'string' && el.placeholder) {
+        const ph = cleanText(el.placeholder);
+        if (ph) return ph;
+      }
+      const tiVal = safeTitle(el);
+      if (tiVal) {
+        const ti = cleanText(tiVal);
+        if (ti) return ti;
+      }
+      if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'file') {
+        return 'Choose File';
+      }
+      return '';
+    }
+    if (tag === 'IMG') return cleanText(el.alt || safeTitle(el) || '');
+    if (tag === 'FIELDSET' && typeof el.querySelector === 'function') {
+      const leg = el.querySelector(':scope > legend');
+      if (leg) return cleanText(extractVisibleText(leg, null, 0));
+    }
+    if (tag === 'TABLE' && typeof el.querySelector === 'function') {
+      const cap = el.querySelector(':scope > caption');
+      if (cap) return cleanText(extractVisibleText(cap, null, 0));
+    }
+    if (NAME_FROM_CONTENT_ROLES.has(role) || tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') {
+      const content = cleanText(extractVisibleText(el, null, 0));
+      if (content) return content;
+      const img = typeof el.querySelector === 'function' ? el.querySelector('img[alt]') : null;
+      if (img && img.alt) return cleanText(img.alt);
+    }
+    const fallbackTitle = safeTitle(el);
+    if (fallbackTitle) return cleanText(fallbackTitle);
+    return '';
+  };
+
+  const isVisibleIframe = (el) => {
+    if (safeHasAttr(el, 'hidden') || safeGetAttr(el, 'aria-hidden') === 'true') return false;
+    const wAttr = safeGetAttr(el, 'width');
+    const hAttr = safeGetAttr(el, 'height');
+    if (wAttr === '0' || hAttr === '0') return false;
+    try {
+      const st = window.getComputedStyle(el);
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) return false;
+      if (st && (st.width === '0px' || st.height === '0px')) return false;
+    } catch {}
+    return true;
+  };
+
+  const readControlFingerprint = (el, tag) => {
+    if (tag === 'INPUT') {
+      return {
+        val: typeof el.value === 'string' ? el.value : '',
+        checked: Boolean(el.checked),
+        indeterminate: Boolean(el.indeterminate),
+        disabled: Boolean(el.disabled),
+        readOnly: Boolean(el.readOnly),
+      };
+    }
+    if (tag === 'TEXTAREA') {
+      return {
+        val: typeof el.value === 'string' ? el.value : '',
+        disabled: Boolean(el.disabled),
+        readOnly: Boolean(el.readOnly),
+      };
+    }
+    if (tag === 'SELECT') {
+      const selOpts = el.selectedOptions || [];
+      let sig = String(el.selectedIndex ?? -1);
+      for (let i = 0; i < selOpts.length; i += 1) {
+        const o = selOpts[i];
+        sig += '\\u0001' + String(o.value ?? '') + '\\u0002' + String(o.label ?? o.textContent ?? '');
+      }
+      return { val: sig, disabled: Boolean(el.disabled) };
+    }
+    return { val: String(el.textContent || '') };
+  };
+
+  const hasTrackedFormStateChanged = () => {
+    if (formFingerprintOverflow) return true;
+    for (let i = 0; i < trackedFormControls.length; i += 1) {
+      const entry = trackedFormControls[i];
+      const el = entry.ref.deref();
+      if (!el || !el.isConnected) return true;
+      const cur = readControlFingerprint(el, entry.tag);
+      if (
+        cur.val !== entry.fp.val ||
+        cur.checked !== entry.fp.checked ||
+        cur.indeterminate !== entry.fp.indeterminate ||
+        cur.disabled !== entry.fp.disabled ||
+        cur.readOnly !== entry.fp.readOnly
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const snapshot = (opts = {}) => {
+    ensureObserver();
+    if (opts.force) dirty = true;
+    if (Array.isArray(opts.secretTaintedSids)) {
+      for (let i = 0; i < opts.secretTaintedSids.length; i += 1) {
+        const id = Number(opts.secretTaintedSids[i]);
+        if (Number.isFinite(id)) {
+          if (!taintedSids.has(id)) {
+            taintedSids.add(id);
+            dirty = true;
+          }
+        }
+      }
+    }
+    const curUrl = location.href || 'about:blank';
+    const curTitle = document.title || '';
+    const activeEl = getDeepActiveElement();
+    if (
+      lastSnapshotCache &&
+      (lastSnapshotCache.url !== curUrl ||
+        lastSnapshotCache.title !== curTitle ||
+        lastActiveEl !== activeEl ||
+        (!dirty && hasTrackedFormStateChanged()))
+    ) {
+      dirty = true;
+    }
+    if (!dirty && lastSnapshotCache) {
+      if (opts.knownVersion && opts.knownVersion === lastSnapshotCache.version) {
+        return {
+          unchanged: true,
+          version: lastSnapshotCache.version,
+          mutationSeq,
+          url: lastSnapshotCache.url,
+          title: lastSnapshotCache.title,
+          readyState: document.readyState || '',
+          iframeCount: lastSnapshotCache.iframeCount,
+        };
+      }
+      return {
+        unchanged: false,
+        version: lastSnapshotCache.version,
+        mutationSeq,
+        url: lastSnapshotCache.url,
+        title: lastSnapshotCache.title,
+        readyState: document.readyState || '',
+        iframeCount: lastSnapshotCache.iframeCount,
+        tree: lastSnapshotCache.tree,
+      };
+    }
+
+    const visited = new Set();
+    let walked = 0;
+    let iframeCount = 0;
+    const nextTrackedFormControls = [];
+    let nextFormOverflow = false;
+
+    const walkChildren = (parent, insideClosedDetails = false) => {
+      const out = [];
+      let list = null;
+      if (parent.shadowRoot) {
+        observeShadowRoot(parent.shadowRoot);
+        list = safeChildNodes(parent.shadowRoot);
+      } else if (safeTagName(parent) === 'SLOT' && typeof parent.assignedNodes === 'function') {
+        const assigned = parent.assignedNodes({ flatten: true });
+        list = assigned && assigned.length > 0 ? assigned : safeChildNodes(parent);
+      } else {
+        list = safeChildNodes(parent);
+      }
+      let sawSummary = false;
+      for (let i = 0; i < list.length; i += 1) {
+        if (walked >= MAX_WALK_NODES) break;
+        const child = list[i];
+        if (insideClosedDetails) {
+          if (child.nodeType === 1 && safeTagName(child) === 'SUMMARY' && !sawSummary) {
+            sawSummary = true;
+          } else {
+            continue;
+          }
+        }
+        walkNode(child, out);
+      }
+      return out;
+    };
+
+    const walkNode = (node, out) => {
+      if (!node || visited.has(node) || walked >= MAX_WALK_NODES) return;
+      visited.add(node);
+      walked += 1;
+
+      if (node.nodeType === 3) {
+        const raw = node.nodeValue;
+        if (raw && /\\S/.test(raw)) {
+          const txt = cleanText(raw, PLAIN_TEXT_MAX);
+          if (txt) out.push({ t: txt });
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      if (isOurOverlayNode(el)) return;
+      const tag = safeTagName(el);
+      if (SKIP_TAGS.has(tag)) return;
+      if (SVG_SHAPE_TAGS.has(tag) && !safeHasAttr(el, 'role') && !safeHasAttr(el, 'aria-label')) return;
+      if (safeHasAttr(el, 'hidden') || el.inert === true || safeHasAttr(el, 'inert')) return;
+      if (safeGetAttr(el, 'aria-hidden') === 'true') return;
+
+      if (tag === 'IFRAME') {
+        if (isVisibleIframe(el)) iframeCount += 1;
+        return;
+      }
+
+      let style = null;
+      try { style = window.getComputedStyle(el); } catch {}
+      if (style) {
+        if (style.display === 'none') return;
+        if (style.visibility === 'hidden' || style.visibility === 'collapse') {
+          // Descendants may explicitly override visibility: visible; skip this node itself.
+          const desc = walkChildren(el, false);
+          for (let i = 0; i < desc.length; i += 1) out.push(desc[i]);
+          return;
+        }
+      }
+
+      const role = computeRole(el);
+      if (!role) return;
+
+      const name = computeName(el, role);
+      const props = {};
+      let hasProps = false;
+
+      if (role === 'heading') {
+        const ariaLevel = Number(safeGetAttr(el, 'aria-level'));
+        const tagLevel = tag.length === 2 && tag[0] === 'H' ? Number(tag[1]) : NaN;
+        props.level = Number.isFinite(ariaLevel) && ariaLevel > 0 ? ariaLevel : (Number.isFinite(tagLevel) ? tagLevel : 2);
+        hasProps = true;
+      }
+      if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
+        const isNativeCheck = tag === 'INPUT' && ((el.type || '').toLowerCase() === 'checkbox' || (el.type || '').toLowerCase() === 'radio');
+        if (isNativeCheck) {
+          if (el.indeterminate) { props.checked = 'mixed'; hasProps = true; }
+          else if (el.checked) { props.checked = true; hasProps = true; }
+        } else {
+          const ac = safeGetAttr(el, 'aria-checked');
+          if (ac === 'true') { props.checked = true; hasProps = true; }
+          else if (ac === 'mixed') { props.checked = 'mixed'; hasProps = true; }
+        }
+      }
+      const ariaPressed = safeGetAttr(el, 'aria-pressed');
+      if (ariaPressed === 'true') { props.pressed = true; hasProps = true; }
+
+      const ariaExpanded = safeGetAttr(el, 'aria-expanded');
+      if (ariaExpanded === 'true') { props.expanded = true; hasProps = true; }
+      else if (ariaExpanded === 'false') { props.expanded = false; hasProps = true; }
+      else if (tag === 'SUMMARY' && el.parentElement && safeTagName(el.parentElement) === 'DETAILS') {
+        props.expanded = Boolean(el.parentElement.open);
+        hasProps = true;
+      }
+
+      if (el === activeEl) { props.focused = true; hasProps = true; }
+      if (el.disabled === true || safeGetAttr(el, 'aria-disabled') === 'true') { props.disabled = true; hasProps = true; }
+      if (el.required === true || safeGetAttr(el, 'aria-required') === 'true') { props.required = true; hasProps = true; }
+      if (safeGetAttr(el, 'aria-selected') === 'true' || (tag === 'OPTION' && el.selected)) { props.selected = true; hasProps = true; }
+      if (el.readOnly === true || safeGetAttr(el, 'aria-readonly') === 'true') { props.readonly = true; hasProps = true; }
+      if (safeGetAttr(el, 'aria-modal') === 'true') { props.modal = true; hasProps = true; }
+      if (safeGetAttr(el, 'aria-multiselectable') === 'true' || (tag === 'SELECT' && el.multiple)) {
+        props.multiselectable = true;
+        hasProps = true;
+      }
+
+      let value;
+      let masked = false;
+      const existingSid = elToSid.get(el);
+      const isTainted = existingSid !== undefined && taintedSids.has(existingSid);
+
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable))) {
+        if (nextTrackedFormControls.length < MAX_TRACKED_FORM_CONTROLS) {
+          nextTrackedFormControls.push({ ref: new WeakRef(el), tag, fp: readControlFingerprint(el, tag) });
+        } else {
+          nextFormOverflow = true;
+        }
+      }
+
+      if (tag === 'INPUT') {
+        const t = (el.type || 'text').toLowerCase();
+        if (!BLOCKED_TEXT_INPUT_TYPES.has(t)) {
+          const rawVal = typeof el.value === 'string' ? el.value : '';
+          if (rawVal.length > 0) {
+            if (t === 'password' || isTainted) { value = '••••••'; masked = true; }
+            else value = cleanText(rawVal, NAME_MAX);
+          }
+        } else if (t === 'range') {
+          value = safeGetAttr(el, 'aria-valuetext') || safeGetAttr(el, 'aria-valuenow') || el.value || '';
+        }
+      } else if (tag === 'TEXTAREA') {
+        const rawVal = typeof el.value === 'string' ? el.value : '';
+        if (rawVal.length > 0) {
+          if (isTainted) { value = '••••••'; masked = true; }
+          else value = cleanText(rawVal, NAME_MAX);
+        }
+      } else if (tag === 'SELECT') {
+        const sel = [];
+        for (let i = 0; i < el.selectedOptions.length; i += 1) {
+          const opt = el.selectedOptions[i];
+          const lbl = cleanText(opt.label || opt.textContent || opt.value);
+          if (lbl) sel.push(lbl);
+        }
+        if (sel.length > 0) value = cleanText(sel.join(', '), NAME_MAX);
+      } else if (el.isContentEditable && isTainted) {
+        if ((el.textContent || '').length > 0) {
+          value = '••••••';
+          masked = true;
+        }
+      } else if (role === 'slider' || role === 'spinbutton' || role === 'progressbar') {
+        const vt = safeGetAttr(el, 'aria-valuetext') || safeGetAttr(el, 'aria-valuenow');
+        if (vt) value = cleanText(vt, NAME_MAX);
+      }
+
+      const isTransparent = TRANSPARENT_ROLES.has(role) && !name && !hasProps && value === undefined;
+      if (isTransparent) {
+        const desc = walkChildren(el, false);
+        for (let i = 0; i < desc.length; i += 1) out.push(desc[i]);
+        return;
+      }
+
+      const sid = sidFor(el);
+      let children = [];
+      // Skip child traversal for native inputs/textareas, tainted contentEditable (never leak secrets!),
+      // and collapsed single-select dropdowns (options already summarized in value).
+      const skipChildren =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        (el.isContentEditable && taintedSids.has(sid)) ||
+        (tag === 'SELECT' && !el.multiple && !(el.size && el.size > 1));
+      if (!skipChildren) {
+        const closedDetails = tag === 'DETAILS' && !el.open;
+        children = walkChildren(el, closedDetails);
+      }
+
+      const item = { r: role, id: sid };
+      if (name) item.n = name;
+      if (hasProps) item.p = props;
+      if (value !== undefined && value !== '') item.v = value;
+      if (masked) item.m = true;
+      if (children.length > 0) item.c = children;
+      out.push(item);
+    };
+
+    const rootEl = document.body || document.documentElement;
+    const tree = [];
+    if (rootEl) {
+      const children = walkChildren(rootEl, false);
+      for (let i = 0; i < children.length; i += 1) tree.push(children[i]);
+    }
+
+    snapshotVersion += 1;
+    dirty = false;
+    lastActiveEl = activeEl;
+    trackedFormControls = nextTrackedFormControls;
+    formFingerprintOverflow = nextFormOverflow;
+    lastSnapshotCache = {
+      version: snapshotVersion,
+      url: curUrl,
+      title: curTitle,
+      iframeCount,
+      tree,
+    };
+
+    return {
+      unchanged: false,
+      version: snapshotVersion,
+      mutationSeq,
+      url: curUrl,
+      title: curTitle,
+      readyState: document.readyState || '',
+      iframeCount,
+      tree,
+    };
+  };
+
+  const isNodeHiddenByStyleOrAttr = (node) => {
+    if (!node || !node.isConnected) return true;
+    if (safeHasAttr(node, 'hidden') || safeGetAttr(node, 'aria-hidden') === 'true') return true;
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+    if (style && (style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none' || style.opacity === '0')) {
+      return true;
+    }
+    return false;
+  };
+
+  const isBusy = () => {
+    try {
+      const busyNodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
+      for (let i = 0; i < busyNodes.length; i += 1) {
+        const node = busyNodes[i];
+        if (isNodeHiddenByStyleOrAttr(node)) continue;
+        const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        if (!rect) continue;
+        if (safeGetAttr(node, 'aria-busy') === 'true') {
+          // Empty live regions/containers (e.g. <div id="host" aria-busy="true"></div>) have
+          // width > 0 and height === 0 while loading; display:none ancestors yield 0x0.
+          if (rect.width > 0 || rect.height > 0) return true;
+          continue;
+        }
+        if (
+          safeGetAttr(node, 'role') === 'progressbar' &&
+          !safeHasAttr(node, 'aria-valuenow') &&
+          rect.width > 0 &&
+          rect.height > 0
+        ) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  };
+
+  const nextFrame = (cb) => {
+    let fired = false;
+    let rafId = null;
+    const finish = () => {
+      if (fired) return;
+      fired = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(rafId); } catch {}
+      }
+      clearTimeout(timerId);
+      cb();
+    };
+    const timerId = setTimeout(finish, 16);
+    if (typeof requestAnimationFrame === 'function') {
+      try { rafId = requestAnimationFrame(finish); } catch {}
+    }
+    return () => {
+      fired = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(rafId); } catch {}
+      }
+      clearTimeout(timerId);
+    };
+  };
+
+  const settle = (opts = {}) => new Promise((resolve) => {
+    ensureObserver();
+    const resultObj = (status) => ({
+      status,
+      mutationSeq,
+      url: location.href || 'about:blank',
+      title: document.title || '',
+    });
+    if (pageHidden) { resolve(resultObj('navigating')); return; }
+    if (document.readyState && document.readyState !== 'complete') {
+      resolve(resultObj('loading'));
+      return;
+    }
+
+    const beforeSeq = typeof opts.beforeMutationSeq === 'number' ? opts.beforeMutationSeq : null;
+    const beforeHref = typeof opts.beforeHref === 'string' ? opts.beforeHref : '';
+    const initialWaitMs = Math.max(0, Number.isFinite(opts.initialWaitMs) ? opts.initialWaitMs : 20);
+    const quietMs = Math.max(4, Number.isFinite(opts.quietMs) ? opts.quietMs : 15);
+    const maxWaitMs = Math.max(20, Number.isFinite(opts.maxWaitMs) ? opts.maxWaitMs : 500);
+
+    let settled = false;
+    let mutated =
+      (beforeSeq !== null && mutationSeq > beforeSeq) ||
+      (Boolean(beforeHref) && location.href !== beforeHref) ||
+      isBusy();
+    let initialTimer = null;
+    let quietTimer = null;
+    let busyPoll = null;
+    let maxTimer = null;
+    let cancelFrame = null;
+
+    const done = (status) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(initialTimer);
+      clearTimeout(quietTimer);
+      clearTimeout(maxTimer);
+      clearInterval(busyPoll);
+      if (cancelFrame) cancelFrame();
+      settleListeners.delete(onEvent);
+      resolve(resultObj(status));
+    };
+
+    const scheduleQuiet = () => {
+      clearTimeout(quietTimer);
+      if (cancelFrame) { cancelFrame(); cancelFrame = null; }
+      if (busyPoll) { clearInterval(busyPoll); busyPoll = null; }
+      cancelFrame = nextFrame(() => {
+        cancelFrame = null;
+        if (settled) return;
+        const elapsedSinceMut = lastMutationAt > 0 ? (Date.now() - lastMutationAt) : quietMs;
+        const waitMore = Math.max(0, quietMs - elapsedSinceMut);
+        const checkDone = () => {
+          if (settled) return;
+          if (pageHidden) { done('navigating'); return; }
+          if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+          if (!isBusy()) {
+            done('mutated');
+          } else {
+            busyPoll = setInterval(() => {
+              if (pageHidden) { done('navigating'); return; }
+              if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+              if (!isBusy()) {
+                clearInterval(busyPoll);
+                busyPoll = null;
+                scheduleQuiet();
+              }
+            }, 30);
+          }
+        };
+        if (waitMore === 0) checkDone();
+        else quietTimer = setTimeout(checkDone, waitMore);
+      });
+    };
+
+    const onEvent = (kind) => {
+      if (kind === 'pagehide') { done('navigating'); return; }
+      mutated = true;
+      clearTimeout(initialTimer);
+      scheduleQuiet();
+    };
+    settleListeners.add(onEvent);
+
+    maxTimer = setTimeout(() => done(mutated ? 'mutated' : 'none'), maxWaitMs);
+
+    if (mutated) {
+      scheduleQuiet();
+    } else {
+      initialTimer = setTimeout(() => {
+        if (pageHidden) { done('navigating'); return; }
+        if (document.readyState && document.readyState !== 'complete') { done('loading'); return; }
+        if (!mutated && !isBusy() && (!beforeHref || location.href === beforeHref)) {
+          done('none');
+        } else {
+          mutated = true;
+          scheduleQuiet();
+        }
+      }, initialWaitMs);
+    }
+  });
+
+  const describeHit = (hit) => {
+    let desc = (safeTagName(hit) || 'element').toLowerCase();
+    if (typeof hit.id === 'string' && hit.id) desc += '#' + hit.id;
+    if (typeof hit.className === 'string' && hit.className.trim()) {
+      desc += '.' + hit.className.trim().split(/\\s+/).slice(0, 2).join('.');
+    }
+    const text = (hit.innerText || safeGetAttr(hit, 'aria-label') || '')
+      .trim()
+      .replace(/\\s+/g, ' ')
+      .slice(0, 60);
+    return text ? desc + ' "' + text + '"' : desc;
+  };
+
+  const prepareClick = (sid, opts = {}) => {
+    const el = getElement(sid);
+    if (!el || !el.isConnected) return { ok: false, detached: true, reason: 'detached' };
+    if (el.nodeType !== 1 || typeof el.getBoundingClientRect !== 'function') {
+      return { ok: false, empty: true, reason: 'empty' };
+    }
+    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    let rect = el.getBoundingClientRect();
+    if (vw > 0 && vh > 0 && (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)) {
+      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+      rect = el.getBoundingClientRect();
+    }
+    if (rect.width < 1 || rect.height < 1) return { ok: false, empty: true, reason: 'empty' };
+    const visLeft = vw > 0 ? Math.max(0, rect.left) : rect.left;
+    const visRight = vw > 0 ? Math.min(vw, rect.right) : rect.right;
+    const visTop = vh > 0 ? Math.max(0, rect.top) : rect.top;
+    const visBottom = vh > 0 ? Math.min(vh, rect.bottom) : rect.bottom;
+    const cx = visRight - visLeft >= 1 ? (visLeft + visRight) / 2 : (rect.left + rect.right) / 2;
+    const cy = visBottom - visTop >= 1 ? (visTop + visBottom) / 2 : (rect.top + rect.bottom) / 2;
+    const x = Math.round(cx);
+    const y = Math.round(cy);
+
+    if (opts.checkOcclusion) {
+      let hit = document.elementFromPoint(cx, cy);
+      const seenRoots = new Set();
+      while (hit && hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) {
+        seenRoots.add(hit.shadowRoot);
+        const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (hit && hit !== document.documentElement && hit !== document.body && hit.nodeType === 1) {
+        let covered = true;
+        let node = hit;
+        while (node) {
+          if (node === el) { covered = false; break; }
+          node = node.parentNode || node.host || null;
+        }
+        if (covered) {
+          const label = hit.closest ? hit.closest('label') : null;
+          if (label && (label.control === el || label.contains(el))) covered = false;
+        }
+        if (covered) {
+          return { ok: false, covered: true, covering: describeHit(hit), x, y, reason: 'covered' };
+        }
+      }
+    }
+    return { ok: true, x, y, mutationSeq };
+  };
+
+  const scrollIntoView = (sid) => {
+    const el = getElement(sid);
+    if (!el || !el.isConnected) return { ok: false, detached: true };
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+    return { ok: true };
+  };
+
+  const prepareTextInput = (sid, opts = {}) => {
+    const el = getElement(sid);
+    if (!el || !el.isConnected) return { ok: false, detached: true };
+    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (rect && vw > 0 && vh > 0 && (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)) {
+      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+    }
+    const tag = (el.tagName || '').toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    const editable =
+      Boolean(el.isContentEditable) ||
+      el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && !BLOCKED_TEXT_INPUT_TYPES.has(type));
+    if (!editable) return { ok: false, tag, type };
+    if (el.disabled || el.readOnly) return { ok: false, disabled: true, tag };
+    el.focus();
+    if (opts.clear) {
+      if (typeof el.select === 'function' && 'value' in el) {
+        el.select();
+      } else {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch {}
+      }
+    } else if ('value' in el && typeof el.setSelectionRange === 'function') {
+      try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
+    }
+    if (opts.isSecret) {
+      taintedSids.add(Number(sid));
+      dirty = true;
+    }
+    const isPassword = el.tagName === 'INPUT' && type === 'password';
+    return { ok: true, isPassword, isContentEditable: Boolean(el.isContentEditable), mutationSeq };
+  };
+
+  const selectOption = (sid, values) => {
+    const el = getElement(sid);
+    if (!el || !el.isConnected) return { ok: false, detached: true };
+    if (el.tagName !== 'SELECT') {
+      const tag = (el.tagName || '').toLowerCase();
+      const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+      const haspopup = (el.getAttribute && el.getAttribute('aria-haspopup') || '').trim().toLowerCase();
+      const ariaExpanded = el.getAttribute ? el.getAttribute('aria-expanded') : null;
+      const ariaControls = (el.getAttribute && el.getAttribute('aria-controls') || '').trim();
+      const ariaOwns = (el.getAttribute && el.getAttribute('aria-owns') || '').trim();
+      const isCustomDropdown =
+        role === 'combobox' ||
+        role === 'listbox' ||
+        haspopup === 'listbox' ||
+        haspopup === 'menu' ||
+        haspopup === 'true' ||
+        (Boolean(ariaControls) && ariaExpanded !== null) ||
+        ((tag === 'button' || tag === 'div' || tag === 'input') && ariaExpanded !== null);
+      if (isCustomDropdown) {
+        const disabled = Boolean(el.disabled) || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+        if (disabled) return { ok: false, disabled: true, isCustomDropdown: true, tag, role };
+        const controlIds = (ariaControls + ' ' + ariaOwns).trim().split(/\\s+/).filter(Boolean);
+        const isEditableTrigger =
+          Boolean(el.isContentEditable) ||
+          tag === 'textarea' ||
+          (tag === 'input' && !BLOCKED_TEXT_INPUT_TYPES.has((el.type || '').toLowerCase()));
+        const multiselectable =
+          (el.getAttribute && el.getAttribute('aria-multiselectable') === 'true') ||
+          controlIds.some((id) => {
+            const target = document.getElementById(id);
+            return Boolean(target && target.getAttribute('aria-multiselectable') === 'true');
+          });
+        return {
+          ok: false,
+          isCustomDropdown: true,
+          tag,
+          role,
+          expanded: ariaExpanded === 'true' || (role === 'listbox' && ariaExpanded !== 'false'),
+          controlIds,
+          isEditableTrigger,
+          multiselectable,
+        };
+      }
+      return { ok: false, tag, role };
+    }
+    if (el.disabled) return { ok: false, disabled: true };
+    const wanted = (Array.isArray(values) ? values : [values]).map((v) => String(v).trim());
+    const matched = [];
+    for (let i = 0; i < el.options.length; i += 1) {
+      const option = el.options[i];
+      const hit =
+        wanted.includes(option.value) ||
+        wanted.includes(option.label.trim()) ||
+        wanted.includes(option.textContent.trim());
+      const take = hit && (el.multiple || matched.length === 0);
+      option.selected = take;
+      if (take) matched.push(option.label.trim() || option.value);
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    dirty = true;
+    mutationSeq += 1;
+    return {
+      ok: true,
+      matched,
+      available: Array.from(el.options).slice(0, 50).map((o) => o.label.trim() || o.value),
+      mutationSeq,
+    };
+  };
+
+  const nativeInputSetter = (() => {
+    try {
+      return Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set || null;
+    } catch { return null; }
+  })();
+  const nativeTextareaSetter = (() => {
+    try {
+      return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set || null;
+    } catch { return null; }
+  })();
+
+  const dispatchInputChange = (el) => {
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+    } catch {
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  };
+
+  const fillBatch = (ops) => {
+    const results = [];
+    const list = Array.isArray(ops) ? ops : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const op = list[i];
+      const el = getElement(op.sid);
+      if (!el || !el.isConnected) {
+        results.push({ ref: op.ref, ok: false, detached: true });
+        break;
+      }
+      if (op.kind === 'text') {
+        if (el.isContentEditable) {
+          results.push({ ref: op.ref, ok: false, fallback: true, reason: 'contenteditable' });
+          break;
+        }
+        const tag = el.tagName;
+        const type = (el.type || '').toLowerCase();
+        const editable = tag === 'TEXTAREA' || (tag === 'INPUT' && !BLOCKED_TEXT_INPUT_TYPES.has(type));
+        if (!editable) {
+          results.push({ ref: op.ref, ok: false, error: 'not_editable', tag: tag.toLowerCase(), type });
+          break;
+        }
+        if (el.disabled || el.readOnly) {
+          results.push({ ref: op.ref, ok: false, disabled: true, tag: tag.toLowerCase() });
+          break;
+        }
+        el.focus();
+        const nextVal = op.clear === false
+          ? String(el.value ?? '') + String(op.value ?? '')
+          : String(op.value ?? '');
+        const setter = tag === 'TEXTAREA' ? nativeTextareaSetter : nativeInputSetter;
+        if (setter) setter.call(el, nextVal);
+        else el.value = nextVal;
+        dispatchInputChange(el);
+        if (op.isSecret) taintedSids.add(Number(op.sid));
+        dirty = true;
+        mutationSeq += 1;
+        lastMutationAt = Date.now();
+        results.push({ ref: op.ref, ok: true, isPassword: tag === 'INPUT' && type === 'password' });
+      } else if (op.kind === 'select') {
+        if (el.tagName !== 'SELECT') {
+          results.push({ ref: op.ref, ok: false, fallback: true, reason: 'custom_select' });
+          break;
+        }
+        const res = selectOption(op.sid, op.values);
+        if (!res.ok) {
+          results.push({ ref: op.ref, ...res });
+          break;
+        }
+        if (!res.matched || res.matched.length === 0) {
+          results.push({ ref: op.ref, ok: false, error: 'no_match', available: res.available || [] });
+          break;
+        }
+        results.push({ ref: op.ref, ok: true, matched: res.matched });
+      } else if (op.kind === 'toggle') {
+        const tag = (el.tagName || '').toLowerCase();
+        const type = (el.type || '').toLowerCase();
+        const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+        const isNative = tag === 'input' && (type === 'checkbox' || type === 'radio');
+        const isAria = role === 'checkbox' || role === 'switch' || role === 'radio';
+        if (!isNative && !isAria) {
+          results.push({ ref: op.ref, ok: false, error: 'not_toggle', tag, type, role });
+          break;
+        }
+        if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+          results.push({ ref: op.ref, ok: false, disabled: true, tag });
+          break;
+        }
+        const current = isNative ? Boolean(el.checked) : el.getAttribute('aria-checked') === 'true';
+        const want = Boolean(op.checked);
+        if (current !== want) {
+          const vw = window.innerWidth || 0;
+          const vh = window.innerHeight || 0;
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (rect && vw > 0 && vh > 0 && (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)) {
+            try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+          }
+          el.click();
+          dirty = true;
+          mutationSeq += 1;
+          lastMutationAt = Date.now();
+        }
+        results.push({ ref: op.ref, ok: true, toggled: current !== want });
+      } else {
+        results.push({ ref: op.ref, ok: false, fallback: true, reason: 'unknown_kind' });
+        break;
+      }
+    }
+    return { results, mutationSeq };
+  };
+
+  const collectPasswordInputs = (root, out, seenRoots) => {
+    if (!root || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    try {
+      const inputs = root.querySelectorAll ? root.querySelectorAll('input[type="password" i]') : [];
+      for (let i = 0; i < inputs.length; i += 1) out.add(inputs[i]);
+    } catch {}
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let cur = walker.nextNode();
+      while (cur) {
+        if (cur.shadowRoot) collectPasswordInputs(cur.shadowRoot, out, seenRoots);
+        cur = walker.nextNode();
+      }
+    } catch {}
+  };
+
+  const renderOverlays = (opts = {}) => {
+    const overlayId = typeof opts.overlayId === 'string' && opts.overlayId ? opts.overlayId : '__durango_overlay__';
+    if (Array.isArray(opts.secretTaintedSids)) {
+      for (let i = 0; i < opts.secretTaintedSids.length; i += 1) {
+        const id = Number(opts.secretTaintedSids[i]);
+        if (Number.isFinite(id)) taintedSids.add(id);
+      }
+    }
+    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    const dpr = Math.min(4, Math.max(1, Number(window.devicePixelRatio) || 1));
+    const scrollX = window.scrollX || window.pageXOffset || 0;
+    const scrollY = window.scrollY || window.pageYOffset || 0;
+    const viewport = { width: vw, height: vh, dpr, scrollX, scrollY };
+
+    const maskBoxes = [];
+    const maskedEls = new Set();
+    let unmaskedRisk = false;
+
+    // 1. Secret-tainted elements (non-password or password) with non-empty values
+    for (const sid of [...taintedSids]) {
+      const hadKnownRef = sidToRef.has(sid);
+      const wasDetached = detachedSids.has(sid);
+      const el = getElement(sid);
+      if (!el || !el.isConnected) {
+        if (hadKnownRef || wasDetached) {
+          taintedSids.delete(sid);
+          continue;
+        }
+        // Unknown sid (e.g. stale sid from a previous isolated world): fail CLOSED!
+        unmaskedRisk = true;
+        continue;
+      }
+      const hasValue =
+        ('value' in el && typeof el.value === 'string' && el.value.length > 0) ||
+        (el.isContentEditable && (el.textContent || '').length > 0);
+      if (!hasValue) continue;
+      maskedEls.add(el);
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width >= 1 && rect.height >= 1) {
+          maskBoxes.push({
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            w: Math.round(rect.width),
+            h: Math.round(rect.height),
+          });
+        }
+      } catch {
+        const isPwd = safeTagName(el) === 'INPUT' && (el.type || '').toLowerCase() === 'password';
+        if (!isPwd) unmaskedRisk = true;
+      }
+    }
+
+    // 2. Any non-empty password inputs across document & open shadow roots
+    const pwdSet = new Set();
+    collectPasswordInputs(document.documentElement || document.body, pwdSet, new Set());
+    for (const el of pwdSet) {
+      if (maskedEls.has(el)) continue;
+      if (!el.isConnected || !el.value || el.value.length === 0) continue;
+      maskedEls.add(el);
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width >= 1 && rect.height >= 1) {
+          maskBoxes.push({
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            w: Math.round(rect.width),
+            h: Math.round(rect.height),
+          });
+        }
+      } catch {}
+    }
+
+    if (unmaskedRisk) {
+      return { ok: false, unmaskedRisk: true, overlayId: null, maskedCount: 0, annotatedCount: 0, viewport };
+    }
+
+    // 3. Annotation boxes for shadow refs + any pre-computed OOPIF boxes
+    const annBoxes = [];
+    const entries = Array.isArray(opts.annotateEntries) ? opts.annotateEntries : [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const el = getElement(entry.sid);
+      if (!el || !el.isConnected) continue;
+      try {
+        const rect = el.getBoundingClientRect();
+        if (!rect || rect.width < 1 || rect.height < 1) continue;
+        const x = Math.round(rect.left);
+        const y = Math.round(rect.top);
+        const w = Math.round(rect.width);
+        const h = Math.round(rect.height);
+        if (x + w < 0 || y + h < 0 || (vw > 0 && x > vw) || (vh > 0 && y > vh)) continue;
+        annBoxes.push({ ref: entry.ref, x, y, w, h });
+      } catch {}
+    }
+    const extraBoxes = Array.isArray(opts.extraAnnotateBoxes) ? opts.extraAnnotateBoxes : [];
+    for (let i = 0; i < extraBoxes.length; i += 1) {
+      const b = extraBoxes[i];
+      if (!b || !b.ref) continue;
+      if (b.x + b.w < 0 || b.y + b.h < 0 || (vw > 0 && b.x > vw) || (vh > 0 && b.y > vh)) continue;
+      annBoxes.push(b);
+    }
+
+    if (maskBoxes.length === 0 && annBoxes.length === 0) {
+      return { ok: true, overlayId: null, maskedCount: 0, annotatedCount: 0, viewport };
+    }
+
+    const existing = document.getElementById(overlayId);
+    if (existing) existing.remove();
+    const root = document.createElement('div');
+    root.id = overlayId;
+    root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+
+    for (let i = 0; i < annBoxes.length; i += 1) {
+      const b = annBoxes[i];
+      const outline = document.createElement('div');
+      outline.style.cssText =
+        'position:fixed;box-sizing:border-box;border:1.5px solid rgba(59,130,246,0.85);border-radius:3px;pointer-events:none;left:' +
+        b.x + 'px;top:' + b.y + 'px;width:' + Math.max(4, b.w) + 'px;height:' + Math.max(4, b.h) + 'px;';
+      const badge = document.createElement('div');
+      badge.textContent = '[' + b.ref + ']';
+      badge.style.cssText =
+        'position:fixed;left:' + Math.max(0, b.x) + 'px;top:' + Math.max(0, b.y - 16) +
+        'px;background:#2563eb;color:#fff;font:600 10px/14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:0 4px;border-radius:3px;pointer-events:none;box-shadow:0 1px 2px rgba(0,0,0,0.4);';
+      root.appendChild(outline);
+      root.appendChild(badge);
+    }
+
+    for (let i = 0; i < maskBoxes.length; i += 1) {
+      const b = maskBoxes[i];
+      const mask = document.createElement('div');
+      mask.textContent = '[secret]';
+      mask.style.cssText =
+        'position:fixed;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#111827;color:#f9fafb;font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;left:' +
+        (b.x - 2) + 'px;top:' + (b.y - 2) + 'px;width:' + Math.max(24, b.w + 4) + 'px;height:' + Math.max(16, b.h + 4) + 'px;border-radius:3px;';
+      root.appendChild(mask);
+    }
+
+    (document.documentElement || document.body).appendChild(root);
+    return {
+      ok: true,
+      overlayId,
+      maskedCount: maskBoxes.length,
+      annotatedCount: annBoxes.length,
+      viewport,
+    };
+  };
+
+  const removeOverlay = (overlayId) => {
+    if (!overlayId) return false;
+    const el = document.getElementById(overlayId);
+    if (el) {
+      el.remove();
+      return true;
+    }
+    return false;
+  };
+
+  const markSecretTainted = (sid) => {
+    const id = Number(sid);
+    if (!Number.isFinite(id)) return false;
+    taintedSids.add(id);
+    dirty = true;
+    return true;
+  };
+
+  const markDirty = () => {
+    dirty = true;
+    return true;
+  };
+
+  const onReuse = () => {
+    pageHidden = false;
+    dirty = true;
+    ensureObserver();
+  };
+
+  globalThis.__durangoShadow = {
+    version: 1,
+    getElement,
+    snapshot,
+    settle,
+    prepareClick,
+    scrollIntoView,
+    prepareTextInput,
+    selectOption,
+    fillBatch,
+    renderOverlays,
+    removeOverlay,
+    markSecretTainted,
+    markDirty,
+    onReuse,
+    getMutationSeq: () => mutationSeq,
+  };
+
+  return { ok: true, version: 1, reused: false };
+})()`;
+
+// Deduplicates concurrent isolated-world creation per tab.
+const pendingInits = new WeakMap();
+let nextShadowWorldEpoch = 1;
+
+export const isShadowEngineAttached = (tab) => {
+  const sw = tab?.shadowWorld;
+  if (!sw || typeof sw.contextId !== 'number') return false;
+  if (sw.navEpoch !== (tab.navEpoch ?? 0)) return false;
+  if (tab.mainFrameId && sw.mainFrameId && sw.mainFrameId !== tab.mainFrameId) return false;
+  return true;
+};
+
+export const invalidateShadowEngine = (tab) => {
+  if (!tab) return;
+  tab.shadowWorld = null;
+  tab.shadowLastTree = null;
+};
+
+/**
+ * Ensures the persistent isolated-world Shadow Engine is installed on `tab`.
+ * Returns `{ contextId, navEpoch, mainFrameId }` or `null` when unavailable
+ * (e.g. modal JS dialog open, non-HTML page, or mock CDP in unit tests).
+ */
+export const ensureShadowEngine = async (tab, { timeoutMs = 2_000 } = {}) => {
+  if (!tab?.cdp?.send || tab.dialog) return null;
+  if (isShadowEngineAttached(tab)) return tab.shadowWorld;
+
+  const targetEpoch = tab.navEpoch ?? 0;
+  const inflight = pendingInits.get(tab);
+  if (inflight && inflight.navEpoch === targetEpoch) {
+    return inflight.promise;
+  }
+
+  const promise = (async () => {
+    try {
+      let frameId = tab.mainFrameId || null;
+      if (!frameId) {
+        const treeRes = await tab.cdp.send('Page.getFrameTree', {}, timeoutMs).catch(() => null);
+        frameId = treeRes?.frameTree?.frame?.id || null;
+        if (frameId && !tab.mainFrameId) tab.mainFrameId = frameId;
+      }
+      if (!frameId) return null;
+      if (tab.dialog || (tab.navEpoch ?? 0) !== targetEpoch) return null;
+
+      const world = await tab.cdp
+        .send(
+          'Page.createIsolatedWorld',
+          {
+            frameId,
+            worldName: SHADOW_WORLD_NAME,
+            grantUniveralAccess: false,
+          },
+          timeoutMs
+        )
+        .catch(() => null);
+
+      const contextId = world?.executionContextId;
+      if (typeof contextId !== 'number') return null;
+      if (tab.dialog || (tab.navEpoch ?? 0) !== targetEpoch) return null;
+
+      const install = await tab.cdp
+        .send(
+          'Runtime.evaluate',
+          {
+            contextId,
+            expression: SHADOW_RUNTIME_SOURCE,
+            returnByValue: true,
+            timeout: timeoutMs,
+          },
+          timeoutMs + 500
+        )
+        .catch(() => null);
+
+      if (!install?.result?.value?.ok) return null;
+      if (tab.dialog || (tab.navEpoch ?? 0) !== targetEpoch) return null;
+
+      const epoch = nextShadowWorldEpoch++;
+      const shadowWorld = { contextId, navEpoch: targetEpoch, mainFrameId: frameId, epoch };
+      tab.shadowWorld = shadowWorld;
+      tab.shadowLastTree = null;
+      return shadowWorld;
+    } catch {
+      return null;
+    } finally {
+      if (pendingInits.get(tab)?.promise === promise) {
+        pendingInits.delete(tab);
+      }
+    }
+  })();
+
+  pendingInits.set(tab, { navEpoch: targetEpoch, promise });
+  return promise;
+};
+
+/**
+ * Evaluates an expression inside the tab's isolated Shadow Engine world.
+ * Automatically invalidates stale contexts on context-destroyed errors.
+ */
+export const evalInShadowWorld = async (
+  tab,
+  expression,
+  { awaitPromise = false, returnByValue = true, timeoutMs = 3_000, retryOnce = true, autoAttach = false } = {}
+) => {
+  if (!tab?.cdp?.send || tab.dialog) return { ok: false, unavailable: true };
+  let world = isShadowEngineAttached(tab)
+    ? tab.shadowWorld
+    : autoAttach
+      ? await ensureShadowEngine(tab, { timeoutMs: Math.min(2_000, timeoutMs) })
+      : null;
+  if (!world) return { ok: false, unavailable: true };
+
+  const attempt = async (ctxId) => {
+    const res = await tab.cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: ctxId,
+        expression,
+        awaitPromise,
+        returnByValue,
+        timeout: timeoutMs,
+      },
+      timeoutMs + 500
+    );
+    if (res?.exceptionDetails) {
+      const msg = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Shadow eval failed';
+      return { ok: false, error: msg };
+    }
+    return { ok: true, value: res?.result?.value, result: res?.result };
+  };
+
+  try {
+    return await attempt(world.contextId);
+  } catch (err) {
+    if (isShadowContextError(err)) {
+      invalidateShadowEngine(tab);
+      if (retryOnce && !tab.dialog) {
+        world = await ensureShadowEngine(tab, { timeoutMs: Math.min(2_000, timeoutMs) });
+        if (world) {
+          try {
+            return await attempt(world.contextId);
+          } catch (retryErr) {
+            if (isShadowContextError(retryErr)) {
+              invalidateShadowEngine(tab);
+              return { ok: false, navInterrupted: true, error: String(retryErr?.message ?? retryErr) };
+            }
+            return { ok: false, error: String(retryErr?.message ?? retryErr) };
+          }
+        }
+      }
+      return { ok: false, navInterrupted: true, error: String(err?.message ?? err) };
+    }
+    return { ok: false, error: String(err?.message ?? err) };
+  }
+};
+
+export const shadowSnapshot = async (
+  tab,
+  { knownVersion = 0, secretTaintedSids = [], force = false, timeoutMs = 3_000 } = {}
+) => {
+  const world = await ensureShadowEngine(tab, { timeoutMs: Math.min(2_000, timeoutMs) });
+  if (!world) return null;
+  const payload = JSON.stringify({
+    knownVersion: Number(knownVersion) || 0,
+    secretTaintedSids: Array.isArray(secretTaintedSids) ? secretTaintedSids : [],
+    force: Boolean(force),
+  });
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.snapshot(${payload}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: true, autoAttach: true }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowSettle = async (
+  tab,
+  { beforeMutationSeq = null, beforeHref = '', initialWaitMs = 20, quietMs = 15, maxWaitMs = 500 } = {}
+) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const payload = JSON.stringify({
+    beforeMutationSeq: typeof beforeMutationSeq === 'number' ? beforeMutationSeq : null,
+    beforeHref: String(beforeHref || ''),
+    initialWaitMs: Math.round(initialWaitMs),
+    quietMs: Math.round(quietMs),
+    maxWaitMs: Math.round(maxWaitMs),
+  });
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.settle(${payload}) : null`,
+    { awaitPromise: true, returnByValue: true, timeoutMs: maxWaitMs + 300, retryOnce: false, autoAttach: false }
+  );
+  if (res.navInterrupted) {
+    return { status: 'navigating', navInterrupted: true };
+  }
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowPrepareClick = async (tab, shadowId, { checkOcclusion = true, timeoutMs = 2_000 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.prepareClick(${Number(shadowId)}, ${JSON.stringify({ checkOcclusion: Boolean(checkOcclusion) })}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowScrollIntoView = async (tab, shadowId, { timeoutMs = 2_000 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.scrollIntoView(${Number(shadowId)}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowPrepareTextInput = async (
+  tab,
+  shadowId,
+  { clear = false, isSecret = false, timeoutMs = 2_000 } = {}
+) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const opts = JSON.stringify({ clear: Boolean(clear), isSecret: Boolean(isSecret) });
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.prepareTextInput(${Number(shadowId)}, ${opts}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowSelectOption = async (tab, shadowId, values, { timeoutMs = 2_000 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.selectOption(${Number(shadowId)}, ${JSON.stringify(values)}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowFillBatch = async (tab, ops, { timeoutMs = 5_000 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.fillBatch(${JSON.stringify(ops)}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowRenderOverlays = async (
+  tab,
+  { overlayId, annotateEntries = [], secretTaintedSids = [], extraAnnotateBoxes = [], timeoutMs = 2_500 } = {}
+) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const payload = JSON.stringify({
+    overlayId,
+    annotateEntries,
+    secretTaintedSids,
+    extraAnnotateBoxes,
+  });
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.renderOverlays(${payload}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowRemoveOverlay = async (tab, overlayId, { timeoutMs = 2_000 } = {}) => {
+  if (!overlayId || !isShadowEngineAttached(tab)) return false;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.removeOverlay(${JSON.stringify(overlayId)}) : false`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  return Boolean(res.ok && res.value);
+};
+
+export const shadowMarkSecretTainted = async (tab, shadowId, { timeoutMs = 1_500 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return false;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.markSecretTainted(${Number(shadowId)}) : false`,
+    { returnByValue: true, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  return Boolean(res.ok && res.value);
+};
+
+/**
+ * Resolves a Shadow Engine element ID to a CDP RemoteObject `objectId` in the
+ * isolated world. Caller is responsible for calling `Runtime.releaseObject` when done.
+ */
+export const resolveShadowObjectId = async (tab, shadowId, { timeoutMs = 2_000 } = {}) => {
+  if (!isShadowEngineAttached(tab)) return null;
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow ? globalThis.__durangoShadow.getElement(${Number(shadowId)}) : null`,
+    { returnByValue: false, timeoutMs, retryOnce: false, autoAttach: false }
+  );
+  const remote = res.ok ? res.result : null;
+  if (!remote?.objectId || remote.subtype === 'null' || remote.type === 'undefined') return null;
+  return { objectId: remote.objectId, contextId: tab.shadowWorld?.contextId };
+};
+
+/**
+ * On-demand CDP backendNodeId resolution for a Shadow Engine element ID (e.g.
+ * for `DOM.setFileInputFiles` in `browser_upload` or CDP fallback paths).
+ */
+export const resolveShadowBackendNodeId = async (tab, shadowId, { timeoutMs = 2_000 } = {}) => {
+  const resolved = await resolveShadowObjectId(tab, shadowId, { timeoutMs });
+  if (!resolved?.objectId) return null;
+  try {
+    const described = await tab.cdp.send('DOM.describeNode', { objectId: resolved.objectId }, timeoutMs);
+    return typeof described?.node?.backendNodeId === 'number' ? described.node.backendNodeId : null;
+  } catch {
+    return null;
+  } finally {
+    await tab.cdp.send('Runtime.releaseObject', { objectId: resolved.objectId }, 1_000).catch(() => {});
+  }
+};

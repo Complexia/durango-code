@@ -11,6 +11,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createCdp } from './cdp.js';
 import { routeGuestDialogs } from './guest-dialogs.js';
+import { redactSecrets } from '../secret-requests.js';
+import {
+  NETWORK_CAPTURE_MAX_BODY_BYTES,
+  NETWORK_CAPTURE_MAX_ENTRIES,
+  NETWORK_CAPTURE_MAX_TOTAL_BYTES,
+  createInFlightNetworkTracker,
+  isCapturableJsonResponse,
+  parseAndScrubResponseBody,
+  sanitizeCapturedUrl,
+} from './network-capture.js';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
   HUMAN_INPUT_GRACE_MS,
@@ -34,6 +44,7 @@ import {
   setBrowserDownloadHandlers,
 } from './security.js';
 import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
+import { invalidateShadowEngine } from './shadow-engine.js';
 
 const HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const STATE_DEBOUNCE_MS = 40;
@@ -269,7 +280,14 @@ export const createBrowserManager = ({
       fullAccess,
       pendingDownload: null,
       refs: createRefState(),
-      telemetry: createTabTelemetry(),
+      shadowWorld: null,
+      shadowLastTree: null,
+      telemetry: createTabTelemetry({ redactString: (text) => redactSecrets(text) }),
+      inFlightNetwork: createInFlightNetworkTracker(),
+      capturedResponses: new Map(),
+      capturedResponseBytes: 0,
+      pendingCapturableRequests: new Map(),
+      captureEpoch: 0,
       autoAttachEnabled: false,
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
@@ -315,6 +333,54 @@ export const createBrowserManager = ({
       if (!tabs.has(tab.id)) throw new Error(`Tab ${tab.id} was closed.`);
       if (tab.controller === 'user') throw new Error(`The user is controlling tab ${tab.id}; wait or ask them.`);
       tab.humanInputUntil = 0;
+    };
+    tab.getInFlightNetworkState = () => tab.inFlightNetwork.getState();
+    tab.waitForNetworkQuiet = (opts) => tab.inFlightNetwork.waitForQuiet(opts);
+    const storeCapturedResponse = (requestId, captured) => {
+      const existing = tab.capturedResponses.get(requestId);
+      if (existing) {
+        tab.capturedResponseBytes = Math.max(0, tab.capturedResponseBytes - (existing.byteLength || 0));
+        tab.capturedResponses.delete(requestId);
+      }
+      tab.capturedResponses.set(requestId, captured);
+      tab.capturedResponseBytes += captured.byteLength || 0;
+      while (
+        tab.capturedResponses.size > NETWORK_CAPTURE_MAX_ENTRIES ||
+        tab.capturedResponseBytes > NETWORK_CAPTURE_MAX_TOTAL_BYTES
+      ) {
+        const oldestKey = tab.capturedResponses.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = tab.capturedResponses.get(oldestKey);
+        tab.capturedResponses.delete(oldestKey);
+        tab.capturedResponseBytes = Math.max(0, tab.capturedResponseBytes - (oldest?.byteLength || 0));
+      }
+    };
+    const clearCapturedResponses = () => {
+      tab.captureEpoch = (tab.captureEpoch || 0) + 1;
+      tab.capturedResponses.clear();
+      tab.capturedResponseBytes = 0;
+      tab.pendingCapturableRequests.clear();
+    };
+    tab.getNetwork = ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
+      const targetReqId = requestId !== null && requestId !== undefined ? String(requestId).trim() || null : null;
+      const entries = tab.telemetry.getNetwork({ failedOnly, clear });
+      const merged = entries.map((entry) => {
+        const captured = tab.capturedResponses.get(entry.requestId);
+        const wantBody = includeBody === true || (targetReqId !== null && entry.requestId === targetReqId);
+        const next = {
+          ...entry,
+          url: sanitizeCapturedUrl(entry.url || '', { redactString: (text) => redactSecrets(text) }),
+          hasJsonBody: Boolean(captured),
+          jsonShape: captured?.shape ?? null,
+        };
+        if (captured && wantBody) {
+          next.jsonBody = redactSecrets(captured.parsed);
+          next.byteLength = captured.byteLength;
+        }
+        return next;
+      });
+      if (clear) clearCapturedResponses();
+      return merged;
     };
     const wc = view.webContents;
     tab.waitForLoadSettle = (maxMs = 3_000) => {
@@ -365,6 +431,10 @@ export const createBrowserManager = ({
       onDetach: () => {
         tab.autoAttachEnabled = false;
         tab.focusEmulated = false;
+        invalidateShadowEngine(tab);
+        tab.inFlightNetwork.clear();
+        tab.captureEpoch = (tab.captureEpoch || 0) + 1;
+        tab.pendingCapturableRequests.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
@@ -381,6 +451,10 @@ export const createBrowserManager = ({
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
         tab.lastNavCommittedAt = Date.now();
         abandonPendingPress();
+        invalidateShadowEngine(tab);
+        tab.inFlightNetwork.clear();
+        tab.captureEpoch = (tab.captureEpoch || 0) + 1;
+        tab.pendingCapturableRequests.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
@@ -389,9 +463,65 @@ export const createBrowserManager = ({
         invalidateRefs(tab.refs, 'navigation');
       },
       onConsole: (params) => tab.telemetry.recordConsole(params),
-      onNetworkRequest: (params) => tab.telemetry.recordNetworkRequest(params),
-      onNetworkResponse: (params) => tab.telemetry.recordNetworkResponse(params),
-      onNetworkFailed: (params) => tab.telemetry.recordNetworkFailed(params),
+      onNetworkRequest: (params) => {
+        tab.telemetry.recordNetworkRequest(params);
+        tab.inFlightNetwork.onRequestStart(params?.requestId, params?.type, params?.request?.url);
+      },
+      onNetworkResponse: (params) => {
+        tab.telemetry.recordNetworkResponse(params);
+        const reqId = String(params?.requestId ?? '');
+        if (
+          reqId &&
+          isCapturableJsonResponse({
+            mimeType: params?.response?.mimeType,
+            url: params?.response?.url,
+            type: params?.type,
+            status: params?.response?.status,
+          })
+        ) {
+          tab.pendingCapturableRequests.set(reqId, true);
+          while (tab.pendingCapturableRequests.size > 200) {
+            const oldest = tab.pendingCapturableRequests.keys().next().value;
+            if (oldest === undefined) break;
+            tab.pendingCapturableRequests.delete(oldest);
+          }
+        }
+      },
+      onNetworkFinished: (params) => {
+        const reqId = String(params?.requestId ?? '');
+        if (!reqId) return;
+        tab.inFlightNetwork.onRequestEnd(reqId);
+        if (!tab.pendingCapturableRequests.delete(reqId)) return;
+        const encodedLen = Number(params?.encodedDataLength);
+        if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
+        const epoch = tab.captureEpoch || 0;
+        void tab.cdp
+          .send('Network.getResponseBody', { requestId: reqId }, 2_000)
+          .then((res) => {
+            if (!tabs.has(tab.id) || (tab.captureEpoch || 0) !== epoch || typeof res?.body !== 'string') return;
+            const parsed = parseAndScrubResponseBody(res.body, {
+              base64Encoded: res.base64Encoded === true,
+              redactString: (text) => redactSecrets(text),
+            });
+            if (!parsed.ok) return;
+            storeCapturedResponse(reqId, {
+              requestId: reqId,
+              parsed: parsed.parsed,
+              jsonText: parsed.jsonText,
+              byteLength: parsed.byteLength,
+              shape: parsed.shape,
+            });
+          })
+          .catch(() => {});
+      },
+      onNetworkFailed: (params) => {
+        tab.telemetry.recordNetworkFailed(params);
+        const reqId = String(params?.requestId ?? '');
+        if (reqId) {
+          tab.inFlightNetwork.onRequestEnd(reqId);
+          tab.pendingCapturableRequests.delete(reqId);
+        }
+      },
       onTargetAttached: (params, parentSessionId = null) => {
         if (params?.sessionId && params?.targetInfo) {
           tab.oopifSessions.set(params.sessionId, {
@@ -470,6 +600,10 @@ export const createBrowserManager = ({
       tab.guestDialogs.cancelAll();
       tab.dialog = null;
       tab.pendingPress = null;
+      invalidateShadowEngine(tab);
+      tab.inFlightNetwork.clear();
+      tab.captureEpoch = (tab.captureEpoch || 0) + 1;
+      tab.pendingCapturableRequests.clear();
       invalidateRefs(tab.refs, 'navigation');
       scheduleState();
     });
@@ -638,6 +772,12 @@ export const createBrowserManager = ({
     // Settle held dialogs so no renderer stays blocked on them.
     tab.guestDialogs.cancelAll();
     tab.pendingPress = null;
+    invalidateShadowEngine(tab);
+    tab.inFlightNetwork?.clear();
+    tab.captureEpoch = (tab.captureEpoch || 0) + 1;
+    tab.capturedResponses?.clear();
+    tab.capturedResponseBytes = 0;
+    tab.pendingCapturableRequests?.clear();
     for (const [owner, id] of lastTabByOwner) if (id === tab.id) lastTabByOwner.delete(owner);
     if (visibleTabId === tab.id) visibleTabId = null;
     try {

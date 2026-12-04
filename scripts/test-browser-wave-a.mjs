@@ -1,0 +1,1688 @@
+// Unit tests for Browser Use Wave A:
+// 1. Direct Localhost WebSocket transport (ws-transport.js + chrome-bridge.js + background.js)
+// 2. Passive JSON/GraphQL network capture, secret redaction, querying & in-flight tracking
+// 3. Persistent isolated-world Shadow Engine (shadow-engine.js + policy.js + snapshot.js + actions.js)
+//
+//   node --no-warnings scripts/test-browser-wave-a.mjs
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+import { createChromeWsServer } from '../src/main/browser/ws-transport.js';
+import {
+  DURANGO_CHROME_EXTENSION_ID,
+  MAX_HOST_TO_EXTENSION_BYTES,
+  createChromeBridge,
+} from '../src/main/browser/chrome-bridge.js';
+import {
+  createInFlightNetworkTracker,
+  extractJsonPath,
+  formatCapturedNetworkOutput,
+  isCapturableJsonResponse,
+  parseAndScrubResponseBody,
+  queryCapturedNetwork,
+  redactJsonSecrets,
+  sanitizeCapturedUrl,
+  summarizeJsonShape,
+} from '../src/main/browser/network-capture.js';
+import {
+  SHADOW_RUNTIME_SOURCE,
+  SHADOW_WORLD_NAME,
+  ensureShadowEngine,
+  invalidateShadowEngine,
+  isShadowEngineAttached,
+  shadowFillBatch,
+  shadowPrepareClick,
+  shadowRemoveOverlay,
+  shadowRenderOverlays,
+  shadowSettle,
+  shadowSnapshot,
+} from '../src/main/browser/shadow-engine.js';
+import { beginRefGeneration, createRefState, resolveRef } from '../src/main/browser/policy.js';
+import { buildSnapshotFromShadowTree, diffSnapshot } from '../src/main/browser/snapshot.js';
+import {
+  captureScreenshot,
+  clickAction,
+  createTabTelemetry,
+  evaluateAction,
+  networkAction,
+  queryTabNetwork,
+  snapshotTab,
+  typeAction,
+} from '../src/main/browser/actions.js';
+import { redactSecrets, saveSecretRef } from '../src/main/secret-requests.js';
+
+const codeDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-wave-a-'));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---- Minimal RFC 6455 client helper for ws-transport tests -----------------
+
+const encodeClientFrame = (opcode, payloadBuf = Buffer.alloc(0)) => {
+  const body = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
+  const len = body.length;
+  const maskKey = crypto.randomBytes(4);
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | len;
+  } else if (len <= 0xffff) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) masked[i] = body[i] ^ maskKey[i & 3];
+  return Buffer.concat([header, maskKey, masked]);
+};
+
+const connectRawWs = ({ port, origin = null } = {}) =>
+  new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port });
+    const key = crypto.randomBytes(16).toString('base64');
+    let headBuf = Buffer.alloc(0);
+    let upgraded = false;
+    let frameBuf = Buffer.alloc(0);
+    const messages = [];
+    const msgWaiters = [];
+    let closeInfo = null;
+    const closeWaiters = [];
+
+    const drainServerFrames = () => {
+      while (frameBuf.length >= 2) {
+        const b0 = frameBuf[0];
+        const b1 = frameBuf[1];
+        const opcode = b0 & 0x0f;
+        let len = b1 & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (frameBuf.length < offset + 2) return;
+          len = frameBuf.readUInt16BE(offset);
+          offset += 2;
+        } else if (len === 127) {
+          if (frameBuf.length < offset + 8) return;
+          len = Number(frameBuf.readBigUInt64BE(offset));
+          offset += 8;
+        }
+        if (frameBuf.length < offset + len) return;
+        const payload = frameBuf.subarray(offset, offset + len);
+        frameBuf = frameBuf.subarray(offset + len);
+        if (opcode === 0x1) {
+          const text = payload.toString('utf8');
+          if (msgWaiters.length > 0) msgWaiters.shift()(text);
+          else messages.push(text);
+        } else if (opcode === 0x8) {
+          const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+          const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+          closeInfo = { code, reason };
+          while (closeWaiters.length > 0) closeWaiters.shift()(closeInfo);
+        }
+      }
+    };
+
+    sock.on('error', (err) => {
+      if (!upgraded) reject(err);
+    });
+
+    sock.on('close', () => {
+      if (!closeInfo) closeInfo = { code: 1006, reason: '' };
+      while (closeWaiters.length > 0) closeWaiters.shift()(closeInfo);
+    });
+
+    sock.on('data', (chunk) => {
+      if (!upgraded) {
+        headBuf = Buffer.concat([headBuf, chunk]);
+        const endIdx = headBuf.indexOf('\r\n\r\n');
+        if (endIdx === -1) return;
+        const headerStr = headBuf.subarray(0, endIdx).toString('utf8');
+        const rest = headBuf.subarray(endIdx + 4);
+        const statusLine = headerStr.split('\r\n')[0] || '';
+        if (!statusLine.includes('101')) {
+          sock.destroy();
+          resolve({ ok: false, statusLine });
+          return;
+        }
+        upgraded = true;
+        if (rest.length > 0) {
+          frameBuf = Buffer.concat([frameBuf, rest]);
+          drainServerFrames();
+        }
+        resolve({
+          ok: true,
+          statusLine,
+          socket: sock,
+          sendJson: (obj) => sock.write(encodeClientFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'))),
+          nextMessage: (timeoutMs = 3_000) =>
+            messages.length > 0
+              ? Promise.resolve(messages.shift())
+              : new Promise((res, rej) => {
+                  const timer = setTimeout(() => rej(new Error('WS message timeout')), timeoutMs);
+                  msgWaiters.push((m) => {
+                    clearTimeout(timer);
+                    res(m);
+                  });
+                }),
+          waitClose: (timeoutMs = 3_000) =>
+            closeInfo
+              ? Promise.resolve(closeInfo)
+              : new Promise((res, rej) => {
+                  const timer = setTimeout(() => rej(new Error('WS close timeout')), timeoutMs);
+                  closeWaiters.push((info) => {
+                    clearTimeout(timer);
+                    res(info);
+                  });
+                }),
+          close: () => {
+            try {
+              sock.write(encodeClientFrame(0x8, Buffer.alloc(0)));
+              sock.end();
+              sock.destroy();
+            } catch {}
+          },
+        });
+        return;
+      }
+      frameBuf = Buffer.concat([frameBuf, chunk]);
+      drainServerFrames();
+    });
+
+    sock.on('connect', () => {
+      const headers = [
+        'GET / HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (origin !== null) headers.push(`Origin: ${origin}`);
+      sock.write(`${headers.join('\r\n')}\r\n\r\n`);
+    });
+  });
+
+// ---- Minimal synthetic DOM for isolated-world Shadow Engine unit tests -----
+
+const createSyntheticDom = () => {
+  const makeNode = (tagName, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const el = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      id: opts.id || attrs.get('id') || '',
+      className: opts.className || '',
+      type: opts.type || attrs.get('type') || '',
+      value: opts.value ?? '',
+      placeholder: opts.placeholder || '',
+      title: opts.title || '',
+      alt: opts.alt ?? '',
+      disabled: Boolean(opts.disabled),
+      readOnly: Boolean(opts.readOnly),
+      required: Boolean(opts.required),
+      checked: Boolean(opts.checked),
+      indeterminate: Boolean(opts.indeterminate),
+      multiple: Boolean(opts.multiple),
+      open: Boolean(opts.open),
+      isContentEditable: Boolean(opts.isContentEditable),
+      isConnected: true,
+      parentNode: null,
+      parentElement: null,
+      childNodes: [],
+      labels: opts.labels || [],
+      options: opts.options || [],
+      get selectedOptions() {
+        return this.options.filter((o) => o.selected);
+      },
+      shadowRoot: null,
+      _rect: opts.rect || { left: 10, top: 20, right: 110, bottom: 50, width: 100, height: 30 },
+      _style: opts.style || { display: 'block', visibility: 'visible', opacity: '1' },
+      _events: [],
+      _clicked: 0,
+      _focused: false,
+      _assignedNodes: opts.assignedNodes || null,
+      get textContent() {
+        if (typeof opts.textContent === 'string') return opts.textContent;
+        return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+      set textContent(v) {
+        opts.textContent = String(v);
+      },
+      get innerText() {
+        return this.textContent;
+      },
+      getAttribute(name) {
+        if (name === 'id' && this.id) return this.id;
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name === 'id') this.id = String(val);
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      hasAttribute(name) {
+        return attrs.has(name) || (name === 'id' && Boolean(this.id));
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        if (child.nodeType === 1) child.parentElement = this;
+        child.isConnected = true;
+        this.childNodes.push(child);
+        return child;
+      },
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.childNodes)) {
+          const idx = this.parentNode.childNodes.indexOf(this);
+          if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
+        }
+        this.parentNode = null;
+        this.parentElement = null;
+        this.isConnected = false;
+      },
+      getBoundingClientRect() {
+        return { ...this._rect };
+      },
+      scrollIntoView() {},
+      focus() {
+        this._focused = true;
+        doc.activeElement = this;
+      },
+      select() {},
+      click() {
+        this._clicked += 1;
+        if (this.tagName === 'INPUT' && this.type === 'checkbox') this.checked = !this.checked;
+        if (this.getAttribute('role') === 'switch') {
+          this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+        }
+      },
+      dispatchEvent(ev) {
+        this._events.push(ev.type);
+        return true;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === 'label' && cur.tagName === 'LABEL') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getRootNode() {
+        let cur = this;
+        while (cur.parentNode) cur = cur.parentNode;
+        return cur;
+      },
+      querySelector(sel) {
+        if (sel === ':scope > legend') return this.childNodes.find((c) => c.tagName === 'LEGEND') || null;
+        if (sel === ':scope > caption') return this.childNodes.find((c) => c.tagName === 'CAPTION') || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        const hits = [];
+        const walk = (n) => {
+          for (const c of n.childNodes || []) {
+            if (c.nodeType !== 1) continue;
+            if (sel.includes('password') && c.tagName === 'INPUT' && c.type.toLowerCase() === 'password') hits.push(c);
+            if (sel.includes('aria-busy') && c.getAttribute('aria-busy') === 'true') hits.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return hits;
+      },
+      assignedNodes() {
+        return this._assignedNodes || [];
+      },
+      style: { cssText: '' },
+    };
+    return el;
+  };
+
+  const makeText = (text) => ({ nodeType: 3, nodeValue: String(text), isConnected: true, parentNode: null });
+
+  const html = makeNode('html');
+  const body = makeNode('body');
+  html.appendChild(body);
+  let hitOverride = null;
+  const observers = [];
+
+  const doc = {
+    documentElement: html,
+    body,
+    title: 'Shadow Test Page',
+    readyState: 'complete',
+    activeElement: body,
+    createElement: (tag) => makeNode(tag),
+    getElementById(id) {
+      let found = null;
+      const walk = (n) => {
+        if (found) return;
+        if (n.nodeType === 1 && n.id === id) {
+          found = n;
+          return;
+        }
+        for (const c of n.childNodes || []) walk(c);
+        if (n.shadowRoot) {
+          for (const c of n.shadowRoot.childNodes || []) walk(c);
+        }
+      };
+      walk(html);
+      return found;
+    },
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    elementFromPoint: (x, y) => (typeof hitOverride === 'function' ? hitOverride(x, y) : null),
+    addEventListener() {},
+    createTreeWalker(root) {
+      const flat = [];
+      const walk = (n) => {
+        for (const c of n.childNodes || []) {
+          if (c.nodeType === 1) {
+            flat.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(root);
+      let idx = 0;
+      return { nextNode: () => (idx < flat.length ? flat[idx++] : null) };
+    },
+  };
+
+  const triggerMutation = (target = body, addedNodes = [makeText('changed')]) => {
+    for (const obs of observers) {
+      obs.cb([{ type: 'childList', target, addedNodes, removedNodes: [] }]);
+    }
+  };
+  const triggerAttrMutation = (target, attributeName) => {
+    for (const obs of observers) {
+      const matched = obs.observed.some((entry) => {
+        if (entry.opts?.attributeFilter && !entry.opts.attributeFilter.includes(attributeName)) return false;
+        let cur = target;
+        while (cur) {
+          if (cur === entry.root) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      });
+      if (matched) {
+        obs.cb([{ type: 'attributes', target, attributeName }]);
+      }
+    }
+  };
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      observers.push(this);
+    }
+    observe(root, opts) {
+      this.observed.push({ root, opts });
+    }
+    disconnect() {
+      this.observed = [];
+    }
+  }
+
+  const windowListeners = new Map();
+  const makeWindow = () => ({
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 2,
+    scrollX: 0,
+    scrollY: 0,
+    getComputedStyle: (el) => el._style || { display: 'block', visibility: 'visible', opacity: '1' },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    dispatchWindowEvent(type, ev = {}) {
+      for (const fn of windowListeners.get(type) || []) fn(ev);
+    },
+  });
+
+  return {
+    doc,
+    body,
+    html,
+    observers,
+    makeNode,
+    makeText,
+    makeWindow,
+    FakeMutationObserver,
+    triggerMutation,
+    triggerAttrMutation,
+    setHitOverride: (fn) => {
+      hitOverride = fn;
+    },
+  };
+};
+
+try {
+  // =========================================================================
+  // 1. Direct Localhost WebSocket transport (ws-transport.js + chrome-bridge.js)
+  // =========================================================================
+  {
+    const wsToken = crypto.randomBytes(32).toString('hex');
+    const receivedMsgs = [];
+    let closedCount = 0;
+
+    const wsServer = createChromeWsServer({
+      authToken: wsToken,
+      expectedExtensionId: DURANGO_CHROME_EXTENSION_ID,
+      onMessage: (msg) => receivedMsgs.push(msg),
+      onClose: () => {
+        closedCount += 1;
+      },
+    });
+    const { port } = await wsServer.start();
+    assert.ok(Number.isInteger(port) && port > 0, 'WS server bound to ephemeral loopback port');
+
+    // Origin rejection: http://, https://, and wrong chrome-extension:// ID are rejected with 403
+    for (const badOrigin of [
+      'http://evil.example',
+      'https://evil.example',
+      'http://127.0.0.1:3000',
+      'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ]) {
+      const attempt = await connectRawWs({ port, origin: badOrigin });
+      assert.equal(attempt.ok, false, `Origin ${badOrigin} must be rejected`);
+      assert.match(attempt.statusLine, /403 Forbidden/);
+    }
+
+    // Wrong auth token -> closed with 4001
+    {
+      const badTokenClient = await connectRawWs({
+        port,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(badTokenClient.ok, true);
+      badTokenClient.sendJson({
+        event: 'ws_auth',
+        token: '0'.repeat(wsToken.length),
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+      });
+      const closeEv = await badTokenClient.waitClose();
+      assert.equal(closeEv.code, 4001, 'wrong token rejected with 4001');
+      assert.equal(wsServer.isConnected(), false);
+    }
+
+    // Wrong extensionId -> closed with 4001
+    {
+      const badExtClient = await connectRawWs({ port, origin: null });
+      assert.equal(badExtClient.ok, true);
+      badExtClient.sendJson({
+        event: 'ws_auth',
+        token: wsToken,
+        extensionId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      });
+      const closeEv = await badExtClient.waitClose();
+      assert.equal(closeEv.code, 4001, 'wrong extensionId rejected with 4001');
+    }
+
+    // Pre-auth 4 KiB frame cap -> oversized unauthenticated frame closed with 1009 immediately!
+    {
+      const bigPreAuthClient = await connectRawWs({
+        port,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(bigPreAuthClient.ok, true);
+      bigPreAuthClient.sendJson({
+        event: 'ws_auth',
+        token: wsToken,
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+        pad: 'A'.repeat(5000),
+      });
+      const closeEv = await bigPreAuthClient.waitClose();
+      assert.equal(closeEv.code, 1009, 'pre-auth payload > 4096 bytes rejected with 1009');
+    }
+
+    // Pending unauthenticated client cap (<= 8) -> 9th concurrent unauthenticated upgrade gets 503
+    {
+      const pending = [];
+      for (let i = 0; i < 8; i += 1) {
+        const c = await connectRawWs({
+          port,
+          origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+        });
+        assert.equal(c.ok, true, `pending client #${i + 1} upgraded`);
+        pending.push(c);
+      }
+      const ninth = await connectRawWs({
+        port,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(ninth.ok, false, '9th concurrent pending client rejected');
+      assert.match(ninth.statusLine, /503 Service Unavailable/);
+      for (const c of pending) c.close();
+      await sleep(30);
+    }
+
+    // Valid auth + >2 MiB large payload transfer BOTH directions!
+    {
+      const goodClient = await connectRawWs({
+        port,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(goodClient.ok, true);
+      goodClient.sendJson({
+        event: 'ws_auth',
+        token: wsToken,
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+        profileId: 'prof-ws-1',
+      });
+      const ack = JSON.parse(await goodClient.nextMessage());
+      assert.deepEqual(ack, { event: 'ws_auth_ack', ok: true });
+      assert.equal(wsServer.isConnected(), true);
+
+      // 2.4 MiB payload client -> server
+      const bigData = 'X'.repeat(2_400_000);
+      goodClient.sendJson({ id: 42, ok: true, result: { blob: bigData } });
+      await sleep(60);
+      assert.equal(receivedMsgs.length, 1);
+      assert.equal(receivedMsgs[0].id, 42);
+      assert.equal(receivedMsgs[0].result.blob.length, 2_400_000, '>2 MiB client->server WS payload intact');
+
+      // 2.4 MiB payload server -> client
+      const bigServerMsg = { id: 99, method: 'cdp_send', params: { bulk: 'Y'.repeat(2_400_000) } };
+      assert.equal(wsServer.send(bigServerMsg), true);
+      const gotServer = JSON.parse(await goodClient.nextMessage());
+      assert.equal(gotServer.id, 99);
+      assert.equal(gotServer.params.bulk.length, 2_400_000, '>2 MiB server->client WS payload intact');
+
+      goodClient.close();
+      await sleep(40);
+      assert.equal(wsServer.isConnected(), false);
+      assert.equal(closedCount, 1);
+    }
+
+    await wsServer.close();
+
+    // End-to-end Chrome Bridge WS transport + >2 MiB RPC + automatic fallback to Native Messaging on WS disconnect
+    const sockPath = path.join(testRoot, 'ws-fallback.sock');
+    const bridge = createChromeBridge({ socketPath: sockPath });
+    await bridge.start();
+    assert.ok(Number.isInteger(bridge.wsPort) && bridge.wsPort > 0, 'bridge started WS server');
+
+    // Profile pinning: WS auth rejected when Native Messaging is not connected, or when profileId is missing/mismatched
+    {
+      const noNmClient = await connectRawWs({
+        port: bridge.wsPort,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(noNmClient.ok, true);
+      noNmClient.sendJson({
+        event: 'ws_auth',
+        token: 'anything',
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+        profileId: 'prof-1',
+      });
+      const closeEv = await noNmClient.waitClose();
+      assert.equal(closeEv.code, 4001, 'WS auth rejected when Native Messaging is not connected');
+    }
+
+    const nmClient = net.createConnection(sockPath);
+    await new Promise((resolve) => nmClient.once('connect', resolve));
+    const nmReceived = [];
+    let helloAck = null;
+    let nmBuf = '';
+    nmClient.on('data', (chunk) => {
+      nmBuf += chunk.toString('utf8');
+      let idx = nmBuf.indexOf('\n');
+      while (idx !== -1) {
+        const line = nmBuf.slice(0, idx).trim();
+        nmBuf = nmBuf.slice(idx + 1);
+        if (line) {
+          const msg = JSON.parse(line);
+          if (msg.event === 'hello_ack') {
+            helloAck = msg;
+          } else {
+            nmReceived.push(msg);
+            if (msg.id !== undefined) {
+              nmClient.write(`${JSON.stringify({ id: msg.id, ok: true, result: { via: 'native_messaging' } })}\n`);
+            }
+          }
+        }
+        idx = nmBuf.indexOf('\n');
+      }
+    });
+    nmClient.write(`${JSON.stringify({ event: 'auth', token: bridge.authToken })}\n`);
+    nmClient.write(`${JSON.stringify({ event: 'hello', version: '1.2.0', profileId: 'prof-1', tabs: [] })}\n`);
+    await sleep(40);
+    assert.equal(helloAck?.ok, true);
+    assert.equal(helloAck.wsPort, bridge.wsPort);
+    assert.ok(typeof helloAck.wsToken === 'string' && helloAck.wsToken.length >= 32);
+    const firstWsToken = helloAck.wsToken;
+
+    // Missing profileId and mismatched profileId are rejected even with valid wsToken!
+    for (const badProf of [undefined, '', 'prof-other']) {
+      const badProfClient = await connectRawWs({
+        port: helloAck.wsPort,
+        origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+      });
+      assert.equal(badProfClient.ok, true);
+      badProfClient.sendJson({
+        event: 'ws_auth',
+        token: firstWsToken,
+        extensionId: DURANGO_CHROME_EXTENSION_ID,
+        ...(badProf !== undefined ? { profileId: badProf } : {}),
+      });
+      const closeEv = await badProfClient.waitClose();
+      assert.equal(closeEv.code, 4001, `WS auth rejected for invalid profileId=${JSON.stringify(badProf)}`);
+    }
+
+    // Connect WS using wsPort & wsToken from hello_ack
+    const wsClient = await connectRawWs({
+      port: helloAck.wsPort,
+      origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+    });
+    assert.equal(wsClient.ok, true);
+    wsClient.sendJson({
+      event: 'ws_auth',
+      token: firstWsToken,
+      extensionId: DURANGO_CHROME_EXTENSION_ID,
+      profileId: 'prof-1',
+    });
+    const wsAck = JSON.parse(await wsClient.nextMessage());
+    assert.equal(wsAck.ok, true);
+    assert.equal(bridge.isWsConnected(), true);
+
+    // Send >2 MiB RPC through bridge.rpc -> goes over WS (bypasses 1 MiB NM cap!)
+    const hugePayload = 'Z'.repeat(MAX_HOST_TO_EXTENSION_BYTES + 1_200_000);
+    const bigRpcPromise = bridge.rpc('cdp_send', { tabId: 1, method: 'Input.insertText', params: { text: hugePayload } });
+    const wsReq = JSON.parse(await wsClient.nextMessage());
+    assert.equal(wsReq.params.params.text.length, hugePayload.length, 'bridge.rpc sent >2 MiB over WS');
+    wsClient.sendJson({ id: wsReq.id, ok: true, result: { via: 'ws', len: hugePayload.length } });
+    const bigRes = await bigRpcPromise;
+    assert.deepEqual(bigRes, { via: 'ws', len: hugePayload.length });
+
+    // In-flight WS RPC rejects quickly (~250ms grace) if WS drops while Native Messaging stays up (never hangs 15s!)
+    const droppedRpcStart = Date.now();
+    const droppedRpcPromise = bridge.rpc('cdp_send', { tabId: 1, method: 'DOM.getDocument', params: {} }, 15_000);
+    await wsClient.nextMessage(); // server sent RPC over WS
+    wsClient.close(); // drop WS without answering
+    await assert.rejects(() => droppedRpcPromise, /WebSocket disconnected/);
+    const droppedElapsed = Date.now() - droppedRpcStart;
+    assert.ok(droppedElapsed < 2_000, `in-flight WS RPC failed fast (${droppedElapsed}ms) instead of hanging 15s`);
+    assert.equal(bridge.isWsConnected(), false, 'WS marked disconnected');
+    assert.equal(bridge.isConnected(), true, 'bridge remains connected via Native Messaging');
+    const fallbackRes = await bridge.rpc('ping', {});
+    assert.deepEqual(fallbackRes, { via: 'native_messaging' }, 'RPC seamlessly fell back to Native Messaging');
+    assert.equal(nmReceived.some((m) => m.method === 'ping'), true);
+
+    // Without WS, >1 MiB payload is rejected cleanly again
+    await assert.rejects(
+      () => bridge.rpc('cdp_send', { tabId: 1, method: 'Input.insertText', params: { text: hugePayload } }),
+      /1 MiB native messaging limit/
+    );
+
+    // Reconnecting Native Messaging rotates wsToken -> old token is rejected, new token works!
+    const nmClient2 = net.createConnection(sockPath);
+    await new Promise((resolve) => nmClient2.once('connect', resolve));
+    let helloAck2 = null;
+    let nmBuf2 = '';
+    nmClient2.on('data', (chunk) => {
+      nmBuf2 += chunk.toString('utf8');
+      let idx = nmBuf2.indexOf('\n');
+      while (idx !== -1) {
+        const line = nmBuf2.slice(0, idx).trim();
+        nmBuf2 = nmBuf2.slice(idx + 1);
+        if (line) {
+          const msg = JSON.parse(line);
+          if (msg.event === 'hello_ack') helloAck2 = msg;
+        }
+        idx = nmBuf2.indexOf('\n');
+      }
+    });
+    nmClient2.write(`${JSON.stringify({ event: 'auth', token: bridge.authToken })}\n`);
+    nmClient2.write(`${JSON.stringify({ event: 'hello', version: '1.2.0', profileId: 'prof-1', tabs: [] })}\n`);
+    await sleep(40);
+    assert.equal(helloAck2?.ok, true);
+    assert.ok(helloAck2.wsToken && helloAck2.wsToken !== firstWsToken, 'wsToken rotated on promoteAuthenticatedSocket');
+
+    const staleTokenClient = await connectRawWs({
+      port: helloAck2.wsPort,
+      origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+    });
+    staleTokenClient.sendJson({
+      event: 'ws_auth',
+      token: firstWsToken,
+      extensionId: DURANGO_CHROME_EXTENSION_ID,
+      profileId: 'prof-1',
+    });
+    const staleClose = await staleTokenClient.waitClose();
+    assert.equal(staleClose.code, 4001, 'old wsToken rejected after rotation');
+
+    const freshTokenClient = await connectRawWs({
+      port: helloAck2.wsPort,
+      origin: `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`,
+    });
+    freshTokenClient.sendJson({
+      event: 'ws_auth',
+      token: helloAck2.wsToken,
+      extensionId: DURANGO_CHROME_EXTENSION_ID,
+      profileId: 'prof-1',
+    });
+    assert.equal(JSON.parse(await freshTokenClient.nextMessage()).ok, true, 'rotated wsToken accepted');
+    freshTokenClient.close();
+
+    nmClient.destroy();
+    nmClient2.destroy();
+    await bridge.close();
+
+    // Synchronous Take Over blocks mutating RPCs arriving directly over WebSocket in real background.js!
+    const bgSource = await fs.readFile(path.join(codeDir, 'extensions', 'chrome', 'background.js'), 'utf8');
+    const fakeTabs = new Map([[10, { id: 10, windowId: 1, url: 'https://user.test', title: 'User', active: true, status: 'complete' }]]);
+    const fakeWins = new Map([[1, { id: 1, focused: true }]]);
+    let nextTab = 50;
+    const msgListeners = [];
+    const ports = [];
+    let mockWsInstance = null;
+
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.sent = [];
+        this.listeners = { open: [], message: [], close: [], error: [] };
+        mockWsInstance = this;
+        queueMicrotask(() => {
+          for (const fn of this.listeners.open) fn({});
+        });
+      }
+      addEventListener(ev, fn) {
+        this.listeners[ev]?.push(fn);
+      }
+      send(data) {
+        this.sent.push(JSON.parse(data));
+      }
+      close() {
+        this.readyState = 3;
+      }
+      deliver(obj) {
+        const ev = { data: JSON.stringify(obj) };
+        for (const fn of this.listeners.message) fn(ev);
+      }
+    }
+
+    const bgSandbox = {
+      console,
+      crypto,
+      WebSocket: FakeWebSocket,
+      setTimeout,
+      clearTimeout,
+      chrome: {
+        runtime: {
+          id: DURANGO_CHROME_EXTENSION_ID,
+          lastError: null,
+          getManifest: () => ({ version: '1.2.0' }),
+          connectNative: () => {
+            const p = {
+              posted: [],
+              onMessageListeners: [],
+              onMessage: { addListener: (fn) => p.onMessageListeners.push(fn) },
+              onDisconnect: { addListener: () => {} },
+              postMessage: (m) => p.posted.push(m),
+              disconnect: () => {},
+              deliver: (m) => p.onMessageListeners.forEach((fn) => fn(m)),
+            };
+            ports.push(p);
+            return p;
+          },
+          onMessage: { addListener: (fn) => msgListeners.push(fn) },
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+        },
+        storage: {
+          local: { get: async () => ({}), set: async () => {} },
+          session: {
+            get: async () => ({}),
+            set: async () => new Promise((r) => setTimeout(r, 15)),
+          },
+        },
+        action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+        alarms: { create: async () => {}, onAlarm: { addListener: () => {} } },
+        tabGroups: { query: async () => [], update: async () => {} },
+        windows: {
+          create: async (opts) => {
+            const tab = { id: nextTab++, windowId: 2, url: opts.url, title: '', active: true, status: 'complete' };
+            fakeWins.set(2, { id: 2, focused: false, tabs: [tab] });
+            fakeTabs.set(tab.id, tab);
+            return { id: 2, focused: false, tabs: [tab] };
+          },
+          get: async (id) => {
+            const w = fakeWins.get(id);
+            if (!w) throw new Error('missing');
+            return w;
+          },
+          onRemoved: { addListener: () => {} },
+        },
+        tabs: {
+          query: async () => [...fakeTabs.values()],
+          get: async (id) => fakeTabs.get(id),
+          create: async (opts) => {
+            const tab = { id: nextTab++, windowId: opts.windowId || 1, url: opts.url, title: '', active: Boolean(opts.active), status: 'complete' };
+            fakeTabs.set(tab.id, tab);
+            return tab;
+          },
+          group: async () => 1,
+          remove: async (id) => fakeTabs.delete(id),
+          update: async (id) => fakeTabs.get(id),
+          onRemoved: { addListener: () => {} },
+          onUpdated: { addListener: () => {} },
+          onCreated: { addListener: () => {} },
+          onAttached: { addListener: () => {} },
+          onActivated: { addListener: () => {} },
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          sendCommand: async () => ({ ok: true }),
+          onEvent: { addListener: () => {} },
+          onDetach: { addListener: () => {} },
+        },
+      },
+    };
+    vm.runInNewContext(bgSource, bgSandbox);
+    await sleep(30);
+    ports[0].deliver({ event: 'hello_ack', ok: true, profileId: 'p1', wsPort: 45123, wsToken: 'tok-abc' });
+    await sleep(20);
+    assert.ok(mockWsInstance, 'background.js opened direct localhost WS after hello_ack');
+    assert.equal(mockWsInstance.sent[0]?.event, 'ws_auth');
+    mockWsInstance.deliver({ event: 'ws_auth_ack', ok: true });
+    await sleep(10);
+
+    mockWsInstance.deliver({ id: 1, method: 'open_tab', params: { url: 'https://app.test', ownerKey: 't1', threadId: 't1' } });
+    await sleep(30);
+    const openWsReply = mockWsInstance.sent.find((m) => m.id === 1);
+    assert.equal(openWsReply?.ok, true);
+    const wsAgentTabId = openWsReply.result.tab.tabId;
+
+    // Trigger Take Over from popup and immediately deliver mutating CDP over WS in the SAME tick!
+    const popupDone = new Promise((resolve) => {
+      msgListeners[0]({ type: 'popup_set_controller', tabId: wsAgentTabId, controller: 'user' }, {}, resolve);
+    });
+    mockWsInstance.deliver({
+      id: 2,
+      method: 'cdp_send',
+      params: { tabId: wsAgentTabId, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed' } },
+    });
+    await popupDone;
+    await sleep(25);
+    const blockedWsReply = mockWsInstance.sent.find((m) => m.id === 2);
+    assert.equal(blockedWsReply?.ok, false, 'Take Over synchronously blocks mutating RPC over Direct Localhost WS');
+    assert.match(blockedWsReply?.error, /user is controlling/);
+  }
+
+  // =========================================================================
+  // 2. Passive JSON/GraphQL Network Capture, Redaction, Querying & In-Flight
+  // =========================================================================
+  {
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/json; charset=utf-8', url: 'https://a.test/api', type: 'Fetch', status: 200 }), true);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/graphql-response+json', url: 'https://a.test/gql', type: 'XHR', status: 200 }), true);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/vnd.api+json', url: 'https://a.test/v1', type: 'Fetch', status: 200 }), true);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'text/plain', url: 'https://a.test/graphql', type: 'Fetch', status: 200 }), true);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/json', url: 'https://a.test/api', type: 'Fetch', status: 204 }), false);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/json', url: 'https://a.test/api', type: 'Fetch', status: 304 }), false);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'text/html', url: 'https://a.test/page', type: 'Document', status: 200 }), false);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/json', url: 'https://www.google-analytics.com/g/collect', type: 'Fetch', status: 200 }), false);
+    assert.equal(isCapturableJsonResponse({ mimeType: 'application/json', url: 'https://a.test/app.js', type: 'Fetch', status: 200 }), false);
+
+    // Secret redaction BEFORE storage in URLs and JSON payloads
+    const savedFixture = ['ULTRA', 'SECRET', 'TOKEN', '987654321'].join('_');
+    saveSecretRef(savedFixture, 'thread-net');
+    const rawUrl = `https://user:pass@api.example.com/v1/orders?token=tok1&access_token=tok2&api_key=key3&password=pw4&oauth_nonce=n5&opaque=${'A'.repeat(65)}&custom=${savedFixture}&ref=dsr_1234567890abcdef1234567890abcdef&page=2#access_token=fragtok`;
+    const cleanUrl = sanitizeCapturedUrl(rawUrl, { redactString: (s) => redactSecrets(s) });
+    assert.doesNotMatch(cleanUrl, /user:pass|tok1|tok2|key3|pw4|n5|AAAAAA|ULTRA_SECRET_TOKEN|dsr_12345|fragtok/);
+    assert.match(cleanUrl, /page=2/);
+    assert.match(cleanUrl, /token=\[redacted\]/);
+
+    // createTabTelemetry scrubs URLs BEFORE storing them in memory
+    const telemetry = createTabTelemetry({ redactString: (s) => redactSecrets(s) });
+    telemetry.recordNetworkRequest({
+      requestId: 'req-1',
+      type: 'Fetch',
+      request: { method: 'GET', url: rawUrl },
+    });
+    const storedNet = telemetry.getNetwork();
+    assert.equal(storedNet.length, 1);
+    assert.doesNotMatch(storedNet[0].url, /tok1|key3|ULTRA_SECRET_TOKEN|dsr_12345/, 'telemetry redacts URL secrets before storage');
+
+    // parseAndScrubResponseBody redacts ALL sensitive keys, Bearer strings, dsr_ refs, and saved secrets BEFORE storage
+    const rawPayload = `)]}',\n${JSON.stringify({
+      data: {
+        orders: [
+          { id: 'o1', title: 'Alpha', authNote: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig' },
+          { id: 'o2', title: 'Beta', leakedSaved: `prefix-${savedFixture}-suffix` },
+          { id: 'o3', title: 'Gamma', refVal: 'dsr_abcdefabcdefabcdefabcdefabcdefab' },
+        ],
+      },
+      authorization: 'Bearer header-secret',
+      access_token: 'acc-123',
+      password: 'my-password',
+      api_key: 'sk_live_key',
+      cookie: 'session=cookie-secret',
+      'set-cookie': 'sid=set-cookie-secret',
+    })}`;
+    const scrubbed = parseAndScrubResponseBody(rawPayload, { redactString: (s) => redactSecrets(s) });
+    assert.equal(scrubbed.ok, true);
+    assert.equal(scrubbed.parsed.authorization, '[redacted]');
+    assert.equal(scrubbed.parsed.access_token, '[redacted]');
+    assert.equal(scrubbed.parsed.password, '[redacted]');
+    assert.equal(scrubbed.parsed.api_key, '[redacted]');
+    assert.equal(scrubbed.parsed.cookie, '[redacted]');
+    assert.equal(scrubbed.parsed['set-cookie'], '[redacted]');
+    assert.doesNotMatch(scrubbed.jsonText, /eyJhbGciOiJIUzI1NiJ9|ULTRA_SECRET_TOKEN|dsr_abcdef|header-secret|acc-123|my-password|sk_live_key|cookie-secret/);
+    assert.equal(scrubbed.shape.collectionPath, 'data.orders');
+    assert.equal(scrubbed.shape.rowCount, 3);
+    assert.equal(extractJsonPath(scrubbed.parsed, 'data.orders[1].title'), 'Beta');
+
+    // Secret redaction BEFORE truncation: secret straddling maxChars boundary must NOT leak partial prefix!
+    const boundaryFixture = ['BOUNDARY', 'LEAK', 'SECRET', 'VALUE', 'XYZ123'].join('_');
+    saveSecretRef(boundaryFixture, 'thread-net');
+    const bigEntry = {
+      requestId: 'req-trunc',
+      method: 'GET',
+      url: 'https://api.example.com/big',
+      status: 200,
+      statusText: 'OK',
+      type: 'Fetch',
+      hasJsonBody: true,
+      jsonBody: { pad: 'p'.repeat(180), field: boundaryFixture, tail: 'z'.repeat(200) },
+    };
+    const truncatedOut = formatCapturedNetworkOutput(
+      queryCapturedNetwork([bigEntry], { includeBody: true }),
+      { tabId: 't1', maxChars: 260, redactString: (s) => redactSecrets(s) }
+    );
+    assert.match(truncatedOut, /truncated at 260 chars/);
+    assert.doesNotMatch(truncatedOut, /BOUNDARY_LEAK/, 'secret redacted BEFORE truncation so no partial prefix leaks');
+
+    // Full queryTabNetwork / networkAction filtering, path extraction, array slicing & query search
+    const mockTab = {
+      id: 't1',
+      getNetwork: async ({ failedOnly, includeBody, requestId }) => {
+        const all = [
+          {
+            requestId: 'r1',
+            method: 'GET',
+            url: 'https://api.example.com/orders?token=secret-t',
+            status: 200,
+            statusText: 'OK',
+            type: 'Fetch',
+            mimeType: 'application/json',
+            ok: true,
+            failed: false,
+            hasJsonBody: true,
+            jsonShape: scrubbed.shape,
+            ...(includeBody || requestId === 'r1' ? { jsonBody: scrubbed.parsed } : {}),
+          },
+          {
+            requestId: 'r2',
+            method: 'POST',
+            url: 'https://api.example.com/submit',
+            status: 502,
+            statusText: 'Bad Gateway',
+            type: 'XHR',
+            mimeType: 'text/plain',
+            ok: false,
+            failed: true,
+            errorText: '',
+            hasJsonBody: false,
+          },
+        ];
+        return failedOnly ? all.filter((e) => e.failed) : all;
+      },
+    };
+    const listText = await networkAction(mockTab, { json_only: true, url_includes: '/orders' });
+    assert.match(listText, /\[r1\] GET 200 OK https:\/\/api\.example\.com\/orders\?token=\[redacted\]/);
+    assert.match(listText, /\[JSON: 3 rows/);
+    assert.doesNotMatch(listText, /\/submit/);
+
+    const { text: sliceText, result: sliceRes } = await queryTabNetwork(mockTab, {
+      request_id: 'r1',
+      path: 'data.orders',
+      offset: 1,
+      limit: 1,
+    });
+    assert.equal(sliceRes.mode, 'detail');
+    assert.equal(sliceRes.entries.length, 1);
+    assert.equal(sliceRes.entries[0].jsonBody.length, 1);
+    assert.equal(sliceRes.entries[0].jsonBody[0].title, 'Beta');
+    assert.match(sliceText, /showing 1 of 3 items from offset 1/);
+
+    const queryText = await networkAction(mockTab, { query: 'Gamma' });
+    assert.match(queryText, /\[r1\] GET 200 OK/);
+
+    const methodText = await networkAction(mockTab, { method: 'post', failed_only: true });
+    assert.match(methodText, /\[r2\] POST 502 Bad Gateway/);
+
+    // In-flight tracker: tracks XHR/Fetch, ignores SSE/analytics, settles waitForQuiet
+    const tracker = createInFlightNetworkTracker();
+    assert.equal(tracker.onRequestStart('sse-1', 'Fetch', 'https://app.test/api/events'), false, 'SSE ignored');
+    assert.equal(tracker.onRequestStart('ga-1', 'Fetch', 'https://www.google-analytics.com/collect'), false, 'analytics ignored');
+    assert.equal(tracker.onRequestStart('img-1', 'Image', 'https://app.test/logo.png'), false, 'Image ignored');
+    const beforeSeq = tracker.getState().seq;
+    assert.equal(tracker.onRequestStart('api-1', 'Fetch', 'https://app.test/api/items'), true);
+    assert.equal(tracker.getState().count, 1);
+    const waitPromise = tracker.waitForQuiet({ afterSeq: beforeSeq, maxWaitMs: 1_000 });
+    setTimeout(() => tracker.onRequestEnd('api-1'), 35);
+    const quietRes = await waitPromise;
+    assert.equal(quietRes.quiet, true);
+    assert.equal(quietRes.timedOut, false);
+    assert.equal(tracker.getState().count, 0);
+
+    // Extra coverage for expanded redactJsonSecrets keys, redactString on URLs in queryCapturedNetwork,
+    // non-double-slicing of offset/limit, and quietMs in waitForQuiet
+    const expandedRedacted = redactJsonSecrets({
+      token: 'tok-plain',
+      session_id: 'sid-123',
+      cookies: 'a=b',
+      credentials: 'creds-123',
+      passphrase: 'my-passphrase',
+      'x-api-key': 'x-key-1',
+      'x-auth-token': 'x-tok-1',
+      signing_secret: 'whsec_123',
+      webhook_secret: 'wh_456',
+      secret_key: 'sk_789',
+      nested: { Bearer: 'x', ok: 'Bearer secret123456' },
+      safe: 'visible',
+    });
+    for (const k of [
+      'token',
+      'session_id',
+      'cookies',
+      'credentials',
+      'passphrase',
+      'x-api-key',
+      'x-auth-token',
+      'signing_secret',
+      'webhook_secret',
+      'secret_key',
+    ]) {
+      assert.equal(expandedRedacted[k], '[redacted]', `expanded sensitive key "${k}" redacted`);
+    }
+    assert.equal(expandedRedacted.safe, 'visible');
+    assert.deepEqual(expandedRedacted.nested, {
+      Bearer: '[redacted]',
+      ok: 'Bearer [redacted]',
+    });
+    assert.equal(summarizeJsonShape([{ a: 1 }, { a: 2 }]).rowCount, 2);
+
+    // queryCapturedNetwork passes redactString into sanitizeCapturedUrl AND does not double-slice offset/limit
+    const listArrayEntries = [
+      { requestId: 'a1', method: 'GET', url: `https://api.example.com/1?custom=${savedFixture}`, status: 200, hasJsonBody: true, jsonBody: ['x0', 'x1', 'x2'] },
+      { requestId: 'a2', method: 'GET', url: 'https://api.example.com/2', status: 200, hasJsonBody: true, jsonBody: ['y0', 'y1', 'y2'] },
+      { requestId: 'a3', method: 'GET', url: 'https://api.example.com/3', status: 200, hasJsonBody: true, jsonBody: ['z0', 'z1', 'z2'] },
+    ];
+    const urlRedactedRes = queryCapturedNetwork(listArrayEntries, {
+      redactString: (s) => redactSecrets(s),
+    });
+    assert.doesNotMatch(urlRedactedRes.entries[0].url, /ULTRA_SECRET_TOKEN/, 'queryCapturedNetwork passes redactString to sanitizeCapturedUrl');
+
+    const includeBodyPaged = queryCapturedNetwork(listArrayEntries, {
+      includeBody: true,
+      offset: 1,
+      limit: 1,
+    });
+    assert.equal(includeBodyPaged.entries.length, 1, 'includeBody slices request list by offset/limit');
+    assert.equal(includeBodyPaged.entries[0].requestId, 'a2');
+    assert.deepEqual(
+      includeBodyPaged.entries[0].jsonBody,
+      ['y0', 'y1', 'y2'],
+      'includeBody with offset/limit does NOT double-slice top-level JSON array body'
+    );
+
+    const reqIdSliced = queryCapturedNetwork(listArrayEntries, {
+      requestId: 'a2',
+      offset: 1,
+      limit: 1,
+    });
+    assert.equal(reqIdSliced.entries.length, 1);
+    assert.deepEqual(reqIdSliced.entries[0].jsonBody, ['y1'], 'requestId with offset/limit slices JSON array body');
+
+    // waitForQuiet honors quietMs (waits quietMs after request end and resets if a chained request starts)
+    {
+      const qTracker = createInFlightNetworkTracker();
+      const seq0 = qTracker.getState().seq;
+      qTracker.onRequestStart('q1', 'Fetch', 'https://app.test/api/1');
+      const t0 = Date.now();
+      const p = qTracker.waitForQuiet({ afterSeq: seq0, maxWaitMs: 1_000, quietMs: 50 });
+      setTimeout(() => qTracker.onRequestEnd('q1'), 15);
+      const r = await p;
+      const elapsed = Date.now() - t0;
+      assert.equal(r.quiet, true);
+      assert.ok(elapsed >= 55, `waitForQuiet honored quietMs (${elapsed}ms >= 55ms)`);
+    }
+  }
+
+  // =========================================================================
+  // 3. Shadow Engine (isolated world, open shadow DOM, masking, cache, click,
+  //    fillBatch, renderOverlays, True Network + Frame Settle)
+  // =========================================================================
+  {
+    const dom = createSyntheticDom();
+
+    // Build a realistic DOM with open shadow DOM, slot, password input, text input, select, checkbox, ARIA switch, and covered button
+    const heading = dom.makeNode('h1');
+    heading.appendChild(dom.makeText('Dashboard'));
+    dom.body.appendChild(heading);
+
+    const emailInput = dom.makeNode('input', { id: 'email', type: 'text', placeholder: 'Email', value: 'old@x.dev', rect: { left: 10, top: 60, right: 210, bottom: 90, width: 200, height: 30 } });
+    dom.body.appendChild(emailInput);
+
+    const pwInput = dom.makeNode('input', { id: 'pw', type: 'password', placeholder: 'Password', value: 'super-secret-pw', rect: { left: 10, top: 100, right: 210, bottom: 130, width: 200, height: 30 } });
+    dom.body.appendChild(pwInput);
+
+    const optFree = { value: 'free', label: 'Free', textContent: 'Free', selected: true };
+    const optPro = { value: 'pro', label: 'Pro', textContent: 'Pro', selected: false };
+    const planSelect = dom.makeNode('select', { id: 'plan', attrs: { 'aria-label': 'Plan' }, options: [optFree, optPro] });
+    dom.body.appendChild(planSelect);
+
+    const termsCheck = dom.makeNode('input', { id: 'terms', type: 'checkbox', attrs: { 'aria-label': 'Accept terms' }, checked: false });
+    dom.body.appendChild(termsCheck);
+
+    const ariaSwitch = dom.makeNode('button', { id: 'dark', attrs: { role: 'switch', 'aria-label': 'Dark mode', 'aria-checked': 'false' } });
+    dom.body.appendChild(ariaSwitch);
+
+    const ceNote = dom.makeNode('div', { id: 'ce', attrs: { role: 'textbox', 'aria-label': 'Secret Note' }, isContentEditable: true, textContent: 'raw-secret-note', rect: { left: 10, top: 150, right: 210, bottom: 180, width: 200, height: 30 } });
+    dom.body.appendChild(ceNote);
+
+    const coveredBtn = dom.makeNode('button', { id: 'covered-btn', rect: { left: 20, top: 200, right: 120, bottom: 230, width: 100, height: 30 } });
+    coveredBtn.appendChild(dom.makeText('Covered'));
+    dom.body.appendChild(coveredBtn);
+
+    const overlayBlocker = dom.makeNode('div', { id: 'modal-backdrop', className: 'backdrop fixed' });
+    overlayBlocker.appendChild(dom.makeText('Modal Cover'));
+
+    // Custom element with open shadowRoot + slot
+    const customHost = dom.makeNode('x-card', { id: 'card' });
+    const shadowRoot = {
+      nodeType: 11,
+      host: customHost,
+      childNodes: [],
+      activeElement: null,
+      elementFromPoint: () => null,
+      appendChild(c) {
+        c.parentNode = this;
+        c.isConnected = true;
+        this.childNodes.push(c);
+        return c;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of this.childNodes) {
+          if (c.nodeType === 1 && sel.includes('password') && c.tagName === 'INPUT' && c.type === 'password') out.push(c);
+        }
+        return out;
+      },
+    };
+    const shadowBtn = dom.makeNode('button', { id: 'shadow-save', rect: { left: 300, top: 100, right: 420, bottom: 130, width: 120, height: 30 } });
+    shadowBtn.appendChild(dom.makeText('Shadow Save'));
+    shadowRoot.appendChild(shadowBtn);
+    const slottedSpan = dom.makeNode('span');
+    slottedSpan.appendChild(dom.makeText('Slotted Label'));
+    const slotEl = dom.makeNode('slot', { assignedNodes: [slottedSpan] });
+    shadowRoot.appendChild(slotEl);
+    customHost.shadowRoot = shadowRoot;
+    dom.body.appendChild(customHost);
+
+    // Separate main-world global vs isolated-world VM context sharing the same document!
+    const mainWorldWindow = dom.makeWindow();
+    const isolatedWin = dom.makeWindow();
+    const isolatedCtx = vm.createContext({
+      window: isolatedWin,
+      document: dom.doc,
+      location: { href: 'https://app.example.com/dashboard' },
+      MutationObserver: dom.FakeMutationObserver,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      Event: class FakeEvent {
+        constructor(type) {
+          this.type = type;
+        }
+      },
+      InputEvent: class FakeInputEvent {
+        constructor(type) {
+          this.type = type;
+        }
+      },
+      HTMLInputElement: { prototype: {} },
+      HTMLTextAreaElement: { prototype: {} },
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      requestAnimationFrame: (cb) => setTimeout(cb, 1),
+      cancelAnimationFrame: (id) => clearTimeout(id),
+    });
+
+    const cdpCalls = [];
+    const shadowTab = {
+      id: 't1',
+      backend: 'builtin',
+      navEpoch: 1,
+      mainFrameId: null,
+      shadowWorld: null,
+      shadowLastTree: null,
+      refs: createRefState(),
+      secretTaintedNodes: new Map(),
+      inFlightNetwork: createInFlightNetworkTracker(),
+      getUrl: () => 'https://app.example.com/dashboard',
+      getTitle: () => dom.doc.title,
+      isLoading: () => false,
+      getInFlightNetworkState() {
+        return this.inFlightNetwork.getState();
+      },
+      waitForNetworkQuiet(opts) {
+        return this.inFlightNetwork.waitForQuiet(opts);
+      },
+      cdp: {
+        attach: async () => {},
+        send: async (method, params = {}) => {
+          cdpCalls.push({ method, params });
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: 'main-frame-1' }, childFrames: [] } };
+          }
+          if (method === 'Page.createIsolatedWorld') {
+            return { executionContextId: 77 };
+          }
+          if (method === 'Runtime.evaluate' && params.contextId === 77) {
+            const val = await vm.runInContext(params.expression, isolatedCtx);
+            return { result: { value: val === undefined ? undefined : JSON.parse(JSON.stringify(val)) } };
+          }
+          if (method === 'Input.dispatchMouseEvent') {
+            return {};
+          }
+          return {};
+        },
+      },
+    };
+
+    // 3a. Isolated world injection invariants
+    const world = await ensureShadowEngine(shadowTab);
+    assert.equal(world?.contextId, 77);
+    assert.equal(isShadowEngineAttached(shadowTab), true);
+    const createWorldCall = cdpCalls.find((c) => c.method === 'Page.createIsolatedWorld');
+    assert.equal(createWorldCall?.params?.worldName, SHADOW_WORLD_NAME);
+    assert.equal(createWorldCall?.params?.grantUniveralAccess, false, 'grantUniveralAccess MUST be false');
+    assert.equal('__durangoShadow' in mainWorldWindow, false, 'zero globals leaked to main-world window');
+    assert.ok(isolatedCtx.__durangoShadow, 'runtime installed exclusively in isolated world');
+
+    // 3b. Snapshot with open Shadow DOM piercing + password masking + stable refs + cache hits
+    const snap1 = await snapshotTab(shadowTab);
+    assert.match(snap1.text, /- heading "Dashboard" \[ref=e\d+\] \[level=1\]/);
+    assert.match(snap1.text, /- textbox "Password" \[ref=e\d+\] \[value="••••••"\]/, 'password masked in shadow snapshot');
+    assert.doesNotMatch(snap1.text, /super-secret-pw/);
+    assert.match(snap1.text, /- button "Shadow Save" \[ref=e\d+\]/, 'open shadow DOM button pierced');
+    assert.match(snap1.text, /- text "Slotted Label"/, 'slot assignedNodes pierced');
+
+    // Second snapshot with no DOM change -> cache hit (`unchanged: true`)
+    const cachedRaw = await shadowSnapshot(shadowTab, { knownVersion: shadowTab.shadowLastTree.version });
+    assert.equal(cachedRaw?.unchanged, true, 'clean DOM hits version cache');
+
+    // Preserve refs across mutations
+    const shadowBtnRef = snap1.text.match(/button "Shadow Save" \[ref=(e\d+)\]/)?.[1];
+    assert.ok(shadowBtnRef);
+    const resolvedBefore = resolveRef(shadowTab.refs, shadowBtnRef);
+    assert.equal(resolvedBefore.ok, true);
+    assert.equal(typeof resolvedBefore.shadowId, 'number');
+
+    const extraP = dom.makeNode('p');
+    extraP.appendChild(dom.makeText('Added dynamically'));
+    dom.body.appendChild(extraP);
+    dom.triggerMutation(dom.body, [extraP]);
+    const snap2 = await snapshotTab(shadowTab, { preserveRefs: true });
+    assert.match(snap2.text, new RegExp(`button "Shadow Save" \\[ref=${shadowBtnRef}\\]`), 'shadow ref stays stable across DOM mutations');
+    assert.match(snap2.text, /Added dynamically/);
+
+    // Tainted contentEditable + tainted text input masked in snapshot
+    const ceRef = snap2.text.match(/textbox "Secret Note" \[ref=(e\d+)\]/)?.[1];
+    const ceSid = resolveRef(shadowTab.refs, ceRef).shadowId;
+    shadowTab.secretTaintedNodes.set(`shadow:${ceSid}`, {
+      shadowId: ceSid,
+      shadowWorldEpoch: shadowTab.shadowWorld.epoch,
+      shadowContextId: shadowTab.shadowWorld.contextId,
+      sessionId: null,
+      isPassword: false,
+    });
+    const snapTainted = await snapshotTab(shadowTab, { preserveRefs: true });
+    assert.doesNotMatch(snapTainted.text, /raw-secret-note/, 'tainted contentEditable text never leaked in snapshot');
+    assert.match(snapTainted.text, /textbox "Secret Note" \[ref=e\d+\] \[value="••••••"\]/);
+
+    // Programmatic .value / .checked / selectedIndex changes invalidate clean cache WITHOUT MutationObserver!
+    const cleanCheckBeforeProg = await shadowSnapshot(shadowTab, { knownVersion: shadowTab.shadowLastTree.version });
+    assert.equal(cleanCheckBeforeProg?.unchanged, true);
+    emailInput.value = 'programmatic@x.dev';
+    const afterProgVal = await snapshotTab(shadowTab, { preserveRefs: true });
+    assert.match(afterProgVal.text, /value="programmatic@x\.dev"/, 'programmatic input.value invalidates shadow cache');
+
+    // MutationObserver attributeFilter includes class/style & open Shadow DOM roots are observed!
+    const classStyleFilter = dom.observers[0]?.observed?.[0]?.opts?.attributeFilter || [];
+    assert.ok(classStyleFilter.includes('class'), 'attributeFilter observes class');
+    assert.ok(classStyleFilter.includes('style'), 'attributeFilter observes style');
+    assert.ok(
+      dom.observers.some((obs) => obs.observed.some((entry) => entry.root === shadowRoot)),
+      'open shadowRoot discovered during walkChildren is observed by MutationObserver'
+    );
+    const cleanBeforeClass = await shadowSnapshot(shadowTab, { knownVersion: shadowTab.shadowLastTree.version });
+    assert.equal(cleanBeforeClass?.unchanged, true);
+    dom.triggerAttrMutation(shadowBtn, 'class');
+    const afterShadowClassMut = await shadowSnapshot(shadowTab, { knownVersion: shadowTab.shadowLastTree.version });
+    assert.equal(afterShadowClassMut?.unchanged, false, 'class mutation inside open Shadow DOM marks snapshot dirty');
+
+    // evaluateAction marks shadow engine dirty so subsequent snapshotTab never returns stale cache
+    await snapshotTab(shadowTab, { preserveRefs: true });
+    const cleanBeforeEval = await shadowSnapshot(shadowTab, { knownVersion: shadowTab.shadowLastTree.version });
+    assert.equal(cleanBeforeEval?.unchanged, true);
+    await evaluateAction(shadowTab, { expression: '1 + 1' });
+    assert.equal(shadowTab.shadowDirty, true, 'evaluateAction sets tab.shadowDirty');
+    const afterEvalSnap = await snapshotTab(shadowTab, { preserveRefs: true });
+    assert.equal(shadowTab.shadowDirty, false);
+    assert.ok(afterEvalSnap.text.includes('Dashboard'));
+
+    // <form> DOM clobbering does not crash shadowSnapshot (uses cached Element/Node prototypes & typeof guards)
+    const clobberedForm = dom.makeNode('form', { id: 'clobber-form' });
+    const innerInput = dom.makeNode('input', { id: 'inner', type: 'text', placeholder: 'Inner Field', value: 'ok' });
+    clobberedForm.appendChild(innerInput);
+    const clobberToken = { nodeType: 1, tagName: 'INPUT' };
+    clobberedForm.getAttribute = clobberToken;
+    clobberedForm.hasAttribute = clobberToken;
+    clobberedForm.title = clobberToken;
+    clobberedForm.id = clobberToken;
+    dom.body.appendChild(clobberedForm);
+    dom.triggerMutation(dom.body, [clobberedForm]);
+    const clobberSnap = await snapshotTab(shadowTab, { preserveRefs: true });
+    assert.match(clobberSnap.text, /textbox "Inner Field"/, '<form> DOM clobbering safely traversed without throwing');
+    clobberedForm.remove();
+    dom.triggerMutation(dom.body, []);
+
+    // pageshow resets pageHidden after pagehide (bfcache restoration)
+    isolatedWin.dispatchWindowEvent('pagehide');
+    const hiddenSettle = await shadowSettle(shadowTab, { initialWaitMs: 5, quietMs: 5, maxWaitMs: 100 });
+    assert.equal(hiddenSettle?.status, 'navigating', 'pagehide puts shadowSettle in navigating state');
+    isolatedWin.dispatchWindowEvent('pageshow');
+    const restoredSettle = await shadowSettle(shadowTab, { initialWaitMs: 5, quietMs: 5, maxWaitMs: 100 });
+    assert.equal(restoredSettle?.status, 'none', 'pageshow resets pageHidden so shadowSettle resumes normally');
+
+    // isBusy ignores hidden aria-busy="true" and determinate progressbar (with aria-valuenow)
+    const hiddenBusy = dom.makeNode('div', {
+      attrs: { 'aria-busy': 'true', hidden: '' },
+      style: { display: 'none', visibility: 'hidden', opacity: '0' },
+      rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+    });
+    const determinateBar = dom.makeNode('div', {
+      attrs: { role: 'progressbar', 'aria-valuenow': '40' },
+      rect: { left: 10, top: 10, right: 110, bottom: 20, width: 100, height: 10 },
+    });
+    dom.body.appendChild(hiddenBusy);
+    dom.body.appendChild(determinateBar);
+    const tBusyCheck = Date.now();
+    const nonBusySettle = await shadowSettle(shadowTab, { initialWaitMs: 10, quietMs: 10, maxWaitMs: 300 });
+    assert.equal(nonBusySettle?.status, 'none', 'hidden aria-busy and determinate progressbar do not stall shadowSettle');
+    assert.ok(Date.now() - tBusyCheck < 200, 'non-busy settle did not wait until maxWaitMs');
+    hiddenBusy.remove();
+    determinateBar.remove();
+
+    // 3c. 1-shot prepareClick targeting + occlusion detection (and shadow DOM piercing)
+    const coveredRef = snap2.text.match(/button "Covered" \[ref=(e\d+)\]/)?.[1];
+    const coveredSid = resolveRef(shadowTab.refs, coveredRef).shadowId;
+    dom.setHitOverride(() => overlayBlocker);
+    const occRes = await shadowPrepareClick(shadowTab, coveredSid, { checkOcclusion: true });
+    assert.equal(occRes.ok, false);
+    assert.equal(occRes.covered, true);
+    assert.match(occRes.covering, /div#modal-backdrop/);
+
+    // Shadow root elementFromPoint piercing succeeds when hit resolves to shadowBtn
+    shadowRoot.elementFromPoint = () => shadowBtn;
+    dom.setHitOverride(() => customHost);
+    const shadowClickPt = await shadowPrepareClick(shadowTab, resolvedBefore.shadowId, { checkOcclusion: true });
+    assert.equal(shadowClickPt.ok, true);
+    assert.equal(shadowClickPt.x, 360);
+    assert.equal(shadowClickPt.y, 115);
+
+    // 3d. 1-shot fillBatch (text + select + checkbox + ARIA switch + secret taint + contentEditable fallback)
+    const emailSid = resolveRef(shadowTab.refs, snap2.text.match(/textbox "Email" \[ref=(e\d+)\]/)?.[1]).shadowId;
+    const planSid = resolveRef(shadowTab.refs, snap2.text.match(/combobox "Plan" \[ref=(e\d+)\]/)?.[1]).shadowId;
+    const termsSid = resolveRef(shadowTab.refs, snap2.text.match(/checkbox "Accept terms" \[ref=(e\d+)\]/)?.[1]).shadowId;
+    const switchSid = resolveRef(shadowTab.refs, snap2.text.match(/switch "Dark mode" \[ref=(e\d+)\]/)?.[1]).shadowId;
+
+    const batchRes = await shadowFillBatch(shadowTab, [
+      { ref: 'e2', sid: emailSid, kind: 'text', value: 'new@x.dev', clear: true, isSecret: false },
+      { ref: 'e4', sid: planSid, kind: 'select', values: ['Pro'] },
+      { ref: 'e5', sid: termsSid, kind: 'toggle', checked: true },
+      { ref: 'e6', sid: switchSid, kind: 'toggle', checked: true },
+    ]);
+    assert.equal(batchRes.results.length, 4);
+    assert.equal(batchRes.results.every((r) => r.ok), true);
+    assert.equal(emailInput.value, 'new@x.dev');
+    assert.equal(optPro.selected, true);
+    assert.equal(termsCheck.checked, true);
+    assert.equal(ariaSwitch.getAttribute('aria-checked'), 'true');
+
+    // contentEditable signals fallback cleanly
+    const ceFallback = await shadowFillBatch(shadowTab, [
+      { ref: ceRef, sid: ceSid, kind: 'text', value: 'x', clear: true },
+    ]);
+    assert.equal(ceFallback.results[0].fallback, true);
+    assert.equal(ceFallback.results[0].reason, 'contenteditable');
+
+    // 3e. 1-shot renderOverlays ([eN] badges + secret mask over password & tainted fields + viewport metrics) + removeOverlay
+    const overlayRes = await shadowRenderOverlays(shadowTab, {
+      overlayId: '__durango_overlay_test__',
+      annotateEntries: [{ ref: shadowBtnRef, sid: resolvedBefore.shadowId }],
+      secretTaintedSids: [ceSid],
+    });
+    assert.equal(overlayRes.ok, true);
+    assert.equal(overlayRes.overlayId, '__durango_overlay_test__');
+    assert.equal(overlayRes.annotatedCount, 1);
+    assert.equal(overlayRes.maskedCount, 2, 'masked both secret-tainted contentEditable and non-empty password input');
+    assert.deepEqual(overlayRes.viewport, { width: 1280, height: 800, dpr: 2, scrollX: 0, scrollY: 0 });
+    assert.ok(dom.doc.getElementById('__durango_overlay_test__'), 'overlay attached to document');
+    assert.equal(await shadowRemoveOverlay(shadowTab, '__durango_overlay_test__'), true);
+    assert.equal(dom.doc.getElementById('__durango_overlay_test__'), null, 'overlay cleanly removed');
+
+    // renderOverlays fails CLOSED on unknown/stale sid instead of silently deleting/ignoring it!
+    const unknownSidOverlay = await shadowRenderOverlays(shadowTab, {
+      overlayId: '__durango_unknown_sid_test__',
+      secretTaintedSids: [999999],
+    });
+    assert.equal(unknownSidOverlay.ok, false);
+    assert.equal(unknownSidOverlay.unmaskedRisk, true, 'renderOverlays fails closed on unknown shadow sid');
+    // Remove the synthetic unknown sid from taintedSids inside isolatedCtx by re-running with a fresh world below.
+
+    // captureScreenshot:
+    // (a) disables preferVisibleTab whenever any secret mask or annotation overlay is active,
+    // (b) enables preferVisibleTab for active Chrome tabs with NO overlays,
+    // (c) fails CLOSED when a non-password secretTaintedNodes entry has a stale shadowWorldEpoch and no backendNodeId!
+    {
+      const sampleJpeg = Buffer.from([
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+      ]).toString('base64');
+      const captureFastCalls = [];
+      // Temporarily empty pwInput & ceNote so no overlay is created on the plain active screenshot
+      const origPw = pwInput.value;
+      const origCe = ceNote.textContent;
+      pwInput.value = '';
+      ceNote.textContent = '';
+      const origTainted = shadowTab.secretTaintedNodes;
+      const origRefs = shadowTab.refs;
+      const origWorld = shadowTab.shadowWorld;
+      const origLastTree = shadowTab.shadowLastTree;
+      shadowTab.secretTaintedNodes = new Map();
+      shadowTab.refs = createRefState();
+      // Reset taintedSids in isolated world via a fresh world attach
+      const origSendForShot = shadowTab.cdp.send;
+      let nextCtxId = 78;
+      const isolatedCtx2 = vm.createContext({
+        window: dom.makeWindow(),
+        document: dom.doc,
+        location: { href: 'https://app.example.com/dashboard' },
+        MutationObserver: dom.FakeMutationObserver,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        Event: class FakeEvent { constructor(type) { this.type = type; } },
+        InputEvent: class FakeInputEvent { constructor(type) { this.type = type; } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        setTimeout, clearTimeout, setInterval, clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      shadowTab.active = true;
+      shadowTab.captureFast = async (opts) => {
+        captureFastCalls.push(opts);
+        return { data: sampleJpeg, mimeType: 'image/jpeg' };
+      };
+      shadowTab.cdp.send = async (method, params = {}) => {
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: nextCtxId };
+        if (method === 'Runtime.evaluate' && params.contextId === nextCtxId) {
+          const val = await vm.runInContext(params.expression, isolatedCtx2);
+          return { result: { value: val === undefined ? undefined : JSON.parse(JSON.stringify(val)) } };
+        }
+        return origSendForShot(method, params);
+      };
+      invalidateShadowEngine(shadowTab);
+      const world2 = await ensureShadowEngine(shadowTab);
+      assert.ok(world2.epoch > world.epoch, 'shadowWorld.epoch increments monotonically on re-attach');
+      const snapW2 = await snapshotTab(shadowTab);
+      const w2EmailRef = snapW2.text.match(/textbox "Email" \[ref=(e\d+)\]/)?.[1];
+
+      // Plain active screenshot with no overlays -> preferVisibleTab: true
+      await captureScreenshot(shadowTab, { annotate: false });
+      assert.equal(captureFastCalls.at(-1)?.preferVisibleTab, true, 'plain active screenshot uses preferVisibleTab: true');
+
+      // Annotated screenshot -> preferVisibleTab: false (forces BeginMainFrame paint)
+      await captureScreenshot(shadowTab, { annotate: true });
+      assert.equal(captureFastCalls.at(-1)?.preferVisibleTab, false, 'annotated screenshot disables preferVisibleTab');
+
+      // Type secret into non-password field via typeAction -> stores shadowWorldEpoch & eagerly resolves backendNodeId (when available)
+      const secretArgs = { ref: w2EmailRef, text: 'top-secret-api-key', clear: true };
+      secretArgs[Symbol.for('durango.secretTyped')] = true;
+      await typeAction(shadowTab, secretArgs);
+      const taintedEntry = [...shadowTab.secretTaintedNodes.values()][0];
+      assert.equal(taintedEntry?.shadowWorldEpoch, world2.epoch, 'typeAction records shadowWorldEpoch on tainted node');
+      assert.equal(taintedEntry?.shadowContextId, world2.contextId, 'typeAction records shadowContextId on tainted node');
+
+      // Active screenshot with secret mask overlay -> preferVisibleTab: false!
+      await captureScreenshot(shadowTab, { annotate: false });
+      assert.equal(captureFastCalls.at(-1)?.preferVisibleTab, false, 'secret-masked screenshot MUST disable preferVisibleTab');
+
+      // Now invalidate & re-attach Shadow Engine (new world epoch) while non-password tainted node has NO backendNodeId -> MUST fail CLOSED!
+      delete taintedEntry.backendNodeId;
+      nextCtxId = 79;
+      const isolatedCtx3 = vm.createContext({
+        window: dom.makeWindow(),
+        document: dom.doc,
+        location: { href: 'https://app.example.com/dashboard' },
+        MutationObserver: dom.FakeMutationObserver,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        Event: class FakeEvent { constructor(type) { this.type = type; } },
+        InputEvent: class FakeInputEvent { constructor(type) { this.type = type; } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        setTimeout, clearTimeout, setInterval, clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      shadowTab.cdp.send = async (method, params = {}) => {
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: nextCtxId };
+        if (method === 'Runtime.evaluate' && params.contextId === nextCtxId) {
+          const val = await vm.runInContext(params.expression, isolatedCtx3);
+          return { result: { value: val === undefined ? undefined : JSON.parse(JSON.stringify(val)) } };
+        }
+        return origSendForShot(method, params);
+      };
+      invalidateShadowEngine(shadowTab);
+      const world3 = await ensureShadowEngine(shadowTab);
+      assert.ok(world3.epoch > world2.epoch);
+      await assert.rejects(
+        () => captureScreenshot(shadowTab, { annotate: false }),
+        /Screenshot refused: a secret/i,
+        'stale shadowId secret-taint entry with no backendNodeId fails CLOSED after Shadow Engine re-attach'
+      );
+
+      // Restore tab state for subsequent 3f assertions
+      pwInput.value = origPw;
+      ceNote.textContent = origCe;
+      shadowTab.secretTaintedNodes = origTainted;
+      shadowTab.refs = origRefs;
+      shadowTab.shadowWorld = origWorld;
+      shadowTab.shadowLastTree = origLastTree;
+      delete shadowTab.captureFast;
+      shadowTab.cdp.send = origSendForShot;
+    }
+
+    // 3f. True Network + Frame Settle: instant mutation vs async in-flight fetch wait
+    const seqBefore = isolatedCtx.__durangoShadow.getMutationSeq();
+    dom.triggerMutation();
+    const tFastStart = performance.now();
+    const fastSettle = await shadowSettle(shadowTab, {
+      beforeMutationSeq: seqBefore,
+      initialWaitMs: 20,
+      quietMs: 10,
+      maxWaitMs: 300,
+    });
+    const fastMs = performance.now() - tFastStart;
+    assert.equal(fastSettle.status, 'mutated');
+    assert.ok(fastMs < 200, `instant mutation settled quickly (${Math.round(fastMs)}ms)`);
+
+    // clickAction waits for in-flight XHR/Fetch started during click before returning!
+    let fetchFinished = false;
+    const origCdpSend = shadowTab.cdp.send;
+    shadowTab.cdp.send = async (method, params = {}) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+        shadowTab.inFlightNetwork.onRequestStart('async-click-req', 'Fetch', 'https://app.example.com/api/save');
+        setTimeout(() => {
+          fetchFinished = true;
+          shadowTab.inFlightNetwork.onRequestEnd('async-click-req');
+        }, 90);
+      }
+      return origCdpSend(method, params);
+    };
+    const clickRes = await clickAction(shadowTab, { ref: shadowBtnRef });
+    shadowTab.cdp.send = origCdpSend;
+    assert.match(clickRes, /Clicked/);
+    assert.equal(fetchFinished, true, 'clickAction waited for triggered async Fetch to finish before returning');
+
+    // invalidateShadowEngine clears both shadowWorld and shadowLastTree
+    invalidateShadowEngine(shadowTab);
+    assert.equal(shadowTab.shadowWorld, null);
+    assert.equal(shadowTab.shadowLastTree, null);
+    assert.equal(isShadowEngineAttached(shadowTab), false);
+
+    // Verify buildSnapshotFromShadowTree + diffSnapshot interoperability
+    const refsObj = createRefState();
+    const rows = Array.from({ length: 18 }, (_, i) => ({ r: 'listitem', id: i + 1, n: `Row ${i + 1}` }));
+    const sA = buildSnapshotFromShadowTree({
+      tabId: 't1',
+      url: 'https://app.test/list',
+      title: 'List',
+      tree: rows,
+      allocateRef: beginRefGeneration(refsObj),
+    });
+    const sB = buildSnapshotFromShadowTree({
+      tabId: 't1',
+      url: 'https://app.test/list',
+      title: 'List',
+      tree: [...rows, { r: 'listitem', id: 19, n: 'Row 19' }],
+      allocateRef: beginRefGeneration(refsObj, { preserveExisting: true }),
+    });
+    const diff = diffSnapshot(sA, sB);
+    assert.ok(diff?.isDiff, 'shadow tree snapshots produce compact diff');
+    assert.match(diff.text, /\+ - listitem "Row 19"/);
+  }
+
+  console.log('Browser Use Wave A unit tests passed.');
+} finally {
+  await fs.rm(testRoot, { recursive: true, force: true });
+}

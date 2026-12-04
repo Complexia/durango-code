@@ -23,9 +23,9 @@ import {
   hoverAction,
   isTabLoading,
   navigationTimeout,
-  networkAction,
   pageLine,
   pressAction,
+  queryTabNetwork,
   resizeAction,
   scrollAction,
   selectAction,
@@ -332,7 +332,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network(opts?), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -391,13 +391,22 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_network',
-    description: `Read recent network requests, responses and failures recorded in a tab (up to the last 100 entries). ${UNTRUSTED_NOTE}`,
+    description: `Read recent network requests, responses, failures, and passively captured JSON/GraphQL API payloads recorded in a tab (up to 100 requests; sensitive auth fields are auto-redacted). For data-heavy dashboards or virtualized SPA tables, prefer Network-First Read—call \`browser_network({ json_only: true })\` or filter by \`url_includes\`, then inspect structured data with \`request_id\`, \`path\`, \`offset\`/\`limit\`, or \`include_body: true\`—instead of scraping DOM rows. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         failed_only: { type: 'boolean', description: 'Only return failed requests (HTTP >= 400 or network errors).' },
+        url_includes: { type: 'string', description: 'Only return requests whose URL contains this substring (case-insensitive).' },
+        method: { type: 'string', description: 'Optional HTTP method filter, e.g. "GET" or "POST".' },
+        json_only: { type: 'boolean', description: 'Only return captured JSON/GraphQL API responses (with shape summaries).' },
+        request_id: { type: 'string', description: 'Inspect a specific captured request\'s scrubbed JSON payload by its `[requestId]`.' },
+        path: { type: 'string', description: 'Optional dot/bracket JSON path to extract from captured JSON bodies (e.g. "data.items" or "rows[0].email").' },
+        query: { type: 'string', description: 'Optional case-insensitive substring search across URLs, metadata, and captured JSON bodies.' },
+        limit: { type: 'integer', minimum: 1, description: 'Maximum number of requests (in list mode) or JSON array items (when inspecting an array/path) to return.' },
+        offset: { type: 'integer', minimum: 0, description: 'Zero-based starting index for paginating requests or JSON array items.' },
+        include_body: { type: 'boolean', description: 'Include scrubbed JSON response bodies for all matching requests (auto-enabled when `request_id` or `path` is set).' },
         clear: { type: 'boolean', description: 'Clear the tab\'s network buffer after reading.' },
       },
       additionalProperties: false,
@@ -496,6 +505,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
     '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or filtered lookup (`interactive_only: true` / `query`). Use browser_fill for multi-field forms (including custom ARIA dropdowns via browser_select/browser_fill), and use browser_repl to run predictable multi-step wizards or extractions in one turn.',
+    '- Network-First Read for SPAs & dashboards: JSON/GraphQL API responses are captured passively—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
   ].join('\n');
@@ -1228,9 +1238,17 @@ const runBrowserToolUnscrubbed = async (
         }
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(wantsClear));
         rememberLastTab(caller, tab);
-        const action = name === 'browser_console' ? consoleAction : networkAction;
-        const text = await backend.runOnTab(tab, caller, () => action(tab, args), { mutating: wantsClear, allowDialog: true });
-        return { ok: true, text };
+        if (name === 'browser_console') {
+          const text = await backend.runOnTab(tab, caller, () => consoleAction(tab, args), { mutating: wantsClear, allowDialog: true });
+          return { ok: true, text };
+        }
+        const { text, result } = await backend.runOnTab(
+          tab,
+          caller,
+          () => queryTabNetwork(tab, args, { redact: (value) => redactSecrets(value) }),
+          { mutating: wantsClear, allowDialog: true }
+        );
+        return { ok: true, text, data: result };
       }
 
       case 'browser_wait_for': {

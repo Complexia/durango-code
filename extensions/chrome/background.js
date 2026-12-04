@@ -6,11 +6,55 @@
 const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 const KEEPALIVE_ALARM = 'durango-bridge-keepalive';
 const STORAGE_KEY = 'durango_bridge_tab_state_v1';
+const AGENT_WINDOW_STORAGE_KEY = 'durango_bridge_agent_window_id_v1';
 const PROFILE_ID_KEY = 'durango_bridge_profile_id_v1';
 const TAB_GROUP_TITLE = 'Durango';
 const TAB_GROUP_COLOR = 'blue';
 
 const TELEMETRY_MAX = 100;
+const NETWORK_CAPTURE_MAX_ENTRIES = 50;
+const NETWORK_CAPTURE_MAX_BODY_BYTES = 256 * 1024;
+const NETWORK_CAPTURE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_REDACT_DEPTH = 32;
+const OPAQUE_PARAM_MIN_LEN = 60;
+
+const SENSITIVE_QUERY_PARAM_NAMES = new Set([
+  'code',
+  'token',
+  'access_token',
+  'id_token',
+  'refresh_token',
+  'state',
+  'sig',
+  'signature',
+  'key',
+  'api_key',
+  'apikey',
+  'secret',
+  'auth',
+  'jwt',
+  'session',
+  'session_id',
+  'nonce',
+  'password',
+  'passwd',
+  'pwd',
+  'credential',
+]);
+
+const SENSITIVE_JSON_KEY_RE =
+  /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|api[_-]?key|x[-_]?api[-_]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
+const DSR_REF_RE = /dsr_[a-zA-Z0-9_-]+/g;
+const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const ANALYTICS_OR_BEACON_RE =
+  /(?:google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|segment\.(?:io|com)|mixpanel\.com|amplitude\.com|hotjar\.com|clarity\.ms|facebook\.com\/tr\b|plausible\.io\/api\/event|posthog\.com\/(?:e|capture|batch)\b|sentry\.io\/api\/[^/]+\/envelope|\/(?:beacon|telemetry|metrics|ping|collect|analytics)(?:\/|\?|$))/i;
+const STREAMING_URL_RE =
+  /(?:^(?:wss?|data|blob|chrome-extension):|\/(?:events?|sse|stream|subscribe|socket\.io|sockjs|signalr|graphql-ws|live|updates|long-?poll)(?:\/|\?|$))/i;
+const NON_JSON_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|css|m?js|cjs|map|mp4|webm|mp3|wav|ogg|pdf|zip)(?:\?|$)/i;
+const NON_JSON_MIME_RE =
+  /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm)/i;
+const GRAPHQL_URL_RE = /\/graphql(?:\b|\/|\?|$)/i;
 
 const FORWARDED_CDP_EVENTS = new Set([
   'Page.frameRequestedNavigation',
@@ -52,10 +96,290 @@ function isMutatingCdpMethod(method) {
 // tabId (number) -> { agentOwned, sharedByUser, controller, ownerKey?, threadId?, agentId?, projectPath?, openerTabId? }
 const trackedTabs = new Map();
 const attachedTabs = new Set();
-// Per-tab console & network telemetry ring buffers (kept in-worker to avoid
-// flooding Native Messaging on chatty pages).
-// tabId (number) -> { console: [], network: [], networkById: Map<string, object> }
+// Dedicated unfocused Chrome window ID for agent-opened tabs (persisted in session storage).
+let agentWindowId = null;
+// Serializes initial dedicated agent window creation across concurrent open_tab calls.
+let agentWindowInitPromise = null;
+// Per-tab console & network telemetry ring buffers (RAM-only — NEVER persisted
+// to chrome.storage — to avoid flooding Native Messaging or disk on chatty pages).
+// tabId (number) -> { console: [], network: [], networkById: Map, inFlight: Set, pendingJson: Map, capturedBodies: Map, capturedBytes: number }
 const tabTelemetry = new Map();
+
+function utf8ByteLength(str) {
+  const s = String(str ?? '');
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(s).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function decodeBase64Utf8(b64) {
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    if (typeof TextDecoder === 'function') {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    }
+    return bin;
+  }
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(b64, 'base64').toString('utf8');
+  }
+  return '';
+}
+
+function scrubStringSecrets(str) {
+  let out = String(str ?? '');
+  if (out.includes('dsr_')) out = out.replace(DSR_REF_RE, '[redacted]');
+  if (/bearer\s/i.test(out)) out = out.replace(BEARER_VALUE_RE, '$1 [redacted]');
+  return out;
+}
+
+function isSensitiveParamName(name) {
+  const lower = String(name ?? '').trim().toLowerCase();
+  if (!lower) return false;
+  return SENSITIVE_QUERY_PARAM_NAMES.has(lower) || lower.startsWith('oauth_');
+}
+
+function isOpaqueLongValue(val) {
+  const s = String(val ?? '');
+  return s.length >= OPAQUE_PARAM_MIN_LEN && !/\s/.test(s);
+}
+
+function sanitizeQueryString(rawQuery) {
+  if (!rawQuery) return '';
+  return rawQuery
+    .split('&')
+    .map((part) => {
+      if (!part) return part;
+      const eq = part.indexOf('=');
+      if (eq === -1) {
+        let decodedKey = part;
+        try {
+          decodedKey = decodeURIComponent(part);
+        } catch {}
+        return isSensitiveParamName(decodedKey) ? `${part}=[redacted]` : scrubStringSecrets(part);
+      }
+      const rawKey = part.slice(0, eq);
+      const rawVal = part.slice(eq + 1);
+      let decodedKey = rawKey;
+      let decodedVal = rawVal;
+      try {
+        decodedKey = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      } catch {}
+      try {
+        decodedVal = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+      } catch {}
+      if (isSensitiveParamName(decodedKey) || isOpaqueLongValue(decodedVal) || isOpaqueLongValue(rawVal)) {
+        return `${rawKey}=[redacted]`;
+      }
+      return `${rawKey}=${scrubStringSecrets(rawVal)}`;
+    })
+    .join('&');
+}
+
+function sanitizeUrl(url) {
+  const raw = String(url ?? '').trim();
+  if (!raw) return '';
+  if (typeof URL === 'function') {
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw);
+    try {
+      const parsed = hasScheme ? new URL(raw) : new URL(raw, 'http://placeholder.invalid');
+      if (parsed.username || parsed.password) {
+        parsed.username = '';
+        parsed.password = '';
+      }
+      const base = hasScheme ? `${parsed.protocol}//${parsed.host}${parsed.pathname}` : parsed.pathname;
+      const search = parsed.search ? `?${sanitizeQueryString(parsed.search.slice(1))}` : '';
+      let hash = parsed.hash || '';
+      if (hash.length > 1) {
+        const frag = hash.slice(1);
+        hash = frag.includes('=') ? `#${sanitizeQueryString(frag)}` : `#${scrubStringSecrets(frag)}`;
+      }
+      return scrubStringSecrets(`${base}${search}${hash}`);
+    } catch {}
+  }
+  const qIdx = raw.indexOf('?');
+  if (qIdx !== -1) {
+    const hashIdx = raw.indexOf('#', qIdx);
+    const head = raw.slice(0, qIdx);
+    const query = hashIdx === -1 ? raw.slice(qIdx + 1) : raw.slice(qIdx + 1, hashIdx);
+    const hash = hashIdx === -1 ? '' : raw.slice(hashIdx);
+    return scrubStringSecrets(`${head}?${sanitizeQueryString(query)}${hash}`);
+  }
+  return scrubStringSecrets(raw);
+}
+
+function isCapturableJsonResponse({ mimeType, url, type, status } = {}) {
+  if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) return false;
+  if (status === 204 || status === 304) return false;
+  const resourceType = String(type ?? '').trim().toLowerCase();
+  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr') return false;
+  const urlStr = String(url ?? '');
+  if (urlStr) {
+    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) return false;
+    if (NON_JSON_EXT_RE.test(urlStr)) return false;
+  }
+  const mime = String(mimeType ?? '').split(';')[0].trim().toLowerCase();
+  if (mime) {
+    if (NON_JSON_MIME_RE.test(mime)) return false;
+    if (
+      mime === 'application/json' ||
+      mime === 'text/json' ||
+      mime === 'application/graphql-response+json' ||
+      mime.endsWith('+json')
+    ) {
+      return true;
+    }
+  }
+  if (urlStr && GRAPHQL_URL_RE.test(urlStr)) return true;
+  return false;
+}
+
+function isInFlightTrackable(type, url) {
+  const t = String(type ?? '').trim().toLowerCase();
+  if (t && t !== 'fetch' && t !== 'xhr') return false;
+  const u = String(url ?? '').trim();
+  if (u) {
+    if (STREAMING_URL_RE.test(u)) return false;
+    if (ANALYTICS_OR_BEACON_RE.test(u)) return false;
+  }
+  return true;
+}
+
+function redactJsonSecrets(value) {
+  const seen = new WeakSet();
+  const walk = (node, depth) => {
+    if (node === null || node === undefined) return node;
+    const t = typeof node;
+    if (t === 'string') return scrubStringSecrets(node);
+    if (t === 'number' || t === 'boolean') return node;
+    if (t !== 'object') return String(node);
+    if (depth >= MAX_REDACT_DEPTH) return '[max-depth]';
+    if (seen.has(node)) return '[circular]';
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) return node.map((item) => walk(item, depth + 1));
+      const out = {};
+      for (const [rawKey, val] of Object.entries(node)) {
+        const key = scrubStringSecrets(rawKey);
+        if (SENSITIVE_JSON_KEY_RE.test(rawKey) && val !== null && val !== undefined) {
+          out[key] = '[redacted]';
+        } else {
+          out[key] = walk(val, depth + 1);
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  return walk(value, 0);
+}
+
+function summarizeJsonShape(parsed) {
+  const sampleKeysOf = (arr) => {
+    for (let i = 0; i < Math.min(arr.length, 5); i += 1) {
+      const item = arr[i];
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        return Object.keys(item).slice(0, 8);
+      }
+    }
+    return [];
+  };
+  if (Array.isArray(parsed)) {
+    const sampleKeys = sampleKeysOf(parsed);
+    return { kind: 'array', rowCount: parsed.length, ...(sampleKeys.length ? { sampleKeys } : {}) };
+  }
+  if (parsed && typeof parsed === 'object') {
+    const allKeys = Object.keys(parsed);
+    const keys = allKeys.slice(0, 12);
+    const preferredNames = ['items', 'results', 'records', 'edges', 'nodes', 'rows', 'list', 'entries', 'data'];
+    let best = null;
+    const scan = (obj, prefix, depth) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 2) return;
+      for (const [k, v] of Object.entries(obj)) {
+        const nextPath = prefix ? `${prefix}.${k}` : k;
+        const prefIdx = preferredNames.indexOf(k.toLowerCase());
+        const priority = prefIdx >= 0 ? preferredNames.length - prefIdx : 0;
+        if (Array.isArray(v)) {
+          const hasObjects = v.some((x) => x && typeof x === 'object' && !Array.isArray(x));
+          const score = (hasObjects ? 1000 : 0) + priority * 10 + Math.min(v.length, 500);
+          if (!best || score > best.score) best = { path: nextPath, arr: v, score };
+        } else if (v && typeof v === 'object' && depth < 2) {
+          scan(v, nextPath, depth + 1);
+        }
+      }
+    };
+    scan(parsed, '', 0);
+    if (best) {
+      const sampleKeys = sampleKeysOf(best.arr);
+      return {
+        kind: 'object',
+        keys,
+        ...(allKeys.length > keys.length ? { totalKeys: allKeys.length } : {}),
+        collectionPath: best.path,
+        rowCount: best.arr.length,
+        ...(sampleKeys.length ? { sampleKeys } : {}),
+      };
+    }
+    return {
+      kind: 'object',
+      keys,
+      ...(allKeys.length > keys.length ? { totalKeys: allKeys.length } : {}),
+    };
+  }
+  return { kind: parsed === null ? 'null' : typeof parsed };
+}
+
+function clearTabNetworkCaptures(store) {
+  if (!store) return;
+  store.captureEpoch = (store.captureEpoch || 0) + 1;
+  store.inFlight.clear();
+  store.pendingJson.clear();
+  store.capturedBodies.clear();
+  store.capturedBytes = 0;
+  for (const entry of store.network) {
+    entry.hasJsonBody = false;
+    entry.jsonShape = null;
+  }
+}
+
+function storeCapturedBody(store, requestId, bodyObj, shape, byteLength) {
+  const existing = store.capturedBodies.get(requestId);
+  if (existing) {
+    store.capturedBytes = Math.max(0, store.capturedBytes - (existing.byteLength || 0));
+    store.capturedBodies.delete(requestId);
+  }
+  store.capturedBodies.set(requestId, { body: bodyObj, shape, byteLength });
+  store.capturedBytes += byteLength;
+  while (
+    store.capturedBodies.size > NETWORK_CAPTURE_MAX_ENTRIES ||
+    store.capturedBytes > NETWORK_CAPTURE_MAX_TOTAL_BYTES
+  ) {
+    const oldestKey = store.capturedBodies.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = store.capturedBodies.get(oldestKey);
+    store.capturedBodies.delete(oldestKey);
+    store.capturedBytes = Math.max(0, store.capturedBytes - (oldest?.byteLength || 0));
+    const entry = store.networkById.get(oldestKey);
+    if (entry) {
+      entry.hasJsonBody = false;
+      entry.jsonShape = null;
+    }
+  }
+}
 
 function formatRemoteArg(arg) {
   if (!arg || typeof arg !== 'object') return String(arg ?? '');
@@ -75,7 +399,16 @@ function formatRemoteArg(arg) {
 function getOrCreateTelemetry(tabId) {
   let store = tabTelemetry.get(tabId);
   if (!store) {
-    store = { console: [], network: [], networkById: new Map() };
+    store = {
+      console: [],
+      network: [],
+      networkById: new Map(),
+      inFlight: new Set(),
+      pendingJson: new Map(),
+      capturedBodies: new Map(),
+      capturedBytes: 0,
+      captureEpoch: 0,
+    };
     tabTelemetry.set(tabId, store);
   }
   return store;
@@ -102,29 +435,52 @@ function recordNetworkRequest(tabId, params = {}) {
   const requestId = String(params.requestId ?? '');
   if (!requestId) return;
   const store = getOrCreateTelemetry(tabId);
+  const rawUrl = String(params.request?.url || '');
+  const cleanUrl = sanitizeUrl(rawUrl);
+  const reqType = String(params.type || '');
   const entry = {
     requestId,
     ts: Date.now(),
     method: String(params.request?.method || 'GET'),
-    url: String(params.request?.url || ''),
-    type: String(params.type || ''),
+    url: cleanUrl,
+    type: reqType,
     status: null,
     statusText: '',
     mimeType: '',
     ok: null,
     failed: false,
     errorText: '',
+    hasJsonBody: false,
+    jsonShape: null,
   };
   const existing = store.networkById.get(requestId);
   if (existing) {
     Object.assign(existing, entry);
-    return;
+  } else {
+    store.network.push(entry);
+    store.networkById.set(requestId, entry);
+    while (store.network.length > TELEMETRY_MAX) {
+      const dropped = store.network.shift();
+      if (dropped) {
+        store.networkById.delete(dropped.requestId);
+        const droppedBody = store.capturedBodies.get(dropped.requestId);
+        if (droppedBody) {
+          store.capturedBodies.delete(dropped.requestId);
+          store.capturedBytes = Math.max(0, store.capturedBytes - (droppedBody.byteLength || 0));
+        }
+      }
+    }
   }
-  store.network.push(entry);
-  store.networkById.set(requestId, entry);
-  while (store.network.length > TELEMETRY_MAX) {
-    const dropped = store.network.shift();
-    if (dropped) store.networkById.delete(dropped.requestId);
+  if (isInFlightTrackable(reqType, rawUrl)) {
+    store.inFlight.add(requestId);
+    postNative({
+      event: 'net_activity',
+      tabId,
+      phase: 'start',
+      requestId,
+      type: reqType,
+      url: cleanUrl,
+    });
   }
 }
 
@@ -132,13 +488,14 @@ function recordNetworkResponse(tabId, params = {}) {
   const requestId = String(params.requestId ?? '');
   const response = params.response || {};
   const store = getOrCreateTelemetry(tabId);
+  const rawUrl = String(response.url || '');
   let entry = store.networkById.get(requestId);
   if (!entry) {
     entry = {
       requestId,
       ts: Date.now(),
       method: 'GET',
-      url: String(response.url || ''),
+      url: sanitizeUrl(rawUrl),
       type: String(params.type || ''),
       status: null,
       statusText: '',
@@ -146,12 +503,21 @@ function recordNetworkResponse(tabId, params = {}) {
       ok: null,
       failed: false,
       errorText: '',
+      hasJsonBody: false,
+      jsonShape: null,
     };
     store.network.push(entry);
     if (requestId) store.networkById.set(requestId, entry);
     while (store.network.length > TELEMETRY_MAX) {
       const dropped = store.network.shift();
-      if (dropped) store.networkById.delete(dropped.requestId);
+      if (dropped) {
+        store.networkById.delete(dropped.requestId);
+        const droppedBody = store.capturedBodies.get(dropped.requestId);
+        if (droppedBody) {
+          store.capturedBodies.delete(dropped.requestId);
+          store.capturedBytes = Math.max(0, store.capturedBytes - (droppedBody.byteLength || 0));
+        }
+      }
     }
   }
   const status = typeof response.status === 'number' ? response.status : null;
@@ -162,12 +528,95 @@ function recordNetworkResponse(tabId, params = {}) {
     entry.ok = status < 400;
     entry.failed = status >= 400;
   }
+  if (
+    requestId &&
+    isCapturableJsonResponse({
+      mimeType: entry.mimeType,
+      url: rawUrl || entry.url,
+      type: entry.type || params.type,
+      status: entry.status,
+    })
+  ) {
+    store.pendingJson.set(requestId, true);
+    while (store.pendingJson.size > 200) {
+      const oldest = store.pendingJson.keys().next().value;
+      if (oldest === undefined) break;
+      store.pendingJson.delete(oldest);
+    }
+  }
+}
+
+function recordNetworkFinished(tabId, params = {}) {
+  const requestId = String(params.requestId ?? '');
+  if (!requestId) return;
+  const store = tabTelemetry.get(tabId);
+  if (!store) return;
+  if (store.inFlight.delete(requestId)) {
+    postNative({ event: 'net_activity', tabId, phase: 'end', requestId });
+  }
+  if (!store.pendingJson.delete(requestId)) return;
+  const encodedLen = Number(params.encodedDataLength);
+  if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
+  if (!attachedTabs.has(tabId)) return;
+
+  const epoch = store.captureEpoch || 0;
+  Promise.resolve(chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId }))
+    .then((res) => {
+      if (
+        tabTelemetry.get(tabId) !== store ||
+        (store.captureEpoch || 0) !== epoch ||
+        !attachedTabs.has(tabId) ||
+        typeof res?.body !== 'string' ||
+        !res.body
+      ) {
+        return;
+      }
+      let text = res.body;
+      if (res.base64Encoded === true) {
+        if (text.length * 0.75 > NETWORK_CAPTURE_MAX_BODY_BYTES * 1.15) return;
+        text = decodeBase64Utf8(text);
+      }
+      if (!text || utf8ByteLength(text) > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
+      let cleaned = text.trim();
+      if (cleaned.startsWith(")]}'")) {
+        const nl = cleaned.indexOf('\n');
+        cleaned = nl !== -1 ? cleaned.slice(nl + 1).trim() : cleaned.slice(4).replace(/^,/, '').trim();
+      }
+      if (!cleaned) return;
+      let parsedRaw;
+      try {
+        parsedRaw = JSON.parse(cleaned);
+      } catch {
+        return;
+      }
+      const scrubbed = redactJsonSecrets(parsedRaw);
+      let scrubbedJson;
+      try {
+        scrubbedJson = JSON.stringify(scrubbed);
+      } catch {
+        return;
+      }
+      const byteLength = utf8ByteLength(scrubbedJson);
+      if (byteLength > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
+      const shape = summarizeJsonShape(scrubbed);
+      storeCapturedBody(store, requestId, scrubbed, shape, byteLength);
+      const entry = store.networkById.get(requestId);
+      if (entry) {
+        entry.hasJsonBody = true;
+        entry.jsonShape = shape;
+      }
+    })
+    .catch(() => {});
 }
 
 function recordNetworkFailed(tabId, params = {}) {
   const requestId = String(params.requestId ?? '');
   const store = tabTelemetry.get(tabId);
   if (!store) return;
+  if (requestId && store.inFlight.delete(requestId)) {
+    postNative({ event: 'net_activity', tabId, phase: 'end', requestId });
+  }
+  if (requestId) store.pendingJson.delete(requestId);
   const entry = store.networkById.get(requestId);
   if (!entry) return;
   entry.failed = true;
@@ -187,6 +636,14 @@ let reconnectTimer = null;
 let reconnectDelayMs = 1000;
 const RECONNECT_INITIAL_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
+
+// Direct localhost WebSocket transport (high-throughput data channel, no 1 MiB cap).
+let ws = null;
+let wsReady = false;
+let wsConfig = null; // { port, token }
+let wsReconnectTimer = null;
+let wsReconnectAttempts = 0;
+const WS_MAX_RECONNECT_ATTEMPTS = 8;
 
 const storageArea = () => chrome.storage.session || chrome.storage.local;
 
@@ -208,6 +665,61 @@ async function ensureProfileId() {
     await chrome.storage.local.set({ [PROFILE_ID_KEY]: profileId });
   } catch {}
   return profileId;
+}
+
+async function getLiveAgentWindowId() {
+  if (typeof agentWindowId !== 'number') return null;
+  if (typeof chrome.windows?.get !== 'function') return null;
+  try {
+    const win = await chrome.windows.get(agentWindowId);
+    if (win && typeof win.id === 'number') return win.id;
+  } catch {}
+  agentWindowId = null;
+  void saveState();
+  return null;
+}
+
+async function isUserControllingActiveTabInWindow(windowId) {
+  if (typeof windowId !== 'number') return false;
+  try {
+    const winTabs = await chrome.tabs.query({ windowId });
+    const activeTab = winTabs.find((t) => t.windowId === windowId && t.active === true);
+    if (!activeTab) return false;
+    const meta = trackedTabs.get(activeTab.id);
+    if (!meta || !meta.agentOwned || meta.controller === 'user') {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function clearAgentWindowIfEmpty() {
+  if (agentWindowId === null) return false;
+  const targetWinId = agentWindowId;
+  try {
+    const winTabs = await chrome.tabs.query({ windowId: targetWinId });
+    const hasAgentTabInWindow = winTabs.some((t) => {
+      if (typeof t.windowId === 'number' && t.windowId !== targetWinId) return false;
+      const meta = trackedTabs.get(t.id);
+      return Boolean(meta && meta.agentOwned);
+    });
+    if (!hasAgentTabInWindow && agentWindowId === targetWinId) {
+      agentWindowId = null;
+      return true;
+    }
+    return false;
+  } catch {
+    for (const meta of trackedTabs.values()) {
+      if (meta.agentOwned) return false;
+    }
+    if (agentWindowId === targetWinId) {
+      agentWindowId = null;
+      return true;
+    }
+    return false;
+  }
 }
 
 async function loadState() {
@@ -233,10 +745,13 @@ async function loadState() {
         }
       }
     }
+    const winData = await storageArea().get(AGENT_WINDOW_STORAGE_KEY);
+    const savedWinId = winData && winData[AGENT_WINDOW_STORAGE_KEY];
+    agentWindowId = typeof savedWinId === 'number' && Number.isInteger(savedWinId) ? savedWinId : null;
   } catch {
     // Storage unavailable; keep in-memory map.
   }
-  // Prune any tabIds that no longer exist.
+  // Prune any tabIds that no longer exist and validate persisted agentWindowId.
   try {
     const open = await chrome.tabs.query({});
     const openIds = new Set(open.map((t) => t.id));
@@ -246,6 +761,17 @@ async function loadState() {
         trackedTabs.delete(tabId);
         changed = true;
       }
+    }
+    if (agentWindowId !== null) {
+      if (typeof chrome.windows?.get === 'function') {
+        try {
+          await chrome.windows.get(agentWindowId);
+        } catch {
+          agentWindowId = null;
+          changed = true;
+        }
+      }
+      if (await clearAgentWindowIfEmpty()) changed = true;
     }
     if (changed) await saveState();
   } catch {}
@@ -258,7 +784,10 @@ async function saveState() {
     serialized[String(tabId)] = meta;
   }
   try {
-    await storageArea().set({ [STORAGE_KEY]: serialized });
+    await storageArea().set({
+      [STORAGE_KEY]: serialized,
+      [AGENT_WINDOW_STORAGE_KEY]: agentWindowId,
+    });
   } catch {}
   updateBadge();
 }
@@ -286,6 +815,7 @@ function serializeTab(tab) {
   return {
     tabId: tab.id,
     windowId: tab.windowId,
+    inAgentWindow: Boolean(agentWindowId !== null && tab.windowId === agentWindowId),
     url: tab.url || tab.pendingUrl || 'about:blank',
     title: tab.title || '',
     active: tab.active === true,
@@ -301,7 +831,127 @@ function serializeTab(tab) {
   };
 }
 
-function postRaw(message) {
+function closeWs({ clearConfig = false } = {}) {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  wsReady = false;
+  if (clearConfig) {
+    wsConfig = null;
+    wsReconnectAttempts = 0;
+  }
+  const oldWs = ws;
+  ws = null;
+  if (oldWs) {
+    try {
+      oldWs.close();
+    } catch {}
+  }
+}
+
+function scheduleWsReconnect() {
+  if (!connected || !wsConfig || wsReconnectTimer) return;
+  if (wsReconnectAttempts >= WS_MAX_RECONNECT_ATTEMPTS) return;
+  const delay = Math.min(10000, 500 * Math.pow(2, wsReconnectAttempts));
+  wsReconnectAttempts += 1;
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    if (connected && wsConfig) {
+      connectWs(wsConfig.port, wsConfig.token);
+    }
+  }, delay);
+}
+
+function connectWs(wsPort, wsToken) {
+  if (typeof WebSocket !== 'function') return;
+  if (!Number.isInteger(wsPort) || wsPort <= 0 || wsPort > 65535) return;
+  if (typeof wsToken !== 'string' || !wsToken) return;
+  closeWs({ clearConfig: false });
+  wsConfig = { port: wsPort, token: wsToken };
+  let socket;
+  try {
+    socket = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+  } catch {
+    scheduleWsReconnect();
+    return;
+  }
+  ws = socket;
+
+  const onOpen = () => {
+    if (ws !== socket) return;
+    try {
+      socket.send(
+        JSON.stringify({
+          event: 'ws_auth',
+          token: wsToken,
+          extensionId: chrome.runtime.id,
+          profileId,
+        })
+      );
+    } catch {
+      closeWs({ clearConfig: false });
+      scheduleWsReconnect();
+    }
+  };
+
+  const onMessage = (event) => {
+    if (ws !== socket) return;
+    let message;
+    try {
+      message = JSON.parse(String(event?.data ?? ''));
+    } catch {
+      return;
+    }
+    if (!message || typeof message !== 'object') return;
+    if (message.event === 'ws_auth_ack') {
+      if (message.ok === true) {
+        wsReady = true;
+        wsReconnectAttempts = 0;
+      } else {
+        closeWs({ clearConfig: true });
+      }
+      return;
+    }
+    void handleIncomingRpc(message);
+  };
+
+  const onClose = () => {
+    if (ws !== socket) return;
+    ws = null;
+    wsReady = false;
+    if (connected && wsConfig) {
+      scheduleWsReconnect();
+    }
+  };
+
+  if (typeof socket.addEventListener === 'function') {
+    socket.addEventListener('open', onOpen);
+    socket.addEventListener('message', onMessage);
+    socket.addEventListener('close', onClose);
+    socket.addEventListener('error', () => {
+      if (ws === socket) wsReady = false;
+    });
+  } else {
+    socket.onopen = onOpen;
+    socket.onmessage = onMessage;
+    socket.onclose = onClose;
+    socket.onerror = () => {
+      if (ws === socket) wsReady = false;
+    };
+  }
+}
+
+function postRaw(message, { preferWs = true } = {}) {
+  if (preferWs && wsReady && ws && ws.readyState === 1) {
+    try {
+      ws.send(JSON.stringify(message));
+      return true;
+    } catch {
+      closeWs({ clearConfig: false });
+      scheduleWsReconnect();
+    }
+  }
   if (!port) return false;
   try {
     port.postMessage(message);
@@ -313,8 +963,9 @@ function postRaw(message) {
 }
 
 function postNative(message) {
-  if (!port || !connected) return false;
-  return postRaw(message);
+  if (!connected) return false;
+  if (!port && !(wsReady && ws && ws.readyState === 1)) return false;
+  return postRaw(message, { preferWs: true });
 }
 
 function scheduleReconnect() {
@@ -336,6 +987,7 @@ function detachAllDebuggers() {
 function handleDisconnect({ resetBackoff = false } = {}) {
   const wasConnected = connected;
   connected = false;
+  closeWs({ clearConfig: true });
   const oldPort = port;
   port = null;
   if (oldPort) {
@@ -358,13 +1010,16 @@ async function sendHello(targetPort) {
     const id = await ensureProfileId();
     const tabs = await chrome.tabs.query({});
     if (port !== targetPort) return;
-    postRaw({
-      event: 'hello',
-      version: chrome.runtime.getManifest().version,
-      extensionId: chrome.runtime.id,
-      profileId: id,
-      tabs: tabs.map(serializeTab),
-    });
+    postRaw(
+      {
+        event: 'hello',
+        version: chrome.runtime.getManifest().version,
+        extensionId: chrome.runtime.id,
+        profileId: id,
+        tabs: tabs.map(serializeTab),
+      },
+      { preferWs: false }
+    );
   } catch {}
 }
 
@@ -409,7 +1064,11 @@ async function addToDurangoGroup(tab) {
       await chrome.tabs.group({ groupId: existing[0].id, tabIds: [tab.id] });
       return;
     }
-    const groupId = await chrome.tabs.group({ tabIds: [tab.id] });
+    const groupOpts = { tabIds: [tab.id] };
+    if (typeof tab.windowId === 'number') {
+      groupOpts.createProperties = { windowId: tab.windowId };
+    }
+    const groupId = await chrome.tabs.group(groupOpts);
     await chrome.tabGroups.update(groupId, {
       title: TAB_GROUP_TITLE,
       color: TAB_GROUP_COLOR,
@@ -437,6 +1096,8 @@ async function ensureDebuggerAttached(tabId) {
 }
 
 async function detachDebugger(tabId) {
+  const store = tabTelemetry.get(tabId);
+  if (store) clearTabNetworkCaptures(store);
   if (!attachedTabs.has(tabId)) return;
   attachedTabs.delete(tabId);
   try {
@@ -523,22 +1184,91 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
 
     case 'open_tab': {
       const url = typeof params.url === 'string' && params.url.trim() ? params.url.trim() : 'about:blank';
-      const active = params.active === true;
+      const tabMeta = {
+        agentOwned: true,
+        sharedByUser: false,
+        controller: 'agent',
+        ...(typeof params.ownerKey === 'string' && params.ownerKey ? { ownerKey: params.ownerKey } : {}),
+        ...(typeof params.threadId === 'string' && params.threadId ? { threadId: params.threadId } : {}),
+        ...(typeof params.agentId === 'string' && params.agentId ? { agentId: params.agentId } : {}),
+        ...(typeof params.projectPath === 'string' && params.projectPath ? { projectPath: params.projectPath } : {}),
+      };
       pendingAgentOpens += 1;
       let createdTabId = null;
       try {
-        const tab = await chrome.tabs.create({ url, active });
+        let tab = null;
+        // Wait if another concurrent open_tab is creating the initial dedicated agent window.
+        while (agentWindowInitPromise) {
+          await agentWindowInitPromise.catch(() => {});
+        }
+        let liveWindowId = await getLiveAgentWindowId();
+        if (liveWindowId !== null) {
+          const userActive = await isUserControllingActiveTabInWindow(liveWindowId);
+          try {
+            tab = await chrome.tabs.create({ windowId: liveWindowId, url, active: !userActive });
+          } catch {
+            if (agentWindowId === liveWindowId) agentWindowId = null;
+          }
+        }
+        // Re-check after await in case a sibling open_tab started creating the window concurrently.
+        if (!tab && agentWindowInitPromise) {
+          await agentWindowInitPromise.catch(() => {});
+          liveWindowId = await getLiveAgentWindowId();
+          if (liveWindowId !== null) {
+            const userActive = await isUserControllingActiveTabInWindow(liveWindowId);
+            try {
+              tab = await chrome.tabs.create({ windowId: liveWindowId, url, active: !userActive });
+            } catch {
+              if (agentWindowId === liveWindowId) agentWindowId = null;
+            }
+          }
+        }
+        if (!tab && typeof chrome.windows?.create === 'function') {
+          let initTab = null;
+          const initPromise = (async () => {
+            try {
+              const win = await chrome.windows.create({
+                url,
+                focused: false,
+                type: 'normal',
+                width: 1280,
+                height: 800,
+              });
+              if (win && typeof win.id === 'number') {
+                agentWindowId = win.id;
+                if (Array.isArray(win.tabs) && win.tabs[0]) {
+                  initTab = win.tabs[0];
+                } else {
+                  const winTabs = await chrome.tabs.query({ windowId: win.id }).catch(() => []);
+                  initTab = winTabs[0] || null;
+                }
+                if (initTab) {
+                  if (typeof initTab.windowId !== 'number') initTab.windowId = win.id;
+                  // Register immediately before resolving initPromise so queued sibling open_tab
+                  // calls and clearAgentWindowIfEmpty() observe this tab as agent-owned.
+                  deferredCreatedTabs.delete(initTab.id);
+                  trackedTabs.set(initTab.id, tabMeta);
+                }
+              }
+            } catch {
+              // Fall back cleanly when chrome.windows.create is unavailable or throws.
+            }
+          })();
+          agentWindowInitPromise = initPromise;
+          try {
+            await initPromise;
+          } finally {
+            if (agentWindowInitPromise === initPromise) agentWindowInitPromise = null;
+          }
+          if (initTab) tab = initTab;
+        }
+        if (!tab) {
+          // Never hijack the user's active tab when falling back without an agent window.
+          tab = await chrome.tabs.create({ url, active: false });
+        }
         createdTabId = tab.id;
         deferredCreatedTabs.delete(tab.id);
-        trackedTabs.set(tab.id, {
-          agentOwned: true,
-          sharedByUser: false,
-          controller: 'agent',
-          ...(typeof params.ownerKey === 'string' && params.ownerKey ? { ownerKey: params.ownerKey } : {}),
-          ...(typeof params.threadId === 'string' && params.threadId ? { threadId: params.threadId } : {}),
-          ...(typeof params.agentId === 'string' && params.agentId ? { agentId: params.agentId } : {}),
-          ...(typeof params.projectPath === 'string' && params.projectPath ? { projectPath: params.projectPath } : {}),
-        });
+        trackedTabs.set(tab.id, tabMeta);
         await addToDurangoGroup(tab);
         await saveState();
         const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
@@ -580,6 +1310,7 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       await chrome.tabs.remove(tabId);
       trackedTabs.delete(tabId);
       tabTelemetry.delete(tabId);
+      await clearAgentWindowIfEmpty();
       await saveState();
       return { closed: true, tabId };
     }
@@ -589,7 +1320,15 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       if (!Number.isInteger(tabId)) throw new Error('activate_tab requires a numeric tabId.');
       assertMutatingGrant(tabId, 'activate_tab');
       const current = await chrome.tabs.get(tabId);
+      const inDedicatedAgentWindow = agentWindowId !== null && current?.windowId === agentWindowId;
+      if (!inDedicatedAgentWindow && !fromPopup) {
+        // NEVER switch tabs inside the user's own Chrome window!
+        return { tabId, active: Boolean(current?.active), skippedUserWindow: true };
+      }
       if (!current?.active) {
+        if (!fromPopup && inDedicatedAgentWindow && (await isUserControllingActiveTabInWindow(current.windowId))) {
+          return { tabId, active: false, skippedUserControlledTab: true };
+        }
         await chrome.tabs.update(tabId, { active: true });
       }
       return { tabId, active: true };
@@ -616,12 +1355,36 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
         return { entries };
       }
       const failedOnly = params.failedOnly === true;
-      const entries = failedOnly
+      const includeBody = params.includeBody === true;
+      const targetRequestId =
+        params.requestId !== undefined && params.requestId !== null && String(params.requestId).trim()
+          ? String(params.requestId).trim()
+          : null;
+      let rawEntries = failedOnly
         ? store.network.filter((entry) => entry.failed === true)
         : [...store.network];
+      if (targetRequestId) {
+        rawEntries = rawEntries.filter((entry) => entry.requestId === targetRequestId);
+      }
+      const entries = rawEntries.map((entry) => {
+        const captured = store.capturedBodies.get(entry.requestId);
+        const wantBody = includeBody || (targetRequestId !== null && entry.requestId === targetRequestId);
+        const out = {
+          ...entry,
+          url: sanitizeUrl(entry.url || ''),
+          hasJsonBody: Boolean(captured || entry.hasJsonBody),
+          jsonShape: captured?.shape ?? entry.jsonShape ?? null,
+        };
+        if (wantBody && captured) {
+          out.jsonBody = captured.body;
+          out.byteLength = captured.byteLength;
+        }
+        return out;
+      });
       if (clear) {
         store.network = [];
         store.networkById.clear();
+        clearTabNetworkCaptures(store);
       }
       return { entries };
     }
@@ -681,17 +1444,43 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
     case 'capture_tab': {
       const tabId = Number(params.tabId);
       if (!Number.isInteger(tabId)) throw new Error('capture_tab requires a numeric tabId.');
-      await ensureDebuggerAttached(tabId);
       const format = params.format === 'png' ? 'png' : 'jpeg';
       const quality = format === 'jpeg' ? Math.max(10, Math.min(100, Number(params.quality) || 70)) : undefined;
-      const result = await chrome.debugger.sendCommand(
-        { tabId },
-        'Page.captureScreenshot',
-        quality !== undefined ? { format, quality } : { format }
-      );
+      const clip = params.clip && typeof params.clip === 'object' ? params.clip : null;
+      const preferVisibleTab = params.preferVisibleTab === true;
+      const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
+
+      if (preferVisibleTab && !clip && typeof chrome.tabs?.captureVisibleTab === 'function') {
+        try {
+          const current = await chrome.tabs.get(tabId).catch(() => null);
+          if (current?.active === true && agentWindowId !== null && current.windowId === agentWindowId) {
+            const dataUrl = await chrome.tabs.captureVisibleTab(
+              current.windowId,
+              quality !== undefined ? { format, quality } : { format }
+            );
+            if (typeof dataUrl === 'string') {
+              const comma = dataUrl.indexOf(',');
+              const data = comma !== -1 ? dataUrl.slice(comma + 1) : '';
+              if (data) return { data, mimeType };
+            }
+          }
+        } catch {
+          // Fall back immediately to CDP Page.captureScreenshot on occlusion/permission errors.
+        }
+      }
+
+      await ensureDebuggerAttached(tabId);
+      const shotParams = {
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(clip ? { clip } : {}),
+        optimizeForSpeed: true,
+        fromSurface: true,
+      };
+      const result = await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', shotParams);
       return {
         data: result?.data || '',
-        mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+        mimeType,
       };
     }
 
@@ -718,6 +1507,19 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
   }
 }
 
+async function handleIncomingRpc(message) {
+  const { id, method, params } = message;
+  if (typeof method !== 'string') return;
+  try {
+    const result = await handleRpc(method, params);
+    if (id !== undefined) postRaw({ id, ok: true, result });
+  } catch (error) {
+    if (id !== undefined) {
+      postRaw({ id, ok: false, error: error?.message || String(error) });
+    }
+  }
+}
+
 async function handleNativeMessage(message, sourcePort) {
   if (!message || typeof message !== 'object') return;
   if (port !== sourcePort) return;
@@ -727,6 +1529,9 @@ async function handleNativeMessage(message, sourcePort) {
       connected = true;
       reconnectDelayMs = RECONNECT_INITIAL_MS;
       updateBadge();
+      if (Number.isInteger(message.wsPort) && typeof message.wsToken === 'string' && message.wsToken) {
+        connectWs(message.wsPort, message.wsToken);
+      }
     } else {
       // Rejected (e.g. another Chrome profile is already active or auth failed):
       // disconnect cleanly and let exponential backoff continue.
@@ -740,16 +1545,7 @@ async function handleNativeMessage(message, sourcePort) {
     return;
   }
 
-  const { id, method, params } = message;
-  if (typeof method !== 'string') return;
-  try {
-    const result = await handleRpc(method, params);
-    if (id !== undefined) postRaw({ id, ok: true, result });
-  } catch (error) {
-    if (id !== undefined) {
-      postRaw({ id, ok: false, error: error?.message || String(error) });
-    }
-  }
+  await handleIncomingRpc(message);
 }
 
 // ---- Chrome listeners ------------------------------------------------------
@@ -766,6 +1562,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (method === 'Network.responseReceived') {
     recordNetworkResponse(source.tabId, params || {});
+    return;
+  }
+  if (method === 'Network.loadingFinished') {
+    recordNetworkFinished(source.tabId, params || {});
     return;
   }
   if (method === 'Network.loadingFailed') {
@@ -786,6 +1586,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (typeof source?.tabId !== 'number') return;
   const tabId = source.tabId;
   attachedTabs.delete(tabId);
+  const store = tabTelemetry.get(tabId);
+  if (store) clearTabNetworkCaptures(store);
   const reasonStr = String(reason || '');
   // If the user dismissed Chrome's debugging infobar ("Cancel"), treat it as
   // an explicit Take Over so the next agent action fails cleanly instead of
@@ -810,8 +1612,36 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   deferredCreatedTabs.delete(tabId);
   tabTelemetry.delete(tabId);
   const existed = trackedTabs.delete(tabId);
-  if (existed) void saveState();
+  void (async () => {
+    const winCleared = await clearAgentWindowIfEmpty();
+    if (existed || winCleared) await saveState();
+  })();
   postNative({ event: 'tab_removed', tabId });
+});
+
+chrome.windows?.onRemoved?.addListener?.((windowId) => {
+  if (agentWindowId !== null && windowId === agentWindowId) {
+    agentWindowId = null;
+    void saveState();
+  }
+});
+
+chrome.tabs.onAttached?.addListener?.((tabId, attachInfo) => {
+  void (async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    if (typeof attachInfo?.newWindowId === 'number') {
+      tab.windowId = attachInfo.newWindowId;
+    }
+    const winCleared = await clearAgentWindowIfEmpty();
+    if (winCleared) await saveState();
+    postNative({
+      event: 'tab_updated',
+      tabId,
+      changeInfo: { windowId: tab.windowId },
+      tab: serializeTab(tab),
+    });
+  })();
 });
 
 chrome.tabs.onActivated?.addListener?.((activeInfo) => {

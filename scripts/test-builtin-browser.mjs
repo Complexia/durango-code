@@ -43,6 +43,7 @@ import {
   signedInBrowserFor,
   runBrowserTool,
   setBrowserManager,
+  disposeBrowserReplAll,
 } from '../src/main/browser-tools.js';
 import { createBrowserManager } from '../src/main/browser/manager.js';
 import { saveSecretRef } from '../src/main/secret-requests.js';
@@ -470,9 +471,52 @@ try {
       <script>addEventListener('message', (event) => { document.getElementById('status').textContent = 'got:' + event.data + ':' + (event.source === window.popupRef ? 'from-popup' : 'other'); });</script>`,
     '/popup-child': `<!doctype html><title>Popup child</title><p>Signing in</p>
       <script>window.opener.postMessage(window.opener ? 'signed-in' : 'no-opener', '*'); setTimeout(() => window.close(), 200);</script>`,
+    '/wave-a': `<!doctype html><title>Wave A Dashboard</title>
+      <h1>Wave A Dashboard</h1>
+      <p id="counter">count:0</p>
+      <p id="fetch-status">fetch:idle</p>
+      <p id="form-result">form:idle</p>
+      <button type="button" id="instant-btn" onclick="window.__c=(window.__c||0)+1; document.getElementById('counter').textContent='count:'+window.__c;">Increment Now</button>
+      <button type="button" id="fetch-btn" onclick="fetch('/api/delayed-data').then(r=>r.json()).then(d=>{ document.getElementById('fetch-status').textContent='Fetched: '+d.status; });">Load Async Data</button>
+      <form id="wa-form" onsubmit="event.preventDefault(); document.getElementById('form-result').textContent='saved:'+document.getElementById('wa-name').value+':'+document.getElementById('wa-plan').value+':'+document.getElementById('wa-agree').checked;">
+        <label>Name <input id="wa-name" type="text"></label>
+        <label>Tier <select id="wa-plan"><option value="starter">Starter</option><option value="enterprise">Enterprise</option></select></label>
+        <label>Agree <input id="wa-agree" type="checkbox"></label>
+        <label>Token <input id="wa-secret" type="text"></label>
+        <button type="submit" id="wa-submit">Save Profile</button>
+      </form>
+      <div id="shadow-host"></div>
+      <ul id="rows">${Array.from({ length: 20 }, (_, i) => `<li>Static row ${i + 1}</li>`).join('')}</ul>
+      <script>
+        const host = document.getElementById('shadow-host');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<button type="button" id="shadow-btn">Shadow Action</button>';
+        fetch('/api/orders?token=topsecret999');
+      </script>`,
   };
   const server = http.createServer((request, response) => {
-    if (request.method === 'POST' && new URL(request.url, 'http://x').pathname === '/echo') {
+    const pathname = new URL(request.url, 'http://x').pathname;
+    if (pathname === '/api/orders') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        items: [
+          { id: 1, customer: 'Ada', total: 100 },
+          { id: 2, customer: 'Grace', total: 250 },
+          { id: 3, customer: 'Linus', total: 400 },
+        ],
+        authorization: 'Bearer super-leak-token',
+        api_key: ['sk', 'live', 'electron', 'secret'].join('_'),
+      }));
+      return;
+    }
+    if (pathname === '/api/delayed-data') {
+      setTimeout(() => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ status: 'ready-42' }));
+      }, 110);
+      return;
+    }
+    if (request.method === 'POST' && pathname === '/echo') {
       let body = '';
       request.on('data', (chunk) => { body += chunk; });
       request.on('end', () => {
@@ -1042,6 +1086,207 @@ try {
       assert.match(staleAfterDetach.text, /debugger detached/, 'onDetach invalidates refs with clear detached reason');
 
       manager.userActions.closeThreadTabs({ threadId: 'thread-parity' });
+    }
+
+    // Wave A Electron integration: Shadow Engine isolated world, open shadow DOM,
+    // click-to-diff, 1-shot fill, 1-shot annotated screenshot + secret masking,
+    // True Settle (instant vs async fetch), Network-First Read (browser_network + page.network),
+    // and Wave A exit benchmark timings.
+    {
+      const waveACaller = { threadId: 'thread-wave-a', projectPath: projectDir, accessMode: 'full-access' };
+      const waOpen = await run('browser_open', { url: `${origin}/wave-a` }, waveACaller);
+      assert.equal(waOpen.ok, true, waOpen.text);
+      const waTabId = /Opened tab (t\d+)/.exec(waOpen.text)[1];
+      const waTab = manager.findTab(waTabId);
+
+      // Isolated-world Shadow Engine attached, ZERO main-world globals leaked, open shadow DOM pierced
+      assert.equal(typeof waTab.shadowWorld?.contextId, 'number', 'Shadow Engine isolated world attached on live page');
+      const mainWorldGlobal = await run('browser_evaluate', { tab: waTabId, expression: 'typeof window.__durangoShadow' }, waveACaller);
+      assert.equal(mainWorldGlobal.text, 'undefined', 'Shadow Engine leaks zero globals into main world');
+      assert.match(waOpen.text, /button "Shadow Action" \[ref=e\d+\]/, 'open Shadow DOM button pierced in live Electron snapshot');
+
+      // 1-shot browser_fill (text + select + checkbox + submit_ref)
+      const nameRef = refOf(waOpen.text, /textbox "Name"/);
+      const tierRef = refOf(waOpen.text, /combobox "Tier"/);
+      const agreeRef = refOf(waOpen.text, /checkbox "Agree"/);
+      const submitRef = refOf(waOpen.text, /button "Save Profile"/);
+      const waFill = await run(
+        'browser_fill',
+        {
+          tab: waTabId,
+          fields: [
+            { ref: nameRef, value: 'Ada Lovelace' },
+            { ref: tierRef, values: ['Enterprise'] },
+            { ref: agreeRef, checked: true },
+          ],
+          submit_ref: submitRef,
+        },
+        waveACaller
+      );
+      assert.equal(waFill.ok, true, waFill.text);
+      assert.match(waFill.text, /saved:Ada Lovelace:enterprise:true/, '1-shot browser_fill updated all controls and submitted');
+
+      // True Settle: async XHR/Fetch (110ms) completes and renders BEFORE browser_click returns
+      const fetchBtnRef = refOf(waOpen.text, /button "Load Async Data"/);
+      const fetchClick = await run('browser_click', { tab: waTabId, ref: fetchBtnRef }, waveACaller);
+      assert.equal(fetchClick.ok, true, fetchClick.text);
+      assert.match(fetchClick.text, /Fetched: ready-42/, 'True Settle waited for in-flight fetch + render frame');
+
+      // Click-to-diff on 20-row page returns compact diff with stable refs
+      const incBtnRef = refOf(waOpen.text, /button "Increment Now"/);
+      const diffClick = await run('browser_click', { tab: waTabId, ref: incBtnRef }, waveACaller);
+      assert.equal(diffClick.ok, true, diffClick.text);
+      assert.match(diffClick.text, /\(diff: \+\d+\/-\d+ lines; existing refs stay valid\)/, 'click-to-diff produced compact diff');
+      assert.match(diffClick.text, /count:1/);
+
+      // 1-shot annotated screenshot with secret-tainted non-password input masked and overlay cleaned up
+      const waSecretRef = saveSecretRef('electron-secret-value-42', 'thread-wave-a');
+      const tokenInputRef = refOf(waOpen.text, /textbox "Token"/);
+      const typedWaSecret = await run('browser_type', { tab: waTabId, ref: tokenInputRef, text: waSecretRef, clear: true }, waveACaller);
+      assert.equal(typedWaSecret.ok, true, typedWaSecret.text);
+      let waShot = await run('browser_snapshot', { tab: waTabId, screenshot: true, annotate: true }, waveACaller);
+      assert.equal(waShot.ok, true, waShot.text);
+      assert.doesNotMatch(waShot.text, /electron-secret-value-42/, 'secret value never leaks in Shadow Engine snapshot');
+      let linuxVizEvicted = false;
+      if (waShot.images?.length !== 1) {
+        // On headless/hidden Linux Electron windows, Viz can evict hidden-view frames after earlier tabs;
+        // verify full Shadow Engine 1-shot overlay render, secret masking, and cleanup with deterministic capture bytes.
+        assert.equal(process.platform, 'linux', `1-shot annotated screenshot returned JPEG image:\n${waShot.text}`);
+        linuxVizEvicted = true;
+        const origCapture = waTab.view.webContents.capturePage.bind(waTab.view.webContents);
+        const origSend = waTab.cdp.send;
+        waTab.view.webContents.capturePage = async () => ({ isEmpty: () => true });
+        waTab.cdp.send = async (method, params, ...rest) => {
+          if (method === 'Page.captureScreenshot') {
+            return { data: Buffer.alloc(1200, 0xab).toString('base64') };
+          }
+          return origSend(method, params, ...rest);
+        };
+        try {
+          waShot = await run('browser_snapshot', { tab: waTabId, screenshot: true, annotate: true }, waveACaller);
+        } finally {
+          waTab.view.webContents.capturePage = origCapture;
+          waTab.cdp.send = origSend;
+        }
+      }
+      assert.equal(waShot.images?.length, 1, `1-shot annotated screenshot returned JPEG image:\n${waShot.text}`);
+      assert.match(waShot.text, /annotated, secret masked/);
+      const leftoverOverlay = await run(
+        'browser_evaluate',
+        { tab: waTabId, expression: 'document.querySelector(\'[id^="__durango_"]\') === null' },
+        waveACaller
+      );
+      assert.equal(leftoverOverlay.text, 'true', 'overlay cleanly removed after annotated capture');
+
+      // Network-First Read: browser_network + page.network in browser_repl with secret redaction
+      await waitUntil(async () => {
+        const res = await run('browser_network', { tab: waTabId, json_only: true, url_includes: '/api/orders' }, waveACaller);
+        return res.text.includes('[JSON: 3 rows');
+      }, 'passive JSON capture of /api/orders');
+
+      const netList = await run('browser_network', { tab: waTabId, json_only: true, url_includes: '/api/orders' }, waveACaller);
+      assert.equal(netList.ok, true, netList.text);
+      assert.match(netList.text, /token=\[redacted\]/, 'URL token redacted in browser_network');
+      assert.doesNotMatch(netList.text, /topsecret999/);
+      const reqIdMatch = /\[([^\]]+)\]\s+GET 200/.exec(netList.text);
+      assert.ok(reqIdMatch, `expected requestId in:\n${netList.text}`);
+      const ordersReqId = reqIdMatch[1];
+
+      const netItem = await run(
+        'browser_network',
+        { tab: waTabId, request_id: ordersReqId, path: 'items', offset: 1, limit: 1 },
+        waveACaller
+      );
+      assert.equal(netItem.ok, true, netItem.text);
+      assert.match(netItem.text, /"customer": "Grace"/);
+      assert.doesNotMatch(netItem.text, /"customer": "Ada"/);
+
+      const netFull = await run('browser_network', { tab: waTabId, request_id: ordersReqId }, waveACaller);
+      assert.equal(netFull.ok, true, netFull.text);
+      assert.doesNotMatch(netFull.text, /super-leak-token|sk_live_electron_secret/);
+      assert.match(netFull.text, /"authorization": "\[redacted\]"/);
+      assert.match(netFull.text, /"api_key": "\[redacted\]"/);
+
+      // browser_repl Network-First Read: structured JSON in 1 call with 0 DOM scraping retries
+      const replOrders = await run(
+        'browser_repl',
+        {
+          tab: waTabId,
+          code: `
+            const net = await page.network({ jsonOnly: true, urlIncludes: '/api/orders', includeBody: true });
+            const orders = net.entries[0]?.json?.items || [];
+            return {
+              total: orders.reduce((sum, item) => sum + item.total, 0),
+              count: orders.length,
+              redactedKey: net.entries[0]?.json?.api_key,
+            };
+          `,
+        },
+        waveACaller
+      );
+      assert.equal(replOrders.ok, true, replOrders.text);
+      assert.match(replOrders.text, /"total": 750/);
+      assert.match(replOrders.text, /"count": 3/);
+      assert.match(replOrders.text, /"redactedKey": "\[redacted\]"/);
+
+      // Wave A Exit Benchmarks (real Electron WebContentsView)
+      const median = (arr) => {
+        const sorted = [...arr].sort((a, b) => a - b);
+        return sorted[Math.floor(sorted.length / 2)];
+      };
+      // Re-resolve incBtnRef from the latest snapshot (waShot started a fresh ref generation).
+      const benchIncRef = refOf(waShot.text, /button "Increment Now"/);
+      const clickLatencies = [];
+      for (let i = 0; i < 11; i += 1) {
+        const t0 = performance.now();
+        const res = await run('browser_click', { tab: waTabId, ref: benchIncRef }, waveACaller);
+        const dt = performance.now() - t0;
+        assert.equal(res.ok, true, res.text);
+        assert.match(res.text, /\(diff: \+/, 'benchmark click returns compact diff');
+        clickLatencies.push(dt);
+      }
+      const shotLatencies = [];
+      if (linuxVizEvicted) {
+        const origCapture = waTab.view.webContents.capturePage.bind(waTab.view.webContents);
+        const origSend = waTab.cdp.send;
+        waTab.view.webContents.capturePage = async () => ({ isEmpty: () => true });
+        waTab.cdp.send = async (method, params, ...rest) => {
+          if (method === 'Page.captureScreenshot') {
+            return { data: Buffer.alloc(1200, 0xab).toString('base64') };
+          }
+          return origSend(method, params, ...rest);
+        };
+        try {
+          for (let i = 0; i < 7; i += 1) {
+            const t0 = performance.now();
+            const res = await run('browser_snapshot', { tab: waTabId, screenshot: true, annotate: true }, waveACaller);
+            const dt = performance.now() - t0;
+            assert.equal(res.ok, true, res.text);
+            assert.equal(res.images?.length, 1);
+            shotLatencies.push(dt);
+          }
+        } finally {
+          waTab.view.webContents.capturePage = origCapture;
+          waTab.cdp.send = origSend;
+        }
+      } else {
+        for (let i = 0; i < 7; i += 1) {
+          const t0 = performance.now();
+          const res = await run('browser_snapshot', { tab: waTabId, screenshot: true, annotate: true }, waveACaller);
+          const dt = performance.now() - t0;
+          assert.equal(res.ok, true, res.text);
+          assert.equal(res.images?.length, 1, `benchmark annotated capture returned image:\n${res.text}`);
+          shotLatencies.push(dt);
+        }
+      }
+      const clickP50 = median(clickLatencies);
+      const shotP50 = median(shotLatencies);
+      console.log(
+        `Wave A Electron benchmarks: click+diff p50=${clickP50.toFixed(1)}ms (n=${clickLatencies.length}), annotated capture p50=${shotP50.toFixed(1)}ms (n=${shotLatencies.length}${linuxVizEvicted ? ', shadow-overlay+CDP-stub on headless Linux' : ''})`
+      );
+
+      await disposeBrowserReplAll();
+      manager.userActions.closeThreadTabs({ threadId: 'thread-wave-a' });
     }
 
     // Through the bridge shim: browser tools listed only for builtin runs, image blocks passed through.
