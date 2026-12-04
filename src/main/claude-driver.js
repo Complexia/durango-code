@@ -6,10 +6,20 @@ import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv
 import { CLAUDE_CHROME_BROWSER_TIPS, claudeChromeLeaseHooks } from './claude-chrome.js';
 import { claudeForegroundWaitHooks } from './claude-foreground-wait.js';
 import {
+  CLAUDE_CONNECTORS_TIP,
+  CLAUDE_CONNECTOR_WAIT_MS,
+  CLAUDE_FRESH_CONNECTOR_WAIT_MS,
+  connectorsStillConnectingNote,
+  createClaudeConnectorStore,
+  readMcpServerStatuses,
+  waitForConnectors,
+} from './claude-connectors.js';
+import {
   loadClaudeMcpServers,
   loadToolsDescription,
   syncClaudeMcpServers,
 } from './claude-on-demand-mcps.js';
+import { getClaudeConnectorsFilePath } from './paths.js';
 import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { emitAgentEvent } from './events.js';
@@ -129,6 +139,82 @@ export const resolveClaudeBinary = () => {
 };
 
 export const claudeSdkSessions = new Map(); // threadId -> session
+// Tracks remote MCP / claude.ai connectors observed on Claude thread sessions
+// so cold starts (after idle eviction, restart, or model/effort switch) wait
+// for them to reconnect before pushing the first user prompt.
+export const claudeConnectorStore = createClaudeConnectorStore({
+  getFilePath: () => process.env.ORION_CLAUDE_CONNECTORS_PATH || getClaudeConnectorsFilePath(),
+});
+
+const createLinkedAbortController = (signals = [], endedPromise = null) => {
+  const controller = new AbortController();
+  const cleanups = [];
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  for (const signal of signals) {
+    if (!signal) continue;
+    if (signal.aborted) {
+      abort();
+      return { signal: controller.signal, dispose: () => {} };
+    }
+    signal.addEventListener('abort', abort, { once: true });
+    cleanups.push(() => signal.removeEventListener('abort', abort));
+  }
+  if (endedPromise && typeof endedPromise.then === 'function') {
+    let active = true;
+    endedPromise.then(() => {
+      if (active) abort();
+    });
+    cleanups.push(() => {
+      active = false;
+    });
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const cleanup of cleanups) cleanup();
+    },
+  };
+};
+
+const claudeSessionOnDemandMcpNames = (session) =>
+  new Set([...Object.keys(session?.orionMcpServers ?? {}), ...(session?.loadedMcpServers ?? [])]);
+
+export const waitForClaudeSessionConnectors = async (
+  session,
+  { resuming = false, runId = null, timeoutMs } = {}
+) => {
+  if (!session?.query || session.ended || session.disposed) {
+    return { waitedMs: 0, missing: [], aborted: Boolean(session?.disposed) };
+  }
+  const expected = claudeConnectorStore.expectedFor(session.threadId);
+  if (!expected.length) return { waitedMs: 0, missing: [], aborted: false };
+  const startSignal = runId ? startingAgentRuns.get(runId)?.abortController?.signal : null;
+  const linked = createLinkedAbortController([session.abortController?.signal, startSignal], session.endedPromise);
+  try {
+    return await waitForConnectors({
+      query: session.query,
+      names: expected,
+      timeoutMs: timeoutMs ?? (resuming ? CLAUDE_CONNECTOR_WAIT_MS : CLAUDE_FRESH_CONNECTOR_WAIT_MS),
+      signal: linked.signal,
+    });
+  } finally {
+    linked.dispose();
+  }
+};
+
+const withConnectorStillConnectingNote = (prompt, content, missing) => {
+  if (!Array.isArray(missing) || !missing.length) return { prompt, content };
+  if (typeof prompt === 'string' && prompt.trimStart().startsWith('/')) return { prompt, content };
+  const note = connectorsStillConnectingNote(missing, { context: 'session' });
+  if (!note) return { prompt, content };
+  const nextPrompt = `${prompt}\n\n${note}`;
+  const nextContent = Array.isArray(content)
+    ? [...content, { type: 'text', text: note }]
+    : [{ type: 'text', text: nextPrompt }];
+  return { prompt: nextPrompt, content: nextContent };
+};
 // Slash commands reported by the CLI (built-ins, .claude/commands, skills,
 // plugins). Keyed by projectPath — custom commands are user+project scoped, so
 // every thread in a project shares one list. Survives session eviction; the
@@ -1570,26 +1656,32 @@ export const finalizeClaudeTurnInner = async (session, resultMessage, turn) => {
   // The run a prompt suggestion arriving after this result belongs to.
   session.lastFinishedRunId = turn.runId;
   finishClaudeTurnReasoning(session, turn);
+  const resultIsError = resultMessage?.is_error === true;
   let changedFiles = [];
-  try {
-    const { summaries, afterSnapshot } = await summarizeChangedFilesWithSnapshot(
-      session.projectPath,
-      turn.snapshot,
-      {
-        toolWrittenPaths: turn.toolWrittenPaths,
-      }
-    );
-    changedFiles = summaries;
+  const [gitSummary, connectorStatuses] = await Promise.all([
+    summarizeChangedFilesWithSnapshot(session.projectPath, turn.snapshot, {
+      toolWrittenPaths: turn.toolWrittenPaths,
+    }).catch(() => null),
+    !resultIsError && !session.disposed && !session.ended
+      ? readMcpServerStatuses(session.query)
+      : Promise.resolve(null),
+  ]);
+  if (gitSummary) {
+    changedFiles = gitSummary.summaries;
     // Reuse the post-turn snapshot captured during summarization so a later
     // harness-initiated turn attributes files changed while the thread sits idle
     // without rescanning and rehashing the working tree a second time.
-    session.lastTurnEndSnapshot = afterSnapshot;
-  } catch {}
+    session.lastTurnEndSnapshot = gitSummary.afterSnapshot;
+  }
+  if (Array.isArray(connectorStatuses)) {
+    claudeConnectorStore.record(session.threadId, connectorStatuses, {
+      exclude: claudeSessionOnDemandMcpNames(session),
+    });
+  }
   const stats = claudeStatsFromResult(resultMessage);
   // Error results (auth failure, max turns, execution error) must not read
   // as a finished run. When subtype is 'success' the error text has already
   // streamed as a chunk via the adapter, so keep the event's message short.
-  const resultIsError = resultMessage?.is_error === true;
   let errorText = null;
   if (resultIsError) {
     const details = Array.isArray(resultMessage.errors)
@@ -2347,7 +2439,20 @@ export const endClaudeSession = (session, error) => {
     fresh
       .start()
       .then(() => syncClaudeOrionMcpServers(fresh, session.orionMcpServers))
-      .then(() => fresh.pushUserMessage(session.firstPrompt, { content: session.firstContent }))
+      .then(() => waitForClaudeSessionConnectors(fresh, { resuming: false }))
+      .then((connectorWait) => {
+        if (fresh.disposed || fresh.ended) return;
+        const outgoing = withConnectorStillConnectingNote(
+          session.firstPrompt,
+          session.firstContent,
+          connectorWait?.aborted ? [] : connectorWait?.missing
+        );
+        fresh.pushUserMessage(outgoing.prompt, {
+          content: outgoing.content,
+          retryPrompt: session.firstPrompt,
+          retryContent: session.firstContent,
+        });
+      })
       .catch((startError) => {
         fresh.dispose();
         endClaudeSession(fresh, startError);
@@ -2508,10 +2613,18 @@ export const createClaudeSdkSession = ({
 
   session.userInputs = createClaudeInputRequests(session);
   session.takeSteerReply = () => takeClaudeSteerReply(session);
-  session.pushUserMessage = (text, { expectResult = true, content = [{ type: 'text', text }] } = {}) => {
+  session.pushUserMessage = (
+    text,
+    {
+      expectResult = true,
+      content = [{ type: 'text', text }],
+      retryPrompt = text,
+      retryContent = content,
+    } = {}
+  ) => {
     if (session.firstPrompt === null) {
-      session.firstPrompt = text;
-      session.firstContent = content;
+      session.firstPrompt = retryPrompt;
+      session.firstContent = retryContent;
     }
     session.lastActivityAt = Date.now();
     if (expectResult) session.resultsOwed += 1;
@@ -2621,6 +2734,7 @@ export const createClaudeSdkSession = ({
             CLAUDE_USER_ACTION_TIP,
             CLAUDE_SECRET_TIP,
             CLAUDE_VISUALS_TIP,
+            CLAUDE_CONNECTORS_TIP,
             THEME_TOOLS_PROMPT_HINT,
             APP_TOOLS_PROMPT_HINT,
             PROJECT_NOTES_PROMPT_HINT,
@@ -2775,6 +2889,8 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     return { ok: true, session: fresh };
   };
 
+  let startedFreshSession = false;
+  let resumingSession = false;
   if (!session) {
     const resumeSessionId =
       existing?.sessionId ??
@@ -2787,6 +2903,8 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     const started = await startFreshSession(resumeSessionId, forkSession);
     if (!started.ok) return { ok: false, error: started.error };
     session = started.session;
+    startedFreshSession = true;
+    resumingSession = Boolean(resumeSessionId);
   }
 
   let mcpErrors;
@@ -2813,12 +2931,19 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
   // background agents" handle. The background work itself remains owned by
   // this persistent session unless the caller explicitly disposes it.
   clearClaudeBackgroundRun(session);
-  const snapshot =
+  // Overlap the git snapshot with waiting for known remote/claude.ai connectors
+  // on freshly spawned processes so resumed sessions don't push the first
+  // prompt before claude.ai MCP servers finish reconnecting.
+  let [snapshot, connectorWait] = await Promise.all([
     initialSnapshot === undefined
-      ? await captureGitChangeSnapshot(input.projectPath)
-      : initialSnapshot;
-  // A stop/steer raced this startup (session/snapshot awaits above) and
-  // aborted the run before its turn was registered anywhere stoppable —
+      ? captureGitChangeSnapshot(input.projectPath)
+      : Promise.resolve(initialSnapshot),
+    startedFreshSession
+      ? waitForClaudeSessionConnectors(session, { resuming: resumingSession, runId })
+      : Promise.resolve(null),
+  ]);
+  // A stop/steer raced this startup (session/snapshot/connector waits above)
+  // and aborted the run before its turn was registered anywhere stoppable —
   // honor it instead of pushing a turn the renderer already settled.
   const abortedStart = startingAgentRuns.get(runId);
   if (abortedStart?.aborted) {
@@ -2836,9 +2961,9 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
     return { ok: true, runId };
   }
   // The persistent session can exit or be disposed while startup awaited
-  // syncClaudeOrionMcpServers or captureGitChangeSnapshot. Never push a turn
-  // into an ended/disposed session (its input queue is closed, which would
-  // leave the thread wedged in 'running' forever).
+  // syncClaudeOrionMcpServers, captureGitChangeSnapshot, or connector readiness.
+  // Never push a turn into an ended/disposed session (its input queue is closed,
+  // which would leave the thread wedged in 'running' forever).
   if (session.ended || session.disposed || claudeSdkSessions.get(threadId) !== session) {
     if (!session.disposed && (claudeSdkSessions.get(threadId) === session || !claudeSdkSessions.has(threadId))) {
       if (claudeSdkSessions.get(threadId) === session) disposeClaudeSdkSession(threadId);
@@ -2857,6 +2982,10 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
         else session.dispose();
         return { ok: false, error: error?.message ?? String(error) };
       }
+      connectorWait = await waitForClaudeSessionConnectors(session, {
+        resuming: Boolean(resumeSessionId),
+        runId,
+      });
       const abortedAfterRestart = startingAgentRuns.get(runId);
       if (abortedAfterRestart?.aborted) {
         if (
@@ -2892,7 +3021,16 @@ export const runClaudeSdkTurn = async ({ sender, input, model, runId, initialSna
       sessionId: session.sessionId,
     });
   }
-  session.pushUserMessage(prompt, { content });
+  const outgoing = withConnectorStillConnectingNote(
+    prompt,
+    content,
+    connectorWait?.aborted ? [] : connectorWait?.missing
+  );
+  session.pushUserMessage(outgoing.prompt, {
+    content: outgoing.content,
+    retryPrompt: prompt,
+    retryContent: content,
+  });
   // Notifications that landed while the thread sat idle (and never re-invoked
   // the model) surface in this turn — the model reads them here anyway.
   flushPendingClaudeTaskNotifications(session, turn);

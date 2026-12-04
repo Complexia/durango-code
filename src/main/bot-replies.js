@@ -6,6 +6,15 @@ import { DurangoError } from './durango-client.js';
 import { answeredRequestSummary } from './durango-dispatch.js';
 import { selectFinalMessage } from '../report-clip.js';
 import { claudePermissionOptionsForAccessMode, fullAccessApproves, withClaudeEnv } from './claude-env.js';
+import {
+  CLAUDE_CONNECTORS_MAX,
+  CLAUDE_CONNECTOR_WAIT_MS as BOT_CONNECTOR_WAIT_MS,
+  abortableSleep,
+  connectedConnectorsOf,
+  connectorsStillConnectingNote,
+  readConnectors,
+  waitForConnectors,
+} from './claude-connectors.js';
 import { loadClaudeMcpServers, loadToolsDescription, syncClaudeMcpServers } from './claude-on-demand-mcps.js';
 import { zodShapeForInputSchema } from './json-schema-zod.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
@@ -460,138 +469,13 @@ export const botCacheColdMs = (baseEnv) => {
 };
 
 // --- connectors across replies ---------------------------------------------------------
-// Every bot reply is a new Claude Code process (a kept session is resumed by
-// id, not kept running). A new process connects its MCP servers again, and the
-// claude.ai connectors (Gmail, Calendar, Drive…) only appear about a second
-// after it starts: before that they aren't even listed as connecting. Claude
-// Code doesn't hold a streaming-input session's first message for them, so a
-// resumed session's first message told the model those servers "have
-// disconnected" and their tools were removed, and the bot told the person
-// Gmail was disconnected while it came back seconds later. So a reply waits,
-// before its first message, for the connectors the bot's last reply had.
-
-/** The longest a reply waits for its connectors before its first message (it goes on as soon as they're up). */
-export const BOT_CONNECTOR_WAIT_MS = 10_000;
-const BOT_CONNECTOR_POLL_MS = 150;
-const BOT_CONNECTORS_MAX = 40;
-const REMOTE_MCP_TYPES = new Set(['http', 'sse', 'claudeai-proxy']);
-
-/**
- * Remote MCP servers (claude.ai connectors, http/sse servers): they connect over
- * the network when a process starts. Local (stdio) servers aren't waited for:
- * they're listed as connecting from the start and some take many seconds.
- */
-const isRemoteMcpServer = (status) =>
-  status?.scope === 'claudeai' || /^claude\.ai /.test(str(status?.name)) || REMOTE_MCP_TYPES.has(str(status?.config?.type));
-
-/** The names of the connected remote MCP servers in a mcpServerStatus() list (excluding on-demand servers loaded via load_tools). Pure. */
-export const connectedConnectorsOf = (statuses, { exclude = null } = {}) => {
-  const skip = exclude instanceof Set ? exclude : Array.isArray(exclude) ? new Set(exclude) : null;
-  return Array.isArray(statuses)
-    ? [
-        ...new Set(
-          statuses
-            .filter(
-              (status) =>
-                status?.status === 'connected' &&
-                isRemoteMcpServer(status) &&
-                (!skip || !skip.has(str(status?.name)))
-            )
-            .map((status) => str(status.name))
-            .filter(Boolean)
-        ),
-      ]
-        .sort()
-        .slice(0, BOT_CONNECTORS_MAX)
-    : [];
-};
+// Shared with regular Durango Code threads in claude-connectors.js. Re-exported
+// here so existing imports and tests keep working unchanged.
+export { BOT_CONNECTOR_WAIT_MS, connectedConnectorsOf, connectorsStillConnectingNote, waitForConnectors };
 
 /** A kept session's recorded connectors (bot-sessions state), cleaned. Pure. */
 export const keptConnectorsOf = (state) =>
-  Array.isArray(state?.connectors) ? [...new Set(state.connectors.filter((name) => typeof name === 'string' && name))].slice(0, BOT_CONNECTORS_MAX) : [];
-
-const abortableSleep = (ms, signal) =>
-  new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const timer = setTimeout(done, ms);
-    function done() {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', done);
-      resolve();
-    }
-    signal?.addEventListener('abort', done, { once: true });
-  });
-
-/**
- * `promise`'s value, or `fallback` after `ms` or once `signal` aborts (a status
- * call to a process that died never answers).
- */
-const within = async (promise, ms, fallback, signal = null) => {
-  let timer;
-  let onAbort;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve(fallback), Math.max(0, ms));
-        if (signal) {
-          onAbort = () => resolve(fallback);
-          if (signal.aborted) onAbort();
-          else signal.addEventListener('abort', onAbort, { once: true });
-        }
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-};
-
-/**
- * Waits until each named server is listed by query.mcpServerStatus() and no
- * longer connecting (connected, failed, needs sign-in…), or `timeoutMs` passes.
- * → { waitedMs, missing, aborted }: `missing` are the names not connected when
- * it stopped, from the last status it read. Nothing read at all (an older SDK
- * without mcpServerStatus, a first call that fails or never answers) ends the
- * wait with nothing known missing. A read that doesn't answer in time (at
- * least `pollMs`), or fails, after one answered ends it with what the last
- * answer said. `signal` ends it at once (`aborted`).
- */
-export const waitForConnectors = async ({
-  query,
-  names,
-  timeoutMs = BOT_CONNECTOR_WAIT_MS,
-  pollMs = BOT_CONNECTOR_POLL_MS,
-  signal,
-  now = () => Date.now(),
-  sleep = abortableSleep,
-}) => {
-  const wanted = Array.isArray(names) ? names.filter(Boolean) : [];
-  if (signal?.aborted) return { waitedMs: 0, missing: [], aborted: true };
-  if (!wanted.length || typeof query?.mcpServerStatus !== 'function') return { waitedMs: 0, missing: [], aborted: false };
-  const started = now();
-  const elapsed = () => now() - started;
-  let byName = null; // the last status read
-  for (;;) {
-    if (signal?.aborted) return { waitedMs: elapsed(), missing: [], aborted: true };
-    // Each read gets at least one poll's time to answer, so the last one (at
-    // the limit) isn't cut off by the call's own latency.
-    let statuses = null;
-    try {
-      statuses = await within(Promise.resolve(query.mcpServerStatus()), Math.max(pollMs, timeoutMs - elapsed()), null, signal);
-    } catch {}
-    if (signal?.aborted) return { waitedMs: elapsed(), missing: [], aborted: true };
-    if (!Array.isArray(statuses)) {
-      if (!byName) return { waitedMs: elapsed(), missing: [], aborted: false };
-      break;
-    }
-    byName = new Map(statuses.map((status) => [str(status?.name), str(status?.status)]));
-    const unsettled = wanted.filter((name) => !byName.has(name) || byName.get(name) === 'pending');
-    if (!unsettled.length || elapsed() >= timeoutMs) break;
-    await sleep(Math.min(pollMs, Math.max(0, timeoutMs - elapsed())), signal);
-  }
-  return { waitedMs: elapsed(), missing: wanted.filter((name) => byName.get(name) !== 'connected'), aborted: false };
-};
+  Array.isArray(state?.connectors) ? [...new Set(state.connectors.filter((name) => typeof name === 'string' && name))].slice(0, CLAUDE_CONNECTORS_MAX) : [];
 
 // --- warm processes --------------------------------------------------------------------
 // People text a bot several messages in a row. A reply's Claude Code process
@@ -705,23 +589,6 @@ export const createWarmClaudeProcesses = ({
     },
   };
 };
-
-/** The connected remote MCP servers of a running query, or null (no answer within a second, an older SDK). */
-const readConnectors = async (query, { exclude = null } = {}) => {
-  if (typeof query?.mcpServerStatus !== 'function') return null;
-  try {
-    const statuses = await within(query.mcpServerStatus(), 1_000, null);
-    return Array.isArray(statuses) ? connectedConnectorsOf(statuses, { exclude }) : null;
-  } catch {
-    return null;
-  }
-};
-
-/** For a reply whose connectors weren't up when it started (waitForConnectors' `missing`). Pure. */
-export const connectorsStillConnectingNote = (missing) =>
-  missing.length
-    ? `(Connectors not connected yet as this reply starts: ${missing.join(', ')}. They connect again at the start of every reply and usually come back within seconds, so their tools may be listed as removed or their servers as disconnected for now. Before you tell the person one is unavailable, call ToolSearch for its tools, which waits for servers that are still connecting, and try again.)`
-    : '';
 
 /**
  * Appended to a Claude Code bot reply's instructions: the connectors are this

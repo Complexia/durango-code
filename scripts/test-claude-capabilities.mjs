@@ -6,15 +6,19 @@ import path from 'node:path';
 import { claudeNoticeActivity, claudeUserContent, createClaudeInputRequests } from '../src/main/claude-input.js';
 import {
   CLAUDE_SESSION_IDLE_EVICT_MS,
+  claudeConnectorStore,
   createClaudeSdkSession,
   evictIdleClaudeSdkSessions,
+  finalizeClaudeTurnInner,
   hasIdleEvictionTimer,
   interruptClaudeSdkRun,
   supportsClaudeSdkRuntime,
   claudeSdkOptionsForInput,
   steerClaudeSdkRun,
   claudeSdkSessions,
+  waitForClaudeSessionConnectors,
 } from '../src/main/claude-driver.js';
+import { startingAgentRuns } from '../src/main/run-registry.js';
 import { claudeModelArgForContextWindow } from '../src/main/models.js';
 import { CLAUDE_CHROME_CLASSIFIER_FLOOR_ENV, withClaudeEnv } from '../src/main/claude-env.js';
 
@@ -272,6 +276,131 @@ try {
     const stopped = await interruptClaudeSdkRun('stuck-run-1', { terminateBackground: true });
     assert.equal(stopped, true, 'interruptClaudeSdkRun catches teardown timeout and resolves true');
     assert.equal(claudeSdkSessions.has('stuck-stop-thread'), false);
+  }
+
+  // --- Remote / claude.ai connector tracking & cold-resume readiness wait ---
+  {
+    const prevConnectorsPath = process.env.ORION_CLAUDE_CONNECTORS_PATH;
+    process.env.ORION_CLAUDE_CONNECTORS_PATH = path.join(dir, 'claude-connectors.json');
+    claudeConnectorStore.reset();
+    try {
+      const completedSession = createClaudeSdkSession({
+        sender,
+        threadId: 'connector-thread-1',
+        projectPath: dir,
+        model,
+        input: {
+          orionMcpServers: { 'durango-notion': { type: 'http', url: 'https://durango.sh/mcp' } },
+        },
+      });
+      completedSession.loadedMcpServers = ['durango-notion'];
+      completedSession.query = {
+        mcpServerStatus: async () => [
+          { name: 'claude.ai Gmail', status: 'connected', scope: 'claudeai', config: { type: 'claudeai-proxy' } },
+          { name: 'durango-notion', status: 'connected', scope: 'dynamic', config: { type: 'http' } },
+          { name: 'railway', status: 'connected', scope: 'user', config: { type: 'stdio' } },
+        ],
+      };
+      const turnState = {
+        runId: 'connector-run-1',
+        snapshot: null,
+        toolWrittenPaths: new Set(),
+        reasoningActive: false,
+        pendingReasoning: '',
+        reasoningTimer: null,
+        reasoningSeq: 0,
+      };
+      await finalizeClaudeTurnInner(
+        completedSession,
+        { type: 'result', subtype: 'success', is_error: false },
+        turnState
+      );
+      await claudeConnectorStore.flush();
+      assert.deepEqual(
+        claudeConnectorStore.expectedFor('connector-thread-1'),
+        ['claude.ai Gmail'],
+        'records claude.ai connectors while excluding on-demand and local stdio servers'
+      );
+
+      // Cold resume polls until claude.ai Gmail connects.
+      let statusChecks = 0;
+      const coldResumedSession = {
+        threadId: 'connector-thread-1',
+        ended: false,
+        disposed: false,
+        abortController: new AbortController(),
+        endedPromise: new Promise(() => {}),
+        query: {
+          mcpServerStatus: async () => {
+            statusChecks += 1;
+            return statusChecks < 2
+              ? [{ name: 'railway', status: 'pending', config: { type: 'stdio' } }]
+              : [{ name: 'claude.ai Gmail', status: 'connected', scope: 'claudeai', config: { type: 'claudeai-proxy' } }];
+          },
+        },
+      };
+      const ready = await waitForClaudeSessionConnectors(coldResumedSession, {
+        resuming: true,
+        timeoutMs: 3_000,
+      });
+      assert.equal(ready.aborted, false);
+      assert.deepEqual(ready.missing, []);
+      assert.ok(statusChecks >= 2, 'polled mcpServerStatus until claude.ai Gmail connected');
+
+      // If the spawned process dies before connecting, endedPromise aborts the wait immediately.
+      let resolveEnded;
+      const dyingSession = {
+        threadId: 'connector-thread-1',
+        ended: false,
+        disposed: false,
+        abortController: new AbortController(),
+        endedPromise: new Promise((resolve) => {
+          resolveEnded = resolve;
+        }),
+        query: {
+          mcpServerStatus: () => new Promise(() => {}),
+        },
+      };
+      setTimeout(() => resolveEnded(), 25);
+      const diedWait = await waitForClaudeSessionConnectors(dyingSession, {
+        resuming: true,
+        timeoutMs: 5_000,
+      });
+      assert.equal(diedWait.aborted, true, 'dead process aborts connector wait immediately via endedPromise');
+
+      // If the user clicks Stop during startup, startingAgentRuns abortController aborts the wait immediately.
+      const startController = new AbortController();
+      startingAgentRuns.set('connector-stop-run', {
+        aborted: false,
+        threadId: 'connector-thread-1',
+        abortController: startController,
+      });
+      try {
+        const slowSession = {
+          threadId: 'connector-thread-1',
+          ended: false,
+          disposed: false,
+          abortController: new AbortController(),
+          endedPromise: new Promise(() => {}),
+          query: {
+            mcpServerStatus: () => new Promise(() => {}),
+          },
+        };
+        setTimeout(() => startController.abort(new Error('stopped')), 25);
+        const stoppedWait = await waitForClaudeSessionConnectors(slowSession, {
+          resuming: true,
+          runId: 'connector-stop-run',
+          timeoutMs: 5_000,
+        });
+        assert.equal(stoppedWait.aborted, true, 'Stop during startup aborts connector wait immediately');
+      } finally {
+        startingAgentRuns.delete('connector-stop-run');
+      }
+    } finally {
+      claudeConnectorStore.reset();
+      if (prevConnectorsPath === undefined) delete process.env.ORION_CLAUDE_CONNECTORS_PATH;
+      else process.env.ORION_CLAUDE_CONNECTORS_PATH = prevConnectorsPath;
+    }
   }
 
   console.log('Claude capabilities tests passed');
