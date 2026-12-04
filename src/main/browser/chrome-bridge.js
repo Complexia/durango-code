@@ -999,6 +999,7 @@ export const createChromeBridge = ({
       title: raw.title || '',
       active: Boolean(raw.active),
       loading: Boolean(raw.loading),
+      navEpoch: 0,
       focusEmulated: false,
       queuedMutatingCount: 0,
       getUrl() {
@@ -1350,6 +1351,7 @@ export const createChromeBridge = ({
           notifyNavigationEvent(tab, 'load');
         } else if (message.changeInfo?.status === 'loading') {
           tab.loading = true;
+          tab.navEpoch = (tab.navEpoch ?? 0) + 1;
         }
         scheduleState();
       }
@@ -1454,9 +1456,25 @@ export const createChromeBridge = ({
       const tab = id ? tabs.get(id) : null;
       if (!tab) return;
       const { method, params = {}, sessionId = null } = message;
-      if (method === 'Page.frameNavigated' && !sessionId && !params.frame?.parentId) {
+      if (method === 'Page.frameRequestedNavigation' && !sessionId) {
+        if (!tab.mainFrameId || !params.frameId || params.frameId === tab.mainFrameId) {
+          tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+        }
+      } else if (method === 'Page.frameStartedLoading' && !sessionId) {
+        if (!tab.mainFrameId || !params.frameId || params.frameId === tab.mainFrameId) {
+          tab.loading = true;
+          tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+        }
+      } else if (method === 'Page.frameStoppedLoading' && !sessionId) {
+        if (!tab.mainFrameId || !params.frameId || params.frameId === tab.mainFrameId) {
+          tab.loading = false;
+          notifyNavigationEvent(tab, 'load');
+          scheduleState();
+        }
+      } else if (method === 'Page.frameNavigated' && !sessionId && !params.frame?.parentId) {
         if (typeof params.frame?.id === 'string' && params.frame.id) tab.mainFrameId = params.frame.id;
         if (typeof params.frame?.url === 'string') tab.url = params.frame.url;
+        tab.navEpoch = (tab.navEpoch ?? 0) + 1;
         if (tab.pendingPress) tab.pendingPress.cancel = true;
         tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();

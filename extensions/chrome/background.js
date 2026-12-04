@@ -13,6 +13,9 @@ const TAB_GROUP_COLOR = 'blue';
 const TELEMETRY_MAX = 100;
 
 const FORWARDED_CDP_EVENTS = new Set([
+  'Page.frameRequestedNavigation',
+  'Page.frameStartedLoading',
+  'Page.frameStoppedLoading',
   'Page.frameNavigated',
   'Page.navigatedWithinDocument',
   'Page.loadEventFired',

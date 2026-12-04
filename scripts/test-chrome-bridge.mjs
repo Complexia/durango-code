@@ -778,6 +778,7 @@ try {
     let closeShouldError = false;
     let scrollIntoViewCallsDuringAnnotate = 0;
     let trackingAnnotate = false;
+    let delayedEnterNav = null;
     const runtimeEvalExprs = [];
     const rpcLog = [];
     const mockTelemetryByTab = new Map();
@@ -998,6 +999,53 @@ try {
             } else if (method === 'Runtime.evaluate') {
               const expr = String(params?.expression || '');
               runtimeEvalExprs.push(expr);
+              if (delayedEnterNav && expr.includes('MutationObserver')) {
+                // Simulate navigation tearing down the old page's JS context mid-SPA settle
+                // before tab_updated(loading) even arrives, then transitioning to the new page.
+                const nav = delayedEnterNav;
+                sendToBridge({ id: req.id, ok: false, error: 'Execution context was destroyed.' });
+                setTimeout(() => {
+                  const target = mockTabs.get(tabId);
+                  if (target) {
+                    target.url = nav.targetUrl;
+                    target.title = nav.targetTitle;
+                    target.loading = true;
+                  }
+                  sendToBridge({
+                    event: 'cdp_event',
+                    tabId,
+                    method: 'Page.frameNavigated',
+                    params: { frame: { id: 'main-frame', url: nav.targetUrl } },
+                  });
+                }, 40);
+                setTimeout(() => {
+                  const target = mockTabs.get(tabId);
+                  if (target) target.loading = false;
+                  sendToBridge({
+                    event: 'cdp_event',
+                    tabId,
+                    method: 'Page.loadEventFired',
+                    params: {},
+                  });
+                }, 110);
+                idx = clientBuf.indexOf('\n');
+                continue;
+              }
+              if (delayedEnterNav && expr.includes('readyState: document.readyState')) {
+                const target = mockTabs.get(tabId);
+                const ready = target && !target.loading && target.url === delayedEnterNav.targetUrl;
+                reply({
+                  result: {
+                    value: {
+                      readyState: ready ? 'complete' : 'loading',
+                      url: target?.url || 'about:blank',
+                      title: target?.title || '',
+                    },
+                  },
+                });
+                idx = clientBuf.indexOf('\n');
+                continue;
+              }
               if (expr.includes('devicePixelRatio')) {
                 reply({ result: { type: 'number', value: 2 } });
                 idx = clientBuf.indexOf('\n');
@@ -1093,12 +1141,20 @@ try {
       assert.equal(bridge.findTab('c1')?.title, 'Café Inbox', 'bridge StringDecoder preserves split UTF-8 Café');
     }
 
-    // Status lists user Chrome tab c1 as read-only when durango-chrome is permitted
+    // Status hides personal unshared Chrome tabs by default (showing only count + opt-in hint),
+    // and lists them when `include_user_tabs: true` is passed.
     const status1 = await runBrowserTool('browser_status', {}, CHROME_CTX);
     assert.equal(status1.ok, true);
     assert.match(status1.text, /Signed-in Chrome \(Durango Extension\)/);
-    assert.match(status1.text, /c1 · https:\/\/mail\.example\.com\/inbox/);
-    assert.match(status1.text, /read-only/);
+    assert.match(status1.text, /1 personal user Chrome tab hidden/);
+    assert.match(status1.text, /include_user_tabs: true/);
+    assert.doesNotMatch(status1.text, /mail\.example\.com\/inbox/, 'personal user Chrome URL hidden by default');
+
+    const statusAll = await runBrowserTool('browser_status', { include_user_tabs: true }, CHROME_CTX);
+    assert.equal(statusAll.ok, true);
+    assert.match(statusAll.text, /Signed-in Chrome \(Durango Extension\)/);
+    assert.match(statusAll.text, /c1 · https:\/\/mail\.example\.com\/inbox/);
+    assert.match(statusAll.text, /read-only/);
 
     // Finding 10: browser_console / browser_network with clear: true refused on unshared user tab & read-only
     const clearUnsharedConsole = await runBrowserTool('browser_console', { tab: 'c1', clear: true }, CHROME_CTX);
@@ -1453,6 +1509,47 @@ try {
       assert.match(diffed.text, /\(diff: \+1\/-0 lines/);
       assert.match(diffed.text, /\+ - alertdialog "Get live account"/);
 
+      // Plain-text / JSON response pages (<pre> with no interactive controls) show >400 chars without cutting off
+      const jsonPayload = JSON.stringify(
+        {
+          args: {},
+          headers: { Accept: 'text/html', Host: 'httpbin.org', 'User-Agent': 'x'.repeat(350) },
+          form: { custname: 'Durango Bridge Test', size: 'medium', topping: ['bacon', 'cheese'] },
+        },
+        null,
+        2
+      );
+      assert.ok(jsonPayload.length > 500, 'test JSON payload exceeds normal 400-char TEXT_MAX');
+      const plainTextNodes = [
+        { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'], backendDOMNodeId: 1 },
+        { nodeId: '2', parentId: '1', role: { value: 'pre' }, childIds: ['3'], backendDOMNodeId: 2 },
+        { nodeId: '3', parentId: '2', role: { value: 'StaticText' }, name: { value: jsonPayload } },
+      ];
+      const plainSnap = buildSnapshot({
+        tabId: 'c2',
+        url: 'https://httpbin.org/post',
+        title: '',
+        nodes: plainTextNodes,
+        allocateRef: (id) => `e${id}`,
+      });
+      assert.match(plainSnap.text, /Durango Bridge Test/, 'plain-text JSON page preserves full body beyond 400 chars');
+      assert.match(plainSnap.text, /cheese/, 'plain-text JSON page preserves trailing form fields');
+
+      // Normal interactive pages still cap individual StaticText nodes at 400 chars
+      const interactiveLongNodes = [
+        { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '3'], backendDOMNodeId: 1 },
+        { nodeId: '2', parentId: '1', role: { value: 'button' }, name: { value: 'Submit' }, backendDOMNodeId: 2 },
+        { nodeId: '3', parentId: '1', role: { value: 'StaticText' }, name: { value: `${'a'.repeat(450)}TAIL_MARKER` } },
+      ];
+      const interactiveSnap = buildSnapshot({
+        tabId: 'c2',
+        url: 'https://example.com/form',
+        title: 'Form',
+        nodes: interactiveLongNodes,
+        allocateRef: (id) => `e${id}`,
+      });
+      assert.doesNotMatch(interactiveSnap.text, /TAIL_MARKER/, 'normal interactive pages keep 400-char text cap');
+
       // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.1.0')
       const extStatus = getChromeExtensionStatus({
         userDataDir: path.join(testRoot, 'userData'),
@@ -1537,6 +1634,142 @@ try {
         runtimeEvalExprs.some((e) => e.includes('payload.tag') && e.includes('{"tag":"epc"}')),
         `expected parameterized page.evaluate(fn, arg) serialization, got: ${JSON.stringify(runtimeEvalExprs)}`
       );
+
+      // browser_type with submit: true waits for late-starting navigation (context destroyed + load)
+      // and reports the new URL and title instead of the stale pre-submit URL.
+      {
+        const tabC2 = bridge.findTab('c2');
+        assert.ok(tabC2, 'c2 exists');
+        const snapBefore = await runBrowserTool('browser_snapshot', { tab: 'c2' }, CHROME_CTX);
+        assert.equal(snapBefore.ok, true);
+        const searchRefMatch = snapBefore.text.match(/textbox "Search" \[ref=(e\d+)\]/);
+        assert.ok(searchRefMatch, `expected Search textbox ref in:\n${snapBefore.text}`);
+        delayedEnterNav = {
+          targetUrl: 'https://en.wikipedia.org/wiki/Durango,_Colorado',
+          targetTitle: 'Durango, Colorado - Wikipedia',
+        };
+        try {
+          const typed = await runBrowserTool(
+            'browser_type',
+            { tab: 'c2', ref: searchRefMatch[1], text: 'Durango Colorado', submit: true },
+            CHROME_CTX
+          );
+          assert.equal(typed.ok, true, typed.text);
+          assert.match(
+            typed.text,
+            /Now at https:\/\/en\.wikipedia\.org\/wiki\/Durango,_Colorado · "Durango, Colorado - Wikipedia"/,
+            `browser_type(submit:true) must wait for navigation and report new URL/title, got:\n${typed.text}`
+          );
+        } finally {
+          delayedEnterNav = null;
+        }
+      }
+
+      // browser_repl: page.use(openedObj), browser.close(openedObj), screenshot only attached when returned,
+      // and newly opened tabs are automatically closed when a script fails.
+      {
+        // 1) page.use(opened) & browser.close(opened) accept the object returned by browser.open()
+        const replTabObj = await runBrowserTool(
+          'browser_repl',
+          {
+            code: `
+              const opened = await browser.open('https://example.com/tab-obj', { target: 'chrome', newTab: true });
+              const used = page.use(opened);
+              const snap = await page.snapshot();
+              await browser.close(opened);
+              return { tabId: opened.tabId, used, hasRefs: snap.refs.length > 0 };
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replTabObj.ok, true, replTabObj.text);
+        assert.match(replTabObj.text, /"hasRefs": true/);
+        const openedIdMatch = replTabObj.text.match(/"tabId": "(c\d+)"/);
+        assert.ok(openedIdMatch, replTabObj.text);
+        assert.match(replTabObj.text, new RegExp(`"used": "${openedIdMatch[1]}"`));
+        assert.equal(bridge.findTab(openedIdMatch[1]), null, 'browser.close(opened) closed the opened tab');
+
+        // 2) page.use({ bogus: 1 }) throws a clear TypeError instead of stringifying "[object Object]"
+        const replBadUse = await runBrowserTool(
+          'browser_repl',
+          { code: `page.use({ bogus: 1 });` },
+          CHROME_CTX
+        );
+        assert.equal(replBadUse.ok, false);
+        assert.match(replBadUse.text, /page\.use\(\) expects/i);
+        assert.doesNotMatch(replBadUse.text, /\[object Object\]/);
+
+        // 3) Screenshot inside browser_repl is NOT attached unless returned by the script
+        const replUnreturnedShot = await runBrowserTool(
+          'browser_repl',
+          {
+            tab: 'c2',
+            code: `
+              const s = await page.snapshot({ screenshot: true });
+              return { tookShot: Boolean(s.image), refs: s.refs.length };
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replUnreturnedShot.ok, true, replUnreturnedShot.text);
+        assert.match(replUnreturnedShot.text, /"tookShot": true/);
+        assert.equal(replUnreturnedShot.images, undefined, 'unreturned screenshot must NOT attach image to tool reply');
+
+        // 4) Returning snap or snap.image DOES attach the image (and hides internal marker)
+        const replReturnedShot = await runBrowserTool(
+          'browser_repl',
+          {
+            tab: 'c2',
+            code: `
+              const s = await page.snapshot({ screenshot: true });
+              return { shot: s.image };
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replReturnedShot.ok, true, replReturnedShot.text);
+        assert.ok(Array.isArray(replReturnedShot.images) && replReturnedShot.images.length === 1, 'returned image is attached');
+        assert.equal(replReturnedShot.images[0].data, SAMPLE_JPEG_BASE64);
+        assert.doesNotMatch(replReturnedShot.text, /__browserReplImageId/, 'internal image id marker is stripped');
+        assert.match(replReturnedShot.text, /"attached": true/);
+
+        // 5) Failed script closes newly opened tabs and reports it (without closing pre-existing tab c2)
+        const tabsBeforeFail = new Set(bridge.tabsVisibleTo(CHROME_CTX).map((t) => t.id));
+        const replFailCleanup = await runBrowserTool(
+          'browser_repl',
+          {
+            code: `
+              const opened = await browser.open('https://example.com/will-fail', { target: 'chrome', newTab: true });
+              throw new Error('boom after opening ' + opened.tabId);
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replFailCleanup.ok, false);
+        assert.match(replFailCleanup.text, /boom after opening (c\d+)/);
+        const leakedId = replFailCleanup.text.match(/boom after opening (c\d+)/)[1];
+        assert.match(replFailCleanup.text, new RegExp(`Closed tab opened before the error: ${leakedId}`));
+        assert.equal(bridge.findTab(leakedId), null, 'failed browser_repl script closed its newly opened tab');
+        assert.ok(bridge.findTab('c2'), 'pre-existing tab c2 was NOT closed by failed script');
+        const tabsAfterFail = new Set(bridge.tabsVisibleTo(CHROME_CTX).map((t) => t.id));
+        assert.deepEqual([...tabsAfterFail].sort(), [...tabsBeforeFail].sort(), 'no tabs leaked after failed script');
+
+        // 6) browser.status({ includeUserTabs: true }) works from inside browser_repl
+        const replStatus = await runBrowserTool(
+          'browser_repl',
+          {
+            code: `
+              const compact = await browser.status();
+              const expanded = await browser.status({ includeUserTabs: true });
+              return { compact, expanded };
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replStatus.ok, true, replStatus.text);
+        assert.match(replStatus.text, /"compact":/);
+        assert.match(replStatus.text, /"expanded":/);
+      }
 
       // Subframe Page.navigatedWithinDocument must NOT overwrite main tab.url (e.g., Gmail contacts hovercard iframe)
       const tabC2 = bridge.findTab('c2');

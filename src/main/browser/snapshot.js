@@ -12,6 +12,7 @@ export const SNAPSHOT_MIN_MAX_CHARS = 2_000;
 export const SNAPSHOT_MAX_MAX_CHARS = 60_000;
 const NAME_MAX = 200;
 const TEXT_MAX = 400;
+const PLAIN_TEXT_MAX = 8_000;
 
 const TEXT_ROLES = new Set(['StaticText', 'text']);
 const SKIPPED_ROLES = new Set(['InlineTextBox', 'LineBreak', 'ListMarker']);
@@ -274,7 +275,7 @@ export const buildSnapshot = ({
       if (node.ignored) return childItems();
       const name = clean(node.name?.value);
       if (TEXT_ROLES.has(role)) {
-        const text = clean(node.name?.value, TEXT_MAX);
+        const text = clean(node.name?.value, PLAIN_TEXT_MAX);
         return text ? [{ text }] : [];
       }
       if (DOCUMENT_ROLES.has(role)) return childItems();
@@ -309,7 +310,7 @@ export const buildSnapshot = ({
     for (const item of items) {
       const last = merged[merged.length - 1];
       if (item.text !== undefined && last?.text !== undefined) {
-        last.text = clean(`${last.text} ${item.text}`, TEXT_MAX);
+        last.text = clean(`${last.text} ${item.text}`, PLAIN_TEXT_MAX);
       } else {
         merged.push(item.text !== undefined ? { text: item.text } : item);
       }
@@ -340,12 +341,44 @@ export const buildSnapshot = ({
     visibleItems = filterInteractive(visibleItems, null);
   }
 
+  const resolvedUrl = url || 'about:blank';
+  const cleanTitle = clean(title) || '';
+  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)}`, ...notes];
+  const budget = clampSnapshotMaxChars(maxChars);
+  const headerLen = header.join('\n').length;
+
+  // Pages that are mostly plain text (e.g. raw JSON/text API responses wrapped in
+  // <pre> with no interactive controls) benefit from showing far more than 400 chars
+  // per text node so the caller does not need a follow-up evaluate call to read them.
+  let elementCount = 0;
+  let interactiveCount = 0;
+  let textNodeCount = 0;
+  const countStats = (items) => {
+    for (const item of items) {
+      if (item.text !== undefined) {
+        textNodeCount += 1;
+      } else {
+        elementCount += 1;
+        if (INTERACTIVE_ROLES.has(String(item.role || '').toLowerCase())) {
+          interactiveCount += 1;
+        }
+        if (item.children?.length) countStats(item.children);
+      }
+    }
+  };
+  countStats(visibleItems);
+  const isMostlyPlainText = interactiveCount === 0 && elementCount <= 4 && textNodeCount > 0;
+  const textLimit = isMostlyPlainText
+    ? Math.min(PLAIN_TEXT_MAX, Math.max(TEXT_MAX, Math.floor((budget - headerLen - 64) * 0.85)))
+    : TEXT_MAX;
+
   const lines = [];
   const serialize = (items, depth) => {
     const indent = '  '.repeat(depth);
     for (const item of items) {
       if (item.text !== undefined) {
-        lines.push(`${indent}- text ${JSON.stringify(item.text)}`);
+        const rendered = item.text.length > textLimit ? `${item.text.slice(0, textLimit - 1)}…` : item.text;
+        lines.push(`${indent}- text ${JSON.stringify(rendered)}`);
         continue;
       }
       const parts = [`${indent}- ${item.role}`];
@@ -358,9 +391,6 @@ export const buildSnapshot = ({
   };
   serialize(visibleItems, 0);
 
-  const resolvedUrl = url || 'about:blank';
-  const cleanTitle = clean(title) || '';
-  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)}`, ...notes];
   if (lines.length === 0) {
     lines.push(
       queryTokens.length > 0
@@ -369,16 +399,26 @@ export const buildSnapshot = ({
     );
   }
 
-  const budget = clampSnapshotMaxChars(maxChars);
-  let used = header.join('\n').length;
+  let used = headerLen;
   let kept = 0;
+  const keptLines = [];
   for (const line of lines) {
-    if (used + 1 + line.length > budget) break;
+    if (used + 1 + line.length > budget) {
+      // Never drop the very first line on a mostly plain-text page if JSON escaping
+      // pushed a single long text node slightly past the budget.
+      if (kept === 0 && isMostlyPlainText) {
+        const avail = Math.max(80, budget - used - 4);
+        keptLines.push(`${line.slice(0, avail - 2)}…"`);
+        kept = 1;
+      }
+      break;
+    }
     used += 1 + line.length;
+    keptLines.push(line);
     kept += 1;
   }
   const truncatedLines = lines.length - kept;
-  const output = [...header, ...lines.slice(0, kept)];
+  const output = [...header, ...keptLines];
   if (truncatedLines > 0) {
     output.push(`… ${truncatedLines} more lines (pass a larger max_chars, up to ${SNAPSHOT_MAX_MAX_CHARS}, to see them)`);
   }

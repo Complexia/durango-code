@@ -79,6 +79,7 @@ const CAMEL_TO_SNAKE = Object.freeze({
   urlIncludes: 'url_includes',
   failedOnly: 'failed_only',
   promptText: 'prompt_text',
+  includeUserTabs: 'include_user_tabs',
 });
 
 const INTERACTIVE_ROLES = new Set([
@@ -183,6 +184,57 @@ export const extractOpenedTabId = (text) => {
   const header = /^Tab ([tc]\d+)\b/m.exec(text);
   if (header) return header[1];
   return null;
+};
+
+const extractNewlyOpenedTabId = (text) => {
+  if (typeof text !== 'string' || !text) return null;
+  const opened = /\bOpened (?:Chrome )?tab ([tc]\d+)\b/i.exec(text);
+  return opened ? opened[1] : null;
+};
+
+const extractClosedTabId = (text) => {
+  if (typeof text !== 'string' || !text) return null;
+  const closed = /\bClosed tab ([tc]\d+)\b/i.exec(text);
+  return closed ? closed[1] : null;
+};
+
+const MAX_RETURNED_IMAGES = 4;
+
+const extractReturnedImages = (value, capturedImages) => {
+  const images = [];
+  const seenImageIds = new Set();
+  const seenObjects = new WeakSet();
+
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node;
+    if (seenObjects.has(node)) return node;
+    seenObjects.add(node);
+
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item));
+    }
+
+    if (typeof node.__browserReplImageId === 'string') {
+      const id = node.__browserReplImageId;
+      const stored = capturedImages?.get(id);
+      if (stored && !seenImageIds.has(id) && images.length < MAX_RETURNED_IMAGES) {
+        seenImageIds.add(id);
+        images.push(stored);
+      }
+      return {
+        mimeType: stored?.mimeType || node.mimeType || 'image/jpeg',
+        attached: Boolean(stored && seenImageIds.has(id)),
+      };
+    }
+
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      out[k] = walk(v);
+    }
+    return out;
+  };
+
+  return { cleanedValue: walk(value), images };
 };
 
 const coerceQueryMatcher = (query) => {
@@ -564,20 +616,15 @@ export const createBrowserReplManager = ({
       const scrubbedResult = redactSecrets(rawResult);
       const text = typeof scrubbedResult?.text === 'string' ? scrubbedResult.text : '';
 
-      if (Array.isArray(scrubbedResult?.images) && scrubbedResult.images.length > 0) {
-        const lastImg = scrubbedResult.images[scrubbedResult.images.length - 1];
-        if (lastImg && typeof lastImg.data === 'string' && lastImg.data) {
-          call.latestImage = {
-            data: lastImg.data,
-            mimeType: lastImg.mimeType || 'image/jpeg',
-          };
-        }
-      }
-
       if (scrubbedResult?.ok === false) {
         const err = new Error(text || `${toolName} failed.`);
         err.code = 'TOOL_ERROR';
         throw err;
+      }
+
+      if (toolName === 'browser_close') {
+        const closedId = extractClosedTabId(text);
+        if (closedId) call.openedTabs.delete(closedId);
       }
 
       if (STRING_RETURN_TOOLS.has(toolName)) {
@@ -585,6 +632,8 @@ export const createBrowserReplManager = ({
       }
 
       if (toolName === 'browser_open') {
+        const newlyOpenedId = extractNewlyOpenedTabId(text);
+        if (newlyOpenedId) call.openedTabs.add(newlyOpenedId);
         const tabId = extractOpenedTabId(text);
         const refs = parseSnapshotRefs(text);
         return { tabId, text, refs };
@@ -599,14 +648,22 @@ export const createBrowserReplManager = ({
         const hasImage = Array.isArray(scrubbedResult?.images) && scrubbedResult.images.length > 0;
         if (hasImage) {
           const lastImg = scrubbedResult.images[scrubbedResult.images.length - 1];
-          return {
-            text: filtered.text,
-            refs: filtered.refs,
-            image: {
-              mimeType: lastImg?.mimeType || 'image/jpeg',
-              attached: true,
-            },
-          };
+          if (lastImg && typeof lastImg.data === 'string' && lastImg.data) {
+            const imageId = `img_${call.nextImageId++}`;
+            const mimeType = lastImg.mimeType || 'image/jpeg';
+            call.capturedImages.set(imageId, {
+              data: lastImg.data,
+              mimeType,
+            });
+            return {
+              text: filtered.text,
+              refs: filtered.refs,
+              image: {
+                __browserReplImageId: imageId,
+                mimeType,
+              },
+            };
+          }
         }
         return { text: filtered.text, refs: filtered.refs };
       }
@@ -887,7 +944,9 @@ export const createBrowserReplManager = ({
       abortController,
       signal: abortController.signal,
       logs: [],
-      latestImage: null,
+      capturedImages: new Map(),
+      nextImageId: 1,
+      openedTabs: new Set(),
       toolCalls: 0,
       inFlightRpcs: 0,
       resolveWorkerResult: null,
@@ -939,8 +998,9 @@ export const createBrowserReplManager = ({
         workerOutcome.hasValue && workerOutcome.valueJson
           ? JSON.parse(workerOutcome.valueJson)
           : undefined;
+      const { cleanedValue, images: returnedImages } = extractReturnedImages(rawValue, call.capturedImages);
       // Scrub secrets BEFORE truncating rendered output so partial secrets cannot escape.
-      const value = redactSecrets(rawValue);
+      const value = redactSecrets(cleanedValue);
 
       const parts = [];
       if (call.logs.length > 0) {
@@ -964,7 +1024,7 @@ export const createBrowserReplManager = ({
       const result = {
         ok: true,
         text: parts.join('\n\n'),
-        ...(call.latestImage ? { images: [call.latestImage] } : {}),
+        ...(returnedImages.length > 0 ? { images: returnedImages } : {}),
       };
       return redactSecrets(result);
     } catch (error) {
@@ -975,10 +1035,54 @@ export const createBrowserReplManager = ({
       }
       const isTimeout = error?.code === 'REPL_TIMEOUT';
       parts.push(isTimeout ? errMsg : `Error: ${errMsg}`);
+
+      // Clean up any tabs newly opened during this failed invocation so failed
+      // scripts do not leak orphan browser tabs.
+      if (call.openedTabs.size > 0 && typeof runTool === 'function') {
+        const closedTabs = [];
+        const stillOpenTabs = [];
+        for (const openedTabId of [...call.openedTabs]) {
+          let closeTimer = null;
+          try {
+            const closeRes = await Promise.race([
+              runTool('browser_close', { tab: openedTabId }, call.callerContext),
+              new Promise((resolve) => {
+                closeTimer = setTimeout(() => resolve({ ok: false }), 3_000);
+                closeTimer.unref?.();
+              }),
+            ]);
+            if (closeRes?.ok !== false) {
+              closedTabs.push(openedTabId);
+              call.openedTabs.delete(openedTabId);
+            } else {
+              stillOpenTabs.push(openedTabId);
+            }
+          } catch {
+            stillOpenTabs.push(openedTabId);
+          } finally {
+            if (closeTimer) clearTimeout(closeTimer);
+          }
+        }
+        if (closedTabs.length > 0 && session.worker?.isAlive?.()) {
+          try {
+            session.worker.send({ type: 'tabs-closed', tabIds: closedTabs });
+          } catch {}
+        }
+        if (closedTabs.length > 0) {
+          parts.push(
+            `(Closed tab${closedTabs.length === 1 ? '' : 's'} opened before the error: ${closedTabs.join(', ')}.)`
+          );
+        }
+        if (stillOpenTabs.length > 0) {
+          parts.push(
+            `(Tab${stillOpenTabs.length === 1 ? '' : 's'} opened before the error remain${stillOpenTabs.length === 1 ? 's' : ''} open: ${stillOpenTabs.join(', ')}; close with browser_close.)`
+          );
+        }
+      }
+
       const result = {
         ok: false,
         text: parts.join('\n\n'),
-        ...(call.latestImage ? { images: [call.latestImage] } : {}),
       };
       return redactSecrets(result);
     } finally {

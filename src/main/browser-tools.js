@@ -81,9 +81,19 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_status',
     description:
-      "List the browser tabs you can use across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them.",
+      "List your active browser tabs across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them. By default, personal unshared Chrome tabs are omitted (with a count) for privacy and brevity; pass `include_user_tabs: true` only when you need to find a tab the user already has open.",
     readOnly: true,
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_user_tabs: {
+          type: 'boolean',
+          description:
+            "Include the user's unshared personal Chrome tabs (read-only) in addition to agent and shared tabs (default false).",
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'browser_open',
@@ -322,7 +332,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status(), browser.open(url, { target?, newTab? }), browser.close(tab?), page.use(tabId), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs }, page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network(opts?), sleep(ms) / page.sleep(ms) / setTimeout. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network(opts?), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -680,7 +690,7 @@ const chromePermissionError = (browserMode, accessMode) =>
       ? 'The browser is turned off for this provider in Durango Code settings.'
       : 'Signed-in Chrome access via the Durango Chrome Extension is disabled for this session (current mode is built-in only). Enable "Your Chrome (Durango Extension) + Built-in" in Settings → Computer Use → Browser use.';
 
-const statusText = async (caller, { chromeAllowed = false } = {}) => {
+const statusText = async (caller, { chromeAllowed = false, includeUserTabs = false } = {}) => {
   const mgr = getBrowserManager();
   const chrome = getChromeBridge();
   const builtinTabs = mgr ? mgr.tabsVisibleTo(caller) : [];
@@ -707,21 +717,39 @@ const statusText = async (caller, { chromeAllowed = false } = {}) => {
     if (chromeTabs.length === 0) {
       sections.push('Signed-in Chrome (Durango Extension) · 0 tabs. Open one with browser_open({ url, target: "chrome" }).');
     } else {
-      // Prioritize actionable (agent-owned / shared) and active Chrome tabs first,
-      // and avoid repeating verbose read-only hints when many personal tabs are open.
+      // Prioritize actionable (agent-owned / shared) and active Chrome tabs first.
       const rank = (tab) => {
         if (tab.openedBy === 'agent') return 0;
         if (tab.sharedByUser) return 1;
         if (tab.active) return 2;
         return 3;
       };
-      const sortedChrome = [...chromeTabs].sort((a, b) => rank(a) - rank(b));
-      const readOnlyUserCount = sortedChrome.filter((tab) => tab.openedBy === 'user' && !tab.sharedByUser).length;
-      const compactReadOnlyHint = readOnlyUserCount > 5;
-      const header = `Signed-in Chrome (Durango Extension) · ${chromeTabs.length} tab${chromeTabs.length === 1 ? '' : 's'}${compactReadOnlyHint ? ' (user tabs are read-only until "Let agent use this tab" is clicked in the Durango extension popup)' : ''}:`;
-      sections.push(
-        [header, ...sortedChrome.map((tab) => describeTabForStatus(tab, caller, { compactReadOnlyHint }))].join('\n')
-      );
+      const actionableChrome = chromeTabs.filter((tab) => tab.openedBy === 'agent' || tab.sharedByUser);
+      const personalUserChrome = chromeTabs.filter((tab) => tab.openedBy === 'user' && !tab.sharedByUser);
+      if (!includeUserTabs) {
+        const hiddenNote =
+          personalUserChrome.length > 0
+            ? ` (${personalUserChrome.length} personal user Chrome tab${personalUserChrome.length === 1 ? '' : 's'} hidden — pass include_user_tabs: true to list them)`
+            : '';
+        if (actionableChrome.length === 0) {
+          sections.push(
+            `Signed-in Chrome (Durango Extension) · 0 agent/shared tabs${hiddenNote}. Open one with browser_open({ url, target: "chrome" }).`
+          );
+        } else {
+          const sortedActionable = [...actionableChrome].sort((a, b) => rank(a) - rank(b));
+          const header = `Signed-in Chrome (Durango Extension) · ${sortedActionable.length} tab${sortedActionable.length === 1 ? '' : 's'}${hiddenNote}:`;
+          sections.push(
+            [header, ...sortedActionable.map((tab) => describeTabForStatus(tab, caller))].join('\n')
+          );
+        }
+      } else {
+        const sortedChrome = [...chromeTabs].sort((a, b) => rank(a) - rank(b));
+        const compactReadOnlyHint = personalUserChrome.length > 5;
+        const header = `Signed-in Chrome (Durango Extension) · ${chromeTabs.length} tab${chromeTabs.length === 1 ? '' : 's'}${compactReadOnlyHint ? ' (user tabs are read-only until "Let agent use this tab" is clicked in the Durango extension popup)' : ''}:`;
+        sections.push(
+          [header, ...sortedChrome.map((tab) => describeTabForStatus(tab, caller, { compactReadOnlyHint }))].join('\n')
+        );
+      }
     }
   }
   return sections.join('\n\n');
@@ -905,7 +933,13 @@ const runBrowserToolUnscrubbed = async (
   try {
     switch (name) {
       case 'browser_status':
-        return { ok: true, text: await statusText(caller, { chromeAllowed }) };
+        return {
+          ok: true,
+          text: await statusText(caller, {
+            chromeAllowed,
+            includeUserTabs: args.include_user_tabs === true,
+          }),
+        };
 
       case 'browser_open': {
         const target = args.target === 'chrome' ? 'chrome' : 'builtin';

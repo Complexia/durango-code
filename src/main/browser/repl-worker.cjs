@@ -169,8 +169,28 @@ function runBrowserReplWorker(req) {
 
       const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v) && Object.prototype.toString.call(v) !== '[object RegExp]';
 
+      const extractTabId = (value) => {
+        if (value === null || value === undefined || value === '') return null;
+        if (typeof value === 'string') return value.trim() || null;
+        if (isPlainObj(value)) {
+          if (typeof value.tabId === 'string' && value.tabId.trim()) return value.tabId.trim();
+          if (typeof value.tab === 'string' && value.tab.trim()) return value.tab.trim();
+          if (typeof value.id === 'string' && value.id.trim()) return value.id.trim();
+          return undefined;
+        }
+        return String(value).trim() || null;
+      };
+
       const withTab = (args) => {
         const out = isPlainObj(args) ? Object.assign({}, args) : {};
+        if (out.tab !== undefined) {
+          const extracted = extractTabId(out.tab);
+          if (typeof extracted === 'string') {
+            out.tab = extracted;
+          } else if (extracted === null) {
+            delete out.tab;
+          }
+        }
         if (out.tab === undefined && activeTab) {
           out.tab = activeTab;
         }
@@ -214,12 +234,16 @@ function runBrowserReplWorker(req) {
       };
 
       const doClose = async (tabOrOpts) => {
-        const explicitTab =
-          typeof tabOrOpts === 'string'
-            ? tabOrOpts.trim()
-            : isPlainObj(tabOrOpts) && typeof tabOrOpts.tab === 'string'
-              ? tabOrOpts.tab.trim()
-              : undefined;
+        let explicitTab;
+        if (tabOrOpts !== undefined && tabOrOpts !== null && tabOrOpts !== '') {
+          const extracted = extractTabId(tabOrOpts);
+          if (extracted === undefined) {
+            throw new TypeError(
+              'browser.close() expects a tab id string (e.g. "t1", "c1") or the object returned by browser.open().'
+            );
+          }
+          explicitTab = extracted || undefined;
+        }
         const targetTab = explicitTab || activeTab || undefined;
         const args = targetTab ? { tab: targetTab } : {};
         const res = await runTool('browser_close', args);
@@ -315,8 +339,8 @@ function runBrowserReplWorker(req) {
       };
 
       const browserApi = Object.freeze({
-        status() {
-          return runTool('browser_status', {});
+        status(opts) {
+          return runTool('browser_status', isPlainObj(opts) ? opts : {});
         },
         open(url, opts) {
           return doOpen(url, opts);
@@ -336,9 +360,15 @@ function runBrowserReplWorker(req) {
         use(tabId) {
           if (tabId === null || tabId === undefined || tabId === '') {
             activeTab = null;
-          } else {
-            activeTab = String(tabId).trim() || null;
+            return activeTab;
           }
+          const extracted = extractTabId(tabId);
+          if (extracted === undefined) {
+            throw new TypeError(
+              'page.use() expects a tab id string (e.g. "t1", "c1") or the object returned by browser.open().'
+            );
+          }
+          activeTab = extracted;
           return activeTab;
         },
         open(url, opts) {
@@ -563,6 +593,11 @@ function runBrowserReplWorker(req) {
         setActiveTab(tabId) {
           if (typeof tabId === 'string' && tabId.trim()) {
             activeTab = tabId.trim();
+          }
+        },
+        clearActiveTabIf(tabIds) {
+          if (activeTab && Array.isArray(tabIds) && tabIds.includes(activeTab)) {
+            activeTab = null;
           }
         },
         getActiveTab() {
@@ -1293,6 +1328,11 @@ function runBrowserReplWorker(req) {
       if (!entry) return;
       pendingRpcs.delete(msg.rpcId);
       entry.settle(msg.ok === true, msg.ok === true ? msg.valueJson : msg.error, msg.errorCode);
+      return;
+    }
+
+    if (msg.type === 'tabs-closed') {
+      vmControls.clearActiveTabIf(msg.tabIds);
       return;
     }
 

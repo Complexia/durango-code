@@ -905,16 +905,23 @@ const dispatchClick = async (tab, { x, y, button = 'left', double = false, modif
 };
 
 // In-page bounded DOM-settle check for SPA transitions (modals, wizard steps,
-// async fetches, spinners) that do not trigger full document navigations.
-// Resolves at 60ms on static/already-settled clicks; waits for 110ms of DOM
+// async fetches, spinners) and late-starting navigations.
+// Resolves early on static/already-settled actions; waits for 110ms of DOM
 // quietness (no mutations and no aria-busy="true" / visible progressbar) when
-// active, strictly capped at 700ms so ticking clocks/animations never stall.
-const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
-  const root = document.documentElement || document.body;
-  if (!root || typeof MutationObserver !== 'function') {
-    resolve(false);
+// active, strictly capped at `maxWaitMs` so ticking clocks/animations never stall.
+// Returns 'navigating' on pagehide, 'loading' if document.readyState !== 'complete',
+// 'mutated' if DOM changed, or 'none' if nothing happened.
+const buildSpaSettleScript = ({ initialWaitMs = 60, maxWaitMs = 700, beforeHref = '' } = {}) => `new Promise((resolve) => {
+  if (document.readyState && document.readyState !== 'complete') {
+    resolve('loading');
     return;
   }
+  const root = document.documentElement || document.body;
+  if (!root || typeof MutationObserver !== 'function') {
+    resolve('none');
+    return;
+  }
+  const startHref = ${JSON.stringify(String(beforeHref || ''))} || location.href;
   const isBusy = () => {
     try {
       const busyNodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
@@ -939,6 +946,7 @@ const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
   let maxTimer = null;
   let observer = null;
 
+  const onPageHide = () => done('navigating');
   const done = (result) => {
     if (settled) return;
     settled = true;
@@ -947,8 +955,11 @@ const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
     clearTimeout(maxTimer);
     clearInterval(busyPoll);
     try { observer && observer.disconnect(); } catch {}
+    try { window.removeEventListener('pagehide', onPageHide); } catch {}
     resolve(result);
   };
+
+  try { window.addEventListener('pagehide', onPageHide, { once: true }); } catch {}
 
   const scheduleQuiet = () => {
     clearTimeout(quietTimer);
@@ -957,10 +968,18 @@ const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
       busyPoll = null;
     }
     quietTimer = setTimeout(() => {
+      if (document.readyState && document.readyState !== 'complete') {
+        done('loading');
+        return;
+      }
       if (!isBusy()) {
-        done(true);
+        done('mutated');
       } else {
         busyPoll = setInterval(() => {
+          if (document.readyState && document.readyState !== 'complete') {
+            done('loading');
+            return;
+          }
           if (!isBusy()) {
             clearInterval(busyPoll);
             busyPoll = null;
@@ -984,25 +1003,62 @@ const SPA_SETTLE_SCRIPT = `new Promise((resolve) => {
       attributeFilter: ['aria-busy', 'aria-expanded', 'aria-hidden', 'disabled', 'open', 'data-state', 'hidden'],
     });
   } catch {
-    done(false);
+    done('none');
     return;
   }
 
-  maxTimer = setTimeout(() => done(mutated), 700);
+  maxTimer = setTimeout(() => done(mutated ? 'mutated' : 'none'), ${Math.round(maxWaitMs)});
 
-  if (isBusy()) {
+  if (location.href !== startHref || isBusy()) {
     mutated = true;
     scheduleQuiet();
   } else {
     initialTimer = setTimeout(() => {
-      if (!mutated && !isBusy()) {
-        done(false);
+      if (document.readyState && document.readyState !== 'complete') {
+        done('loading');
+      } else if (!mutated && !isBusy() && location.href === startHref) {
+        done('none');
       } else {
         scheduleQuiet();
       }
-    }, 60);
+    }, ${Math.round(initialWaitMs)});
   }
 })`;
+
+const NAV_INTERRUPTED_RE =
+  /execution context was destroyed|cannot find context|inspected target navigated|frame was detached|no frame for given id/i;
+
+const captureNavState = (tab) => ({
+  beforeUrl: getTabUrl(tab),
+  beforeGen: tab?.refs?.generation ?? 0,
+  beforeNavEpoch: tab?.navEpoch ?? 0,
+});
+
+const didNavigationStart = (tab, before) =>
+  isTabLoading(tab) ||
+  (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen) ||
+  (before.beforeNavEpoch !== null && (tab?.navEpoch ?? 0) !== before.beforeNavEpoch) ||
+  (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl);
+
+const syncTabMetadataFromPage = async (tab) => {
+  if (tab.backend !== 'chrome' || !tab.cdp?.send || tab.dialog) return;
+  try {
+    const res = await tab.cdp.send(
+      'Runtime.evaluate',
+      { expression: '({ url: location.href, title: document.title })', returnByValue: true, timeout: 1_000 },
+      1_500
+    );
+    const val = res?.result?.value;
+    if (val && typeof val === 'object') {
+      if (typeof val.url === 'string' && val.url && val.url !== 'about:blank') {
+        tab.url = val.url;
+      }
+      if (typeof val.title === 'string') {
+        tab.title = val.title;
+      }
+    }
+  } catch {}
+};
 
 const waitForTabLoad = async (tab, maxMs) => {
   if (typeof tab.waitForLoadSettle === 'function') {
@@ -1013,26 +1069,108 @@ const waitForTabLoad = async (tab, maxMs) => {
   while (isTabLoading(tab) && !tab.dialog && Date.now() - started < maxMs) await sleep(50);
 };
 
+const waitForDocumentReady = async (tab, maxMs) => {
+  const deadline = Date.now() + Math.max(0, maxMs);
+  while (Date.now() < deadline) {
+    if (tab.dialog) return;
+    if (isTabLoading(tab)) {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await waitForTabLoad(tab, remaining);
+      if (tab.dialog) return;
+      continue;
+    }
+    if (!tab.cdp?.send) return;
+    try {
+      const res = await tab.cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: '({ readyState: document.readyState, url: location.href, title: document.title })',
+          returnByValue: true,
+          timeout: 1_000,
+        },
+        1_500
+      );
+      const val = res?.result?.value;
+      if (!val || typeof val !== 'object') {
+        // Non-object value (e.g. mocked CDP in unit tests): don't spin.
+        return;
+      }
+      if (val.readyState === 'complete') {
+        if (tab.backend === 'chrome') {
+          if (typeof val.url === 'string' && val.url && val.url !== 'about:blank') tab.url = val.url;
+          if (typeof val.title === 'string') tab.title = val.title;
+        }
+        if (isTabLoading(tab)) continue;
+        return;
+      }
+    } catch (err) {
+      if (!NAV_INTERRUPTED_RE.test(String(err?.message ?? err))) {
+        return;
+      }
+    }
+    await sleep(60);
+  }
+};
+
 // After an action that may navigate or trigger an SPA transition, give the page
 // a brief bounded window to start and settle so the reply reflects the new state.
-const settleAfterAction = async (tab, maxMs = 3_000, { waitForSpa = true } = {}) => {
+const settleAfterAction = async (
+  tab,
+  maxMs = 5_000,
+  { waitForSpa = true, expectNavigation = false, beforeUrl = null, beforeGen = null, beforeNavEpoch = null } = {}
+) => {
+  const deadline = Date.now() + maxMs;
+  const before = { beforeUrl, beforeGen, beforeNavEpoch };
   await sleep(50);
   if (tab.dialog) return;
-  if (isTabLoading(tab)) {
-    await waitForTabLoad(tab, maxMs);
+  if (didNavigationStart(tab, before)) {
+    const remaining = deadline - Date.now();
+    if (isTabLoading(tab) && remaining > 0) {
+      await waitForTabLoad(tab, remaining);
+    }
+    if (!tab.dialog && deadline - Date.now() > 0) {
+      await waitForDocumentReady(tab, deadline - Date.now());
+    }
     return;
   }
   if (waitForSpa && !tab.dialog && tab.cdp?.send) {
-    await tab.cdp
-      .send(
+    const initialWaitMs = expectNavigation ? 250 : 60;
+    const maxWaitMs = expectNavigation ? 900 : 700;
+    let spaOutcome = 'none';
+    let navInterrupted = false;
+    try {
+      const evalRes = await tab.cdp.send(
         'Runtime.evaluate',
-        { expression: SPA_SETTLE_SCRIPT, awaitPromise: true, returnByValue: true, timeout: 900 },
-        1_100
-      )
-      .catch(() => {});
+        {
+          expression: buildSpaSettleScript({ initialWaitMs, maxWaitMs, beforeHref: beforeUrl || '' }),
+          awaitPromise: true,
+          returnByValue: true,
+          timeout: maxWaitMs + 250,
+        },
+        maxWaitMs + 500
+      );
+      if (typeof evalRes?.result?.value === 'string') {
+        spaOutcome = evalRes.result.value;
+      }
+    } catch (err) {
+      if (NAV_INTERRUPTED_RE.test(String(err?.message ?? err))) {
+        navInterrupted = true;
+      }
+    }
     if (tab.dialog) return;
-    if (isTabLoading(tab)) {
-      await waitForTabLoad(tab, maxMs);
+    if (navInterrupted || spaOutcome === 'navigating' || spaOutcome === 'loading' || didNavigationStart(tab, before)) {
+      if ((navInterrupted || spaOutcome === 'navigating') && !isTabLoading(tab)) {
+        await sleep(80);
+      }
+      const remaining = deadline - Date.now();
+      if (isTabLoading(tab) && remaining > 0) {
+        await waitForTabLoad(tab, remaining);
+      }
+      if (!tab.dialog && deadline - Date.now() > 0) {
+        await waitForDocumentReady(tab, deadline - Date.now());
+      }
+    } else if (spaOutcome === 'mutated') {
+      await syncTabMetadataFromPage(tab);
     }
   }
 };
@@ -1044,8 +1182,9 @@ export const clickAction = async (tab, args) => {
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : await elementPointForRef(tab, args.ref, { checkOcclusion: true });
+  const before = captureNavState(tab);
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
-  await settleAfterAction(tab);
+  await settleAfterAction(tab, 5_000, before);
   const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
   return `${args.double ? 'Double-clicked' : 'Clicked'} ${what} in tab ${tab.id}. Now at ${pageLine(tab)}.${tab.dialog ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : ''}`;
 };
@@ -1364,8 +1503,10 @@ export const pressKey = async (tab, combo) => {
 };
 
 export const pressAction = async (tab, args) => {
+  const { keyCode } = parseKeyCombo(args.key);
+  const before = captureNavState(tab);
   await pressKey(tab, args.key);
-  await settleAfterAction(tab);
+  await settleAfterAction(tab, 5_000, { ...before, expectNavigation: keyCode === 'Return' });
   return `Pressed ${args.key} in tab ${tab.id}. Now at ${pageLine(tab)}.`;
 };
 
@@ -1452,8 +1593,9 @@ export const typeAction = async (tab, args) => {
     secretTyped,
   });
   if (args.submit === true) {
+    const before = captureNavState(tab);
     await pressKey(tab, 'Enter');
-    await settleAfterAction(tab);
+    await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
   }
   const typed = secretTyped
     ? 'the secret'
@@ -2028,12 +2170,14 @@ export const fillAction = async (tab, args) => {
     if (typeof args.submit_ref === 'string' && args.submit_ref.trim()) {
       const submitRef = args.submit_ref.trim();
       const point = await elementPointForRef(tab, submitRef, { checkOcclusion: true });
+      const before = captureNavState(tab);
       await dispatchClick(tab, point);
-      await settleAfterAction(tab);
+      await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
       submitSuffix = ` and clicked ${submitRef}`;
     } else if (args.submit === true) {
+      const before = captureNavState(tab);
       await pressKey(tab, 'Enter');
-      await settleAfterAction(tab);
+      await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
       submitSuffix = ' and pressed Enter';
     }
   }
@@ -2139,8 +2283,9 @@ export const answerTabDialog = async (tab, { accept, promptText }) => {
 export const dialogAction = async (tab, args) => {
   if (!tab.dialog) return `No dialog is open in tab ${tab.id}.`;
   const dialog = tab.dialog;
+  const before = captureNavState(tab);
   await answerTabDialog(tab, { accept: args.accept, promptText: args.prompt_text });
-  await settleAfterAction(tab, 3_000);
+  await settleAfterAction(tab, 3_000, before);
   const next = tab.dialog ? ` Another ${tab.dialog.type} dialog is open now: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : '';
   return `${args.accept !== false ? 'Accepted' : 'Dismissed'} the ${dialog.type} dialog ${JSON.stringify(dialog.message)} in tab ${tab.id}.${next}`;
 };
