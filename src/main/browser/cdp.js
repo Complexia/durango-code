@@ -21,6 +21,8 @@ export const createCdp = (
   webContents,
   {
     onDialog,
+    onNavigationStarted,
+    onFrameStoppedLoading,
     onMainFrameNavigated,
     onConsole,
     onNetworkRequest,
@@ -37,6 +39,8 @@ export const createCdp = (
   let mainFrameId = null;
   const dbg = webContents.debugger;
 
+  const isMainFrameId = (frameId) => !mainFrameId || !frameId || frameId === mainFrameId;
+
   const handleMessage = (_event, method, params, sessionId) => {
     if (method === 'Page.javascriptDialogOpening') {
       onDialog?.({
@@ -47,6 +51,18 @@ export const createCdp = (
       });
     } else if (method === 'Page.javascriptDialogClosed') {
       onDialog?.(null);
+    } else if (method === 'Page.frameRequestedNavigation') {
+      if (!sessionId && isMainFrameId(params?.frameId)) {
+        onNavigationStarted?.(params?.url ?? '');
+      }
+    } else if (method === 'Page.frameStartedLoading') {
+      if (!sessionId && isMainFrameId(params?.frameId)) {
+        onNavigationStarted?.('');
+      }
+    } else if (method === 'Page.frameStoppedLoading') {
+      if (!sessionId && isMainFrameId(params?.frameId)) {
+        onFrameStoppedLoading?.();
+      }
     } else if (method === 'Page.frameNavigated') {
       if (!sessionId && !params.frame?.parentId) {
         mainFrameId = params.frame?.id ?? mainFrameId;

@@ -861,20 +861,52 @@ export const settlePendingPress = async (tab) => {
   }
 };
 
+const CHROMIUM_NEW_CONTENT_INPUT_GUARD_MS = 520;
+
+const waitOutHiddenFirstPaintGuard = async (tab) => {
+  if (!hasWebContents(tab) || tab.visible || !tab.lastNavCommittedAt || tab.dialog) return;
+  const remaining = CHROMIUM_NEW_CONTENT_INPUT_GUARD_MS - (Date.now() - tab.lastNavCommittedAt);
+  if (remaining <= 0) return;
+  // Chromium's RenderWidgetHost suppresses mousePressed for 500ms after a
+  // cross-document navigation until the first paint commits; a hidden
+  // WebContentsView may not paint during that window, causing fast scripts
+  // (like browser_repl) to have their first click silently dropped.
+  try {
+    const res = await tab.cdp.send(
+      'Runtime.evaluate',
+      { expression: 'performance.getEntriesByType("paint").length > 0', returnByValue: true },
+      500
+    );
+    if (res?.result?.value === true) return;
+  } catch {
+    return;
+  }
+  const waitMs = Math.min(CHROMIUM_NEW_CONTENT_INPUT_GUARD_MS, CHROMIUM_NEW_CONTENT_INPUT_GUARD_MS - (Date.now() - tab.lastNavCommittedAt));
+  if (waitMs > 0) await sleep(waitMs);
+};
+
 const dispatchClick = async (tab, { x, y, button = 'left', double = false, modifiers = [] }) => {
   const { cdp } = tab;
   const mask = modifierMask(modifiers);
   const buttonName = ['left', 'right', 'middle'].includes(button) ? button : 'left';
   const buttons = { left: 1, right: 2, middle: 4 }[buttonName];
   await cdp.attach?.().catch(() => {});
+  await waitOutHiddenFirstPaintGuard(tab);
   tab.markAgentInput?.();
-  // Pipeline mouseMoved into mousePressed without awaiting mouseMoved: in
-  // Chromium, awaiting mouseMoved on a background or macOS-occluded tab stalls
-  // 5-6 s waiting for BeginMainFrame coalescing, whereas sending mousePressed
-  // immediately flushes the coalesced mouseMoved.
+  // On Chrome tabs (!hasWebContents), pipeline mouseMoved into mousePressed
+  // without awaiting mouseMoved: in Chromium, awaiting mouseMoved on a
+  // background or macOS-occluded Chrome tab can stall 5-6 s waiting for
+  // BeginMainFrame coalescing, whereas sending mousePressed immediately flushes
+  // it. On built-in Electron WebContentsViews (already woken with
+  // backgroundThrottling: false), awaiting mouseMoved completes immediately and
+  // avoids RenderWidgetHost dropping concurrent mousePressed events right after
+  // a cross-process navigation.
   const movePromise = cdp
     .send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mask }, 1_000)
     .catch(() => {});
+  if (hasWebContents(tab)) {
+    await movePromise;
+  }
   for (let count = 1; count <= (double ? 2 : 1); count += 1) {
     tab.markAgentInput?.();
     await sendInputUntilDialog(tab, {
@@ -1112,6 +1144,27 @@ const waitForDocumentReady = async (tab, maxMs) => {
   }
 };
 
+// If navigation was requested (e.g. Page.frameRequestedNavigation bumped navEpoch
+// or pagehide fired) but the browser hasn't flipped `loading` or committed the
+// new URL yet, wait briefly so waitForDocumentReady doesn't read readyState from
+// the outgoing document.
+const waitForNavigationToStartLoading = async (tab, before, maxWaitMs = 250) => {
+  if (isTabLoading(tab) || tab.dialog) return;
+  if (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl) return;
+  if (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen) return;
+  const until = Date.now() + Math.max(0, maxWaitMs);
+  while (Date.now() < until && !tab.dialog) {
+    if (
+      isTabLoading(tab) ||
+      (before.beforeUrl !== null && getTabUrl(tab) !== before.beforeUrl) ||
+      (before.beforeGen !== null && (tab?.refs?.generation ?? 0) !== before.beforeGen)
+    ) {
+      return;
+    }
+    await sleep(25);
+  }
+};
+
 // After an action that may navigate or trigger an SPA transition, give the page
 // a brief bounded window to start and settle so the reply reflects the new state.
 const settleAfterAction = async (
@@ -1124,6 +1177,7 @@ const settleAfterAction = async (
   await sleep(50);
   if (tab.dialog) return;
   if (didNavigationStart(tab, before)) {
+    await waitForNavigationToStartLoading(tab, before, Math.min(250, deadline - Date.now()));
     const remaining = deadline - Date.now();
     if (isTabLoading(tab) && remaining > 0) {
       await waitForTabLoad(tab, remaining);
@@ -1159,9 +1213,7 @@ const settleAfterAction = async (
     }
     if (tab.dialog) return;
     if (navInterrupted || spaOutcome === 'navigating' || spaOutcome === 'loading' || didNavigationStart(tab, before)) {
-      if ((navInterrupted || spaOutcome === 'navigating') && !isTabLoading(tab)) {
-        await sleep(80);
-      }
+      await waitForNavigationToStartLoading(tab, before, Math.min(250, deadline - Date.now()));
       const remaining = deadline - Date.now();
       if (isTabLoading(tab) && remaining > 0) {
         await waitForTabLoad(tab, remaining);
@@ -2501,6 +2553,34 @@ const jpegDimensions = (buf) => {
   return null;
 };
 
+// Computes a CDP Page.captureScreenshot `clip` that scales HiDPI / wide
+// viewports down to `maxWidth` CSS-scaled output pixels, or null when no
+// scaling is needed (or metrics are unavailable).
+export const computeCdpScreenshotClip = async (tab, maxWidth = SCREENSHOT_MAX_WIDTH) => {
+  if (!tab?.cdp?.send || !(maxWidth > 0)) return null;
+  const [metrics, dprRes] = await Promise.all([
+    tab.cdp.send('Page.getLayoutMetrics', {}, 1_000).catch(() => null),
+    tab.cdp
+      .send('Runtime.evaluate', { expression: 'window.devicePixelRatio || 1', returnByValue: true }, 1_000)
+      .catch(() => null),
+  ]);
+  const vp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport;
+  const vw = Number(vp?.clientWidth);
+  const vh = Number(vp?.clientHeight);
+  const rawDpr =
+    typeof dprRes?.result?.value === 'number' ? dprRes.result.value : Number(dprRes?.result?.value);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
+  if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+    const scale = Math.min(1, maxWidth / (vw * dpr));
+    if (scale < 0.99) {
+      const vx = Number.isFinite(vp?.pageX) ? Math.max(0, vp.pageX) : 0;
+      const vy = Number.isFinite(vp?.pageY) ? Math.max(0, vp.pageY) : 0;
+      return { x: vx, y: vy, width: vw, height: vh, scale };
+    }
+  }
+  return null;
+};
+
 export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
   await tab.ensureAwake?.();
   const { overlayId: secretMaskOverlayId, maskedCount } = await injectSecretMaskOverlay(tab);
@@ -2532,9 +2612,12 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
         const { width } = image.getSize();
         if (width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' });
         const jpeg = image.toJPEG(70);
-        await fs.mkdir(directory, { recursive: true });
-        const filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
-        await fs.writeFile(filePath, jpeg);
+        let filePath = '';
+        if (directory) {
+          await fs.mkdir(directory, { recursive: true });
+          filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
+          await fs.writeFile(filePath, jpeg);
+        }
         const size = image.getSize();
         return {
           filePath,
@@ -2548,29 +2631,7 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
     }
 
     // Pure CDP path (Chrome extension tabs, and fallback when capturePage fails/stalls).
-    let clip = null;
-    if (!hasWebContents(tab)) {
-      const [metrics, dprRes] = await Promise.all([
-        tab.cdp.send('Page.getLayoutMetrics', {}, 1_000).catch(() => null),
-        tab.cdp
-          .send('Runtime.evaluate', { expression: 'window.devicePixelRatio || 1', returnByValue: true }, 1_000)
-          .catch(() => null),
-      ]);
-      const vp = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport;
-      const vw = Number(vp?.clientWidth);
-      const vh = Number(vp?.clientHeight);
-      const rawDpr =
-        typeof dprRes?.result?.value === 'number' ? dprRes.result.value : Number(dprRes?.result?.value);
-      const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
-      if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
-        const scale = Math.min(1, SCREENSHOT_MAX_WIDTH / (vw * dpr));
-        if (scale < 0.99) {
-          const vx = Number.isFinite(vp?.pageX) ? Math.max(0, vp.pageX) : 0;
-          const vy = Number.isFinite(vp?.pageY) ? Math.max(0, vp.pageY) : 0;
-          clip = { x: vx, y: vy, width: vw, height: vh, scale };
-        }
-      }
-    }
+    const clip = await computeCdpScreenshotClip(tab, SCREENSHOT_MAX_WIDTH);
     const cdpTimeout = hasWebContents(tab) ? 5_000 : undefined;
     let shot = null;
     if (clip) {

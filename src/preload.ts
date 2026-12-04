@@ -321,6 +321,7 @@ const orionApi: OrionBridgeApi = {
     takeControl: (tabId) => ipcRenderer.invoke(IPC_CHANNELS.browser.takeControl, { tabId }),
     releaseControl: (tabId) => ipcRenderer.invoke(IPC_CHANNELS.browser.releaseControl, { tabId }),
     adopt: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.adopt, input),
+    revoke: (tabId) => ipcRenderer.invoke(IPC_CHANNELS.browser.revoke, { tabId }),
     answerDialog: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.answerDialog, input),
     answerDownload: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.answerDownload, input),
     setOptions: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.setOptions, input),

@@ -1335,6 +1335,7 @@ handleBrowserIpc('browser:thumbnail', 'thumbnail');
 handleBrowserIpc('browser:takeControl', 'takeControl');
 handleBrowserIpc('browser:releaseControl', 'releaseControl');
 handleBrowserIpc('browser:adopt', 'adopt');
+handleBrowserIpc('browser:revoke', 'revoke');
 handleBrowserIpc('browser:answerDialog', 'answerDialog');
 handleBrowserIpc('browser:answerDownload', 'answerDownload');
 handleBrowserIpc('browser:setOptions', 'setOptions');

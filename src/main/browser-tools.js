@@ -81,7 +81,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_status',
     description:
-      "List your active browser tabs across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them. By default, personal unshared Chrome tabs are omitted (with a count) for privacy and brevity; pass `include_user_tabs: true` only when you need to find a tab the user already has open.",
+      "List your active browser tabs across Durango Code's built-in browser (tN) and your signed-in Chrome via the Durango Chrome Extension (cN, when connected), with their URL, title, backend, owner and whether the user is controlling them. By default, personal unshared user tabs are omitted (with a count) for privacy and brevity; pass `include_user_tabs: true` only when you need to find a tab the user already has open.",
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -89,7 +89,7 @@ export const BROWSER_TOOLS = [
         include_user_tabs: {
           type: 'boolean',
           description:
-            "Include the user's unshared personal Chrome tabs (read-only) in addition to agent and shared tabs (default false).",
+            "Include the user's unshared personal tabs (built-in and Chrome) in addition to agent and shared tabs (default false).",
         },
       },
       additionalProperties: false,
@@ -669,8 +669,11 @@ const describeTabForStatus = (tab, caller, { compactReadOnlyHint = false } = {})
           ? 'another agent of this thread'
           : 'a related thread';
   const flags = [owner];
-  if (isChrome && tab.active) flags.push('active');
-  if (tab.controller === 'user' && (tab.openedBy === 'agent' || tab.sharedByUser)) {
+  if (isChrome ? tab.active : tab.visible) flags.push('active');
+  if (
+    tab.controller === 'user' &&
+    (tab.openedBy === 'agent' || tab.sharedByUser || (!isChrome && tab.ownerKey !== USER_OWNER))
+  ) {
     flags.push('the user is controlling it');
   }
   if (isTabLoading(tab)) flags.push('loading');
@@ -707,11 +710,32 @@ const statusText = async (caller, { chromeAllowed = false, includeUserTabs = fal
 
   const sections = [];
   if (builtinTabs.length > 0 || !chromeConnected) {
-    sections.push(
-      builtinTabs.length > 0
-        ? [`Built-in browser · ${builtinTabs.length} tab${builtinTabs.length === 1 ? '' : 's'}:`, ...builtinTabs.map((tab) => describeTabForStatus(tab, caller))].join('\n')
-        : 'Built-in browser · 0 tabs.'
-    );
+    if (builtinTabs.length === 0) {
+      sections.push('Built-in browser · 0 tabs.');
+    } else {
+      const actionableBuiltin = builtinTabs.filter((tab) => tab.ownerKey !== USER_OWNER);
+      const personalUserBuiltin = builtinTabs.filter((tab) => tab.ownerKey === USER_OWNER);
+      if (!includeUserTabs) {
+        const hiddenNote =
+          personalUserBuiltin.length > 0
+            ? ` (${personalUserBuiltin.length} personal user tab${personalUserBuiltin.length === 1 ? '' : 's'} hidden — pass include_user_tabs: true to list ${personalUserBuiltin.length === 1 ? 'it' : 'them'})`
+            : '';
+        if (actionableBuiltin.length === 0) {
+          sections.push(
+            `Built-in browser · 0 agent tabs${hiddenNote}. Open one with browser_open.`
+          );
+        } else {
+          const header = `Built-in browser · ${actionableBuiltin.length} tab${actionableBuiltin.length === 1 ? '' : 's'}${hiddenNote}:`;
+          sections.push(
+            [header, ...actionableBuiltin.map((tab) => describeTabForStatus(tab, caller))].join('\n')
+          );
+        }
+      } else {
+        sections.push(
+          [`Built-in browser · ${builtinTabs.length} tab${builtinTabs.length === 1 ? '' : 's'}:`, ...builtinTabs.map((tab) => describeTabForStatus(tab, caller))].join('\n')
+        );
+      }
+    }
   }
   if (chromeConnected) {
     if (chromeTabs.length === 0) {
@@ -1003,7 +1027,7 @@ const runBrowserToolUnscrubbed = async (
           } catch (error) {
             if (!NO_TAB.test(error?.message)) throw error;
           }
-          if (current) {
+          if (current && current.openedBy === 'agent') {
             rememberLastTab(caller, current);
             const { result, snapText } = await mgr.runOnTab(
               current,
@@ -1070,6 +1094,9 @@ const runBrowserToolUnscrubbed = async (
                   return { navigated: fail(`Tab ${tab.id} has no page to go forward to.`), snapText: null };
                 }
                 const timeout = navigationTimeout(args.timeout_ms);
+                if (!tab.dialog) {
+                  await tab.cdp.attach().catch(() => {});
+                }
                 const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'load', timeoutMs: timeout });
                 if (args.action === 'back') history.goBack();
                 else if (args.action === 'forward') history.goForward();

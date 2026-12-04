@@ -33,7 +33,7 @@ import {
   releaseDownloadPath,
   setBrowserDownloadHandlers,
 } from './security.js';
-import { answerTabDialog, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
+import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
 
 const HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const STATE_DEBOUNCE_MS = 40;
@@ -170,8 +170,11 @@ export const createBrowserManager = ({
           tab.window?.contentView.addChildView(tab.view);
         } catch {}
       }
-      tab.visible = Boolean(show);
-      tab.view.setVisible(tab.visible);
+      const nextVisible = Boolean(show);
+      if (tab.visible !== nextVisible) {
+        tab.visible = nextVisible;
+        tab.view.setVisible(nextVisible);
+      }
     }
   };
 
@@ -278,6 +281,8 @@ export const createBrowserManager = ({
       // release is still owed (settlePendingPress in actions.js).
       pendingPress: null,
       crashed: false,
+      navEpoch: 0,
+      lastNavCommittedAt: 0,
       agentBusy: 0,
       queuedMutatingCount: 0,
       // Wake/sleep (see TAB_AWAKE_IDLE_MS): open uses, whether background
@@ -359,14 +364,22 @@ export const createBrowserManager = ({
       },
       onDetach: () => {
         tab.autoAttachEnabled = false;
+        tab.focusEmulated = false;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
+        if (!tab.guestDialogs?.installed) tab.dialog = null;
+        invalidateRefs(tab.refs, 'detached');
       },
       onDialog: (dialog) => {
         if (!tab.guestDialogs.installed) setDialog(dialog);
       },
+      onNavigationStarted: () => {
+        tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+      },
       onMainFrameNavigated: () => {
+        tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+        tab.lastNavCommittedAt = Date.now();
         abandonPendingPress();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
@@ -431,11 +444,22 @@ export const createBrowserManager = ({
         };
       },
     });
-    for (const event of ['did-start-loading', 'did-stop-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page']) {
+    for (const event of ['did-stop-loading', 'page-title-updated', 'did-navigate-in-page']) {
       wc.on(event, scheduleState);
     }
+    wc.on('did-navigate', () => {
+      tab.lastNavCommittedAt = Date.now();
+      scheduleState();
+    });
+    wc.on('did-start-loading', () => {
+      tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+      scheduleState();
+    });
     wc.on('did-start-navigation', (details) => {
-      if (details?.isMainFrame && !details.isSameDocument) tab.lastBlocked = null;
+      if (details?.isMainFrame && !details.isSameDocument) {
+        tab.lastBlocked = null;
+        tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+      }
     });
     wc.on('before-input-event', () => markHumanInput(tab));
     wc.on('before-mouse-event', (_event, mouse) => {
@@ -557,6 +581,12 @@ export const createBrowserManager = ({
     const verdict = checkBrowserUrl(url, { projectPath, topLevel: true, fullAccess });
     if (!verdict.ok) throw new Error(verdict.reason);
     const wc = tab.view.webContents;
+    // Attach CDP before starting navigation so boot-time console and network
+    // events are captured during initial page loads (skip if a JS dialog holds
+    // the renderer, since navigation cancels it).
+    if (!tab.dialog) {
+      await tab.cdp.attach().catch(() => {});
+    }
     const timeout = navigationTimeout(timeoutMs);
     const waiter = waitForNavigation(wc, { waitUntil, timeoutMs: timeout });
     // loadURL rejects for aborted/failed loads; the waiter reports those.
@@ -863,17 +893,66 @@ export const createBrowserManager = ({
       // The preview is on screen, so the tab it shows stays awake while it
       // refreshes (every few seconds); it sleeps again once the preview goes.
       tab.previewedAt = Date.now();
-      const release = await wakeTab(tab);
-      let image;
-      try {
-        image = await tab.view.webContents.capturePage(undefined, { stayHidden: true });
-      } finally {
-        release();
-      }
-      if (image.isEmpty()) return { ok: false };
+      // Coalesce concurrent thumbnail polls so a slow hidden-view capture
+      // cannot pile up awakeUses holds on the tab.
+      if (tab.thumbnailInFlight) return tab.thumbnailInFlight;
       const target = Math.max(120, Math.min(Math.round(Number(width) || 640), 960));
-      if (image.getSize().width > target) image = image.resize({ width: target, quality: 'good' });
-      return { ok: true, dataUrl: `data:image/jpeg;base64,${image.toJPEG(72).toString('base64')}` };
+      const run = (async () => {
+        const release = await wakeTab(tab);
+        let image = null;
+        let captureTimer = null;
+        try {
+          try {
+            image = await Promise.race([
+              tab.view.webContents.capturePage(undefined, { stayHidden: true }),
+              new Promise((_, reject) => {
+                captureTimer = setTimeout(() => reject(new Error('thumbnail capturePage timed out')), 1_200);
+              }),
+            ]);
+          } catch {
+            image = null;
+          } finally {
+            clearTimeout(captureTimer);
+          }
+          if (image && !image.isEmpty()) {
+            if (image.getSize().width > target) image = image.resize({ width: target, quality: 'good' });
+            return { ok: true, dataUrl: `data:image/jpeg;base64,${image.toJPEG(72).toString('base64')}` };
+          }
+          // Fallback to CDP Page.captureScreenshot when hidden-view capturePage
+          // stalls or returns empty (e.g. Linux Electron Viz compositor).
+          if (!tab.dialog && tabs.has(tab.id)) {
+            if (!tab.visible && !tab.focusEmulated && tab.controller !== 'user') {
+              await setFocusEmulation(tab, true);
+            }
+            const clip = await computeCdpScreenshotClip(tab, target);
+            let shot = null;
+            let timedOut = false;
+            if (clip) {
+              shot = await tab.cdp
+                .send('Page.captureScreenshot', { format: 'jpeg', quality: 72, clip }, 1_500)
+                .catch((err) => {
+                  if (/timed out/i.test(String(err?.message ?? err))) timedOut = true;
+                  return null;
+                });
+            }
+            if (!shot?.data && !timedOut) {
+              shot = await tab.cdp
+                .send('Page.captureScreenshot', { format: 'jpeg', quality: 72 }, 1_500)
+                .catch(() => null);
+            }
+            if (shot?.data) {
+              return { ok: true, dataUrl: `data:image/jpeg;base64,${shot.data}` };
+            }
+          }
+          return { ok: false };
+        } finally {
+          release();
+        }
+      })().finally(() => {
+        if (tab.thumbnailInFlight === run) tab.thumbnailInFlight = null;
+      });
+      tab.thumbnailInFlight = run;
+      return run;
     },
     setVisible: (visible) => {
       panelVisible = visible === true;
@@ -907,6 +986,21 @@ export const createBrowserManager = ({
       tab.controller = 'agent';
       if (typeof projectPath === 'string' && projectPath) tab.projectPath = projectPath;
       lastTabByOwner.set(threadId, tab.id);
+      scheduleState();
+      return { ok: true };
+    },
+    // "Revoke": returns a user-opened tab back to private user-only ownership.
+    revoke: ({ tabId }) => {
+      const tab = findTab(tabId);
+      if (!tab || tab.openedBy !== 'user' || tab.ownerKey === USER_OWNER) return { ok: false };
+      tab.ownerKey = USER_OWNER;
+      tab.threadId = null;
+      tab.agentId = null;
+      tab.controller = 'user';
+      for (const [owner, id] of lastTabByOwner) {
+        if (id === tab.id) lastTabByOwner.delete(owner);
+      }
+      void setFocusEmulation(tab, false);
       scheduleState();
       return { ok: true };
     },

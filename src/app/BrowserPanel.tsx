@@ -551,6 +551,16 @@ export const BrowserPanel = ({
               >
                 <Hand size={12} /> Take over
               </button>
+              {tab.openedBy === 'user' && (
+                <button
+                  type="button"
+                  className="shrink-0 rounded-md border border-white/10 px-2 py-0.5 text-[#ececef] hover:bg-white/10"
+                  title="Stop sharing this tab with agents"
+                  onClick={() => void api?.revoke?.(tab.id)}
+                >
+                  Revoke
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -563,6 +573,16 @@ export const BrowserPanel = ({
               >
                 Hand back
               </button>
+              {tab.openedBy === 'user' && (
+                <button
+                  type="button"
+                  className="shrink-0 rounded-md border border-white/10 px-2 py-0.5 text-[#ececef] hover:bg-white/10"
+                  title="Stop sharing this tab with agents"
+                  onClick={() => void api?.revoke?.(tab.id)}
+                >
+                  Revoke
+                </button>
+              )}
             </>
           )}
         </div>

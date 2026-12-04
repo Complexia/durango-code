@@ -278,6 +278,7 @@ export const IPC_CHANNELS = {
     takeControl: 'browser:takeControl',
     releaseControl: 'browser:releaseControl',
     adopt: 'browser:adopt',
+    revoke: 'browser:revoke',
     answerDialog: 'browser:answerDialog',
     answerDownload: 'browser:answerDownload',
     setOptions: 'browser:setOptions',

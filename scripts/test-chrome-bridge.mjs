@@ -51,7 +51,7 @@ import { codexBrowserEnvironmentNote, codexBrowserMcpConfig } from '../src/main/
 import { BROWSER_READ_TOOL_NAMES, isPreapprovedOrionTool } from '../src/main/thread-reader-routing.js';
 import { saveSecretRef } from '../src/main/secret-requests.js';
 import { checkTabAccess, createRefState, ownerKeyFor } from '../src/main/browser/policy.js';
-import { createTabTelemetry } from '../src/main/browser/actions.js';
+import { captureScreenshot, createTabTelemetry } from '../src/main/browser/actions.js';
 
 const require = createRequire(import.meta.url);
 const {
@@ -1360,6 +1360,41 @@ try {
     assert.equal(scrollIntoViewCallsDuringAnnotate, 0, 'annotate snapshot never calls scrollIntoView');
     const shotCdp = cdpLog.findLast((c) => c.method === 'Page.captureScreenshot');
     assert.ok(shotCdp?.params?.clip && shotCdp.params.clip.scale < 1, 'Retina Chrome screenshot requests GPU-downscaled clip');
+
+    // Built-in tab falling back from empty capturePage to CDP Page.captureScreenshot also downscales HiDPI viewports.
+    {
+      const sent = [];
+      const fallbackTab = {
+        id: 't99',
+        backend: 'builtin',
+        view: {
+          webContents: {
+            capturePage: async () => ({ isEmpty: () => true }),
+          },
+        },
+        refs: createRefState(),
+        cdp: {
+          send: async (method, params) => {
+            sent.push({ method, params });
+            if (method === 'Page.getLayoutMetrics') {
+              return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 800 } };
+            }
+            if (method === 'Runtime.evaluate' && String(params?.expression).includes('devicePixelRatio')) {
+              return { result: { value: 2 } };
+            }
+            if (method === 'Page.captureScreenshot') {
+              return { data: SAMPLE_JPEG_BASE64 };
+            }
+            return {};
+          },
+        },
+      };
+      const shot = await captureScreenshot(fallbackTab, { directory: '' });
+      assert.ok(shot.data, 'built-in CDP fallback returned JPEG');
+      const captureCall = sent.find((c) => c.method === 'Page.captureScreenshot');
+      assert.ok(captureCall?.params?.clip, 'built-in CDP fallback computes HiDPI clip');
+      assert.equal(captureCall.params.clip.scale, 0.5, 'built-in CDP fallback caps 1280*2px viewport to 1280px');
+    }
 
     // Click matched OOPIF ref -> coordinates include iframe offset (100+40=140, 200+40=240)
     const stripeRef = snap.text.match(/button "Pay with Stripe" \[ref=(e\d+)\]/)?.[1];

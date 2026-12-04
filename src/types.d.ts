@@ -1749,6 +1749,7 @@ type OrionCodexBrowserIntegrationStatus = {
     takeControl: (tabId: string) => Promise<OrionBrowserResult>;
     releaseControl: (tabId: string) => Promise<OrionBrowserResult>;
     adopt: (input: { tabId: string; threadId: string; projectPath?: string | null }) => Promise<OrionBrowserResult>;
+    revoke: (tabId: string) => Promise<OrionBrowserResult>;
     answerDialog: (input: { tabId: string; dialogId?: number; accept: boolean; promptText?: string }) => Promise<OrionBrowserResult>;
     answerDownload: (input: { tabId: string; id: string; accept: boolean }) => Promise<OrionBrowserResult>;
     setOptions: (input: { askBeforeDownload?: boolean }) => Promise<OrionBrowserResult>;
