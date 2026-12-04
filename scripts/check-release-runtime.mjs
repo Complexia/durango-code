@@ -10,8 +10,27 @@ const require = createRequire(import.meta.url);
 
 export const REQUIRED_NODE_MAJOR = 24;
 
+function pathEnvKey(env) {
+  return Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+}
+
+export function withNodeBinOnPath(env, nodeExecutable) {
+  if (!nodeExecutable || (!path.isAbsolute(nodeExecutable) && !nodeExecutable.includes('/') && !nodeExecutable.includes('\\'))) {
+    return env;
+  }
+  const binDir = path.dirname(nodeExecutable);
+  const key = pathEnvKey(env);
+  const entries = String(env[key] ?? '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  if (entries[0] === binDir) return env;
+  const nextPath = [binDir, ...entries.filter((entry) => entry !== binDir)].join(path.delimiter);
+  return { ...env, [key]: nextPath };
+}
+
 export function relaunchWithPinnedNode({
   nodeVersion = process.versions.node,
+  execPath = process.execPath,
   rootDir,
   argv = process.argv.slice(2),
   env = process.env,
@@ -23,7 +42,17 @@ export function relaunchWithPinnedNode({
 
   const pinnedVersion = pinnedNodeVersion
     ?? fs.readFileSync(path.join(rootDir, '.nvmrc'), 'utf8').trim();
-  if (nodeVersion === pinnedVersion) return false;
+  if (nodeVersion === pinnedVersion) {
+    // Even when deploy.mjs is already running on the pinned Node (e.g. via its
+    // full binary path), child tools like `electron-forge` use `#!/usr/bin/env
+    // node`, so keep the pinned Node's bin directory first on PATH.
+    const nextEnv = withNodeBinOnPath(env, execPath);
+    if (nextEnv !== env) {
+      const key = pathEnvKey(nextEnv);
+      env[key] = nextEnv[key];
+    }
+    return false;
+  }
 
   const executableName = process.platform === 'win32' ? 'node.exe' : 'node';
   const candidates = [
@@ -53,7 +82,7 @@ export function relaunchWithPinnedNode({
   const result = spawn(pinnedNode, [path.join(rootDir, 'scripts', 'deploy.mjs'), ...argv], {
     cwd: rootDir,
     stdio: 'inherit',
-    env,
+    env: withNodeBinOnPath(env, pinnedNode),
   });
   if (result.error) throw result.error;
   exit(result.status ?? 1);
