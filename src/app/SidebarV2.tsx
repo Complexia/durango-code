@@ -806,7 +806,9 @@ export const ThreadRow = React.memo(function ThreadRow({
         <span className="min-w-0 flex-1 truncate text-[12px] text-neutral-500">{projectName}</span>
         <span
           className={`flex shrink-0 items-center gap-1 ${
-            menuOpen ? 'hidden' : 'group-hover:hidden group-focus-within:hidden'
+            menuOpen
+              ? 'hidden'
+              : 'group-hover:hidden group-focus-visible:hidden group-has-[:focus-visible]:hidden'
           }`}
         >
           {thread.pinnedAt && view !== 'pinned' && <Pin size={11} className="text-neutral-500" aria-label="Pinned" />}
@@ -821,7 +823,11 @@ export const ThreadRow = React.memo(function ThreadRow({
             ) : null)}
         </span>
         <span
-          className={`-my-1 shrink-0 items-center gap-0.5 ${menuOpen ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'}`}
+          className={`-my-1 shrink-0 items-center gap-0.5 ${
+            menuOpen
+              ? 'flex'
+              : 'hidden group-hover:flex group-focus-visible:flex group-has-[:focus-visible]:flex'
+          }`}
           onClick={(event) => event.stopPropagation()}
         >
           {quickActions}

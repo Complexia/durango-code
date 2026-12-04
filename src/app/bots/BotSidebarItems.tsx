@@ -424,7 +424,13 @@ export const BotRow = React.memo(function BotRow({
             Primary
           </span>
         )}
-        <span className={`shrink-0 items-center gap-1 ${menuOpen ? 'hidden' : 'flex group-hover:hidden group-focus-within:hidden'}`}>
+        <span
+          className={`shrink-0 items-center gap-1 ${
+            menuOpen
+              ? 'hidden'
+              : 'flex group-hover:hidden group-focus-visible:hidden group-has-[:focus-visible]:hidden'
+          }`}
+        >
           {bot.needsYou ? (
             <BotNeedsYouLabel compact />
           ) : readyCount > 0 ? (
@@ -470,7 +476,11 @@ export const BotRow = React.memo(function BotRow({
         )}
         <span
           data-no-drag="true"
-          className={`-mr-0.5 shrink-0 items-center ${menuOpen ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'}`}
+          className={`-mr-0.5 shrink-0 items-center ${
+            menuOpen
+              ? 'flex'
+              : 'hidden group-hover:flex group-focus-visible:flex group-has-[:focus-visible]:flex'
+          }`}
           onClick={(event) => event.stopPropagation()}
         >
           <BotRowMenu botName={bot.name} actions={actions} onOpenChange={setMenuOpen} />
