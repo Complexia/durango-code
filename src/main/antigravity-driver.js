@@ -73,9 +73,31 @@ export { ANTIGRAVITY_TOOL_LABELS, antigravityToolLabel } from './antigravity-too
 export const ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS = 60_000;
 export const ANTIGRAVITY_PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60_000;
 export const ANTIGRAVITY_POST_SETTLE_COMMAND_HOLD_MS = 30 * 60_000;
+export const ANTIGRAVITY_CHILD_WATCH_POLL_MS = 1_000;
+export const ANTIGRAVITY_STALE_COMMAND_TIMEOUT_MS = 3 * 60_000;
+export const ANTIGRAVITY_STALE_COMMAND_IDLE_MS = 60_000;
+export const ANTIGRAVITY_STALE_COMMAND_MAX_NUDGES = 3;
 export const ANTIGRAVITY_CANCEL_WAIT_MS = 1_500;
 export const ANTIGRAVITY_TRANSIENT_MAX_RETRIES = 1;
 export const ANTIGRAVITY_TRANSIENT_RETRY_DELAY_MS = 1_500;
+
+export const ANTIGRAVITY_BACKGROUND_COMMAND_TIPS =
+  '# Background commands\n' +
+  '- Set `NotificationTimeoutSeconds` on `run_command` calls expected to exit so a hung command notifies you instead of holding the turn open.\n' +
+  '- Before finishing a turn (or on a check-in about a quiet background command), inspect running tasks with `manage_task` (`list` / `status`) and `kill` any hung or unneeded non-daemon commands (`IsDaemon: true` is only for intentional long-lived servers).';
+
+const STALE_COMMAND_NUDGE_MULTIPLIERS = [1, 3, 6];
+
+const formatElapsedDuration = (ms) => {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remSeconds = seconds % 60;
+  if (minutes < 60) return remSeconds >= 10 ? `${minutes}m ${remSeconds}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`;
+};
 
 // agy's raw tool inputs use PascalCase keys (CommandLine, Path,
 // AbsolutePath, TargetFile, …); look them up case-insensitively.
@@ -326,6 +348,12 @@ export const createAntigravityAcpDriver = ({
   handshakeTimeoutMs = ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS,
   promptInactivityTimeoutMs = ANTIGRAVITY_PROMPT_INACTIVITY_TIMEOUT_MS,
   postSettleCommandHoldMs = ANTIGRAVITY_POST_SETTLE_COMMAND_HOLD_MS,
+  childWatchPollMs = ANTIGRAVITY_CHILD_WATCH_POLL_MS,
+  staleCommandTimeoutMs = ANTIGRAVITY_STALE_COMMAND_TIMEOUT_MS,
+  staleCommandIdleMs = ANTIGRAVITY_STALE_COMMAND_IDLE_MS,
+  maxStaleCommandNudges = ANTIGRAVITY_STALE_COMMAND_MAX_NUDGES,
+  steerAcceptWaitMs = 1_500,
+  steerRetryDelayMs = 1_000,
   childReconcileWindowMs = 2_000,
   childReconcilePollMs = 150,
   maxTransientRetries = ANTIGRAVITY_TRANSIENT_MAX_RETRIES,
@@ -363,9 +391,11 @@ export const createAntigravityAcpDriver = ({
   // The session's last step before this process's first prompt: steps at or
   // before it belong to earlier runs (a killed run can leave one RUNNING).
   let runStepCursor = null;
-  // Subagents launched this turn (by launch toolCallId) and the wait for
-  // them after the prompt ends (see settleAfterPrompt).
+  // Subagents launched this turn (by launch toolCallId) and live + post-prompt
+  // completion polling.
   const children = new Map();
+  let childWatchTimer = null;
+  let checkChildrenPromise = null;
   let settleTimer = null;
   let settling = false;
   let replyOpen = false;
@@ -375,6 +405,10 @@ export const createAntigravityAcpDriver = ({
   let commandHoldStartedAt = null;
   let lastUpdateAt = Date.now();
   let inactivityTimer = null;
+  let staleCommandTimer = null;
+  let staleCommandCheckInFlight = false;
+  let staleCommandSteerFailed = false;
+  let staleCommandNudgeSeq = 0;
   let cancelResolve = null;
   let transientRetryCount = 0;
   let lastSentPromptBlocks = null;
@@ -508,11 +542,20 @@ export const createAntigravityAcpDriver = ({
     if (typeof id !== 'string' || !id) return;
     const created = !toolCalls.has(id);
     let state = toolCalls.get(id);
+    const now = Date.now();
     if (!state) {
-      state = { id, status: 'running' };
+      state = {
+        id,
+        status: 'running',
+        startedAt: now,
+        lastActivityAt: now,
+        staleNudgeCount: 0,
+        lastStaleNudgeAt: 0,
+      };
       toolCalls.set(id, state);
     }
     const previousStatus = state.status;
+    const previousOutput = state.output;
 
     if (typeof update.name === 'string' && update.name) state.toolName = update.name;
     if (typeof update.title === 'string' && update.title) state.rawTitle = update.title;
@@ -521,9 +564,10 @@ export const createAntigravityAcpDriver = ({
       const launch = update.rawInput ?? update.args ?? {};
       const role = pickField(launch, ['role']) || 'Antigravity subagent';
       const childPrompt = pickField(launch, ['prompt']) || '';
-      children.set(id, { id, role, prompt: childPrompt, childId: null, done: false, launchedAt: Date.now() });
+      children.set(id, { id, role, prompt: childPrompt, childId: null, done: false, launchedAt: now, unresolvedSince: null });
       state.subagentRole = role;
       callbacks.onSubagentSpawn?.({ id, role, prompt: childPrompt, parentSessionId: activeSessionId });
+      ensureChildWatch();
     }
 
     const rawInput = update.rawInput ?? update.args;
@@ -631,6 +675,20 @@ export const createAntigravityAcpDriver = ({
       if (state.status !== 'error') state.status = 'running';
     }
     if (typeof state.exitCode === 'number' && state.exitCode !== 0) state.status = 'error';
+    if (created || state.status !== previousStatus || state.output !== previousOutput) {
+      state.lastActivityAt = Date.now();
+    }
+    if (state.output !== previousOutput) {
+      state.staleNudgeCount = 0;
+      state.lastStaleNudgeAt = 0;
+      staleCommandSteerFailed = false;
+    }
+    if (state.status === 'done' || state.status === 'error') {
+      state.completedAt ??= Date.now();
+      if (![...toolCalls.values()].some((entry) => antigravityCommandOutlivesPrompt(entry))) {
+        staleCommandSteerFailed = false;
+      }
+    }
     // A launch that failed (or was denied) never starts a child to wait for.
     if (state.status === 'error' && children.has(id) && !children.get(id).done) {
       markChildDone(children.get(id), { status: 'error' });
@@ -646,6 +704,7 @@ export const createAntigravityAcpDriver = ({
 
     refreshToolPresentation(state);
     emitToolActivity(state, created || state.status !== previousStatus || Boolean(nextMcpApp && !previousMcpApp));
+    if (turnActive && !settling && !ended) armStaleCommandTimer();
   };
 
   const handlePlanUpdate = (entries) => {
@@ -964,6 +1023,10 @@ export const createAntigravityAcpDriver = ({
       pendingUserInputs.delete(requestId);
       lastUpdateAt = Date.now();
       callbacks.onUserInput?.();
+      if (turnActive && !settling && !ended) {
+        armInactivityTimer();
+        armStaleCommandTimer();
+      }
       return true;
     }
 
@@ -996,11 +1059,16 @@ export const createAntigravityAcpDriver = ({
       pendingUserInputs.delete(requestId);
       if (pending.toolState) {
         pending.toolState.status = allowed ? 'running' : 'error';
+        if (allowed) pending.toolState.lastActivityAt = Date.now();
         if (!allowed) pending.toolState.output = 'Denied by user.';
         emitToolActivity(pending.toolState, true);
       }
       lastUpdateAt = Date.now();
       callbacks.onUserInput?.();
+      if (turnActive && !settling && !ended) {
+        armInactivityTimer();
+        armStaleCommandTimer();
+      }
       return true;
     }
 
@@ -1074,6 +1142,10 @@ export const createAntigravityAcpDriver = ({
     // The turn continues inside the same prompt.
     lastUpdateAt = Date.now();
     callbacks.onUserInput?.();
+    if (turnActive && !settling && !ended) {
+      armInactivityTimer();
+      armStaleCommandTimer();
+    }
     return true;
   };
 
@@ -1296,17 +1368,175 @@ export const createAntigravityAcpDriver = ({
     inactivityTimer = null;
   };
 
-  const hasActiveWorkForInactivity = () => {
-    if (pendingUserInputs.size > 0) return true;
-    for (const state of toolCalls.values()) {
-      if ((state.status === 'running' || state.status === 'waiting') && !antigravityIsDaemonTool(state)) {
-        return true;
-      }
-    }
+  const clearStaleCommandTimer = () => {
+    if (!staleCommandTimer) return;
+    clearTimeout(staleCommandTimer);
+    staleCommandTimer = null;
+  };
+
+  const stopChildWatch = () => {
+    if (!childWatchTimer) return;
+    clearTimeout(childWatchTimer);
+    childWatchTimer = null;
+  };
+
+  const hasRunningChildren = () => {
     for (const child of children.values()) {
       if (!child.done) return true;
     }
     return false;
+  };
+
+  const hasActiveWorkForInactivity = () => {
+    if (pendingUserInputs.size > 0) return true;
+    for (const state of toolCalls.values()) {
+      if ((state.status === 'running' || state.status === 'waiting') && !antigravityIsDaemonTool(state)) {
+        if (staleCommandSteerFailed && antigravityCommandOutlivesPrompt(state)) continue;
+        return true;
+      }
+    }
+    if (hasRunningChildren()) return true;
+    return false;
+  };
+
+  // While a turn is open, poll Antigravity subagent reports on disk so each
+  // subagent flips to done as soon as it finishes instead of waiting until
+  // the parent turn closes.
+  const ensureChildWatch = () => {
+    if (ended || childWatchTimer || !(childWatchPollMs > 0) || !hasRunningChildren()) return;
+    const schedule = () => {
+      if (ended || !hasRunningChildren()) {
+        childWatchTimer = null;
+        return;
+      }
+      childWatchTimer = setTimeout(() => {
+        childWatchTimer = null;
+        if (ended || !hasRunningChildren()) return;
+        void checkChildren().finally(() => {
+          if (!ended && !settling && hasRunningChildren()) schedule();
+        });
+      }, Math.max(10, childWatchPollMs));
+      childWatchTimer.unref?.();
+    };
+    schedule();
+  };
+
+  const triggerStaleCommandCheckIn = async (staleCommands) => {
+    if (staleCommandCheckInFlight || ended || !turnActive || settling || !steeringSupported || !activeSessionId) return;
+    staleCommandCheckInFlight = true;
+    const nudgeAt = Date.now();
+    for (const cmd of staleCommands) {
+      cmd.staleNudgeCount = (cmd.staleNudgeCount ?? 0) + 1;
+      cmd.lastStaleNudgeAt = nudgeAt;
+    }
+    const lines = staleCommands.slice(0, 5).map((cmd) => {
+      const label = stringifySummary(cmd.command || cmd.title || 'background command', 160);
+      const total = formatElapsedDuration(nudgeAt - (cmd.startedAt ?? nudgeAt));
+      const silent = formatElapsedDuration(nudgeAt - (cmd.lastActivityAt ?? cmd.startedAt ?? nudgeAt));
+      return `- \`${label}\` (running ${total}, no output for ${silent})`;
+    });
+    const extraCount = staleCommands.length - lines.length;
+    if (extraCount > 0) lines.push(`- …and ${extraCount} more quiet background command${extraCount === 1 ? '' : 's'}`);
+    const checkInPrompt = [
+      `[Durango Code check-in] Your turn is still open because ${
+        staleCommands.length === 1
+          ? 'this non-daemon background command has'
+          : 'these non-daemon background commands have'
+      } not exited and produced no recent output:`,
+      ...lines,
+      '',
+      'Use `manage_task` (`list` / `status`) to inspect whether anything is hanging or left over from earlier work. Close any hung or unneeded command with `manage_task` (`kill`) so your turn can finish cleanly; if you are intentionally still waiting on it, you can keep waiting.',
+    ].join('\n');
+
+    let steered = false;
+    try {
+      steered = await steer(checkInPrompt, [], { internal: true });
+    } catch {
+      steered = false;
+    } finally {
+      staleCommandCheckInFlight = false;
+    }
+    if (ended || !turnActive || settling) return;
+    if (steered) {
+      staleCommandSteerFailed = false;
+      staleCommandNudgeSeq += 1;
+      callbacks.onActivity?.({
+        key: `antigravity-stale-command-${staleCommandNudgeSeq}`,
+        type: 'result',
+        status: 'done',
+        title:
+          staleCommands.length === 1
+            ? 'Checked in on a quiet background command'
+            : `Checked in on ${staleCommands.length} quiet background commands`,
+        detail: lines.join('\n'),
+      });
+      armStaleCommandTimer();
+      return;
+    }
+    staleCommandSteerFailed = true;
+    armInactivityTimer();
+  };
+
+  // When the turn goes quiet while only non-daemon background command(s) stay
+  // running with no output, steer the agent so it can inspect and kill hung or
+  // forgotten commands itself instead of wedging the thread indefinitely.
+  const armStaleCommandTimer = () => {
+    clearStaleCommandTimer();
+    if (
+      ended ||
+      !turnActive ||
+      settling ||
+      !steeringSupported ||
+      !activeSessionId ||
+      staleCommandCheckInFlight ||
+      !(staleCommandTimeoutMs > 0) ||
+      !(maxStaleCommandNudges > 0)
+    ) {
+      return;
+    }
+    if (pendingUserInputs.size > 0 || hasRunningChildren()) return;
+    let hasBlockingNonCommandTool = false;
+    const runningCommands = [];
+    for (const state of toolCalls.values()) {
+      if (state.status !== 'running' && state.status !== 'waiting') continue;
+      if (antigravityIsDaemonTool(state)) continue;
+      if (antigravityCommandOutlivesPrompt(state)) {
+        runningCommands.push(state);
+      } else {
+        hasBlockingNonCommandTool = true;
+        break;
+      }
+    }
+    if (hasBlockingNonCommandTool || runningCommands.length === 0) return;
+
+    const now = Date.now();
+    const effectiveIdleMs = Math.min(Math.max(0, staleCommandIdleMs), staleCommandTimeoutMs);
+    const turnIdleDueInMs = effectiveIdleMs - (now - lastUpdateAt);
+    const dueNow = [];
+    let minCmdDueInMs = Infinity;
+    for (const cmd of runningCommands) {
+      const nudges = cmd.staleNudgeCount ?? 0;
+      if (nudges >= maxStaleCommandNudges) continue;
+      const multiplier =
+        STALE_COMMAND_NUDGE_MULTIPLIERS[Math.min(nudges, STALE_COMMAND_NUDGE_MULTIPLIERS.length - 1)];
+      const requiredSilenceMs = staleCommandTimeoutMs * multiplier;
+      const anchor = Math.max(cmd.lastActivityAt ?? cmd.startedAt ?? now, cmd.lastStaleNudgeAt ?? 0);
+      const dueInMs = requiredSilenceMs - (now - anchor);
+      if (dueInMs <= 0) dueNow.push(cmd);
+      if (dueInMs < minCmdDueInMs) minCmdDueInMs = dueInMs;
+    }
+    if (!Number.isFinite(minCmdDueInMs)) return;
+
+    if (turnIdleDueInMs <= 0 && dueNow.length > 0) {
+      void triggerStaleCommandCheckIn(dueNow);
+      return;
+    }
+    const waitMs = Math.max(10, Math.max(turnIdleDueInMs, minCmdDueInMs));
+    staleCommandTimer = setTimeout(() => {
+      staleCommandTimer = null;
+      armStaleCommandTimer();
+    }, waitMs);
+    staleCommandTimer.unref?.();
   };
 
   const armInactivityTimer = () => {
@@ -1366,6 +1596,8 @@ export const createAntigravityAcpDriver = ({
     turnActive = false;
     cancelPendingRetry();
     clearInactivityTimer();
+    clearStaleCommandTimer();
+    stopChildWatch();
     stopSettling();
     cancelUserInputs();
     flushToolEmits();
@@ -1386,6 +1618,8 @@ export const createAntigravityAcpDriver = ({
     turnActive = false;
     cancelPendingRetry();
     clearInactivityTimer();
+    clearStaleCommandTimer();
+    stopChildWatch();
     stopSettling();
     pendingUserInputs.clear();
     resolvePendingRequests();
@@ -1704,7 +1938,6 @@ export const createAntigravityAcpDriver = ({
   // times; if agy still won't take it, it isn't a steer and the caller sends
   // it as the next turn.
   const BUSY = /already processing/i;
-  const STEER_ACCEPT_WAIT_MS = 1500;
   const STEER_ATTEMPTS = 8;
 
   // Follows one accepted prompt to its response.
@@ -1723,6 +1956,8 @@ export const createAntigravityAcpDriver = ({
     stopSettling();
     lastUpdateAt = Date.now();
     armInactivityTimer();
+    armStaleCommandTimer();
+    ensureChildWatch();
     // The outcome check reads only the steps this prompt (or a later steer)
     // added: snapshot the session's step index and DB identity first.
     stepCursor = await antigravityStepCursor(activeSessionId);
@@ -1734,6 +1969,7 @@ export const createAntigravityAcpDriver = ({
 
   const finishPrompt = async (response, sequence) => {
     clearInactivityTimer();
+    clearStaleCommandTimer();
     flushToolEmits();
     if (response.error) return fail(response.error);
     const stopReason = response.result?.stopReason;
@@ -1884,14 +2120,27 @@ export const createAntigravityAcpDriver = ({
     child.doneAt = Date.now();
     lastUpdateAt = Date.now();
     callbacks.onSubagentDone?.(child.id, info);
+    if (!hasRunningChildren()) stopChildWatch();
+    if (turnActive && !settling && !ended) {
+      armInactivityTimer();
+      armStaleCommandTimer();
+    }
   };
 
-  const checkChildren = async () => {
+  const runCheckChildren = async () => {
     for (const child of children.values()) {
       if (child.done) continue;
       child.childId ??= await resolveAntigravityChild(activeSessionId, child.id);
       if (!child.childId) {
-        if (Date.now() - child.launchedAt > UNRESOLVED_CHILD_MS) markChildDone(child, { status: 'error' });
+        const launchState = toolCalls.get(child.id);
+        const launchPending =
+          pendingUserInputs.size > 0 || launchState?.status === 'running' || launchState?.status === 'waiting';
+        if (launchPending) {
+          child.unresolvedSince = null;
+          continue;
+        }
+        child.unresolvedSince ??= launchState?.completedAt ?? child.launchedAt;
+        if (Date.now() - child.unresolvedSince > UNRESOLVED_CHILD_MS) markChildDone(child, { status: 'error' });
         continue;
       }
       const report = await antigravityChildReport(activeSessionId, child.childId);
@@ -1924,6 +2173,14 @@ export const createAntigravityAcpDriver = ({
     }
   };
 
+  const checkChildren = () => {
+    if (checkChildrenPromise) return checkChildrenPromise;
+    checkChildrenPromise = runCheckChildren().finally(() => {
+      checkChildrenPromise = null;
+    });
+    return checkChildrenPromise;
+  };
+
   const stalledChildrenNotice = () =>
     !stalledChildren
       ? undefined
@@ -1936,6 +2193,8 @@ export const createAntigravityAcpDriver = ({
     ended = true;
     turnActive = false;
     clearInactivityTimer();
+    clearStaleCommandTimer();
+    stopChildWatch();
     stopSettling();
     flushToolEmits();
     for (const child of children.values()) {
@@ -2033,26 +2292,34 @@ export const createAntigravityAcpDriver = ({
   // refused steer at once; an accepted one only when the turn ends. False
   // when there is no running turn to take it (or agy keeps refusing it), so
   // the caller sends it as the next turn instead.
-  const steer = async (text, steerAttachments = []) => {
+  const steer = async (text, steerAttachments = [], { internal = false } = {}) => {
     if (!steeringSupported || !turnActive || ended || !activeSessionId) return false;
     const prompt = await buildAcpPromptBlocks(text, steerAttachments, resolvePromptCapabilities());
     for (let attempt = 0; attempt < STEER_ATTEMPTS; attempt += 1) {
       if (!turnActive || ended) return false;
+      const prevSequence = promptSequence;
       const sequence = ++promptSequence;
       stopSettling();
       const pending = request('session/prompt', { sessionId: activeSessionId, prompt });
       const early = await Promise.race([
         pending,
-        new Promise((resolve) => setTimeout(() => resolve(null), STEER_ACCEPT_WAIT_MS)),
+        new Promise((resolve) => setTimeout(() => resolve(null), steerAcceptWaitMs)),
       ]);
       if (early?.error && BUSY.test(early.error.message ?? '')) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (promptSequence === sequence) promptSequence = prevSequence;
+        await new Promise((resolve) => setTimeout(resolve, steerRetryDelayMs));
         continue;
       }
+      if (internal && early?.error) {
+        if (promptSequence === sequence) promptSequence = prevSequence;
+        return false;
+      }
       if (textSeen) pendingTextBreak = true;
-      lastSentPromptBlocks = prompt;
+      if (!internal) lastSentPromptBlocks = prompt;
       lastUpdateAt = Date.now();
       armInactivityTimer();
+      armStaleCommandTimer();
+      ensureChildWatch();
       void followPrompt(sequence, pending);
       return true;
     }
@@ -2089,7 +2356,10 @@ export const createAntigravityAcpDriver = ({
 
     const kind = update.sessionUpdate;
     lastUpdateAt = Date.now();
-    if (turnActive && !settling) armInactivityTimer();
+    if (turnActive && !settling) {
+      armInactivityTimer();
+      armStaleCommandTimer();
+    }
     // After the prompt ended, agy's own reply (to a subagent report) runs
     // until its closing usage_update. usage_update also carries context fill
     // (`used` / `size`) for the turn's `% context` stat.

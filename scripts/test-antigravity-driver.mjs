@@ -377,6 +377,12 @@ const fakeAgent = ({
   handshakeTimeoutMs,
   promptInactivityTimeoutMs,
   postSettleCommandHoldMs,
+  childWatchPollMs,
+  staleCommandTimeoutMs,
+  staleCommandIdleMs,
+  maxStaleCommandNudges,
+  steerAcceptWaitMs,
+  steerRetryDelayMs,
   childReconcileWindowMs,
   childReconcilePollMs,
   maxTransientRetries,
@@ -434,6 +440,12 @@ const fakeAgent = ({
     ...(handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs } : {}),
     ...(promptInactivityTimeoutMs !== undefined ? { promptInactivityTimeoutMs } : {}),
     ...(postSettleCommandHoldMs !== undefined ? { postSettleCommandHoldMs } : {}),
+    ...(childWatchPollMs !== undefined ? { childWatchPollMs } : {}),
+    ...(staleCommandTimeoutMs !== undefined ? { staleCommandTimeoutMs } : {}),
+    ...(staleCommandIdleMs !== undefined ? { staleCommandIdleMs } : {}),
+    ...(maxStaleCommandNudges !== undefined ? { maxStaleCommandNudges } : {}),
+    ...(steerAcceptWaitMs !== undefined ? { steerAcceptWaitMs } : {}),
+    ...(steerRetryDelayMs !== undefined ? { steerRetryDelayMs } : {}),
     ...(childReconcileWindowMs !== undefined ? { childReconcileWindowMs } : {}),
     ...(childReconcilePollMs !== undefined ? { childReconcilePollMs } : {}),
     ...(maxTransientRetries !== undefined ? { maxTransientRetries } : {}),
@@ -3186,6 +3198,273 @@ await check('Antigravity warm session manager isolates sessions by effective age
   assert.equal(terminateCount, 2);
   await lease4.release({ keepAlive: false });
   await manager.shutdown();
+});
+
+await check('fake: live subagent completion reports done/killed while parent turn stays open', async () => {
+  await withAgyHome(async ({ home }) => {
+    const sid = 'e1111111-2222-4333-8444-555555555555';
+    const cid1 = 'f1111111-2222-4333-8444-555555555555';
+    const cid2 = 'f2222222-2222-4333-8444-555555555555';
+    const brain = (id, ...parts) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts);
+    fs.mkdirSync(brain(sid, 'subagents'), { recursive: true });
+    fs.mkdirSync(brain(sid, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(cid1, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(cid2, 'messages'), { recursive: true });
+    fs.writeFileSync(brain(sid, 'subagents', `${cid1}.json`), JSON.stringify({ conversationId: cid1, state: 'SUBAGENT_STATE_ALIVE' }));
+    fs.writeFileSync(brain(sid, 'subagents', `${cid2}.json`), JSON.stringify({ conversationId: cid2, state: 'SUBAGENT_STATE_ALIVE' }));
+    fs.writeFileSync(
+      brain(cid1, 'messages', 'launch.json'),
+      JSON.stringify({ id: 'launch-1', sender: sid, sourceMetadata: { tool: { toolCall: { id: 'sub-live-1' } } } })
+    );
+    fs.writeFileSync(
+      brain(cid2, 'messages', 'launch.json'),
+      JSON.stringify({ id: 'launch-2', sender: sid, sourceMetadata: { tool: { toolCall: { id: 'sub-live-2' } } } })
+    );
+
+    const pMain = deferred();
+    const agent = fakeAgent({
+      childWatchPollMs: 25,
+      staleCommandTimeoutMs: 0,
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sid };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return pMain.promise;
+        return {};
+      },
+    });
+    void agent.driver.start();
+    await tick(25);
+
+    agent.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-live-1', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Researcher', Prompt: 'r1' } });
+    agent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-live-1', name: 'invoke_subagent', status: 'completed' });
+    agent.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-live-2', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Builder', Prompt: 'b1' } });
+    agent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-live-2', name: 'invoke_subagent', status: 'completed' });
+    await tick(60);
+    assert.deepEqual(agent.events.done, [], 'subagents remain running until they report or are killed');
+
+    // First subagent reports back while parent turn is still open.
+    fs.writeFileSync(
+      brain(sid, 'messages', 'rep-1.json'),
+      JSON.stringify({ id: 'rep-1', sender: cid1, content: 'Live subagent finished early.' })
+    );
+    await tick(90);
+    assert.equal(agent.events.turnEnds.length, 0, 'parent turn is still open');
+    assert.deepEqual(
+      agent.events.done,
+      [['sub-live-1', { status: 'done', summary: 'Live subagent finished early.' }]],
+      'first subagent marks done immediately while parent turn is still open'
+    );
+
+    // Second subagent is killed while parent turn is still open.
+    fs.writeFileSync(brain(sid, 'subagents', `${cid2}.json`), JSON.stringify({ conversationId: cid2, state: 'SUBAGENT_STATE_KILLED' }));
+    await tick(90);
+    assert.equal(agent.events.turnEnds.length, 0, 'parent turn is still open');
+    assert.deepEqual(
+      agent.events.done,
+      [
+        ['sub-live-1', { status: 'done', summary: 'Live subagent finished early.' }],
+        ['sub-live-2', { status: 'error' }],
+      ],
+      'second subagent marks error immediately when killed'
+    );
+
+    pMain.resolve({ stopReason: 'end_turn' });
+    await tick(40);
+    assert.equal(agent.events.turnEnds.length, 1);
+    assert.equal(agent.events.done.length, 2, 'no duplicate onSubagentDone notifications at turn end');
+  });
+});
+
+await check('fake: quiet non-daemon background command triggers check-in steer so agent can inspect and close it', async () => {
+  const prompts = [];
+  const p1 = deferred();
+  const p2 = deferred();
+  const agent = fakeAgent({
+    staleCommandTimeoutMs: 120,
+    staleCommandIdleMs: 50,
+    steerAcceptWaitMs: 30,
+    steerRetryDelayMs: 20,
+    respond: (method, params) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-stale-cmd' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        prompts.push(params.prompt);
+        if (prompts.length === 1) return p1.promise;
+        // Simulate agy superseding prompt 1 when the check-in steer arrives.
+        p1.resolve({ stopReason: 'end_turn' });
+        return p2.promise;
+      }
+      return {};
+    },
+  });
+  void agent.driver.start();
+  await tick(25);
+
+  // Agent launches a command that hangs in background, then finishes its reply.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-hang-1',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'wrangler containers info abc123', WaitMsBeforeAsync: 10000 },
+  });
+  agent.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All work is done.' } });
+  agent.notify({ sessionUpdate: 'usage_update', used: 1000, size: 100000 });
+
+  await tick(220);
+  assert.equal(prompts.length, 2, 'check-in steer sent once turn and background command go quiet');
+  const checkInText = prompts[1].map((block) => block.text ?? '').join('\n');
+  assert.match(checkInText, /wrangler containers info abc123/);
+  assert.match(checkInText, /manage_task/);
+  const activity = agent.events.activities.get('antigravity-stale-command-1');
+  assert.ok(activity, 'check-in activity emitted');
+  assert.match(activity.title, /Checked in on a quiet background command/);
+
+  // Agent wakes up, kills the hanging command, and ends the steered prompt.
+  agent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd-hang-1', name: 'run_command', kind: 'execute', status: 'cancelled' });
+  agent.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Closed the hanging command.' } });
+  p2.resolve({ stopReason: 'end_turn' });
+  await tick(40);
+  assert.equal(agent.events.fatal, null);
+  assert.equal(agent.events.turnEnds.length, 1, 'turn completes cleanly once agent closes the hanging command');
+});
+
+await check('fake: stale-command watchdog skips daemons/schedules/active subagents, caps nudges, and falls back on steer failure', async () => {
+  // 1. Daemons and schedule tools never trigger check-ins.
+  const daemonPrompts = [];
+  const pDaemon = deferred();
+  const daemonAgent = fakeAgent({
+    staleCommandTimeoutMs: 80,
+    staleCommandIdleMs: 40,
+    steerAcceptWaitMs: 20,
+    respond: (method, params) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-daemon-skip' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        daemonPrompts.push(params.prompt);
+        return pDaemon.promise;
+      }
+      return {};
+    },
+  });
+  void daemonAgent.driver.start();
+  await tick(25);
+  daemonAgent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-daemon',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'bun run dev', IsDaemon: true },
+  });
+  daemonAgent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'sched-1',
+    name: 'schedule',
+    kind: 'other',
+    status: 'in_progress',
+    rawInput: { DurationSeconds: 600, Prompt: 'check later' },
+  });
+  await tick(180);
+  assert.equal(daemonPrompts.length, 1, 'daemons and schedules must not trigger stale-command check-ins');
+  daemonAgent.driver.dispose();
+
+  // 2. Active subagents defer stale-command check-ins; once subagent finishes, check-in fires and respects maxStaleCommandNudges.
+  await withAgyHome(async ({ home }) => {
+    const sid = 'a1111111-2222-4333-8444-555555555555';
+    const cid = 'b1111111-2222-4333-8444-555555555555';
+    const brain = (id, ...parts) => path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts);
+    fs.mkdirSync(brain(sid, 'subagents'), { recursive: true });
+    fs.mkdirSync(brain(sid, 'messages'), { recursive: true });
+    fs.mkdirSync(brain(cid, 'messages'), { recursive: true });
+    fs.writeFileSync(brain(sid, 'subagents', `${cid}.json`), JSON.stringify({ conversationId: cid, state: 'SUBAGENT_STATE_ALIVE' }));
+    fs.writeFileSync(
+      brain(cid, 'messages', 'launch.json'),
+      JSON.stringify({ id: 'launch', sender: sid, sourceMetadata: { tool: { toolCall: { id: 'sub-wait' } } } })
+    );
+
+    const prompts = [];
+    const deferreds = [];
+    const subAgent = fakeAgent({
+      childWatchPollMs: 25,
+      staleCommandTimeoutMs: 70,
+      staleCommandIdleMs: 30,
+      maxStaleCommandNudges: 2,
+      steerAcceptWaitMs: 20,
+      steerRetryDelayMs: 15,
+      respond: (method, params) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sid };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') {
+          prompts.push(params.prompt);
+          const d = deferred();
+          if (deferreds.length > 0) deferreds[deferreds.length - 1].resolve({ stopReason: 'end_turn' });
+          deferreds.push(d);
+          return d.promise;
+        }
+        return {};
+      },
+    });
+    void subAgent.driver.start();
+    await tick(25);
+    subAgent.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cmd-hang-sub',
+      name: 'run_command',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { CommandLine: 'sleep 999' },
+    });
+    subAgent.notify({ sessionUpdate: 'tool_call', toolCallId: 'sub-wait', name: 'invoke_subagent', kind: 'other', status: 'in_progress', rawInput: { Role: 'Worker', Prompt: 'work' } });
+    subAgent.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-wait', name: 'invoke_subagent', status: 'completed' });
+    await tick(140);
+    assert.equal(prompts.length, 1, 'no stale-command check-in while a subagent is still running');
+
+    // Finish subagent -> check-in fires after idle window, then backs off and caps at maxStaleCommandNudges=2.
+    fs.writeFileSync(brain(sid, 'messages', 'rep.json'), JSON.stringify({ id: 'rep', sender: cid, content: 'Subagent done.' }));
+    await tick(450);
+    assert.equal(prompts.length, 3, 'initial prompt + 2 capped check-in nudges');
+    subAgent.driver.dispose();
+  });
+
+  // 3. If check-in steer fails on a wedged runtime, inactivity timeout is no longer suppressed forever.
+  const pWedged = deferred();
+  let promptCalls = 0;
+  const wedgedAgent = fakeAgent({
+    promptInactivityTimeoutMs: 120,
+    staleCommandTimeoutMs: 60,
+    staleCommandIdleMs: 30,
+    steerAcceptWaitMs: 20,
+    steerRetryDelayMs: 10,
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.23' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-wedged' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        promptCalls += 1;
+        if (promptCalls === 1) return pWedged.promise;
+        return { error: { code: -32603, message: 'session wedged' } };
+      }
+      return {};
+    },
+  });
+  void wedgedAgent.driver.start();
+  await tick(25);
+  wedgedAgent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-wedged',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'hung-binary' },
+  });
+  await tick(300);
+  assert.match(wedgedAgent.events.fatal ?? '', /stopped responding|timed out/i, 'inactivity timeout fires when stale-command steer fails');
 });
 
 if (process.env.AGY_LIVE === '1') {

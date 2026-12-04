@@ -26,7 +26,7 @@ import { captureGitChangeSnapshot, summarizeChangedFiles } from '../git-utils.js
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from '../fx-driver.js';
 import { prepareFxLaunch } from '../fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from '../antigravity-child-work.js';
-import { antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
+import { ANTIGRAVITY_BACKGROUND_COMMAND_TIPS, antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
 import { antigravitySessionManager } from '../antigravity-session-manager.js';
 import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-helpers.js';
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations } from '../antigravity-session-files.js';
@@ -1444,6 +1444,7 @@ export function registerAgentTurnIpc({
                 orionMcp && computerSettingsForRuntime().enabled
                   ? computerToolTips(computerSettingsForRuntime())
                   : '',
+                ANTIGRAVITY_BACKGROUND_COMMAND_TIPS,
               ]
                 .filter(Boolean)
                 .join('\n\n') || undefined,
