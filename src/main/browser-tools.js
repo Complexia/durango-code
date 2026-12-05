@@ -331,6 +331,48 @@ export const BROWSER_TOOLS = [
     },
   },
   {
+    name: 'browser_batch',
+    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Intermediate steps skip inline snapshots by default (pass \`snapshot: true\` on a step to keep its outline); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Prefer this for straightforward multi-step flows (e.g. navigate + snapshot/evaluate, click + type + press) and use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        actions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                description:
+                  'Action name (with or without `browser_` prefix): open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, or sleep.',
+              },
+              args: {
+                type: 'object',
+                description:
+                  'Optional arguments object for this action (you can also pass action arguments directly as sibling keys on this item).',
+              },
+            },
+            required: ['action'],
+            additionalProperties: true,
+          },
+          description: 'Ordered browser actions to run sequentially (1–25).',
+        },
+        snapshot: {
+          type: 'boolean',
+          description:
+            'Override the final step snapshot behavior: false omits the final inline snapshot, true requests one on the final step when supported.',
+        },
+        stop_on_error: {
+          type: 'boolean',
+          description: 'Stop immediately when a step fails (default true).',
+        },
+      },
+      required: ['actions'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_repl',
     description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
@@ -504,7 +546,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or filtered lookup (`interactive_only: true` / `query`). Use browser_fill for multi-field forms (including custom ARIA dropdowns via browser_select/browser_fill), and use browser_repl to run predictable multi-step wizards or extractions in one turn.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or filtered lookup (`interactive_only: true` / `query`). Use browser_batch to chain straightforward multi-step sequences (e.g. navigate + snapshot/evaluate, click + type + press) in one turn, browser_fill for multi-field forms (including custom ARIA dropdowns via browser_select/browser_fill), and browser_repl for JS loops or branching wizards.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL API responses are captured passively—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
@@ -887,6 +929,86 @@ const SECRET_REF_ENCODERS = {
   browser_evaluate: (value) => JSON.stringify(value),
 };
 
+const BATCH_MAX_ACTIONS = 25;
+const BATCH_MAX_SLEEP_MS = 10_000;
+const BATCH_MAX_IMAGES = 4;
+const BATCH_ALLOWED_ACTIONS = new Set([
+  'open',
+  'navigate',
+  'snapshot',
+  'click',
+  'scroll',
+  'hover',
+  'upload',
+  'fill',
+  'type',
+  'press',
+  'select',
+  'evaluate',
+  'console',
+  'network',
+  'wait_for',
+  'dialog',
+  'resize',
+  'close',
+]);
+const BATCH_SNAPSHOT_CAPABLE = new Set([
+  'browser_open',
+  'browser_navigate',
+  'browser_click',
+  'browser_fill',
+  'browser_type',
+  'browser_press',
+  'browser_select',
+  'browser_dialog',
+]);
+
+const sleepWithSignal = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Batch cancelled.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Batch cancelled.'));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+
+const normalizeBatchStep = (rawStep, index) => {
+  if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
+    throw new Error(`Batch step ${index + 1} must be an object with an \`action\`.`);
+  }
+  const rawAction = rawStep.action ?? rawStep.name ?? rawStep.tool;
+  if (typeof rawAction !== 'string' || !rawAction.trim()) {
+    throw new Error(`Batch step ${index + 1} needs a string \`action\`.`);
+  }
+  const actionName = rawAction.trim().toLowerCase().replace(/^browser_/, '');
+  if (actionName === 'batch' || actionName === 'repl') {
+    throw new Error(`Batch step ${index + 1} cannot nest \`${rawAction}\` inside browser_batch.`);
+  }
+  if (actionName !== 'sleep' && !BATCH_ALLOWED_ACTIONS.has(actionName)) {
+    throw new Error(`Batch step ${index + 1} has unknown action "${rawAction}".`);
+  }
+  const nested =
+    rawStep.args && typeof rawStep.args === 'object' && !Array.isArray(rawStep.args)
+      ? rawStep.args
+      : rawStep.input && typeof rawStep.input === 'object' && !Array.isArray(rawStep.input)
+        ? rawStep.input
+        : {};
+  const stepArgs = { ...nested };
+  for (const [key, value] of Object.entries(rawStep)) {
+    if (key === 'action' || key === 'name' || key === 'tool' || key === 'args' || key === 'input') continue;
+    stepArgs[key] = value;
+  }
+  return { actionName, stepArgs };
+};
+
 const inlineSnapshotText = async (tab, { enabled = true, maxChars = INLINE_SNAPSHOT_MAX_CHARS, diff = true } = {}) => {
   if (!enabled || !tab || tab.dialog) return null;
   // Skip intermediate inline snapshots when another mutating action is already
@@ -1156,6 +1278,7 @@ const runBrowserToolUnscrubbed = async (
             const snapshot = await snapshotTab(tab, {
               maxChars: args.max_chars,
               notes,
+              preserveRefs: true,
               interactiveOnly: args.interactive_only === true,
               query: typeof args.query === 'string' ? args.query : '',
             });
@@ -1273,6 +1396,107 @@ const runBrowserToolUnscrubbed = async (
           { mutating: true, allowDialog: true }
         );
         return { ok: true, text: appendInlineSnapshot(text, snapText) };
+      }
+
+      case 'browser_batch': {
+        if (!Array.isArray(args.actions) || args.actions.length === 0) {
+          return fail('browser_batch needs a non-empty `actions` array.');
+        }
+        if (args.actions.length > BATCH_MAX_ACTIONS) {
+          return fail(`browser_batch accepts at most ${BATCH_MAX_ACTIONS} actions per call.`);
+        }
+        const normalizedSteps = args.actions.map((step, index) => normalizeBatchStep(step, index));
+        const stopOnError = args.stop_on_error !== false;
+        let activeTab = typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null;
+        const stepLines = [];
+        const collectedImages = [];
+        let completed = 0;
+        let failedAny = false;
+        const stepContext = {
+          threadId,
+          agentId,
+          projectPath,
+          accessMode,
+          browserMode,
+          allowChrome,
+          signedInBrowser,
+          signal,
+        };
+
+        for (let i = 0; i < normalizedSteps.length; i += 1) {
+          if (signal?.aborted) {
+            failedAny = true;
+            stepLines.push(`${i + 1}. cancelled (aborted after ${completed}/${normalizedSteps.length} steps)`);
+            break;
+          }
+          const { actionName, stepArgs: rawStepArgs } = normalizedSteps[i];
+          const isLast = i === normalizedSteps.length - 1;
+          const stepArgs = { ...rawStepArgs };
+
+          if (actionName === 'sleep') {
+            const ms = Math.max(0, Math.min(BATCH_MAX_SLEEP_MS, Math.round(Number(stepArgs.ms ?? stepArgs.duration_ms ?? 250) || 0)));
+            try {
+              await sleepWithSignal(ms, signal);
+              completed += 1;
+              stepLines.push(`${i + 1}. sleep: waited ${ms}ms`);
+            } catch (error) {
+              failedAny = true;
+              stepLines.push(`${i + 1}. sleep FAILED: ${error?.message ?? error}`);
+              if (stopOnError) break;
+            }
+            continue;
+          }
+
+          const toolName = `browser_${actionName}`;
+          if (actionName !== 'open' && !stepArgs.tab && activeTab) {
+            stepArgs.tab = activeTab;
+          }
+          if (BATCH_SNAPSHOT_CAPABLE.has(toolName)) {
+            if (!isLast && stepArgs.snapshot === undefined) {
+              stepArgs.snapshot = false;
+            } else if (isLast && stepArgs.snapshot === undefined) {
+              if (args.snapshot === false) {
+                stepArgs.snapshot = false;
+              } else if (args.snapshot === true && toolName === 'browser_type') {
+                stepArgs.snapshot = true;
+              }
+            }
+          }
+
+          const res = await runBrowserTool(toolName, stepArgs, stepContext);
+          if (Array.isArray(res?.images) && res.images.length > 0 && collectedImages.length < BATCH_MAX_IMAGES) {
+            for (const img of res.images) {
+              if (collectedImages.length >= BATCH_MAX_IMAGES) break;
+              collectedImages.push(img);
+            }
+          }
+          if (res?.ok === false) {
+            failedAny = true;
+            stepLines.push(`${i + 1}. ${actionName} FAILED: ${res.text ?? 'Unknown error'}`);
+            if (stopOnError) break;
+            continue;
+          }
+          completed += 1;
+          if (actionName === 'open') {
+            const remembered = lastTabByCaller.get(ownerKeyFor(caller));
+            if (remembered?.tabId) activeTab = remembered.tabId;
+          } else if (actionName === 'close') {
+            if (!stepArgs.tab || stepArgs.tab === activeTab) activeTab = null;
+          } else if (typeof stepArgs.tab === 'string' && stepArgs.tab.trim()) {
+            activeTab = stepArgs.tab.trim();
+          }
+          stepLines.push(`${i + 1}. ${actionName}: ${res?.text ?? 'ok'}`);
+        }
+
+        const header = failedAny
+          ? `Batch stopped after ${completed}/${normalizedSteps.length} steps:`
+          : `Batch completed ${completed}/${normalizedSteps.length} step${normalizedSteps.length === 1 ? '' : 's'}:`;
+        const text = `${header}\n\n${stepLines.join('\n\n')}`;
+        return {
+          ok: !failedAny,
+          text,
+          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+        };
       }
 
       case 'browser_repl': {

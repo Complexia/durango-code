@@ -2209,6 +2209,73 @@ try {
       await disposeBrowserReplAll();
     }
 
+    // 5b. Standalone browser_snapshot preserves same-page refs & browser_batch chains steps cleanly
+    {
+      const snap1 = await runBrowserTool('browser_snapshot', { tab: 'c2' }, CHROME_CTX);
+      assert.equal(snap1.ok, true, snap1.text);
+      const firstRef = snap1.text.match(/\[ref=(e\d+)\]/)?.[1];
+      assert.ok(firstRef, 'first browser_snapshot allocates a ref');
+      const snap2 = await runBrowserTool('browser_snapshot', { tab: 'c2' }, CHROME_CTX);
+      assert.equal(snap2.ok, true, snap2.text);
+      assert.ok(
+        snap2.text.includes(`[ref=${firstRef}]`),
+        `standalone browser_snapshot preserves existing ref ${firstRef}`
+      );
+
+      // browser_batch: chains navigate + evaluate + sleep in one call (suppressing intermediate inline snapshot)
+      const batchOk = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [
+            { action: 'navigate', url: 'https://mail.google.com/mail/u/0/#inbox/batch-test' },
+            { action: 'sleep', ms: 5 },
+            { action: 'evaluate', expression: 'location.href' },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(batchOk.ok, true, batchOk.text);
+      assert.match(batchOk.text, /Batch completed 3\/3 steps/);
+      assert.doesNotMatch(batchOk.text, /1\. navigate:[\s\S]*- text /m, 'intermediate navigate omits inline snapshot by default');
+      assert.match(batchOk.text, /2\. sleep: waited 5ms/);
+      assert.match(batchOk.text, /3\. evaluate:/);
+
+      // browser_batch enforces read-only mode, rejects nested batch/repl, and stops on first error
+      const batchRo = await runBrowserTool(
+        'browser_batch',
+        { tab: 'c2', actions: [{ action: 'snapshot' }] },
+        { ...CHROME_CTX, accessMode: 'read-only' }
+      );
+      assert.equal(batchRo.ok, false);
+      assert.match(batchRo.text, /not available in Read only mode/);
+
+      const batchNested = await runBrowserTool(
+        'browser_batch',
+        { tab: 'c2', actions: [{ action: 'browser_batch', actions: [{ action: 'snapshot' }] }] },
+        CHROME_CTX
+      );
+      assert.equal(batchNested.ok, false);
+      assert.match(batchNested.text, /cannot nest/);
+
+      const batchStopOnErr = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [
+            { action: 'sleep', ms: 1 },
+            { action: 'click', ref: 'e999999' },
+            { action: 'sleep', ms: 1 },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(batchStopOnErr.ok, false);
+      assert.match(batchStopOnErr.text, /Batch stopped after 1\/3 steps/);
+      assert.match(batchStopOnErr.text, /2\. click FAILED:/);
+      assert.doesNotMatch(batchStopOnErr.text, /3\. sleep:/);
+    }
+
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
     closeShouldError = true;
     const failedClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
@@ -2233,7 +2300,7 @@ try {
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
       assert.equal(isPreapprovedOrionTool(readTool, 'read-only'), true, `${readTool} allowed in read-only`);
     }
-    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill', 'browser_repl']) {
+    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill', 'browser_batch', 'browser_repl']) {
       assert.ok(BROWSER_TOOL_NAMES.includes(mutTool), `${mutTool} in BROWSER_TOOL_NAMES`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'read-only'), false, `${mutTool} blocked in read-only`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);

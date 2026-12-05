@@ -449,8 +449,23 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         const ti = cleanText(tiVal);
         if (ti) return ti;
       }
-      if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'file') {
-        return 'Choose File';
+      if (tag === 'INPUT') {
+        const type = (el.type || '').toLowerCase();
+        if (type === 'file') {
+          return 'Choose File';
+        }
+        // Fallback for checkboxes/radios paired with an unassociated adjacent <label>
+        // (e.g. TodoMVC: <input class="toggle" type="checkbox"><label>beta</label>).
+        if (type === 'checkbox' || type === 'radio') {
+          const trySiblingLabel = (sib) => {
+            if (!sib || sib.nodeType !== 1 || safeTagName(sib) !== 'LABEL') return '';
+            if (safeHasAttr(sib, 'for') && safeGetAttr(sib, 'for')) return '';
+            if (typeof sib.querySelector === 'function' && sib.querySelector('input, select, textarea')) return '';
+            return cleanText(extractVisibleText(sib, el, 0));
+          };
+          const sibText = trySiblingLabel(el.nextElementSibling) || trySiblingLabel(el.previousElementSibling);
+          if (sibText) return sibText;
+        }
       }
       return '';
     }
@@ -703,6 +718,13 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       if (safeGetAttr(el, 'aria-multiselectable') === 'true' || (tag === 'SELECT' && el.multiple)) {
         props.multiselectable = true;
         hasProps = true;
+      }
+      if ((tag === 'INPUT' || tag === 'TEXTAREA') && typeof el.placeholder === 'string' && el.placeholder) {
+        const ph = cleanText(el.placeholder);
+        if (ph && ph.toLowerCase() !== name.toLowerCase()) {
+          props.placeholder = ph;
+          hasProps = true;
+        }
       }
 
       let value;

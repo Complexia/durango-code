@@ -224,7 +224,7 @@ const createSyntheticDom = () => {
       className: opts.className || '',
       type: opts.type || attrs.get('type') || '',
       value: opts.value ?? '',
-      placeholder: opts.placeholder || '',
+      placeholder: opts.placeholder || attrs.get('placeholder') || '',
       title: opts.title || '',
       alt: opts.alt ?? '',
       disabled: Boolean(opts.disabled),
@@ -260,6 +260,24 @@ const createSyntheticDom = () => {
       },
       get innerText() {
         return this.textContent;
+      },
+      get nextElementSibling() {
+        const siblings = this.parentNode?.childNodes;
+        if (!Array.isArray(siblings)) return null;
+        const idx = siblings.indexOf(this);
+        for (let i = idx + 1; i < siblings.length; i += 1) {
+          if (siblings[i]?.nodeType === 1) return siblings[i];
+        }
+        return null;
+      },
+      get previousElementSibling() {
+        const siblings = this.parentNode?.childNodes;
+        if (!Array.isArray(siblings)) return null;
+        const idx = siblings.indexOf(this);
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          if (siblings[i]?.nodeType === 1) return siblings[i];
+        }
+        return null;
       },
       getAttribute(name) {
         if (name === 'id' && this.id) return this.id;
@@ -1680,6 +1698,190 @@ try {
     const diff = diffSnapshot(sA, sB);
     assert.ok(diff?.isDiff, 'shadow tree snapshots produce compact diff');
     assert.match(diff.text, /\+ - listitem "Row 19"/);
+
+    // 3d. Placeholder matching, unassociated sibling checkbox labels, filtered-snapshot diff baseline,
+    //     and safe unique detached-ref auto-recovery (positive + safety negative cases).
+    {
+      const ergDom = createSyntheticDom();
+      // TodoMVC-style labeled input with distinct placeholder + unassociated sibling <label> checkboxes
+      const todoLabel = ergDom.makeNode('label', { attrs: { for: 'todo-input' } });
+      todoLabel.appendChild(ergDom.makeText('New Todo Input'));
+      const todoInput = ergDom.makeNode('input', {
+        id: 'todo-input',
+        type: 'text',
+        placeholder: 'What needs to be done?',
+      });
+      todoInput.labels = [todoLabel];
+      ergDom.body.appendChild(todoLabel);
+      ergDom.body.appendChild(todoInput);
+
+      const todoItem = ergDom.makeNode('div', { className: 'view' });
+      const todoCheckbox = ergDom.makeNode('input', { className: 'toggle', type: 'checkbox' });
+      const todoTextLabel = ergDom.makeNode('label');
+      todoTextLabel.appendChild(ergDom.makeText('beta'));
+      todoItem.appendChild(todoCheckbox);
+      todoItem.appendChild(todoTextLabel);
+      ergDom.body.appendChild(todoItem);
+
+      // Wikipedia-style search box that dynamically upgrades from searchbox -> combobox
+      const wikiHost = ergDom.makeNode('div', { id: 'wiki-search-host' });
+      const wikiSearch = ergDom.makeNode('input', {
+        type: 'search',
+        attrs: { 'aria-label': 'Search Wikipedia' },
+      });
+      wikiHost.appendChild(wikiSearch);
+      ergDom.body.appendChild(wikiHost);
+
+      // Ambiguous buttons (two buttons with exact same name) to test recovery refuses to guess
+      const dupHost = ergDom.makeNode('div', { id: 'dup-host' });
+      const dupA = ergDom.makeNode('button');
+      dupA.appendChild(ergDom.makeText('Delete'));
+      const dupB = ergDom.makeNode('button');
+      dupB.appendChild(ergDom.makeText('Delete'));
+      dupHost.appendChild(dupA);
+      dupHost.appendChild(dupB);
+      ergDom.body.appendChild(dupHost);
+
+      // Add >= 16 filler list items so diffSnapshot activates (>= 15 lines threshold)
+      const fillerList = ergDom.makeNode('ul');
+      for (let i = 1; i <= 18; i += 1) {
+        const li = ergDom.makeNode('li');
+        li.appendChild(ergDom.makeText(`Article section ${i}`));
+        fillerList.appendChild(li);
+      }
+      ergDom.body.appendChild(fillerList);
+
+      const ergIsolatedWin = ergDom.makeWindow();
+      const ergIsolated = vm.createContext({
+        window: ergIsolatedWin,
+        document: ergDom.doc,
+        location: { href: 'https://erg.example.com/page' },
+        MutationObserver: ergDom.FakeMutationObserver,
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        Event: class FakeEvent {
+          constructor(type) {
+            this.type = type;
+          }
+        },
+        InputEvent: class FakeInputEvent {
+          constructor(type) {
+            this.type = type;
+          }
+        },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      const ergTab = {
+        id: 't99',
+        backend: 'builtin',
+        url: 'https://erg.example.com/page',
+        title: 'Ergonomics Test',
+        navEpoch: 1,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://erg.example.com/page',
+        getTitle: () => 'Ergonomics Test',
+        isLoading: () => false,
+        getInFlightNetworkState() {
+          return this.inFlightNetwork.getState();
+        },
+        waitForNetworkQuiet(opts) {
+          return this.inFlightNetwork.waitForQuiet(opts);
+        },
+        markAgentInput() {},
+        async ensureAwake() {},
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame-erg' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 88 };
+            if (method === 'Runtime.evaluate') {
+              assert.equal(params.contextId, 88);
+              const val = vm.runInContext(params.expression, ergIsolated);
+              return { result: { value: val } };
+            }
+            if (method === 'Input.insertText') {
+              if (ergDom.doc.activeElement && 'value' in ergDom.doc.activeElement) {
+                ergDom.doc.activeElement.value = `${ergDom.doc.activeElement.value || ''}${params.text || ''}`;
+              }
+              return {};
+            }
+            if (method === 'Input.dispatchKeyEvent' || method === 'Input.dispatchMouseEvent') return {};
+            return {};
+          },
+        },
+      };
+
+      // Placeholder appears in outline & matches query even when input has a distinct <label>
+      const foundByPlaceholder = await snapshotTab(ergTab, {
+        preserveRefs: true,
+        interactiveOnly: true,
+        query: 'What needs to be done',
+      });
+      assert.match(
+        foundByPlaceholder.text,
+        /- textbox "New Todo Input" \[ref=e\d+\] \[placeholder="What needs to be done\?"\]/,
+        'placeholder included in outline and matched by query'
+      );
+      const todoInputRef = foundByPlaceholder.text.match(/textbox "New Todo Input" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(todoInputRef);
+
+      // Filtered snapshot ALSO populated tab.lastSnapshot baseline, so next action diff is compact!
+      assert.ok(ergTab.lastSnapshot?.lines?.length >= 15, 'filtered snapshot stored unfiltered baseline for diffing');
+      const revealedBtn = ergDom.makeNode('button');
+      revealedBtn.appendChild(ergDom.makeText('New Action'));
+      ergDom.body.appendChild(revealedBtn);
+      ergDom.triggerMutation(ergDom.body, [revealedBtn]);
+      const diffAfterFiltered = await snapshotTab(ergTab, { preserveRefs: true, diff: true });
+      assert.equal(diffAfterFiltered.isDiff, true, 'snapshot after filtered lookup emits compact diff');
+      assert.match(diffAfterFiltered.text, /\+ - button "New Action"/);
+
+      // Unassociated sibling <label> names the checkbox even under interactive_only: true,
+      // AND standalone snapshot with preserveRefs: true keeps todoInputRef unchanged!
+      const interactiveSnap = await snapshotTab(ergTab, { preserveRefs: true, interactiveOnly: true });
+      assert.match(interactiveSnap.text, /- checkbox "beta" \[ref=e\d+\]/, 'unassociated sibling <label> names checkbox');
+      assert.match(
+        interactiveSnap.text,
+        new RegExp(`textbox "New Todo Input" \\[ref=${todoInputRef}\\]`),
+        'preserveRefs keeps existing input ref identical across filtered snapshots'
+      );
+
+      // Stale/detached ref auto-recovery: replace <input type="search"> with role="combobox" of same name
+      const wikiRef = interactiveSnap.text.match(/searchbox "Search Wikipedia" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(wikiRef, 'found initial Wikipedia searchbox ref');
+      wikiSearch.remove();
+      const upgradedCombo = ergDom.makeNode('input', {
+        type: 'text',
+        attrs: { role: 'combobox', 'aria-label': 'Search Wikipedia' },
+      });
+      wikiHost.appendChild(upgradedCombo);
+      ergDom.triggerMutation(wikiHost, [upgradedCombo]);
+
+      const typedRecovered = await typeAction(ergTab, { ref: wikiRef, text: 'Durango, Colorado' });
+      assert.match(typedRecovered, /Typed "Durango, Colorado"/);
+      assert.equal(upgradedCombo.value, 'Durango, Colorado', 'typeAction auto-recovered detached searchbox -> combobox');
+
+      // Safety negative test: ambiguous replacement (2 buttons named "Delete") MUST NOT auto-recover!
+      const snapForDup = await snapshotTab(ergTab, { preserveRefs: true });
+      const dupRef = snapForDup.text.match(/button "Delete" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(dupRef);
+      dupA.remove();
+      const dupC = ergDom.makeNode('button');
+      dupC.appendChild(ergDom.makeText('Delete'));
+      dupHost.appendChild(dupC);
+      ergDom.triggerMutation(dupHost, [dupC]);
+      await assert.rejects(
+        () => clickAction(ergTab, { ref: dupRef }),
+        /is no longer on the page/,
+        'ambiguous detached ref (2 matching buttons) refuses to guess'
+      );
+    }
   }
 
   console.log('Browser Use Wave A unit tests passed.');

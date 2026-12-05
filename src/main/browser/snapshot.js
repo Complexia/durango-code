@@ -153,6 +153,10 @@ const describeShadowProps = (propsObj, rawValue, masked) => {
       const value = propsObj[name];
       if (value === true || value === 'true') parts.push(`[${name}]`);
     }
+    if (typeof propsObj.placeholder === 'string' && propsObj.placeholder) {
+      const ph = clean(propsObj.placeholder, NAME_MAX);
+      if (ph) parts.push(`[placeholder=${JSON.stringify(ph)}]`);
+    }
   }
   if (rawValue !== undefined && rawValue !== null && rawValue !== '') {
     const value = masked ? '••••••' : clean(rawValue, NAME_MAX);
@@ -183,6 +187,11 @@ const describeProps = (node, props, masked) => {
   for (const name of BOOLEAN_PROPS) {
     const value = props.get(name);
     if (value === true || value === 'true') parts.push(`[${name}]`);
+  }
+  const placeholder = props.get('placeholder');
+  if (typeof placeholder === 'string' && placeholder) {
+    const ph = clean(placeholder, NAME_MAX);
+    if (ph) parts.push(`[placeholder=${JSON.stringify(ph)}]`);
   }
   const rawValue = node.value?.value;
   if (rawValue !== undefined && rawValue !== null && rawValue !== '') {
@@ -329,11 +338,15 @@ export const buildSnapshot = ({
       const propParts = describeProps(node, props, masked);
       if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) return childItems();
       // Refs in document order: allocate before visiting the children.
+      const refPlaceholder = typeof props.get('placeholder') === 'string' ? clean(props.get('placeholder'), NAME_MAX) : '';
       const ref =
         allowRefs && typeof node.backendDOMNodeId === 'number' && allocateRef
-          ? sessionId
-            ? allocateRef(node.backendDOMNodeId, sessionId)
-            : allocateRef(node.backendDOMNodeId)
+          ? allocateRef(node.backendDOMNodeId, {
+              ...(sessionId ? { sessionId } : {}),
+              role: role || 'unknown',
+              name,
+              ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
+            })
           : null;
       if (ref) refCount += 1;
       let children = childItems();
@@ -417,9 +430,16 @@ export const buildSnapshotFromShadowTree = ({
         continue;
       }
       const shadowId = typeof node.id === 'number' ? node.id : typeof node.sid === 'number' ? node.sid : undefined;
+      const rawPlaceholder = (node.p ?? node.props)?.placeholder;
+      const refPlaceholder = typeof rawPlaceholder === 'string' ? clean(rawPlaceholder, NAME_MAX) : '';
       const ref =
         shadowId !== undefined && allocateRef
-          ? allocateRef(null, { shadowId })
+          ? allocateRef(null, {
+              shadowId,
+              role: role || 'unknown',
+              name,
+              ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
+            })
           : null;
       if (ref) refCount += 1;
       let children = visitList(node.c ?? node.children);
@@ -446,6 +466,50 @@ export const buildSnapshotFromShadowTree = ({
   });
 };
 
+const serializeSnapshotItems = (items, { budget, headerLen }) => {
+  let elementCount = 0;
+  let interactiveCount = 0;
+  let textNodeCount = 0;
+  const countStats = (list) => {
+    for (const item of list) {
+      if (item.text !== undefined) {
+        textNodeCount += 1;
+      } else {
+        elementCount += 1;
+        if (INTERACTIVE_ROLES.has(String(item.role || '').toLowerCase())) {
+          interactiveCount += 1;
+        }
+        if (item.children?.length) countStats(item.children);
+      }
+    }
+  };
+  countStats(items);
+  const isMostlyPlainText = interactiveCount === 0 && elementCount <= 4 && textNodeCount > 0;
+  const textLimit = isMostlyPlainText
+    ? Math.min(PLAIN_TEXT_MAX, Math.max(TEXT_MAX, Math.floor((budget - headerLen - 64) * 0.85)))
+    : TEXT_MAX;
+
+  const lines = [];
+  const serialize = (list, depth) => {
+    const indent = '  '.repeat(depth);
+    for (const item of list) {
+      if (item.text !== undefined) {
+        const rendered = item.text.length > textLimit ? `${item.text.slice(0, textLimit - 1)}…` : item.text;
+        lines.push(`${indent}- text ${JSON.stringify(rendered)}`);
+        continue;
+      }
+      const parts = [`${indent}- ${item.role}`];
+      if (item.name) parts.push(JSON.stringify(item.name));
+      if (item.ref) parts.push(`[ref=${item.ref}]`);
+      parts.push(...item.props);
+      lines.push(parts.join(' '));
+      serialize(item.children, depth + 1);
+    }
+  };
+  serialize(items, 0);
+  return { lines, isMostlyPlainText };
+};
+
 const formatSnapshotItems = ({
   tabId,
   url,
@@ -459,6 +523,7 @@ const formatSnapshotItems = ({
 }) => {
   const queryRaw = typeof query === 'string' ? query : '';
   const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const isFiltered = queryTokens.length > 0 || interactiveOnly === true;
   let visibleItems = allItems;
   if (queryTokens.length > 0) {
     visibleItems = filterByQuery(visibleItems, queryTokens);
@@ -476,46 +541,23 @@ const formatSnapshotItems = ({
   // Pages that are mostly plain text (e.g. raw JSON/text API responses wrapped in
   // <pre> with no interactive controls) benefit from showing far more than 400 chars
   // per text node so the caller does not need a follow-up evaluate call to read them.
-  let elementCount = 0;
-  let interactiveCount = 0;
-  let textNodeCount = 0;
-  const countStats = (items) => {
-    for (const item of items) {
-      if (item.text !== undefined) {
-        textNodeCount += 1;
-      } else {
-        elementCount += 1;
-        if (INTERACTIVE_ROLES.has(String(item.role || '').toLowerCase())) {
-          interactiveCount += 1;
-        }
-        if (item.children?.length) countStats(item.children);
-      }
-    }
-  };
-  countStats(visibleItems);
-  const isMostlyPlainText = interactiveCount === 0 && elementCount <= 4 && textNodeCount > 0;
-  const textLimit = isMostlyPlainText
-    ? Math.min(PLAIN_TEXT_MAX, Math.max(TEXT_MAX, Math.floor((budget - headerLen - 64) * 0.85)))
-    : TEXT_MAX;
+  const { lines, isMostlyPlainText } = serializeSnapshotItems(visibleItems, { budget, headerLen });
 
-  const lines = [];
-  const serialize = (items, depth) => {
-    const indent = '  '.repeat(depth);
-    for (const item of items) {
-      if (item.text !== undefined) {
-        const rendered = item.text.length > textLimit ? `${item.text.slice(0, textLimit - 1)}…` : item.text;
-        lines.push(`${indent}- text ${JSON.stringify(rendered)}`);
-        continue;
-      }
-      const parts = [`${indent}- ${item.role}`];
-      if (item.name) parts.push(JSON.stringify(item.name));
-      if (item.ref) parts.push(`[ref=${item.ref}]`);
-      parts.push(...item.props);
-      lines.push(parts.join(' '));
-      serialize(item.children, depth + 1);
+  // When returning a filtered view (query / interactive_only), also build a lightweight
+  // unfiltered baseline from the same tree so a subsequent click/action can emit a compact
+  // diff instead of dumping a full 20 KB page outline.
+  let baselineSnapshot = null;
+  if (isFiltered) {
+    const full = serializeSnapshotItems(allItems, { budget: SNAPSHOT_DEFAULT_MAX_CHARS, headerLen });
+    if (full.lines.length > 0) {
+      baselineSnapshot = {
+        url: resolvedUrl,
+        title: cleanTitle,
+        header,
+        lines: full.lines,
+      };
     }
-  };
-  serialize(visibleItems, 0);
+  }
 
   if (lines.length === 0) {
     lines.push(
@@ -557,6 +599,7 @@ const formatSnapshotItems = ({
     title: cleanTitle,
     lines,
     header,
+    ...(baselineSnapshot ? { baselineSnapshot } : {}),
   };
 };
 

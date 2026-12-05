@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { beginRefGeneration, resolveRef } from './policy.js';
+import { beginRefGeneration, getRefMeta, resolveRef } from './policy.js';
 import { buildSnapshot, buildSnapshotFromShadowTree, diffSnapshot } from './snapshot.js';
 import {
   formatCapturedNetworkOutput,
@@ -389,6 +389,8 @@ export const snapshotTab = async (
         });
         if (isUnfiltered) {
           tab.lastSnapshot = snapshot;
+        } else if (snapshot.baselineSnapshot) {
+          tab.lastSnapshot = snapshot.baselineSnapshot;
         }
         if (prevSnapshot) {
           const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
@@ -638,6 +640,8 @@ export const snapshotTab = async (
   });
   if (isUnfiltered) {
     tab.lastSnapshot = snapshot;
+  } else if (snapshot.baselineSnapshot) {
+    tab.lastSnapshot = snapshot.baselineSnapshot;
   }
   if (prevSnapshot) {
     const diffed = diffSnapshot(prevSnapshot, snapshot, { maxChars });
@@ -657,6 +661,81 @@ const targetForRef = (tab, ref) => {
     backendNodeId: resolved.backendNodeId,
     sessionId: resolved.sessionId ?? null,
     shadowId: resolved.shadowId,
+    meta: getRefMeta(tab.refs, ref),
+  };
+};
+
+// Compatible same-document role upgrades (e.g. a plain <input type="search">
+// upgrading to a Vue/ARIA combobox with the exact same accessible name).
+const COMPATIBLE_UPGRADE_ROLE_GROUPS = [
+  new Set(['textbox', 'searchbox', 'combobox']),
+];
+
+const isCompatibleRoleUpgrade = (oldRole, newRole) => {
+  if (!oldRole || !newRole) return false;
+  if (oldRole === newRole) return true;
+  return COMPATIBLE_UPGRADE_ROLE_GROUPS.some((group) => group.has(oldRole) && group.has(newRole));
+};
+
+const normalizeMatchName = (value) => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+/**
+ * Safely recovers a same-document detached ref when the element was replaced in-place
+ * (for example, a progressive-enhancement search input upgrading to a combobox).
+ * Only recovers when a *unique* live element on the same document matches the original
+ * accessible name (and exact or compatible role). Never recovers across navigations,
+ * for unnamed controls, or when multiple candidates exist.
+ */
+const recoverDetachedRef = async (tab, ref, target) => {
+  const oldMeta = target?.meta;
+  if (!oldMeta || !oldMeta.name || target?.sessionId) return null;
+  if (!tab?.refs || tab.refs.invalidated) return null;
+  const beforeNavEpoch = tab.navEpoch ?? 0;
+  const wantName = normalizeMatchName(oldMeta.name);
+  const wantRole = String(oldMeta.role || '').trim().toLowerCase();
+  if (!wantName) return null;
+
+  try {
+    tab.shadowDirty = true;
+    await snapshotTab(tab, { preserveRefs: true });
+  } catch {
+    return null;
+  }
+  if ((tab.navEpoch ?? 0) !== beforeNavEpoch || tab.refs.invalidated) return null;
+  if (!(tab.refs.meta instanceof Map) || tab.refs.meta.size === 0) return null;
+
+  const exactMatches = [];
+  const compatibleMatches = [];
+  for (const [candidateRef, candidateMeta] of tab.refs.meta.entries()) {
+    if (candidateRef === ref) continue;
+    if (!candidateMeta?.name) continue;
+    if (normalizeMatchName(candidateMeta.name) !== wantName) continue;
+    const candidateRole = String(candidateMeta.role || '').trim().toLowerCase();
+    if (candidateRole === wantRole) {
+      exactMatches.push(candidateRef);
+    } else if (isCompatibleRoleUpgrade(wantRole, candidateRole)) {
+      compatibleMatches.push(candidateRef);
+    }
+  }
+
+  const chosen =
+    exactMatches.length === 1
+      ? exactMatches[0]
+      : exactMatches.length === 0 && compatibleMatches.length === 1
+        ? compatibleMatches[0]
+        : null;
+  if (!chosen) return null;
+
+  const resolved = resolveRef(tab.refs, chosen);
+  if (!resolved.ok || resolved.sessionId) return null;
+  return {
+    ref: chosen,
+    target: {
+      backendNodeId: resolved.backendNodeId,
+      sessionId: resolved.sessionId ?? null,
+      shadowId: resolved.shadowId,
+      meta: getRefMeta(tab.refs, chosen),
+    },
   };
 };
 
@@ -871,16 +950,25 @@ const RESOLVE_CLICK_POINT = `function (checkOcclusion) {
 }`;
 
 // Scrolls the element into view and returns its viewport center point.
-const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => {
+const elementPointForRef = async (tab, ref, { checkOcclusion = false, allowRecovery = true } = {}) => {
   const target = targetForRef(tab, ref);
   const { sessionId, shadowId } = target;
   let { backendNodeId } = target;
+
+  const tryRecover = async () => {
+    if (!allowRecovery) return null;
+    const recovered = await recoverDetachedRef(tab, ref, target);
+    if (!recovered) return null;
+    return elementPointForRef(tab, recovered.ref, { checkOcclusion, allowRecovery: false });
+  };
 
   // 1-shot Shadow Engine path (~1-2ms, O(1) lookup, also returns mutationSeq for settle).
   if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
     const shadowRes = await shadowPrepareClick(tab, shadowId, { checkOcclusion });
     if (shadowRes) {
       if (shadowRes.detached) {
+        const recoveredPoint = await tryRecover();
+        if (recoveredPoint) return recoveredPoint;
         throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
       }
       if (shadowRes.covered) {
@@ -904,7 +992,15 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => 
     }
   }
 
-  backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+  try {
+    backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+  } catch (error) {
+    if (/is no longer on the page/.test(error?.message)) {
+      const recoveredPoint = await tryRecover();
+      if (recoveredPoint) return recoveredPoint;
+    }
+    throw error;
+  }
 
   // Fast 1-shot in-page path for main-frame elements (2 CDP calls instead of
   // 6-7, avoiding DOM.getNodeForLocation stalls and "unknown node" false positives).
@@ -914,6 +1010,8 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => 
       if (object?.objectId) {
         const res = await callOn(tab, object.objectId, RESOLVE_CLICK_POINT, [Boolean(checkOcclusion)], null, 2_000);
         if (res?.detached) {
+          const recoveredPoint = await tryRecover();
+          if (recoveredPoint) return recoveredPoint;
           throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
         }
         if (res?.covered) {
@@ -938,6 +1036,8 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false } = {}) => 
   try {
     ({ quads } = await sendCdp(tab, 'DOM.getContentQuads', { backendNodeId }, undefined, sessionId));
   } catch {
+    const recoveredPoint = await tryRecover();
+    if (recoveredPoint) return recoveredPoint;
     throw new Error(`Element ${ref} is not rendered (hidden or detached). Take a new browser_snapshot.`);
   }
   const box = boundsOfQuads(quads);
@@ -1578,14 +1678,23 @@ export const scrollAction = async (tab, args) => {
   await tab.ensureAwake?.();
   if (args.into_view === true) {
     if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
-    const target = targetForRef(tab, args.ref);
+    let activeRef = args.ref;
+    let target = targetForRef(tab, activeRef);
     tab.markAgentInput?.();
     if (typeof target.shadowId === 'number' && !target.sessionId && isShadowEngineAttached(tab)) {
-      const res = await shadowScrollIntoView(tab, target.shadowId);
+      let res = await shadowScrollIntoView(tab, target.shadowId);
+      if (res?.detached) {
+        const recovered = await recoverDetachedRef(tab, activeRef, target);
+        if (recovered && typeof recovered.target.shadowId === 'number') {
+          activeRef = recovered.ref;
+          target = recovered.target;
+          res = await shadowScrollIntoView(tab, target.shadowId);
+        }
+      }
       if (res?.detached) throw new Error(`Element ${args.ref} is no longer on the page. Take a new browser_snapshot.`);
       if (res?.ok) return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
     }
-    const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, args.ref);
+    const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, activeRef);
     await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, target.sessionId);
     return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
   }
@@ -1937,16 +2046,25 @@ const EDITABLE_CHECK = `function (clear) {
   return { ok: true, isPassword };
 }`;
 
-const fillTextField = async (tab, { ref, text, clear = false, secretTyped = false }) => {
+const fillTextField = async (tab, { ref, text, clear = false, secretTyped = false, allowRecovery = true }) => {
   const target = targetForRef(tab, ref);
   const { sessionId, shadowId } = target;
   let { backendNodeId } = target;
   let check = null;
 
+  const tryRecover = async () => {
+    if (!allowRecovery) return null;
+    const recovered = await recoverDetachedRef(tab, ref, target);
+    if (!recovered) return null;
+    return fillTextField(tab, { ref: recovered.ref, text, clear, secretTyped, allowRecovery: false });
+  };
+
   // 1-shot Shadow Engine preparation (scroll-if-offscreen + editable check + focus + select + secret taint).
   if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
     const prep = await shadowPrepareTextInput(tab, shadowId, { clear, isSecret: secretTyped });
     if (prep?.detached) {
+      const recovered = await tryRecover();
+      if (recovered) return recovered;
       throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
     }
     if (prep) {
@@ -1955,11 +2073,20 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
   }
 
   if (!check) {
-    backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+    let objectId;
     try {
-      await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
-    } catch {}
-    const objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
+      backendNodeId = await resolveBackendNodeIdForTarget(tab, target, ref);
+      try {
+        await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, sessionId);
+      } catch {}
+      objectId = await resolveObject(tab, backendNodeId, ref, sessionId);
+    } catch (error) {
+      if (/is no longer on the page/.test(error?.message)) {
+        const recovered = await tryRecover();
+        if (recovered) return recovered;
+      }
+      throw error;
+    }
     try {
       await sendCdp(tab, 'DOM.focus', { backendNodeId }, undefined, sessionId);
     } catch {}
@@ -2490,17 +2617,26 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
   return selectedLabels;
 };
 
-const selectFieldOptions = async (tab, { ref, values }) => {
+const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) => {
   const normalized = Array.isArray(values) ? values : values !== undefined ? [values] : [];
   if (normalized.length === 0) throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
   const target = targetForRef(tab, ref);
   const { sessionId, shadowId } = target;
+
+  const tryRecover = async () => {
+    if (!allowRecovery) return null;
+    const recovered = await recoverDetachedRef(tab, ref, target);
+    if (!recovered) return null;
+    return selectFieldOptions(tab, { ref: recovered.ref, values, allowRecovery: false });
+  };
 
   // 1-shot Shadow Engine path for main-frame shadow refs.
   if (typeof shadowId === 'number' && !sessionId && isShadowEngineAttached(tab)) {
     tab.markAgentInput?.();
     const shadowRes = await shadowSelectOption(tab, shadowId, normalized);
     if (shadowRes?.detached) {
+      const recovered = await tryRecover();
+      if (recovered) return recovered;
       throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
     }
     if (shadowRes) {
@@ -2531,7 +2667,17 @@ const selectFieldOptions = async (tab, { ref, values }) => {
     }
   }
 
-  const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
+  let resolvedObj;
+  try {
+    resolvedObj = await resolveObjectForTarget(tab, target, ref);
+  } catch (error) {
+    if (/is no longer on the page/.test(error?.message)) {
+      const recovered = await tryRecover();
+      if (recovered) return recovered;
+    }
+    throw error;
+  }
+  const { objectId, release } = resolvedObj;
   try {
     tab.markAgentInput?.();
     const result = await callOn(tab, objectId, SELECT_OPTIONS, [normalized], sessionId);
@@ -2604,8 +2750,26 @@ const runSingleFillField = async (tab, field, argsSecretTyped) => {
     return ref;
   }
   if (typeof field.checked === 'boolean') {
-    const target = targetForRef(tab, ref);
-    const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
+    let activeRef = ref;
+    let target = targetForRef(tab, activeRef);
+    let resolvedObj;
+    try {
+      resolvedObj = await resolveObjectForTarget(tab, target, activeRef);
+    } catch (error) {
+      if (/is no longer on the page/.test(error?.message)) {
+        const recovered = await recoverDetachedRef(tab, activeRef, target);
+        if (recovered) {
+          activeRef = recovered.ref;
+          target = recovered.target;
+          resolvedObj = await resolveObjectForTarget(tab, target, activeRef);
+        } else {
+          throw error;
+        }
+      } else {
+        throw error;
+      }
+    }
+    const { objectId, release } = resolvedObj;
     let state;
     try {
       state = await callOn(tab, objectId, CHECK_TOGGLE_STATE, [], target.sessionId);
@@ -2620,7 +2784,7 @@ const runSingleFillField = async (tab, field, argsSecretTyped) => {
       );
     }
     if (state.checked !== field.checked) {
-      const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
+      const point = await elementPointForRef(tab, activeRef, { checkOcclusion: true });
       await dispatchClick(tab, point);
     }
     return ref;
@@ -2723,12 +2887,9 @@ export const fillAction = async (tab, args) => {
               if (tab.dialog) break;
               continue;
             }
-            if (r.fallback) {
+            if (r.fallback || r.detached) {
               needsFallbackAtCurrent = true;
               break;
-            }
-            if (r.detached) {
-              throw new Error(`Element ${op.ref} is no longer on the page. Take a new browser_snapshot.`);
             }
             if (r.disabled) {
               throw new Error(

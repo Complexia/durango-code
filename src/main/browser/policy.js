@@ -208,6 +208,7 @@ export const createRefState = () => ({
   map: new Map(),
   sessions: new Map(),
   shadowIds: new Map(),
+  meta: new Map(),
   byNode: new Map(),
   invalidated: null,
   navigatedBefore: 0,
@@ -226,17 +227,26 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
   refs.map = new Map();
   refs.sessions = new Map();
   refs.shadowIds = new Map();
+  refs.meta = new Map();
   refs.byNode = new Map();
   refs.invalidated = null;
   return (backendNodeId, sessionIdOrOpts = null) => {
     let sessionId = null;
     let shadowId;
+    let meta = null;
     if (typeof sessionIdOrOpts === 'string') {
       sessionId = sessionIdOrOpts;
     } else if (sessionIdOrOpts && typeof sessionIdOrOpts === 'object') {
       sessionId = sessionIdOrOpts.sessionId ?? null;
       if (sessionIdOrOpts.shadowId !== undefined && sessionIdOrOpts.shadowId !== null) {
         shadowId = sessionIdOrOpts.shadowId;
+      }
+      if (sessionIdOrOpts.role || sessionIdOrOpts.name || sessionIdOrOpts.placeholder) {
+        meta = {
+          role: String(sessionIdOrOpts.role ?? '').trim().toLowerCase(),
+          name: String(sessionIdOrOpts.name ?? '').trim(),
+          ...(sessionIdOrOpts.placeholder ? { placeholder: String(sessionIdOrOpts.placeholder).trim() } : {}),
+        };
       }
     }
     const nodeKey =
@@ -260,6 +270,9 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
     if (shadowId !== undefined) {
       refs.shadowIds.set(ref, shadowId);
     }
+    if (meta) {
+      refs.meta.set(ref, meta);
+    }
     if (!refs.byNode.has(nodeKey)) refs.byNode.set(nodeKey, ref);
     if (sessionId) refs.sessions.set(ref, sessionId);
     return ref;
@@ -270,6 +283,7 @@ export const invalidateRefs = (refs, reason) => {
   refs.map = new Map();
   refs.sessions = new Map();
   refs.shadowIds = new Map();
+  refs.meta = new Map();
   refs.byNode = new Map();
   refs.first = refs.next;
   refs.invalidated = reason;
@@ -278,6 +292,11 @@ export const invalidateRefs = (refs, reason) => {
   } else if (reason === 'detached') {
     refs.detachedBefore = Math.max(refs.detachedBefore ?? 0, refs.next);
   }
+};
+
+export const getRefMeta = (refs, ref) => {
+  const value = String(ref ?? '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
+  return refs?.meta?.get(value) ?? null;
 };
 
 /** Resolves a ref to its backendDOMNodeId / shadowId (and optional OOPIF sessionId) or explains why it can't. */
