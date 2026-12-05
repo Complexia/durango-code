@@ -438,7 +438,8 @@ Respond with ONLY a single valid JSON object (no markdown prose) matching one of
    Prefer durable semantic targets ({ "role", "name", "query" }) over ephemeral refs when clear.
    Use pre-step guards ("if_present", "if_text", "if_not_text", "if_url_includes"), "optional": true (for cookie banners/popups), and post-step "expect": { "text"?, "text_gone"?, "url_includes"?, "present"?, "absent"?, "timeout_ms"? } assertions so speculative pipelines halt immediately if state diverges.
    Prefer curated deep-link URLs and {"action":"network","json_only":true,"include_body":true} over scraping large DOM tables.
-2) {"status":"done","result":"concise answer/summary","data":...optional structured JSON...}
+2) {"status":"done","result":"concise answer/summary","data":...optional structured JSON...,"extract":{"query"?:string,"max_lines"?:number,"max_chars"?:number}}
+   When finishing a read/extraction goal, optionally include "extract" (a compact query/max_lines/max_chars filter) so 0-LLM playbook replays return only the focused excerpt instead of the full page.
 3) {"status":"escalate","reason":"auth_required|2fa|captcha|destructive_confirmation|ambiguous|blocked","message":"clear explanation"}
 
 SECURITY RULES (MANDATORY):
@@ -503,11 +504,23 @@ export const parseCortexResponse = (rawText) => {
   }
   const status = String(parsed.status || '').trim().toLowerCase();
   if (status === 'done') {
+    let extract = null;
+    if (parsed.extract && typeof parsed.extract === 'object' && !Array.isArray(parsed.extract)) {
+      const q = typeof parsed.extract.query === 'string' ? parsed.extract.query.trim().slice(0, 200) : '';
+      const ml = Number(parsed.extract.max_lines ?? parsed.extract.maxLines);
+      const mc = Number(parsed.extract.max_chars ?? parsed.extract.maxChars);
+      const next = {};
+      if (q) next.query = q;
+      if (Number.isFinite(ml) && ml >= 1) next.max_lines = Math.min(200, Math.max(1, Math.round(ml)));
+      if (Number.isFinite(mc) && mc >= 400) next.max_chars = Math.min(20_000, Math.max(400, Math.round(mc)));
+      if (Object.keys(next).length > 0) extract = next;
+    }
     return {
       ok: true,
       status: 'done',
       result: typeof parsed.result === 'string' ? parsed.result : JSON.stringify(parsed.result ?? 'Completed.'),
       ...(parsed.data !== undefined ? { data: parsed.data } : {}),
+      ...(extract ? { extract } : {}),
     };
   }
   if (status === 'escalate') {
@@ -741,6 +754,7 @@ export const runBrowserGoal = async ({
   target = 'builtin',
   playbook = null,
   params = {},
+  extract = null,
   savePlaybook = false,
   usePlaybook = true,
   heal = true,
@@ -824,6 +838,7 @@ export const runBrowserGoal = async ({
     const replayRes = await replayPlaybook({
       playbook: existingPlaybook,
       params,
+      extract,
       tab: activeTab,
       readOnly,
       signal,
@@ -1107,15 +1122,30 @@ export const runBrowserGoal = async ({
               : null;
         let trajectoryToCompile = executedTrajectory;
         if (!touchedSecrets && effectiveUrl) {
+          const snapshotExtractStep = { action: 'snapshot', mode: 'text' };
+          const mergedExtract = parsed.extract || (extract && typeof extract === 'object' ? extract : null);
+          if (mergedExtract?.query) snapshotExtractStep.query = mergedExtract.query;
+          if (mergedExtract?.max_lines) snapshotExtractStep.max_lines = mergedExtract.max_lines;
+          if (mergedExtract?.max_chars) snapshotExtractStep.max_chars = mergedExtract.max_chars;
+          // If the goal asks for "top N" or "first N" items and no explicit filter was supplied,
+          // bound the synthesized read-playbook snapshot so 0-LLM replays return a concise excerpt.
+          if (!snapshotExtractStep.query && !snapshotExtractStep.max_lines && !snapshotExtractStep.max_chars) {
+            const topMatch = /\b(?:top|first)\s+(\d{1,2})\b/i.exec(cleanGoal);
+            if (topMatch) {
+              const count = Math.max(1, Math.min(20, Number(topMatch[1])));
+              snapshotExtractStep.max_lines = Math.min(60, Math.max(8, count * 4));
+              snapshotExtractStep.max_chars = Math.min(4_000, Math.max(800, count * 400));
+            }
+          }
           if (executedTrajectory.length === 0) {
             trajectoryToCompile = [
               { action: 'navigate', url: effectiveUrl },
-              { action: 'snapshot', mode: 'text' },
+              snapshotExtractStep,
             ];
           } else if (executedTrajectory.length === 1 && executedTrajectory[0]?.action === 'navigate') {
             trajectoryToCompile = [
               ...executedTrajectory,
-              { action: 'snapshot', mode: 'text' },
+              snapshotExtractStep,
             ];
           }
         }

@@ -2526,24 +2526,40 @@ try {
       assert.equal(badRegionSnap.ok, false, 'out-of-viewport region returns tool error');
       assert.match(badRegionSnap.text, /lies outside the current viewport/);
 
+      // Screenshot-only mode (`mode: "screenshot"`) returns crisp 1-line header + image WITHOUT page outline!
+      const shotOnlySnap = await runBrowserTool(
+        'browser_snapshot',
+        { tab: 'c2', mode: 'screenshot', region: { x: 100, y: 50, width: 400, height: 300 } },
+        CHROME_CTX
+      );
+      assert.equal(shotOnlySnap.ok, true, shotOnlySnap.text);
+      assert.equal(shotOnlySnap.images?.length, 1, 'mode: "screenshot" auto-enables screenshot capture');
+      assert.match(shotOnlySnap.text, /^Tab c2 · https:\/\/second\.example\/ · "Dashboard"\n\nScreenshot \(/);
+      assert.doesNotMatch(shotOnlySnap.text, /button "Save"/, 'mode: "screenshot" omits page outline text');
+
       // Item 5: browser_click reports newly opened popup/child tab (standalone + batch)
+      // Also verify popup title settle waits past provisional URL-as-title until real document title commits!
       const popupChromeTabId = 909;
       const popupPromise = (async () => {
         await sleep(5);
-        const popupRaw = {
+        const provisionalRaw = {
           tabId: popupChromeTabId,
           windowId: 10,
           url: 'https://popup.example/new',
-          title: 'New Window',
+          title: 'popup.example/new',
           active: false,
-          loading: false,
+          loading: true,
           agentOwned: true,
           openerTabId: bridge.findTab('c2').chromeTabId,
           inAgentWindow: true,
           controller: 'agent',
         };
-        mockTabs.set(popupChromeTabId, popupRaw);
-        connA.sendToBridge({ event: 'tab_updated', tab: popupRaw });
+        mockTabs.set(popupChromeTabId, provisionalRaw);
+        connA.sendToBridge({ event: 'tab_updated', tab: provisionalRaw });
+        await sleep(60);
+        const settledRaw = { ...provisionalRaw, title: 'New Window', loading: false };
+        mockTabs.set(popupChromeTabId, settledRaw);
+        connA.sendToBridge({ event: 'tab_updated', tab: settledRaw });
       })();
       const clickOpeningPopup = await runBrowserTool(
         'browser_click',

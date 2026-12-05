@@ -250,7 +250,7 @@ try {
   assert.ok(truncated.text.length <= 2000 + 120);
   assert.ok(truncated.truncatedLines > 300);
   assert.match(truncated.text, /… \d+ more lines \(pass a larger max_chars/);
-  assert.equal(clampSnapshotMaxChars(10), 2000);
+  assert.equal(clampSnapshotMaxChars(10), 400);
   assert.equal(clampSnapshotMaxChars(1e9), 60000);
   assert.equal(clampSnapshotMaxChars(undefined), 20000);
 

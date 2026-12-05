@@ -715,11 +715,12 @@ try {
     assert.match(roGoalReplay.text, /2 steps run/);
 
     // 0-step read_only browser_run on already-open tab with save_playbook: true ALSO saves a replayable read playbook
+    // Verify Motor Cortex `extract` spec and automatic "top 3" bounding compile cleanly into saved playbooks!
     const roZeroStepRun = await runBrowserTool(
       'browser_run',
       {
         tab: 't1',
-        goal: 'Read the current page heading',
+        goal: 'Report the top 3 items on this page',
         read_only: true,
         playbook: 'demo-ro-zero-step',
         save_playbook: true,
@@ -727,13 +728,60 @@ try {
       {
         ...ctx,
         cortexComplete: async () =>
-          JSON.stringify({ status: 'done', result: 'Heading is Welcome Demo.' }),
+          JSON.stringify({
+            status: 'done',
+            result: 'Top 3 items listed.',
+            extract: { query: 'Welcome', max_lines: 6, max_chars: 900 },
+          }),
       }
     );
     assert.equal(roZeroStepRun.ok, true, `0-step read_only browser_run saves playbook: ${roZeroStepRun.text}`);
     assert.match(roZeroStepRun.text, /saved_playbook=demo\.example\.com::demo-ro-zero-step/);
+    const savedZero = await store.get('demo.example.com::demo-ro-zero-step');
+    assert.equal(savedZero.steps[1].query, 'Welcome', 'Motor Cortex extract.query persisted to read playbook');
+    assert.equal(savedZero.steps[1].max_lines, 6, 'Motor Cortex extract.max_lines persisted to read playbook');
+    assert.equal(savedZero.steps[1].max_chars, 900, 'Motor Cortex extract.max_chars persisted to read playbook');
+
+    // Replay-time override via browser_playbook({ action: "run", id, query, max_lines, max_chars })
+    const replayWithOverride = await runBrowserTool(
+      'browser_playbook',
+      {
+        action: 'run',
+        id: 'demo.example.com::demo-ro-zero-step',
+        tab: 't1',
+        read_only: true,
+        query: 'Welcome',
+        max_lines: 4,
+        max_chars: 700,
+      },
+      ctx
+    );
+    assert.equal(replayWithOverride.ok, true, `playbook run with extract override succeeded: ${replayWithOverride.text}`);
+    assert.match(replayWithOverride.text, /0 LLM calls/);
+
+    // Automatic top-N bounding when model omits extract on a "top 3" goal
+    const roAutoTopRun = await runBrowserTool(
+      'browser_run',
+      {
+        url: 'https://demo.example.com/start',
+        goal: 'Report the top 3 story titles',
+        read_only: true,
+        playbook: 'demo-ro-auto-top3',
+        save_playbook: true,
+      },
+      {
+        ...ctx,
+        cortexComplete: async () => JSON.stringify({ status: 'done', result: 'Top 3 stories.' }),
+      }
+    );
+    assert.equal(roAutoTopRun.ok, true);
+    const savedAutoTop = await store.get('demo.example.com::demo-ro-auto-top3');
+    assert.equal(savedAutoTop.steps[1].max_lines, 12, 'auto-bounds max_lines for "top 3" goal');
+    assert.equal(savedAutoTop.steps[1].max_chars, 1200, 'auto-bounds max_chars for "top 3" goal');
+
     await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-ro-read' }, ctx);
     await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-ro-zero-step' }, ctx);
+    await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-ro-auto-top3' }, ctx);
 
     // Non-secret failed playbook save (no valid URL and 0 steps) explicitly reports playbook_not_saved=<reason>
     const unsavedRun = await runBrowserGoal({

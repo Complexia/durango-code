@@ -8,7 +8,7 @@
 //   - button "Continue" [ref=e3]
 
 export const SNAPSHOT_DEFAULT_MAX_CHARS = 20_000;
-export const SNAPSHOT_MIN_MAX_CHARS = 2_000;
+export const SNAPSHOT_MIN_MAX_CHARS = 400;
 export const SNAPSHOT_MAX_MAX_CHARS = 60_000;
 const NAME_MAX = 200;
 const TEXT_MAX = 400;
@@ -337,6 +337,7 @@ export const buildSnapshot = ({
   maskedNodeIds = new Set(),
   allocateRef,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  maxLines = null,
   notes = [],
   interactiveOnly = false,
   query = '',
@@ -501,6 +502,7 @@ export const buildSnapshot = ({
       bodyText,
       notes,
       maxChars,
+      maxLines,
       query,
     });
   }
@@ -530,6 +532,7 @@ export const buildSnapshotFromShadowTree = ({
   tree = [],
   allocateRef,
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  maxLines = null,
   notes = [],
   interactiveOnly = false,
   query = '',
@@ -630,6 +633,7 @@ export const buildSnapshotFromShadowTree = ({
       bodyText,
       notes,
       maxChars,
+      maxLines,
       query,
     });
   }
@@ -655,6 +659,7 @@ export const buildReadableTextFromAXTree = ({
   extraFrames = [],
   maskedNodeIds = new Set(),
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  maxLines = null,
   notes = [],
   query = '',
 }) =>
@@ -668,6 +673,7 @@ export const buildReadableTextFromAXTree = ({
     maskedNodeIds,
     allocateRef: null,
     maxChars,
+    maxLines,
     notes,
     interactiveOnly: false,
     query,
@@ -1269,12 +1275,17 @@ export const formatReadableTextSnapshot = ({
   bodyText = '',
   notes = [],
   maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  maxLines = null,
   query = '',
 }) => {
   const resolvedUrl = sanitizeUrl(url);
   const cleanTitle = clean(title) || '';
   const header = [formatTabHeaderLine(tabId, resolvedUrl, cleanTitle, ' (text)'), ...notes];
   const budget = clampSnapshotMaxChars(maxChars);
+  const lineCap =
+    Number.isFinite(Number(maxLines)) && Number(maxLines) >= 1
+      ? Math.min(500, Math.max(1, Math.round(Number(maxLines))))
+      : null;
   const queryRaw = typeof query === 'string' ? query : '';
   const queryClauses = parseQueryClauses(queryRaw);
 
@@ -1291,6 +1302,15 @@ export const formatReadableTextSnapshot = ({
     text = filterReadableTextByQuery(text, queryClauses);
   }
 
+  let truncatedByLines = false;
+  if (lineCap !== null && text) {
+    const nonEmptyLines = text.split('\n').filter((line) => line.trim().length > 0);
+    if (nonEmptyLines.length > lineCap) {
+      truncatedByLines = true;
+      text = `${nonEmptyLines.slice(0, lineCap).join('\n')}\n… (${nonEmptyLines.length - lineCap} more lines; pass a larger max_lines or query to see more)`;
+    }
+  }
+
   if (!text) {
     text =
       queryClauses.length > 0
@@ -1300,7 +1320,7 @@ export const formatReadableTextSnapshot = ({
 
   const headerText = header.join('\n');
   const maxBodyChars = Math.max(200, budget - headerText.length - 80);
-  let truncated = false;
+  let truncated = truncatedByLines;
   let finalBody = text;
   if (finalBody.length > maxBodyChars) {
     truncated = true;

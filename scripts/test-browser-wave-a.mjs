@@ -3325,6 +3325,78 @@ try {
         assert.equal(selectedValue, 'Purple', 'actual react-select value committed to Purple');
         assert.equal(menuOpen, false, 'menu closed after Enter commit');
       }
+
+      // Rough-edge polish regressions:
+      // 1. Compact max_chars (< 2000, down to 400) and max_lines bounding in mode: "text"
+      {
+        const manyLines = Array.from({ length: 20 }, (_, i) => `${i + 1}. Story headline number ${i + 1} with extra details and points`).join('\n');
+        const lineCapped = formatReadableTextSnapshot({
+          tabId: 'c209',
+          url: 'https://news.ycombinator.com/',
+          title: 'Hacker News',
+          bodyText: manyLines,
+          maxLines: 5,
+        });
+        assert.match(lineCapped.text, /1\. Story headline number 1/);
+        assert.match(lineCapped.text, /5\. Story headline number 5/);
+        assert.doesNotMatch(lineCapped.text, /6\. Story headline number 6/);
+        assert.match(lineCapped.text, /15 more lines/);
+
+        const charCapped = formatReadableTextSnapshot({
+          tabId: 'c209',
+          url: 'https://news.ycombinator.com/',
+          title: 'Hacker News',
+          bodyText: manyLines,
+          maxChars: 600,
+        });
+        assert.match(charCapped.text, /truncated at 600 chars/, 'honors explicit compact max_chars below 2000');
+      }
+
+      // 2. Concurrent Chrome hover resilience: 2-step pointer entry + lastHoverPoint re-assertion in snapshotTab
+      {
+        const hoverEvents = [];
+        let awakeCalls = 0;
+        const concurrentHoverTab = {
+          id: 'c210',
+          backend: 'chrome',
+          url: 'https://hover.example/page',
+          title: 'Hover Test',
+          refs: createRefState(),
+          ensureAwake: async () => {
+            awakeCalls += 1;
+          },
+          cdp: {
+            send: async (method, params) => {
+              if (method === 'Input.dispatchMouseEvent') {
+                hoverEvents.push({ type: params.type, x: params.x, y: params.y });
+                return {};
+              }
+              if (method === 'Runtime.evaluate') return { result: { value: true } };
+              if (method === 'Accessibility.getFullAXTree') {
+                return {
+                  nodes: [
+                    { nodeId: '1', backendDOMNodeId: 1, role: { value: 'RootWebArea' }, name: { value: 'Hover Test' }, childIds: ['2'] },
+                    { nodeId: '2', backendDOMNodeId: 2, role: { value: 'heading' }, name: { value: 'name: user2' }, childIds: [] },
+                  ],
+                };
+              }
+              return {};
+            },
+          },
+        };
+        await hoverAction(concurrentHoverTab, { x: 200, y: 150 });
+        assert.ok(hoverEvents.length >= 2, 'hover dispatches approach + target mouseMoved events');
+        assert.deepEqual(hoverEvents.at(-1), { type: 'mouseMoved', x: 200, y: 150 });
+        assert.ok(concurrentHoverTab.lastHoverPoint, 'hover records lastHoverPoint');
+
+        const eventsBeforeSnap = hoverEvents.length;
+        const awakeBeforeSnap = awakeCalls;
+        const snapAfterHover = await snapshotTab(concurrentHoverTab, { preserveRefs: true });
+        assert.ok(awakeCalls > awakeBeforeSnap, 'snapshotTab re-asserts ensureAwake for fresh Chrome hover');
+        assert.ok(hoverEvents.length > eventsBeforeSnap, 'snapshotTab re-dispatches mouseMoved for fresh Chrome hover');
+        assert.equal(concurrentHoverTab.lastHoverPoint, null, 'lastHoverPoint cleared after re-assertion');
+        assert.match(snapAfterHover.text, /name: user2/);
+      }
     }
   }
 

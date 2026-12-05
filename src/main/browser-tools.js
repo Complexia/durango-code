@@ -227,8 +227,8 @@ export const BROWSER_TOOLS = [
         tab: tabProperty,
         mode: {
           type: 'string',
-          enum: ['outline', 'text'],
-          description: 'Output mode: "outline" (default accessibility tree with refs) or "text" (clean readable plain text of main page content, without refs or layout chrome).',
+          enum: ['outline', 'text', 'screenshot'],
+          description: 'Output mode: "outline" (default accessibility tree with refs), "text" (clean readable plain text of main page content), or "screenshot" (screenshot-only capture without returning a page outline).',
         },
         screenshot: { type: 'boolean', description: 'Also return a JPEG screenshot (1:1 CSS viewport pixels when viewport width <= 1280). Only when you need to see layout or visuals.' },
         annotate: { type: 'boolean', description: 'When `screenshot` is true, draw `[eN]` ref badges over elements on the screenshot.' },
@@ -259,6 +259,12 @@ export const BROWSER_TOOLS = [
           minimum: SNAPSHOT_MIN_MAX_CHARS,
           maximum: SNAPSHOT_MAX_MAX_CHARS,
           description: `Maximum length of the output (default ${SNAPSHOT_DEFAULT_MAX_CHARS}).`,
+        },
+        max_lines: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 500,
+          description: 'Optional maximum number of non-empty lines to return in `mode: "text"` (ideal for compact top-N excerpts).',
         },
       },
       additionalProperties: false,
@@ -590,7 +596,19 @@ export const BROWSER_TOOLS = [
         },
         id: { type: 'string', description: 'Playbook id (`<host>::<slug>`) or slug for "get", "run", or "delete".' },
         origin: { type: 'string', description: 'Optional origin URL/host filter (e.g. "https://dashboard.stripe.com").' },
-        query: { type: 'string', description: 'Optional search query for "list" or "routes" (e.g. "stripe webhooks", "cloudflare dns").' },
+        query: { type: 'string', description: 'Optional search query for "list" or "routes", OR a text filter applied to the final snapshot when `action` is "run".' },
+        max_chars: {
+          type: 'integer',
+          minimum: SNAPSHOT_MIN_MAX_CHARS,
+          maximum: SNAPSHOT_MAX_MAX_CHARS,
+          description: 'Optional character budget override for the final snapshot when `action` is "run".',
+        },
+        max_lines: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 500,
+          description: 'Optional line cap override for the final text snapshot when `action` is "run".',
+        },
         params: {
           type: 'object',
           additionalProperties: true,
@@ -1301,12 +1319,32 @@ const listActionableTabs = (backend, caller) => {
   }
 };
 
+const isProvisionalPopupTitle = (rawUrl, rawTitle) => {
+  const title = String(rawTitle ?? '').trim();
+  if (!title) return true;
+  const url = String(rawUrl ?? '').trim();
+  if (!url || url === 'about:blank') return true;
+  const stripped = url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const normTitle = title.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (normTitle === stripped) return true;
+  try {
+    const parsed = new URL(url);
+    const hostPath = `${parsed.host}${parsed.pathname}`.replace(/\/+$/, '');
+    if (normTitle === hostPath || normTitle === parsed.host) return true;
+  } catch {}
+  return false;
+};
+
 const formatOpenedTabInfo = (tab) => {
-  const url = formatCompactTabUrl(getTabUrl(tab) || 'about:blank');
+  const rawUrl = getTabUrl(tab) || 'about:blank';
+  const url = formatCompactTabUrl(rawUrl);
   const title = String(tab?.getTitle?.() ?? tab?.view?.webContents?.getTitle?.() ?? '')
     .trim()
     .slice(0, 120);
-  return title ? `${tab.id} (${url} · ${JSON.stringify(title)})` : `${tab.id} (${url})`;
+  if (!title || (rawUrl !== 'about:blank' && isProvisionalPopupTitle(rawUrl, title))) {
+    return `${tab.id} (${url})`;
+  }
+  return `${tab.id} (${url} · ${JSON.stringify(title)})`;
 };
 
 const appendInlineSnapshot = (text, snapText) => (snapText ? `${text}\n\n${snapText}` : text);
@@ -1588,17 +1626,26 @@ const runBrowserToolUnscrubbed = async (
               notes.push('(This is a user Chrome tab: read-only until they click "Let agent use this tab" in the Durango Chrome extension popup.)');
             }
             if (tab.lastBlocked) notes.push(`(Last navigation was blocked: ${tab.lastBlocked})`);
-            const snapshot = await snapshotTab(tab, {
-              maxChars: args.max_chars,
-              notes,
-              preserveRefs: true,
-              interactiveOnly: args.interactive_only === true,
-              query: typeof args.query === 'string' ? args.query : '',
-              mode: args.mode === 'text' ? 'text' : 'outline',
-            });
-            const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshot.text);
-            const wantsScreenshot = args.screenshot === true || Boolean(args.region);
-            if (!wantsScreenshot) return hinted({ ok: true, text: snapshot.text });
+            const screenshotOnly = args.mode === 'screenshot';
+            let snapshotText = `Tab ${tab.id} · ${pageLine(tab)}`;
+            if (notes.length > 0 && screenshotOnly) {
+              snapshotText = `${snapshotText}\n${notes.join('\n')}`;
+            }
+            if (!screenshotOnly || args.annotate === true) {
+              const snapshot = await snapshotTab(tab, {
+                maxChars: args.max_chars,
+                maxLines: args.max_lines,
+                notes,
+                preserveRefs: true,
+                interactiveOnly: args.interactive_only === true,
+                query: typeof args.query === 'string' ? args.query : '',
+                mode: args.mode === 'text' ? 'text' : 'outline',
+              });
+              if (!screenshotOnly) snapshotText = snapshot.text;
+            }
+            const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshotText);
+            const wantsScreenshot = screenshotOnly || args.screenshot === true || Boolean(args.region);
+            if (!wantsScreenshot) return hinted({ ok: true, text: snapshotText });
             try {
               const shot = await captureScreenshot(tab, {
                 directory: screenshotDirectory,
@@ -1623,14 +1670,14 @@ const runBrowserToolUnscrubbed = async (
               const meta = flags.length > 0 ? `, ${flags.join(', ')}` : '';
               return hinted({
                 ok: true,
-                text: `${snapshot.text}\n\nScreenshot (${shot.width}×${shot.height}${meta})${shot.filePath ? ` saved to ${shot.filePath}` : ''}`,
+                text: `${snapshotText}\n\nScreenshot (${shot.width}×${shot.height}${meta})${shot.filePath ? ` saved to ${shot.filePath}` : ''}`,
                 images: [{ data: shot.data, mimeType: shot.mimeType }],
               });
             } catch (error) {
               if (args.region && /^Screenshot `region`/.test(String(error?.message ?? ''))) {
                 return fail(error.message);
               }
-              return hinted({ ok: true, text: `${snapshot.text}\n\n(No screenshot: ${error?.message ?? error})` });
+              return hinted({ ok: true, text: `${snapshotText}\n\n(No screenshot: ${error?.message ?? error})` });
             }
           },
           { mutating: false, allowDialog: true }
@@ -1690,12 +1737,14 @@ const runBrowserToolUnscrubbed = async (
                 newlyOpened = listActionableTabs(backend, caller).filter((t) => !beforeTabIds.has(t.id));
               }
               if (newlyOpened.length > 0) {
-                const settleDeadline = Date.now() + 500;
+                const settleDeadline = Date.now() + 750;
                 while (
                   Date.now() < settleDeadline &&
                   newlyOpened.some((t) => {
                     const u = getTabUrl(t);
-                    return !u || u === 'about:blank';
+                    if (!u || u === 'about:blank') return true;
+                    const title = String(t?.getTitle?.() ?? t?.view?.webContents?.getTitle?.() ?? '').trim();
+                    return isTabLoading(t) && isProvisionalPopupTitle(u, title);
                   })
                 ) {
                   await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1941,9 +1990,20 @@ const runBrowserToolUnscrubbed = async (
             }
             return res;
           };
+          const replayExtract = {};
+          if (args.id && typeof args.query === 'string' && args.query.trim()) {
+            replayExtract.query = args.query.trim();
+          }
+          if (Number.isFinite(Number(args.max_chars)) && Number(args.max_chars) >= SNAPSHOT_MIN_MAX_CHARS) {
+            replayExtract.max_chars = Math.round(Number(args.max_chars));
+          }
+          if (Number.isFinite(Number(args.max_lines)) && Number(args.max_lines) >= 1) {
+            replayExtract.max_lines = Math.round(Number(args.max_lines));
+          }
           const replayRes = await replayPlaybook({
             playbook: found,
             params: args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {},
+            extract: Object.keys(replayExtract).length > 0 ? replayExtract : null,
             tab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
             readOnly: effectiveReadOnly,
             signal,

@@ -855,6 +855,7 @@ const isHardAccessError = (message) => USER_CONTROL_OR_ACCESS_ERROR_RE.test(Stri
 export const replayPlaybook = async ({
   playbook,
   params = {},
+  extract = null,
   tab = null,
   runStep,
   evaluateGuard = defaultEvaluateGuards,
@@ -886,6 +887,24 @@ export const replayPlaybook = async ({
       stepsRun: 0,
       healedSteps: [],
     };
+  }
+
+  // Apply optional replay-time extraction overrides (query / max_chars / max_lines) to the final snapshot step.
+  if (extract && typeof extract === 'object' && resolvedSteps.length > 0) {
+    const lastIdx = resolvedSteps.length - 1;
+    const lastStep = resolvedSteps[lastIdx];
+    const lastAction = String(lastStep?.action || lastStep?.tool || '').trim().toLowerCase().replace(/^browser_/, '');
+    if (lastAction === 'snapshot') {
+      const patched = { ...lastStep };
+      if (typeof extract.query === 'string' && extract.query.trim()) patched.query = extract.query.trim();
+      if (Number.isFinite(Number(extract.max_chars)) && Number(extract.max_chars) >= 400) {
+        patched.max_chars = Math.round(Number(extract.max_chars));
+      }
+      if (Number.isFinite(Number(extract.max_lines)) && Number(extract.max_lines) >= 1) {
+        patched.max_lines = Math.round(Number(extract.max_lines));
+      }
+      resolvedSteps = [...resolvedSteps.slice(0, lastIdx), patched];
+    }
   }
 
   let activeTab = typeof tab === 'string' && tab.trim() ? tab.trim() : null;

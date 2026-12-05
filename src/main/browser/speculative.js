@@ -201,6 +201,7 @@ export const normalizeBatchStepArgs = (actionName, stepArgs) => {
   } else if (actionName === 'open' || actionName === 'navigate' || actionName === 'snapshot') {
     applyAlias(stepArgs, 'interactive_only', ['interactiveOnly']);
     applyAlias(stepArgs, 'max_chars', ['maxChars']);
+    if (actionName === 'snapshot') applyAlias(stepArgs, 'max_lines', ['maxLines']);
     if (actionName === 'open') applyAlias(stepArgs, 'new_tab', ['newTab']);
     if (actionName === 'navigate') {
       applyAlias(stepArgs, 'wait_until', ['waitUntil']);

@@ -75,6 +75,7 @@ const CAMEL_TO_SNAKE = Object.freeze({
   submitQuery: 'submit_query',
   interactiveOnly: 'interactive_only',
   maxChars: 'max_chars',
+  maxLines: 'max_lines',
   waitUntil: 'wait_until',
   timeoutMs: 'timeout_ms',
   intoView: 'into_view',

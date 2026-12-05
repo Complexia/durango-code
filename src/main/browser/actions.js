@@ -371,11 +371,34 @@ const collectShadowSecretTaintedSids = (tab) => {
 
 export const snapshotTab = async (
   tab,
-  { maxChars, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline' } = {}
+  { maxChars, maxLines, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline' } = {}
 ) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
   const textMode = mode === 'text';
+
+  // If a hover just occurred on a shared Chrome window, re-assert tab focus and
+  // pointer position right before snapshotting so concurrent agent tabs cannot
+  // clear CSS :hover state between hoverAction and the follow-up snapshot.
+  if (
+    tab.backend === 'chrome' &&
+    tab.lastHoverPoint &&
+    Date.now() - tab.lastHoverPoint.at <= 600 &&
+    !tab.dialog &&
+    tab.cdp?.send
+  ) {
+    try {
+      await tab.ensureAwake?.();
+      await tab.cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseMoved', x: tab.lastHoverPoint.x, y: tab.lastHoverPoint.y },
+        1_000
+      );
+      tab.shadowDirty = true;
+      tab.shadowLastTree = null;
+    } catch {}
+    tab.lastHoverPoint = null;
+  }
 
   // Fast path: persistent isolated-world Shadow Engine (~1-3ms, <1ms when unchanged).
   // Falls back cleanly to CDP Accessibility.getFullAXTree when iframes/OOPIFs exist,
@@ -407,6 +430,7 @@ export const snapshotTab = async (
         bodyText: extracted.text,
         notes,
         maxChars,
+        maxLines,
         query: typeof query === 'string' ? query : '',
       });
     }
@@ -703,6 +727,7 @@ export const snapshotTab = async (
       extraFrames,
       maskedNodeIds: masked,
       maxChars,
+      maxLines,
       notes,
       query: typeof query === 'string' ? query : '',
     });
@@ -2079,12 +2104,19 @@ export const hoverAction = async (tab, args) => {
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
     : await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
+  // Re-ensure tab focus right before dispatching mouse events in case a concurrent
+  // agent tab activated in the shared Chrome window while locating the target.
+  await tab.ensureAwake?.();
   tab.markAgentInput?.();
   try {
+    const approachX = target.x > 1 ? target.x - 2 : target.x + 2;
+    const approachY = target.y > 1 ? target.y - 2 : target.y + 2;
+    await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: approachX, y: approachY }, 1_500).catch(() => {});
     await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: target.x, y: target.y }, 2_500);
   } catch (error) {
     if (!/timed out/i.test(error?.message ?? '')) throw error;
   }
+  tab.lastHoverPoint = { x: target.x, y: target.y, at: Date.now() };
   // Pure CSS :hover reveals do not trigger DOM MutationObserver, so always
   // invalidate the Shadow Engine snapshot cache and wait briefly for paint/rAF.
   tab.shadowDirty = true;
