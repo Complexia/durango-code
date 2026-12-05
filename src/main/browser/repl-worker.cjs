@@ -389,6 +389,11 @@ function runBrowserReplWorker(req) {
           const res = await runTool('browser_snapshot', withTab(isPlainObj(opts) ? opts : {}));
           return attachTextToString(res);
         },
+        async screenshot(opts) {
+          const args = isPlainObj(opts) ? Object.assign({}, opts, { screenshot: true }) : { screenshot: true };
+          const res = await runTool('browser_snapshot', withTab(args));
+          return attachTextToString(res);
+        },
         async text(opts) {
           const args = isPlainObj(opts) ? Object.assign({}, opts, { mode: 'text' }) : { mode: 'text' };
           const res = await runTool('browser_snapshot', withTab(args));
@@ -489,6 +494,41 @@ function runBrowserReplWorker(req) {
             args = isPlainObj(opts) ? Object.assign({}, opts) : {};
           }
           return runTool('browser_hover', withTab(args));
+        },
+        drag(fromOrArgs, toOrOpts, maybeOpts) {
+          let args;
+          const looksLikeCombinedDragArgs = (obj) =>
+            isPlainObj(obj) &&
+            (obj.from !== undefined ||
+              obj.from_ref !== undefined ||
+              obj.fromRef !== undefined ||
+              obj.from_query !== undefined ||
+              obj.fromQuery !== undefined ||
+              obj.from_x !== undefined ||
+              obj.fromX !== undefined ||
+              obj.to !== undefined ||
+              obj.to_ref !== undefined ||
+              obj.toRef !== undefined ||
+              obj.to_query !== undefined ||
+              obj.toQuery !== undefined ||
+              obj.to_x !== undefined ||
+              obj.toX !== undefined);
+          if (looksLikeCombinedDragArgs(fromOrArgs) && maybeOpts === undefined) {
+            args = Object.assign({}, fromOrArgs, isPlainObj(toOrOpts) ? toOrOpts : {});
+          } else {
+            args = Object.assign({}, isPlainObj(maybeOpts) ? maybeOpts : {});
+            if (typeof fromOrArgs === 'string') {
+              args.from_ref = fromOrArgs;
+            } else if (isPlainObj(fromOrArgs)) {
+              args.from = fromOrArgs;
+            }
+            if (typeof toOrOpts === 'string') {
+              args.to_ref = toOrOpts;
+            } else if (isPlainObj(toOrOpts)) {
+              args.to = toOrOpts;
+            }
+          }
+          return runTool('browser_drag', withTab(args));
         },
         scroll(opts) {
           return runTool('browser_scroll', withTab(isPlainObj(opts) ? opts : {}));

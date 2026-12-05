@@ -36,6 +36,7 @@ const ALLOWED_TOOLS = new Set([
   'browser_click',
   'browser_scroll',
   'browser_hover',
+  'browser_drag',
   'browser_upload',
   'browser_fill',
   'browser_type',
@@ -60,6 +61,7 @@ const STRING_RETURN_TOOLS = new Set([
 const TEXT_AND_REFS_TOOLS = new Set([
   'browser_navigate',
   'browser_click',
+  'browser_drag',
   'browser_fill',
   'browser_type',
   'browser_select',
@@ -85,6 +87,20 @@ const CAMEL_TO_SNAKE = Object.freeze({
   allPages: 'all_pages',
   promptText: 'prompt_text',
   includeUserTabs: 'include_user_tabs',
+  fromRef: 'from_ref',
+  fromQuery: 'from_query',
+  fromRole: 'from_role',
+  fromName: 'from_name',
+  fromNth: 'from_nth',
+  fromX: 'from_x',
+  fromY: 'from_y',
+  toRef: 'to_ref',
+  toQuery: 'to_query',
+  toRole: 'to_role',
+  toName: 'to_name',
+  toNth: 'to_nth',
+  toX: 'to_x',
+  toY: 'to_y',
 });
 
 const INTERACTIVE_ROLES = new Set([

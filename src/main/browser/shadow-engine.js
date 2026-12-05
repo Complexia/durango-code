@@ -17,11 +17,11 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 3) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 4) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
-    return { ok: true, version: 3, reused: true };
+    return { ok: true, version: 4, reused: true };
   }
 
   const PLAIN_TEXT_MAX = 8000;
@@ -883,6 +883,28 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       }
 
       const sid = sidFor(el);
+      let hasVisibleBox;
+      if (typeof el.getBoundingClientRect === 'function') {
+        try {
+          const rect = el.getBoundingClientRect();
+          if (rect && Number.isFinite(rect.width) && Number.isFinite(rect.height)) {
+            if (rect.width < 1 || rect.height < 1) {
+              hasVisibleBox = false;
+            } else if (
+              rect.width <= 1 &&
+              rect.height <= 1 &&
+              style &&
+              (style.overflow === 'hidden' ||
+                style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+                style.clipPath === 'inset(50%)')
+            ) {
+              hasVisibleBox = false;
+            } else {
+              hasVisibleBox = true;
+            }
+          }
+        } catch {}
+      }
       let children = [];
       // Skip child traversal for native inputs/textareas, tainted contentEditable (never leak secrets!),
       // and collapsed single-select dropdowns (options already summarized in value).
@@ -901,6 +923,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       if (hasProps) item.p = props;
       if (value !== undefined && value !== '') item.v = value;
       if (masked) item.m = true;
+      if (hasVisibleBox === false) item.vb = false;
       if (children.length > 0) item.c = children;
       out.push(item);
     };
@@ -1926,7 +1949,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 3,
+    version: 4,
     getElement,
     snapshot,
     extractText,
@@ -1944,7 +1967,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     getMutationSeq: () => mutationSeq,
   };
 
-  return { ok: true, version: 3, reused: false };
+  return { ok: true, version: 4, reused: false };
 })()`;
 
 // Deduplicates concurrent isolated-world creation per tab.

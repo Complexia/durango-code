@@ -2437,6 +2437,169 @@ try {
       );
       assert.equal(lateFailNoSnap.ok, false);
       assert.doesNotMatch(lateFailNoSnap.text, /Current page state after completed steps:/);
+
+      // Item 4: browser_drag (standalone + browser_batch + browser_repl page.drag) on Chrome tab
+      const dragLogBefore = cdpLog.length;
+      const dragStandalone = await runBrowserTool(
+        'browser_drag',
+        { tab: 'c2', from_x: 50, from_y: 60, to_x: 250, to_y: 160, steps: 3 },
+        CHROME_CTX
+      );
+      assert.equal(dragStandalone.ok, true, dragStandalone.text);
+      assert.match(dragStandalone.text, /Dragged \(50, 60\) to \(250, 160\) in tab c2/);
+      assert.match(dragStandalone.text, /Tab c2 ·/, 'standalone browser_drag includes inline snapshot by default');
+      const dragCdpEvents = cdpLog
+        .slice(dragLogBefore)
+        .filter((c) => c.method === 'Input.dispatchMouseEvent')
+        .map((c) => c.params);
+      assert.equal(dragCdpEvents[0].type, 'mouseMoved');
+      assert.equal(dragCdpEvents[1].type, 'mousePressed');
+      assert.equal(dragCdpEvents[1].buttons, 1);
+      assert.equal(dragCdpEvents.filter((e) => e.type === 'mouseMoved' && e.buttons === 1).length, 3);
+      assert.equal(dragCdpEvents[dragCdpEvents.length - 1].type, 'mouseReleased');
+      assert.equal(dragCdpEvents[dragCdpEvents.length - 1].buttons, 0);
+
+      // browser_batch drag defaults to snapshot: false unless requested
+      const batchDragDefault = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [{ action: 'drag', from: { x: 10, y: 20 }, to: { x: 90, y: 80 }, steps: 2 }],
+        },
+        CHROME_CTX
+      );
+      assert.equal(batchDragDefault.ok, true, batchDragDefault.text);
+      assert.match(batchDragDefault.text, /1\. drag: Dragged \(10, 20\) to \(90, 80\)/);
+      assert.doesNotMatch(batchDragDefault.text, /Tab c2 ·/, 'batch drag skips snapshot by default');
+
+      const batchDragWithSnap = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [{ action: 'drag', from: { x: 10, y: 20 }, to: { x: 90, y: 80 }, steps: 2, snapshot: true }],
+        },
+        CHROME_CTX
+      );
+      assert.equal(batchDragWithSnap.ok, true, batchDragWithSnap.text);
+      assert.match(batchDragWithSnap.text, /Tab c2 ·/, 'batch drag includes snapshot when requested');
+
+      // browser_repl page.drag + page.screenshot({ region })
+      const replDragAndRegion = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const d = await page.drag({ x: 20, y: 30 }, { x: 120, y: 130 }, { steps: 2, snapshot: false });
+            const shot = await page.screenshot({ region: { x: 10, y: 20, width: 300, height: 200 } });
+            return { dragText: d.text, shotText: shot.text, image: shot.image };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(replDragAndRegion.ok, true, replDragAndRegion.text);
+      assert.match(replDragAndRegion.text, /Dragged \(20, 30\) to \(120, 130\)/);
+      assert.match(replDragAndRegion.text, /region 10,20 300×200/);
+      assert.equal(replDragAndRegion.images?.length, 1, 'page.screenshot({ region }) returns image when returned by script');
+
+      // Item 7a: browser_snapshot({ region }) auto-enables screenshot, passes region clip, and validates bounds
+      const snapRegionBefore = cdpLog.length;
+      const regionSnap = await runBrowserTool(
+        'browser_snapshot',
+        { tab: 'c2', region: { x: 100, y: 50, width: 400, height: 300 } },
+        CHROME_CTX
+      );
+      assert.equal(regionSnap.ok, true, regionSnap.text);
+      assert.equal(regionSnap.images?.length, 1, 'region auto-enables screenshot');
+      assert.match(regionSnap.text, /region 100,50 400×300, viewport 1440×900 CSS px/);
+      const regionShotCall = cdpLog.slice(snapRegionBefore).find((c) => c.method === 'Page.captureScreenshot');
+      assert.ok(regionShotCall?.params?.clip, 'region screenshot sends CDP clip');
+      assert.equal(regionShotCall.params.clip.x, 100);
+      assert.equal(regionShotCall.params.clip.y, 50);
+      assert.equal(regionShotCall.params.clip.width, 400);
+      assert.equal(regionShotCall.params.clip.height, 300);
+
+      const badRegionSnap = await runBrowserTool(
+        'browser_snapshot',
+        { tab: 'c2', region: { x: 5000, y: 5000, width: 100, height: 100 } },
+        CHROME_CTX
+      );
+      assert.equal(badRegionSnap.ok, false, 'out-of-viewport region returns tool error');
+      assert.match(badRegionSnap.text, /lies outside the current viewport/);
+
+      // Item 5: browser_click reports newly opened popup/child tab (standalone + batch)
+      const popupChromeTabId = 909;
+      const popupPromise = (async () => {
+        await sleep(5);
+        const popupRaw = {
+          tabId: popupChromeTabId,
+          windowId: 10,
+          url: 'https://popup.example/new',
+          title: 'New Window',
+          active: false,
+          loading: false,
+          agentOwned: true,
+          openerTabId: bridge.findTab('c2').chromeTabId,
+          inAgentWindow: true,
+          controller: 'agent',
+        };
+        mockTabs.set(popupChromeTabId, popupRaw);
+        connA.sendToBridge({ event: 'tab_updated', tab: popupRaw });
+      })();
+      const clickOpeningPopup = await runBrowserTool(
+        'browser_click',
+        { tab: 'c2', x: 30, y: 40, snapshot: false },
+        CHROME_CTX
+      );
+      await popupPromise;
+      assert.equal(clickOpeningPopup.ok, true, clickOpeningPopup.text);
+      assert.match(
+        clickOpeningPopup.text,
+        /Opened new tab c\d+ \(https:\/\/popup\.example\/new · "New Window"\)\./,
+        'browser_click reports newly opened popup tab directly in reply'
+      );
+      const openedPopupId = /Opened new tab (c\d+)/.exec(clickOpeningPopup.text)?.[1];
+      assert.ok(openedPopupId);
+      const closePopupRes = await runBrowserTool('browser_close', { tab: openedPopupId }, CHROME_CTX);
+      assert.equal(closePopupRes.ok, true);
+
+      // Also verify popup reporting works inside browser_batch click step
+      const batchPopupChromeTabId = 910;
+      const batchPopupPromise = (async () => {
+        await sleep(5);
+        const popupRaw = {
+          tabId: batchPopupChromeTabId,
+          windowId: 10,
+          url: 'https://popup.example/batch-new',
+          title: 'Batch Window',
+          active: false,
+          loading: false,
+          agentOwned: true,
+          openerTabId: bridge.findTab('c2').chromeTabId,
+          inAgentWindow: true,
+          controller: 'agent',
+        };
+        mockTabs.set(batchPopupChromeTabId, popupRaw);
+        connA.sendToBridge({ event: 'tab_updated', tab: popupRaw });
+      })();
+      const batchClickPopup = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          snapshot: false,
+          actions: [{ action: 'click', x: 30, y: 40 }],
+        },
+        CHROME_CTX
+      );
+      await batchPopupPromise;
+      assert.equal(batchClickPopup.ok, true, batchClickPopup.text);
+      assert.match(
+        batchClickPopup.text,
+        /Opened new tab c\d+ \(https:\/\/popup\.example\/batch-new · "Batch Window"\)\./,
+        'browser_batch click step also reports newly opened popup tab'
+      );
+      const batchPopupId = /Opened new tab (c\d+)/.exec(batchClickPopup.text)?.[1];
+      assert.ok(batchPopupId);
+      assert.equal((await runBrowserTool('browser_close', { tab: batchPopupId }, CHROME_CTX)).ok, true);
     }
 
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
@@ -2463,7 +2626,7 @@ try {
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
       assert.equal(isPreapprovedOrionTool(readTool, 'read-only'), true, `${readTool} allowed in read-only`);
     }
-    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_upload', 'browser_fill', 'browser_batch', 'browser_repl']) {
+    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_drag', 'browser_upload', 'browser_fill', 'browser_batch', 'browser_repl']) {
       assert.ok(BROWSER_TOOL_NAMES.includes(mutTool), `${mutTool} in BROWSER_TOOL_NAMES`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'read-only'), false, `${mutTool} blocked in read-only`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);

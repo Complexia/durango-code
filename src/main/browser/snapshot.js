@@ -425,6 +425,10 @@ export const buildSnapshot = ({
           ? clean(node.value.value, NAME_MAX)
           : '';
       const axOptions = !masked ? collectAxOptionNames(node) : [];
+      const axHidden =
+        props.get('hidden') === true ||
+        props.get('invisible') === true ||
+        node.visibleBox === false;
       const ref =
         allowRefs && typeof node.backendDOMNodeId === 'number' && allocateRef
           ? allocateRef(node.backendDOMNodeId, {
@@ -434,6 +438,7 @@ export const buildSnapshot = ({
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
               ...(refValue ? { value: refValue } : {}),
               ...(axOptions.length > 0 ? { options: axOptions } : {}),
+              ...(axHidden ? { visibleBox: false } : {}),
             })
           : null;
       if (ref) refCount += 1;
@@ -575,6 +580,7 @@ export const buildSnapshotFromShadowTree = ({
           }
         }
       }
+      const visibleBox = node.vb === false || node.visibleBox === false ? false : true;
       const ref =
         shadowId !== undefined && allocateRef
           ? allocateRef(null, {
@@ -584,6 +590,7 @@ export const buildSnapshotFromShadowTree = ({
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
               ...(refValue ? { value: refValue } : {}),
               ...(refOptions.length > 0 ? { options: refOptions } : {}),
+              visibleBox,
             })
           : null;
       if (ref) refCount += 1;
@@ -1218,6 +1225,38 @@ const filterReadableTextByQuery = (text, queryClauses) => {
   return ordered.map((idx) => includedBlocks.get(idx)).join('\n\n');
 };
 
+const SKIP_NAV_PHRASE =
+  '(?:(?:skip|jump)(?:\\s+directly)?\\s+to\\s+(?:the\\s+)?(?:main\\s+)?(?:page\\s+)?(?:content|navigation|nav|main|search|footer|header|menu|sidebar|accessibility|top|body)(?:\\s+section)?|skip\\s+(?:main\\s+)?(?:navigation|nav|header|menu|links?))';
+const SKIP_NAV_LINE_RE = new RegExp(
+  `^(?:[-*•·]\\s+)?${SKIP_NAV_PHRASE}(?:\\s*(?:[|·•/]\\s*|\\s+)${SKIP_NAV_PHRASE})*\\.?$`,
+  'i'
+);
+
+const queryMentionsSkipOrJump = (queryClauses) =>
+  Array.isArray(queryClauses) &&
+  queryClauses.some((tokens) =>
+    tokens.some((token) => token.includes('skip') || token.includes('jump'))
+  );
+
+const stripSkipNavNoise = (text) => {
+  if (!text) return '';
+  const blocks = text.split(/\n{2,}/);
+  const keptBlocks = [];
+  for (const block of blocks) {
+    const keptLines = block
+      .split('\n')
+      .filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        return !SKIP_NAV_LINE_RE.test(trimmed);
+      });
+    if (keptLines.length > 0) {
+      keptBlocks.push(keptLines.join('\n'));
+    }
+  }
+  return keptBlocks.join('\n\n');
+};
+
 /**
  * Formats readable plain-text page content for `browser_snapshot({ mode: "text" })`,
  * supporting optional `query` filtering (with `|` OR clauses and table/header context)
@@ -1246,7 +1285,10 @@ export const formatReadableTextSnapshot = ({
     .trim();
 
   if (queryClauses.length > 0 && text) {
-    text = filterReadableTextByQuery(text, queryClauses);
+    if (!queryMentionsSkipOrJump(queryClauses)) {
+      text = stripSkipNavNoise(text);
+    }
+    text = text ? filterReadableTextByQuery(text, queryClauses) : '';
   }
 
   if (!text) {

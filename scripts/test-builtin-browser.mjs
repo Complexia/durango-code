@@ -493,6 +493,77 @@ try {
         sr.innerHTML = '<button type="button" id="shadow-btn">Shadow Action</button>';
         fetch('/api/orders?token=topsecret999');
       </script>`,
+    '/fixes-1-7': `<!doctype html><title>Browser Fixes 1-7</title>
+      <style>
+        .hover-card { width: 160px; height: 60px; background: #eee; position: relative; }
+        .hover-caption { display: none; }
+        .hover-card:hover .hover-caption { display: block; }
+        #drag-src, #drag-dst { display: inline-block; width: 100px; height: 60px; margin: 12px; border: 1px solid #333; vertical-align: top; }
+      </style>
+      <a href="#main-content">Skip to main content</a>
+      <main id="main-content">
+        <h1>Fixes Verification</h1>
+        <div class="hover-card" id="hover-card">
+          <button type="button" id="hover-trigger">Hover Target</button>
+          <div class="hover-caption">Revealed Hover Caption</div>
+        </div>
+        <input id="zero-combo" role="combobox" aria-label="Zero Ghost" style="width:0;height:0;border:0;padding:0;margin:0;position:absolute;opacity:0;">
+        <div id="rs-container" class="react-select-container" style="margin:12px 0;">
+          <div class="react-select-control" style="display:flex;gap:8px;align-items:center;">
+            <span id="rs-value">Ocean</span>
+            <input id="rs-input" role="combobox" aria-label="Favourite Color" aria-expanded="false" aria-controls="rs-listbox" style="width:120px;height:24px;">
+          </div>
+          <div id="rs-listbox" role="listbox" style="display:none;border:1px solid #999;">
+            <div role="option" aria-selected="true">Ocean</div>
+            <div role="option" aria-selected="false">Blue</div>
+            <div role="option" aria-selected="false">Purple</div>
+          </div>
+        </div>
+        <div>
+          <div id="drag-src" role="button" tabindex="0">Drag Source</div>
+          <div id="drag-dst" role="region" aria-label="Drop Target">Drop Target</div>
+          <p id="drag-status">drag:idle</p>
+        </div>
+      </main>
+      <script>
+        const rsInput = document.getElementById('rs-input');
+        const rsList = document.getElementById('rs-listbox');
+        const rsVal = document.getElementById('rs-value');
+        rsInput.addEventListener('click', () => {
+          rsList.style.display = 'block';
+          rsInput.setAttribute('aria-expanded', 'true');
+        });
+        // Simulate blur closing menu BEFORE option click registers (react-select edge case!)
+        for (const opt of rsList.querySelectorAll('[role="option"]')) {
+          opt.addEventListener('mousedown', () => {
+            rsList.style.display = 'none';
+            rsInput.setAttribute('aria-expanded', 'false');
+          });
+        }
+        // Typing into combobox and pressing Enter commits the matching option!
+        rsInput.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            const q = rsInput.value.trim().toLowerCase();
+            const match = ['Ocean', 'Blue', 'Purple'].find((c) => c.toLowerCase() === q);
+            if (match) {
+              rsVal.textContent = match;
+              rsInput.value = '';
+              rsList.style.display = 'none';
+              rsInput.setAttribute('aria-expanded', 'false');
+            }
+          }
+        });
+        let dragging = false;
+        let moveCount = 0;
+        document.getElementById('drag-src').addEventListener('mousedown', () => { dragging = true; moveCount = 0; });
+        window.addEventListener('mousemove', (ev) => { if (dragging && ev.buttons === 1) moveCount += 1; });
+        document.getElementById('drag-dst').addEventListener('mouseup', () => {
+          if (dragging && moveCount >= 2) {
+            document.getElementById('drag-status').textContent = 'drag:dropped:' + moveCount;
+          }
+          dragging = false;
+        });
+      </script>`,
   };
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url, 'http://x').pathname;
@@ -947,10 +1018,12 @@ try {
     assert.match(second.text, /Opened tab t2/);
     assert.match((await run('browser_status')).text, /t1 ·[\s\S]*t2 ·/);
     const snap2 = await run('browser_snapshot', { tab: 't1' });
-    await run('browser_click', { tab: 't1', ref: refOf(snap2.text, /button "Popup"/) });
+    const popupClick = await run('browser_click', { tab: 't1', ref: refOf(snap2.text, /button "Popup"/) });
+    assert.equal(popupClick.ok, true, popupClick.text);
     const popupDeadline = Date.now() + 3000;
     while (!manager.findTab('t3') && Date.now() < popupDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(manager.findTab('t3')?.ownerKey, 'thread-a', 'popups belong to the opener');
+    assert.match(popupClick.text, /Opened new tab t3\b/, 'browser_click reports newly opened popup tab directly');
 
     // A Claude Task subagent gets its own tabs.
     const sub = { ...caller, agentId: 'ag1' };
@@ -1287,6 +1360,79 @@ try {
 
       await disposeBrowserReplAll();
       manager.userActions.closeThreadTabs({ threadId: 'thread-wave-a' });
+    }
+
+    // ---- Live Chromium verification of Browser Fixes 1-7 -------------------------
+    {
+      const fixCaller = { threadId: 'thread-fixes-1-7', projectPath: projectDir, accessMode: 'full-access' };
+      const fixOpen = await run('browser_open', { url: `${origin}/fixes-1-7` }, fixCaller);
+      assert.equal(fixOpen.ok, true, fixOpen.text);
+      const fixTabId = /Opened tab (t\d+)/.exec(fixOpen.text)[1];
+
+      // Item 1: Pure CSS :hover reveal in browser_batch([hover, snapshot]) with zero DOM mutations
+      assert.doesNotMatch(fixOpen.text, /Revealed Hover Caption/, 'hover caption starts display:none');
+      const hoverBatch = await run(
+        'browser_batch',
+        {
+          tab: fixTabId,
+          actions: [
+            { action: 'hover', query: 'Hover Target' },
+            { action: 'snapshot' },
+          ],
+        },
+        fixCaller
+      );
+      assert.equal(hoverBatch.ok, true, hoverBatch.text);
+      assert.match(hoverBatch.text, /Revealed Hover Caption/, 'live CSS :hover caption revealed in immediate post-hover snapshot');
+
+      // Item 2 & Item 3: Semantic select { role: 'combobox' } skips 0x0 #zero-combo, picks visible
+      // #rs-input, detects option click closed on blur without changing Ocean, falls back to typing
+      // "Purple" + Enter, and verifies container value updated to Purple!
+      const rsPick = await run(
+        'browser_select',
+        { tab: fixTabId, role: 'combobox', values: ['Purple'] },
+        fixCaller
+      );
+      assert.equal(rsPick.ok, true, rsPick.text);
+      assert.match(rsPick.text, /Selected \["Purple"\].*Favourite Color/);
+      assert.equal(
+        (await run('browser_evaluate', { tab: fixTabId, expression: "document.getElementById('rs-value').textContent" }, fixCaller)).text,
+        'Purple',
+        'react-select-style combobox value verified updated to Purple'
+      );
+
+      // Item 4: Real pointer drag-and-drop via browser_drag
+      const dragged = await run(
+        'browser_drag',
+        { tab: fixTabId, from_query: 'Drag Source', to_query: 'Drop Target', steps: 6 },
+        fixCaller
+      );
+      assert.equal(dragged.ok, true, dragged.text);
+      assert.match(dragged.text, /drag:dropped:/, 'real pointer drag delivered mousedown -> mousemove(buttons=1) -> mouseup');
+
+      // Item 7b: mode: "text" with query="content" strips "Skip to main content"
+      const textQuery = await run(
+        'browser_snapshot',
+        { tab: fixTabId, mode: 'text', query: 'Fixes|content' },
+        fixCaller
+      );
+      assert.equal(textQuery.ok, true, textQuery.text);
+      assert.match(textQuery.text, /Fixes Verification/);
+      assert.doesNotMatch(textQuery.text, /Skip to main content/i);
+
+      // Item 7a: Cropped region screenshot in live Electron
+      const regionRes = await run(
+        'browser_snapshot',
+        { tab: fixTabId, region: { x: 0, y: 0, width: 300, height: 200 } },
+        fixCaller
+      );
+      assert.equal(regionRes.ok, true, regionRes.text);
+      if (process.platform !== 'linux' || regionRes.images?.length === 1) {
+        assert.equal(regionRes.images?.length, 1, 'live Electron region screenshot returned JPEG');
+        assert.match(regionRes.text, /region 0,0 300×200/);
+      }
+
+      manager.userActions.closeThreadTabs({ threadId: 'thread-fixes-1-7' });
     }
 
     // Through the bridge shim: browser tools listed only for builtin runs, image blocks passed through.

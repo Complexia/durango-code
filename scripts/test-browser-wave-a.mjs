@@ -55,15 +55,22 @@ import {
 import {
   captureScreenshot,
   clickAction,
+  computeCdpScreenshotClip,
+  computeRegionScreenshotClip,
+  computeShadowScreenshotClip,
   createTabTelemetry,
+  dragAction,
   evaluateAction,
   fillAction,
+  hoverAction,
   networkAction,
+  normalizeScreenshotRegion,
   pageLine,
   queryTabNetwork,
   selectAction,
   snapshotTab,
   typeAction,
+  uploadAction,
   waitForAction,
 } from '../src/main/browser/actions.js';
 import { redactSecrets, saveSecretRef } from '../src/main/secret-requests.js';
@@ -2626,6 +2633,571 @@ try {
       // waitForAction accepts `url` alias directly (used by browser_batch and browser_repl)
       const waitAliasRes = await waitForAction(unlabTab, { url: '/dropdown', timeout: 1000 });
       assert.match(waitAliasRes, /Condition met/);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Regression tests for Browser Fixes & Capabilities (Items 1-4, 6-7)
+    // -------------------------------------------------------------------------
+    {
+      const box = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+      // Item 1: hoverAction invalidates Shadow Engine cache so pure CSS :hover reveals show up
+      const hoverDom = createSyntheticDom();
+      const hoverFig = hoverDom.makeNode('div', { id: 'fig-1', rect: box(40, 40, 120, 80) });
+      const hoverImg = hoverDom.makeNode('button', { rect: box(40, 40, 120, 80) });
+      hoverImg.appendChild(hoverDom.makeText('User Avatar'));
+      const hoverCaption = hoverDom.makeNode('div', {
+        id: 'caption-1',
+        style: { display: 'none', visibility: 'visible', opacity: '1' },
+        rect: box(40, 125, 120, 24),
+      });
+      hoverCaption.appendChild(hoverDom.makeText('name: user1'));
+      hoverFig.appendChild(hoverImg);
+      hoverFig.appendChild(hoverCaption);
+      hoverDom.body.appendChild(hoverFig);
+
+      const hoverWin = hoverDom.makeWindow();
+      const hoverIsolated = vm.createContext({
+        window: hoverWin,
+        document: hoverDom.doc,
+        location: { href: 'https://example.test/hovers' },
+        MutationObserver: hoverDom.FakeMutationObserver,
+        Event: class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        InputEvent: class FakeInputEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        Element: { prototype: {} },
+        Node: { prototype: {} },
+        HTMLElement: { prototype: {} },
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      const hoverTab = {
+        id: 't201',
+        backend: 'builtin',
+        url: 'https://example.test/hovers',
+        title: 'Hovers',
+        navEpoch: 1,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://example.test/hovers',
+        getTitle: () => 'Hovers',
+        isLoading: () => false,
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 201 };
+            if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved') {
+              // Simulate pure CSS :hover display flip WITHOUT firing MutationObserver!
+              hoverCaption._style.display = 'block';
+              return {};
+            }
+            if (method === 'Runtime.evaluate') {
+              const res = vm.runInContext(params.expression, hoverIsolated);
+              const resolved = res && typeof res.then === 'function' ? await res : res;
+              return { result: { value: resolved } };
+            }
+            return {};
+          },
+        },
+      };
+      const beforeHoverSnap = await snapshotTab(hoverTab, { preserveRefs: true });
+      assert.doesNotMatch(beforeHoverSnap.text, /name: user1/, 'hover caption hidden before hover');
+      const hoverOut = await hoverAction(hoverTab, { query: 'User Avatar' });
+      assert.match(hoverOut, /Hovered over/);
+      assert.equal(hoverTab.shadowDirty, true, 'hoverAction marks shadowDirty=true');
+      const afterHoverSnap = await snapshotTab(hoverTab, { preserveRefs: true });
+      assert.match(afterHoverSnap.text, /name: user1/, 'immediate snapshot after hover reveals pure CSS :hover content');
+
+      // Item 2: Exclude invisible / zero-size elements from semantic targeting
+      const visDom = createSyntheticDom();
+      const hiddenZeroCombo = visDom.makeNode('input', {
+        type: 'text',
+        attrs: { role: 'combobox', 'aria-label': 'Hidden Ghost' },
+        rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      });
+      const srOnlyBtn = visDom.makeNode('button', {
+        rect: { left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 },
+        style: { display: 'block', visibility: 'visible', opacity: '1', overflow: 'hidden', clip: 'rect(0px, 0px, 0px, 0px)' },
+      });
+      srOnlyBtn.appendChild(visDom.makeText('Submit'));
+      const realBtn = visDom.makeNode('button', { rect: box(20, 120, 100, 36) });
+      realBtn.appendChild(visDom.makeText('Submit'));
+      const realOptA = { value: 'a', label: 'Alpha', textContent: 'Alpha', selected: true };
+      const realOptB = { value: 'b', label: 'Beta', textContent: 'Beta', selected: false };
+      const realSelect = visDom.makeNode('select', {
+        attrs: { 'aria-label': 'Visible Picker' },
+        options: [realOptA, realOptB],
+        rect: box(20, 60, 180, 32),
+      });
+      const hiddenFileInput = visDom.makeNode('input', {
+        type: 'file',
+        attrs: { 'aria-label': 'Upload Avatar' },
+        rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      });
+      visDom.body.appendChild(hiddenZeroCombo);
+      visDom.body.appendChild(srOnlyBtn);
+      visDom.body.appendChild(realSelect);
+      visDom.body.appendChild(realBtn);
+      visDom.body.appendChild(hiddenFileInput);
+
+      const visWin = visDom.makeWindow();
+      const visIsolated = vm.createContext({
+        window: visWin,
+        document: visDom.doc,
+        location: { href: 'https://example.test/vis' },
+        MutationObserver: visDom.FakeMutationObserver,
+        Event: class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        InputEvent: class FakeInputEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        Element: { prototype: {} },
+        Node: { prototype: {} },
+        HTMLElement: { prototype: {} },
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      const visClicks = [];
+      let uploadedFiles = null;
+      const visTab = {
+        id: 't202',
+        backend: 'builtin',
+        url: 'https://example.test/vis',
+        title: 'Visibility',
+        navEpoch: 1,
+        fullAccess: true,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://example.test/vis',
+        getTitle: () => 'Visibility',
+        isLoading: () => false,
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 202 };
+            if (method === 'Runtime.evaluate') {
+              const res = vm.runInContext(params.expression, visIsolated);
+              const resolved = res && typeof res.then === 'function' ? await res : res;
+              if (params.returnByValue === false) {
+                return { result: { objectId: 'obj-file-input', type: 'object' } };
+              }
+              return { result: { value: resolved } };
+            }
+            if (method === 'DOM.describeNode') return { node: { backendNodeId: 777 } };
+            if (method === 'DOM.setFileInputFiles') {
+              uploadedFiles = params.files;
+              return {};
+            }
+            if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+              visClicks.push({ x: params.x, y: params.y });
+              return {};
+            }
+            return {};
+          },
+        },
+      };
+      const visSnap = await snapshotTab(visTab, { preserveRefs: true });
+      const ghostRef = visSnap.text.match(/combobox "Hidden Ghost" \[ref=(e\d+)\]/)?.[1];
+      const realComboRef = visSnap.text.match(/combobox "Visible Picker" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(ghostRef && realComboRef);
+      assert.equal(visTab.refs.meta.get(ghostRef)?.visibleBox, false, 'zero-size combobox marked visibleBox=false');
+      assert.equal(visTab.refs.meta.get(realComboRef)?.visibleBox, true, 'visible combobox marked visibleBox=true');
+
+      // Semantic select { role: 'combobox' } skips zero-box combobox at top of page and selects visible one!
+      const selVisRes = await selectAction(visTab, { role: 'combobox', values: ['Beta'] });
+      assert.match(selVisRes, /Visible Picker/);
+      assert.equal(realOptB.selected, true, 'visible select updated instead of failing on 0x0 combobox');
+
+      // Semantic click { query: 'Submit' } skips 1x1 sr-only button and clicks visible Submit button at (70, 138)
+      await clickAction(visTab, { query: 'Submit' });
+      assert.deepEqual(visClicks[visClicks.length - 1], { x: 70, y: 138 }, 'clicked visible Submit button, not 1x1 sr-only button');
+
+      // uploadAction still targets visually-hidden 0x0 <input type="file">
+      const tmpUploadFile = path.join(testRoot, 'avatar.txt');
+      await fs.writeFile(tmpUploadFile, 'hi');
+      const uploadRes = await uploadAction(visTab, { query: 'Upload Avatar', files: [tmpUploadFile] });
+      assert.match(uploadRes, /Uploaded 1 file/);
+      assert.equal(uploadedFiles?.length, 1, 'file upload still allows visually-hidden 0x0 file inputs');
+
+      // Item 3: Custom ARIA dropdown verification + react-select editable combobox fallback + error on stuck value
+      const makeReactSelectMockTab = ({ clickSucceeds, enterSucceeds }) => {
+        let currentValue = 'Ocean';
+        let menuOpen = false;
+        let typedSearch = '';
+        let keyPresses = [];
+        const tab = {
+          id: 't203',
+          backend: 'builtin',
+          url: 'https://react-select.example/',
+          title: 'React Select',
+          navEpoch: 1,
+          refs: createRefState(),
+          secretTaintedNodes: new Map(),
+          getUrl: () => 'https://react-select.example/',
+          getTitle: () => 'React Select',
+          isLoading: () => false,
+          cdp: {
+            async send(method, params = {}) {
+              if (method === 'DOM.resolveNode') return { object: { objectId: 'rs-input' } };
+              if (method === 'DOM.scrollIntoViewIfNeeded') return {};
+              if (method === 'DOM.getContentQuads') return { quads: [[100, 100, 200, 100, 200, 130, 100, 130]] };
+              if (method === 'Runtime.callFunctionOn') {
+                const fn = String(params.functionDeclaration || '');
+                if (fn.includes('isCustomDropdown')) {
+                  return {
+                    result: {
+                      value: {
+                        ok: false,
+                        isCustomDropdown: true,
+                        tag: 'input',
+                        role: 'combobox',
+                        expanded: menuOpen,
+                        controlIds: menuOpen ? ['rs-listbox'] : [],
+                        isEditableTrigger: true,
+                        multiselectable: false,
+                      },
+                    },
+                  };
+                }
+                if (fn.includes('extractNonMenuText')) {
+                  return {
+                    result: {
+                      value: {
+                        connected: true,
+                        expanded: menuOpen,
+                        controlIds: menuOpen ? ['rs-listbox'] : [],
+                        inputValue: typedSearch,
+                        text: '',
+                        containerText: currentValue,
+                        ariaLabel: 'Color',
+                        selectedOptions: menuOpen ? [currentValue] : [],
+                        hiddenInputValues: [],
+                        visibleOptionCount: menuOpen ? 3 : 0,
+                        isEditableTrigger: true,
+                        hasEditableInput: true,
+                      },
+                    },
+                  };
+                }
+                if (fn.includes('aria-controls')) {
+                  return { result: { value: menuOpen ? ['rs-listbox'] : [] } };
+                }
+                if (fn.includes('RESOLVE_CLICK_POINT') || fn.includes('checkOcclusion')) {
+                  return { result: { value: { ok: true, x: 150, y: 115 } } };
+                }
+                if (fn.includes('isContentEditable')) {
+                  return { result: { value: { ok: true, isPassword: false } } };
+                }
+                return { result: { value: {} } };
+              }
+              if (method === 'Input.dispatchMouseEvent') {
+                if (params.type === 'mousePressed' && params.y === 115) {
+                  menuOpen = true;
+                } else if (params.type === 'mousePressed' && params.y === 220) {
+                  // Clicking "Purple" option at y=220
+                  menuOpen = false;
+                  if (clickSucceeds) currentValue = 'Purple';
+                }
+                return {};
+              }
+              if (method === 'Input.insertText') {
+                typedSearch = String(params.text || '');
+                menuOpen = true;
+                return {};
+              }
+              if (method === 'Input.dispatchKeyEvent') {
+                if (params.type === 'keyDown' || params.type === 'rawKeyDown') {
+                  keyPresses.push(params.key);
+                  if (params.key === 'Enter' && enterSucceeds && typedSearch.toLowerCase().includes('purple')) {
+                    currentValue = 'Purple';
+                    typedSearch = '';
+                    menuOpen = false;
+                  }
+                }
+                return {};
+              }
+              if (method === 'Runtime.evaluate') {
+                const expr = String(params.expression || '');
+                if (expr.includes('PRIMARY_OPTION_SELECTOR')) {
+                  if (!menuOpen) {
+                    return { result: { value: { matched: null, available: [], optionCount: 0, searchableInput: true, multiselectable: false } } };
+                  }
+                  return {
+                    result: {
+                      value: {
+                        matched: { x: 150, y: 220, label: 'Purple', selected: currentValue === 'Purple' },
+                        available: ['Ocean', 'Blue', 'Purple'],
+                        optionCount: 3,
+                        searchableInput: true,
+                        multiselectable: false,
+                      },
+                    },
+                  };
+                }
+                if (expr.includes('hadValue')) {
+                  return { result: { value: { ok: true, hadValue: typedSearch.length > 0 } } };
+                }
+                return { result: { value: 'none' } };
+              }
+              return {};
+            },
+          },
+          getCurrentValue: () => currentValue,
+          getKeyPresses: () => keyPresses,
+        };
+        const alloc = beginRefGeneration(tab.refs);
+        const ref = alloc(501, { role: 'combobox', name: 'Color', visibleBox: true });
+        return { tab, ref };
+      };
+
+      // 3a: Direct option click succeeds and updates value Ocean -> Purple
+      {
+        const { tab, ref } = makeReactSelectMockTab({ clickSucceeds: true, enterSucceeds: false });
+        const out = await selectAction(tab, { ref, values: ['Purple'] });
+        assert.match(out, /Selected \["Purple"\]/);
+        assert.equal(tab.getCurrentValue(), 'Purple');
+      }
+      // 3b: Click closes menu without changing value (stays Ocean), automatic type + Enter fallback succeeds!
+      {
+        const { tab, ref } = makeReactSelectMockTab({ clickSucceeds: false, enterSucceeds: true });
+        const out = await selectAction(tab, { ref, values: ['Purple'] });
+        assert.match(out, /Selected \["Purple"\]/);
+        assert.equal(tab.getCurrentValue(), 'Purple', 'editable combobox fallback typed Purple + Enter');
+        assert.ok(tab.getKeyPresses().includes('Enter'), 'fallback pressed Enter');
+      }
+      // 3c: Both click and type+Enter fail to change value (remains Ocean) -> throws clear error!
+      {
+        const { tab, ref } = makeReactSelectMockTab({ clickSucceeds: false, enterSucceeds: false });
+        await assert.rejects(
+          () => selectAction(tab, { ref, values: ['Purple'] }),
+          /Failed to select "Purple".*did not change.*still "Ocean"/i,
+          'never silently reports success when dropdown value remained Ocean'
+        );
+      }
+
+      // Item 4: dragAction dispatches real mouseMoved -> mousePressed -> interpolated mouseMoved(buttons:1) -> mouseReleased
+      {
+        const dragEvents = [];
+        const dragTab = {
+          id: 't204',
+          backend: 'builtin',
+          url: 'https://example.test/drag',
+          title: 'Drag',
+          navEpoch: 1,
+          refs: createRefState(),
+          shadowDirty: false,
+          getUrl: () => 'https://example.test/drag',
+          getTitle: () => 'Drag',
+          isLoading: () => false,
+          cdp: {
+            async send(method, params = {}) {
+              if (method === 'Input.dispatchMouseEvent') {
+                dragEvents.push(params);
+                return {};
+              }
+              if (method === 'Runtime.evaluate') return { result: { value: 'none' } };
+              return {};
+            },
+          },
+        };
+        const dragMsg = await dragAction(dragTab, { from_x: 100, from_y: 200, to_x: 300, to_y: 240, steps: 4 });
+        assert.match(dragMsg, /Dragged \(100, 200\) to \(300, 240\) in tab t204/);
+        assert.equal(dragTab.shadowDirty, true, 'dragAction marks shadowDirty=true');
+        assert.equal(dragEvents[0].type, 'mouseMoved');
+        assert.deepEqual({ x: dragEvents[0].x, y: dragEvents[0].y }, { x: 100, y: 200 });
+        assert.equal(dragEvents[1].type, 'mousePressed');
+        assert.equal(dragEvents[1].button, 'left');
+        assert.equal(dragEvents[1].buttons, 1);
+        const moveSteps = dragEvents.slice(2, -1);
+        assert.equal(moveSteps.length, 4, 'dispatches exact requested interpolated steps');
+        assert.ok(moveSteps.every((e) => e.type === 'mouseMoved' && e.buttons === 1), 'every drag move keeps buttons=1');
+        assert.deepEqual({ x: moveSteps[3].x, y: moveSteps[3].y }, { x: 300, y: 240 });
+        const release = dragEvents[dragEvents.length - 1];
+        assert.equal(release.type, 'mouseReleased');
+        assert.equal(release.buttons, 0);
+        assert.deepEqual({ x: release.x, y: release.y }, { x: 300, y: 240 });
+      }
+
+      // Item 6: Screenshot pixel dimensions stay 1:1 with CSS viewport when vw <= 1280
+      {
+        const clipRetina1200 = computeShadowScreenshotClip({ width: 1200, height: 797, dpr: 2, scrollX: 0, scrollY: 50 });
+        assert.deepEqual(
+          clipRetina1200,
+          { x: 0, y: 50, width: 1200, height: 797, scale: 0.5 },
+          '2x Retina 1200x797 viewport scales by 0.5 to exact 1200x797 CSS pixels (not 1280x850)'
+        );
+        const clipWide1440 = computeShadowScreenshotClip({ width: 1440, height: 900, dpr: 2, scrollX: 0, scrollY: 0 });
+        assert.ok(clipWide1440 && Math.abs(clipWide1440.scale - 1280 / 2880) < 1e-6, '1440px wide viewport still caps at 1280px');
+        assert.equal(
+          computeShadowScreenshotClip({ width: 1200, height: 797, dpr: 1, scrollX: 0, scrollY: 0 }),
+          null,
+          '1x 1200x797 viewport needs no downscale clip'
+        );
+
+        const cdpClipTab = {
+          cdp: {
+            async send(method) {
+              if (method === 'Page.getLayoutMetrics') {
+                return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1200, clientHeight: 797 } };
+              }
+              if (method === 'Runtime.evaluate') return { result: { value: 2 } };
+              return {};
+            },
+          },
+        };
+        const cdpClip = await computeCdpScreenshotClip(cdpClipTab);
+        assert.deepEqual(cdpClip, { x: 0, y: 0, width: 1200, height: 797, scale: 0.5 }, 'computeCdpScreenshotClip produces 1:1 CSS pixels');
+
+        // Built-in capturePage resizes 2400x1594 backing capture on 1200x797 viewport down to 1200 (not 1280)
+        let resizedTo = null;
+        const builtinRetinaTab = {
+          id: 't205',
+          backend: 'builtin',
+          viewport: { width: 1200, height: 797 },
+          refs: createRefState(),
+          secretTaintedNodes: new Map(),
+          view: {
+            webContents: {
+              capturePage: async () => ({
+                isEmpty: () => false,
+                getSize: () => ({ width: 2400, height: 1594 }),
+                resize: ({ width }) => {
+                  resizedTo = width;
+                  return {
+                    getSize: () => ({ width, height: 797 }),
+                    toJPEG: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+                  };
+                },
+                toJPEG: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+              }),
+            },
+          },
+          cdp: { send: async () => ({}) },
+        };
+        const retinaShot = await captureScreenshot(builtinRetinaTab);
+        assert.equal(resizedTo, 1200, 'built-in capturePage resizes 2x Retina 1200x797 viewport to 1200px (1:1 CSS)');
+        assert.equal(retinaShot.viewportWidth, 1200);
+        assert.equal(retinaShot.viewportHeight, 797);
+      }
+
+      // Item 7a: Region zoom / cropped screenshot validation, clamping, crop, CDP clip & secret refusal
+      {
+        assert.deepEqual(
+          normalizeScreenshotRegion({ x: -20, y: 50, width: 500, height: 900 }, { width: 1200, height: 800 }),
+          { x: 0, y: 50, width: 480, height: 750 },
+          'region safely clamped to viewport bounds'
+        );
+        assert.throws(
+          () => normalizeScreenshotRegion({ x: 0, y: 0, width: 0, height: 100 }, { width: 1200, height: 800 }),
+          /Screenshot `region` needs finite numeric/
+        );
+        assert.throws(
+          () => normalizeScreenshotRegion({ x: 1300, y: 0, width: 100, height: 100 }, { width: 1200, height: 800 }),
+          /lies outside the current viewport/
+        );
+        const regionClip = computeRegionScreenshotClip(
+          { x: 100, y: 50, width: 400, height: 300 },
+          { width: 1200, height: 800, dpr: 2, scrollX: 0, scrollY: 120 }
+        );
+        assert.deepEqual(
+          regionClip,
+          { x: 100, y: 170, width: 400, height: 300, scale: 1 },
+          'region clip adds scrollY and keeps native 2x DPR crispness (800px <= 1280px)'
+        );
+
+        let croppedRect = null;
+        const cropBuiltinTab = {
+          id: 't206',
+          backend: 'builtin',
+          viewport: { width: 1200, height: 800 },
+          refs: createRefState(),
+          secretTaintedNodes: new Map(),
+          view: {
+            webContents: {
+              capturePage: async () => ({
+                isEmpty: () => false,
+                getSize: () => ({ width: 2400, height: 1600 }),
+                crop: (rect) => {
+                  croppedRect = rect;
+                  return {
+                    getSize: () => ({ width: rect.width, height: rect.height }),
+                    resize: ({ width }) => ({
+                      getSize: () => ({ width, height: rect.height }),
+                      toJPEG: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+                    }),
+                    toJPEG: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+                  };
+                },
+                toJPEG: () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+              }),
+            },
+          },
+          cdp: { send: async () => ({}) },
+        };
+        const croppedShot = await captureScreenshot(cropBuiltinTab, { region: { x: 100, y: 50, width: 300, height: 200 } });
+        assert.deepEqual(croppedRect, { x: 200, y: 100, width: 600, height: 400 }, 'NativeImage.crop scales CSS region to backing bitmap coordinates');
+        assert.deepEqual(croppedShot.region, { x: 100, y: 50, width: 300, height: 200 });
+
+        // Secret-tainted page STILL refuses region screenshots!
+        cropBuiltinTab.secretTaintedByEval = true;
+        await assert.rejects(
+          () => captureScreenshot(cropBuiltinTab, { region: { x: 0, y: 0, width: 100, height: 100 } }),
+          /Screenshot refused: a secret/i
+        );
+      }
+
+      // Item 7b: Skip-nav noise stripping in mode: "text" query-filtered snapshots
+      {
+        const skipNavBody = [
+          'Skip to content',
+          'Skip to main content',
+          'Skip navigation',
+          'Jump to content',
+          '# Main Content Guide',
+          'This page documents the main content pipeline for modern web applications.',
+        ].join('\n\n');
+        const queriedContent = formatReadableTextSnapshot({
+          tabId: 'c207',
+          url: 'https://docs.example/guide',
+          title: 'Guide',
+          bodyText: skipNavBody,
+          query: 'content',
+        });
+        assert.match(queriedContent.text, /# Main Content Guide/);
+        assert.match(queriedContent.text, /main content pipeline/);
+        assert.doesNotMatch(queriedContent.text, /Skip to content/i, 'Skip to content stripped when querying "content"');
+        assert.doesNotMatch(queriedContent.text, /Skip to main content/i, 'Skip to main content stripped');
+        assert.doesNotMatch(queriedContent.text, /Jump to content/i, 'Jump to content stripped');
+
+        const queriedSkip = formatReadableTextSnapshot({
+          tabId: 'c207',
+          url: 'https://docs.example/guide',
+          title: 'Guide',
+          bodyText: skipNavBody,
+          query: 'skip',
+        });
+        assert.match(queriedSkip.text, /Skip to content/, 'Skip-nav preserved when query explicitly asks for "skip"');
+
+        const queriedJump = formatReadableTextSnapshot({
+          tabId: 'c207',
+          url: 'https://docs.example/guide',
+          title: 'Guide',
+          bodyText: skipNavBody,
+          query: 'jump',
+        });
+        assert.match(queriedJump.text, /Jump to content/, 'Jump-to link preserved when query explicitly asks for "jump"');
+      }
     }
   }
 

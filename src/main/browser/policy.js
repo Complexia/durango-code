@@ -246,6 +246,7 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
         sessionIdOrOpts.name ||
         sessionIdOrOpts.placeholder ||
         sessionIdOrOpts.value ||
+        typeof sessionIdOrOpts.visibleBox === 'boolean' ||
         (Array.isArray(sessionIdOrOpts.options) && sessionIdOrOpts.options.length > 0)
       ) {
         const cleanedOptions = Array.isArray(sessionIdOrOpts.options)
@@ -257,6 +258,7 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
           ...(sessionIdOrOpts.placeholder ? { placeholder: String(sessionIdOrOpts.placeholder).trim() } : {}),
           ...(sessionIdOrOpts.value ? { value: String(sessionIdOrOpts.value).trim() } : {}),
           ...(cleanedOptions.length > 0 ? { options: cleanedOptions } : {}),
+          ...(typeof sessionIdOrOpts.visibleBox === 'boolean' ? { visibleBox: sessionIdOrOpts.visibleBox } : {}),
         };
       }
     }

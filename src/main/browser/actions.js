@@ -880,7 +880,18 @@ const SEMANTIC_KIND_PREFERENCES = {
     discouraged: new Set(),
     discouragedPenalty: 0,
   },
+  drag: {
+    preferred: SEMANTIC_INTERACTIVE_ROLES,
+    preferredBonus: 10,
+    secondary: new Set(),
+    secondaryBonus: 0,
+    discouraged: new Set(),
+    discouragedPenalty: 0,
+  },
 };
+
+const VISUAL_INTERACTIVE_KINDS = new Set(['click', 'type', 'select', 'hover', 'toggle', 'scroll', 'drag']);
+const STRICT_VISIBLE_BOX_KINDS = new Set(['click', 'hover', 'drag']);
 
 export const hasSemanticTarget = (spec) =>
   Boolean(
@@ -1011,20 +1022,34 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
   const nth = Number.isInteger(rawNth) && rawNth >= 0 ? rawNth : 0;
 
   const collectMatches = () => {
-    const out = [];
-    if (!(tab?.refs?.meta instanceof Map)) return out;
+    const visible = [];
+    const invisible = [];
+    if (!(tab?.refs?.meta instanceof Map)) return visible;
     let docOrder = 0;
     for (const [ref, meta] of tab.refs.meta.entries()) {
       const active = tab.refs.map.has(ref) || Boolean(tab.refs.shadowIds?.has(ref));
       if (!active) continue;
       const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind, preferValues });
       if (score !== null) {
-        out.push({ ref, meta, score, docOrder });
+        const entry = { ref, meta, score, docOrder };
+        if (VISUAL_INTERACTIVE_KINDS.has(kind) && meta?.visibleBox === false) {
+          invisible.push(entry);
+        } else {
+          visible.push(entry);
+        }
       }
       docOrder += 1;
     }
-    out.sort((a, b) => b.score - a.score || a.docOrder - b.docOrder);
-    return out;
+    const byRank = (a, b) => b.score - a.score || a.docOrder - b.docOrder;
+    visible.sort(byRank);
+    if (visible.length > 0 || !VISUAL_INTERACTIVE_KINDS.has(kind)) {
+      return visible;
+    }
+    if (STRICT_VISIBLE_BOX_KINDS.has(kind)) {
+      return [];
+    }
+    invisible.sort(byRank);
+    return invisible;
   };
 
   const needsInitialRefresh =
@@ -1054,6 +1079,7 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
     if (tab?.refs?.meta instanceof Map) {
       for (const [ref, meta] of tab.refs.meta.entries()) {
         if (hints.length >= 8) break;
+        if (meta?.visibleBox === false) continue;
         const role = String(meta?.role || '').toLowerCase();
         if (!SEMANTIC_INTERACTIVE_ROLES.has(role)) continue;
         hints.push(`${role}${meta?.name ? ` ${JSON.stringify(meta.name)}` : ''} [${ref}]`);
@@ -1111,6 +1137,7 @@ const recoverDetachedRef = async (tab, ref, target) => {
   for (const [candidateRef, candidateMeta] of tab.refs.meta.entries()) {
     if (candidateRef === ref) continue;
     if (!candidateMeta?.name) continue;
+    if (candidateMeta.visibleBox === false) continue;
     if (normalizeMatchName(candidateMeta.name) !== wantName) continue;
     const candidateRole = String(candidateMeta.role || '').trim().toLowerCase();
     if (candidateRole === wantRole) {
@@ -2058,9 +2085,166 @@ export const hoverAction = async (tab, args) => {
   } catch (error) {
     if (!/timed out/i.test(error?.message ?? '')) throw error;
   }
-  await sleep(40);
+  // Pure CSS :hover reveals do not trigger DOM MutationObserver, so always
+  // invalidate the Shadow Engine snapshot cache and wait briefly for paint/rAF.
+  tab.shadowDirty = true;
+  tab.shadowLastTree = null;
+  let settledPaint = false;
+  if (tab.cdp?.send && !tab.dialog) {
+    try {
+      const evalRes = await tab.cdp.send(
+        'Runtime.evaluate',
+        {
+          expression:
+            'new Promise((resolve) => { let done = false; const fin = () => { if (!done) { done = true; resolve(true); } }; setTimeout(fin, 45); if (typeof requestAnimationFrame === "function") { try { requestAnimationFrame(() => requestAnimationFrame(fin)); } catch {} } })',
+          awaitPromise: true,
+          returnByValue: true,
+          timeout: 150,
+        },
+        200
+      );
+      settledPaint = evalRes?.result?.value === true;
+    } catch {}
+  }
+  if (!settledPaint) await sleep(40);
   const what = hasPoint ? `(${target.x}, ${target.y})` : resolved.matchedLabel || resolved.ref;
   return `Hovered over ${what} at (${target.x}, ${target.y}) in tab ${tab.id}.`;
+};
+
+const resolveDragEndpoint = async (tab, args, prefix) => {
+  const rawNested = args?.[prefix];
+  const nested =
+    typeof rawNested === 'string'
+      ? { ref: rawNested }
+      : rawNested && typeof rawNested === 'object' && !Array.isArray(rawNested)
+        ? rawNested
+        : {};
+  const spec = {
+    ref: args?.[`${prefix}_ref`] ?? nested.ref,
+    query: args?.[`${prefix}_query`] ?? nested.query,
+    role: args?.[`${prefix}_role`] ?? nested.role,
+    name: args?.[`${prefix}_name`] ?? nested.name,
+    nth: args?.[`${prefix}_nth`] ?? nested.nth,
+    x: args?.[`${prefix}_x`] ?? nested.x,
+    y: args?.[`${prefix}_y`] ?? nested.y,
+  };
+  const hasRef = typeof spec.ref === 'string' && spec.ref.trim().length > 0;
+  const hasSemantic = hasSemanticTarget(spec);
+  const hasPoint =
+    !hasRef &&
+    !hasSemantic &&
+    spec.x !== undefined &&
+    spec.x !== null &&
+    spec.y !== undefined &&
+    spec.y !== null &&
+    Number.isFinite(Number(spec.x)) &&
+    Number.isFinite(Number(spec.y));
+  if (hasPoint) {
+    const x = Math.round(Number(spec.x));
+    const y = Math.round(Number(spec.y));
+    return { x, y, label: `(${x}, ${y})`, mutationSeq: null };
+  }
+  const resolved = await resolveRefOrSemantic(tab, spec, { kind: 'drag' });
+  if (!resolved) {
+    throw new Error(
+      `browser_drag needs a \`${prefix}\` target (\`${prefix}_ref\`, \`${prefix}_query\`/\`${prefix}_role\`/\`${prefix}_name\`, \`${prefix}_x\`/\`${prefix}_y\`, or \`${prefix}: { ... }\`).`
+    );
+  }
+  const pt = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
+  return {
+    x: pt.x,
+    y: pt.y,
+    label: resolved.matchedLabel || resolved.ref,
+    mutationSeq: typeof pt.mutationSeq === 'number' ? pt.mutationSeq : null,
+  };
+};
+
+const dispatchDrag = async (tab, { fromX, fromY, toX, toY, steps = 10 }) => {
+  const { cdp } = tab;
+  await cdp.attach?.().catch(() => {});
+  await waitOutHiddenFirstPaintGuard(tab);
+  tab.markAgentInput?.();
+  const moveStart = cdp
+    .send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fromX, y: fromY, buttons: 0 }, 1_000)
+    .catch(() => {});
+  if (hasWebContents(tab) && tab.visible) {
+    await moveStart;
+  }
+  tab.markAgentInput?.();
+  await sendInputUntilDialog(tab, {
+    type: 'mousePressed',
+    x: fromX,
+    y: fromY,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+    modifiers: 0,
+  });
+  const press = { x: fromX, y: fromY, button: 'left', buttons: 1, clickCount: 1, modifiers: 0 };
+  if (tab.dialog) {
+    tab.pendingPress = press;
+    void moveStart;
+    return;
+  }
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    const x = Math.round(fromX + (toX - fromX) * t);
+    const y = Math.round(fromY + (toY - fromY) * t);
+    try {
+      tab.markAgentInput?.();
+    } catch (error) {
+      await cancelPress(tab, press);
+      void moveStart;
+      throw error;
+    }
+    await sendInputUntilDialog(
+      tab,
+      { type: 'mouseMoved', x, y, button: 'left', buttons: 1, modifiers: 0 },
+      1_500
+    ).catch(() => {});
+    if (tab.dialog) {
+      tab.pendingPress = { ...press, x, y };
+      void moveStart;
+      return;
+    }
+    if (i < steps) await sleep(12);
+  }
+  try {
+    tab.markAgentInput?.();
+  } catch (error) {
+    await cancelPress(tab, { ...press, x: toX, y: toY });
+    void moveStart;
+    throw error;
+  }
+  await sendInputUntilDialog(tab, {
+    type: 'mouseReleased',
+    x: toX,
+    y: toY,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+    modifiers: 0,
+  });
+  void moveStart;
+};
+
+export const dragAction = async (tab, args = {}) => {
+  await tab.ensureAwake?.();
+  const from = await resolveDragEndpoint(tab, args, 'from');
+  const to = await resolveDragEndpoint(tab, args, 'to');
+  const rawSteps = args.steps !== undefined ? Number(args.steps) : 10;
+  const steps = Number.isFinite(rawSteps) ? Math.min(50, Math.max(2, Math.round(rawSteps))) : 10;
+  const before = captureNavState(tab, {
+    beforeMutationSeq: typeof from.mutationSeq === 'number' ? from.mutationSeq : null,
+  });
+  await dispatchDrag(tab, { fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, steps });
+  tab.shadowDirty = true;
+  tab.shadowLastTree = null;
+  await settleAfterAction(tab, 3_000, before);
+  const dialogSuffix = tab.dialog
+    ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`
+    : '';
+  return `Dragged ${from.label} to ${to.label} in tab ${tab.id}. Now at ${pageLine(tab)}.${dialogSuffix}`;
 };
 
 const resolveViewportSize = async (tab) => {
@@ -2663,8 +2847,160 @@ const SELECT_OPTIONS = `function (values) {
   };
 }`;
 
-const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
-  const OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+const READ_CUSTOM_DROPDOWN_STATE = `function (controlIds) {
+  const el = this;
+  if (!el || !el.isConnected) return null;
+  const norm = (value) => String(value ?? '').replace(/\\s+/g, ' ').trim();
+  const isVisible = (node) => {
+    if (!node || node.nodeType !== 1 || !node.isConnected) return false;
+    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return false;
+    const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+    if (!rect || rect.width < 1 || rect.height < 1) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+  const isEditable = (node) => {
+    if (!node || node.nodeType !== 1 || node.disabled || node.readOnly) return false;
+    if (node.getAttribute && node.getAttribute('aria-disabled') === 'true') return false;
+    const tag = (node.tagName || '').toLowerCase();
+    if (node.isContentEditable || tag === 'textarea') return true;
+    if (tag === 'input') {
+      const blocked = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden'];
+      return !blocked.includes((node.type || '').toLowerCase());
+    }
+    return false;
+  };
+
+  const ownIds = (((el.getAttribute && el.getAttribute('aria-controls')) || '') + ' ' + ((el.getAttribute && el.getAttribute('aria-owns')) || ''))
+    .trim()
+    .split(/\\s+/)
+    .filter(Boolean);
+  const mergedIds = Array.from(new Set([...(Array.isArray(controlIds) ? controlIds : []), ...ownIds]));
+  const excludedIdSet = new Set(mergedIds);
+
+  const STOP_TAGS = new Set(['BODY', 'HTML', 'MAIN', 'FORM', 'SECTION', 'ARTICLE', 'TABLE', 'UL', 'OL', 'NAV', 'DIALOG']);
+  const extractNonMenuText = (root) => {
+    const parts = [];
+    const walk = (node, depth) => {
+      if (!node || depth > 10) return;
+      if (node.nodeType === 3) {
+        const t = norm(node.nodeValue || '');
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+      if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return;
+      if (node.id && excludedIdSet.has(node.id) && node !== el) return;
+      const r = (node.getAttribute('role') || '').trim().toLowerCase();
+      if ((r === 'listbox' || r === 'menu' || r === 'option') && node !== el) return;
+      const st = window.getComputedStyle ? window.getComputedStyle(node) : null;
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+      for (const child of node.childNodes || []) walk(child, depth + 1);
+    };
+    walk(root, 0);
+    return norm(parts.join(' '));
+  };
+
+  let container = el;
+  let cur = el.parentElement;
+  for (let depth = 0; depth < 5 && cur; depth += 1) {
+    const tag = (cur.tagName || '').toUpperCase();
+    if (STOP_TAGS.has(tag)) break;
+    const otherTriggers = cur.querySelectorAll
+      ? Array.from(cur.querySelectorAll('[role="combobox"], select')).filter((n) => n !== el)
+      : [];
+    if (otherTriggers.length > 0) break;
+    const candidateText = extractNonMenuText(cur);
+    if (candidateText.length > 300) break;
+    container = cur;
+    const cls = typeof cur.className === 'string' ? cur.className : '';
+    if (/container|select|combobox|dropdown|control|picker|autocomplete/i.test(cls) && candidateText.length > 0) {
+      // Keep walking one more level if parent also wraps a hidden input or singleValue, otherwise good.
+      const next = cur.parentElement;
+      if (!next || STOP_TAGS.has((next.tagName || '').toUpperCase())) break;
+      const nextOthers = next.querySelectorAll
+        ? Array.from(next.querySelectorAll('[role="combobox"], select')).filter((n) => n !== el)
+        : [];
+      if (nextOthers.length > 0) break;
+    }
+    cur = cur.parentElement;
+  }
+
+  const containerText = extractNonMenuText(container);
+  const hiddenInputValues = [];
+  if (container && container.querySelectorAll) {
+    for (const inp of container.querySelectorAll('input[type="hidden"]')) {
+      const v = norm(inp.value || '');
+      if (v) hiddenInputValues.push(v);
+    }
+  }
+
+  const selectedOptions = [];
+  let visibleOptionCount = 0;
+  const optionRoots = [];
+  for (const id of mergedIds) {
+    const target = document.getElementById(id);
+    if (target) optionRoots.push(target);
+  }
+  const elRole = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+  if (elRole === 'listbox') optionRoots.push(el);
+  if (optionRoots.length === 0 && container && container.querySelectorAll) {
+    for (const lb of container.querySelectorAll('[role="listbox"], [role="menu"]')) {
+      optionRoots.push(lb);
+    }
+  }
+  const seenOpts = new Set();
+  for (const root of optionRoots) {
+    const opts = root.querySelectorAll
+      ? root.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]')
+      : [];
+    for (const opt of opts) {
+      if (seenOpts.has(opt)) continue;
+      seenOpts.add(opt);
+      if (isVisible(opt)) visibleOptionCount += 1;
+      if (opt.getAttribute('aria-selected') === 'true' || opt.getAttribute('aria-checked') === 'true') {
+        const lbl = norm(opt.innerText || opt.textContent || opt.getAttribute('aria-label') || '');
+        if (lbl) selectedOptions.push(lbl);
+      }
+    }
+  }
+
+  const isEditableTrigger = isEditable(el);
+  let hasEditableInput = isEditableTrigger;
+  if (!hasEditableInput && container && container.querySelectorAll) {
+    for (const inp of container.querySelectorAll('input, textarea, [contenteditable="true"]')) {
+      if (isEditable(inp) && isVisible(inp)) {
+        hasEditableInput = true;
+        break;
+      }
+    }
+  }
+
+  const ariaExpanded = el.getAttribute ? el.getAttribute('aria-expanded') : null;
+  return {
+    connected: true,
+    expanded: ariaExpanded === 'true',
+    controlIds: mergedIds,
+    inputValue: 'value' in el && typeof el.value === 'string' ? norm(el.value) : '',
+    text: norm(el.innerText || el.textContent || ''),
+    containerText,
+    ariaLabel: norm((el.getAttribute && el.getAttribute('aria-label')) || ''),
+    selectedOptions,
+    hiddenInputValues,
+    visibleOptionCount,
+    isEditableTrigger,
+    hasEditableInput,
+  };
+}`;
+
+const FIND_CUSTOM_OPTION = `function (wantedList, controlIds, opts) {
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const preferOptionsOnly = Boolean(options.preferOptionsOnly);
+  const PRIMARY_OPTION_SELECTOR = '[role="option"]';
+  const ALL_OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
   const norm = (value) => String(value ?? '').replace(/\\s+/g, ' ').trim();
   const getActiveElement = () => {
     let active = document.activeElement;
@@ -2696,18 +3032,18 @@ const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
     if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
     return true;
   };
-  const collectInRoot = (root, out, seenNodes, seenRoots) => {
+  const collectInRoot = (root, selector, out, seenNodes, seenRoots) => {
     if (!root || seenRoots.has(root)) return;
     seenRoots.add(root);
     try {
-      if (root.nodeType === 1 && root.matches && root.matches(OPTION_SELECTOR) && !seenNodes.has(root)) {
+      if (root.nodeType === 1 && root.matches && root.matches(selector) && !seenNodes.has(root)) {
         seenNodes.add(root);
         out.push(root);
       }
     } catch {}
     if (root.querySelectorAll) {
       try {
-        for (const match of root.querySelectorAll(OPTION_SELECTOR)) {
+        for (const match of root.querySelectorAll(selector)) {
           if (!seenNodes.has(match)) {
             seenNodes.add(match);
             out.push(match);
@@ -2718,7 +3054,7 @@ const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
         let cur = walker.nextNode();
         while (cur) {
-          if (cur.shadowRoot) collectInRoot(cur.shadowRoot, out, seenNodes, seenRoots);
+          if (cur.shadowRoot) collectInRoot(cur.shadowRoot, selector, out, seenNodes, seenRoots);
           cur = walker.nextNode();
         }
       } catch {}
@@ -2734,15 +3070,28 @@ const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
       const container = document.getElementById(id);
       if (container) {
         scopedContainers.push(container);
-        collectInRoot(container, rawOptions, seenNodes, seenRoots);
+        collectInRoot(container, ALL_OPTION_SELECTOR, rawOptions, seenNodes, seenRoots);
       }
     }
   }
   let candidates = rawOptions.filter(isVisible);
   if (candidates.length === 0) {
+    const docRoot = document.documentElement || document.body;
+    // For combobox/listbox triggers, search [role="option"] first so stray page
+    // navigation [role="menuitem"] elements are never mistakenly clicked.
     rawOptions = [];
-    collectInRoot(document.documentElement || document.body, rawOptions, new Set(), new Set());
+    collectInRoot(docRoot, preferOptionsOnly ? PRIMARY_OPTION_SELECTOR : ALL_OPTION_SELECTOR, rawOptions, new Set(), new Set());
     candidates = rawOptions.filter(isVisible);
+    if (candidates.length === 0 && preferOptionsOnly) {
+      const menus = document.querySelectorAll ? document.querySelectorAll('[role="listbox"], [role="menu"]') : [];
+      const seenNodes = new Set();
+      const seenRoots = new Set();
+      for (const m of menus) {
+        if (!isVisible(m)) continue;
+        collectInRoot(m, ALL_OPTION_SELECTOR, rawOptions, seenNodes, seenRoots);
+      }
+      candidates = rawOptions.filter(isVisible);
+    }
   }
 
   const entries = candidates.map((el) => {
@@ -2792,7 +3141,12 @@ const FIND_CUSTOM_OPTION = `function (wantedList, controlIds) {
     const cx = visRight - visLeft >= 1 ? (visLeft + visRight) / 2 : (rect.left + rect.right) / 2;
     const cy = visBottom - visTop >= 1 ? (visTop + visBottom) / 2 : (rect.top + rect.bottom) / 2;
     return {
-      matched: { x: Math.round(cx), y: Math.round(cy), label: hit.display },
+      matched: {
+        x: Math.round(cx),
+        y: Math.round(cy),
+        label: hit.display,
+        selected: hit.el.getAttribute('aria-selected') === 'true' || hit.el.getAttribute('aria-checked') === 'true',
+      },
       available,
       optionCount: entries.length,
       searchableInput: false,
@@ -2912,30 +3266,155 @@ const insertTextIntoFocused = async (tab, text, clearExisting = false) => {
   }
 };
 
+const normSelText = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+const customStateHasCompetingOption = (state, available, targets, { includeInputValue = true } = {}) => {
+  if (!state || !Array.isArray(available) || available.length === 0) return false;
+  const displayFields = [
+    ...(includeInputValue ? [state.inputValue] : []),
+    state.text,
+    state.containerText,
+  ]
+    .map(normSelText)
+    .filter(Boolean);
+  if (displayFields.length === 0) return false;
+  const competing = available
+    .map(normSelText)
+    .filter((opt) => opt && !targets.some((t) => opt === t || opt.includes(t) || t.includes(opt)));
+  return competing.some((opt) => displayFields.some((f) => f === opt || f.includes(opt)));
+};
+
+const customStateContainsTarget = (state, targets, { available = [] } = {}) => {
+  if (!state || targets.length === 0) return false;
+  const nonInputFields = [
+    state.text,
+    state.containerText,
+    state.ariaLabel,
+    ...(Array.isArray(state.selectedOptions) ? state.selectedOptions : []),
+    ...(Array.isArray(state.hiddenInputValues) ? state.hiddenInputValues : []),
+  ]
+    .map(normSelText)
+    .filter(Boolean);
+  if (nonInputFields.some((field) => targets.some((t) => field === t || field.includes(t)))) {
+    return true;
+  }
+  // An editable combobox's raw `inputValue` only confirms selection when the popup
+  // has closed and the surrounding control display does not still show a competing
+  // option (otherwise typed search filter text would look like a false positive).
+  const inp = normSelText(state.inputValue);
+  if (
+    inp &&
+    !state.expanded &&
+    (state.visibleOptionCount ?? 0) === 0 &&
+    !customStateHasCompetingOption(state, available, targets, { includeInputValue: false }) &&
+    targets.some((t) => inp === t || inp.includes(t))
+  ) {
+    return true;
+  }
+  return false;
+};
+
+const didCustomSelectionStick = (
+  beforeState,
+  afterState,
+  { wantedStr, matchedLabel, available = [], isMulti = false, isEditable = false, wasAlreadySelected = false, menuWasOpen = false }
+) => {
+  if (!afterState) return true;
+  const targets = [...new Set([normSelText(matchedLabel), normSelText(wantedStr)].filter(Boolean))];
+  if (targets.length === 0) return true;
+
+  const afterHasTarget = customStateContainsTarget(afterState, targets, { available });
+  const beforeHasTarget = customStateContainsTarget(beforeState, targets, { available });
+  if (afterHasTarget && (!beforeHasTarget || wasAlreadySelected)) {
+    return true;
+  }
+  if (afterHasTarget && beforeHasTarget && (!afterState.expanded || isMulti)) {
+    return true;
+  }
+
+  // Editable/searchable comboboxes (e.g. react-select, MUI Autocomplete) must reflect
+  // the chosen option in their value/display/selectedOptions; merely closing on blur is NOT success.
+  if (isEditable) {
+    return false;
+  }
+
+  // Non-editable trigger whose text clearly remains on a competing option from the menu.
+  if (customStateHasCompetingOption(afterState, available, targets)) {
+    return false;
+  }
+
+  // Non-editable trigger with a static prompt label (e.g. "Choose tier"): verify single-select closed.
+  if (!isMulti && menuWasOpen) {
+    return !afterState.expanded && (afterState.visibleOptionCount ?? 0) === 0;
+  }
+
+  if (beforeState) {
+    return (
+      afterState.text !== beforeState.text ||
+      afterState.containerText !== beforeState.containerText ||
+      afterState.inputValue !== beforeState.inputValue ||
+      JSON.stringify(afterState.selectedOptions || []) !== JSON.stringify(beforeState.selectedOptions || [])
+    );
+  }
+  return true;
+};
+
+const describeObservedDropdownValue = (state) => {
+  if (!state) return '';
+  const shown =
+    state.containerText ||
+    state.text ||
+    (Array.isArray(state.selectedOptions) && state.selectedOptions.length > 0
+      ? state.selectedOptions.join(', ')
+      : '') ||
+    state.inputValue;
+  return shown ? ` (still ${JSON.stringify(shown)})` : '';
+};
+
 const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized, result }) => {
   await tab.ensureAwake?.();
-  let controlIds = Array.isArray(result.controlIds) ? result.controlIds : [];
+  let controlIds = Array.isArray(result.controlIds) ? [...result.controlIds] : [];
+  const preferOptionsOnly = result.role === 'combobox' || result.role === 'listbox';
+
+  const readControlState = async () => {
+    try {
+      const state = await callOn(tab, objectId, READ_CUSTOM_DROPDOWN_STATE, [controlIds], sessionId, 1_500);
+      if (state && Array.isArray(state.controlIds) && state.controlIds.length > 0) {
+        controlIds = Array.from(new Set([...controlIds, ...state.controlIds]));
+      }
+      return state && typeof state === 'object' ? state : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const refreshControlIds = async () => {
+    const refreshed = await callOn(
+      tab,
+      objectId,
+      `function () {
+        const ids = ((this.getAttribute('aria-controls') || '') + ' ' + (this.getAttribute('aria-owns') || '')).trim();
+        return ids ? ids.split(/\\s+/).filter(Boolean) : [];
+      }`,
+      [],
+      sessionId,
+      1_000
+    ).catch(() => []);
+    if (Array.isArray(refreshed) && refreshed.length > 0) {
+      controlIds = Array.from(new Set([...controlIds, ...refreshed]));
+    }
+  };
+
+  const beforeState = await readControlState();
 
   const openTrigger = async () => {
     const point = await elementPointForRef(tab, ref, { checkOcclusion: true });
     await dispatchClick(tab, point);
-    if (controlIds.length === 0) {
-      const refreshed = await callOn(
-        tab,
-        objectId,
-        `function () {
-          const ids = ((this.getAttribute('aria-controls') || '') + ' ' + (this.getAttribute('aria-owns') || '')).trim();
-          return ids ? ids.split(/\\s+/).filter(Boolean) : [];
-        }`,
-        [],
-        sessionId,
-        1_000
-      ).catch(() => []);
-      if (Array.isArray(refreshed) && refreshed.length > 0) controlIds = refreshed;
-    }
+    await sleep(40);
+    await refreshControlIds();
   };
 
-  if (!result.expanded) {
+  if (!result.expanded && !beforeState?.expanded) {
     await openTrigger();
   }
 
@@ -2944,7 +3423,7 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
       tab,
       'Runtime.evaluate',
       {
-        expression: `(${FIND_CUSTOM_OPTION})(${JSON.stringify(wantedList)}, ${JSON.stringify(controlIds)})`,
+        expression: `(${FIND_CUSTOM_OPTION})(${JSON.stringify(wantedList)}, ${JSON.stringify(controlIds)}, ${JSON.stringify({ preferOptionsOnly })})`,
         returnByValue: true,
       },
       2_000,
@@ -2959,34 +3438,60 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
     while (!last.matched && last.optionCount === 0 && Date.now() - started < maxWaitMs) {
       if (tab.dialog) break;
       await sleep(50);
+      if (controlIds.length === 0) await refreshControlIds();
       last = await findOption(wantedList);
     }
     return last;
   };
 
-  const typeAndRefind = async (wantedStr) => {
+  const focusEditableCombobox = async () => {
     let prep = null;
-    try {
-      const { result: focusRes } = await sendCdp(
-        tab,
-        'Runtime.evaluate',
-        {
-          expression: `(${FOCUS_SEARCH_INPUT})(${JSON.stringify(controlIds)})`,
-          returnByValue: true,
-        },
-        2_000,
-        sessionId
-      );
-      prep = focusRes?.value ?? null;
-    } catch {}
-    if (!prep?.ok && result.isEditableTrigger) {
+    if (result.isEditableTrigger || beforeState?.isEditableTrigger) {
       const triggerCheck = await callOn(tab, objectId, EDITABLE_CHECK, [true], sessionId, 1_500).catch(() => null);
-      if (triggerCheck?.ok) prep = { ok: true, hadValue: true };
+      if (triggerCheck?.ok) {
+        const curState = await readControlState();
+        prep = { ok: true, hadValue: Boolean(curState?.inputValue) };
+      }
     }
+    if (!prep?.ok) {
+      try {
+        const { result: focusRes } = await sendCdp(
+          tab,
+          'Runtime.evaluate',
+          {
+            expression: `(${FOCUS_SEARCH_INPUT})(${JSON.stringify(controlIds)})`,
+            returnByValue: true,
+          },
+          2_000,
+          sessionId
+        );
+        prep = focusRes?.value ?? null;
+      } catch {}
+    }
+    return prep;
+  };
+
+  const typeAndRefind = async (wantedStr) => {
+    const prep = await focusEditableCombobox();
     if (!prep?.ok) return null;
     await insertTextIntoFocused(tab, wantedStr, Boolean(prep.hadValue));
     await sleep(150);
+    await refreshControlIds();
     return pollForOptions([wantedStr], 250);
+  };
+
+  const typeAndEnterFallback = async (targetLabel) => {
+    let prep = await focusEditableCombobox();
+    if (!prep?.ok) {
+      await openTrigger().catch(() => {});
+      prep = await focusEditableCombobox();
+    }
+    if (!prep?.ok) return false;
+    await insertTextIntoFocused(tab, targetLabel, Boolean(prep.hadValue));
+    await sleep(120);
+    await pressKey(tab, 'Enter');
+    await sleep(80);
+    return true;
   };
 
   const clickMatched = async (matched) => {
@@ -3000,30 +3505,125 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
     });
   };
 
+  const waitForSettledControlState = async (checkFn, maxWaitMs = 220) => {
+    await sleep(60);
+    let state = await readControlState();
+    const deadline = Date.now() + maxWaitMs;
+    while (state && !checkFn(state) && Date.now() < deadline && !tab.dialog) {
+      await sleep(40);
+      state = await readControlState();
+    }
+    return state;
+  };
+
+  const clickAndVerify = async ({ matched, wantedStr, available, isMulti, isEditable, prevState }) => {
+    const wasAlreadySelected = Boolean(matched.selected);
+    const menuWasOpen = true;
+    await clickMatched(matched);
+    if (tab.dialog) return matched.label;
+
+    const verifyOpts = {
+      wantedStr,
+      matchedLabel: matched.label,
+      available,
+      isMulti,
+      isEditable,
+      wasAlreadySelected,
+      menuWasOpen,
+    };
+    let afterState = await waitForSettledControlState((st) =>
+      didCustomSelectionStick(prevState, st, verifyOpts)
+    );
+    if (didCustomSelectionStick(prevState, afterState, verifyOpts)) {
+      return matched.label;
+    }
+
+    if (isEditable) {
+      const ranFallback = await typeAndEnterFallback(matched.label || wantedStr);
+      if (ranFallback && !tab.dialog) {
+        afterState = await waitForSettledControlState((st) =>
+          didCustomSelectionStick(prevState, st, verifyOpts)
+        );
+        if (didCustomSelectionStick(prevState, afterState, verifyOpts)) {
+          return matched.label;
+        }
+      }
+    }
+
+    throw new Error(
+      `Failed to select ${JSON.stringify(matched.label || wantedStr)} in ${ref}: the dropdown value did not change${describeObservedDropdownValue(afterState)}. Try clicking the dropdown and selecting the option directly.`
+    );
+  };
+
   const wantedStrings = normalized.map((value) => String(value).trim()).filter(Boolean);
   if (wantedStrings.length === 0) {
     throw new Error(`Field ${ref} needs non-empty \`values\` (option values or labels).`);
   }
 
   let probe = await pollForOptions(wantedStrings, 500);
+  if (!probe.matched && probe.optionCount === 0 && (result.isEditableTrigger || beforeState?.isEditableTrigger)) {
+    const prep = await focusEditableCombobox();
+    if (prep?.ok) {
+      await pressKey(tab, 'ArrowDown');
+      await sleep(80);
+      await refreshControlIds();
+      probe = await pollForOptions(wantedStrings, 350);
+    }
+  }
+
   const isMulti = Boolean(result.multiselectable || probe.multiselectable);
+  const isEditable = Boolean(
+    result.isEditableTrigger || probe.searchableInput || beforeState?.hasEditableInput
+  );
 
   if (wantedStrings.length === 1 || !isMulti) {
-    if (!probe.matched && (probe.searchableInput || result.isEditableTrigger)) {
+    if (!probe.matched && isEditable) {
       const searched = await typeAndRefind(wantedStrings[0]);
       if (searched) probe = searched;
     }
     if (!probe.matched) {
+      if (isEditable) {
+        const ranFallback = await typeAndEnterFallback(wantedStrings[0]);
+        if (ranFallback && !tab.dialog) {
+          const verifyOpts = {
+            wantedStr: wantedStrings[0],
+            matchedLabel: wantedStrings[0],
+            available: probe.available ?? [],
+            isMulti: false,
+            isEditable: true,
+            wasAlreadySelected: false,
+            menuWasOpen: false,
+          };
+          const afterState = await waitForSettledControlState((st) =>
+            didCustomSelectionStick(beforeState, st, verifyOpts)
+          );
+          if (didCustomSelectionStick(beforeState, afterState, verifyOpts)) {
+            tab.shadowDirty = true;
+            tab.shadowLastTree = null;
+            return [wantedStrings[0]];
+          }
+        }
+      }
       throw new Error(
         `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(probe.available ?? [])}.`
       );
     }
-    await clickMatched(probe.matched);
-    return [probe.matched.label];
+    const confirmedLabel = await clickAndVerify({
+      matched: probe.matched,
+      wantedStr: wantedStrings[0],
+      available: probe.available ?? [],
+      isMulti: false,
+      isEditable,
+      prevState: beforeState,
+    });
+    tab.shadowDirty = true;
+    tab.shadowLastTree = null;
+    return [confirmedLabel];
   }
 
   const selectedLabels = [];
   let lastAvailable = probe.available ?? [];
+  let stepBeforeState = beforeState;
   for (let index = 0; index < wantedStrings.length; index += 1) {
     if (tab.dialog) break;
     const item = wantedStrings[index];
@@ -3032,14 +3632,23 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
       await openTrigger();
       res = await pollForOptions([item], 500);
     }
-    if (!res.matched && (res.searchableInput || result.isEditableTrigger)) {
+    const itemEditable = Boolean(isEditable || res.searchableInput);
+    if (!res.matched && itemEditable) {
       const searched = await typeAndRefind(item);
       if (searched) res = searched;
     }
     if (res.available?.length) lastAvailable = res.available;
     if (res.matched) {
-      await clickMatched(res.matched);
-      selectedLabels.push(res.matched.label);
+      const confirmed = await clickAndVerify({
+        matched: res.matched,
+        wantedStr: item,
+        available: lastAvailable,
+        isMulti: true,
+        isEditable: itemEditable,
+        prevState: stepBeforeState,
+      });
+      selectedLabels.push(confirmed);
+      stepBeforeState = (await readControlState()) ?? stepBeforeState;
       if (index < wantedStrings.length - 1) await sleep(40);
     }
   }
@@ -3048,6 +3657,8 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
       `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(lastAvailable)}.`
     );
   }
+  tab.shadowDirty = true;
+  tab.shadowLastTree = null;
   return selectedLabels;
 };
 
@@ -3083,7 +3694,8 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
         if (shadowRes.isCustomDropdown) {
           const { objectId, release } = await resolveObjectForTarget(tab, target, ref);
           try {
-            return await selectCustomDropdown(tab, { ref, objectId, sessionId: null, normalized, result: shadowRes });
+            const labels = await selectCustomDropdown(tab, { ref, objectId, sessionId: null, normalized, result: shadowRes });
+            return { labels, values: [] };
           } finally {
             releaseRemoteObject(tab, objectId, release);
           }
@@ -3800,14 +4412,17 @@ const jpegDimensions = (buf) => {
   return null;
 };
 
-const clipFromViewport = (viewport, maxWidth = SCREENSHOT_MAX_WIDTH) => {
+export const computeShadowScreenshotClip = (viewport, maxWidth = SCREENSHOT_MAX_WIDTH) => {
   if (!viewport || !(maxWidth > 0)) return null;
   const vw = Number(viewport.width);
   const vh = Number(viewport.height);
   const rawDpr = Number(viewport.dpr);
   const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
   if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
-    const scale = Math.min(1, maxWidth / (vw * dpr));
+    // Cap target width at min(maxWidth, vw) so viewports <= SCREENSHOT_MAX_WIDTH
+    // render 1:1 with CSS viewport pixels (matching browser_click x/y coordinates).
+    const effectiveMaxWidth = Math.min(maxWidth, vw);
+    const scale = Math.min(1, effectiveMaxWidth / (vw * dpr));
     if (scale < 0.99) {
       const vx = Number.isFinite(viewport.scrollX) ? Math.max(0, viewport.scrollX) : 0;
       const vy = Number.isFinite(viewport.scrollY) ? Math.max(0, viewport.scrollY) : 0;
@@ -3817,11 +4432,83 @@ const clipFromViewport = (viewport, maxWidth = SCREENSHOT_MAX_WIDTH) => {
   return null;
 };
 
-// Computes a CDP Page.captureScreenshot `clip` that scales HiDPI / wide
-// viewports down to `maxWidth` CSS-scaled output pixels, or null when no
-// scaling is needed (or metrics are unavailable).
-export const computeCdpScreenshotClip = async (tab, maxWidth = SCREENSHOT_MAX_WIDTH) => {
-  if (!tab?.cdp?.send || !(maxWidth > 0)) return null;
+const clipFromViewport = computeShadowScreenshotClip;
+
+export const normalizeScreenshotRegion = (rawRegion, viewport = null) => {
+  if (rawRegion === undefined || rawRegion === null) return null;
+  if (typeof rawRegion !== 'object' || Array.isArray(rawRegion)) {
+    throw new Error('Screenshot `region` must be an object with numeric `x`, `y`, `width` (> 0), and `height` (> 0) in CSS viewport pixels.');
+  }
+  const rawX = Number(rawRegion.x);
+  const rawY = Number(rawRegion.y);
+  const rawW = Number(rawRegion.width);
+  const rawH = Number(rawRegion.height);
+  if (
+    !Number.isFinite(rawX) ||
+    !Number.isFinite(rawY) ||
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawH) ||
+    rawW <= 0 ||
+    rawH <= 0
+  ) {
+    throw new Error('Screenshot `region` needs finite numeric `x`, `y`, `width` (> 0), and `height` (> 0) in CSS viewport pixels.');
+  }
+  const rx = Math.round(rawX);
+  const ry = Math.round(rawY);
+  const rw = Math.round(rawW);
+  const rh = Math.round(rawH);
+  const vw = Number(viewport?.width);
+  const vh = Number(viewport?.height);
+  let x = rx;
+  let y = ry;
+  let right = rx + rw;
+  let bottom = ry + rh;
+  if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+    x = Math.max(0, Math.min(Math.round(vw), x));
+    y = Math.max(0, Math.min(Math.round(vh), y));
+    right = Math.max(0, Math.min(Math.round(vw), right));
+    bottom = Math.max(0, Math.min(Math.round(vh), bottom));
+  } else {
+    x = Math.max(0, x);
+    y = Math.max(0, y);
+    right = x + rw;
+    bottom = y + rh;
+  }
+  const width = Math.round(right - x);
+  const height = Math.round(bottom - y);
+  if (width < 1 || height < 1) {
+    const vpDesc =
+      Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0
+        ? ` (${Math.round(vw)}×${Math.round(vh)} CSS px)`
+        : '';
+    throw new Error(`Screenshot \`region\` (${rx}, ${ry}, ${rw}×${rh}) lies outside the current viewport${vpDesc}.`);
+  }
+  return { x, y, width, height };
+};
+
+export const computeRegionScreenshotClip = (region, viewport = null, maxWidth = SCREENSHOT_MAX_WIDTH) => {
+  const clamped = normalizeScreenshotRegion(region, viewport);
+  if (!clamped) return null;
+  const rawDpr = Number(viewport?.dpr);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
+  const scrollX = Number.isFinite(viewport?.scrollX) ? Math.max(0, viewport.scrollX) : 0;
+  const scrollY = Number.isFinite(viewport?.scrollY) ? Math.max(0, viewport.scrollY) : 0;
+  // Scale crisply up to SCREENSHOT_MAX_WIDTH or native DPR (capped at 2x on 1x displays)
+  // without upscaling small regions wildly.
+  const maxEffectiveScale = Math.max(dpr, 2);
+  const targetEffectiveScale = Math.min(maxEffectiveScale, maxWidth / clamped.width);
+  const scale = Math.max(0.1, targetEffectiveScale / dpr);
+  return {
+    x: scrollX + clamped.x,
+    y: scrollY + clamped.y,
+    width: clamped.width,
+    height: clamped.height,
+    scale,
+  };
+};
+
+const fetchCdpViewportMetrics = async (tab) => {
+  if (!tab?.cdp?.send) return null;
   const [metrics, dprRes] = await Promise.all([
     tab.cdp.send('Page.getLayoutMetrics', {}, 1_000).catch(() => null),
     tab.cdp
@@ -3835,18 +4522,32 @@ export const computeCdpScreenshotClip = async (tab, maxWidth = SCREENSHOT_MAX_WI
     typeof dprRes?.result?.value === 'number' ? dprRes.result.value : Number(dprRes?.result?.value);
   const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(4, Math.max(1, rawDpr)) : 1;
   if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
-    const scale = Math.min(1, maxWidth / (vw * dpr));
-    if (scale < 0.99) {
-      const vx = Number.isFinite(vp?.pageX) ? Math.max(0, vp.pageX) : 0;
-      const vy = Number.isFinite(vp?.pageY) ? Math.max(0, vp.pageY) : 0;
-      return { x: vx, y: vy, width: vw, height: vh, scale };
-    }
+    return {
+      width: vw,
+      height: vh,
+      dpr,
+      scrollX: Number.isFinite(vp?.pageX) ? Math.max(0, vp.pageX) : 0,
+      scrollY: Number.isFinite(vp?.pageY) ? Math.max(0, vp.pageY) : 0,
+    };
   }
   return null;
 };
 
-export const captureScreenshot = async (tab, { directory, annotate = false } = {}) => {
+// Computes a CDP Page.captureScreenshot `clip` that scales HiDPI / wide
+// viewports down to min(maxWidth, vw) CSS-scaled output pixels, or null when no
+// scaling is needed (or metrics are unavailable).
+export const computeCdpScreenshotClip = async (tab, maxWidth = SCREENSHOT_MAX_WIDTH) => {
+  if (!tab?.cdp?.send || !(maxWidth > 0)) return null;
+  const vp = await fetchCdpViewportMetrics(tab);
+  return vp ? computeShadowScreenshotClip(vp, maxWidth) : null;
+};
+
+export const captureScreenshot = async (tab, { directory, annotate = false, region = null } = {}) => {
   await tab.ensureAwake?.();
+  if (region !== null && region !== undefined) {
+    // Validate region shape upfront before mutating DOM with overlays.
+    normalizeScreenshotRegion(region, null);
+  }
   if (tab.secretTaintedByEval) {
     throw new Error(
       'Screenshot refused: a secret (dsr_…) was passed to browser_evaluate on this page and cannot be safely masked before persisting screenshot pixels. Navigate to another page first.'
@@ -3937,6 +4638,32 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       }
     }
 
+    let viewportMetrics =
+      shadowViewport && shadowViewport.width > 0 && shadowViewport.height > 0 ? shadowViewport : null;
+    const ensureViewportMetrics = async () => {
+      if (viewportMetrics) return viewportMetrics;
+      const fromCdp = await fetchCdpViewportMetrics(tab);
+      if (fromCdp) {
+        viewportMetrics = fromCdp;
+        return viewportMetrics;
+      }
+      if (tab.viewport?.width > 0 && tab.viewport?.height > 0) {
+        viewportMetrics = { width: tab.viewport.width, height: tab.viewport.height, dpr: 1, scrollX: 0, scrollY: 0 };
+        return viewportMetrics;
+      }
+      if (tab.bounds?.width > 0 && tab.bounds?.height > 0) {
+        viewportMetrics = { width: tab.bounds.width, height: tab.bounds.height, dpr: 1, scrollX: 0, scrollY: 0 };
+        return viewportMetrics;
+      }
+      return null;
+    };
+
+    const wantsRegion = region !== null && region !== undefined;
+    if (wantsRegion) {
+      await ensureViewportMetrics();
+    }
+    const clampedRegion = wantsRegion ? normalizeScreenshotRegion(region, viewportMetrics) : null;
+
     if (hasWebContents(tab)) {
       const wc = tab.view.webContents;
       // stayHidden: a tab that is not on screen still paints for the capture.
@@ -3957,34 +4684,77 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
         clearTimeout(captureTimer);
       }
       if (image && !image.isEmpty()) {
-        const { width } = image.getSize();
-        if (width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' });
-        const jpeg = image.toJPEG(70);
+        const vpForCapture =
+          viewportMetrics ||
+          (tab.viewport?.width > 0 && tab.viewport?.height > 0
+            ? { width: tab.viewport.width, height: tab.viewport.height }
+            : tab.bounds?.width > 0 && tab.bounds?.height > 0
+              ? { width: tab.bounds.width, height: tab.bounds.height }
+              : await ensureViewportMetrics());
+        const vw = vpForCapture?.width > 0 ? Math.round(vpForCapture.width) : null;
+        const vh = vpForCapture?.height > 0 ? Math.round(vpForCapture.height) : null;
+
+        if (clampedRegion && typeof image.crop === 'function') {
+          const imgSize = image.getSize();
+          const scaleX = vw && imgSize.width > 0 ? imgSize.width / vw : 1;
+          const scaleY = vh && imgSize.height > 0 ? imgSize.height / vh : 1;
+          const cropX = Math.max(0, Math.min(Math.max(0, imgSize.width - 1), Math.round(clampedRegion.x * scaleX)));
+          const cropY = Math.max(0, Math.min(Math.max(0, imgSize.height - 1), Math.round(clampedRegion.y * scaleY)));
+          const cropW = Math.max(1, Math.min(imgSize.width - cropX, Math.round(clampedRegion.width * scaleX)));
+          const cropH = Math.max(1, Math.min(imgSize.height - cropY, Math.round(clampedRegion.height * scaleY)));
+          image = image.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
+          if (image.getSize().width > SCREENSHOT_MAX_WIDTH) {
+            image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' });
+          }
+        } else {
+          const targetWidth = vw ? Math.min(SCREENSHOT_MAX_WIDTH, vw) : SCREENSHOT_MAX_WIDTH;
+          if (image.getSize().width > targetWidth) {
+            image = image.resize({ width: targetWidth, quality: 'good' });
+          }
+        }
+
+        let jpeg = image.toJPEG(70);
+        let dims = jpegDimensions(jpeg);
+        if (!clampedRegion) {
+          const targetWidth = vw ? Math.min(SCREENSHOT_MAX_WIDTH, vw) : SCREENSHOT_MAX_WIDTH;
+          if (dims && dims.width > targetWidth && typeof image.resize === 'function') {
+            image = image.resize({ width: targetWidth, quality: 'good' });
+            jpeg = image.toJPEG(70);
+            dims = jpegDimensions(jpeg);
+          }
+        }
         let filePath = '';
         if (directory) {
           await fs.mkdir(directory, { recursive: true });
           filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
           await fs.writeFile(filePath, jpeg);
         }
-        const size = image.getSize();
+        const size = dims || image.getSize();
         return {
           filePath,
           data: jpeg.toString('base64'),
           mimeType: 'image/jpeg',
           width: size.width,
           height: size.height,
+          ...(vw && vh ? { viewportWidth: vw, viewportHeight: vh } : {}),
+          ...(clampedRegion ? { region: clampedRegion } : {}),
           maskedSecret: maskedCount > 0,
         };
       }
     }
 
-    // Compute HiDPI clip once: 0 CDP calls when Shadow Engine returned viewport metrics.
-    const clip = shadowViewport
-      ? clipFromViewport(shadowViewport, SCREENSHOT_MAX_WIDTH)
-      : await computeCdpScreenshotClip(tab, SCREENSHOT_MAX_WIDTH);
+    // Compute HiDPI / region clip once: 0 CDP calls when Shadow Engine returned viewport metrics.
+    const vpMetrics = viewportMetrics || (await ensureViewportMetrics());
+    const vw = vpMetrics?.width > 0 ? Math.round(vpMetrics.width) : null;
+    const vh = vpMetrics?.height > 0 ? Math.round(vpMetrics.height) : null;
+    const clip = clampedRegion
+      ? computeRegionScreenshotClip(clampedRegion, vpMetrics, SCREENSHOT_MAX_WIDTH)
+      : vpMetrics
+        ? clipFromViewport(vpMetrics, SCREENSHOT_MAX_WIDTH)
+        : null;
 
     // Fast Chrome compositor path (`capture_tab` RPC via Chrome extension) when available.
-    // Disable `preferVisibleTab` whenever any overlay or secret mask is active so
+    // Disable `preferVisibleTab` whenever any overlay, secret mask, or region crop is active so
     // `Page.captureScreenshot` triggers BeginMainFrame paint/commit before capturing pixels.
     if (!hasWebContents(tab) && typeof tab.captureFast === 'function') {
       const hasOverlay = Boolean(shadowOverlayId || secretMaskOverlayId || annotateOverlayId || maskedCount > 0);
@@ -3993,7 +4763,7 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
           format: 'jpeg',
           quality: 70,
           clip,
-          preferVisibleTab: Boolean(tab.active) && !hasOverlay,
+          preferVisibleTab: Boolean(tab.active) && !hasOverlay && !clampedRegion,
         })
         .catch(() => null);
       const rawFast = typeof fast === 'string' ? fast : typeof fast?.data === 'string' ? fast.data : '';
@@ -4007,8 +4777,8 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
           await fs.writeFile(filePath, jpeg);
         }
         const dims = jpegDimensions(jpeg) || {
-          width: shadowViewport?.width ?? tab.viewport?.width ?? 1280,
-          height: shadowViewport?.height ?? tab.viewport?.height ?? 800,
+          width: clampedRegion?.width ?? vw ?? tab.viewport?.width ?? 1280,
+          height: clampedRegion?.height ?? vh ?? tab.viewport?.height ?? 800,
         };
         return {
           filePath,
@@ -4016,6 +4786,8 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
           mimeType: 'image/jpeg',
           width: dims.width,
           height: dims.height,
+          ...(vw && vh ? { viewportWidth: vw, viewportHeight: vh } : {}),
+          ...(clampedRegion ? { region: clampedRegion } : {}),
           maskedSecret: maskedCount > 0,
         };
       }
@@ -4030,7 +4802,7 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
         .send('Page.captureScreenshot', { ...baseShotParams, clip }, cdpTimeout)
         .catch(() => null);
     }
-    if (!shot?.data) {
+    if (!shot?.data && !clampedRegion) {
       shot = await tab.cdp.send('Page.captureScreenshot', baseShotParams, cdpTimeout);
     }
     const data = String(shot?.data ?? '');
@@ -4043,8 +4815,8 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       await fs.writeFile(filePath, jpeg);
     }
     const dims = jpegDimensions(jpeg) || {
-      width: shadowViewport?.width ?? tab.viewport?.width ?? 1280,
-      height: shadowViewport?.height ?? tab.viewport?.height ?? 800,
+      width: clampedRegion?.width ?? vw ?? tab.viewport?.width ?? 1280,
+      height: clampedRegion?.height ?? vh ?? tab.viewport?.height ?? 800,
     };
     return {
       filePath,
@@ -4052,6 +4824,8 @@ export const captureScreenshot = async (tab, { directory, annotate = false } = {
       mimeType: 'image/jpeg',
       width: dims.width,
       height: dims.height,
+      ...(vw && vh ? { viewportWidth: vw, viewportHeight: vh } : {}),
+      ...(clampedRegion ? { region: clampedRegion } : {}),
       maskedSecret: maskedCount > 0,
     };
   } finally {
