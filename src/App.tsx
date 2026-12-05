@@ -38,6 +38,7 @@ import {
   Menu,
   SlidersHorizontal,
   Plug,
+  AtSign,
   Copy,
   Download,
   PanelLeft,
@@ -179,6 +180,7 @@ import {
   sidebarV2ThreadLists,
   subagentQuestionSources,
   subagentReportText,
+  surfaceThreadInSidebarPatch,
   turnReportsToAgent,
   threadsAwaitingUserAction,
   useStableIdList,
@@ -269,6 +271,7 @@ import {
   parseThreadMentions,
   resolveScopedInstructions,
   retargetThreadMention,
+  threadMentionToken,
 } from './app/promptContext';
 import {
   detachThreadDurangoWorkspace,
@@ -2384,6 +2387,7 @@ const App: React.FC = () => {
             !!thread.pinnedAt ||
             !!thread.snoozedAt ||
             !!thread.settledAt ||
+            !!thread.surfacedAt ||
             typedDraftThreadIds.has(thread.id)
         ),
         (thread) => childThreadIds.has(thread.id),
@@ -2426,6 +2430,7 @@ const App: React.FC = () => {
         wokeAt: undefined,
         wokeReason: undefined,
         finishedUnseenAt: undefined,
+        surfacedAt: undefined,
       });
       sendSidebarStateToHost(threadId, ['settledAt', 'snoozedAt']);
     },
@@ -2435,6 +2440,21 @@ const App: React.FC = () => {
     (threadId: string) => {
       updateThread(threadId, { settledAt: undefined });
       sendSidebarStateToHost(threadId, ['settledAt']);
+    },
+    [sendSidebarStateToHost, updateThread]
+  );
+  // Picking a thread from sidebar search brings it to the top of Recent (and
+  // restores it if settled or snoozed) so it's visible and selected right away.
+  const surfaceThreadInSidebar = useCallback(
+    (threadId: string): Thread | null => {
+      const state = useOrionStore.getState();
+      const picked = state.threads.find((candidate) => candidate.id === threadId);
+      if (!picked) return null;
+      const target = sidebarRootThread(state.threads, picked);
+      const { patch, hostKeys } = surfaceThreadInSidebarPatch(target, new Date().toISOString());
+      updateThread(target.id, patch);
+      if (hostKeys.length > 0) sendSidebarStateToHost(target.id, hostKeys);
+      return target;
     },
     [sendSidebarStateToHost, updateThread]
   );
@@ -4819,6 +4839,17 @@ const App: React.FC = () => {
     },
     [activeWorkingDir, activeWorkspaceUnavailable, closeAllFiles, guardCodeWorkspaceSwitch, setActiveTab, setSettingsOpen, setWorkspacePath, workspacePath]
   );
+
+  const handleCopyThreadReference = useCallback(async (threadId: string) => {
+    const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+    if (!thread) return;
+    try {
+      await navigator.clipboard.writeText(`@${threadMentionToken(thread)}`);
+      toast.success('Copied thread ID');
+    } catch {
+      toast.error('Could not copy to clipboard');
+    }
+  }, []);
 
   const handleCopyThreadMarkdown = useCallback(async (thread: Thread) => {
     const transcript = await ensureThreadTranscript(thread.id);
@@ -9453,6 +9484,7 @@ const App: React.FC = () => {
               wokeAt: undefined,
               wokeReason: undefined,
               finishedUnseenAt: undefined,
+              surfacedAt: undefined,
             });
             changedKeys.push('settledAt', 'snoozedAt');
           }
@@ -10174,9 +10206,11 @@ const App: React.FC = () => {
     () => ({
       selectThread,
       openThreadInSplit,
+      surfaceThreadInSidebar,
       setActiveTab,
       updateThread,
       branchThread: branchThreadWithFeedback,
+      copyThreadReference: handleCopyThreadReference,
       pinThread,
       unpinThread,
       snoozeThread: snoozeThreadFromSidebar,
@@ -10191,6 +10225,7 @@ const App: React.FC = () => {
     [
       branchThreadWithFeedback,
       deleteThreadWithRuntime,
+      handleCopyThreadReference,
       openThreadInSplit,
       pinThread,
       readAheadRemoteThread,
@@ -10199,6 +10234,7 @@ const App: React.FC = () => {
       settleThreadFromSidebar,
       sidebarV2ModelLabel,
       snoozeThreadFromSidebar,
+      surfaceThreadInSidebar,
       unpinThread,
       unsettleThread,
       unsnoozeThread,
@@ -12177,6 +12213,17 @@ const App: React.FC = () => {
                       }}
                     >
                       <GitBranch size={13} /> Branch
+                    </button>
+                    <button
+                      type="button"
+                      className="project-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setThreadMenuOpen(false);
+                        if (selectedThread) void handleCopyThreadReference(selectedThread.id);
+                      }}
+                    >
+                      <AtSign size={13} /> Copy thread ID
                     </button>
                     <button
                       type="button"

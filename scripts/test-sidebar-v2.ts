@@ -25,11 +25,14 @@ const {
   sidebarThreadDateGroup,
   sidebarV2ThreadLists,
   subagentQuestionSources,
+  surfaceThreadInSidebarPatch,
   threadSidebarTone,
   threadWorkedMs,
   threadsAwaitingUserAction,
   workStartedAt,
 } = await import('../src/app/threadLists');
+const { threadShellSignature } = await import('../src/app/threadHelpers');
+const { parseThreadMentions, threadMentionToken } = await import('../src/app/promptContext');
 const { adjustSplitRatios } = await import('../src/app/ThreadPane');
 const { projectMonogram } = await import('../src/app/ProjectBadge');
 const {
@@ -478,6 +481,56 @@ assert.equal(
   assert.equal(sidebarThreadDateGroup('pinned', todayThread, undefined, refNow), null);
   assert.equal(sidebarThreadDateGroup('working', todayThread, undefined, refNow), null);
   assert.equal(sidebarThreadDateGroup('snoozed', todayThread, undefined, refNow), null);
+
+  // Surfacing an older thread (e.g. from sidebar search) moves it to the top of Recent and into Today.
+  const surfacedLatest = make('dg-surfaced-top', {
+    createdAt: localIso(10, 10),
+    surfacedAt: localIso(30, 9),
+    messages: [],
+  });
+  assert.equal(sidebarThreadDateGroup('recent', surfacedLatest, undefined, refNow), 'Today');
+  assert.deepEqual(
+    order([todayThread, yesterdayThread, earlierThread, surfacedLatest]),
+    ['dg-surfaced-top', 'dg-today', 'dg-yesterday', 'dg-earlier'],
+    'surfacedAt brings an older thread to the top of Recent'
+  );
+  assert.notEqual(
+    threadShellSignature(earlierThread),
+    threadShellSignature({ ...earlierThread, surfacedAt: localIso(30, 9) }),
+    'threadShellSignature notices surfacedAt so App re-sorts the sidebar'
+  );
+}
+
+// Surfacing a settled or snoozed thread from search restores it into Recent and reports host sync keys.
+{
+  const surfacedNow = '2026-10-30T10:00:00.000Z';
+  const settledRes = surfaceThreadInSidebarPatch({ settledAt: '2026-10-01T00:00:00.000Z' }, surfacedNow);
+  assert.deepEqual(settledRes.hostKeys, ['settledAt']);
+  assert.equal(settledRes.patch.settledAt, undefined);
+  assert.equal(settledRes.patch.surfacedAt, surfacedNow);
+  assert.equal(settledRes.patch.hiddenFromRecent, false);
+
+  const snoozedRes = surfaceThreadInSidebarPatch({ snoozedAt: '2026-10-29T00:00:00.000Z' }, surfacedNow);
+  assert.deepEqual(snoozedRes.hostKeys, ['snoozedAt']);
+  assert.equal(snoozedRes.patch.snoozedAt, undefined);
+  assert.equal(snoozedRes.patch.wokeAt, undefined);
+  assert.equal(snoozedRes.patch.wokeReason, undefined);
+  assert.equal(snoozedRes.patch.surfacedAt, surfacedNow);
+
+  const plainRes = surfaceThreadInSidebarPatch({}, surfacedNow);
+  assert.deepEqual(plainRes.hostKeys, []);
+  assert.equal(plainRes.patch.surfacedAt, surfacedNow);
+}
+
+// Copied thread reference matches the @thread mention token inserted by dragging into the prompt box.
+{
+  const source = make('12345678-aaaa-bbbb-cccc-1234567890ab', { title: 'Sidebar Search Polish' });
+  const other = make('87654321-aaaa-bbbb-cccc-1234567890ab', { title: 'Other Thread' });
+  const copied = `@${threadMentionToken(source)}`;
+  assert.equal(copied, '@thread:sidebar-search-polish-12345678');
+  const parsed = parseThreadMentions(`Check ${copied} for context`, [source, other], other.id);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].thread.id, source.id);
 }
 
 console.log('sidebar v2 tests passed');

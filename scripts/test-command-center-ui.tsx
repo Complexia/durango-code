@@ -32,9 +32,12 @@ import type { SidebarV2Actions } from '../src/app/SidebarV2';
 const noop = () => {};
 const fakeActions: SidebarV2Actions = {
   selectThread: noop,
+  openThreadInSplit: noop,
+  surfaceThreadInSidebar: () => null,
   setActiveTab: noop,
   updateThread: noop,
   branchThread: async () => null,
+  copyThreadReference: noop,
   pinThread: noop,
   unpinThread: noop,
   snoozeThread: noop,

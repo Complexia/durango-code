@@ -146,7 +146,8 @@ const entryFor = ({ shell, summary, shellHash, transcriptHash, shellBytes, trans
     summary.lastMessage?.ts,
     summary.lastMessage?.completedAt,
     shell.wokeAt,
-    shell.unpinnedAt
+    shell.unpinnedAt,
+    shell.surfacedAt
   ),
   pinnedAt: typeof shell.pinnedAt === 'string' ? shell.pinnedAt : null,
   // What the renderer hydrates every thread from (thread-shell.js).

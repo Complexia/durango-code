@@ -96,9 +96,10 @@ export const sidebarV2ThreadLists = (
 /**
  * Where a thread sits in sidebar v2's Recent list: newest event first. A
  * thread moves up when it is created or sent a message, when its run ends,
- * and when it starts needing the user (`attentionSince`); streaming output
- * doesn't move it. So the thread you just started stays on top, and another
- * one only passes it by finishing or asking for you.
+ * when it starts needing the user (`attentionSince`), or when it is explicitly
+ * surfaced (unpinned or picked from sidebar search); streaming output doesn't
+ * move it. So the thread you just started stays on top, and another one only
+ * passes it by finishing or asking for you.
  */
 export const sidebarV2RecentRank = (thread: Thread, attentionSince?: number) => {
   const time = (value?: string) => {
@@ -111,8 +112,31 @@ export const sidebarV2RecentRank = (thread: Thread, attentionSince?: number) => 
     thread.status === 'running' ? Number.NEGATIVE_INFINITY : time(last?.completedAt),
     time(thread.wokeAt),
     time(thread.unpinnedAt),
+    time(thread.surfacedAt),
     attentionSince ?? Number.NEGATIVE_INFINITY
   );
+};
+
+/**
+ * Patch that surfaces a thread at the top of Recent (e.g. when picked from
+ * sidebar search), restoring it if it was settled or snoozed.
+ */
+export const surfaceThreadInSidebarPatch = (
+  thread: Pick<Thread, 'settledAt' | 'snoozedAt'>,
+  now: string
+): { patch: Partial<Thread>; hostKeys: Array<'settledAt' | 'snoozedAt'> } => {
+  const hostKeys: Array<'settledAt' | 'snoozedAt'> = [];
+  if (thread.settledAt) hostKeys.push('settledAt');
+  if (thread.snoozedAt) hostKeys.push('snoozedAt');
+  return {
+    patch: {
+      surfacedAt: now,
+      hiddenFromRecent: false,
+      ...(thread.settledAt ? { settledAt: undefined } : {}),
+      ...(thread.snoozedAt ? { snoozedAt: undefined, wokeAt: undefined, wokeReason: undefined } : {}),
+    },
+    hostKeys,
+  };
 };
 
 export const compareSidebarV2Recent =

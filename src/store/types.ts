@@ -741,6 +741,8 @@ export type Thread = {
   pinnedAt?: string;
   /** Set on unpin so the thread surfaces at the top of Recent agents. */
   unpinnedAt?: string;
+  /** Set when explicitly surfaced to the top of Recent (e.g. selected from sidebar search). */
+  surfacedAt?: string;
   /**
    * Set when a run finished while the user was looking at something else, and
    * cleared once the thread is opened. Drives the green sidebar dot.

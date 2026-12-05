@@ -141,7 +141,7 @@ export const defaultSidebarV2Settings: SidebarV2Settings = {
  */
 export const settleThreadsForSidebarV2 = (threads: Thread[], at: string): Thread[] =>
   threads.map((thread) =>
-    thread.pinnedAt || thread.snoozedAt || thread.settledAt || thread.status === 'running'
+    thread.pinnedAt || thread.snoozedAt || thread.settledAt || thread.surfacedAt || thread.status === 'running'
       ? thread
       : { ...thread, settledAt: at, wokeAt: undefined, wokeReason: undefined, finishedUnseenAt: undefined }
   );
@@ -323,7 +323,13 @@ export const remoteSidebarStatePatch = (
   }
   // The same side effects as doing it here (App's settle, snooze, unpin).
   if (patch.settledAt) {
-    Object.assign(patch, { snoozedAt: undefined, wokeAt: undefined, wokeReason: undefined, finishedUnseenAt: undefined });
+    Object.assign(patch, {
+      snoozedAt: undefined,
+      wokeAt: undefined,
+      wokeReason: undefined,
+      finishedUnseenAt: undefined,
+      surfacedAt: undefined,
+    });
   } else if (patch.snoozedAt) {
     Object.assign(patch, { wokeAt: undefined, wokeReason: undefined });
   }

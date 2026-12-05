@@ -4,6 +4,7 @@ import {
   AlarmClock,
   Archive,
   ArchiveRestore,
+  AtSign,
   Check,
   CircleAlert,
   CircleCheck,
@@ -85,9 +86,11 @@ const VIEW_MENU_HINTS: Partial<Record<SidebarV2View, string>> = {
 export type SidebarV2Actions = {
   selectThread: (id: string | null) => void;
   openThreadInSplit: (id: string) => void;
+  surfaceThreadInSidebar: (threadId: string) => Thread | null;
   setActiveTab: (tab: 'agents' | 'code') => void;
   updateThread: (id: string, updates: Partial<Thread>) => void;
   branchThread: (sourceThreadId: string) => Promise<string | null>;
+  copyThreadReference: (threadId: string) => Promise<void> | void;
   pinThread: (threadId: string) => void;
   unpinThread: (threadId: string) => void;
   snoozeThread: (threadId: string) => void;
@@ -635,6 +638,14 @@ export const ThreadRow = React.memo(function ThreadRow({
         : null,
       { key: 'rename', label: 'Rename', icon: <SquarePen size={13} />, run: () => onStartRename(thread.id) },
       { key: 'branch', label: 'Branch', icon: <GitBranch size={13} />, run: () => model.branchThread(thread.id) },
+      {
+        key: 'copy-thread-id',
+        label: 'Copy thread ID',
+        icon: <AtSign size={13} />,
+        run: () => {
+          void model.copyThreadReference(thread.id);
+        },
+      },
       thread.pinnedAt
         ? { key: 'unpin', label: 'Unpin', icon: <PinOff size={13} />, run: () => model.unpinThread(thread.id) }
         : { key: 'pin', label: 'Pin', icon: <Pin size={13} />, run: () => model.pinThread(thread.id) },
@@ -721,6 +732,7 @@ export const ThreadRow = React.memo(function ThreadRow({
   return (
     <div
       ref={rowRef}
+      data-thread-id={thread.id}
       className={`group relative mx-1.5 cursor-pointer rounded-lg px-2.5 py-[7px] transition-colors duration-100 ${toneClass} ${selectedRing} ${
         menuOpen ? 'bg-white/[0.06]' : ''
       }`}
@@ -1074,7 +1086,7 @@ const useLocalDayNow = () => {
 };
 
 export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
-  const { selectThread, openThreadInSplit, setActiveTab } = model.actions;
+  const { selectThread, openThreadInSplit, surfaceThreadInSidebar, setActiveTab } = model.actions;
   const {
     actions,
     projects,
@@ -1099,6 +1111,9 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     storageKey: AGENTS_SIDEBAR_STORAGE_KEY,
     label: 'Agents sidebar',
   });
+  const sidebarContentRef = useRef<HTMLDivElement>(null);
+  const pendingScrollThreadIdRef = useRef<string | null>(null);
+  const [scrollTick, setScrollTick] = useState(0);
   const dayNow = useLocalDayNow();
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [attentionOnly, setAttentionOnly] = useState(false);
@@ -1171,21 +1186,54 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
     return map;
   }, [noProject, projects]);
 
+  const revealSearchedThread = useCallback(
+    (threadId: string) => {
+      const target = surfaceThreadInSidebar(threadId);
+      const targetId = target?.id ?? threadId;
+      if (attentionOnly && !attentionThreadIds.has(targetId)) {
+        setAttentionOnly(false);
+      }
+      if (effectiveProjectFilterId && target && target.projectId !== effectiveProjectFilterId) {
+        setProjectFilterId(null);
+      }
+      pendingScrollThreadIdRef.current = targetId;
+      setScrollTick((tick) => tick + 1);
+    },
+    [attentionOnly, attentionThreadIds, effectiveProjectFilterId, surfaceThreadInSidebar]
+  );
+
+  useEffect(() => {
+    const targetId = pendingScrollThreadIdRef.current;
+    if (!targetId) return;
+    const container = sidebarContentRef.current;
+    if (!container) return;
+    const rows = container.querySelectorAll<HTMLElement>('[data-thread-id]');
+    for (const row of rows) {
+      if (row.dataset.threadId === targetId) {
+        pendingScrollThreadIdRef.current = null;
+        row.scrollIntoView({ block: 'center' });
+        break;
+      }
+    }
+  }, [filteredThreadsByView, scrollTick]);
+
   const handleSearchSelectThread = useCallback(
     (threadId: string) => {
+      revealSearchedThread(threadId);
       selectThread(threadId);
       setActiveTab('agents');
       setThreadSearchOpen(false);
     },
-    [selectThread, setActiveTab, setThreadSearchOpen]
+    [revealSearchedThread, selectThread, setActiveTab, setThreadSearchOpen]
   );
   const handleSearchOpenThreadInSplit = useCallback(
     (threadId: string) => {
+      revealSearchedThread(threadId);
       openThreadInSplit(threadId);
       setActiveTab('agents');
       setThreadSearchOpen(false);
     },
-    [openThreadInSplit, setActiveTab, setThreadSearchOpen]
+    [openThreadInSplit, revealSearchedThread, setActiveTab, setThreadSearchOpen]
   );
   const handleSearchSelectProject = useCallback(
     (projectId: string) => {
@@ -1290,7 +1338,7 @@ export const SidebarV2 = React.memo(function SidebarV2(model: SidebarV2Model) {
         </div>
       )}
 
-      <div className="sidebar-content agents-sidebar-content !pt-0">
+      <div className="sidebar-content agents-sidebar-content !pt-0" ref={sidebarContentRef}>
         {extraSections}
         {shownViews.map((view) => {
           const threads = filteredThreadsByView[view];

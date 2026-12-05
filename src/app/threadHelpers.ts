@@ -380,6 +380,7 @@ export const threadShellSignature = (thread: Thread): string => {
     thread.hiddenFromRecent ? '1' : '0',
     thread.pinnedAt,
     thread.unpinnedAt,
+    thread.surfacedAt,
     // Drives the sidebar's finished-but-unopened dot, and clearing it on open
     // changes nothing else — so the shell has to wake for it.
     thread.finishedUnseenAt,
