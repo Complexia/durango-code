@@ -89,8 +89,11 @@ export const isTabLoading = (tab) => {
   }
 };
 
-export const pageLine = (tab) =>
-  `${getTabUrl(tab) || 'about:blank'} · ${JSON.stringify(getTabTitle(tab) || '')}`;
+export const pageLine = (tab) => {
+  const url = getTabUrl(tab) || 'about:blank';
+  const title = getTabTitle(tab);
+  return title ? `${url} · ${JSON.stringify(title)}` : url;
+};
 
 const sendCdp = (tab, method, params = {}, timeoutMs, sessionId = null) => {
   if (sessionId && typeof tab.cdp?.sendToSession === 'function') {
@@ -896,10 +899,14 @@ const describeSemanticTarget = (spec) => {
   return parts.join(' ') || 'target';
 };
 
-const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => {
+const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind, preferValues = [] }) => {
   const candRole = String(meta?.role || '').trim().toLowerCase();
   const candName = normalizeMatchName(meta?.name);
   const candPh = normalizeMatchName(meta?.placeholder);
+  const candVal = normalizeMatchName(meta?.value);
+  const candOptions = Array.isArray(meta?.options)
+    ? meta.options.map((opt) => normalizeMatchName(opt)).filter(Boolean)
+    : [];
   let score = 0;
 
   if (wantRole) {
@@ -918,6 +925,8 @@ const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => 
   else if (prefs.discouraged.has(candRole)) score -= prefs.discouragedPenalty;
 
   const combinedNamePh = `${candName} ${candPh}`.trim();
+  const combinedOptionsText = candOptions.join(' ');
+  const combinedAll = `${combinedNamePh} ${candVal} ${combinedOptionsText}`.trim();
 
   if (wantName) {
     let nameScore = 0;
@@ -925,12 +934,17 @@ const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => 
     else if (candPh && candPh === wantName) nameScore = 85;
     else if (candName && candName.startsWith(wantName)) nameScore = 65;
     else if (candPh && candPh.startsWith(wantName)) nameScore = 55;
+    else if (candOptions.some((o) => o === wantName)) nameScore = 52;
     else if (candName && candName.includes(wantName)) nameScore = 45;
+    else if (candVal && candVal === wantName) nameScore = 42;
     else if (candPh && candPh.includes(wantName)) nameScore = 35;
+    else if (candOptions.some((o) => o.includes(wantName))) nameScore = 32;
     else {
       const nameTokens = wantName.split(/\s+/).filter(Boolean);
       if (nameTokens.length > 0 && nameTokens.every((t) => combinedNamePh.includes(t))) {
         nameScore = 30;
+      } else if (nameTokens.length > 0 && nameTokens.every((t) => combinedAll.includes(t))) {
+        nameScore = 24;
       }
     }
     if (nameScore === 0) return null;
@@ -938,7 +952,7 @@ const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => 
   }
 
   if (clauses.length > 0) {
-    const fullHaystack = `${candRole} ${candName} ${candPh}`.trim();
+    const fullHaystack = `${candRole} ${combinedAll}`.trim();
     let bestClauseScore = 0;
     for (const tokens of clauses) {
       const phrase = tokens.join(' ');
@@ -946,14 +960,33 @@ const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => 
       if (candName && candName === phrase) clauseScore = 100;
       else if (candPh && candPh === phrase) clauseScore = 85;
       else if (candName && candName.startsWith(phrase)) clauseScore = 65;
+      else if (candOptions.some((o) => o === phrase)) clauseScore = 55;
       else if (candName && candName.includes(phrase)) clauseScore = 50;
+      else if (candVal && candVal === phrase) clauseScore = 45;
       else if (candPh && candPh.includes(phrase)) clauseScore = 40;
       else if (tokens.every((t) => combinedNamePh.includes(t))) clauseScore = 35;
+      else if (candOptions.some((o) => o.includes(phrase))) clauseScore = 34;
+      else if (candVal && candVal.includes(phrase)) clauseScore = 30;
+      else if (tokens.every((t) => combinedAll.includes(t))) clauseScore = 26;
       else if (tokens.every((t) => fullHaystack.includes(t))) clauseScore = 20;
       if (clauseScore > bestClauseScore) bestClauseScore = clauseScore;
     }
     if (bestClauseScore === 0) return null;
     score += bestClauseScore;
+  }
+
+  // Disambiguate multiple dropdowns (especially unlabeled ones) by preferring
+  // the <select> whose options actually contain the requested target values.
+  if (kind === 'select' && Array.isArray(preferValues) && preferValues.length > 0 && candOptions.length > 0) {
+    const wanted = preferValues.map((v) => normalizeMatchName(v)).filter(Boolean);
+    if (wanted.length > 0) {
+      const exactHits = wanted.filter((w) => candOptions.some((o) => o === w)).length;
+      const partialHits = wanted.filter((w) => candOptions.some((o) => o.includes(w))).length;
+      if (exactHits === wanted.length) score += 45;
+      else if (exactHits > 0) score += 25;
+      else if (partialHits === wanted.length) score += 20;
+      else if (partialHits > 0) score += 10;
+    }
   }
 
   return score;
@@ -965,7 +998,7 @@ const formatSemanticMatchSummary = (ref, meta) => {
   return `${ref} (${role}${name})`;
 };
 
-const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto' } = {}) => {
+const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto', preferValues = [] } = {}) => {
   if (typeof spec?.ref === 'string' && spec.ref.trim()) {
     return { ref: spec.ref.trim(), matchedLabel: null, semantic: false };
   }
@@ -984,7 +1017,7 @@ const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto
     for (const [ref, meta] of tab.refs.meta.entries()) {
       const active = tab.refs.map.has(ref) || Boolean(tab.refs.shadowIds?.has(ref));
       if (!active) continue;
-      const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind });
+      const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind, preferValues });
       if (score !== null) {
         out.push({ ref, meta, score, docOrder });
       }
@@ -3123,7 +3156,7 @@ const formatSelectedOptionValues = (labels, values) => {
 export const selectAction = async (tab, args) => {
   const values = Array.isArray(args.values) ? args.values : args.values !== undefined ? [args.values] : [];
   if (values.length === 0) throw new Error('browser_select needs `values` (option values or labels).');
-  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'select' });
+  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'select', preferValues: values });
   if (!resolved) throw new Error('browser_select needs a `ref` or semantic target (`query`/`role`/`name`) of a <select> or dropdown.');
   const selected = await selectFieldOptions(tab, { ref: resolved.ref, values });
   const labels = Array.isArray(selected) ? selected : selected.labels;
@@ -3247,7 +3280,11 @@ export const fillAction = async (tab, args) => {
           : typeof field.checked === 'boolean'
             ? 'toggle'
             : 'click';
-    const resolved = await resolveRefOrSemantic(tab, field, { kind, refresh: 'if-missing' });
+    const preferValues =
+      field.values !== undefined
+        ? (Array.isArray(field.values) ? field.values : [field.values])
+        : [];
+    const resolved = await resolveRefOrSemantic(tab, field, { kind, refresh: 'if-missing', preferValues });
     if (!resolved) {
       throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
     }
@@ -3470,11 +3507,13 @@ export const evaluateAction = async (tab, args) => {
 };
 
 export const waitForAction = async (tab, args) => {
-  const { text, text_gone: textGone, url_includes: urlIncludes } = args;
+  const text = args.text;
+  const textGone = args.text_gone ?? args.textGone;
+  const urlIncludes = args.url_includes ?? args.url ?? args.urlIncludes;
   if (!text && !textGone && !urlIncludes) {
     throw new Error('browser_wait_for needs `text`, `text_gone` or `url_includes`.');
   }
-  const timeout = clampTimeout(args.timeout_ms, WAIT_FOR_DEFAULT_TIMEOUT_MS, NAVIGATION_MAX_TIMEOUT_MS);
+  const timeout = clampTimeout(args.timeout_ms ?? args.timeout ?? args.timeoutMs, WAIT_FOR_DEFAULT_TIMEOUT_MS, NAVIGATION_MAX_TIMEOUT_MS);
   const started = Date.now();
   const check = async () => {
     if (urlIncludes && !getTabUrl(tab).includes(String(urlIncludes))) return false;

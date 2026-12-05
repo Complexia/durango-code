@@ -44,7 +44,14 @@ import {
   shadowSnapshot,
 } from '../src/main/browser/shadow-engine.js';
 import { beginRefGeneration, createRefState, resolveRef } from '../src/main/browser/policy.js';
-import { buildReadableTextFromAXTree, buildSnapshotFromShadowTree, diffSnapshot, parseQueryClauses } from '../src/main/browser/snapshot.js';
+import {
+  buildReadableTextFromAXTree,
+  buildSnapshot,
+  buildSnapshotFromShadowTree,
+  diffSnapshot,
+  formatReadableTextSnapshot,
+  parseQueryClauses,
+} from '../src/main/browser/snapshot.js';
 import {
   captureScreenshot,
   clickAction,
@@ -52,10 +59,12 @@ import {
   evaluateAction,
   fillAction,
   networkAction,
+  pageLine,
   queryTabNetwork,
   selectAction,
   snapshotTab,
   typeAction,
+  waitForAction,
 } from '../src/main/browser/actions.js';
 import { redactSecrets, saveSecretRef } from '../src/main/secret-requests.js';
 
@@ -2436,6 +2445,187 @@ try {
         () => clickAction(wikiTab, { query: 'DefinitelyMissingControl' }),
         /No element matched query "DefinitelyMissingControl".*Visible controls:/
       );
+
+      // 4e. Text-mode `query` trims long prose paragraphs to matching sentences while keeping structured infobox rows intact
+      const longProseBody = [
+        'Area\n• Total: 2,194 km 2 (847 sq mi)\n• Metro: 13,452 km 2 (5,194 sq mi)\n• Rank: 45th in Japan\nHighest elevation: 2,017 m\nPopulation (May 2025)\n• Total: 14,254,039\n• Density: 6,363/km 2',
+        'Tokyo, officially the Tokyo Metropolis, is the capital and most populous city of Japan. The population of the city proper was over 14 million as of 2023. The Greater Tokyo Area, which includes Tokyo and parts of six neighboring prefectures, is the third-most populous metropolitan area in the world, with 33 million residents as of 2025. [13]',
+        'Lying at the head of Tokyo Bay, Tokyo is part of the Kanto region, on the central coast of Honshu, Japan\'s largest island. It is Japan\'s economic center and the seat of the Japanese government and the Emperor of Japan. The Tokyo Metropolitan Government administers Tokyo\'s central 23 special wards, which formerly made up Tokyo City; various commuter towns and suburbs in its western area; and two outlying island chains, the Tokyo Islands. Although most of the world recognizes Tokyo as a city, since 1943 its governing structure has been more akin to that of a prefecture. Special wards in Tokyo include Chiyoda, Shinjuku, and Shibuya.',
+      ].join('\n\n');
+      const trimmedTextSnap = formatReadableTextSnapshot({
+        tabId: 'c106',
+        url: 'https://en.wikipedia.org/wiki/Tokyo',
+        title: 'Tokyo - Wikipedia',
+        bodyText: longProseBody,
+        query: 'Population|Area',
+        maxChars: 3000,
+      });
+      assert.match(trimmedTextSnap.text, /Area\n• Total: 2,194 km 2/);
+      assert.match(trimmedTextSnap.text, /Population \(May 2025\)\n• Total: 14,254,039/);
+      assert.match(trimmedTextSnap.text, /The population of the city proper was over 14 million/);
+      assert.match(trimmedTextSnap.text, /western area/);
+      assert.doesNotMatch(
+        trimmedTextSnap.text,
+        /Special wards in Tokyo include Chiyoda/,
+        'unrelated trailing sentences of long prose paragraphs are trimmed'
+      );
+      assert.doesNotMatch(
+        trimmedTextSnap.text,
+        /Lying at the head of Tokyo Bay/,
+        'unrelated leading sentences of long prose paragraphs are trimmed'
+      );
+
+      // Empty title omits noisy `· ""` in outline, text mode, and pageLine
+      const emptyOutline = buildSnapshot({
+        tabId: 'c107',
+        url: 'https://httpbin.org/post',
+        title: '',
+        nodes: [
+          { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
+          { nodeId: '2', parentId: '1', role: { value: 'StaticText' }, name: { value: '{"form":{"size":"medium"}}' } },
+        ],
+        allocateRef: beginRefGeneration(createRefState()),
+      });
+      assert.match(emptyOutline.text, /^Tab c107 · https:\/\/httpbin\.org\/post\n/);
+      assert.doesNotMatch(emptyOutline.text, /· ""/);
+
+      const emptyTextSnap = formatReadableTextSnapshot({
+        tabId: 'c107',
+        url: 'https://httpbin.org/post',
+        title: '',
+        bodyText: '{"form":{"size":"medium"}}',
+      });
+      assert.match(emptyTextSnap.text, /^Tab c107 · https:\/\/httpbin\.org\/post \(text\)\n/);
+      assert.doesNotMatch(emptyTextSnap.text, /· ""/);
+      assert.equal(
+        pageLine({ getUrl: () => 'https://httpbin.org/post', getTitle: () => '' }),
+        'https://httpbin.org/post'
+      );
+      assert.equal(
+        pageLine({ getUrl: () => 'https://example.com/', getTitle: () => 'Example' }),
+        'https://example.com/ · "Example"'
+      );
+
+      // 4f. Unlabeled dropdown option previews, preceding unassociated <label>, and multi-dropdown option disambiguation
+      const unlabeledDom = createSyntheticDom();
+      const unlabMain = unlabeledDom.makeNode('main');
+      const sizeOpt1 = { value: 'sm', label: 'Small', textContent: 'Small', selected: true };
+      const sizeOpt2 = { value: 'md', label: 'Medium', textContent: 'Medium', selected: false };
+      const sizeOpt3 = { value: 'lg', label: 'Large', textContent: 'Large', selected: false };
+      const unlabeledSelect1 = unlabeledDom.makeNode('select', {
+        options: [sizeOpt1, sizeOpt2, sizeOpt3],
+        rect: box(20, 20, 160, 30),
+      });
+      const choiceOpt0 = { value: '', label: 'Please select an option', textContent: 'Please select an option', selected: true };
+      const choiceOpt1 = { value: '1', label: 'Option 1', textContent: 'Option 1', selected: false };
+      const choiceOpt2 = { value: '2', label: 'Option 2', textContent: 'Option 2', selected: false };
+      const unlabeledSelect2 = unlabeledDom.makeNode('select', {
+        options: [choiceOpt0, choiceOpt1, choiceOpt2],
+        rect: box(20, 70, 160, 30),
+      });
+      const looseLabel = unlabeledDom.makeNode('label');
+      looseLabel.appendChild(unlabeledDom.makeText('Category'));
+      const catOpt1 = { value: 'news', label: 'News', textContent: 'News', selected: true };
+      const catOpt2 = { value: 'tech', label: 'Tech', textContent: 'Tech', selected: false };
+      const looseLabeledSelect = unlabeledDom.makeNode('select', {
+        options: [catOpt1, catOpt2],
+        rect: box(20, 120, 160, 30),
+      });
+      unlabMain.appendChild(unlabeledSelect1);
+      unlabMain.appendChild(unlabeledSelect2);
+      unlabMain.appendChild(looseLabel);
+      unlabMain.appendChild(looseLabeledSelect);
+      unlabeledDom.body.appendChild(unlabMain);
+
+      const unlabWin = unlabeledDom.makeWindow();
+      const unlabIsolated = vm.createContext({
+        window: unlabWin,
+        document: unlabeledDom.doc,
+        location: { href: 'https://the-internet.herokuapp.com/dropdown' },
+        MutationObserver: unlabeledDom.FakeMutationObserver,
+        Event: class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        InputEvent: class FakeInputEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        Element: { prototype: {} },
+        Node: { prototype: {} },
+        HTMLElement: { prototype: {} },
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      const unlabTab = {
+        id: 't102',
+        backend: 'builtin',
+        url: 'https://the-internet.herokuapp.com/dropdown',
+        title: 'The Internet',
+        navEpoch: 1,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://the-internet.herokuapp.com/dropdown',
+        getTitle: () => 'The Internet',
+        isLoading: () => false,
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 66 };
+            if (method === 'Runtime.evaluate') {
+              const res = vm.runInContext(params.expression, unlabIsolated);
+              const resolved = res && typeof res.then === 'function' ? await res : res;
+              return { result: { value: resolved } };
+            }
+            if (method === 'Runtime.releaseObject') return {};
+            return {};
+          },
+        },
+      };
+
+      const unlabSnap = await snapshotTab(unlabTab, { preserveRefs: true });
+      assert.match(
+        unlabSnap.text,
+        /combobox \[ref=e\d+\] \[value="Small"\] \[option_value="sm"\] \[options="Small, Medium, Large"\]/,
+        'unlabeled <select> exposes option preview in outline'
+      );
+      assert.match(
+        unlabSnap.text,
+        /combobox \[ref=e\d+\] \[value="Please select an option"\] \[options="Please select an option, Option 1, Option 2"\]/,
+        'second unlabeled <select> exposes its distinct option preview'
+      );
+      assert.match(
+        unlabSnap.text,
+        /combobox "Category" \[ref=e\d+\] \[value="News"\] \[option_value="news"\]/,
+        'preceding unassociated <label> gives accessible name to <select>'
+      );
+      assert.doesNotMatch(
+        unlabSnap.text,
+        /combobox "Category"[^\n]*\[options=/,
+        'labeled <select> stays compact without redundant [options=...]'
+      );
+
+      // Disambiguate TWO unlabeled dropdowns by role + requested option value/label (picks 2nd dropdown!)
+      const disambigByRole = await selectAction(unlabTab, { role: 'combobox', values: ['Option 2'] });
+      assert.match(disambigByRole, /Selected \["Option 2"\] \(value="2"\)/);
+      assert.equal(choiceOpt2.selected, true, 'role=combobox auto-picked the 2nd unlabeled dropdown containing Option 2');
+      assert.equal(sizeOpt1.selected, true, '1st unlabeled dropdown remained untouched');
+
+      // Target unlabeled dropdown directly by query matching an option label
+      const byOptionQuery = await selectAction(unlabTab, { query: 'Option 1', values: ['Option 1'] });
+      assert.match(byOptionQuery, /Selected \["Option 1"\] \(value="1"\)/);
+      assert.equal(choiceOpt1.selected, true);
+
+      // Disambiguate by distinct raw option value ("2")
+      const byRawOptValue = await selectAction(unlabTab, { role: 'combobox', values: ['2'] });
+      assert.match(byRawOptValue, /Selected \["Option 2"\] \(value="2"\)/);
+      assert.equal(choiceOpt2.selected, true);
+
+      // waitForAction accepts `url` alias directly (used by browser_batch and browser_repl)
+      const waitAliasRes = await waitForAction(unlabTab, { url: '/dropdown', timeout: 1000 });
+      assert.match(waitAliasRes, /Condition met/);
     }
   }
 

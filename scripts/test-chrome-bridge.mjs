@@ -30,6 +30,7 @@ import {
 import {
   BROWSER_TOOL_NAMES,
   READ_ONLY_BROWSER_TOOL_NAMES,
+  browserMcpToolDefinitions,
   browserModeFor,
   builtinBrowserTips,
   disposeBrowserReplAll,
@@ -2375,6 +2376,67 @@ try {
       assert.match(replSem.text, /Save/);
       assert.match(replSem.text, /Upload avatar/);
       assert.match(replSem.text, /Clicked e\d+ \(button \\?"Save\\?"\)/);
+
+      // browser_batch description includes self-documenting param cheat-sheet
+      const batchToolDef = browserMcpToolDefinitions('full-access').find((t) => t.name === 'browser_batch');
+      assert.ok(batchToolDef, 'browser_batch tool definition present');
+      assert.match(batchToolDef.description, /wait_for \{ text\?, text_gone\?, url_includes\? \(alias: url\)/);
+      assert.match(batchToolDef.description, /select \{ ref \| query \| role\/name, values: string\[\] \}/);
+
+      // browser_batch forgiving aliases (`url` for `wait_for`, `duration` for `sleep`)
+      const aliasBatch = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [
+            { action: 'wait_for', url: 'example', timeout: 1000 },
+            { action: 'sleep', duration: 5 },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(aliasBatch.ok, true, `batch alias step succeeded: ${aliasBatch.text}`);
+      assert.match(aliasBatch.text, /1\. wait_for: Condition met/);
+      assert.match(aliasBatch.text, /2\. sleep: waited 5ms/);
+
+      // browser_batch late-failure recovery: when a trailing step fails after an earlier
+      // state-changing step succeeded, append the current landing-page snapshot automatically
+      const lateFailBatch = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [
+            { action: 'navigate', url: 'https://second.example/' },
+            { action: 'wait_for', url_includes: 'never-matches-xyz', timeout_ms: 150 },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(lateFailBatch.ok, false);
+      assert.match(lateFailBatch.text, /Batch stopped after 1\/2 steps:/);
+      assert.match(lateFailBatch.text, /2\. wait_for FAILED:/);
+      assert.match(
+        lateFailBatch.text,
+        /Current page state after completed steps:\nTab c2 · https:\/\/second\.example\//,
+        'late-failing batch includes landing page snapshot for immediate recovery'
+      );
+      assert.match(lateFailBatch.text, /button "Save"/, 'recovery snapshot contains interactive page content');
+
+      // Explicit `snapshot: false` suppresses recovery snapshot on batch failure
+      const lateFailNoSnap = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          snapshot: false,
+          actions: [
+            { action: 'navigate', url: 'https://second.example/' },
+            { action: 'wait_for', url_includes: 'never-matches-xyz', timeout_ms: 150 },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(lateFailNoSnap.ok, false);
+      assert.doesNotMatch(lateFailNoSnap.text, /Current page state after completed steps:/);
     }
 
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!

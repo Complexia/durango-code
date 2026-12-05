@@ -241,11 +241,22 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
       if (sessionIdOrOpts.shadowId !== undefined && sessionIdOrOpts.shadowId !== null) {
         shadowId = sessionIdOrOpts.shadowId;
       }
-      if (sessionIdOrOpts.role || sessionIdOrOpts.name || sessionIdOrOpts.placeholder) {
+      if (
+        sessionIdOrOpts.role ||
+        sessionIdOrOpts.name ||
+        sessionIdOrOpts.placeholder ||
+        sessionIdOrOpts.value ||
+        (Array.isArray(sessionIdOrOpts.options) && sessionIdOrOpts.options.length > 0)
+      ) {
+        const cleanedOptions = Array.isArray(sessionIdOrOpts.options)
+          ? sessionIdOrOpts.options.map((v) => String(v ?? '').trim()).filter(Boolean).slice(0, 24)
+          : [];
         meta = {
           role: String(sessionIdOrOpts.role ?? '').trim().toLowerCase(),
           name: String(sessionIdOrOpts.name ?? '').trim(),
           ...(sessionIdOrOpts.placeholder ? { placeholder: String(sessionIdOrOpts.placeholder).trim() } : {}),
+          ...(sessionIdOrOpts.value ? { value: String(sessionIdOrOpts.value).trim() } : {}),
+          ...(cleanedOptions.length > 0 ? { options: cleanedOptions } : {}),
         };
       }
     }

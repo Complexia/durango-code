@@ -381,7 +381,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_select',
     description:
-      'Choose options of a native <select> OR custom ARIA dropdown (combobox, listbox, searchable dropdown) by `ref` OR semantic target (`query`/`role`/`name`), matching options by value or visible label. Returns an updated page outline (and reports underlying option values when different from labels).',
+      'Choose options of a native <select> OR custom ARIA dropdown (combobox, listbox, searchable dropdown) by `ref` OR semantic target (`query`/`role`/`name`), matching options by value or visible label. Semantic targets can also match a dropdown\'s option labels/values to disambiguate unlabeled selects. Returns an updated page outline (and reports underlying option values when different from labels).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -397,7 +397,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. If a batch stops on a failed step after earlier work succeeded, the current page state is appended automatically. Action params (pass as sibling keys or under \`args\`): open { url, target?: "builtin"|"chrome", new_tab?, mode?, query?, interactive_only?, max_chars? }; navigate { url | action: "back"|"forward"|"reload", mode?, query?, interactive_only?, max_chars? }; snapshot { mode?: "outline"|"text", query?, interactive_only?, max_chars?, screenshot?, annotate? }; click/hover { ref | query | role/name, nth?, double?, x?, y? }; type { ref | query | role/name, text, clear?, submit? }; select { ref | query | role/name, values: string[] }; fill { fields: [{ ref | query | role/name, value | values | checked }], submit?, submit_ref?, submit_query? }; press { key }; scroll { direction?, amount?, dx?, dy?, ref | query | role/name, into_view? }; wait_for { text?, text_gone?, url_includes? (alias: url), timeout_ms? }; dialog { accept, prompt_text? }; network { json_only?, url_includes?, request_id?, path?, include_body?, failed_only?, all_pages? }; evaluate { expression, timeout_ms? }; sleep { ms }. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1046,6 +1046,68 @@ const sleepWithSignal = (ms, signal) =>
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
 
+const applyAlias = (target, canonical, aliases, transform) => {
+  if (target[canonical] !== undefined) return;
+  for (const alias of aliases) {
+    if (target[alias] !== undefined) {
+      target[canonical] = transform ? transform(target[alias]) : target[alias];
+      delete target[alias];
+      return;
+    }
+  }
+};
+
+const normalizeBatchStepArgs = (actionName, stepArgs) => {
+  if (actionName === 'wait_for') {
+    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
+    applyAlias(stepArgs, 'text_gone', ['textGone']);
+    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+  } else if (actionName === 'select') {
+    applyAlias(stepArgs, 'values', ['value'], (v) => (Array.isArray(v) ? v : [String(v)]));
+    if (typeof stepArgs.values === 'string') {
+      stepArgs.values = [stepArgs.values];
+    }
+  } else if (actionName === 'sleep') {
+    applyAlias(stepArgs, 'ms', ['duration', 'duration_ms', 'durationMs']);
+  } else if (actionName === 'dialog') {
+    applyAlias(stepArgs, 'prompt_text', ['promptText', 'text']);
+  } else if (actionName === 'network') {
+    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
+    applyAlias(stepArgs, 'json_only', ['jsonOnly']);
+    applyAlias(stepArgs, 'include_body', ['includeBody']);
+    applyAlias(stepArgs, 'request_id', ['requestId']);
+    applyAlias(stepArgs, 'failed_only', ['failedOnly']);
+    applyAlias(stepArgs, 'all_pages', ['allPages']);
+  } else if (actionName === 'open' || actionName === 'navigate' || actionName === 'snapshot') {
+    applyAlias(stepArgs, 'interactive_only', ['interactiveOnly']);
+    applyAlias(stepArgs, 'max_chars', ['maxChars']);
+    if (actionName === 'open') applyAlias(stepArgs, 'new_tab', ['newTab']);
+    if (actionName === 'navigate') {
+      applyAlias(stepArgs, 'wait_until', ['waitUntil']);
+      applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+    }
+  } else if (actionName === 'type') {
+    if (stepArgs.text === undefined && typeof stepArgs.value === 'string') {
+      stepArgs.text = stepArgs.value;
+      delete stepArgs.value;
+    }
+  } else if (actionName === 'press') {
+    if (stepArgs.key === undefined && typeof stepArgs.text === 'string') {
+      stepArgs.key = stepArgs.text;
+      delete stepArgs.text;
+    }
+  } else if (actionName === 'evaluate') {
+    applyAlias(stepArgs, 'expression', ['code', 'script']);
+    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+  } else if (actionName === 'scroll') {
+    applyAlias(stepArgs, 'into_view', ['intoView']);
+  } else if (actionName === 'fill') {
+    applyAlias(stepArgs, 'submit_ref', ['submitRef']);
+    applyAlias(stepArgs, 'submit_query', ['submitQuery']);
+  }
+  return stepArgs;
+};
+
 const normalizeBatchStep = (rawStep, index) => {
   if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
     throw new Error(`Batch step ${index + 1} must be an object with an \`action\`.`);
@@ -1078,6 +1140,7 @@ const normalizeBatchStep = (rawStep, index) => {
     if (key === actionKey || key === 'args' || key === 'input') continue;
     stepArgs[key] = value;
   }
+  normalizeBatchStepArgs(actionName, stepArgs);
   return { actionName, stepArgs };
 };
 
@@ -1528,8 +1591,22 @@ const runBrowserToolUnscrubbed = async (
         let activeTab = typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null;
         const stepLines = [];
         const collectedImages = [];
+        const BATCH_STATE_CHANGING = new Set([
+          'open',
+          'navigate',
+          'click',
+          'fill',
+          'type',
+          'press',
+          'select',
+          'dialog',
+          'upload',
+        ]);
         let completed = 0;
         let failedAny = false;
+        let failedAction = null;
+        let hadStateChange = false;
+        let lastStepIncludedSnapshot = false;
         const stepContext = {
           threadId,
           agentId,
@@ -1559,6 +1636,7 @@ const runBrowserToolUnscrubbed = async (
               stepLines.push(`${i + 1}. sleep: waited ${ms}ms`);
             } catch (error) {
               failedAny = true;
+              failedAction = actionName;
               stepLines.push(`${i + 1}. sleep FAILED: ${error?.message ?? error}`);
               if (stopOnError) break;
             }
@@ -1569,10 +1647,12 @@ const runBrowserToolUnscrubbed = async (
           if (actionName !== 'open' && !stepArgs.tab && activeTab) {
             stepArgs.tab = activeTab;
           }
+          let stepExplicitSnapshot = false;
           if (BATCH_SNAPSHOT_CAPABLE.has(toolName)) {
             const explicitFilter =
               (toolName === 'browser_open' || toolName === 'browser_navigate') &&
               (stepArgs.mode === 'text' || Boolean(stepArgs.query) || stepArgs.interactive_only === true);
+            stepExplicitSnapshot = stepArgs.snapshot === true || explicitFilter;
             if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
               stepArgs.snapshot = false;
             } else if (isLast && stepArgs.snapshot === undefined) {
@@ -1593,11 +1673,14 @@ const runBrowserToolUnscrubbed = async (
           }
           if (res?.ok === false) {
             failedAny = true;
+            failedAction = actionName;
             stepLines.push(`${i + 1}. ${actionName} FAILED: ${res.text ?? 'Unknown error'}`);
             if (stopOnError) break;
             continue;
           }
           completed += 1;
+          if (BATCH_STATE_CHANGING.has(actionName)) hadStateChange = true;
+          lastStepIncludedSnapshot = actionName === 'snapshot' || stepExplicitSnapshot;
           if (actionName === 'open') {
             const remembered = lastTabByCaller.get(ownerKeyFor(caller));
             if (remembered?.tabId) activeTab = remembered.tabId;
@@ -1607,6 +1690,42 @@ const runBrowserToolUnscrubbed = async (
             activeTab = stepArgs.tab.trim();
           }
           stepLines.push(`${i + 1}. ${actionName}: ${res?.text ?? 'ok'}`);
+        }
+
+        // If a batch stops on a failed step after earlier state-changing steps succeeded
+        // (e.g. form submit succeeded and navigated, then a follow-up wait_for failed),
+        // append a compact snapshot of the landing page so the caller does not burn an
+        // extra round-trip just to see where the tab landed.
+        if (
+          failedAny &&
+          completed > 0 &&
+          args.snapshot !== false &&
+          (hadStateChange || failedAction === 'wait_for') &&
+          !lastStepIncludedSnapshot
+        ) {
+          try {
+            const { backend, tab } = resolveBackendTab(activeTab ?? undefined, caller, resolveOpts(false));
+            if (tab) {
+              const recovery = await backend.runOnTab(
+                tab,
+                caller,
+                async () => {
+                  if (tab.dialog) {
+                    return `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
+                  }
+                  return inlineSnapshotText(tab, {
+                    enabled: true,
+                    diff: false,
+                    maxChars: Math.min(4_000, INLINE_SNAPSHOT_MAX_CHARS),
+                  });
+                },
+                { mutating: false, allowDialog: true }
+              );
+              if (recovery) {
+                stepLines.push(`Current page state after completed steps:\n${recovery}`);
+              }
+            }
+          } catch {}
         }
 
         const header = failedAny

@@ -503,6 +503,12 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         const ti = cleanText(tiVal);
         if (ti) return ti;
       }
+      const trySiblingLabel = (sib) => {
+        if (!sib || sib.nodeType !== 1 || safeTagName(sib) !== 'LABEL') return '';
+        if (safeHasAttr(sib, 'for') && safeGetAttr(sib, 'for')) return '';
+        if (typeof sib.querySelector === 'function' && sib.querySelector('input, select, textarea')) return '';
+        return cleanText(extractVisibleText(sib, el, 0));
+      };
       if (tag === 'INPUT') {
         const type = (el.type || '').toLowerCase();
         if (type === 'file') {
@@ -511,15 +517,15 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         // Fallback for checkboxes/radios paired with an unassociated adjacent <label>
         // (e.g. TodoMVC: <input class="toggle" type="checkbox"><label>beta</label>).
         if (type === 'checkbox' || type === 'radio') {
-          const trySiblingLabel = (sib) => {
-            if (!sib || sib.nodeType !== 1 || safeTagName(sib) !== 'LABEL') return '';
-            if (safeHasAttr(sib, 'for') && safeGetAttr(sib, 'for')) return '';
-            if (typeof sib.querySelector === 'function' && sib.querySelector('input, select, textarea')) return '';
-            return cleanText(extractVisibleText(sib, el, 0));
-          };
           const sibText = trySiblingLabel(el.nextElementSibling) || trySiblingLabel(el.previousElementSibling);
           if (sibText) return sibText;
+        } else {
+          const prevLabel = trySiblingLabel(el.previousElementSibling);
+          if (prevLabel) return prevLabel;
         }
+      } else if (tag === 'SELECT' || tag === 'TEXTAREA') {
+        const prevLabel = trySiblingLabel(el.previousElementSibling);
+        if (prevLabel) return prevLabel;
       }
       return '';
     }
@@ -828,6 +834,36 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         if (hasDistinctOptionValue && rawVals.length > 0) {
           props.optionValue = cleanText(rawVals.join(', '), NAME_MAX);
           hasProps = true;
+        }
+        if (el.options && el.options.length > 0) {
+          const optLabels = [];
+          const seenLabels = new Set();
+          const optValues = [];
+          const seenValues = new Set();
+          for (let i = 0; i < el.options.length && optLabels.length < 12; i += 1) {
+            const opt = el.options[i];
+            const lbl = cleanText(opt.label || opt.textContent || opt.value, 60);
+            if (lbl && !seenLabels.has(lbl)) {
+              seenLabels.add(lbl);
+              optLabels.push(lbl);
+            }
+            const rawOptVal = typeof opt.value === 'string' ? cleanText(opt.value, 60) : '';
+            if (rawOptVal && rawOptVal !== lbl && !seenValues.has(rawOptVal) && optValues.length < 12) {
+              seenValues.add(rawOptVal);
+              optValues.push(rawOptVal);
+            }
+          }
+          if (optLabels.length > 0) {
+            props.options = optLabels;
+            if (el.options.length > optLabels.length) {
+              props.optionCount = el.options.length;
+            }
+            hasProps = true;
+          }
+          if (optValues.length > 0) {
+            props.optionValues = optValues;
+            hasProps = true;
+          }
         }
       } else if (el.isContentEditable && isTainted) {
         if ((el.textContent || '').length > 0) {

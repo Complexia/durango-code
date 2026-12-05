@@ -140,7 +140,26 @@ const mergeText = (items) => {
   return merged;
 };
 
-const describeShadowProps = (propsObj, rawValue, masked) => {
+const formatOptionsPreview = (options, totalCount = null) => {
+  if (!Array.isArray(options) || options.length === 0) return '';
+  const cleaned = [];
+  const seen = new Set();
+  for (const raw of options) {
+    const item = clean(raw, 48);
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    cleaned.push(item);
+  }
+  if (cleaned.length === 0) return '';
+  const maxShown = 4;
+  const shown = cleaned.slice(0, maxShown);
+  const total = typeof totalCount === 'number' && totalCount > cleaned.length ? totalCount : cleaned.length;
+  const remaining = Math.max(0, total - shown.length);
+  const preview = remaining > 0 ? `${shown.join(', ')}, … (+${remaining})` : shown.join(', ');
+  return clean(preview, NAME_MAX);
+};
+
+const describeShadowProps = (propsObj, rawValue, masked, { includeOptionsPreview = false } = {}) => {
   const parts = [];
   if (propsObj && typeof propsObj === 'object') {
     if (propsObj.level !== undefined && propsObj.level !== null) parts.push(`[level=${propsObj.level}]`);
@@ -171,6 +190,10 @@ const describeShadowProps = (propsObj, rawValue, masked) => {
     if (optVal && optVal !== dispVal) {
       parts.push(`[option_value=${JSON.stringify(optVal)}]`);
     }
+  }
+  if (!masked && includeOptionsPreview && propsObj && typeof propsObj === 'object' && Array.isArray(propsObj.options) && propsObj.options.length > 0) {
+    const preview = formatOptionsPreview(propsObj.options, propsObj.optionCount);
+    if (preview) parts.push(`[options=${JSON.stringify(preview)}]`);
   }
   return parts;
 };
@@ -369,8 +392,39 @@ export const buildSnapshot = ({
       const masked = frameMasked.has(node.backendDOMNodeId);
       const propParts = describeProps(node, props, masked);
       if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) return childItems();
+      const collectAxOptionNames = (axNode) => {
+        const r = String(axNode?.role?.value ?? '').toLowerCase();
+        if (r !== 'combobox' && r !== 'listbox' && r !== 'select') return [];
+        const out = [];
+        const seen = new Set();
+        const walkOpt = (cur, depth) => {
+          if (!cur || depth > 3 || out.length >= 12) return;
+          for (const cid of cur.childIds ?? []) {
+            const child = byId.get(String(cid));
+            if (!child) continue;
+            const cr = String(child.role?.value ?? '').toLowerCase();
+            if (cr === 'option' || cr === 'menulistoption') {
+              const label = clean(child.name?.value, 60);
+              if (label && !seen.has(label)) {
+                seen.add(label);
+                out.push(label);
+              }
+            } else {
+              walkOpt(child, depth + 1);
+            }
+          }
+        };
+        walkOpt(axNode, 0);
+        return out;
+      };
+
       // Refs in document order: allocate before visiting the children.
       const refPlaceholder = typeof props.get('placeholder') === 'string' ? clean(props.get('placeholder'), NAME_MAX) : '';
+      const refValue =
+        !masked && node.value?.value !== undefined && node.value?.value !== null
+          ? clean(node.value.value, NAME_MAX)
+          : '';
+      const axOptions = !masked ? collectAxOptionNames(node) : [];
       const ref =
         allowRefs && typeof node.backendDOMNodeId === 'number' && allocateRef
           ? allocateRef(node.backendDOMNodeId, {
@@ -378,10 +432,16 @@ export const buildSnapshot = ({
               role: role || 'unknown',
               name,
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
+              ...(refValue ? { value: refValue } : {}),
+              ...(axOptions.length > 0 ? { options: axOptions } : {}),
             })
           : null;
       if (ref) refCount += 1;
       let children = childItems();
+      if (!name && axOptions.length > 0 && children.length === 0) {
+        const preview = formatOptionsPreview(axOptions);
+        if (preview) propParts.push(`[options=${JSON.stringify(preview)}]`);
+      }
       const roleLower = (role || 'unknown').toLowerCase();
       let finalName = name;
       // Compact data-table cells: promote single plain-text children into the cell name,
@@ -489,14 +549,32 @@ export const buildSnapshotFromShadowTree = ({
       }
       const name = clean(node.n ?? node.name);
       const masked = Boolean(node.m ?? node.masked);
-      const propParts = describeShadowProps(node.p ?? node.props, node.v ?? node.value, masked);
+      const nodeProps = node.p ?? node.props;
+      const rawNodeVal = node.v ?? node.value;
+      const propParts = describeShadowProps(nodeProps, rawNodeVal, masked, { includeOptionsPreview: !name });
       if (TRANSPARENT_ROLES.has(role) && !name && propParts.length === 0) {
         items.push(...visitList(node.c ?? node.children));
         continue;
       }
       const shadowId = typeof node.id === 'number' ? node.id : typeof node.sid === 'number' ? node.sid : undefined;
-      const rawPlaceholder = (node.p ?? node.props)?.placeholder;
+      const rawPlaceholder = nodeProps?.placeholder;
       const refPlaceholder = typeof rawPlaceholder === 'string' ? clean(rawPlaceholder, NAME_MAX) : '';
+      const refValue = !masked && rawNodeVal !== undefined && rawNodeVal !== null ? clean(rawNodeVal, NAME_MAX) : '';
+      const refOptions = [];
+      if (!masked && nodeProps && typeof nodeProps === 'object') {
+        if (Array.isArray(nodeProps.options)) {
+          for (const opt of nodeProps.options) {
+            const c = clean(opt, 60);
+            if (c) refOptions.push(c);
+          }
+        }
+        if (Array.isArray(nodeProps.optionValues)) {
+          for (const optVal of nodeProps.optionValues) {
+            const c = clean(optVal, 60);
+            if (c && !refOptions.includes(c)) refOptions.push(c);
+          }
+        }
+      }
       const ref =
         shadowId !== undefined && allocateRef
           ? allocateRef(null, {
@@ -504,6 +582,8 @@ export const buildSnapshotFromShadowTree = ({
               role: role || 'unknown',
               name,
               ...(refPlaceholder ? { placeholder: refPlaceholder } : {}),
+              ...(refValue ? { value: refValue } : {}),
+              ...(refOptions.length > 0 ? { options: refOptions } : {}),
             })
           : null;
       if (ref) refCount += 1;
@@ -587,6 +667,9 @@ export const buildReadableTextFromAXTree = ({
     mode: 'text',
   });
 
+const formatTabHeaderLine = (tabId, resolvedUrl, cleanTitle, suffix = '') =>
+  `Tab ${tabId} · ${resolvedUrl}${cleanTitle ? ` · ${JSON.stringify(cleanTitle)}` : ''}${suffix}`;
+
 const serializeSnapshotItems = (items, { budget, headerLen }) => {
   let elementCount = 0;
   let interactiveCount = 0;
@@ -656,7 +739,7 @@ const formatSnapshotItems = ({
 
   const resolvedUrl = sanitizeUrl(url);
   const cleanTitle = clean(title) || '';
-  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)}`, ...notes];
+  const header = [formatTabHeaderLine(tabId, resolvedUrl, cleanTitle), ...notes];
   const budget = clampSnapshotMaxChars(maxChars);
   const headerLen = header.join('\n').length;
 
@@ -919,6 +1002,140 @@ const isStructuredSubRowLine = (line) => {
   return /^[•·▪◦–—*-]\s/.test(t) || /:\s+\S/.test(t) || t.includes(' | ');
 };
 
+const PROSE_EXCERPT_THRESHOLD = 260;
+const PROSE_SENTENCE_MAX_CHARS = 320;
+const PROSE_BLOCK_MAX_CHARS = 420;
+const PROSE_ABBREV_RE =
+  /(?:^|[\s(["'])(?:e\.g|i\.e|dr|mr|mrs|ms|prof|st|no|vs|lit|etc|ca|al|approx|inc|ltd|co|fig|vol|pp|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|[a-z])\.$/i;
+
+const isStructuredProseExempt = (block) => {
+  const t = String(block ?? '').trim();
+  if (!t) return true;
+  if (/^#{1,6}\s/.test(t)) return true;
+  if (/^[•·▪◦–—*-]\s/.test(t)) return true;
+  if (t.includes(' | ')) return true;
+  const lines = t.split('\n');
+  if (lines.length > 1 && lines.some((l) => isStructuredSubRowLine(l))) return true;
+  return false;
+};
+
+const splitProseSentences = (text) => {
+  const src = String(text ?? '').trim();
+  if (!src) return [];
+  const sentences = [];
+  const boundaryRe = /([.!?](?:["')\u201D\u2019\]]+)?(?:\s*\[\s*[0-9a-zA-Z]{1,4}\s*\])*)\s+(?=[A-Z0-9"'(\u201C\u2018\u00C0-\u024F])/g;
+  let start = 0;
+  let match;
+  while ((match = boundaryRe.exec(src)) !== null) {
+    const endOfSentence = match.index + match[1].length;
+    const prefix = src.slice(start, match.index + 1);
+    if (match[1][0] === '.' && PROSE_ABBREV_RE.test(prefix)) {
+      continue;
+    }
+    const piece = src.slice(start, endOfSentence).trim();
+    if (piece) sentences.push(piece);
+    start = match.index + match[0].length;
+  }
+  const tail = src.slice(start).trim();
+  if (tail) sentences.push(tail);
+  return sentences;
+};
+
+const excerptWindowAroundMatch = (text, queryClauses, maxLen = PROSE_SENTENCE_MAX_CHARS) => {
+  const src = String(text ?? '').trim();
+  if (src.length <= maxLen) return src;
+  const lower = src.toLowerCase();
+  let hitPos = -1;
+  for (const tokens of queryClauses ?? []) {
+    for (const token of tokens) {
+      const idx = lower.indexOf(token);
+      if (idx !== -1 && (hitPos === -1 || idx < hitPos)) {
+        hitPos = idx;
+      }
+    }
+  }
+  if (hitPos === -1) {
+    const cut = src.slice(0, maxLen - 2).replace(/\s+\S*$/, '').trimEnd();
+    return `${cut || src.slice(0, maxLen - 2)} …`;
+  }
+  const lead = Math.min(120, Math.floor(maxLen * 0.35));
+  let start = Math.max(0, hitPos - lead);
+  let end = Math.min(src.length, start + maxLen);
+  if (end === src.length) {
+    start = Math.max(0, end - maxLen);
+  }
+  if (start > 0) {
+    const nextSpace = src.indexOf(' ', start);
+    if (nextSpace !== -1 && nextSpace < hitPos) start = nextSpace + 1;
+  }
+  if (end < src.length) {
+    const prevSpace = src.lastIndexOf(' ', end);
+    if (prevSpace > hitPos + 10) end = prevSpace;
+  }
+  const core = src.slice(start, end).trim();
+  return `${start > 0 ? '… ' : ''}${core}${end < src.length ? ' …' : ''}`;
+};
+
+const excerptProseBlock = (block, queryClauses) => {
+  const src = String(block ?? '').trim();
+  if (src.length <= PROSE_EXCERPT_THRESHOLD || isStructuredProseExempt(src)) return src;
+  const sentences = splitProseSentences(src);
+  if (sentences.length <= 1) {
+    return excerptWindowAroundMatch(src, queryClauses, PROSE_BLOCK_MAX_CHARS);
+  }
+
+  let matchedIndices = [];
+  for (let i = 0; i < sentences.length; i += 1) {
+    if (matchesQueryClauses(sentences[i], queryClauses)) {
+      matchedIndices.push(i);
+    }
+  }
+
+  if (matchedIndices.length === 0) {
+    // AND tokens of a satisfied clause spanned multiple sentences: keep sentences containing those tokens.
+    const satisfiedClause = (queryClauses ?? []).find((tokens) => {
+      const lower = src.toLowerCase();
+      return tokens.every((t) => lower.includes(t));
+    });
+    if (satisfiedClause) {
+      for (let i = 0; i < sentences.length; i += 1) {
+        const lower = sentences[i].toLowerCase();
+        if (satisfiedClause.some((t) => lower.includes(t))) {
+          matchedIndices.push(i);
+          if (matchedIndices.length >= 2) break;
+        }
+      }
+    }
+  }
+
+  if (matchedIndices.length === 0) {
+    return excerptWindowAroundMatch(src, queryClauses, PROSE_BLOCK_MAX_CHARS);
+  }
+
+  const parts = [];
+  let totalLen = 0;
+  let lastIncluded = -1;
+  let clippedTail = false;
+  for (let k = 0; k < matchedIndices.length; k += 1) {
+    const idx = matchedIndices[k];
+    const trimmed = excerptWindowAroundMatch(sentences[idx], queryClauses, PROSE_SENTENCE_MAX_CHARS);
+    const sep = parts.length === 0 ? (idx > 0 ? '… ' : '') : idx === lastIncluded + 1 ? ' ' : ' … ';
+    if (parts.length > 0 && totalLen + sep.length + trimmed.length > PROSE_BLOCK_MAX_CHARS) {
+      clippedTail = true;
+      break;
+    }
+    parts.push(`${sep}${trimmed}`);
+    totalLen += sep.length + trimmed.length;
+    lastIncluded = idx;
+  }
+  const hasTrailingOmitted = clippedTail || (lastIncluded !== -1 && lastIncluded < sentences.length - 1);
+  let out = parts.join('');
+  if (hasTrailingOmitted && !out.endsWith('…')) {
+    out = `${out} …`;
+  }
+  return out;
+};
+
 const filterReadableTextByQuery = (text, queryClauses) => {
   const blocks = text.split(/\n{2,}/);
   const includedBlocks = new Map(); // blockIndex -> string
@@ -963,7 +1180,7 @@ const filterReadableTextByQuery = (text, queryClauses) => {
             groups.push(curGroup.join('\n'));
             curGroup = [];
           }
-          curGroup.push(lines[lineIdx]);
+          curGroup.push(excerptProseBlock(lines[lineIdx], queryClauses));
         }
         if (curGroup.length > 0) groups.push(curGroup.join('\n'));
         includedBlocks.set(bIdx, groups.join('\n\n'));
@@ -972,14 +1189,19 @@ const filterReadableTextByQuery = (text, queryClauses) => {
     }
 
     if (!matchesQueryClauses(block, queryClauses)) continue;
-    includedBlocks.set(bIdx, block);
+    includedBlocks.set(bIdx, excerptProseBlock(block, queryClauses));
     // If a matched single-line block looks like a heading or infobox section header,
     // pull in its immediately following value/sub-row block(s).
     if (lines.length === 1 && isLikelySectionOrHeaderLine(lines[0]) && bIdx + 1 < blocks.length) {
       const nextBlock = blocks[bIdx + 1];
       const nextFirst = nextBlock.split('\n')[0] || '';
       if (!/^#{1,6}\s/.test(nextFirst.trim())) {
-        includedBlocks.set(bIdx + 1, nextBlock);
+        includedBlocks.set(
+          bIdx + 1,
+          nextBlock.length > PROSE_BLOCK_MAX_CHARS && !isStructuredProseExempt(nextBlock)
+            ? excerptWindowAroundMatch(nextBlock, queryClauses, PROSE_BLOCK_MAX_CHARS)
+            : nextBlock
+        );
         if (isStructuredSubRowLine(nextFirst)) {
           for (let k = bIdx + 2; k < blocks.length && k <= bIdx + maxContextLines; k += 1) {
             const candidate = blocks[k];
@@ -1012,7 +1234,7 @@ export const formatReadableTextSnapshot = ({
 }) => {
   const resolvedUrl = sanitizeUrl(url);
   const cleanTitle = clean(title) || '';
-  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)} (text)`, ...notes];
+  const header = [formatTabHeaderLine(tabId, resolvedUrl, cleanTitle, ' (text)'), ...notes];
   const budget = clampSnapshotMaxChars(maxChars);
   const queryRaw = typeof query === 'string' ? query : '';
   const queryClauses = parseQueryClauses(queryRaw);
@@ -1105,7 +1327,10 @@ export const diffSnapshot = (prev, next, { maxChars } = {}) => {
   const nextHeader =
     Array.isArray(next.header) && next.header.length > 0
       ? next.header
-      : [String(next.text ?? '').split('\n')[0] || `Tab · ${next.url || 'about:blank'} · ${JSON.stringify(next.title || '')}`];
+      : [
+          String(next.text ?? '').split('\n')[0] ||
+            `Tab · ${next.url || 'about:blank'}${next.title ? ` · ${JSON.stringify(next.title)}` : ''}`,
+        ];
 
   if (addedLines.length === 0 && removedCount === 0 && (prev.title ?? '') === (next.title ?? '')) {
     return {
