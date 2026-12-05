@@ -1512,60 +1512,11 @@ app.whenReady().then(async () => {
   protocol.handle(SOURCE_ATTACHMENT_PROTOCOL, sourceAttachments.handle);
   protocol.handle(MCP_APP_FRAME_PROTOCOL, (request) => handleMcpAppFrameRequest(request));
 
-  const getAllowedAttachmentLocalRoots = async () => {
-    const roots = new Set();
-    const addRoot = (candidate) => {
-      if (typeof candidate !== 'string') return;
-      const trimmed = candidate.trim();
-      if (trimmed) roots.add(trimmed);
-    };
-
-    addRoot(getAttachmentDirectoryPath());
-    const userDataDir = app.getPath('userData');
-    addRoot(path.join(userDataDir, 'themes'));
-    addRoot(browserScreenshotsDirectory());
-    addRoot(path.join(userDataDir, 'devices', 'screenshots'));
-    addRoot(path.join(userDataDir, 'bots', 'staged-attachments'));
-    addRoot(path.join(userDataDir, 'bots', 'draft-attachments'));
-    const homeDir = os.homedir();
-    const agyCliHome =
-      typeof process.env.ANTIGRAVITY_CLI_HOME === 'string' && process.env.ANTIGRAVITY_CLI_HOME.trim()
-        ? process.env.ANTIGRAVITY_CLI_HOME.trim()
-        : path.join(homeDir, '.gemini', 'antigravity-cli');
-    addRoot(path.join(path.resolve(agyCliHome), 'brain'));
-    const grokHome =
-      typeof process.env.GROK_HOME === 'string' && process.env.GROK_HOME.trim()
-        ? process.env.GROK_HOME.trim()
-        : path.join(homeDir, '.grok');
-    addRoot(path.join(path.resolve(grokHome), 'sessions'));
-    addRoot(path.join(homeDir, '.claude', 'projects'));
-    addRoot(path.join(homeDir, '.claude', 'plans'));
-    addRoot(path.join(homeDir, '.codex', 'sessions'));
-    addRoot(path.join(homeDir, '.durango', 'ws'));
-
-    const [state, threadsIndex] = await Promise.all([
-      readPersistedStoreState().catch(() => null),
-      readThreadsIndex().catch(() => null),
-    ]);
-    if (state) {
-      addRoot(state.noProject?.path);
-      for (const project of Array.isArray(state.projects) ? state.projects : []) {
-        addRoot(project?.path);
-      }
-    }
-    for (const entry of Array.isArray(threadsIndex?.entries) ? threadsIndex.entries : []) {
-      addRoot(entry?.shell?.durangoWorkspace?.workingDir);
-      addRoot(entry?.shell?.durangoWorkspace?.path);
-    }
-    return [...roots];
-  };
-
   protocol.handle(
     attachmentProtocol,
     createAttachmentProtocolHandler({
       getAttachmentDirectoryPath,
       getRemoteAttachmentCacheDir: () => path.join(getAttachmentDirectoryPath(), 'remote'),
-      getAllowedLocalRoots: getAllowedAttachmentLocalRoots,
       resolveRemoteMedia: async (input) => {
         await remoteControlReady;
         return fetchRemoteLinkedMedia(input);

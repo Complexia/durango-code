@@ -363,7 +363,7 @@ if (createdFrame.ok) {
 clearMcpAppFrames();
 clearMcpAppResourceHandles();
 
-// --- 5. orion-attachment:// realpath canonicalization, root containment & SVG hardening --------
+// --- 5. orion-attachment:// realpath canonicalization, media filtering, remote containment & SVG hardening --------
 {
   const tmpAttachRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-attach-sec-'));
   try {
@@ -385,9 +385,7 @@ clearMcpAppResourceHandles();
     const themeManifestJson = path.join(themeAssetDir, 'theme.json');
     const outsideSecret = path.join(outsideDir, 'secret.txt');
     const outsidePng = path.join(outsideDir, 'private.png');
-    const outsideSvg = path.join(outsideDir, 'outside.svg');
     const escapeLink = path.join(attachDir, 'escaped.txt');
-    const escapeMediaLink = path.join(allowedProjectDir, 'escape.png');
 
     await fs.writeFile(savedTxt, 'hello attachment');
     await fs.writeFile(projectTxt, 'project plain text');
@@ -397,66 +395,48 @@ clearMcpAppResourceHandles();
     await fs.writeFile(themeManifestJson, '{"id":"t-sample-theme"}');
     await fs.writeFile(outsideSecret, 'top-secret');
     await fs.writeFile(outsidePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    await fs.writeFile(outsideSvg, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
     await fs.symlink(outsideSecret, escapeLink);
-    await fs.symlink(outsidePng, escapeMediaLink);
 
     const handleAttachment = createAttachmentProtocolHandler({
       getAttachmentDirectoryPath: () => attachDir,
-      getAllowedLocalRoots: () => [allowedProjectDir, themesDir],
     });
 
     // Symlink inside attachmentDir escaping to a non-media file is blocked (404).
     const escapedResp = await handleAttachment(
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(escapeLink)}`)
     );
-    assert.equal(escapedResp.status, 404, 'symlink escaping attachmentDir must not be served');
+    assert.equal(escapedResp.status, 404, 'symlink escaping attachmentDir to non-media must not be served');
 
-    // Arbitrary media files outside attachmentDir & allowed local roots are blocked (404).
-    const outsidePngResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(outsidePng)}`)
+    // Non-media files outside attachmentDir are blocked (404).
+    const outsideSecretResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(outsideSecret)}`)
     );
-    assert.equal(outsidePngResp.status, 404, 'media file outside allowed local roots must be blocked');
+    assert.equal(outsideSecretResp.status, 404, 'non-media file outside attachmentDir must be blocked');
 
-    const outsideSvgResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(outsideSvg)}`, {
-        headers: { 'sec-fetch-dest': 'image' },
-      })
-    );
-    assert.equal(outsideSvgResp.status, 404, 'svg outside allowed local roots must be blocked');
-
-    // Symlink inside allowed project root pointing to outside media is blocked (404).
-    const escapeMediaResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(escapeMediaLink)}`)
-    );
-    assert.equal(escapeMediaResp.status, 404, 'symlink escaping allowed project root to outside media must be blocked');
-
-    // Non-media file inside allowed project root is still blocked (mediaPreviewExtensions enforced).
     const projectTxtResp = await handleAttachment(
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectTxt)}`)
     );
-    assert.equal(projectTxtResp.status, 404, 'non-media file in project root must not be served');
-
-    // Omitting getAllowedLocalRoots fails closed for files outside attachmentDir.
-    const strictHandler = createAttachmentProtocolHandler({
-      getAttachmentDirectoryPath: () => attachDir,
-    });
-    const noRootsResp = await strictHandler(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectPdf)}`)
-    );
-    assert.equal(noRootsResp.status, 404, 'without getAllowedLocalRoots, files outside attachmentDir must be blocked');
-
-    // Theme backdrop media inside themesDir is served, while theme.json remains blocked.
-    const themeBackdropResp = await handleAttachment(
-      new Request(`orion-attachment://local/media?path=${encodeURIComponent(themeBackdropJpg)}&rev=5`)
-    );
-    assert.equal(themeBackdropResp.status, 200, 'theme backdrop image inside themes root must be served');
-    assert.equal(themeBackdropResp.headers.get('content-type'), 'image/jpeg');
+    assert.equal(projectTxtResp.status, 404, 'non-media file in project dir must not be served');
 
     const themeManifestResp = await handleAttachment(
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(themeManifestJson)}`)
     );
-    assert.equal(themeManifestResp.status, 404, 'non-media theme.json inside themes root must remain blocked');
+    assert.equal(themeManifestResp.status, 404, 'non-media theme.json must remain blocked');
+
+    // Local media previews (e.g. Desktop screenshots, theme backdrops) are served directly by original path.
+    const outsidePngResp = await handleAttachment(
+      new Request(`orion-attachment://local/image?path=${encodeURIComponent(outsidePng)}`)
+    );
+    assert.equal(outsidePngResp.status, 200, 'local media preview outside project dir must be served');
+    assert.equal(outsidePngResp.headers.get('content-type'), 'image/png');
+    assert.equal(outsidePngResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
+    assert.equal(outsidePngResp.headers.get('x-content-type-options'), 'nosniff');
+
+    const themeBackdropResp = await handleAttachment(
+      new Request(`orion-attachment://local/media?path=${encodeURIComponent(themeBackdropJpg)}&rev=5`)
+    );
+    assert.equal(themeBackdropResp.status, 200, 'theme backdrop image must be served');
+    assert.equal(themeBackdropResp.headers.get('content-type'), 'image/jpeg');
 
     // Legitimate saved attachment returns sandbox CSP + nosniff.
     const savedResp = await handleAttachment(
@@ -466,7 +446,7 @@ clearMcpAppResourceHandles();
     assert.equal(savedResp.headers.get('content-security-policy'), ATTACHMENT_RESPONSE_CSP);
     assert.equal(savedResp.headers.get('x-content-type-options'), 'nosniff');
 
-    // SVG image load inside allowed root is allowed with sandbox + frame-ancestors 'none' + X-Frame-Options: DENY + nosniff.
+    // SVG image load is allowed with sandbox + frame-ancestors 'none' + X-Frame-Options: DENY + nosniff.
     const svgImgResp = await handleAttachment(
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectSvg)}`, {
         headers: { 'sec-fetch-dest': 'image' },
@@ -487,7 +467,7 @@ clearMcpAppResourceHandles();
     assert.equal(svgIframeResp.headers.get('x-frame-options'), 'DENY');
     assert.equal(svgIframeResp.headers.get('content-security-policy'), ATTACHMENT_SVG_RESPONSE_CSP);
 
-    // PDF iframe preview inside allowed root still loads with sandbox CSP + nosniff.
+    // PDF iframe preview loads with sandbox CSP + nosniff.
     const pdfIframeResp = await handleAttachment(
       new Request(`orion-attachment://local/media?path=${encodeURIComponent(projectPdf)}`, {
         headers: { 'sec-fetch-dest': 'iframe' },
@@ -632,12 +612,6 @@ clearMcpAppResourceHandles();
     'dev builds default to DEFAULT_DEV_WEB_URL'
   );
   assert.match(mainSource, /resolveDurangoWebUrl\(\{\s*isPackaged:\s*app\.isPackaged,\s*env:\s*process\.env\s*\}\)/);
-  assert.match(mainSource, /getAllowedLocalRoots:\s*getAllowedAttachmentLocalRoots/);
-  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'themes'\)\)/);
-  assert.match(mainSource, /addRoot\(browserScreenshotsDirectory\(\)\)/);
-  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'devices',\s*'screenshots'\)\)/);
-  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'bots',\s*'staged-attachments'\)\)/);
-  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'bots',\s*'draft-attachments'\)\)/);
   assert.match(mainSource, /getRemoteAttachmentCacheDir:\s*\(\)\s*=>\s*path\.join\(getAttachmentDirectoryPath\(\),\s*'remote'\)/);
   assert.match(mainSource, /stopTurn:\s*\(input\)\s*=>\s*stopRemoteOwnedThreadTurn\(input\)/);
   assert.match(mainSource, /error\.status\s*=\s*response\.status/);

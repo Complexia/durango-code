@@ -53,30 +53,6 @@ const isInsideDirectory = (candidate, directory) => {
   return candidate.startsWith(prefix);
 };
 
-const resolveCanonicalAllowedRoots = async (getAllowedLocalRoots) => {
-  if (typeof getAllowedLocalRoots !== 'function') return [];
-  let rawRoots = [];
-  try {
-    const value = await getAllowedLocalRoots();
-    if (Array.isArray(value)) rawRoots = value;
-  } catch {
-    return [];
-  }
-  const canonicalRoots = [];
-  for (const rawRoot of rawRoots) {
-    if (typeof rawRoot !== 'string') continue;
-    const trimmed = rawRoot.trim();
-    if (!trimmed || isUnsafeWindowsPath(trimmed)) continue;
-    const expanded = /^~[\\/]/.test(trimmed) ? path.join(os.homedir(), trimmed.slice(2)) : trimmed;
-    if (isUnsafeWindowsPath(expanded)) continue;
-    const canonical = await fs.realpath(path.resolve(expanded)).catch(() => null);
-    if (canonical && !isUnsafeWindowsPath(canonical) && !canonicalRoots.includes(canonical)) {
-      canonicalRoots.push(canonical);
-    }
-  }
-  return canonicalRoots;
-};
-
 const responseSecurityHeaders = (isSvg) => ({
   'content-security-policy': isSvg ? ATTACHMENT_SVG_RESPONSE_CSP : ATTACHMENT_RESPONSE_CSP,
   'x-content-type-options': 'nosniff',
@@ -85,17 +61,17 @@ const responseSecurityHeaders = (isSvg) => ({
 
 /**
  * Protocol handler for `orion-attachment://` requests.
- * Canonicalizes paths via `fs.realpath` so symlinks cannot escape allowed
- * directories (the attachment directory or host-authoritative local roots for
- * media previews), attaches sandbox/nosniff headers, and prevents framing
- * `.svg` documents. When `url.hostname === 'remote'`, fetches media on demand
- * from the paired remote host into the local cache.
+ * Canonicalizes paths via `fs.realpath` so symlinks cannot escape the
+ * attachment directory to serve non-media files, serves local media previews
+ * (images, videos, PDFs) directly from disk while rejecting Windows UNC/device
+ * paths, attaches sandbox/nosniff headers, and prevents framing `.svg`
+ * documents. When `url.hostname === 'remote'`, fetches media on demand from
+ * the paired remote host into the local remote cache dir (strictly contained).
  */
 export const createAttachmentProtocolHandler = ({
   getAttachmentDirectoryPath,
   getRemoteAttachmentCacheDir,
   resolveRemoteMedia,
-  getAllowedLocalRoots,
 }) => async (request) => {
   let fileHandle = null;
   try {
@@ -162,7 +138,7 @@ export const createAttachmentProtocolHandler = ({
       // The renderer may pass several `path` candidates for one media
       // reference (e.g. a relative markdown path resolved against the project
       // dir and against the grok session dir) — serve the first that exists
-      // within the attachment directory or an authorized local root.
+      // within the attachment directory or as a verified local media preview.
       const requestedPaths = url.searchParams.getAll('path');
       const rawAttachmentDir =
         typeof getAttachmentDirectoryPath === 'function' ? getAttachmentDirectoryPath() : null;
@@ -172,10 +148,9 @@ export const createAttachmentProtocolHandler = ({
         !isUnsafeWindowsPath(rawAttachmentDir)
           ? path.resolve(rawAttachmentDir.trim())
           : null;
-      const [canonicalAttachmentDir, canonicalAllowedRoots] = await Promise.all([
-        attachmentDir ? fs.realpath(attachmentDir).catch(() => null) : Promise.resolve(null),
-        resolveCanonicalAllowedRoots(getAllowedLocalRoots),
-      ]);
+      const canonicalAttachmentDir = attachmentDir
+        ? await fs.realpath(attachmentDir).catch(() => null)
+        : null;
       const candidatePaths = [];
       if (requestedPaths.length) {
         for (const requestedPath of requestedPaths) {
@@ -204,13 +179,10 @@ export const createAttachmentProtocolHandler = ({
         const isSavedAttachment = Boolean(
           canonicalAttachmentDir && isInsideDirectory(canonicalCandidate, canonicalAttachmentDir)
         );
-        const isInAllowedLocalRoot = canonicalAllowedRoots.some((root) =>
-          isInsideDirectory(canonicalCandidate, root)
-        );
         const isMediaPreview = mediaPreviewExtensions.has(
           path.extname(canonicalCandidate).toLowerCase()
         );
-        if (!isSavedAttachment && !(isInAllowedLocalRoot && isMediaPreview)) continue;
+        if (!isSavedAttachment && !isMediaPreview) continue;
         const opened = await openVerifiedRegularFile(canonicalCandidate);
         if (opened) {
           filePath = canonicalCandidate;
