@@ -98,8 +98,11 @@ const CONTEXT_ROLES = new Set([
 
 const INTERACTIVE_TEXT_PARENT_ROLES = new Set(['dialog', 'alertdialog', 'heading']);
 
+const EMPTY_STRUCTURAL_ROLES = new Set(['table', 'row', 'rowgroup', 'cell', 'gridcell']);
+const CELL_ROLES = new Set(['cell', 'gridcell']);
+
 const SENSITIVE_QUERY_KEY_RE =
-  /^(?:code|token|access_token|id_token|refresh_token|state|sig|signature|key|api_?key|secret|auth|jwt|session|session_?id|nonce|password|passwd|pwd|credential|oauth_.*)$/i;
+  /^(?:code|token|state|sig|signature|key|apikey|secret|auth|authorization|bearer|cookie|cookies|jwt|session|nonce|password|passwd|pwd|credentials?|oauth[_-].+|(?:[a-z0-9_-]+[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|session[_-]?id|secret(?:[_-]?key)?|private[_-]?key|password|passwd|pwd|passphrase|credentials?|bearer|jwt|token|signature))$/i;
 const OPAQUE_TOKEN_VALUE_RE = /^[A-Za-z0-9._~+/=-]{60,}$/;
 
 export const clampSnapshotMaxChars = (value) => {
@@ -235,7 +238,7 @@ const filterInteractive = (items, parentRole = null) => {
   const out = [];
   for (const item of items) {
     if (item.text !== undefined) {
-      if ((parentRole && INTERACTIVE_TEXT_PARENT_ROLES.has(parentRole)) || item.queryMatched) {
+      if (parentRole && INTERACTIVE_TEXT_PARENT_ROLES.has(parentRole)) {
         out.push(item);
       }
       continue;
@@ -286,6 +289,7 @@ export const buildSnapshot = ({
   notes = [],
   interactiveOnly = false,
   query = '',
+  mode = 'outline',
 }) => {
   let refCount = 0;
 
@@ -350,12 +354,31 @@ export const buildSnapshot = ({
           : null;
       if (ref) refCount += 1;
       let children = childItems();
-      // A control's text children usually repeat its name: drop them.
-      if (name && children.length > 0 && children.every((item) => item.text !== undefined)) {
-        const joined = clean(children.map((item) => item.text).join(' '), TEXT_MAX);
-        if (joined === name || name.includes(joined) || joined.includes(name)) children = [];
+      const roleLower = (role || 'unknown').toLowerCase();
+      let finalName = name;
+      // Compact data-table cells: promote single plain-text children into the cell name,
+      // clear redundant composite cell names when child elements already render the content,
+      // and drop empty unnamed structural table/row/cell wrappers.
+      if (CELL_ROLES.has(roleLower)) {
+        if (!finalName && children.length > 0 && children.every((item) => item.text !== undefined)) {
+          const joined = clean(children.map((item) => item.text).join(' '), NAME_MAX);
+          if (joined) {
+            finalName = joined;
+            children = [];
+          }
+        } else if (finalName && children.some((item) => item.text === undefined)) {
+          finalName = '';
+        }
       }
-      return [{ role: role || 'unknown', name, ref, props: propParts, children }];
+      // A control's text children usually repeat its name: drop them.
+      if (finalName && children.length > 0 && children.every((item) => item.text !== undefined)) {
+        const joined = clean(children.map((item) => item.text).join(' '), TEXT_MAX);
+        if (joined === finalName || finalName.includes(joined) || joined.includes(finalName)) children = [];
+      }
+      if (EMPTY_STRUCTURAL_ROLES.has(roleLower) && !finalName && propParts.length === 0 && children.length === 0) {
+        return [];
+      }
+      return [{ role: role || 'unknown', name: finalName, ref, props: propParts, children }];
     };
 
     const items = [];
@@ -374,6 +397,19 @@ export const buildSnapshot = ({
     });
     if (children.length === 0) continue;
     allItems.push({ role: 'Iframe', name: clean(extra.url || ''), ref: null, props: [], children });
+  }
+
+  if (mode === 'text') {
+    const bodyText = extractReadableTextFromItems(allItems);
+    return formatReadableTextSnapshot({
+      tabId,
+      url,
+      title,
+      bodyText,
+      notes,
+      maxChars,
+      query,
+    });
   }
 
   return formatSnapshotItems({
@@ -404,6 +440,7 @@ export const buildSnapshotFromShadowTree = ({
   notes = [],
   interactiveOnly = false,
   query = '',
+  mode = 'outline',
 }) => {
   let refCount = 0;
 
@@ -443,16 +480,44 @@ export const buildSnapshotFromShadowTree = ({
           : null;
       if (ref) refCount += 1;
       let children = visitList(node.c ?? node.children);
-      if (name && children.length > 0 && children.every((item) => item.text !== undefined)) {
-        const joined = clean(children.map((item) => item.text).join(' '), TEXT_MAX);
-        if (joined === name || name.includes(joined) || joined.includes(name)) children = [];
+      const roleLower = (role || 'unknown').toLowerCase();
+      let finalName = name;
+      if (CELL_ROLES.has(roleLower)) {
+        if (!finalName && children.length > 0 && children.every((item) => item.text !== undefined)) {
+          const joined = clean(children.map((item) => item.text).join(' '), NAME_MAX);
+          if (joined) {
+            finalName = joined;
+            children = [];
+          }
+        } else if (finalName && children.some((item) => item.text === undefined)) {
+          finalName = '';
+        }
       }
-      items.push({ role: role || 'unknown', name, ref, props: propParts, children });
+      if (finalName && children.length > 0 && children.every((item) => item.text !== undefined)) {
+        const joined = clean(children.map((item) => item.text).join(' '), TEXT_MAX);
+        if (joined === finalName || finalName.includes(joined) || joined.includes(finalName)) children = [];
+      }
+      if (EMPTY_STRUCTURAL_ROLES.has(roleLower) && !finalName && propParts.length === 0 && children.length === 0) {
+        continue;
+      }
+      items.push({ role: role || 'unknown', name: finalName, ref, props: propParts, children });
     }
     return mergeText(items);
   };
 
   const allItems = visitList(tree);
+  if (mode === 'text') {
+    const bodyText = extractReadableTextFromItems(allItems);
+    return formatReadableTextSnapshot({
+      tabId,
+      url,
+      title,
+      bodyText,
+      notes,
+      maxChars,
+      query,
+    });
+  }
   return formatSnapshotItems({
     tabId,
     url,
@@ -465,6 +530,34 @@ export const buildSnapshotFromShadowTree = ({
     query,
   });
 };
+
+export const buildReadableTextFromAXTree = ({
+  tabId,
+  url,
+  title,
+  nodes,
+  frames = new Map(),
+  extraFrames = [],
+  maskedNodeIds = new Set(),
+  maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  notes = [],
+  query = '',
+}) =>
+  buildSnapshot({
+    tabId,
+    url,
+    title,
+    nodes,
+    frames,
+    extraFrames,
+    maskedNodeIds,
+    allocateRef: null,
+    maxChars,
+    notes,
+    interactiveOnly: false,
+    query,
+    mode: 'text',
+  });
 
 const serializeSnapshotItems = (items, { budget, headerLen }) => {
   let elementCount = 0;
@@ -520,6 +613,7 @@ const formatSnapshotItems = ({
   notes = [],
   interactiveOnly = false,
   query = '',
+  mode = 'outline',
 }) => {
   const queryRaw = typeof query === 'string' ? query : '';
   const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -600,6 +694,190 @@ const formatSnapshotItems = ({
     lines,
     header,
     ...(baselineSnapshot ? { baselineSnapshot } : {}),
+  };
+};
+
+const CHROME_LANDMARK_ROLES = new Set(['navigation', 'banner', 'contentinfo', 'complementary']);
+const HEADING_LEVEL_RE = /\[level=(\d+)\]/;
+
+/**
+ * Extracts clean readable plain text from an accessibility snapshot item tree
+ * (used as the CDP fallback for `browser_snapshot({ mode: "text" })` when the
+ * Shadow Engine cannot run, e.g. read-only user Chrome tabs or iframes).
+ */
+export const extractReadableTextFromItems = (allItems = []) => {
+  const renderTree = (items, { skipChrome = false } = {}) => {
+    const blocks = [];
+    const inlineBuf = [];
+    const flushInline = () => {
+      if (inlineBuf.length === 0) return;
+      const line = inlineBuf.join(' ').replace(/\s+/g, ' ').trim();
+      inlineBuf.length = 0;
+      if (line) blocks.push(line);
+    };
+
+    const visit = (list) => {
+      for (const item of list ?? []) {
+        if (item.text !== undefined) {
+          if (item.text) inlineBuf.push(item.text);
+          continue;
+        }
+        const roleLower = String(item.role || '').toLowerCase();
+        if (skipChrome && CHROME_LANDMARK_ROLES.has(roleLower)) continue;
+        if (roleLower === 'heading') {
+          flushInline();
+          const levelProp = (item.props ?? []).find((p) => HEADING_LEVEL_RE.test(p));
+          const level = levelProp ? Math.min(6, Math.max(1, Number(HEADING_LEVEL_RE.exec(levelProp)[1]) || 2)) : 2;
+          const headingText =
+            item.name ||
+            (item.children ?? [])
+              .map((c) => (c.text !== undefined ? c.text : c.name || ''))
+              .filter(Boolean)
+              .join(' ');
+          if (headingText) blocks.push(`${'#'.repeat(level)} ${clean(headingText, TEXT_MAX)}`);
+          continue;
+        }
+        if (roleLower === 'listitem') {
+          flushInline();
+          const sub = renderTree(item.children ?? [], { skipChrome });
+          if (sub) {
+            const firstLine = sub.replace(/\n+/g, ' ');
+            blocks.push(`- ${firstLine}`);
+          } else if (item.name) {
+            blocks.push(`- ${item.name}`);
+          }
+          continue;
+        }
+        if (roleLower === 'row') {
+          flushInline();
+          const cellTexts = [];
+          for (const child of item.children ?? []) {
+            const cellText = renderTree(
+              child.children?.length ? child.children : child.name ? [{ text: child.name }] : [],
+              { skipChrome }
+            );
+            if (cellText) cellTexts.push(cellText.replace(/\n+/g, ' '));
+          }
+          if (cellTexts.length > 0) blocks.push(cellTexts.join(' | '));
+          continue;
+        }
+        if (roleLower === 'link' || roleLower === 'button') {
+          if (item.name) inlineBuf.push(item.name);
+          else if (item.children?.length) visit(item.children);
+          continue;
+        }
+        if (roleLower === 'textbox' || roleLower === 'searchbox' || roleLower === 'combobox' || roleLower === 'checkbox' || roleLower === 'radio' || roleLower === 'switch' || roleLower === 'slider' || roleLower === 'img') {
+          continue;
+        }
+        if (roleLower === 'article' || roleLower === 'main' || roleLower === 'region' || roleLower === 'blockquote' || roleLower === 'dialog' || roleLower === 'alertdialog') {
+          flushInline();
+          if (item.children?.length) visit(item.children);
+          else if (item.name) blocks.push(item.name);
+          flushInline();
+          continue;
+        }
+        if (item.children?.length) {
+          visit(item.children);
+        } else if (item.name) {
+          inlineBuf.push(item.name);
+        }
+      }
+    };
+
+    visit(items);
+    flushInline();
+    return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  // Prefer main/article subtree when present and substantial.
+  const findLandmarks = (items, targetRole, out = []) => {
+    for (const item of items ?? []) {
+      if (item.text !== undefined) continue;
+      if (String(item.role || '').toLowerCase() === targetRole) {
+        out.push(item);
+        continue;
+      }
+      if (item.children?.length) findLandmarks(item.children, targetRole, out);
+    }
+    return out;
+  };
+  const mains = findLandmarks(allItems, 'main');
+  if (mains.length === 1) {
+    const mainText = renderTree(mains[0].children ?? [], { skipChrome: false });
+    if (mainText.length >= 120) return mainText;
+  }
+  const articles = findLandmarks(allItems, 'article');
+  if (articles.length === 1) {
+    const artText = renderTree(articles[0].children ?? [], { skipChrome: false });
+    if (artText.length >= 120) return artText;
+  }
+  const bodyNoChrome = renderTree(allItems, { skipChrome: true });
+  if (bodyNoChrome.length >= 80) return bodyNoChrome;
+  return renderTree(allItems, { skipChrome: false });
+};
+
+/**
+ * Formats readable plain-text page content for `browser_snapshot({ mode: "text" })`,
+ * supporting optional `query` paragraph filtering and `maxChars` truncation.
+ */
+export const formatReadableTextSnapshot = ({
+  tabId,
+  url,
+  title,
+  bodyText = '',
+  notes = [],
+  maxChars = SNAPSHOT_DEFAULT_MAX_CHARS,
+  query = '',
+}) => {
+  const resolvedUrl = sanitizeUrl(url);
+  const cleanTitle = clean(title) || '';
+  const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)} (text)`, ...notes];
+  const budget = clampSnapshotMaxChars(maxChars);
+  const queryRaw = typeof query === 'string' ? query : '';
+  const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+  let text = String(bodyText ?? '')
+    .replace(INVISIBLE_CHARS_RE, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (queryTokens.length > 0 && text) {
+    const blocks = text.split(/\n{2,}/);
+    const matched = blocks.filter((block) => {
+      const lower = block.toLowerCase();
+      return queryTokens.every((token) => lower.includes(token));
+    });
+    text = matched.join('\n\n');
+  }
+
+  if (!text) {
+    text =
+      queryTokens.length > 0
+        ? `(no text matched query ${JSON.stringify(queryRaw)})`
+        : '(the page has no readable text yet)';
+  }
+
+  const headerText = header.join('\n');
+  const maxBodyChars = Math.max(200, budget - headerText.length - 80);
+  let truncated = false;
+  let finalBody = text;
+  if (finalBody.length > maxBodyChars) {
+    truncated = true;
+    finalBody = `${finalBody.slice(0, maxBodyChars).trimEnd()}\n… (truncated at ${budget} chars; pass a larger max_chars, up to ${SNAPSHOT_MAX_MAX_CHARS}, or a query to narrow)`;
+  }
+
+  const fullText = `${headerText}\n\n${finalBody}`;
+  return {
+    text: fullText,
+    refCount: 0,
+    lineCount: finalBody.split('\n').length,
+    truncatedLines: truncated ? 1 : 0,
+    url: resolvedUrl,
+    title: cleanTitle,
+    lines: finalBody.split('\n'),
+    header,
+    mode: 'text',
   };
 };
 

@@ -1164,6 +1164,11 @@ export const createChromeBridge = ({
       return redactSecrets(next);
     };
 
+    tab.getNetworkPageEpoch = () =>
+      typeof tab.networkPageEpoch === 'number' && Number.isFinite(tab.networkPageEpoch)
+        ? Math.max(tab.networkPageEpoch, tab.telemetry.getPageEpoch())
+        : tab.telemetry.getPageEpoch();
+
     tab.getNetwork = async ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
       const targetReqId = requestId !== null && requestId !== undefined ? String(requestId).trim() : '';
       if (isConnected()) {
@@ -1177,6 +1182,9 @@ export const createChromeBridge = ({
             ...(targetReqId ? { requestId: targetReqId } : {}),
           };
           const res = await rpc('get_telemetry', rpcParams, 5_000);
+          if (typeof res?.pageEpoch === 'number' && Number.isFinite(res.pageEpoch)) {
+            tab.networkPageEpoch = res.pageEpoch;
+          }
           if (Array.isArray(res?.entries)) {
             const local = tab.telemetry.getNetwork({ failedOnly, clear });
             const combined =
@@ -1578,6 +1586,10 @@ export const createChromeBridge = ({
         if (typeof params.frame?.id === 'string' && params.frame.id) tab.mainFrameId = params.frame.id;
         if (typeof params.frame?.url === 'string') tab.url = params.frame.url;
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
+        tab.telemetry.markNavigation({
+          frameId: params.frame?.id ?? null,
+          loaderId: params.frame?.loaderId ?? null,
+        });
         if (tab.pendingPress) tab.pendingPress.cancel = true;
         tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();

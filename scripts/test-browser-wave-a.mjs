@@ -835,6 +835,8 @@ try {
       }
     }
 
+    let createdWindowOpts = null;
+    const debuggerEventListeners = [];
     const bgSandbox = {
       console,
       crypto,
@@ -845,7 +847,7 @@ try {
         runtime: {
           id: DURANGO_CHROME_EXTENSION_ID,
           lastError: null,
-          getManifest: () => ({ version: '1.2.0' }),
+          getManifest: () => ({ version: '1.2.1' }),
           connectNative: () => {
             const p = {
               posted: [],
@@ -875,6 +877,7 @@ try {
         tabGroups: { query: async () => [], update: async () => {} },
         windows: {
           create: async (opts) => {
+            createdWindowOpts = opts;
             const tab = { id: nextTab++, windowId: 2, url: opts.url, title: '', active: true, status: 'complete' };
             fakeWins.set(2, { id: 2, focused: false, tabs: [tab] });
             fakeTabs.set(tab.id, tab);
@@ -907,8 +910,13 @@ try {
         debugger: {
           attach: async () => {},
           detach: async () => {},
-          sendCommand: async () => ({ ok: true }),
-          onEvent: { addListener: () => {} },
+          sendCommand: async (_target, method, params) => {
+            if (method === 'Network.getResponseBody' && params?.requestId === 'doc-json-1') {
+              return { body: JSON.stringify({ url: 'https://httpbin.org/get', 'x-algolia-api-key': 'alg-secret' }) };
+            }
+            return { ok: true };
+          },
+          onEvent: { addListener: (fn) => debuggerEventListeners.push(fn) },
           onDetach: { addListener: () => {} },
         },
       },
@@ -927,6 +935,55 @@ try {
     const openWsReply = mockWsInstance.sent.find((m) => m.id === 1);
     assert.equal(openWsReply?.ok, true);
     const wsAgentTabId = openWsReply.result.tab.tabId;
+    assert.equal(createdWindowOpts?.width, 1440, 'dedicated agent Chrome window defaults to 1440px width');
+    assert.equal(createdWindowOpts?.height, 900, 'dedicated agent Chrome window defaults to 900px height');
+
+    // Attach debugger & verify background.js captures direct JSON Document across Page.frameNavigated,
+    // tracks pageEpoch, and redacts x-algolia-api-key in URLs & JSON bodies.
+    mockWsInstance.deliver({ id: 10, method: 'cdp_attach', params: { tabId: wsAgentTabId } });
+    await sleep(20);
+    const emitDbg = (method, params) => debuggerEventListeners.forEach((fn) => fn({ tabId: wsAgentTabId }, method, params));
+    emitDbg('Network.requestWillBeSent', {
+      requestId: 'gh-req',
+      type: 'Fetch',
+      request: { method: 'GET', url: 'https://api.algolia.net/1/q?x-algolia-api-key=secret_key_val&q=test' },
+    });
+    emitDbg('Network.responseReceived', {
+      requestId: 'gh-req',
+      type: 'Fetch',
+      response: { status: 200, statusText: 'OK', mimeType: 'application/json', url: 'https://api.algolia.net/1/q?x-algolia-api-key=secret_key_val&q=test' },
+    });
+    emitDbg('Network.requestWillBeSent', {
+      requestId: 'doc-json-1',
+      loaderId: 'doc-json-1',
+      frameId: 'main-f',
+      type: 'Document',
+      request: { method: 'GET', url: 'https://httpbin.org/get' },
+    });
+    emitDbg('Network.responseReceived', {
+      requestId: 'doc-json-1',
+      type: 'Document',
+      response: { status: 200, statusText: 'OK', mimeType: 'application/json', url: 'https://httpbin.org/get' },
+    });
+    emitDbg('Page.frameNavigated', { frame: { id: 'main-f', loaderId: 'doc-json-1', url: 'https://httpbin.org/get' } });
+    emitDbg('Network.loadingFinished', { requestId: 'doc-json-1', encodedDataLength: 80 });
+    await sleep(30);
+    mockWsInstance.deliver({ id: 11, method: 'get_telemetry', params: { tabId: wsAgentTabId, kind: 'network', includeBody: true } });
+    await sleep(20);
+    const telReply = mockWsInstance.sent.find((m) => m.id === 11);
+    assert.equal(telReply?.ok, true);
+    assert.equal(telReply.result.pageEpoch, 1);
+    const algEntry = telReply.result.entries.find((e) => e.requestId === 'gh-req');
+    assert.ok(algEntry);
+    assert.doesNotMatch(algEntry.url, /secret_key_val/, 'background.js redacts x-algolia-api-key query param');
+    assert.match(algEntry.url, /q=test/);
+    assert.equal(algEntry.pageEpoch, 0);
+    const docEntry = telReply.result.entries.find((e) => e.requestId === 'doc-json-1');
+    assert.ok(docEntry, 'background.js recorded Document request');
+    assert.equal(docEntry.pageEpoch, 1, 'Document request belongs to new pageEpoch');
+    assert.equal(docEntry.hasJsonBody, true, 'background.js captured JSON Document body across Page.frameNavigated');
+    assert.equal(docEntry.jsonBody?.url, 'https://httpbin.org/get');
+    assert.equal(docEntry.jsonBody?.['x-algolia-api-key'], '[redacted]');
 
     // Trigger Take Over from popup and immediately deliver mutating CDP over WS in the SAME tick!
     const popupDone = new Promise((resolve) => {
@@ -1881,6 +1938,248 @@ try {
         /is no longer on the page/,
         'ambiguous detached ref (2 matching buttons) refuses to guess'
       );
+
+      // 8. Browser polish regression tests:
+      //    (a) JSON Document capture, current-page network scoping, and *-api-key query redaction
+      //    (b) Strict interactive_only + query filtering (no stray static text)
+      //    (c) Layout-table compaction vs data-table preservation
+      //    (d) Plain-text read mode (`mode: "text"`) via Shadow Engine & CDP fallback
+      assert.equal(
+        isCapturableJsonResponse({
+          type: 'Document',
+          mimeType: 'application/json; charset=utf-8',
+          url: 'https://httpbin.org/get',
+          status: 200,
+        }),
+        true,
+        'direct JSON Document navigation is captured'
+      );
+      assert.equal(
+        isCapturableJsonResponse({
+          type: 'Document',
+          mimeType: 'text/html; charset=utf-8',
+          url: 'https://example.com/graphql',
+          status: 200,
+        }),
+        false,
+        'HTML Document at /graphql is not treated as JSON'
+      );
+
+      const scrubbedAlgolia = sanitizeCapturedUrl(
+        'https://latency.algolia.net/1/indexes/docs/query?x-algolia-api-key=pub987654&google_api_key=g123&x-auth-token=tok1&client-secret=sec2&q=model+context+protocol&page=2'
+      );
+      assert.doesNotMatch(scrubbedAlgolia, /pub987654/, 'x-algolia-api-key query param redacted');
+      assert.doesNotMatch(scrubbedAlgolia, /g123/, 'google_api_key query param redacted');
+      assert.doesNotMatch(scrubbedAlgolia, /tok1/, 'x-auth-token query param redacted');
+      assert.doesNotMatch(scrubbedAlgolia, /sec2/, 'client-secret query param redacted');
+      assert.match(scrubbedAlgolia, /q=model\+context\+protocol/, 'benign search query preserved');
+      assert.match(scrubbedAlgolia, /page=2/, 'benign pagination param preserved');
+
+      const scrubbedJsonKeys = redactJsonSecrets({
+        'x-algolia-api-key': 'alg123',
+        service_api_key: 'svc456',
+        search_query: 'durango',
+      });
+      assert.equal(scrubbedJsonKeys['x-algolia-api-key'], '[redacted]');
+      assert.equal(scrubbedJsonKeys.service_api_key, '[redacted]');
+      assert.equal(scrubbedJsonKeys.search_query, 'durango');
+
+      // Page-navigation scoping in queryCapturedNetwork & formatCapturedNetworkOutput
+      const multiPageEntries = [
+        {
+          requestId: 'gh-1',
+          method: 'GET',
+          url: 'https://github.com/api/feed',
+          type: 'Fetch',
+          status: 200,
+          mimeType: 'application/json',
+          hasJsonBody: true,
+          jsonBody: { items: [{ id: 1 }] },
+          pageEpoch: 1,
+        },
+        {
+          requestId: 'hb-1',
+          method: 'GET',
+          url: 'https://httpbin.org/get',
+          type: 'Document',
+          status: 200,
+          mimeType: 'application/json',
+          hasJsonBody: true,
+          jsonBody: { url: 'https://httpbin.org/get' },
+          pageEpoch: 2,
+        },
+      ];
+      const curPageOnly = queryCapturedNetwork(multiPageEntries, { jsonOnly: true, currentPageEpoch: 2 });
+      assert.equal(curPageOnly.entries.length, 1, 'default network query scopes to current page');
+      assert.equal(curPageOnly.entries[0].requestId, 'hb-1');
+      assert.equal(curPageOnly.hiddenEarlierPageCount, 1);
+      const curPageFmt = formatCapturedNetworkOutput(curPageOnly, { tabId: 'c1' });
+      assert.match(curPageFmt, /httpbin\.org\/get/);
+      assert.doesNotMatch(curPageFmt, /github\.com/);
+      assert.match(curPageFmt, /1 earlier-page request hidden \(pass all_pages: true\)/);
+
+      const allPagesRes = queryCapturedNetwork(multiPageEntries, { jsonOnly: true, allPages: true, currentPageEpoch: 2 });
+      assert.equal(allPagesRes.entries.length, 2, 'all_pages: true returns all buffered pages');
+      const allPagesFmt = formatCapturedNetworkOutput(allPagesRes, { tabId: 'c1' });
+      assert.match(allPagesFmt, /--- earlier page #1 ---/);
+      assert.match(allPagesFmt, /--- current page ---/);
+
+      const emptyNewPage = queryCapturedNetwork(multiPageEntries, { currentPageEpoch: 3 });
+      assert.equal(emptyNewPage.entries.length, 0, 'new page with no traffic does not leak stale entries');
+      assert.equal(emptyNewPage.hiddenEarlierPageCount, 2);
+      const emptyNewPageFmt = formatCapturedNetworkOutput(emptyNewPage, { tabId: 'c1' });
+      assert.match(emptyNewPageFmt, /2 earlier-page requests hidden; pass all_pages: true/);
+
+      // Strict interactive_only + query: plain text containing "search" MUST NOT leak into interactive-only snapshot!
+      const strayParagraph = ergDom.makeNode('p');
+      strayParagraph.appendChild(ergDom.makeText('You can search thousands of articles on this site.'));
+      ergDom.body.appendChild(strayParagraph);
+      ergDom.triggerMutation(ergDom.body, [strayParagraph]);
+      const strictInteractive = await snapshotTab(ergTab, {
+        preserveRefs: true,
+        interactiveOnly: true,
+        query: 'search',
+      });
+      assert.match(strictInteractive.text, /combobox "Search Wikipedia"/);
+      assert.doesNotMatch(
+        strictInteractive.text,
+        /thousands of articles/,
+        'interactive_only + query must not leak matching static text nodes'
+      );
+
+      // Layout-table compaction (HN-style nested tables + empty spacer rows) vs real data table
+      const tableDom = createSyntheticDom();
+      const outerLayout = tableDom.makeNode('table');
+      const outerTr1 = tableDom.makeNode('tr');
+      const outerTd1 = tableDom.makeNode('td');
+      const innerLayout = tableDom.makeNode('table');
+      const storyRow = tableDom.makeNode('tr');
+      const rankTd = tableDom.makeNode('td');
+      rankTd.appendChild(tableDom.makeText('1.'));
+      const titleTd = tableDom.makeNode('td');
+      const storyLink = tableDom.makeNode('a', { attrs: { href: 'https://story.example.com' } });
+      storyLink.appendChild(tableDom.makeText('Compact outlines save tokens'));
+      titleTd.appendChild(storyLink);
+      storyRow.appendChild(rankTd);
+      storyRow.appendChild(titleTd);
+      const spacerRow = tableDom.makeNode('tr');
+      const spacerTd = tableDom.makeNode('td');
+      spacerRow.appendChild(spacerTd);
+      innerLayout.appendChild(storyRow);
+      innerLayout.appendChild(spacerRow);
+      outerTd1.appendChild(innerLayout);
+      outerTr1.appendChild(outerTd1);
+      outerLayout.appendChild(outerTr1);
+      tableDom.body.appendChild(outerLayout);
+
+      const dataTable = tableDom.makeNode('table');
+      const thead = tableDom.makeNode('thead');
+      const headTr = tableDom.makeNode('tr');
+      const th1 = tableDom.makeNode('th');
+      th1.appendChild(tableDom.makeText('Metric'));
+      const th2 = tableDom.makeNode('th');
+      th2.appendChild(tableDom.makeText('Value'));
+      headTr.appendChild(th1);
+      headTr.appendChild(th2);
+      thead.appendChild(headTr);
+      dataTable.tHead = thead;
+      dataTable.appendChild(thead);
+      const bodyTr = tableDom.makeNode('tr');
+      const metricTd = tableDom.makeNode('td');
+      metricTd.appendChild(tableDom.makeText('Latency'));
+      const valTd = tableDom.makeNode('td');
+      const valLink = tableDom.makeNode('a', { attrs: { href: '/metrics' } });
+      valLink.appendChild(tableDom.makeText('12ms'));
+      valTd.appendChild(valLink);
+      bodyTr.appendChild(metricTd);
+      bodyTr.appendChild(valTd);
+      dataTable.appendChild(bodyTr);
+      tableDom.body.appendChild(dataTable);
+
+      const mainEl = tableDom.makeNode('main');
+      const h1 = tableDom.makeNode('h1');
+      h1.appendChild(tableDom.makeText('Model Context Protocol'));
+      const p1 = tableDom.makeNode('p');
+      p1.appendChild(
+        tableDom.makeText(
+          'The Model Context Protocol is an open standard introduced to standardize how AI systems integrate with external tools and data sources cleanly.'
+        )
+      );
+      const p2 = tableDom.makeNode('p');
+      p2.appendChild(tableDom.makeText('Secondary paragraph about unrelated architecture topics.'));
+      const pwInput = tableDom.makeNode('input', { type: 'password' });
+      pwInput.value = 'SuperSecretPassword!';
+      mainEl.appendChild(h1);
+      mainEl.appendChild(p1);
+      mainEl.appendChild(p2);
+      mainEl.appendChild(pwInput);
+      const navEl = tableDom.makeNode('nav');
+      navEl.appendChild(tableDom.makeText('Top Navigation Chrome Skip Link'));
+      tableDom.body.appendChild(navEl);
+      tableDom.body.appendChild(mainEl);
+
+      const tableWin = tableDom.makeWindow();
+      const tableIsolated = vm.createContext({
+        window: tableWin,
+        document: tableDom.doc,
+        location: { href: 'https://news.example.com/' },
+        MutationObserver: tableDom.FakeMutationObserver,
+        Element: { prototype: {} },
+        Node: { prototype: {} },
+        HTMLElement: { prototype: {} },
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        setTimeout,
+        clearTimeout,
+      });
+      const tableTab = {
+        id: 't100',
+        backend: 'builtin',
+        url: 'https://news.example.com/',
+        title: 'News',
+        navEpoch: 1,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://news.example.com/',
+        getTitle: () => 'News',
+        isLoading: () => false,
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame-table' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 99 };
+            if (method === 'Runtime.evaluate') {
+              const val = vm.runInContext(params.expression, tableIsolated);
+              return { result: { value: val } };
+            }
+            return {};
+          },
+        },
+      };
+
+      const compactOutline = await snapshotTab(tableTab, { preserveRefs: true });
+      assert.match(compactOutline.text, /link "Compact outlines save tokens"/);
+      // Nested layout tables must NOT emit repetitive cell summaries or empty spacer rows
+      const tableRoleMatches = compactOutline.text.match(/- table\b/g) || [];
+      assert.equal(tableRoleMatches.length, 1, 'only the real data table emits role=table; layout tables flatten');
+      assert.match(compactOutline.text, /- columnheader "Metric"/, 'data table headers preserved');
+      assert.match(compactOutline.text, /- cell "Latency"/, 'plain-text data cell compacted to 1 line');
+      assert.doesNotMatch(
+        compactOutline.text,
+        /- cell "12ms"/,
+        'rich cell containing a link does not duplicate link text as cell name'
+      );
+
+      // Plain-text mode via Shadow Engine
+      const textSnap = await snapshotTab(tableTab, { mode: 'text' });
+      assert.equal(textSnap.mode, 'text');
+      assert.match(textSnap.text, /# Model Context Protocol/);
+      assert.match(textSnap.text, /open standard introduced to standardize/);
+      assert.doesNotMatch(textSnap.text, /Top Navigation Chrome/, 'text mode prefers <main> and omits <nav> chrome');
+      assert.doesNotMatch(textSnap.text, /SuperSecretPassword!/, 'text mode never leaks password inputs');
+
+      const filteredTextSnap = await snapshotTab(tableTab, { mode: 'text', query: 'open standard' });
+      assert.match(filteredTextSnap.text, /open standard introduced/);
+      assert.doesNotMatch(filteredTextSnap.text, /unrelated architecture topics/, 'text mode query filters paragraphs');
     }
   }
 

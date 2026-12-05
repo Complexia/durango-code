@@ -1944,16 +1944,39 @@ try {
       });
       assert.doesNotMatch(interactiveSnap.text, /TAIL_MARKER/, 'normal interactive pages keep 400-char text cap');
 
-      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.0')
+      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.1')
       const extStatus = getChromeExtensionStatus({
         userDataDir: path.join(testRoot, 'userData'),
         bridge,
         extensionDir: path.resolve('extensions', 'chrome'),
       });
       assert.equal(extStatus.extensionVersion, '1.0.0');
-      assert.equal(extStatus.expectedExtensionVersion, '1.2.0');
+      assert.equal(extStatus.expectedExtensionVersion, '1.2.1');
       assert.equal(extStatus.extensionOutdated, true);
       assert.match(extStatus.detail, /reload extension/i);
+
+      // Compact tab URL redaction catches *-api-key query params consistently
+      const compactAlgolia = formatCompactTabUrl(
+        'https://latency.algolia.net/1/indexes/docs/query?x-algolia-api-key=secret123&q=mcp'
+      );
+      assert.doesNotMatch(compactAlgolia, /secret123/, 'formatCompactTabUrl redacts x-algolia-api-key');
+      assert.match(compactAlgolia, /q=mcp/, 'formatCompactTabUrl preserves normal query params');
+
+      // CDP fallback for browser_snapshot({ mode: "text" }) (e.g. read-only / non-shadow tabs)
+      const textToolRes = await runBrowserTool('browser_snapshot', { tab: 'c2', mode: 'text' }, CHROME_CTX);
+      assert.equal(textToolRes.ok, true, textToolRes.text);
+      assert.match(textToolRes.text, /\(text\)/);
+      assert.doesNotMatch(textToolRes.text, /\[ref=e\d+\]/, 'text mode omits snapshot refs');
+
+      // browser_repl page.text() helper
+      const replText = await runBrowserTool(
+        'browser_repl',
+        { tab: 'c2', code: 'const t = await page.text(); return { hasText: typeof t.text === "string", refLen: t.refs.length };' },
+        CHROME_CTX
+      );
+      assert.equal(replText.ok, true, replText.text);
+      assert.match(replText.text, /"hasText": true/);
+      assert.match(replText.text, /"refLen": 0/);
 
       // browser_repl end-to-end: multi-step flow + persistent state + sandbox hardening + read-only block
       const replRo = await runBrowserTool('browser_repl', { code: 'return 1' }, { threadId: 'thread-a', accessMode: 'read-only', browserMode: 'durango-chrome' });

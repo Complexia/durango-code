@@ -389,6 +389,11 @@ function runBrowserReplWorker(req) {
           const res = await runTool('browser_snapshot', withTab(isPlainObj(opts) ? opts : {}));
           return attachTextToString(res);
         },
+        async text(opts) {
+          const args = isPlainObj(opts) ? Object.assign({}, opts, { mode: 'text' }) : { mode: 'text' };
+          const res = await runTool('browser_snapshot', withTab(args));
+          return attachTextToString(res);
+        },
         async find(query, opts) {
           let args;
           if (isPlainObj(query) && opts === undefined) {

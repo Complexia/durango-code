@@ -361,6 +361,7 @@ export const createBrowserManager = ({
       tab.capturedResponseBytes = 0;
       tab.pendingCapturableRequests.clear();
     };
+    tab.getNetworkPageEpoch = () => tab.telemetry.getPageEpoch();
     tab.getNetwork = ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
       const targetReqId = requestId !== null && requestId !== undefined ? String(requestId).trim() || null : null;
       const entries = tab.telemetry.getNetwork({ failedOnly, clear });
@@ -447,14 +448,23 @@ export const createBrowserManager = ({
       onNavigationStarted: () => {
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
       },
-      onMainFrameNavigated: () => {
+      onMainFrameNavigated: (_url, frame) => {
         tab.navEpoch = (tab.navEpoch ?? 0) + 1;
         tab.lastNavCommittedAt = Date.now();
         abandonPendingPress();
         invalidateShadowEngine(tab);
         tab.inFlightNetwork.clear();
-        tab.captureEpoch = (tab.captureEpoch || 0) + 1;
-        tab.pendingCapturableRequests.clear();
+        const curPageEpoch = tab.telemetry.markNavigation({
+          frameId: frame?.id ?? null,
+          loaderId: frame?.loaderId ?? null,
+        });
+        // Drop pending body fetches from earlier pages, while keeping the
+        // committing Document's own JSON response (whose pageEpoch === curPageEpoch).
+        for (const [reqId, reqPageEpoch] of [...tab.pendingCapturableRequests.entries()]) {
+          if (reqPageEpoch < curPageEpoch) {
+            tab.pendingCapturableRequests.delete(reqId);
+          }
+        }
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
@@ -479,7 +489,7 @@ export const createBrowserManager = ({
             status: params?.response?.status,
           })
         ) {
-          tab.pendingCapturableRequests.set(reqId, true);
+          tab.pendingCapturableRequests.set(reqId, tab.telemetry.getPageEpoch());
           while (tab.pendingCapturableRequests.size > 200) {
             const oldest = tab.pendingCapturableRequests.keys().next().value;
             if (oldest === undefined) break;
@@ -491,14 +501,23 @@ export const createBrowserManager = ({
         const reqId = String(params?.requestId ?? '');
         if (!reqId) return;
         tab.inFlightNetwork.onRequestEnd(reqId);
-        if (!tab.pendingCapturableRequests.delete(reqId)) return;
+        const reqPageEpoch = tab.pendingCapturableRequests.get(reqId);
+        if (reqPageEpoch === undefined) return;
+        tab.pendingCapturableRequests.delete(reqId);
         const encodedLen = Number(params?.encodedDataLength);
         if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
-        const epoch = tab.captureEpoch || 0;
+        const clearEpoch = tab.captureEpoch || 0;
         void tab.cdp
           .send('Network.getResponseBody', { requestId: reqId }, 2_000)
           .then((res) => {
-            if (!tabs.has(tab.id) || (tab.captureEpoch || 0) !== epoch || typeof res?.body !== 'string') return;
+            if (
+              !tabs.has(tab.id) ||
+              (tab.captureEpoch || 0) !== clearEpoch ||
+              tab.telemetry.getPageEpoch() !== reqPageEpoch ||
+              typeof res?.body !== 'string'
+            ) {
+              return;
+            }
             const parsed = parseAndScrubResponseBody(res.body, {
               base64Encoded: res.base64Encoded === true,
               redactString: (text) => redactSecrets(text),

@@ -23,6 +23,10 @@ const SENSITIVE_QUERY_PARAM_NAMES = new Set([
   'apikey',
   'secret',
   'auth',
+  'authorization',
+  'bearer',
+  'cookie',
+  'cookies',
   'jwt',
   'session',
   'session_id',
@@ -31,10 +35,14 @@ const SENSITIVE_QUERY_PARAM_NAMES = new Set([
   'passwd',
   'pwd',
   'credential',
+  'credentials',
 ]);
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:oauth[_-].+|(?:[a-z0-9_-]+[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|session[_-]?id|secret(?:[_-]?key)?|private[_-]?key|password|passwd|pwd|passphrase|credentials?|bearer|jwt|token|signature))$/i;
+
 const SENSITIVE_JSON_KEY_RE =
-  /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|api[_-]?key|x[-_]?api[-_]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
+  /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|(?:[a-z0-9_-]+[_-])?api[_-]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
 
 const DSR_REF_RE = /dsr_[a-zA-Z0-9_-]+/g;
 const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
@@ -56,7 +64,7 @@ const GRAPHQL_URL_RE = /\/graphql(?:\b|\/|\?|$)/i;
 const isSensitiveParamName = (name) => {
   const lower = String(name ?? '').trim().toLowerCase();
   if (!lower) return false;
-  return SENSITIVE_QUERY_PARAM_NAMES.has(lower) || lower.startsWith('oauth_');
+  return SENSITIVE_QUERY_PARAM_NAMES.has(lower) || SENSITIVE_QUERY_PARAM_RE.test(lower);
 };
 
 const isOpaqueLongValue = (value) => {
@@ -154,7 +162,8 @@ export const isCapturableJsonResponse = ({ mimeType, url, type, status } = {}) =
   if (status === 204 || status === 304) return false;
 
   const resourceType = String(type ?? '').trim().toLowerCase();
-  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr') return false;
+  const isDocument = resourceType === 'document';
+  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr' && !isDocument) return false;
 
   const urlStr = String(url ?? '');
   if (urlStr) {
@@ -175,7 +184,9 @@ export const isCapturableJsonResponse = ({ mimeType, url, type, status } = {}) =
     }
   }
 
-  if (urlStr && GRAPHQL_URL_RE.test(urlStr)) {
+  // Only treat GraphQL URLs without a JSON MIME type as capturable for XHR/Fetch,
+  // never for HTML Document navigations that happen to live at a /graphql path.
+  if (!isDocument && urlStr && GRAPHQL_URL_RE.test(urlStr)) {
     return true;
   }
 
@@ -457,6 +468,8 @@ export const queryCapturedNetwork = (
     limit = null,
     offset = 0,
     includeBody = false,
+    allPages = false,
+    currentPageEpoch = null,
     redactString,
   } = {}
 ) => {
@@ -472,12 +485,40 @@ export const queryCapturedNetwork = (
       ? Math.floor(Number(limit))
       : null;
 
+  let maxObservedPageEpoch = null;
+  for (const rawEntry of list) {
+    if (rawEntry && typeof rawEntry === 'object' && typeof rawEntry.pageEpoch === 'number' && Number.isFinite(rawEntry.pageEpoch)) {
+      if (maxObservedPageEpoch === null || rawEntry.pageEpoch > maxObservedPageEpoch) {
+        maxObservedPageEpoch = rawEntry.pageEpoch;
+      }
+    }
+  }
+  const explicitPageEpoch =
+    currentPageEpoch !== null && currentPageEpoch !== undefined && Number.isFinite(Number(currentPageEpoch))
+      ? Number(currentPageEpoch)
+      : null;
+  const effectivePageEpoch =
+    explicitPageEpoch !== null && maxObservedPageEpoch !== null
+      ? Math.max(explicitPageEpoch, maxObservedPageEpoch)
+      : maxObservedPageEpoch;
+  const scopeToCurrentPage = allPages !== true && !normRequestId && effectivePageEpoch !== null;
+
   const detailMode = Boolean(normRequestId || includeBody === true || normPath);
   const slicePayloadArray = Boolean(normRequestId || normPath);
   const filtered = [];
+  let hiddenEarlierPageCount = 0;
 
   for (const rawEntry of list) {
     if (!rawEntry || typeof rawEntry !== 'object') continue;
+    if (
+      scopeToCurrentPage &&
+      typeof rawEntry.pageEpoch === 'number' &&
+      Number.isFinite(rawEntry.pageEpoch) &&
+      rawEntry.pageEpoch < effectivePageEpoch
+    ) {
+      hiddenEarlierPageCount += 1;
+      continue;
+    }
     if (failedOnly === true && rawEntry.failed !== true) continue;
 
     const sanitizedUrl = sanitizeCapturedUrl(rawEntry.url || '', { redactString });
@@ -566,6 +607,8 @@ export const queryCapturedNetwork = (
     entries: pageEntries,
     totalCount: list.length,
     matchedCount: filtered.length,
+    hiddenEarlierPageCount,
+    ...(effectivePageEpoch !== null ? { currentPageEpoch: effectivePageEpoch } : {}),
     filters: {
       failedOnly: failedOnly === true,
       urlIncludes: normUrlIncludes,
@@ -577,6 +620,7 @@ export const queryCapturedNetwork = (
       limit: maxLimit,
       offset: startOffset,
       includeBody: includeBody === true,
+      allPages: allPages === true,
     },
   };
 };
@@ -607,6 +651,11 @@ export const formatCapturedNetworkOutput = (
   const entries = Array.isArray(result.entries) ? result.entries : [];
   const filters = result.filters || {};
   const tabLabel = tabId ? ` in tab ${tabId}` : '';
+  const hiddenEarlier = Number(result.hiddenEarlierPageCount) || 0;
+  const hiddenHint =
+    hiddenEarlier > 0
+      ? ` (${hiddenEarlier} earlier-page request${hiddenEarlier === 1 ? '' : 's'} hidden; pass all_pages: true to include ${hiddenEarlier === 1 ? 'it' : 'them'})`
+      : '';
 
   if (entries.length === 0) {
     if (filters.requestId) {
@@ -614,12 +663,12 @@ export const formatCapturedNetworkOutput = (
     }
     const hasExtraFilter = Boolean(filters.urlIncludes || filters.method || filters.jsonOnly || filters.query);
     if (filters.failedOnly && !hasExtraFilter) {
-      return `No failed network requests recorded${tabLabel}.`;
+      return `No failed network requests recorded${tabLabel}${hiddenHint}.`;
     }
     if (hasExtraFilter) {
-      return `No matching network requests recorded${tabLabel}.`;
+      return `No matching network requests recorded${tabLabel}${hiddenHint}.`;
     }
-    return `No network requests recorded${tabLabel}.`;
+    return `No network requests recorded${tabLabel}${hiddenHint}.`;
   }
 
   let rawOutput;
@@ -652,8 +701,29 @@ export const formatCapturedNetworkOutput = (
       result.matchedCount > entries.length
         ? `${entries.length} of ${result.matchedCount}`
         : `${entries.length}`;
-    const lines = entries.map(formatEntryLine);
-    rawOutput = [`Network requests${tabLabel} (${countLabel}):`, ...lines].join('\n');
+    const distinctEpochs = new Set(
+      entries
+        .map((e) => e.pageEpoch)
+        .filter((epoch) => typeof epoch === 'number' && Number.isFinite(epoch))
+    );
+    const showPageBoundaries = filters.allPages === true && distinctEpochs.size > 1;
+    const lines = [];
+    let lastEpoch = null;
+    for (const entry of entries) {
+      if (showPageBoundaries && typeof entry.pageEpoch === 'number' && entry.pageEpoch !== lastEpoch) {
+        const isCurrent =
+          typeof result.currentPageEpoch === 'number' && entry.pageEpoch === result.currentPageEpoch;
+        const pageLabel = isCurrent ? 'current page' : `earlier page #${entry.pageEpoch}`;
+        lines.push(`--- ${pageLabel} ---`);
+        lastEpoch = entry.pageEpoch;
+      }
+      lines.push(formatEntryLine(entry));
+    }
+    const earlierSuffix =
+      hiddenEarlier > 0
+        ? ` · ${hiddenEarlier} earlier-page request${hiddenEarlier === 1 ? '' : 's'} hidden (pass all_pages: true)`
+        : '';
+    rawOutput = [`Network requests${tabLabel} (${countLabel}${earlierSuffix}):`, ...lines].join('\n');
   }
 
   // Always scrub secrets BEFORE truncating so partial secret substrings never survive.

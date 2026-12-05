@@ -6,7 +6,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { beginRefGeneration, getRefMeta, resolveRef } from './policy.js';
-import { buildSnapshot, buildSnapshotFromShadowTree, diffSnapshot } from './snapshot.js';
+import {
+  buildReadableTextFromAXTree,
+  buildSnapshot,
+  buildSnapshotFromShadowTree,
+  diffSnapshot,
+  formatReadableTextSnapshot,
+} from './snapshot.js';
 import {
   formatCapturedNetworkOutput,
   queryCapturedNetwork,
@@ -25,6 +31,7 @@ import {
   shadowSelectOption,
   shadowSettle,
   shadowSnapshot,
+  shadowExtractText,
 } from './shadow-engine.js';
 
 const isInsidePath = (child, parent) => {
@@ -116,6 +123,23 @@ export const createTabTelemetry = ({
   let consoleEntries = [];
   let networkEntries = [];
   const networkById = new Map();
+  let pageEpoch = 0;
+  let mainFrameId = null;
+  let currentLoaderId = null;
+
+  const markNavigation = ({ frameId = null, loaderId = null } = {}) => {
+    const normFrame = typeof frameId === 'string' && frameId ? frameId : null;
+    const normLoader = typeof loaderId === 'string' && loaderId ? loaderId : null;
+    if (normFrame) mainFrameId = normFrame;
+    if (normLoader && normLoader === currentLoaderId) {
+      return pageEpoch;
+    }
+    pageEpoch += 1;
+    currentLoaderId = normLoader;
+    return pageEpoch;
+  };
+
+  const getPageEpoch = () => pageEpoch;
 
   const recordConsole = (params = {}) => {
     const args = Array.isArray(params.args) ? params.args : [];
@@ -136,12 +160,30 @@ export const createTabTelemetry = ({
   const recordNetworkRequest = (params = {}) => {
     const requestId = String(params.requestId ?? '');
     if (!requestId) return;
+    const reqType = String(params.type || '');
+    const isDocument = reqType.toLowerCase() === 'document';
+    const isRedirect = Boolean(params.redirectResponse) || networkById.has(requestId);
+    const frameId = typeof params.frameId === 'string' && params.frameId ? params.frameId : null;
+    const isMainFrame = !frameId || !mainFrameId || frameId === mainFrameId;
+    if (isDocument && !isRedirect && isMainFrame) {
+      if (!mainFrameId && frameId && (!params.initiator?.type || params.initiator.type === 'other')) {
+        mainFrameId = frameId;
+      }
+      const loaderId =
+        typeof params.loaderId === 'string' && params.loaderId ? params.loaderId : requestId;
+      if (loaderId !== currentLoaderId) {
+        pageEpoch += 1;
+        currentLoaderId = loaderId;
+      }
+    }
+    const existing = networkById.get(requestId);
     const entry = {
       requestId,
       ts: Date.now(),
+      pageEpoch: existing?.pageEpoch ?? pageEpoch,
       method: String(params.request?.method || 'GET'),
       url: sanitizeCapturedUrl(params.request?.url || '', { redactString }),
-      type: String(params.type || ''),
+      type: reqType,
       status: null,
       statusText: '',
       mimeType: '',
@@ -149,7 +191,6 @@ export const createTabTelemetry = ({
       failed: false,
       errorText: '',
     };
-    const existing = networkById.get(requestId);
     if (existing) {
       Object.assign(existing, entry);
       return;
@@ -170,6 +211,7 @@ export const createTabTelemetry = ({
       entry = {
         requestId,
         ts: Date.now(),
+        pageEpoch,
         method: 'GET',
         url: sanitizeCapturedUrl(response.url || '', { redactString }),
         type: String(params.type || ''),
@@ -237,6 +279,8 @@ export const createTabTelemetry = ({
     recordNetworkRequest,
     recordNetworkResponse,
     recordNetworkFailed,
+    markNavigation,
+    getPageEpoch,
     getConsole,
     getNetwork,
     clear,
@@ -323,10 +367,11 @@ const collectShadowSecretTaintedSids = (tab) => {
 
 export const snapshotTab = async (
   tab,
-  { maxChars, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false } = {}
+  { maxChars, notes = [], preserveRefs = false, interactiveOnly = false, query = '', diff = false, mode = 'outline' } = {}
 ) => {
   const { cdp } = tab;
   if (!tab.enabledOopifSessions) tab.enabledOopifSessions = new Set();
+  const textMode = mode === 'text';
 
   // Fast path: persistent isolated-world Shadow Engine (~1-3ms, <1ms when unchanged).
   // Falls back cleanly to CDP Accessibility.getFullAXTree when iframes/OOPIFs exist,
@@ -337,7 +382,32 @@ export const snapshotTab = async (
     (!tab.oopifSessions || tab.oopifSessions.size === 0) &&
     !(tab.backend === 'chrome' && (tab.controller === 'user' || (tab.openedBy === 'user' && !tab.sharedByUser))) &&
     !hasStaleNonPasswordShadowTaint(tab);
-  if (canUseShadowEngine) {
+  if (canUseShadowEngine && textMode) {
+    const extracted = await shadowExtractText(tab, {
+      maxChars,
+      secretTaintedSids: collectShadowSecretTaintedSids(tab),
+    });
+    if (extracted && typeof extracted.text === 'string') {
+      if (tab.backend === 'chrome') {
+        if (typeof extracted.url === 'string' && extracted.url && extracted.url !== 'about:blank') {
+          tab.url = extracted.url;
+        }
+        if (typeof extracted.title === 'string') {
+          tab.title = extracted.title;
+        }
+      }
+      return formatReadableTextSnapshot({
+        tabId: tab.id,
+        url: extracted.url || getTabUrl(tab),
+        title: extracted.title ?? getTabTitle(tab),
+        bodyText: extracted.text,
+        notes,
+        maxChars,
+        query: typeof query === 'string' ? query : '',
+      });
+    }
+  }
+  if (canUseShadowEngine && !textMode) {
     const curEpoch = tab.navEpoch ?? 0;
     const cached = tab.shadowLastTree;
     const knownVersion = cached && cached.navEpoch === curEpoch ? cached.version : 0;
@@ -617,6 +687,21 @@ export const snapshotTab = async (
         if (frameEntry) extraFrames.push(frameEntry);
       }
     }
+  }
+
+  if (textMode) {
+    return buildReadableTextFromAXTree({
+      tabId: tab.id,
+      url: getTabUrl(tab),
+      title: getTabTitle(tab),
+      nodes,
+      frames,
+      extraFrames,
+      maskedNodeIds: masked,
+      maxChars,
+      notes,
+      query: typeof query === 'string' ? query : '',
+    });
   }
 
   tab.oopifOwnerNodes = oopifOwnerNodes;
@@ -1847,6 +1932,7 @@ const normalizeNetworkArgs = (args = {}) => {
   const limit = args.limit !== undefined && args.limit !== null ? args.limit : null;
   const offset = args.offset !== undefined && args.offset !== null ? args.offset : 0;
   const includeBody = args.include_body === true || args.includeBody === true;
+  const allPages = args.all_pages === true || args.allPages === true;
   const clear = args.clear === true;
   return {
     failedOnly,
@@ -1859,6 +1945,7 @@ const normalizeNetworkArgs = (args = {}) => {
     limit,
     offset,
     includeBody,
+    allPages,
     clear,
   };
 };
@@ -1876,6 +1963,10 @@ export const queryTabNetwork = async (tab, args = {}, { redact } = {}) => {
     typeof tab.getNetwork === 'function'
       ? await tab.getNetwork(fetchOptions)
       : (tab.telemetry?.getNetwork({ failedOnly: opts.failedOnly, clear: opts.clear }) ?? []);
+  const currentPageEpoch =
+    typeof tab.getNetworkPageEpoch === 'function'
+      ? tab.getNetworkPageEpoch()
+      : (tab.telemetry?.getPageEpoch?.() ?? null);
   const redactString = typeof redact === 'function' ? redact : undefined;
   const result = queryCapturedNetwork(entries, {
     failedOnly: opts.failedOnly,
@@ -1888,6 +1979,8 @@ export const queryTabNetwork = async (tab, args = {}, { redact } = {}) => {
     limit: opts.limit,
     offset: opts.offset,
     includeBody: opts.includeBody,
+    allPages: opts.allPages,
+    currentPageEpoch,
     redactString,
   });
   const text = formatCapturedNetworkOutput(result, {

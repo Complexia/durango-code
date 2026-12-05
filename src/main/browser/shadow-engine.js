@@ -17,11 +17,11 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 1) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 2) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
-    return { ok: true, version: 1, reused: true };
+    return { ok: true, version: 2, reused: true };
   }
 
   const PLAIN_TEXT_MAX = 8000;
@@ -97,11 +97,12 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   const TRANSPARENT_ROLES = new Set([
     'generic', 'none', 'presentation', 'paragraph', 'div', 'section', 'label',
     'strong', 'emphasis', 'mark', 'time', 'code', 'superscript', 'subscript',
+    'LayoutTable', 'LayoutTableRow', 'LayoutTableCell',
   ]);
   const NAME_FROM_CONTENT_ROLES = new Set([
     'button', 'link', 'heading', 'option', 'tab', 'menuitem', 'menuitemcheckbox',
     'menuitemradio', 'treeitem', 'checkbox', 'radio', 'switch', 'columnheader',
-    'rowheader', 'cell', 'legend',
+    'rowheader', 'legend',
   ]);
   const LANDMARK_SECTION_ANCESTORS = new Set(['ARTICLE', 'ASIDE', 'MAIN', 'NAV', 'SECTION']);
   const BLOCKED_TEXT_INPUT_TYPES = new Set([
@@ -338,7 +339,54 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     return false;
   };
 
-  const computeRole = (el) => {
+  const isLayoutTable = (tableEl, cache) => {
+    if (!tableEl || safeTagName(tableEl) !== 'TABLE') return false;
+    if (cache && cache.has(tableEl)) return cache.get(tableEl);
+    const rawRole = (safeGetAttr(tableEl, 'role') || '').trim().toLowerCase();
+    let layout = true;
+    if (rawRole === 'presentation' || rawRole === 'none') {
+      layout = true;
+    } else if (rawRole === 'table' || rawRole === 'grid' || rawRole === 'treegrid') {
+      layout = false;
+    } else if (
+      safeHasAttr(tableEl, 'aria-label') ||
+      safeHasAttr(tableEl, 'aria-labelledby') ||
+      safeHasAttr(tableEl, 'summary') ||
+      tableEl.caption ||
+      tableEl.tHead ||
+      tableEl.tFoot
+    ) {
+      layout = false;
+    } else {
+      const borderAttr = safeGetAttr(tableEl, 'border');
+      const borderNum = borderAttr !== null && borderAttr !== '' ? Number(borderAttr) : NaN;
+      if (Number.isFinite(borderNum) && borderNum > 0) {
+        layout = false;
+      } else if (typeof tableEl.querySelector === 'function') {
+        try {
+          if (tableEl.querySelector(':scope > tbody > tr > th, :scope > tr > th, :scope > colgroup, :scope > tbody > tr > [scope], :scope > tbody > tr > [headers], :scope > tr > [scope], :scope > tr > [headers]')) {
+            layout = false;
+          }
+        } catch {
+          if (tableEl.querySelector('th, [scope], [headers]')) layout = false;
+        }
+      }
+    }
+    if (cache) cache.set(tableEl, layout);
+    return layout;
+  };
+
+  const closestAncestorTable = (el) => {
+    let cur = el ? el.parentElement : null;
+    while (cur) {
+      const t = safeTagName(cur);
+      if (t === 'TABLE') return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+
+  const computeRole = (el, layoutTableCache = null) => {
     const rawRole = safeGetAttr(el, 'role');
     if (rawRole) {
       const tokens = rawRole.trim().toLowerCase().split(/\\s+/);
@@ -378,10 +426,16 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       case 'DIALOG': return el.open ? 'dialog' : '';
       case 'UL': case 'OL': case 'MENU': return 'list';
       case 'LI': return 'listitem';
-      case 'TABLE': return 'table';
-      case 'TR': return 'row';
+      case 'TABLE': return isLayoutTable(el, layoutTableCache) ? 'LayoutTable' : 'table';
+      case 'TR': {
+        const tbl = closestAncestorTable(el);
+        return tbl && isLayoutTable(tbl, layoutTableCache) ? 'LayoutTableRow' : 'row';
+      }
       case 'TH': return safeGetAttr(el, 'scope') === 'row' ? 'rowheader' : 'columnheader';
-      case 'TD': return 'cell';
+      case 'TD': {
+        const tbl = closestAncestorTable(el);
+        return tbl && isLayoutTable(tbl, layoutTableCache) ? 'LayoutTableCell' : 'cell';
+      }
       case 'IMG': return safeGetAttr(el, 'alt') === '' ? 'none' : 'img';
       case 'PROGRESS': return 'progressbar';
       case 'METER': return 'meter';
@@ -602,6 +656,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     }
 
     const visited = new Set();
+    const layoutTableCache = new WeakMap();
     let walked = 0;
     let iframeCount = 0;
     const nextTrackedFormControls = [];
@@ -674,7 +729,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         }
       }
 
-      const role = computeRole(el);
+      const role = computeRole(el, layoutTableCache);
       if (!role) return;
 
       const name = computeName(el, role);
@@ -1489,10 +1544,234 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     ensureObserver();
   };
 
+  const extractText = (opts = {}) => {
+    ensureObserver();
+    if (Array.isArray(opts.secretTaintedSids)) {
+      for (let i = 0; i < opts.secretTaintedSids.length; i += 1) {
+        const id = Number(opts.secretTaintedSids[i]);
+        if (Number.isFinite(id)) taintedSids.add(id);
+      }
+    }
+    const maxChars = Math.max(500, Math.min(80000, Number(opts.maxChars) || 24000));
+    const CHROME_TAGS = new Set(['NAV', 'HEADER', 'FOOTER', 'ASIDE']);
+    const CHROME_ROLES = new Set(['navigation', 'banner', 'contentinfo', 'complementary']);
+    const BLOCK_TAGS = new Set([
+      'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DETAILS', 'DIALOG', 'DIV', 'DL', 'DT',
+      'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'HEADER', 'HGROUP', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'SUMMARY',
+      'TABLE', 'TR', 'UL',
+    ]);
+    const TEXT_SKIP_TAGS = new Set([
+      'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'HEAD', 'TITLE', 'BASE',
+      'SVG', 'CANVAS', 'IFRAME', 'PARAM', 'SOURCE', 'TRACK', 'MAP',
+    ]);
+
+    const isHiddenEl = (el) => {
+      if (!el || el.nodeType !== 1) return true;
+      if (isOurOverlayNode(el)) return true;
+      if (safeHasAttr(el, 'hidden') || el.inert === true || safeHasAttr(el, 'inert')) return true;
+      if (safeGetAttr(el, 'aria-hidden') === 'true') return true;
+      const tag = safeTagName(el);
+      if (tag === 'DIALOG' && !el.open) return true;
+      try {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) return true;
+      } catch {}
+      return false;
+    };
+
+    const collectReadableText = (root, { skipChrome = false } = {}) => {
+      if (!root) return '';
+      const chunks = [];
+      let totalChars = 0;
+      let walked = 0;
+      const visited = new Set();
+      const budget = maxChars + 2000;
+
+      const pushBreak = (doubleBreak = false) => {
+        if (chunks.length === 0) return;
+        const last = chunks[chunks.length - 1];
+        if (last === '\\n\\n') return;
+        if (doubleBreak) {
+          if (last === '\\n') chunks[chunks.length - 1] = '\\n\\n';
+          else chunks.push('\\n\\n');
+        } else if (last !== '\\n') {
+          chunks.push('\\n');
+        }
+      };
+
+      const pushText = (str) => {
+        if (!str || totalChars >= budget) return;
+        const prev = chunks.length > 0 ? chunks[chunks.length - 1] : '';
+        if (
+          prev &&
+          prev !== '\\n' &&
+          prev !== '\\n\\n' &&
+          !/[\\s([{"'/-]$/.test(prev) &&
+          !/^[\\s.,;:!?\\])}"'/-]/.test(str)
+        ) {
+          chunks.push(' ');
+          totalChars += 1;
+        }
+        chunks.push(str);
+        totalChars += str.length;
+      };
+
+      const walk = (node, insidePre = false) => {
+        if (!node || visited.has(node) || walked >= MAX_WALK_NODES || totalChars >= budget) return;
+        visited.add(node);
+        walked += 1;
+
+        if (node.nodeType === 3) {
+          const raw = node.nodeValue || '';
+          if (insidePre) {
+            const cleaned = raw.replace(/[\\u200B-\\u200D\\uFEFF\\u00AD\\u2060]/g, '');
+            if (cleaned) {
+              chunks.push(cleaned);
+              totalChars += cleaned.length;
+            }
+          } else if (/\\S/.test(raw)) {
+            const collapsed = raw
+              .replace(/[\\u200B-\\u200D\\uFEFF\\u00AD\\u2060]/g, '')
+              .replace(/\\s+/g, ' ')
+              .trim();
+            if (collapsed) pushText(collapsed);
+          }
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const el = node;
+        if (isOurOverlayNode(el)) return;
+        const tag = safeTagName(el);
+        if (TEXT_SKIP_TAGS.has(tag)) return;
+        if (safeHasAttr(el, 'hidden') || el.inert === true || safeHasAttr(el, 'inert')) return;
+        if (safeGetAttr(el, 'aria-hidden') === 'true') return;
+        if (tag === 'DIALOG' && !el.open) return;
+
+        let style = null;
+        try { style = window.getComputedStyle(el); } catch {}
+        if (style) {
+          if (style.display === 'none') return;
+          if (style.visibility === 'hidden' || style.visibility === 'collapse') return;
+        }
+
+        if (skipChrome && el !== root) {
+          const roleAttr = (safeGetAttr(el, 'role') || '').trim().toLowerCase();
+          if (CHROME_TAGS.has(tag) || CHROME_ROLES.has(roleAttr)) return;
+        }
+
+        // Never read password inputs or secret-tainted inputs/editable elements.
+        const sid = elToSid.get(el);
+        const isTainted = sid !== undefined && taintedSids.has(sid);
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (el.isContentEditable && isTainted) return;
+
+        if (tag === 'BR') {
+          pushBreak(false);
+          return;
+        }
+        if (tag === 'PRE') {
+          pushBreak(true);
+          walkChildren(el, true, false);
+          pushBreak(true);
+          return;
+        }
+
+        const isHeading = tag.length === 2 && tag[0] === 'H' && tag[1] >= '1' && tag[1] <= '6';
+        const isBlock = BLOCK_TAGS.has(tag);
+        if (isHeading) {
+          pushBreak(true);
+          const level = Number(tag[1]);
+          chunks.push('#'.repeat(level) + ' ');
+          totalChars += level + 1;
+        } else if (tag === 'LI') {
+          pushBreak(false);
+          chunks.push('- ');
+          totalChars += 2;
+        } else if (isBlock) {
+          pushBreak(tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'ARTICLE' || tag === 'SECTION');
+        }
+
+        const closedDetails = tag === 'DETAILS' && !el.open;
+        walkChildren(el, insidePre, closedDetails);
+
+        if (isHeading) {
+          pushBreak(true);
+        } else if (tag === 'TD' || tag === 'TH') {
+          pushText(' ');
+        } else if (isBlock) {
+          pushBreak(tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'ARTICLE' || tag === 'SECTION');
+        }
+      };
+
+      const walkChildren = (parent, insidePre, closedDetails) => {
+        let list = null;
+        if (parent.shadowRoot) {
+          list = safeChildNodes(parent.shadowRoot);
+        } else if (safeTagName(parent) === 'SLOT' && typeof parent.assignedNodes === 'function') {
+          const assigned = parent.assignedNodes({ flatten: true });
+          list = assigned && assigned.length > 0 ? assigned : safeChildNodes(parent);
+        } else {
+          list = safeChildNodes(parent);
+        }
+        let sawSummary = false;
+        for (let i = 0; i < list.length; i += 1) {
+          if (walked >= MAX_WALK_NODES || totalChars >= budget) break;
+          const child = list[i];
+          if (closedDetails) {
+            if (child.nodeType === 1 && safeTagName(child) === 'SUMMARY' && !sawSummary) {
+              sawSummary = true;
+            } else {
+              continue;
+            }
+          }
+          walk(child, insidePre);
+        }
+      };
+
+      walk(root, false);
+      return chunks
+        .join('')
+        .replace(/[ \\t]+\\n/g, '\\n')
+        .replace(/\\n{3,}/g, '\\n\\n')
+        .trim();
+    };
+
+    const pickPrimaryRoot = () => {
+      const body = document.body || document.documentElement;
+      if (!body) return { el: null, source: 'body', skipChrome: false };
+      if (typeof document.querySelectorAll === 'function') {
+        const mains = Array.from(document.querySelectorAll('main, [role="main"]')).filter((el) => !isHiddenEl(el));
+        if (mains.length === 1) {
+          const t = collectReadableText(mains[0], { skipChrome: false });
+          if (t.length >= 120) return { el: mains[0], source: 'main', text: t };
+        }
+        const articles = Array.from(document.querySelectorAll('article')).filter((el) => !isHiddenEl(el));
+        if (articles.length === 1) {
+          const t = collectReadableText(articles[0], { skipChrome: false });
+          if (t.length >= 120) return { el: articles[0], source: 'article', text: t };
+        }
+      }
+      const noChrome = collectReadableText(body, { skipChrome: true });
+      if (noChrome.length >= 80) return { el: body, source: 'body', text: noChrome };
+      const fullBody = collectReadableText(body, { skipChrome: false });
+      return { el: body, source: 'body', text: fullBody };
+    };
+
+    const picked = pickPrimaryRoot();
+    return {
+      url: location.href || 'about:blank',
+      title: document.title || '',
+      source: picked.source,
+      text: picked.text || '',
+    };
+  };
+
   globalThis.__durangoShadow = {
-    version: 1,
+    version: 2,
     getElement,
     snapshot,
+    extractText,
     settle,
     prepareClick,
     scrollIntoView,
@@ -1507,7 +1786,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     getMutationSeq: () => mutationSeq,
   };
 
-  return { ok: true, version: 1, reused: false };
+  return { ok: true, version: 2, reused: false };
 })()`;
 
 // Deduplicates concurrent isolated-world creation per tab.
@@ -1680,6 +1959,23 @@ export const shadowSnapshot = async (
     tab,
     `globalThis.__durangoShadow ? globalThis.__durangoShadow.snapshot(${payload}) : null`,
     { returnByValue: true, timeoutMs, retryOnce: true, autoAttach: true }
+  );
+  if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  return res.value;
+};
+
+export const shadowExtractText = async (
+  tab,
+  { maxChars = 24_000, secretTaintedSids = [], timeoutMs = 4_000 } = {}
+) => {
+  const payload = JSON.stringify({
+    maxChars: Number(maxChars) || 24_000,
+    secretTaintedSids: Array.isArray(secretTaintedSids) ? secretTaintedSids : [],
+  });
+  const res = await evalInShadowWorld(
+    tab,
+    `globalThis.__durangoShadow && typeof globalThis.__durangoShadow.extractText === 'function' ? globalThis.__durangoShadow.extractText(${payload}) : null`,
+    { returnByValue: true, timeoutMs, retryOnce: true }
   );
   if (!res.ok || !res.value || typeof res.value !== 'object') return null;
   return res.value;

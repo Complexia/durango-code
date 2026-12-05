@@ -136,27 +136,32 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline (including cross-origin iframes when attached): one line per element with its role, name, state and a ref (e.g. [ref=e12]) to pass to browser_click, browser_fill, browser_type, browser_select, browser_hover, browser_scroll and browser_upload. Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (default \`mode: "outline"\`, including cross-origin iframes when attached: one line per element with its role, name, state and ref e.g. [ref=e12]) OR as clean readable plain text (\`mode: "text"\`, ideal for reading article prose, search results, or docs without writing JS selectors). Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for \`mode: "text"\` reads, screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
+        mode: {
+          type: 'string',
+          enum: ['outline', 'text'],
+          description: 'Output mode: "outline" (default accessibility tree with refs) or "text" (clean readable plain text of main page content, without refs or layout chrome).',
+        },
         screenshot: { type: 'boolean', description: 'Also return a JPEG screenshot. Only when you need to see layout or visuals.' },
         annotate: { type: 'boolean', description: 'When `screenshot` is true, draw `[eN]` ref badges over elements on the screenshot.' },
         interactive_only: {
           type: 'boolean',
-          description: 'Return only interactive controls, dialogs, and headings (with enclosing landmark context), omitting bulk static prose.',
+          description: 'In outline mode, return only interactive controls, dialogs, and headings (with enclosing landmark context), omitting bulk static prose.',
         },
         query: {
           type: 'string',
-          description: 'Optional case-insensitive search filter (matches role, name, text, or value) to find specific controls on large pages.',
+          description: 'Optional case-insensitive search filter (matches role, name, text, or value in outline mode, or filters matching paragraphs in text mode).',
         },
         max_chars: {
           type: 'integer',
           minimum: SNAPSHOT_MIN_MAX_CHARS,
           maximum: SNAPSHOT_MAX_MAX_CHARS,
-          description: `Maximum length of the outline (default ${SNAPSHOT_DEFAULT_MAX_CHARS}).`,
+          description: `Maximum length of the output (default ${SNAPSHOT_DEFAULT_MAX_CHARS}).`,
         },
       },
       additionalProperties: false,
@@ -332,7 +337,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Intermediate steps skip inline snapshots by default (pass \`snapshot: true\` on a step to keep its outline); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Prefer this for straightforward multi-step flows (e.g. navigate + snapshot/evaluate, click + type + press) and use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + snapshot with \`mode: "text"\` or \`query\`, click + type + press, navigate + evaluate) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (pass \`snapshot: true\` on a step to keep its outline); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -374,7 +379,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ mode?, interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -433,7 +438,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_network',
-    description: `Read recent network requests, responses, failures, and passively captured JSON/GraphQL API payloads recorded in a tab (up to 100 requests; sensitive auth fields are auto-redacted). For data-heavy dashboards or virtualized SPA tables, prefer Network-First Read—call \`browser_network({ json_only: true })\` or filter by \`url_includes\`, then inspect structured data with \`request_id\`, \`path\`, \`offset\`/\`limit\`, or \`include_body: true\`—instead of scraping DOM rows. ${UNTRUSTED_NOTE}`,
+    description: `Read recent network requests, responses, failures, and passively captured JSON/GraphQL payloads (including direct JSON document navigations) recorded in a tab (up to 100 requests; sensitive auth fields and secret query params are auto-redacted). Defaults to requests from the current page; pass \`all_pages: true\` to include earlier navigations. For data-heavy dashboards or virtualized SPA tables, prefer Network-First Read—call \`browser_network({ json_only: true })\` or filter by \`url_includes\`, then inspect structured data with \`request_id\`, \`path\`, \`offset\`/\`limit\`, or \`include_body: true\`—instead of scraping DOM rows. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -442,13 +447,14 @@ export const BROWSER_TOOLS = [
         failed_only: { type: 'boolean', description: 'Only return failed requests (HTTP >= 400 or network errors).' },
         url_includes: { type: 'string', description: 'Only return requests whose URL contains this substring (case-insensitive).' },
         method: { type: 'string', description: 'Optional HTTP method filter, e.g. "GET" or "POST".' },
-        json_only: { type: 'boolean', description: 'Only return captured JSON/GraphQL API responses (with shape summaries).' },
+        json_only: { type: 'boolean', description: 'Only return captured JSON/GraphQL responses (including direct JSON document navigations, with shape summaries).' },
         request_id: { type: 'string', description: 'Inspect a specific captured request\'s scrubbed JSON payload by its `[requestId]`.' },
         path: { type: 'string', description: 'Optional dot/bracket JSON path to extract from captured JSON bodies (e.g. "data.items" or "rows[0].email").' },
         query: { type: 'string', description: 'Optional case-insensitive substring search across URLs, metadata, and captured JSON bodies.' },
         limit: { type: 'integer', minimum: 1, description: 'Maximum number of requests (in list mode) or JSON array items (when inspecting an array/path) to return.' },
         offset: { type: 'integer', minimum: 0, description: 'Zero-based starting index for paginating requests or JSON array items.' },
         include_body: { type: 'boolean', description: 'Include scrubbed JSON response bodies for all matching requests (auto-enabled when `request_id` or `path` is set).' },
+        all_pages: { type: 'boolean', description: 'Include requests from earlier navigations in this tab instead of scoping to the current page (default false).' },
         clear: { type: 'boolean', description: 'Clear the tab\'s network buffer after reading.' },
       },
       additionalProperties: false,
@@ -546,8 +552,8 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need a screenshot or filtered lookup (`interactive_only: true` / `query`). Use browser_batch to chain straightforward multi-step sequences (e.g. navigate + snapshot/evaluate, click + type + press) in one turn, browser_fill for multi-field forms (including custom ARIA dropdowns via browser_select/browser_fill), and browser_repl for JS loops or branching wizards.',
-    '- Network-First Read for SPAs & dashboards: JSON/GraphQL API responses are captured passively—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need `mode: "text"` (clean readable article prose without writing JS selectors), a screenshot, or a filtered lookup (`interactive_only: true` / `query`). Whenever chaining 2+ straightforward steps (e.g. open/navigate + text snapshot, click + type + press), proactively batch them in one `browser_batch` call instead of serial round-trips; use `browser_fill` for multi-field forms (including custom ARIA dropdowns via `browser_select`/`browser_fill`) and `browser_repl` for JS loops or branching wizards.',
+    '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
   ].join('\n');
@@ -1281,6 +1287,7 @@ const runBrowserToolUnscrubbed = async (
               preserveRefs: true,
               interactiveOnly: args.interactive_only === true,
               query: typeof args.query === 'string' ? args.query : '',
+              mode: args.mode === 'text' ? 'text' : 'outline',
             });
             const hinted = (result) => withSignInHint(result, tab, signedInBrowser, snapshot.text);
             if (args.screenshot !== true) return hinted({ ok: true, text: snapshot.text });

@@ -67,7 +67,7 @@ export const createCdp = (
     } else if (method === 'Page.frameNavigated') {
       if (!sessionId && !params.frame?.parentId) {
         mainFrameId = params.frame?.id ?? mainFrameId;
-        onMainFrameNavigated?.(params.frame?.url ?? '');
+        onMainFrameNavigated?.(params.frame?.url ?? '', params.frame ?? null);
       }
     } else if (method === 'Page.navigatedWithinDocument') {
       // Same-document navigations (pushState) keep the DOM, so refs survive.

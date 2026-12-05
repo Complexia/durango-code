@@ -32,6 +32,10 @@ const SENSITIVE_QUERY_PARAM_NAMES = new Set([
   'apikey',
   'secret',
   'auth',
+  'authorization',
+  'bearer',
+  'cookie',
+  'cookies',
   'jwt',
   'session',
   'session_id',
@@ -40,10 +44,14 @@ const SENSITIVE_QUERY_PARAM_NAMES = new Set([
   'passwd',
   'pwd',
   'credential',
+  'credentials',
 ]);
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:oauth[_-].+|(?:[a-z0-9_-]+[_-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|session[_-]?id|secret(?:[_-]?key)?|private[_-]?key|password|passwd|pwd|passphrase|credentials?|bearer|jwt|token|signature))$/i;
+
 const SENSITIVE_JSON_KEY_RE =
-  /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|api[_-]?key|x[-_]?api[-_]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
+  /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|(?:[a-z0-9_-]+[_-])?api[_-]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
 const DSR_REF_RE = /dsr_[a-zA-Z0-9_-]+/g;
 const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const ANALYTICS_OR_BEACON_RE =
@@ -149,7 +157,7 @@ function scrubStringSecrets(str) {
 function isSensitiveParamName(name) {
   const lower = String(name ?? '').trim().toLowerCase();
   if (!lower) return false;
-  return SENSITIVE_QUERY_PARAM_NAMES.has(lower) || lower.startsWith('oauth_');
+  return SENSITIVE_QUERY_PARAM_NAMES.has(lower) || SENSITIVE_QUERY_PARAM_RE.test(lower);
 }
 
 function isOpaqueLongValue(val) {
@@ -225,7 +233,8 @@ function isCapturableJsonResponse({ mimeType, url, type, status } = {}) {
   if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) return false;
   if (status === 204 || status === 304) return false;
   const resourceType = String(type ?? '').trim().toLowerCase();
-  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr') return false;
+  const isDocument = resourceType === 'document';
+  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr' && !isDocument) return false;
   const urlStr = String(url ?? '');
   if (urlStr) {
     if (ANALYTICS_OR_BEACON_RE.test(urlStr)) return false;
@@ -243,7 +252,7 @@ function isCapturableJsonResponse({ mimeType, url, type, status } = {}) {
       return true;
     }
   }
-  if (urlStr && GRAPHQL_URL_RE.test(urlStr)) return true;
+  if (!isDocument && urlStr && GRAPHQL_URL_RE.test(urlStr)) return true;
   return false;
 }
 
@@ -408,10 +417,31 @@ function getOrCreateTelemetry(tabId) {
       capturedBodies: new Map(),
       capturedBytes: 0,
       captureEpoch: 0,
+      pageEpoch: 0,
+      mainFrameId: null,
+      currentLoaderId: null,
     };
     tabTelemetry.set(tabId, store);
   }
   return store;
+}
+
+function markTabNavigation(tabId, frame = {}) {
+  const store = getOrCreateTelemetry(tabId);
+  const frameId = typeof frame?.id === 'string' && frame.id ? frame.id : null;
+  const loaderId = typeof frame?.loaderId === 'string' && frame.loaderId ? frame.loaderId : null;
+  if (frameId) store.mainFrameId = frameId;
+  if (!loaderId || loaderId !== store.currentLoaderId) {
+    store.pageEpoch = (store.pageEpoch || 0) + 1;
+    store.currentLoaderId = loaderId;
+  }
+  const curEpoch = store.pageEpoch || 0;
+  for (const [reqId, reqEpoch] of [...store.pendingJson.entries()]) {
+    if (reqEpoch < curEpoch) {
+      store.pendingJson.delete(reqId);
+    }
+  }
+  return curEpoch;
 }
 
 function recordConsole(tabId, params = {}) {
@@ -438,9 +468,26 @@ function recordNetworkRequest(tabId, params = {}) {
   const rawUrl = String(params.request?.url || '');
   const cleanUrl = sanitizeUrl(rawUrl);
   const reqType = String(params.type || '');
+  const isDocument = reqType.toLowerCase() === 'document';
+  const isRedirect = Boolean(params.redirectResponse) || store.networkById.has(requestId);
+  const frameId = typeof params.frameId === 'string' && params.frameId ? params.frameId : null;
+  const isMainFrame = !frameId || !store.mainFrameId || frameId === store.mainFrameId;
+  if (isDocument && !isRedirect && isMainFrame) {
+    if (!store.mainFrameId && frameId && (!params.initiator?.type || params.initiator.type === 'other')) {
+      store.mainFrameId = frameId;
+    }
+    const loaderId =
+      typeof params.loaderId === 'string' && params.loaderId ? params.loaderId : requestId;
+    if (loaderId !== store.currentLoaderId) {
+      store.pageEpoch = (store.pageEpoch || 0) + 1;
+      store.currentLoaderId = loaderId;
+    }
+  }
+  const existing = store.networkById.get(requestId);
   const entry = {
     requestId,
     ts: Date.now(),
+    pageEpoch: existing?.pageEpoch ?? (store.pageEpoch || 0),
     method: String(params.request?.method || 'GET'),
     url: cleanUrl,
     type: reqType,
@@ -453,7 +500,6 @@ function recordNetworkRequest(tabId, params = {}) {
     hasJsonBody: false,
     jsonShape: null,
   };
-  const existing = store.networkById.get(requestId);
   if (existing) {
     Object.assign(existing, entry);
   } else {
@@ -494,6 +540,7 @@ function recordNetworkResponse(tabId, params = {}) {
     entry = {
       requestId,
       ts: Date.now(),
+      pageEpoch: store.pageEpoch || 0,
       method: 'GET',
       url: sanitizeUrl(rawUrl),
       type: String(params.type || ''),
@@ -537,7 +584,7 @@ function recordNetworkResponse(tabId, params = {}) {
       status: entry.status,
     })
   ) {
-    store.pendingJson.set(requestId, true);
+    store.pendingJson.set(requestId, entry.pageEpoch ?? (store.pageEpoch || 0));
     while (store.pendingJson.size > 200) {
       const oldest = store.pendingJson.keys().next().value;
       if (oldest === undefined) break;
@@ -554,7 +601,9 @@ function recordNetworkFinished(tabId, params = {}) {
   if (store.inFlight.delete(requestId)) {
     postNative({ event: 'net_activity', tabId, phase: 'end', requestId });
   }
-  if (!store.pendingJson.delete(requestId)) return;
+  const reqPageEpoch = store.pendingJson.get(requestId);
+  if (reqPageEpoch === undefined) return;
+  store.pendingJson.delete(requestId);
   const encodedLen = Number(params.encodedDataLength);
   if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
   if (!attachedTabs.has(tabId)) return;
@@ -565,6 +614,7 @@ function recordNetworkFinished(tabId, params = {}) {
       if (
         tabTelemetry.get(tabId) !== store ||
         (store.captureEpoch || 0) !== epoch ||
+        (store.pageEpoch || 0) !== reqPageEpoch ||
         !attachedTabs.has(tabId) ||
         typeof res?.body !== 'string' ||
         !res.body
@@ -1231,8 +1281,8 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
                 url,
                 focused: false,
                 type: 'normal',
-                width: 1280,
-                height: 800,
+                width: 1440,
+                height: 900,
               });
               if (win && typeof win.id === 'number') {
                 agentWindowId = win.id;
@@ -1386,7 +1436,7 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
         store.networkById.clear();
         clearTabNetworkCaptures(store);
       }
-      return { entries };
+      return { entries, pageEpoch: store.pageEpoch || 0 };
     }
 
     case 'navigate_tab': {
@@ -1571,6 +1621,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Network.loadingFailed') {
     recordNetworkFailed(source.tabId, params || {});
     return;
+  }
+  if (method === 'Page.frameNavigated' && !source.sessionId && !params?.frame?.parentId) {
+    markTabNavigation(source.tabId, params?.frame || {});
   }
   if (!FORWARDED_CDP_EVENTS.has(method)) return;
   postNative({

@@ -80,6 +80,7 @@ const CAMEL_TO_SNAKE = Object.freeze({
   jsonOnly: 'json_only',
   requestId: 'request_id',
   includeBody: 'include_body',
+  allPages: 'all_pages',
   promptText: 'prompt_text',
   includeUserTabs: 'include_user_tabs',
 });
@@ -684,6 +685,19 @@ export const createBrowserReplManager = ({
       }
 
       if (toolName === 'browser_snapshot') {
+        if (rawArgs.mode === 'text') {
+          const hasImage = Array.isArray(scrubbedResult?.images) && scrubbedResult.images.length > 0;
+          if (hasImage) {
+            const lastImg = scrubbedResult.images[scrubbedResult.images.length - 1];
+            if (lastImg && typeof lastImg.data === 'string' && lastImg.data) {
+              const imageId = `img_${call.nextImageId++}`;
+              const mimeType = lastImg.mimeType || 'image/jpeg';
+              call.capturedImages.set(imageId, { data: lastImg.data, mimeType });
+              return { text, refs: [], image: { __browserReplImageId: imageId, mimeType } };
+            }
+          }
+          return { text, refs: [] };
+        }
         const parsedRefs = parseSnapshotRefs(text);
         const interactiveOnly =
           rawArgs.interactiveOnly === true || rawArgs.interactive_only === true;
