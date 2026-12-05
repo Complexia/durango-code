@@ -17,11 +17,11 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 2) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 3) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
-    return { ok: true, version: 2, reused: true };
+    return { ok: true, version: 3, reused: true };
   }
 
   const PLAIN_TEXT_MAX = 8000;
@@ -814,12 +814,21 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         }
       } else if (tag === 'SELECT') {
         const sel = [];
+        const rawVals = [];
+        let hasDistinctOptionValue = false;
         for (let i = 0; i < el.selectedOptions.length; i += 1) {
           const opt = el.selectedOptions[i];
           const lbl = cleanText(opt.label || opt.textContent || opt.value);
+          const rawOptVal = typeof opt.value === 'string' ? cleanText(opt.value) : '';
           if (lbl) sel.push(lbl);
+          if (rawOptVal) rawVals.push(rawOptVal);
+          if (rawOptVal && rawOptVal !== lbl) hasDistinctOptionValue = true;
         }
         if (sel.length > 0) value = cleanText(sel.join(', '), NAME_MAX);
+        if (hasDistinctOptionValue && rawVals.length > 0) {
+          props.optionValue = cleanText(rawVals.join(', '), NAME_MAX);
+          hasProps = true;
+        }
       } else if (el.isContentEditable && isTainted) {
         if ((el.textContent || '').length > 0) {
           value = '••••••';
@@ -1215,6 +1224,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     if (el.disabled) return { ok: false, disabled: true };
     const wanted = (Array.isArray(values) ? values : [values]).map((v) => String(v).trim());
     const matched = [];
+    const matchedValues = [];
     for (let i = 0; i < el.options.length; i += 1) {
       const option = el.options[i];
       const hit =
@@ -1223,7 +1233,10 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         wanted.includes(option.textContent.trim());
       const take = hit && (el.multiple || matched.length === 0);
       option.selected = take;
-      if (take) matched.push(option.label.trim() || option.value);
+      if (take) {
+        matched.push(option.label.trim() || option.value);
+        matchedValues.push(String(option.value ?? ''));
+      }
     }
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
@@ -1232,6 +1245,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     return {
       ok: true,
       matched,
+      matchedValues,
       available: Array.from(el.options).slice(0, 50).map((o) => o.label.trim() || o.value),
       mutationSeq,
     };
@@ -1676,6 +1690,114 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
           pushBreak(true);
           return;
         }
+        if (tag === 'TABLE') {
+          pushBreak(true);
+          walkChildren(el, insidePre, false);
+          pushBreak(true);
+          return;
+        }
+        if (tag === 'TR') {
+          const directChildren = safeChildNodes(el);
+          const cellEls = [];
+          let hasNestedTable = false;
+          for (let i = 0; i < directChildren.length; i += 1) {
+            const c = directChildren[i];
+            if (!c || c.nodeType !== 1) continue;
+            const ct = safeTagName(c);
+            if (ct !== 'TH' && ct !== 'TD') continue;
+            if (isHiddenEl(c)) continue;
+            if (typeof c.querySelector === 'function') {
+              try {
+                if (c.querySelector('table')) {
+                  hasNestedTable = true;
+                  break;
+                }
+              } catch {}
+            } else {
+              // Synthetic DOM fallback without querySelector: inspect shallow subtree for nested TABLE
+              const stack = [c];
+              let checked = 0;
+              while (stack.length > 0 && checked < 64) {
+                const cur = stack.pop();
+                checked += 1;
+                const kids = safeChildNodes(cur);
+                for (let k = 0; k < kids.length; k += 1) {
+                  const kid = kids[k];
+                  if (kid && kid.nodeType === 1) {
+                    if (safeTagName(kid) === 'TABLE') {
+                      hasNestedTable = true;
+                      break;
+                    }
+                    stack.push(kid);
+                  }
+                }
+                if (hasNestedTable) break;
+              }
+              if (hasNestedTable) break;
+            }
+            cellEls.push({ el: c, tag: ct });
+          }
+          if (!hasNestedTable && cellEls.length > 0) {
+            const collectCellInline = (cellRoot) => {
+              const parts = [];
+              const walkCell = (n) => {
+                if (!n || visited.has(n) || walked >= MAX_WALK_NODES) return;
+                visited.add(n);
+                walked += 1;
+                if (n.nodeType === 3) {
+                  const raw = n.nodeValue || '';
+                  if (/\\S/.test(raw)) {
+                    const cleaned = raw
+                      .replace(/[\\u200B-\\u200D\\uFEFF\\u00AD\\u2060]/g, '')
+                      .replace(/\\s+/g, ' ')
+                      .trim();
+                    if (cleaned) parts.push(cleaned);
+                  }
+                  return;
+                }
+                if (n.nodeType !== 1) return;
+                if (isOurOverlayNode(n)) return;
+                const nt = safeTagName(n);
+                if (TEXT_SKIP_TAGS.has(nt)) return;
+                if (isHiddenEl(n)) return;
+                if (nt === 'INPUT' || nt === 'TEXTAREA' || nt === 'SELECT') return;
+                const nsid = elToSid.get(n);
+                if (n.isContentEditable && nsid !== undefined && taintedSids.has(nsid)) return;
+                if (nt === 'BR') {
+                  parts.push(' ');
+                  return;
+                }
+                const kids = n.shadowRoot ? safeChildNodes(n.shadowRoot) : safeChildNodes(n);
+                for (let k = 0; k < kids.length; k += 1) walkCell(kids[k]);
+              };
+              const rootKids = cellRoot.shadowRoot ? safeChildNodes(cellRoot.shadowRoot) : safeChildNodes(cellRoot);
+              for (let k = 0; k < rootKids.length; k += 1) walkCell(rootKids[k]);
+              return parts.join(' ').replace(/\\s+/g, ' ').replace(/\\s+([.,;:!?])/g, '$1').trim();
+            };
+            const renderedCells = [];
+            for (let i = 0; i < cellEls.length; i += 1) {
+              const text = collectCellInline(cellEls[i].el);
+              if (text) renderedCells.push({ tag: cellEls[i].tag, text });
+            }
+            if (renderedCells.length > 0) {
+              pushBreak(false);
+              if (renderedCells.length === 1) {
+                pushText(renderedCells[0].text);
+              } else if (
+                renderedCells.length === 2 &&
+                renderedCells[0].tag === 'TH' &&
+                renderedCells[1].tag === 'TD'
+              ) {
+                const lbl = renderedCells[0].text;
+                pushText((lbl.endsWith(':') ? lbl : lbl + ':') + ' ' + renderedCells[1].text);
+              } else {
+                pushText(renderedCells.map((c) => c.text).join(' | '));
+              }
+              pushBreak(false);
+            }
+            return;
+          }
+        }
 
         const isHeading = tag.length === 2 && tag[0] === 'H' && tag[1] >= '1' && tag[1] <= '6';
         const isBlock = BLOCK_TAGS.has(tag);
@@ -1768,7 +1890,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 2,
+    version: 3,
     getElement,
     snapshot,
     extractText,
@@ -1786,7 +1908,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     getMutationSeq: () => mutationSeq,
   };
 
-  return { ok: true, version: 2, reused: false };
+  return { ok: true, version: 3, reused: false };
 })()`;
 
 // Deduplicates concurrent isolated-world creation per tab.
@@ -1968,6 +2090,8 @@ export const shadowExtractText = async (
   tab,
   { maxChars = 24_000, secretTaintedSids = [], timeoutMs = 4_000 } = {}
 ) => {
+  const world = await ensureShadowEngine(tab, { timeoutMs: Math.min(2_000, timeoutMs) });
+  if (!world) return null;
   const payload = JSON.stringify({
     maxChars: Number(maxChars) || 24_000,
     secretTaintedSids: Array.isArray(secretTaintedSids) ? secretTaintedSids : [],
@@ -1975,7 +2099,7 @@ export const shadowExtractText = async (
   const res = await evalInShadowWorld(
     tab,
     `globalThis.__durangoShadow && typeof globalThis.__durangoShadow.extractText === 'function' ? globalThis.__durangoShadow.extractText(${payload}) : null`,
-    { returnByValue: true, timeoutMs, retryOnce: true }
+    { returnByValue: true, timeoutMs, retryOnce: true, autoAttach: true }
   );
   if (!res.ok || !res.value || typeof res.value !== 'object') return null;
   return res.value;

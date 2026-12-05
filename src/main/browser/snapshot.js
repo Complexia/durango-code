@@ -165,6 +165,13 @@ const describeShadowProps = (propsObj, rawValue, masked) => {
     const value = masked ? '••••••' : clean(rawValue, NAME_MAX);
     if (value) parts.push(`[value=${JSON.stringify(value)}]`);
   }
+  if (!masked && propsObj && typeof propsObj === 'object' && typeof propsObj.optionValue === 'string' && propsObj.optionValue) {
+    const optVal = clean(propsObj.optionValue, NAME_MAX);
+    const dispVal = rawValue !== undefined && rawValue !== null ? clean(rawValue, NAME_MAX) : '';
+    if (optVal && optVal !== dispVal) {
+      parts.push(`[option_value=${JSON.stringify(optVal)}]`);
+    }
+  }
   return parts;
 };
 
@@ -204,12 +211,33 @@ const describeProps = (node, props, masked) => {
   return parts;
 };
 
-const itemMatchesQuery = (item, tokens) => {
+/**
+ * Parses a snapshot/action query string into OR-clauses of AND-tokens.
+ * `|` separates alternative clauses (OR); whitespace within a clause requires all tokens (AND).
+ * Examples:
+ * - "Population|Elevation" -> [["population"], ["elevation"]]
+ * - "population 2020 | elevation ft" -> [["population", "2020"], ["elevation", "ft"]]
+ */
+export const parseQueryClauses = (queryRaw) => {
+  if (typeof queryRaw !== 'string' || !queryRaw.trim()) return [];
+  return queryRaw
+    .split('|')
+    .map((clause) => clause.trim().toLowerCase().split(/\s+/).filter(Boolean))
+    .filter((tokens) => tokens.length > 0);
+};
+
+export const matchesQueryClauses = (haystack, clauses) => {
+  if (!clauses || clauses.length === 0) return true;
+  const lower = String(haystack ?? '').toLowerCase();
+  return clauses.some((tokens) => tokens.every((token) => lower.includes(token)));
+};
+
+const itemMatchesQuery = (item, clauses) => {
   const haystack =
     item.text !== undefined
-      ? `text ${item.text}`.toLowerCase()
-      : `${item.role} ${item.name} ${item.props.join(' ')}`.toLowerCase();
-  return tokens.every((token) => haystack.includes(token));
+      ? `text ${item.text}`
+      : `${item.role} ${item.name} ${item.props.join(' ')}`;
+  return matchesQueryClauses(haystack, clauses);
 };
 
 const markQueryMatched = (item) =>
@@ -217,15 +245,15 @@ const markQueryMatched = (item) =>
     ? { ...item, queryMatched: true }
     : { ...item, queryMatched: true, children: item.children.map(markQueryMatched) };
 
-const filterByQuery = (items, tokens) => {
+const filterByQuery = (items, clauses) => {
   const out = [];
   for (const item of items) {
-    if (itemMatchesQuery(item, tokens)) {
+    if (itemMatchesQuery(item, clauses)) {
       out.push(markQueryMatched(item));
       continue;
     }
     if (item.children?.length) {
-      const matchedChildren = filterByQuery(item.children, tokens);
+      const matchedChildren = filterByQuery(item.children, clauses);
       if (matchedChildren.length > 0) {
         out.push({ ...item, children: matchedChildren });
       }
@@ -616,11 +644,11 @@ const formatSnapshotItems = ({
   mode = 'outline',
 }) => {
   const queryRaw = typeof query === 'string' ? query : '';
-  const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const isFiltered = queryTokens.length > 0 || interactiveOnly === true;
+  const queryClauses = parseQueryClauses(queryRaw);
+  const isFiltered = queryClauses.length > 0 || interactiveOnly === true;
   let visibleItems = allItems;
-  if (queryTokens.length > 0) {
-    visibleItems = filterByQuery(visibleItems, queryTokens);
+  if (queryClauses.length > 0) {
+    visibleItems = filterByQuery(visibleItems, queryClauses);
   }
   if (interactiveOnly === true) {
     visibleItems = filterInteractive(visibleItems, null);
@@ -655,7 +683,7 @@ const formatSnapshotItems = ({
 
   if (lines.length === 0) {
     lines.push(
-      queryTokens.length > 0
+      queryClauses.length > 0
         ? `- (no elements matched query ${JSON.stringify(queryRaw)})`
         : '- (the page has no accessible content yet)'
     );
@@ -748,17 +776,77 @@ export const extractReadableTextFromItems = (allItems = []) => {
           }
           continue;
         }
+        if (roleLower === 'table') {
+          flushInline();
+          const tableRows = [];
+          const formatRow = (rowItem) => {
+            const cells = [];
+            for (const child of rowItem.children ?? []) {
+              const childRole = String(child.role || '').toLowerCase();
+              const cellText = renderTree(
+                child.children?.length ? child.children : child.name ? [{ text: child.name }] : [],
+                { skipChrome }
+              );
+              const cleanedCell = cellText ? cellText.replace(/\n+/g, ' ').trim() : '';
+              if (cleanedCell) cells.push({ role: childRole, text: cleanedCell });
+            }
+            if (cells.length === 0) return '';
+            if (cells.length === 1) return cells[0].text;
+            if (
+              cells.length === 2 &&
+              (cells[0].role === 'rowheader' || cells[0].role === 'columnheader') &&
+              (cells[1].role === 'cell' || cells[1].role === 'gridcell')
+            ) {
+              const label = cells[0].text;
+              return `${label.endsWith(':') ? label : `${label}:`} ${cells[1].text}`;
+            }
+            return cells.map((c) => c.text).join(' | ');
+          };
+          const collectRows = (nodes) => {
+            for (const n of nodes ?? []) {
+              if (n.text !== undefined) continue;
+              const nr = String(n.role || '').toLowerCase();
+              if (nr === 'row') {
+                const formatted = formatRow(n);
+                if (formatted) tableRows.push(formatted);
+              } else if (nr === 'rowgroup' || nr === 'generic' || nr === 'none' || nr === 'presentation') {
+                collectRows(n.children);
+              }
+            }
+          };
+          collectRows(item.children ?? []);
+          if (tableRows.length > 0) {
+            blocks.push(tableRows.join('\n'));
+          } else if (item.children?.length) {
+            visit(item.children);
+            flushInline();
+          }
+          continue;
+        }
         if (roleLower === 'row') {
           flushInline();
-          const cellTexts = [];
+          const cells = [];
           for (const child of item.children ?? []) {
+            const childRole = String(child.role || '').toLowerCase();
             const cellText = renderTree(
               child.children?.length ? child.children : child.name ? [{ text: child.name }] : [],
               { skipChrome }
             );
-            if (cellText) cellTexts.push(cellText.replace(/\n+/g, ' '));
+            const cleanedCell = cellText ? cellText.replace(/\n+/g, ' ').trim() : '';
+            if (cleanedCell) cells.push({ role: childRole, text: cleanedCell });
           }
-          if (cellTexts.length > 0) blocks.push(cellTexts.join(' | '));
+          if (cells.length === 1) {
+            blocks.push(cells[0].text);
+          } else if (
+            cells.length === 2 &&
+            (cells[0].role === 'rowheader' || cells[0].role === 'columnheader') &&
+            (cells[1].role === 'cell' || cells[1].role === 'gridcell')
+          ) {
+            const label = cells[0].text;
+            blocks.push(`${label.endsWith(':') ? label : `${label}:`} ${cells[1].text}`);
+          } else if (cells.length > 1) {
+            blocks.push(cells.map((c) => c.text).join(' | '));
+          }
           continue;
         }
         if (roleLower === 'link' || roleLower === 'button') {
@@ -816,9 +904,102 @@ export const extractReadableTextFromItems = (allItems = []) => {
   return renderTree(allItems, { skipChrome: false });
 };
 
+const isLikelySectionOrHeaderLine = (line) => {
+  const t = String(line ?? '').trim();
+  if (!t || t.length > 120) return false;
+  if (/^#{1,6}\s/.test(t)) return true;
+  if (t.endsWith(':')) return true;
+  if (t.length <= 80 && !t.includes(' | ') && !/:\s+\S/.test(t) && !/[.!?]$/.test(t)) return true;
+  return false;
+};
+
+const isStructuredSubRowLine = (line) => {
+  const t = String(line ?? '').trim();
+  if (!t || /^#{1,6}\s/.test(t)) return false;
+  return /^[•·▪◦–—*-]\s/.test(t) || /:\s+\S/.test(t) || t.includes(' | ');
+};
+
+const filterReadableTextByQuery = (text, queryClauses) => {
+  const blocks = text.split(/\n{2,}/);
+  const includedBlocks = new Map(); // blockIndex -> string
+  const maxContextLines = 5;
+
+  for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
+    const block = blocks[bIdx];
+    const lines = block.split('\n');
+
+    // Multi-line structured block (table, infobox, or list separated by single newlines):
+    // filter line-by-line while keeping matched header rows attached to their value/sub-rows.
+    if (lines.length > 4) {
+      const keepLineIndices = new Set();
+      let matchedAny = false;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (!matchesQueryClauses(lines[i], queryClauses)) continue;
+        matchedAny = true;
+        keepLineIndices.add(i);
+        if (isLikelySectionOrHeaderLine(lines[i]) && i + 1 < lines.length) {
+          const nextLine = lines[i + 1];
+          if (!/^#{1,6}\s/.test(nextLine.trim())) {
+            keepLineIndices.add(i + 1);
+            if (isStructuredSubRowLine(nextLine)) {
+              for (let j = i + 2; j < lines.length && j <= i + maxContextLines; j += 1) {
+                if (!isStructuredSubRowLine(lines[j])) break;
+                keepLineIndices.add(j);
+              }
+            }
+          }
+        }
+      }
+      if (matchedAny) {
+        if (lines[0].includes(' | ') && !keepLineIndices.has(0)) {
+          keepLineIndices.add(0);
+        }
+        const sorted = [...keepLineIndices].sort((a, b) => a - b);
+        const groups = [];
+        let curGroup = [];
+        for (let idx = 0; idx < sorted.length; idx += 1) {
+          const lineIdx = sorted[idx];
+          if (curGroup.length > 0 && lineIdx !== sorted[idx - 1] + 1) {
+            groups.push(curGroup.join('\n'));
+            curGroup = [];
+          }
+          curGroup.push(lines[lineIdx]);
+        }
+        if (curGroup.length > 0) groups.push(curGroup.join('\n'));
+        includedBlocks.set(bIdx, groups.join('\n\n'));
+      }
+      continue;
+    }
+
+    if (!matchesQueryClauses(block, queryClauses)) continue;
+    includedBlocks.set(bIdx, block);
+    // If a matched single-line block looks like a heading or infobox section header,
+    // pull in its immediately following value/sub-row block(s).
+    if (lines.length === 1 && isLikelySectionOrHeaderLine(lines[0]) && bIdx + 1 < blocks.length) {
+      const nextBlock = blocks[bIdx + 1];
+      const nextFirst = nextBlock.split('\n')[0] || '';
+      if (!/^#{1,6}\s/.test(nextFirst.trim())) {
+        includedBlocks.set(bIdx + 1, nextBlock);
+        if (isStructuredSubRowLine(nextFirst)) {
+          for (let k = bIdx + 2; k < blocks.length && k <= bIdx + maxContextLines; k += 1) {
+            const candidate = blocks[k];
+            const first = candidate.split('\n')[0] || '';
+            if (!isStructuredSubRowLine(first)) break;
+            includedBlocks.set(k, candidate);
+          }
+        }
+      }
+    }
+  }
+
+  const ordered = [...includedBlocks.keys()].sort((a, b) => a - b);
+  return ordered.map((idx) => includedBlocks.get(idx)).join('\n\n');
+};
+
 /**
  * Formats readable plain-text page content for `browser_snapshot({ mode: "text" })`,
- * supporting optional `query` paragraph filtering and `maxChars` truncation.
+ * supporting optional `query` filtering (with `|` OR clauses and table/header context)
+ * and `maxChars` truncation.
  */
 export const formatReadableTextSnapshot = ({
   tabId,
@@ -834,7 +1015,7 @@ export const formatReadableTextSnapshot = ({
   const header = [`Tab ${tabId} · ${resolvedUrl} · ${JSON.stringify(cleanTitle)} (text)`, ...notes];
   const budget = clampSnapshotMaxChars(maxChars);
   const queryRaw = typeof query === 'string' ? query : '';
-  const queryTokens = queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const queryClauses = parseQueryClauses(queryRaw);
 
   let text = String(bodyText ?? '')
     .replace(INVISIBLE_CHARS_RE, '')
@@ -842,18 +1023,13 @@ export const formatReadableTextSnapshot = ({
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  if (queryTokens.length > 0 && text) {
-    const blocks = text.split(/\n{2,}/);
-    const matched = blocks.filter((block) => {
-      const lower = block.toLowerCase();
-      return queryTokens.every((token) => lower.includes(token));
-    });
-    text = matched.join('\n\n');
+  if (queryClauses.length > 0 && text) {
+    text = filterReadableTextByQuery(text, queryClauses);
   }
 
   if (!text) {
     text =
-      queryTokens.length > 0
+      queryClauses.length > 0
         ? `(no text matched query ${JSON.stringify(queryRaw)})`
         : '(the page has no readable text yet)';
   }

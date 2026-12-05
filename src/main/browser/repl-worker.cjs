@@ -441,8 +441,14 @@ function runBrowserReplWorker(req) {
         },
         type(ref, text, opts) {
           let args;
-          if (isPlainObj(ref) && text === undefined) {
-            args = Object.assign({}, ref);
+          if (isPlainObj(ref)) {
+            if (text === undefined) {
+              args = Object.assign({}, ref);
+            } else if (typeof text === 'string') {
+              args = Object.assign({}, ref, isPlainObj(opts) ? opts : {}, { text });
+            } else {
+              args = Object.assign({}, ref, isPlainObj(text) ? text : {});
+            }
           } else {
             args = Object.assign({}, isPlainObj(opts) ? opts : {}, { ref, text });
           }
@@ -450,9 +456,14 @@ function runBrowserReplWorker(req) {
         },
         select(ref, values, opts) {
           let args;
-          if (isPlainObj(ref) && values === undefined) {
-            args = Object.assign({}, ref);
-            if (typeof args.values === 'string') args.values = [args.values];
+          if (isPlainObj(ref)) {
+            if (values === undefined) {
+              args = Object.assign({}, ref);
+              if (typeof args.values === 'string') args.values = [args.values];
+            } else {
+              const list = Array.isArray(values) ? values : [String(values)];
+              args = Object.assign({}, ref, isPlainObj(opts) ? opts : {}, { values: list });
+            }
           } else {
             const list = Array.isArray(values) ? values : values !== undefined ? [String(values)] : [];
             args = Object.assign({}, isPlainObj(opts) ? opts : {}, { ref, values: list });
@@ -484,9 +495,14 @@ function runBrowserReplWorker(req) {
         },
         upload(ref, files, opts) {
           let args;
-          if (isPlainObj(ref) && files === undefined) {
-            args = Object.assign({}, ref);
-            if (typeof args.files === 'string') args.files = [args.files];
+          if (isPlainObj(ref)) {
+            if (files === undefined) {
+              args = Object.assign({}, ref);
+              if (typeof args.files === 'string') args.files = [args.files];
+            } else {
+              const list = Array.isArray(files) ? files : [String(files)];
+              args = Object.assign({}, ref, isPlainObj(opts) ? opts : {}, { files: list });
+            }
           } else {
             const list = Array.isArray(files) ? files : files !== undefined ? [String(files)] : [];
             args = Object.assign({}, isPlainObj(opts) ? opts : {}, { ref, files: list });

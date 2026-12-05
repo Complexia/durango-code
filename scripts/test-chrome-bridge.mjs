@@ -2299,6 +2299,84 @@ try {
       assert.doesNotMatch(batchStopOnErr.text, /3\. sleep:/);
     }
 
+    // Inline snapshot controls on browser_open & browser_navigate (`mode`, `query` with `|`, `interactive_only`, `max_chars`),
+    // semantic targeting inside browser_batch (including `{ action: 'click', role, name }` preserving `name`),
+    // and browser_repl `|` OR queries + semantic page.click/type!
+    {
+      const openFiltered = await runBrowserTool(
+        'browser_open',
+        {
+          url: 'https://dash.example.com/filtered',
+          target: 'chrome',
+          interactive_only: true,
+          query: 'Save|Upload',
+          max_chars: 2500,
+        },
+        CHROME_CTX
+      );
+      assert.equal(openFiltered.ok, true);
+      assert.match(openFiltered.text, /button "Save"/, 'browser_open passes query with | OR to inline snapshot');
+      assert.match(openFiltered.text, /button "Upload avatar"/);
+      assert.doesNotMatch(openFiltered.text, /textbox "Search"/, 'non-matching control excluded by open query');
+
+      const navText = await runBrowserTool(
+        'browser_navigate',
+        {
+          tab: 'c2',
+          url: 'https://dash.example.com/article',
+          mode: 'text',
+          query: 'Save|Upload',
+        },
+        CHROME_CTX
+      );
+      assert.equal(navText.ok, true);
+      assert.match(navText.text, /\(text\)/, 'browser_navigate supports inline mode: "text"');
+      assert.match(navText.text, /Save/);
+
+      // Batch with semantic click using `name` sibling key (verifying normalizeBatchStep does not strip `name` when `action` is set!)
+      // plus intermediate navigate with explicit `mode: "text"` keeping its snapshot.
+      const semanticBatch = await runBrowserTool(
+        'browser_batch',
+        {
+          tab: 'c2',
+          actions: [
+            { action: 'navigate', url: 'https://dash.example.com/batch-sem', mode: 'text', query: 'Save' },
+            { action: 'click', role: 'button', name: 'Save' },
+          ],
+        },
+        CHROME_CTX
+      );
+      assert.equal(semanticBatch.ok, true, `semantic batch succeeded: ${semanticBatch.text}`);
+      assert.match(
+        semanticBatch.text,
+        /1\. navigate:[\s\S]*\(text\)/,
+        'intermediate navigate with explicit mode: "text" retains its inline text snapshot'
+      );
+      assert.match(
+        semanticBatch.text,
+        /2\. click: Clicked e\d+ \(button "Save"\)/,
+        'batch preserves `name` arg for semantic click'
+      );
+
+      // browser_repl: `page.find("Save|Upload")` + semantic `page.click({ role: "button", name: "Save" })`
+      const replSem = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const found = await page.find('Save|Upload');
+            const clicked = await page.click({ role: 'button', name: 'Save' });
+            return { refs: found.refs.map((r) => r.name), clickedText: clicked.text };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(replSem.ok, true, `REPL semantic test succeeded: ${replSem.text}`);
+      assert.match(replSem.text, /Save/);
+      assert.match(replSem.text, /Upload avatar/);
+      assert.match(replSem.text, /Clicked e\d+ \(button \\?"Save\\?"\)/);
+    }
+
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
     closeShouldError = true;
     const failedClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);

@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ownerKeyFor } from './policy.js';
+import { matchesQueryClauses, parseQueryClauses } from './snapshot.js';
 import replWorkerModule from './repl-worker.cjs';
 import { redactSecrets } from '../secret-requests.js';
 
@@ -69,6 +70,7 @@ const TEXT_AND_REFS_TOOLS = new Set([
 const CAMEL_TO_SNAKE = Object.freeze({
   newTab: 'new_tab',
   submitRef: 'submit_ref',
+  submitQuery: 'submit_query',
   interactiveOnly: 'interactive_only',
   maxChars: 'max_chars',
   waitUntil: 'wait_until',
@@ -253,9 +255,9 @@ const coerceQueryMatcher = (query) => {
       return null;
     }
   }
-  const needle = String(query).trim().toLowerCase();
-  if (!needle) return null;
-  return (candidate) => String(candidate ?? '').toLowerCase().includes(needle);
+  const clauses = parseQueryClauses(String(query));
+  if (clauses.length === 0) return null;
+  return (candidate) => matchesQueryClauses(candidate, clauses);
 };
 
 const filterSnapshotResult = (text, refs, { interactiveOnly = false, query = undefined } = {}) => {

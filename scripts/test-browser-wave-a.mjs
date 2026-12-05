@@ -44,14 +44,16 @@ import {
   shadowSnapshot,
 } from '../src/main/browser/shadow-engine.js';
 import { beginRefGeneration, createRefState, resolveRef } from '../src/main/browser/policy.js';
-import { buildSnapshotFromShadowTree, diffSnapshot } from '../src/main/browser/snapshot.js';
+import { buildReadableTextFromAXTree, buildSnapshotFromShadowTree, diffSnapshot, parseQueryClauses } from '../src/main/browser/snapshot.js';
 import {
   captureScreenshot,
   clickAction,
   createTabTelemetry,
   evaluateAction,
+  fillAction,
   networkAction,
   queryTabNetwork,
+  selectAction,
   snapshotTab,
   typeAction,
 } from '../src/main/browser/actions.js';
@@ -2180,6 +2182,260 @@ try {
       const filteredTextSnap = await snapshotTab(tableTab, { mode: 'text', query: 'open standard' });
       assert.match(filteredTextSnap.text, /open standard introduced/);
       assert.doesNotMatch(filteredTextSnap.text, /unrelated architecture topics/, 'text mode query filters paragraphs');
+
+      // =========================================================================
+      // 4. Multi-term `|` OR queries, text-mode infobox/table context,
+      //    `<select>` option_value exposure, and semantic action targeting
+      // =========================================================================
+      assert.deepEqual(parseQueryClauses('Population|Elevation'), [['population'], ['elevation']]);
+      assert.deepEqual(parseQueryClauses('population 2020 | elevation ft | '), [
+        ['population', '2020'],
+        ['elevation', 'ft'],
+      ]);
+
+      // Wikipedia-style infobox + interactive form controls in synthetic DOM
+      const wikiDom = createSyntheticDom();
+      const wikiMain = wikiDom.makeNode('main');
+      const wikiH1 = wikiDom.makeNode('h1');
+      wikiH1.appendChild(wikiDom.makeText('Durango, Colorado'));
+      const infobox = wikiDom.makeNode('table');
+      const addInfoRow = (cells) => {
+        const tr = wikiDom.makeNode('tr');
+        for (const { tag, text } of cells) {
+          const cell = wikiDom.makeNode(tag);
+          cell.appendChild(wikiDom.makeText(text));
+          tr.appendChild(cell);
+        }
+        infobox.appendChild(tr);
+      };
+      addInfoRow([{ tag: 'th', text: 'Country' }, { tag: 'td', text: 'United States' }]);
+      addInfoRow([{ tag: 'th', text: 'State' }, { tag: 'td', text: 'Colorado' }]);
+      addInfoRow([{ tag: 'th', text: 'County' }, { tag: 'td', text: 'La Plata' }]);
+      addInfoRow([{ tag: 'th', text: 'Elevation' }, { tag: 'td', text: '6,532 ft (1,991 m)' }]);
+      addInfoRow([{ tag: 'th', text: 'Population (2020)' }]);
+      addInfoRow([{ tag: 'th', text: '• Total' }, { tag: 'td', text: '19,071' }]);
+      addInfoRow([{ tag: 'th', text: '• Density' }, { tag: 'td', text: '1,148/sq mi' }]);
+      addInfoRow([{ tag: 'th', text: 'Area' }]);
+      addInfoRow([{ tag: 'th', text: '• Total' }, { tag: 'td', text: '14.8 sq mi' }]);
+      wikiMain.appendChild(wikiH1);
+      wikiMain.appendChild(infobox);
+      const introP = wikiDom.makeNode('p');
+      introP.appendChild(
+        wikiDom.makeText(
+          'Durango is a home rule municipality in La Plata County, Colorado, United States, located in the Animas River valley.'
+        )
+      );
+      wikiMain.appendChild(introP);
+
+      // Interactive controls for semantic targeting + select option_value tests
+      const box = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height });
+      const startHeading = wikiDom.makeNode('h2');
+      startHeading.appendChild(wikiDom.makeText('Start'));
+      const startBtn = wikiDom.makeNode('button', { rect: box(20, 20, 80, 30) });
+      startBtn.appendChild(wikiDom.makeText('Start'));
+      const searchBtn = wikiDom.makeNode('button', { rect: box(120, 20, 80, 30) });
+      searchBtn.appendChild(wikiDom.makeText('Search'));
+      const searchInput = wikiDom.makeNode('input', {
+        type: 'search',
+        attrs: { 'aria-label': 'Search Wikipedia', placeholder: 'Search' },
+        rect: box(20, 70, 200, 30),
+      });
+      const nameInput = wikiDom.makeNode('input', {
+        type: 'text',
+        attrs: { 'aria-label': 'Customer name' },
+        rect: box(20, 110, 200, 30),
+      });
+      const opt1 = { value: '1', label: 'Option 1', textContent: 'Option 1', selected: true };
+      const opt2 = { value: '2', label: 'Option 2', textContent: 'Option 2', selected: false };
+      const optSame = { value: 'Medium', label: 'Medium', textContent: 'Medium', selected: false };
+      const dropdown = wikiDom.makeNode('select', {
+        attrs: { 'aria-label': 'Choose option' },
+        options: [opt1, opt2, optSame],
+        rect: box(20, 150, 160, 30),
+      });
+      const submitBtn = wikiDom.makeNode('button', { rect: box(20, 200, 120, 32) });
+      submitBtn.appendChild(wikiDom.makeText('Submit order'));
+      const dupBtn1 = wikiDom.makeNode('button', { rect: box(20, 250, 80, 30) });
+      dupBtn1.appendChild(wikiDom.makeText('Remove'));
+      const dupBtn2 = wikiDom.makeNode('button', { rect: box(120, 250, 80, 30) });
+      dupBtn2.appendChild(wikiDom.makeText('Remove'));
+
+      wikiMain.appendChild(startHeading);
+      wikiMain.appendChild(startBtn);
+      wikiMain.appendChild(searchBtn);
+      wikiMain.appendChild(searchInput);
+      wikiMain.appendChild(nameInput);
+      wikiMain.appendChild(dropdown);
+      wikiMain.appendChild(submitBtn);
+      wikiMain.appendChild(dupBtn1);
+      wikiMain.appendChild(dupBtn2);
+      wikiDom.body.appendChild(wikiMain);
+
+      const wikiWin = wikiDom.makeWindow();
+      const wikiIsolated = vm.createContext({
+        window: wikiWin,
+        document: wikiDom.doc,
+        location: { href: 'https://en.wikipedia.org/wiki/Durango,_Colorado' },
+        MutationObserver: wikiDom.FakeMutationObserver,
+        Event: class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        InputEvent: class FakeInputEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+        HTMLInputElement: { prototype: {} },
+        HTMLTextAreaElement: { prototype: {} },
+        Element: { prototype: {} },
+        Node: { prototype: {} },
+        HTMLElement: { prototype: {} },
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (cb) => setTimeout(cb, 1),
+        cancelAnimationFrame: (id) => clearTimeout(id),
+      });
+      const wikiClicks = [];
+      const wikiTypedTexts = [];
+      const wikiTab = {
+        id: 't101',
+        backend: 'builtin',
+        url: 'https://en.wikipedia.org/wiki/Durango,_Colorado',
+        title: 'Durango, Colorado - Wikipedia',
+        navEpoch: 1,
+        refs: createRefState(),
+        secretTaintedNodes: new Map(),
+        inFlightNetwork: createInFlightNetworkTracker(),
+        getUrl: () => 'https://en.wikipedia.org/wiki/Durango,_Colorado',
+        getTitle: () => 'Durango, Colorado - Wikipedia',
+        isLoading: () => false,
+        cdp: {
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame-wiki' } } };
+            if (method === 'Page.createIsolatedWorld') return { executionContextId: 101 };
+            if (method === 'Runtime.evaluate') {
+              const val = vm.runInContext(params.expression, wikiIsolated);
+              return { result: { value: val } };
+            }
+            if (method === 'Input.dispatchMouseEvent') {
+              if (params.type === 'mousePressed') wikiClicks.push({ x: params.x, y: params.y });
+              return {};
+            }
+            if (method === 'Input.insertText') {
+              wikiTypedTexts.push(params.text);
+              return {};
+            }
+            if (method === 'Input.dispatchKeyEvent') return {};
+            return {};
+          },
+        },
+      };
+
+      // 4a. Text mode infobox formatting + `|` OR query preserves section header's sub-rows
+      const wikiTextOr = await snapshotTab(wikiTab, { mode: 'text', query: 'Population|Elevation' });
+      assert.match(wikiTextOr.text, /Elevation: 6,532 ft \(1,991 m\)/, 'key-value table row formatted cleanly');
+      assert.match(wikiTextOr.text, /Population \(2020\)/, 'matched section header included');
+      assert.match(wikiTextOr.text, /• Total: 19,071/, 'infobox sub-row value attached to matched Population header');
+      assert.match(wikiTextOr.text, /• Density: 1,148\/sq mi/, 'sibling sub-row preserved');
+      assert.doesNotMatch(wikiTextOr.text, /14\.8 sq mi/, 'unrelated Area section omitted');
+      assert.doesNotMatch(wikiTextOr.text, /United States/, 'unrelated Country row omitted');
+
+      // 4b. CDP AX tree fallback also formats tables and preserves section context on `|` OR query
+      const cdpInfoboxText = buildReadableTextFromAXTree({
+        tabId: 'c50',
+        url: 'https://en.wikipedia.org/wiki/Durango,_Colorado',
+        title: 'Durango, Colorado',
+        nodes: [
+          { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
+          { nodeId: '2', parentId: '1', role: { value: 'table' }, childIds: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'] },
+          { nodeId: 'r1', parentId: '2', role: { value: 'row' }, childIds: ['r1a', 'r1b'] },
+          { nodeId: 'r1a', parentId: 'r1', role: { value: 'rowheader' }, name: { value: 'State' } },
+          { nodeId: 'r1b', parentId: 'r1', role: { value: 'cell' }, name: { value: 'Colorado' } },
+          { nodeId: 'r2', parentId: '2', role: { value: 'row' }, childIds: ['r2a', 'r2b'] },
+          { nodeId: 'r2a', parentId: 'r2', role: { value: 'rowheader' }, name: { value: 'Elevation' } },
+          { nodeId: 'r2b', parentId: 'r2', role: { value: 'cell' }, name: { value: '6,532 ft' } },
+          { nodeId: 'r3', parentId: '2', role: { value: 'row' }, childIds: ['r3a'] },
+          { nodeId: 'r3a', parentId: 'r3', role: { value: 'rowheader' }, name: { value: 'Population (2020)' } },
+          { nodeId: 'r4', parentId: '2', role: { value: 'row' }, childIds: ['r4a', 'r4b'] },
+          { nodeId: 'r4a', parentId: 'r4', role: { value: 'rowheader' }, name: { value: '• Total' } },
+          { nodeId: 'r4b', parentId: 'r4', role: { value: 'cell' }, name: { value: '19,071' } },
+          { nodeId: 'r5', parentId: '2', role: { value: 'row' }, childIds: ['r5a'] },
+          { nodeId: 'r5a', parentId: 'r5', role: { value: 'rowheader' }, name: { value: 'Area' } },
+          { nodeId: 'r6', parentId: '2', role: { value: 'row' }, childIds: ['r6a', 'r6b'] },
+          { nodeId: 'r6a', parentId: 'r6', role: { value: 'rowheader' }, name: { value: '• Total' } },
+          { nodeId: 'r6b', parentId: 'r6', role: { value: 'cell' }, name: { value: '14.8 sq mi' } },
+        ],
+        query: 'Population|Elevation',
+      });
+      assert.match(cdpInfoboxText.text, /Elevation: 6,532 ft/);
+      assert.match(cdpInfoboxText.text, /Population \(2020\)\n• Total: 19,071/);
+      assert.doesNotMatch(cdpInfoboxText.text, /14\.8 sq mi/);
+
+      // 4c. Outline mode `|` OR query + `<select>` option_value exposure
+      const wikiOutlineOr = await snapshotTab(wikiTab, { preserveRefs: true, query: 'Start|Choose option' });
+      assert.match(wikiOutlineOr.text, /button "Start"/);
+      assert.match(
+        wikiOutlineOr.text,
+        /combobox "Choose option" \[ref=e\d+\] \[value="Option 1"\] \[option_value="1"\]/,
+        'distinct <select> option value exposed alongside visible label'
+      );
+
+      // 4d. Semantic targeting WITHOUT passing a ref:
+      // Reset refs to prove semantic targeting works on a fresh tab with zero prior snapshot refs!
+      wikiTab.refs = createRefState();
+      wikiClicks.length = 0;
+      const semClick = await clickAction(wikiTab, { query: 'Start' });
+      assert.match(semClick, /Clicked e\d+ \(button "Start"\)/, 'semantic click prefers button "Start" over heading "Start"');
+      assert.equal(wikiClicks.length, 1);
+      assert.equal(wikiClicks[0].x, 60, 'clicked center of Start button (20 + 80/2)');
+
+      // Semantic type prefers searchbox over "Search" button
+      wikiTypedTexts.length = 0;
+      const semType = await typeAction(wikiTab, { query: 'Search', text: 'Durango, Colorado' });
+      assert.match(semType, /Typed "Durango, Colorado" into e\d+ \(searchbox "Search Wikipedia"\)/);
+      assert.deepEqual(wikiTypedTexts, ['Durango, Colorado']);
+
+      // Semantic select by role + reports underlying option value when different from label
+      const semSelectDiff = await selectAction(wikiTab, { role: 'combobox', values: ['Option 2'] });
+      assert.match(semSelectDiff, /Selected \["Option 2"\] \(value="2"\) in e\d+ \(combobox "Choose option"\)/);
+      const afterSelectSnap = await snapshotTab(wikiTab, { preserveRefs: true, query: 'Choose option' });
+      assert.match(afterSelectSnap.text, /\[value="Option 2"\] \[option_value="2"\]/);
+
+      // Identical label & value omits redundant (value=...) and [option_value=...]
+      const semSelectSame = await selectAction(wikiTab, { role: 'combobox', values: ['Medium'] });
+      assert.match(semSelectSame, /Selected \["Medium"\] in e\d+ \(combobox "Choose option"\)/);
+      assert.doesNotMatch(semSelectSame, /\(value=/);
+      const afterSelectSameSnap = await snapshotTab(wikiTab, { preserveRefs: true, query: 'Choose option' });
+      assert.match(afterSelectSameSnap.text, /\[value="Medium"\]/);
+      assert.doesNotMatch(afterSelectSameSnap.text, /\[option_value=/);
+
+      // Semantic fillAction (fields by query/role + submit_query, zero refs!)
+      wikiClicks.length = 0;
+      const semFill = await fillAction(wikiTab, {
+        fields: [
+          { query: 'Customer name', value: 'Test Agent' },
+          { role: 'combobox', values: ['Option 2'] },
+        ],
+        submit_query: 'Submit order',
+      });
+      assert.match(semFill, /Filled 2 fields/);
+      assert.match(semFill, /and clicked e\d+ \(button "Submit order"\)/);
+      assert.equal(nameInput.value, 'Test Agent');
+      assert.equal(opt2.selected, true);
+      assert.equal(wikiClicks.length, 1);
+      assert.equal(wikiClicks[0].x, 80, 'clicked Submit order button');
+
+      // Semantic nth disambiguation & helpful error messages
+      wikiClicks.length = 0;
+      const semNth = await clickAction(wikiTab, { query: 'Remove', nth: 1 });
+      assert.match(semNth, /Clicked e\d+ \(button "Remove"\)/);
+      assert.equal(wikiClicks[0].x, 160, 'nth=1 clicked second Remove button (120 + 80/2)');
+
+      await assert.rejects(
+        () => clickAction(wikiTab, { query: 'Remove', nth: 5 }),
+        /Only 2 elements matched query "Remove"/
+      );
+      await assert.rejects(
+        () => clickAction(wikiTab, { query: 'DefinitelyMissingControl' }),
+        /No element matched query "DefinitelyMissingControl".*Visible controls:/
+      );
     }
   }
 

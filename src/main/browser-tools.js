@@ -75,7 +75,54 @@ const snapshotDefaultTrueProperty = {
   description: 'Include an updated accessibility outline with refs in the reply (default true; pass false to skip).',
 };
 
-const INLINE_SNAPSHOT_MAX_CHARS = 12_000;
+const INLINE_SNAPSHOT_MAX_CHARS = 8_000;
+
+const snapshotFilterProperties = {
+  mode: {
+    type: 'string',
+    enum: ['outline', 'text'],
+    description:
+      'Inline snapshot mode: "outline" (default accessibility tree with refs) or "text" (clean readable plain text of main content, without refs or layout chrome).',
+  },
+  interactive_only: {
+    type: 'boolean',
+    description:
+      'In outline mode, return only interactive controls, dialogs, and headings (with enclosing landmark context), omitting bulk static prose.',
+  },
+  query: {
+    type: 'string',
+    description:
+      'Optional case-insensitive search filter (supports `|` for OR clauses, e.g. "Population|Elevation"; whitespace within a clause requires all tokens).',
+  },
+  max_chars: {
+    type: 'integer',
+    minimum: SNAPSHOT_MIN_MAX_CHARS,
+    maximum: SNAPSHOT_MAX_MAX_CHARS,
+    description: `Maximum length of the inline snapshot output (default ${INLINE_SNAPSHOT_MAX_CHARS}, up to ${SNAPSHOT_MAX_MAX_CHARS}).`,
+  },
+};
+
+const semanticTargetProperties = {
+  query: {
+    type: 'string',
+    description:
+      'Optional semantic lookup instead of `ref` (matches accessible name, placeholder, or role; supports `|` OR clauses), e.g. "Start" or "Submit order". Saves a prior snapshot round-trip, especially inside `browser_batch`.',
+  },
+  role: {
+    type: 'string',
+    description:
+      'Optional ARIA role filter for semantic lookup (e.g. "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio"). Can be used alone or with `query`/`name`.',
+  },
+  name: {
+    type: 'string',
+    description: 'Optional accessible name or label for semantic lookup instead of `ref`.',
+  },
+  nth: {
+    type: 'integer',
+    minimum: 0,
+    description: 'Zero-based match index when multiple elements match a semantic `query`/`role`/`name` (default 0).',
+  },
+};
 
 export const BROWSER_TOOLS = [
   {
@@ -98,7 +145,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_open',
     description:
-      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id and an initial page outline with refs (when a URL is loaded).",
+      "Open a page in Durango Code's built-in browser (`target: \"builtin\"`, default — a panel beside the chat for local dev servers and public previews) or in the user's signed-in Chrome (`target: \"chrome\"`, via the Durango Chrome Extension — for anything behind a login). Reuses your current tab on that target unless `new_tab` is true or you have none. Returns the tab id and an inline snapshot (pass `mode: \"text\"`, `interactive_only: true`, `query`, `max_chars`, or `snapshot: false` to keep replies compact).",
     inputSchema: {
       type: 'object',
       properties: {
@@ -110,13 +157,15 @@ export const BROWSER_TOOLS = [
           description: 'Which browser to open the tab in: "builtin" (default, isolated panel) or "chrome" (user\'s signed-in Chrome via the Durango Chrome Extension).',
         },
         snapshot: snapshotDefaultTrueProperty,
+        ...snapshotFilterProperties,
       },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_navigate',
-    description: 'Navigate a tab to a URL, or go back, forward or reload it. Returns the updated page outline with refs unless `wait_until: "none"` or `snapshot: false`.',
+    description:
+      'Navigate a tab to a URL, or go back, forward or reload it. Returns an inline snapshot unless `wait_until: "none"` or `snapshot: false` (supports `mode: "text"`, `interactive_only`, `query`, and `max_chars` to avoid follow-up snapshots or oversized outlines).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,13 +179,14 @@ export const BROWSER_TOOLS = [
         },
         timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'How long to wait for the page (default 15000, at most 30000).' },
         snapshot: snapshotDefaultTrueProperty,
+        ...snapshotFilterProperties,
       },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_snapshot',
-    description: `Read a tab as an accessibility outline (default \`mode: "outline"\`, including cross-origin iframes when attached: one line per element with its role, name, state and ref e.g. [ref=e12]) OR as clean readable plain text (\`mode: "text"\`, ideal for reading article prose, search results, or docs without writing JS selectors). Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for \`mode: "text"\` reads, screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
+    description: `Read a tab as an accessibility outline (default \`mode: "outline"\`, including cross-origin iframes when attached: one line per element with its role, name, state and ref e.g. [ref=e12]) OR as clean readable plain text (\`mode: "text"\`, ideal for reading article prose, infoboxes/tables, or docs without writing JS selectors). \`query\` supports \`|\` OR clauses (e.g. "Population|Elevation"). Action tools already return an updated outline (or compact diff) inline, so call browser_snapshot mainly for \`mode: "text"\` reads, screenshots, filtered lookups (\`interactive_only\` / \`query\`), or after async page changes. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -155,7 +205,8 @@ export const BROWSER_TOOLS = [
         },
         query: {
           type: 'string',
-          description: 'Optional case-insensitive search filter (matches role, name, text, or value in outline mode, or filters matching paragraphs in text mode).',
+          description:
+            'Optional case-insensitive search filter (supports `|` OR clauses, e.g. "Population|Elevation"; matches role, name, text, or value in outline mode, or filters paragraphs/table rows with context in text mode).',
         },
         max_chars: {
           type: 'integer',
@@ -170,12 +221,13 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_click',
     description:
-      'Click an element by its snapshot ref (scrolled into view; refused with what covers it if another element would take the click), or click at x/y viewport coordinates. Returns an updated page outline with refs (same-page refs stay stable), so you usually do not need a follow-up browser_snapshot.',
+      'Click an element by its snapshot `ref`, by semantic target (`query`/`role`/`name` — no prior snapshot needed), or at `x`/`y` viewport coordinates (scrolled into view; refused with what covers it if another element would take the click). Returns an updated page outline with refs (same-page refs stay stable).',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Element ref from the latest snapshot, e.g. "e12".' },
+        ...semanticTargetProperties,
         x: { type: 'number', description: 'Viewport x coordinate in CSS pixels (instead of ref).' },
         y: { type: 'number', description: 'Viewport y coordinate in CSS pixels (instead of ref).' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
@@ -193,31 +245,34 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_scroll',
     description:
-      'Scroll the page or a specific element by pixels (`dx`/`dy`), by `direction` + `amount`, or scroll an element ref into view (`into_view: true`).',
+      'Scroll the page or a specific element by pixels (`dx`/`dy`), by `direction` + `amount`, or scroll an element (`ref` or semantic `query`/`role`/`name`) into view (`into_view: true`).',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Optional element ref from browser_snapshot to scroll over or scroll into view.' },
+        ...semanticTargetProperties,
         x: { type: 'number', description: 'Viewport x coordinate to scroll at (default center).' },
         y: { type: 'number', description: 'Viewport y coordinate to scroll at (default center).' },
         dx: { type: 'number', description: 'Horizontal scroll delta in pixels (positive scrolls right).' },
         dy: { type: 'number', description: 'Vertical scroll delta in pixels (positive scrolls down).' },
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Scroll direction (used with `amount`).' },
         amount: { type: 'number', minimum: 1, description: 'Distance in pixels for `direction` (default 500).' },
-        into_view: { type: 'boolean', description: 'Scroll the `ref` element into view instead of sending wheel deltas.' },
+        into_view: { type: 'boolean', description: 'Scroll the targeted element into view instead of sending wheel deltas.' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_hover',
-    description: 'Move the mouse pointer over an element `ref` or viewport `x`/`y` coordinates to trigger hover menus or tooltips.',
+    description:
+      'Move the mouse pointer over an element (`ref` or semantic `query`/`role`/`name`) or viewport `x`/`y` coordinates to trigger hover menus or tooltips.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Element ref from the latest browser_snapshot, e.g. "e12".' },
+        ...semanticTargetProperties,
         x: { type: 'number', description: 'Viewport x coordinate in CSS pixels (instead of ref).' },
         y: { type: 'number', description: 'Viewport y coordinate in CSS pixels (instead of ref).' },
       },
@@ -226,26 +281,27 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_upload',
-    description: 'Set one or more local file paths on a file input `<input type="file">` by its snapshot ref.',
+    description: 'Set one or more local file paths on a file input `<input type="file">` by its snapshot `ref` or semantic `query`/`role`/`name`.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Ref of the file input element from browser_snapshot.' },
+        ...semanticTargetProperties,
         files: {
           type: 'array',
           items: { type: 'string' },
           description: 'Absolute or relative local file paths to attach to the file input.',
         },
       },
-      required: ['ref', 'files'],
+      required: ['files'],
       additionalProperties: false,
     },
   },
   {
     name: 'browser_fill',
     description:
-      'Fill multiple form fields (textboxes, <select> dropdowns, checkboxes/radios/switches) and optionally submit in one call, returning an updated page outline. Prefer this over calling browser_type / browser_select / browser_click one field at a time.',
+      'Fill multiple form fields (textboxes, <select> dropdowns, checkboxes/radios/switches) by `ref` OR semantic `query`/`role`/`name`, and optionally submit (`submit_ref`, `submit_query`, or `submit: true`) in one call, returning an updated page outline. Prefer this over calling browser_type / browser_select / browser_click one field at a time.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,6 +312,7 @@ export const BROWSER_TOOLS = [
             type: 'object',
             properties: {
               ref: { type: 'string', description: 'Element ref from the latest snapshot, e.g. "e12".' },
+              ...semanticTargetProperties,
               value: {
                 type: 'string',
                 description: 'Text to enter into a textbox, textarea or editable element (replaces current text unless `clear: false`). Accepts a `dsr_…` secret ref.',
@@ -264,17 +321,17 @@ export const BROWSER_TOOLS = [
               values: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Option values or visible labels for a native <select>.',
+                description: 'Option values or visible labels for a native <select> or custom ARIA dropdown.',
               },
               checked: { type: 'boolean', description: 'Desired checked state for a checkbox, switch or radio control.' },
             },
-            required: ['ref'],
             additionalProperties: false,
           },
-          description: 'Form fields to fill in order (at most 50).',
+          description: 'Form fields to fill in order (at most 50). Each field needs either `ref` or a semantic target (`query`/`role`/`name`).',
         },
         submit_ref: { type: 'string', description: 'Optional submit button ref to click after filling all fields.' },
-        submit: { type: 'boolean', description: 'Press Enter after filling all fields (ignored if `submit_ref` is set).' },
+        submit_query: { type: 'string', description: 'Optional semantic label/query of the submit button to click after filling all fields (e.g. "Submit order").' },
+        submit: { type: 'boolean', description: 'Press Enter after filling all fields (ignored if `submit_ref` or `submit_query` is set).' },
         snapshot: snapshotDefaultTrueProperty,
       },
       required: ['fields'],
@@ -283,12 +340,14 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_type',
-    description: 'Type text into a text field or editable element by its snapshot ref. Appends unless `clear` is true; `submit` presses Enter afterwards and returns an updated page outline.',
+    description:
+      'Type text into a text field or editable element by its snapshot `ref` OR semantic target (`query`/`role`/`name`). Appends unless `clear` is true; `submit` presses Enter afterwards and returns an updated page outline.',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Ref of a textbox, searchbox, textarea or editable element.' },
+        ...semanticTargetProperties,
         text: {
           type: 'string',
           description:
@@ -301,7 +360,7 @@ export const BROWSER_TOOLS = [
           description: 'Include an updated accessibility outline in the reply (default true when `submit` is true, false otherwise).',
         },
       },
-      required: ['ref', 'text'],
+      required: ['text'],
       additionalProperties: false,
     },
   },
@@ -322,22 +381,23 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_select',
     description:
-      'Choose options of a native <select> OR custom ARIA dropdown (combobox, listbox, searchable dropdown) by value or visible label. Returns an updated page outline.',
+      'Choose options of a native <select> OR custom ARIA dropdown (combobox, listbox, searchable dropdown) by `ref` OR semantic target (`query`/`role`/`name`), matching options by value or visible label. Returns an updated page outline (and reports underlying option values when different from labels).',
     inputSchema: {
       type: 'object',
       properties: {
         tab: tabProperty,
         ref: { type: 'string', description: 'Ref of the <select> or custom dropdown trigger (combobox, listbox, or button with aria-haspopup/aria-expanded).' },
+        ...semanticTargetProperties,
         values: { type: 'array', items: { type: 'string' }, description: 'Option values or labels; more than one only for multiple selects.' },
         snapshot: snapshotDefaultTrueProperty,
       },
-      required: ['ref', 'values'],
+      required: ['values'],
       additionalProperties: false,
     },
   },
   {
     name: 'browser_batch',
-    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + snapshot with \`mode: "text"\` or \`query\`, click + type + press, navigate + evaluate) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (pass \`snapshot: true\` on a step to keep its outline); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default unless overridden by \`snapshot\` on the batch or step. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -379,7 +439,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts), page.snapshot({ mode?, interactiveOnly?, query?, screenshot?, annotate? }) -> { text, refs, image? } (screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrPt, opts?), page.fill(fields, opts?), page.type(ref, text, opts?), page.select(ref, values), page.press(key), page.hover(refOrPt), page.scroll(opts?), page.upload(ref, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, opts?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -552,7 +612,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—skip follow-up browser_snapshot calls unless you need `mode: "text"` (clean readable article prose without writing JS selectors), a screenshot, or a filtered lookup (`interactive_only: true` / `query`). Whenever chaining 2+ straightforward steps (e.g. open/navigate + text snapshot, click + type + press), proactively batch them in one `browser_batch` call instead of serial round-trips; use `browser_fill` for multi-field forms (including custom ARIA dropdowns via `browser_select`/`browser_fill`) and `browser_repl` for JS loops or branching wizards.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref. Whenever chaining 2+ straightforward steps (e.g. open/navigate + semantic click/type/select + wait_for + text snapshot), proactively batch them in one `browser_batch` call instead of serial round-trips; use `browser_fill` for multi-field forms (including custom ARIA dropdowns via `browser_select`/`browser_fill`) and `browser_repl` for JS loops or branching wizards.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
@@ -990,7 +1050,13 @@ const normalizeBatchStep = (rawStep, index) => {
   if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
     throw new Error(`Batch step ${index + 1} must be an object with an \`action\`.`);
   }
-  const rawAction = rawStep.action ?? rawStep.name ?? rawStep.tool;
+  const actionKey =
+    rawStep.action !== undefined
+      ? 'action'
+      : rawStep.tool !== undefined
+        ? 'tool'
+        : 'name';
+  const rawAction = rawStep[actionKey];
   if (typeof rawAction !== 'string' || !rawAction.trim()) {
     throw new Error(`Batch step ${index + 1} needs a string \`action\`.`);
   }
@@ -1009,19 +1075,43 @@ const normalizeBatchStep = (rawStep, index) => {
         : {};
   const stepArgs = { ...nested };
   for (const [key, value] of Object.entries(rawStep)) {
-    if (key === 'action' || key === 'name' || key === 'tool' || key === 'args' || key === 'input') continue;
+    if (key === actionKey || key === 'args' || key === 'input') continue;
     stepArgs[key] = value;
   }
   return { actionName, stepArgs };
 };
 
-const inlineSnapshotText = async (tab, { enabled = true, maxChars = INLINE_SNAPSHOT_MAX_CHARS, diff = true } = {}) => {
+const inlineSnapshotOptsFromArgs = (args = {}) => ({
+  mode: args.mode === 'text' ? 'text' : 'outline',
+  interactiveOnly: args.interactive_only === true,
+  query: typeof args.query === 'string' ? args.query : '',
+  maxChars: args.max_chars !== undefined ? args.max_chars : INLINE_SNAPSHOT_MAX_CHARS,
+});
+
+const inlineSnapshotText = async (
+  tab,
+  {
+    enabled = true,
+    maxChars = INLINE_SNAPSHOT_MAX_CHARS,
+    diff = true,
+    mode = 'outline',
+    interactiveOnly = false,
+    query = '',
+  } = {}
+) => {
   if (!enabled || !tab || tab.dialog) return null;
   // Skip intermediate inline snapshots when another mutating action is already
   // queued right behind this one on the same tab (parallel tool calls).
   if ((tab.queuedMutatingCount ?? 0) > 1) return null;
   try {
-    const snap = await snapshotTab(tab, { maxChars, preserveRefs: true, diff });
+    const snap = await snapshotTab(tab, {
+      maxChars,
+      preserveRefs: true,
+      diff: mode === 'text' ? false : diff,
+      mode,
+      interactiveOnly,
+      query,
+    });
     return snap?.text ? snap.text : null;
   } catch {
     return null;
@@ -1106,6 +1196,7 @@ const runBrowserToolUnscrubbed = async (
       case 'browser_open': {
         const target = args.target === 'chrome' ? 'chrome' : 'builtin';
         const wantsSnapshot = Boolean(args.url) && args.snapshot !== false;
+        const inlineOpts = inlineSnapshotOptsFromArgs(args);
         if (target === 'chrome') {
           if (!chromeAllowed) {
             return fail(chromePermissionError(browserMode, accessMode));
@@ -1129,7 +1220,10 @@ const runBrowserToolUnscrubbed = async (
                 caller,
                 async (tab) => {
                   const nav = await chrome.loadUrl(tab, args.url ?? 'about:blank', { caller });
-                  const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
+                  const snap =
+                    nav.ok !== false
+                      ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false, ...inlineOpts })
+                      : null;
                   return { result: nav, snapText: snap };
                 },
                 { mutating: true }
@@ -1148,7 +1242,12 @@ const runBrowserToolUnscrubbed = async (
           const snapText =
             opened.ok !== false && opened.tab && wantsSnapshot
               ? await chrome
-                  .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true, diff: false }), { mutating: false })
+                  .runOnTab(
+                    opened.tab,
+                    caller,
+                    (tab) => inlineSnapshotText(tab, { enabled: true, diff: false, ...inlineOpts }),
+                    { mutating: false }
+                  )
                   .catch(() => null)
               : null;
           return {
@@ -1172,7 +1271,10 @@ const runBrowserToolUnscrubbed = async (
               caller,
               async (tab) => {
                 const nav = await mgr.loadUrl(tab, args.url ?? 'about:blank', { caller });
-                const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
+                const snap =
+                  nav.ok !== false
+                    ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false, ...inlineOpts })
+                    : null;
                 return { result: nav, snapText: snap };
               },
               { mutating: true }
@@ -1196,7 +1298,12 @@ const runBrowserToolUnscrubbed = async (
         const snapText =
           opened.ok !== false && opened.tab && wantsSnapshot
             ? await mgr
-                .runOnTab(opened.tab, caller, (tab) => inlineSnapshotText(tab, { enabled: true, diff: false }), { mutating: false })
+                .runOnTab(
+                  opened.tab,
+                  caller,
+                  (tab) => inlineSnapshotText(tab, { enabled: true, diff: false, ...inlineOpts }),
+                  { mutating: false }
+                )
                 .catch(() => null)
             : null;
         return withSignInHint(
@@ -1211,6 +1318,7 @@ const runBrowserToolUnscrubbed = async (
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
         rememberLastTab(caller, tab);
         const wantsSnapshot = args.wait_until !== 'none' && args.snapshot !== false;
+        const inlineOpts = inlineSnapshotOptsFromArgs(args);
         const { navigated, snapText } = await backend.runOnTab(
           tab,
           caller,
@@ -1249,7 +1357,10 @@ const runBrowserToolUnscrubbed = async (
               if (!args.url) return { navigated: fail('browser_navigate needs a `url` or an `action`.'), snapText: null };
               nav = await backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
             }
-            const snap = nav.ok !== false ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false }) : null;
+            const snap =
+              nav.ok !== false
+                ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false, ...inlineOpts })
+                : null;
             return { navigated: nav, snapText: snap };
           },
           { mutating: true }
@@ -1459,7 +1570,10 @@ const runBrowserToolUnscrubbed = async (
             stepArgs.tab = activeTab;
           }
           if (BATCH_SNAPSHOT_CAPABLE.has(toolName)) {
-            if (!isLast && stepArgs.snapshot === undefined) {
+            const explicitFilter =
+              (toolName === 'browser_open' || toolName === 'browser_navigate') &&
+              (stepArgs.mode === 'text' || Boolean(stepArgs.query) || stepArgs.interactive_only === true);
+            if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
               stepArgs.snapshot = false;
             } else if (isLast && stepArgs.snapshot === undefined) {
               if (args.snapshot === false) {

@@ -12,6 +12,7 @@ import {
   buildSnapshotFromShadowTree,
   diffSnapshot,
   formatReadableTextSnapshot,
+  parseQueryClauses,
 } from './snapshot.js';
 import {
   formatCapturedNetworkOutput,
@@ -763,6 +764,289 @@ const isCompatibleRoleUpgrade = (oldRole, newRole) => {
 };
 
 const normalizeMatchName = (value) => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+// ---- Semantic element targeting (query / role / name / nth) ------------------
+
+const SEMANTIC_ROLE_COMPAT = {
+  select: new Set(['combobox', 'listbox', 'select']),
+  dropdown: new Set(['combobox', 'listbox', 'select']),
+  combobox: new Set(['combobox', 'listbox', 'select']),
+  textbox: new Set(['textbox', 'searchbox', 'textarea', 'combobox']),
+  searchbox: new Set(['searchbox', 'textbox', 'combobox']),
+  textarea: new Set(['textarea', 'textbox']),
+  input: new Set(['textbox', 'searchbox', 'textarea', 'spinbutton', 'combobox', 'checkbox', 'radio', 'slider', 'input']),
+  button: new Set(['button', 'menuitem', 'tab', 'summary']),
+  link: new Set(['link']),
+  checkbox: new Set(['checkbox', 'switch']),
+  switch: new Set(['switch', 'checkbox']),
+  radio: new Set(['radio']),
+};
+
+const SEMANTIC_INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'checkbox',
+  'radio',
+  'switch',
+  'option',
+  'summary',
+  'treeitem',
+  'combobox',
+  'listbox',
+  'select',
+  'textbox',
+  'searchbox',
+  'textarea',
+  'spinbutton',
+  'slider',
+]);
+
+const SEMANTIC_KIND_PREFERENCES = {
+  click: {
+    preferred: new Set([
+      'button',
+      'link',
+      'tab',
+      'menuitem',
+      'menuitemcheckbox',
+      'menuitemradio',
+      'checkbox',
+      'radio',
+      'switch',
+      'option',
+      'summary',
+      'treeitem',
+      'combobox',
+      'listbox',
+    ]),
+    preferredBonus: 25,
+    secondary: new Set(['textbox', 'searchbox', 'textarea']),
+    secondaryBonus: 10,
+    discouraged: new Set(),
+    discouragedPenalty: 0,
+  },
+  type: {
+    preferred: new Set(['textbox', 'searchbox', 'textarea', 'combobox', 'spinbutton', 'input']),
+    preferredBonus: 45,
+    secondary: new Set(),
+    secondaryBonus: 0,
+    discouraged: new Set(['link', 'button', 'heading', 'cell', 'row', 'table', 'list', 'listitem', 'img']),
+    discouragedPenalty: 45,
+  },
+  select: {
+    preferred: new Set(['combobox', 'listbox', 'select']),
+    preferredBonus: 45,
+    secondary: new Set(['button']),
+    secondaryBonus: 10,
+    discouraged: new Set(['link', 'heading', 'textbox', 'searchbox', 'checkbox', 'radio']),
+    discouragedPenalty: 30,
+  },
+  toggle: {
+    preferred: new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio']),
+    preferredBonus: 45,
+    secondary: new Set(['button']),
+    secondaryBonus: 5,
+    discouraged: new Set(['link', 'heading', 'textbox', 'searchbox']),
+    discouragedPenalty: 30,
+  },
+  upload: {
+    preferred: new Set(['button', 'input', 'textbox']),
+    preferredBonus: 15,
+    secondary: new Set(),
+    secondaryBonus: 0,
+    discouraged: new Set(['heading', 'link']),
+    discouragedPenalty: 20,
+  },
+  hover: {
+    preferred: SEMANTIC_INTERACTIVE_ROLES,
+    preferredBonus: 10,
+    secondary: new Set(),
+    secondaryBonus: 0,
+    discouraged: new Set(),
+    discouragedPenalty: 0,
+  },
+  scroll: {
+    preferred: SEMANTIC_INTERACTIVE_ROLES,
+    preferredBonus: 10,
+    secondary: new Set(),
+    secondaryBonus: 0,
+    discouraged: new Set(),
+    discouragedPenalty: 0,
+  },
+};
+
+export const hasSemanticTarget = (spec) =>
+  Boolean(
+    spec &&
+    typeof spec === 'object' &&
+    ((typeof spec.query === 'string' && spec.query.trim()) ||
+      (typeof spec.name === 'string' && spec.name.trim()) ||
+      (typeof spec.role === 'string' && spec.role.trim()))
+  );
+
+const describeSemanticTarget = (spec) => {
+  const parts = [];
+  if (typeof spec?.role === 'string' && spec.role.trim()) parts.push(`role ${JSON.stringify(spec.role.trim())}`);
+  if (typeof spec?.name === 'string' && spec.name.trim()) parts.push(`name ${JSON.stringify(spec.name.trim())}`);
+  if (typeof spec?.query === 'string' && spec.query.trim()) parts.push(`query ${JSON.stringify(spec.query.trim())}`);
+  return parts.join(' ') || 'target';
+};
+
+const scoreSemanticCandidate = (meta, { clauses, wantName, wantRole, kind }) => {
+  const candRole = String(meta?.role || '').trim().toLowerCase();
+  const candName = normalizeMatchName(meta?.name);
+  const candPh = normalizeMatchName(meta?.placeholder);
+  let score = 0;
+
+  if (wantRole) {
+    if (candRole === wantRole) {
+      score += 35;
+    } else if (SEMANTIC_ROLE_COMPAT[wantRole]?.has(candRole)) {
+      score += 18;
+    } else {
+      return null;
+    }
+  }
+
+  const prefs = SEMANTIC_KIND_PREFERENCES[kind] ?? SEMANTIC_KIND_PREFERENCES.click;
+  if (prefs.preferred.has(candRole)) score += prefs.preferredBonus;
+  else if (prefs.secondary.has(candRole)) score += prefs.secondaryBonus;
+  else if (prefs.discouraged.has(candRole)) score -= prefs.discouragedPenalty;
+
+  const combinedNamePh = `${candName} ${candPh}`.trim();
+
+  if (wantName) {
+    let nameScore = 0;
+    if (candName && candName === wantName) nameScore = 100;
+    else if (candPh && candPh === wantName) nameScore = 85;
+    else if (candName && candName.startsWith(wantName)) nameScore = 65;
+    else if (candPh && candPh.startsWith(wantName)) nameScore = 55;
+    else if (candName && candName.includes(wantName)) nameScore = 45;
+    else if (candPh && candPh.includes(wantName)) nameScore = 35;
+    else {
+      const nameTokens = wantName.split(/\s+/).filter(Boolean);
+      if (nameTokens.length > 0 && nameTokens.every((t) => combinedNamePh.includes(t))) {
+        nameScore = 30;
+      }
+    }
+    if (nameScore === 0) return null;
+    score += nameScore;
+  }
+
+  if (clauses.length > 0) {
+    const fullHaystack = `${candRole} ${candName} ${candPh}`.trim();
+    let bestClauseScore = 0;
+    for (const tokens of clauses) {
+      const phrase = tokens.join(' ');
+      let clauseScore = 0;
+      if (candName && candName === phrase) clauseScore = 100;
+      else if (candPh && candPh === phrase) clauseScore = 85;
+      else if (candName && candName.startsWith(phrase)) clauseScore = 65;
+      else if (candName && candName.includes(phrase)) clauseScore = 50;
+      else if (candPh && candPh.includes(phrase)) clauseScore = 40;
+      else if (tokens.every((t) => combinedNamePh.includes(t))) clauseScore = 35;
+      else if (tokens.every((t) => fullHaystack.includes(t))) clauseScore = 20;
+      if (clauseScore > bestClauseScore) bestClauseScore = clauseScore;
+    }
+    if (bestClauseScore === 0) return null;
+    score += bestClauseScore;
+  }
+
+  return score;
+};
+
+const formatSemanticMatchSummary = (ref, meta) => {
+  const role = meta?.role || 'element';
+  const name = meta?.name ? ` ${JSON.stringify(meta.name)}` : '';
+  return `${ref} (${role}${name})`;
+};
+
+const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto' } = {}) => {
+  if (typeof spec?.ref === 'string' && spec.ref.trim()) {
+    return { ref: spec.ref.trim(), matchedLabel: null, semantic: false };
+  }
+  if (!hasSemanticTarget(spec)) return null;
+
+  const clauses = parseQueryClauses(typeof spec.query === 'string' ? spec.query : '');
+  const wantName = typeof spec.name === 'string' ? normalizeMatchName(spec.name) : '';
+  const wantRole = typeof spec.role === 'string' ? spec.role.trim().toLowerCase() : '';
+  const rawNth = spec.nth !== undefined ? Number(spec.nth) : 0;
+  const nth = Number.isInteger(rawNth) && rawNth >= 0 ? rawNth : 0;
+
+  const collectMatches = () => {
+    const out = [];
+    if (!(tab?.refs?.meta instanceof Map)) return out;
+    let docOrder = 0;
+    for (const [ref, meta] of tab.refs.meta.entries()) {
+      const active = tab.refs.map.has(ref) || Boolean(tab.refs.shadowIds?.has(ref));
+      if (!active) continue;
+      const score = scoreSemanticCandidate(meta, { clauses, wantName, wantRole, kind });
+      if (score !== null) {
+        out.push({ ref, meta, score, docOrder });
+      }
+      docOrder += 1;
+    }
+    out.sort((a, b) => b.score - a.score || a.docOrder - b.docOrder);
+    return out;
+  };
+
+  const needsInitialRefresh =
+    refresh === 'always' ||
+    !tab?.refs ||
+    tab.refs.generation === 0 ||
+    Boolean(tab.refs.invalidated) ||
+    !(tab.refs.meta instanceof Map) ||
+    tab.refs.meta.size === 0 ||
+    Boolean(tab.shadowDirty) ||
+    (refresh === 'auto' && isShadowEngineAttached(tab));
+
+  let didRefresh = false;
+  if (needsInitialRefresh) {
+    await snapshotTab(tab, { preserveRefs: true });
+    didRefresh = true;
+  }
+
+  let matches = collectMatches();
+  if (matches.length <= nth && !didRefresh) {
+    await snapshotTab(tab, { preserveRefs: true });
+    matches = collectMatches();
+  }
+
+  if (matches.length === 0) {
+    const hints = [];
+    if (tab?.refs?.meta instanceof Map) {
+      for (const [ref, meta] of tab.refs.meta.entries()) {
+        if (hints.length >= 8) break;
+        const role = String(meta?.role || '').toLowerCase();
+        if (!SEMANTIC_INTERACTIVE_ROLES.has(role)) continue;
+        hints.push(`${role}${meta?.name ? ` ${JSON.stringify(meta.name)}` : ''} [${ref}]`);
+      }
+    }
+    const hintSuffix = hints.length > 0 ? ` Visible controls: ${hints.join(', ')}.` : ' Take a browser_snapshot to inspect available refs.';
+    throw new Error(`No element matched ${describeSemanticTarget(spec)} in tab ${tab.id}.${hintSuffix}`);
+  }
+
+  if (nth >= matches.length) {
+    const preview = matches
+      .slice(0, 5)
+      .map((m, idx) => `${idx}: ${formatSemanticMatchSummary(m.ref, m.meta)}`)
+      .join(', ');
+    throw new Error(
+      `Only ${matches.length} element${matches.length === 1 ? '' : 's'} matched ${describeSemanticTarget(spec)} in tab ${tab.id} (requested nth=${nth}). Matches: ${preview}.`
+    );
+  }
+
+  const chosen = matches[nth];
+  return {
+    ref: chosen.ref,
+    matchedLabel: formatSemanticMatchSummary(chosen.ref, chosen.meta),
+    semantic: true,
+  };
+};
 
 /**
  * Safely recovers a same-document detached ref when the element was replaced in-place
@@ -1699,28 +1983,42 @@ const settleAfterAction = async (
 };
 
 export const clickAction = async (tab, args) => {
-  const hasPoint = Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && args.ref === undefined;
-  if (!hasPoint && !args.ref) throw new Error('browser_click needs a `ref` from browser_snapshot, or `x` and `y`.');
+  const hasPoint =
+    Number.isFinite(Number(args.x)) &&
+    Number.isFinite(Number(args.y)) &&
+    args.ref === undefined &&
+    !hasSemanticTarget(args);
   await tab.ensureAwake?.();
+  const resolved = hasPoint ? null : await resolveRefOrSemantic(tab, args, { kind: 'click' });
+  if (!hasPoint && !resolved) {
+    throw new Error('browser_click needs a `ref` from browser_snapshot, a semantic target (`query`/`role`/`name`), or `x` and `y`.');
+  }
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
-    : await elementPointForRef(tab, args.ref, { checkOcclusion: true });
+    : await elementPointForRef(tab, resolved.ref, { checkOcclusion: true });
   const before = captureNavState(tab, {
     beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
   });
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
   await settleAfterAction(tab, 5_000, before);
-  const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
+  const what = hasPoint ? `(${target.x}, ${target.y})` : resolved.matchedLabel || resolved.ref;
   return `${args.double ? 'Double-clicked' : 'Clicked'} ${what} in tab ${tab.id}. Now at ${pageLine(tab)}.${tab.dialog ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : ''}`;
 };
 
 export const hoverAction = async (tab, args) => {
-  const hasPoint = Number.isFinite(Number(args.x)) && Number.isFinite(Number(args.y)) && args.ref === undefined;
-  if (!hasPoint && !args.ref) throw new Error('browser_hover needs a `ref` from browser_snapshot, or `x` and `y`.');
+  const hasPoint =
+    Number.isFinite(Number(args.x)) &&
+    Number.isFinite(Number(args.y)) &&
+    args.ref === undefined &&
+    !hasSemanticTarget(args);
   await tab.ensureAwake?.();
+  const resolved = hasPoint ? null : await resolveRefOrSemantic(tab, args, { kind: 'hover' });
+  if (!hasPoint && !resolved) {
+    throw new Error('browser_hover needs a `ref` from browser_snapshot, a semantic target (`query`/`role`/`name`), or `x` and `y`.');
+  }
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
-    : await elementPointForRef(tab, args.ref, { checkOcclusion: false });
+    : await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
   tab.markAgentInput?.();
   try {
     await tab.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: target.x, y: target.y }, 2_500);
@@ -1728,7 +2026,7 @@ export const hoverAction = async (tab, args) => {
     if (!/timed out/i.test(error?.message ?? '')) throw error;
   }
   await sleep(40);
-  const what = hasPoint ? `(${target.x}, ${target.y})` : args.ref;
+  const what = hasPoint ? `(${target.x}, ${target.y})` : resolved.matchedLabel || resolved.ref;
   return `Hovered over ${what} at (${target.x}, ${target.y}) in tab ${tab.id}.`;
 };
 
@@ -1761,9 +2059,11 @@ const resolveViewportSize = async (tab) => {
 
 export const scrollAction = async (tab, args) => {
   await tab.ensureAwake?.();
+  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'scroll' });
   if (args.into_view === true) {
-    if (!args.ref) throw new Error('browser_scroll with `into_view: true` needs a `ref` from browser_snapshot.');
-    let activeRef = args.ref;
+    if (!resolved) throw new Error('browser_scroll with `into_view: true` needs a `ref` or semantic target (`query`/`role`/`name`).');
+    let activeRef = resolved.ref;
+    const what = resolved.matchedLabel || resolved.ref;
     let target = targetForRef(tab, activeRef);
     tab.markAgentInput?.();
     if (typeof target.shadowId === 'number' && !target.sessionId && isShadowEngineAttached(tab)) {
@@ -1776,18 +2076,18 @@ export const scrollAction = async (tab, args) => {
           res = await shadowScrollIntoView(tab, target.shadowId);
         }
       }
-      if (res?.detached) throw new Error(`Element ${args.ref} is no longer on the page. Take a new browser_snapshot.`);
-      if (res?.ok) return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
+      if (res?.detached) throw new Error(`Element ${resolved.ref} is no longer on the page. Take a new browser_snapshot.`);
+      if (res?.ok) return `Scrolled ${what} into view in tab ${tab.id}.`;
     }
     const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, activeRef);
     await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, target.sessionId);
-    return `Scrolled ${args.ref} into view in tab ${tab.id}.`;
+    return `Scrolled ${what} into view in tab ${tab.id}.`;
   }
 
   let x = Number.isFinite(Number(args.x)) ? Math.round(Number(args.x)) : null;
   let y = Number.isFinite(Number(args.y)) ? Math.round(Number(args.y)) : null;
-  if (args.ref) {
-    const point = await elementPointForRef(tab, args.ref, { checkOcclusion: false });
+  if (resolved) {
+    const point = await elementPointForRef(tab, resolved.ref, { checkOcclusion: false });
     x = point.x;
     y = point.y;
   }
@@ -1823,12 +2123,13 @@ export const scrollAction = async (tab, args) => {
     deltaY,
   });
   await sleep(80);
-  const where = args.ref ? `on ${args.ref} ` : '';
+  const where = resolved ? `on ${resolved.matchedLabel || resolved.ref} ` : '';
   return `Scrolled ${where}(dx=${deltaX}, dy=${deltaY}) in tab ${tab.id}.`;
 };
 
 export const uploadAction = async (tab, args, caller = null) => {
-  if (!args.ref) throw new Error('browser_upload needs a `ref` of a file input from browser_snapshot.');
+  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'upload' });
+  if (!resolved) throw new Error('browser_upload needs a `ref` or semantic target (`query`/`role`/`name`) of a file input.');
   const rawFiles = Array.isArray(args.files)
     ? args.files
     : typeof args.files === 'string' && args.files
@@ -1883,8 +2184,8 @@ export const uploadAction = async (tab, args, caller = null) => {
     }
     resolvedPaths.push(realPath);
   }
-  const target = targetForRef(tab, args.ref);
-  const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, args.ref);
+  const target = targetForRef(tab, resolved.ref);
+  const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, resolved.ref);
   tab.markAgentInput?.();
   await sendCdp(
     tab,
@@ -1894,7 +2195,7 @@ export const uploadAction = async (tab, args, caller = null) => {
     target.sessionId
   );
   const names = resolvedPaths.map((p) => path.basename(p)).join(', ');
-  return `Uploaded ${resolvedPaths.length} file${resolvedPaths.length === 1 ? '' : 's'} (${names}) to ${args.ref} in tab ${tab.id}.`;
+  return `Uploaded ${resolvedPaths.length} file${resolvedPaths.length === 1 ? '' : 's'} (${names}) to ${resolved.matchedLabel || resolved.ref} in tab ${tab.id}.`;
 };
 
 export const consoleAction = async (tab, args = {}) => {
@@ -2234,11 +2535,12 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
 };
 
 export const typeAction = async (tab, args) => {
-  if (!args.ref) throw new Error('browser_type needs a `ref` from browser_snapshot.');
   if (typeof args.text !== 'string') throw new Error('browser_type needs a string `text`.');
+  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'type' });
+  if (!resolved) throw new Error('browser_type needs a `ref` from browser_snapshot or a semantic target (`query`/`role`/`name`).');
   const secretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
   await fillTextField(tab, {
-    ref: args.ref,
+    ref: resolved.ref,
     text: args.text,
     clear: args.clear === true,
     secretTyped,
@@ -2253,7 +2555,8 @@ export const typeAction = async (tab, args) => {
     : args.text.length > 60
       ? `${args.text.length} characters`
       : JSON.stringify(args.text);
-  return `Typed ${typed} into ${args.ref}${args.clear ? ' (replacing its contents)' : ''}${args.submit ? ' and pressed Enter' : ''} in tab ${tab.id}. Now at ${pageLine(tab)}.`;
+  const what = resolved.matchedLabel || resolved.ref;
+  return `Typed ${typed} into ${what}${args.clear ? ' (replacing its contents)' : ''}${args.submit ? ' and pressed Enter' : ''} in tab ${tab.id}. Now at ${pageLine(tab)}.`;
 };
 
 const SELECT_OPTIONS = `function (values) {
@@ -2304,6 +2607,7 @@ const SELECT_OPTIONS = `function (values) {
   if (el.disabled) return { ok: false, disabled: true };
   const wanted = values.map((value) => String(value).trim());
   const matched = [];
+  const matchedValues = [];
   for (const option of el.options) {
     const hit =
       wanted.includes(option.value) ||
@@ -2311,13 +2615,17 @@ const SELECT_OPTIONS = `function (values) {
       wanted.includes(option.textContent.trim());
     const take = hit && (el.multiple || matched.length === 0);
     option.selected = take;
-    if (take) matched.push(option.label.trim() || option.value);
+    if (take) {
+      matched.push(option.label.trim() || option.value);
+      matchedValues.push(String(option.value ?? ''));
+    }
   }
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return {
     ok: true,
     matched,
+    matchedValues,
     available: Array.from(el.options).slice(0, 50).map((option) => option.label.trim() || option.value),
   };
 }`;
@@ -2756,7 +3064,10 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
           `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(shadowRes.available)}.`
         );
       }
-      return shadowRes.matched;
+      return {
+        labels: shadowRes.matched,
+        values: Array.isArray(shadowRes.matchedValues) ? shadowRes.matchedValues : [],
+      };
     }
   }
 
@@ -2781,7 +3092,8 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
         );
       }
       if (result?.isCustomDropdown) {
-        return await selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+        const labels = await selectCustomDropdown(tab, { ref, objectId, sessionId, normalized, result });
+        return { labels, values: [] };
       }
       throw new Error(
         `Element ${ref} is a ${result?.tag}${result?.role ? ` (role ${result.role})` : ''}, not a <select>. For custom dropdowns, click to open them and click the option.`
@@ -2790,19 +3102,36 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
     if (result.matched.length === 0) {
       throw new Error(`No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(result.available)}.`);
     }
-    return result.matched;
+    return {
+      labels: result.matched,
+      values: Array.isArray(result.matchedValues) ? result.matchedValues : [],
+    };
   } finally {
     releaseRemoteObject(tab, objectId, release);
   }
 };
 
+const formatSelectedOptionValues = (labels, values) => {
+  if (!Array.isArray(values) || values.length === 0) return '';
+  const hasDistinct = values.some((val, idx) => val && val !== labels[idx]);
+  if (!hasDistinct) return '';
+  return values.length === 1
+    ? ` (value=${JSON.stringify(values[0])})`
+    : ` (values=${JSON.stringify(values)})`;
+};
+
 export const selectAction = async (tab, args) => {
-  if (!args.ref) throw new Error('browser_select needs a `ref` of a <select> from browser_snapshot.');
   const values = Array.isArray(args.values) ? args.values : args.values !== undefined ? [args.values] : [];
   if (values.length === 0) throw new Error('browser_select needs `values` (option values or labels).');
-  const matched = await selectFieldOptions(tab, { ref: args.ref, values });
+  const resolved = await resolveRefOrSemantic(tab, args, { kind: 'select' });
+  if (!resolved) throw new Error('browser_select needs a `ref` or semantic target (`query`/`role`/`name`) of a <select> or dropdown.');
+  const selected = await selectFieldOptions(tab, { ref: resolved.ref, values });
+  const labels = Array.isArray(selected) ? selected : selected.labels;
+  const rawValues = Array.isArray(selected) ? [] : selected.values;
   await settleAfterAction(tab, 2_000);
-  return `Selected ${JSON.stringify(matched)} in ${args.ref} (tab ${tab.id}).`;
+  const what = resolved.matchedLabel || resolved.ref;
+  const valueNote = formatSelectedOptionValues(labels, rawValues);
+  return `Selected ${JSON.stringify(labels)}${valueNote} in ${what} (tab ${tab.id}).`;
 };
 
 const CHECK_TOGGLE_STATE = `function () {
@@ -2894,23 +3223,53 @@ export const fillAction = async (tab, args) => {
   }
   await tab.ensureAwake?.();
   const argsSecretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
+  const hasSubmitQuery = typeof args.submit_query === 'string' && args.submit_query.trim().length > 0;
+  const anySemantic =
+    hasSubmitQuery ||
+    args.fields.some((f) => f && typeof f === 'object' && !(typeof f.ref === 'string' && f.ref.trim()) && hasSemanticTarget(f));
+  if (anySemantic) {
+    await snapshotTab(tab, { preserveRefs: true });
+  }
+  const resolvedFields = [];
+  for (const field of args.fields) {
+    if (!field || typeof field !== 'object') {
+      throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
+    }
+    if (typeof field.ref === 'string' && field.ref.trim()) {
+      resolvedFields.push(field);
+      continue;
+    }
+    const kind =
+      typeof field.value === 'string'
+        ? 'type'
+        : field.values !== undefined
+          ? 'select'
+          : typeof field.checked === 'boolean'
+            ? 'toggle'
+            : 'click';
+    const resolved = await resolveRefOrSemantic(tab, field, { kind, refresh: 'if-missing' });
+    if (!resolved) {
+      throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
+    }
+    resolvedFields.push({ ...field, ref: resolved.ref });
+  }
   const filledLabels = [];
 
   let index = 0;
-  while (index < args.fields.length) {
-    const firstField = args.fields[index];
+  while (index < resolvedFields.length) {
+    const firstField = resolvedFields[index];
     if (!firstField || typeof firstField !== 'object' || typeof firstField.ref !== 'string' || !firstField.ref.trim()) {
-      throw new Error('Each entry in `fields` needs a `ref` from browser_snapshot.');
+      throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
     }
 
     // Batch contiguous main-frame Shadow Engine fields into a single isolated-world round-trip.
     if (isShadowEngineAttached(tab)) {
       const batchOps = [];
-      for (let j = index; j < args.fields.length; j += 1) {
-        const field = args.fields[j];
+      for (let j = index; j < resolvedFields.length; j += 1) {
+        const field = resolvedFields[j];
         if (!field || typeof field !== 'object' || typeof field.ref !== 'string' || !field.ref.trim()) {
           if (batchOps.length === 0) {
-            throw new Error('Each entry in `fields` needs a `ref` from browser_snapshot.');
+            throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
           }
           break;
         }
@@ -3017,7 +3376,7 @@ export const fillAction = async (tab, args) => {
       }
     }
 
-    const label = await runSingleFillField(tab, args.fields[index], argsSecretTyped);
+    const label = await runSingleFillField(tab, resolvedFields[index], argsSecretTyped);
     filledLabels.push(label);
     index += 1;
     if (tab.dialog) break;
@@ -3025,15 +3384,25 @@ export const fillAction = async (tab, args) => {
 
   let submitSuffix = '';
   if (!tab.dialog) {
+    let submitResolved = null;
     if (typeof args.submit_ref === 'string' && args.submit_ref.trim()) {
-      const submitRef = args.submit_ref.trim();
+      submitResolved = { ref: args.submit_ref.trim(), matchedLabel: null };
+    } else if (hasSubmitQuery) {
+      submitResolved = await resolveRefOrSemantic(
+        tab,
+        { query: args.submit_query },
+        { kind: 'click', refresh: 'if-missing' }
+      );
+    }
+    if (submitResolved) {
+      const submitRef = submitResolved.ref;
       const point = await elementPointForRef(tab, submitRef, { checkOcclusion: true });
       const before = captureNavState(tab, {
         beforeMutationSeq: typeof point.mutationSeq === 'number' ? point.mutationSeq : null,
       });
       await dispatchClick(tab, point);
       await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
-      submitSuffix = ` and clicked ${submitRef}`;
+      submitSuffix = ` and clicked ${submitResolved.matchedLabel || submitRef}`;
     } else if (args.submit === true) {
       const before = captureNavState(tab);
       await pressKey(tab, 'Enter');
