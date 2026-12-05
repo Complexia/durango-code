@@ -49,6 +49,22 @@ import {
   MIN_BROWSER_REPL_TIMEOUT_MS,
   createBrowserReplManager,
 } from './browser/repl.js';
+import {
+  SPECULATIVE_MAX_ACTIONS,
+  parseOutlineRefs,
+  runSpeculativeBatch,
+} from './browser/speculative.js';
+import {
+  createPlaybookStore,
+  findMatchingRoutes,
+  replayPlaybook,
+} from './browser/playbooks.js';
+import {
+  CORTEX_DEFAULT_MAX_TURNS,
+  CORTEX_MAX_MAX_TURNS,
+  healPlaybookStep,
+  runBrowserGoal,
+} from './browser/motor-cortex.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -461,7 +477,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: `Run a sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, drag, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default (except \`drag\`, which defaults to \`snapshot: false\` in batches unless requested) unless overridden by \`snapshot\` on the batch or step. If a batch stops on a failed step after earlier work succeeded, the current page state is appended automatically. Action params (pass as sibling keys or under \`args\`): open { url, target?: "builtin"|"chrome", new_tab?, mode?, query?, interactive_only?, max_chars? }; navigate { url | action: "back"|"forward"|"reload", mode?, query?, interactive_only?, max_chars? }; snapshot { mode?: "outline"|"text", query?, interactive_only?, max_chars?, screenshot?, annotate?, region?: { x, y, width, height } }; click/hover { ref | query | role/name, nth?, double?, x?, y? }; drag { from_ref | from_query | from_x/from_y | from, to_ref | to_query | to_x/to_y | to, steps? }; type { ref | query | role/name, text, clear?, submit? }; select { ref | query | role/name, values: string[] }; fill { fields: [{ ref | query | role/name, value | values | checked }], submit?, submit_ref?, submit_query? }; press { key }; scroll { direction?, amount?, dx?, dy?, ref | query | role/name, into_view? }; wait_for { text?, text_gone?, url_includes? (alias: url), timeout_ms? }; dialog { accept, prompt_text? }; network { json_only?, url_includes?, request_id?, path?, include_body?, failed_only?, all_pages? }; evaluate { expression, timeout_ms? }; sleep { ms }. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
+    description: `Run a speculative sequence of 1–25 browser actions in one call (open, navigate, snapshot, click, scroll, hover, drag, upload, fill, type, press, select, evaluate, console, network, wait_for, dialog, resize, close, sleep). Use this proactively whenever chaining 2+ straightforward steps (e.g. open/navigate + click/type/select using semantic \`query\`/\`role\`/\`name\` + wait_for + text snapshot) instead of making separate tool calls. Any step supports pre-step conditional guards (\`if_text\`, \`if_not_text\`, \`if_url_includes\`, \`if_present\`), \`optional: true\` (soft-skip on error, e.g. cookie banners), and post-step \`expect: { text?, text_gone?, url_includes?, present?, absent?, timeout_ms? }\` assertions (halts immediately on mismatch with a fresh recovery snapshot). Intermediate steps skip inline snapshots by default (unless you explicitly pass \`snapshot: true\` or a \`mode: "text"\`/\`query\`/\`interactive_only\` filter on \`open\`/\`navigate\`); the final step uses its normal snapshot default (except \`drag\`, which defaults to \`snapshot: false\` in batches unless requested) unless overridden by \`snapshot\` on the batch or step. Action params (pass as sibling keys or under \`args\`): open { url, target?: "builtin"|"chrome", new_tab?, mode?, query?, interactive_only?, max_chars? }; navigate { url | action: "back"|"forward"|"reload", mode?, query?, interactive_only?, max_chars? }; snapshot { mode?: "outline"|"text", query?, interactive_only?, max_chars?, screenshot?, annotate?, region?: { x, y, width, height } }; click/hover { ref | query | role/name, nth?, double?, x?, y? }; drag { from_ref | from_query | from_x/from_y | from, to_ref | to_query | to_x/to_y | to, steps? }; type { ref | query | role/name, text, clear?, submit? }; select { ref | query | role/name, values: string[] }; fill { fields: [{ ref | query | role/name, value | values | checked }], submit?, submit_ref?, submit_query? }; press { key }; scroll { direction?, amount?, dx?, dy?, ref | query | role/name, into_view? }; wait_for { text?, text_gone?, url_includes? (alias: url), timeout_ms? }; dialog { accept, prompt_text? }; network { json_only?, url_includes?, request_id?, path?, include_body?, failed_only?, all_pages? }; evaluate { expression, timeout_ms? }; sleep { ms }. Use browser_repl when you need JS loops or branching. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -481,6 +497,30 @@ export const BROWSER_TOOLS = [
                 description:
                   'Optional arguments object for this action (you can also pass action arguments directly as sibling keys on this item).',
               },
+              if_text: {
+                type: 'string',
+                description: 'Run step only if current page text/outline matches (case-insensitive substring or `|` OR clauses).',
+              },
+              if_not_text: {
+                type: 'string',
+                description: 'Run step only if current page text/outline does NOT match.',
+              },
+              if_url_includes: {
+                type: 'string',
+                description: 'Run step only if current tab URL contains this substring.',
+              },
+              if_present: {
+                type: ['string', 'object'],
+                description: 'Run step only if a matching element (query string or `{ role?, name?, query? }`) is present.',
+              },
+              expect: {
+                type: 'object',
+                description: 'Post-step assertion `{ text?, text_gone?, url_includes?, present?, absent?, timeout_ms? }`; halts with recovery snapshot on mismatch.',
+              },
+              optional: {
+                type: 'boolean',
+                description: 'If true, a failure in this step is recorded as a soft skip instead of aborting the batch.',
+              },
             },
             required: ['action'],
             additionalProperties: true,
@@ -498,6 +538,73 @@ export const BROWSER_TOOLS = [
         },
       },
       required: ['actions'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_run',
+    description: `Execute a multi-step browser goal fast using saved playbooks, speculative pipelines, and the Browser Motor Cortex. Attempts 0-LLM deterministic replay of a matching saved playbook first (with surgical single-step auto-healing), otherwise executes 2–6 speculative steps per fast LLM turn. Escalates immediately on CAPTCHA, 2FA, login walls, or user Take Over. Pass \`save_playbook: true\` (or a new \`playbook\` name) to compile clean non-secret flows into reusable muscle memory. ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: 'Clear goal to accomplish in the browser (e.g. "Open Stripe webhooks and list active endpoints").' },
+        url: { type: 'string', description: 'Optional starting URL to open or navigate to.' },
+        tab: tabProperty,
+        target: {
+          type: 'string',
+          enum: ['builtin', 'chrome'],
+          description: 'Which browser to use when opening a new tab: "builtin" (default) or "chrome" (signed-in Chrome).',
+        },
+        playbook: { type: 'string', description: 'Optional playbook id/name to replay (or save under on a new flow).' },
+        params: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Optional parameter values substituted into `{{param}}` templates when replaying a playbook.',
+        },
+        save_playbook: { type: 'boolean', description: 'Compile and save a clean non-secret trajectory as a reusable playbook on success.' },
+        use_playbook: { type: 'boolean', description: 'Attempt 0-LLM replay of a matching saved playbook before running the Motor Cortex (default true).' },
+        read_only: { type: 'boolean', description: 'Restrict execution strictly to read-only inspection steps (blocks all mutating actions).' },
+        model: { type: 'string', description: 'Optional inference model override for the Motor Cortex.' },
+        max_turns: {
+          type: 'integer',
+          minimum: 1,
+          maximum: CORTEX_MAX_MAX_TURNS,
+          description: `Maximum Motor Cortex turns (default ${CORTEX_DEFAULT_MAX_TURNS}, max ${CORTEX_MAX_MAX_TURNS}).`,
+        },
+      },
+      required: ['goal'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_playbook',
+    description: `Manage and replay deterministic browser playbooks and built-in developer dashboard route maps (0-LLM replay + auto-heal). Actions: "list" saved playbooks, "get" full details, "run" a playbook with \`params\` (optionally healing broken steps), "delete" a playbook, or "routes" to look up curated deep-link URLs for GitHub, Stripe, Cloudflare, Railway, Vercel, Linear, AWS, and App Store Connect. ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'run', 'delete', 'routes'],
+          description: 'Operation: "list", "get", "run", "delete", or "routes".',
+        },
+        id: { type: 'string', description: 'Playbook id (`<host>::<slug>`) or slug for "get", "run", or "delete".' },
+        origin: { type: 'string', description: 'Optional origin URL/host filter (e.g. "https://dashboard.stripe.com").' },
+        query: { type: 'string', description: 'Optional search query for "list" or "routes" (e.g. "stripe webhooks", "cloudflare dns").' },
+        params: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Parameter map for `{{param}}` substitution when `action` is "run".',
+        },
+        tab: tabProperty,
+        target: {
+          type: 'string',
+          enum: ['builtin', 'chrome'],
+          description: 'Which browser target to use when a playbook opens a tab.',
+        },
+        heal: { type: 'boolean', description: 'Enable surgical single-step auto-healing via Motor Cortex if a replay step breaks (default true).' },
+        read_only: { type: 'boolean', description: 'Enforce read-only execution when running a playbook.' },
+      },
+      required: ['action'],
       additionalProperties: false,
     },
   },
@@ -676,7 +783,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps (e.g. open/navigate + semantic click/type/select + wait_for + text snapshot), proactively batch them in one `browser_batch` call instead of serial round-trips; use `browser_fill` for multi-field forms (including custom ARIA dropdowns via `browser_select`/`browser_fill`) and `browser_repl` for JS loops or branching wizards.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (they also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use); give the user a URL instead of leaving a page open.`,
@@ -1059,170 +1166,84 @@ const SECRET_REF_ENCODERS = {
   browser_evaluate: (value) => JSON.stringify(value),
 };
 
-const BATCH_MAX_ACTIONS = 25;
-const BATCH_MAX_SLEEP_MS = 10_000;
-const BATCH_MAX_IMAGES = 4;
-const BATCH_ALLOWED_ACTIONS = new Set([
-  'open',
-  'navigate',
-  'snapshot',
-  'click',
-  'scroll',
-  'hover',
-  'drag',
-  'upload',
-  'fill',
-  'type',
-  'press',
-  'select',
-  'evaluate',
-  'console',
-  'network',
-  'wait_for',
-  'dialog',
-  'resize',
-  'close',
-]);
-const BATCH_SNAPSHOT_CAPABLE = new Set([
-  'browser_open',
-  'browser_navigate',
-  'browser_click',
-  'browser_drag',
-  'browser_fill',
-  'browser_type',
-  'browser_press',
-  'browser_select',
-  'browser_dialog',
-]);
+const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
+  let resolved;
+  try {
+    resolved = resolveBackendTab(tabId ?? undefined, caller, resolveOpts(false));
+  } catch {
+    return null;
+  }
+  const { backend, tab } = resolved;
+  if (!tab) return null;
+  return backend.runOnTab(
+    tab,
+    caller,
+    async () => {
+      const url = getTabUrl(tab) || 'about:blank';
+      const title = tab?.getTitle?.() ?? tab?.view?.webContents?.getTitle?.() ?? '';
+      if (tab.dialog) {
+        const dialogText = `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
+        return { tabId: tab.id, url, title, dialog: tab.dialog, outline: dialogText, text: dialogText, refs: [] };
+      }
+      const snap = await snapshotTab(tab, {
+        maxChars: 12_000,
+        preserveRefs: true,
+        diff: false,
+        mode: 'outline',
+      });
+      const outline = snap?.text ?? '';
+      const refs = [];
+      if (tab.refs?.meta instanceof Map && tab.refs.meta.size > 0) {
+        for (const [ref, meta] of tab.refs.meta.entries()) {
+          refs.push({ ref, ...meta });
+        }
+      } else {
+        refs.push(...parseOutlineRefs(outline));
+      }
+      return { tabId: tab.id, url, title, outline, text: outline, refs };
+    },
+    { mutating: false, allowDialog: true }
+  );
+};
 
-const sleepWithSignal = (ms, signal) =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('Batch cancelled.'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error('Batch cancelled.'));
-    };
-    signal?.addEventListener?.('abort', onAbort, { once: true });
-  });
-
-const applyAlias = (target, canonical, aliases, transform) => {
-  if (target[canonical] !== undefined) return;
-  for (const alias of aliases) {
-    if (target[alias] !== undefined) {
-      target[canonical] = transform ? transform(target[alias]) : target[alias];
-      delete target[alias];
-      return;
-    }
+const captureRecoverySnapshotForTab = async (tabId, caller, resolveOpts) => {
+  try {
+    const { backend, tab } = resolveBackendTab(tabId ?? undefined, caller, resolveOpts(false));
+    if (!tab) return null;
+    return await backend.runOnTab(
+      tab,
+      caller,
+      async () => {
+        if (tab.dialog) {
+          return `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
+        }
+        return inlineSnapshotText(tab, {
+          enabled: true,
+          diff: false,
+          maxChars: Math.min(4_000, INLINE_SNAPSHOT_MAX_CHARS),
+        });
+      },
+      { mutating: false, allowDialog: true }
+    );
+  } catch {
+    return null;
   }
 };
 
-const normalizeBatchStepArgs = (actionName, stepArgs) => {
-  if (actionName === 'wait_for') {
-    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
-    applyAlias(stepArgs, 'text_gone', ['textGone']);
-    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
-  } else if (actionName === 'select') {
-    applyAlias(stepArgs, 'values', ['value'], (v) => (Array.isArray(v) ? v : [String(v)]));
-    if (typeof stepArgs.values === 'string') {
-      stepArgs.values = [stepArgs.values];
-    }
-  } else if (actionName === 'sleep') {
-    applyAlias(stepArgs, 'ms', ['duration', 'duration_ms', 'durationMs']);
-  } else if (actionName === 'dialog') {
-    applyAlias(stepArgs, 'prompt_text', ['promptText', 'text']);
-  } else if (actionName === 'network') {
-    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
-    applyAlias(stepArgs, 'json_only', ['jsonOnly']);
-    applyAlias(stepArgs, 'include_body', ['includeBody']);
-    applyAlias(stepArgs, 'request_id', ['requestId']);
-    applyAlias(stepArgs, 'failed_only', ['failedOnly']);
-    applyAlias(stepArgs, 'all_pages', ['allPages']);
-  } else if (actionName === 'open' || actionName === 'navigate' || actionName === 'snapshot') {
-    applyAlias(stepArgs, 'interactive_only', ['interactiveOnly']);
-    applyAlias(stepArgs, 'max_chars', ['maxChars']);
-    if (actionName === 'open') applyAlias(stepArgs, 'new_tab', ['newTab']);
-    if (actionName === 'navigate') {
-      applyAlias(stepArgs, 'wait_until', ['waitUntil']);
-      applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
-    }
-  } else if (actionName === 'type') {
-    if (stepArgs.text === undefined && typeof stepArgs.value === 'string') {
-      stepArgs.text = stepArgs.value;
-      delete stepArgs.value;
-    }
-  } else if (actionName === 'press') {
-    if (stepArgs.key === undefined && typeof stepArgs.text === 'string') {
-      stepArgs.key = stepArgs.text;
-      delete stepArgs.text;
-    }
-  } else if (actionName === 'evaluate') {
-    applyAlias(stepArgs, 'expression', ['code', 'script']);
-    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
-  } else if (actionName === 'scroll') {
-    applyAlias(stepArgs, 'into_view', ['intoView']);
-  } else if (actionName === 'fill') {
-    applyAlias(stepArgs, 'submit_ref', ['submitRef']);
-    applyAlias(stepArgs, 'submit_query', ['submitQuery']);
-  } else if (actionName === 'drag') {
-    applyAlias(stepArgs, 'from_ref', ['fromRef']);
-    applyAlias(stepArgs, 'from_query', ['fromQuery']);
-    applyAlias(stepArgs, 'from_role', ['fromRole']);
-    applyAlias(stepArgs, 'from_name', ['fromName']);
-    applyAlias(stepArgs, 'from_nth', ['fromNth']);
-    applyAlias(stepArgs, 'from_x', ['fromX']);
-    applyAlias(stepArgs, 'from_y', ['fromY']);
-    applyAlias(stepArgs, 'to_ref', ['toRef']);
-    applyAlias(stepArgs, 'to_query', ['toQuery']);
-    applyAlias(stepArgs, 'to_role', ['toRole']);
-    applyAlias(stepArgs, 'to_name', ['toName']);
-    applyAlias(stepArgs, 'to_nth', ['toNth']);
-    applyAlias(stepArgs, 'to_x', ['toX']);
-    applyAlias(stepArgs, 'to_y', ['toY']);
+const getCompactNetworkSummaryForTab = async (tabId, caller, resolveOpts) => {
+  try {
+    const { backend, tab } = resolveBackendTab(tabId ?? undefined, caller, resolveOpts(false));
+    if (!tab) return '';
+    const { text } = await backend.runOnTab(
+      tab,
+      caller,
+      () => queryTabNetwork(tab, { json_only: true, limit: 8 }, { redact: (value) => redactSecrets(value) }),
+      { mutating: false, allowDialog: true }
+    );
+    return typeof text === 'string' && !/No matching network requests/i.test(text) ? text : '';
+  } catch {
+    return '';
   }
-  return stepArgs;
-};
-
-const normalizeBatchStep = (rawStep, index) => {
-  if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
-    throw new Error(`Batch step ${index + 1} must be an object with an \`action\`.`);
-  }
-  const actionKey =
-    rawStep.action !== undefined
-      ? 'action'
-      : rawStep.tool !== undefined
-        ? 'tool'
-        : 'name';
-  const rawAction = rawStep[actionKey];
-  if (typeof rawAction !== 'string' || !rawAction.trim()) {
-    throw new Error(`Batch step ${index + 1} needs a string \`action\`.`);
-  }
-  const actionName = rawAction.trim().toLowerCase().replace(/^browser_/, '');
-  if (actionName === 'batch' || actionName === 'repl') {
-    throw new Error(`Batch step ${index + 1} cannot nest \`${rawAction}\` inside browser_batch.`);
-  }
-  if (actionName !== 'sleep' && !BATCH_ALLOWED_ACTIONS.has(actionName)) {
-    throw new Error(`Batch step ${index + 1} has unknown action "${rawAction}".`);
-  }
-  const nested =
-    rawStep.args && typeof rawStep.args === 'object' && !Array.isArray(rawStep.args)
-      ? rawStep.args
-      : rawStep.input && typeof rawStep.input === 'object' && !Array.isArray(rawStep.input)
-        ? rawStep.input
-        : {};
-  const stepArgs = { ...nested };
-  for (const [key, value] of Object.entries(rawStep)) {
-    if (key === actionKey || key === 'args' || key === 'input') continue;
-    stepArgs[key] = value;
-  }
-  normalizeBatchStepArgs(actionName, stepArgs);
-  return { actionName, stepArgs };
 };
 
 const inlineSnapshotOptsFromArgs = (args = {}) => ({
@@ -1327,6 +1348,8 @@ const runBrowserToolUnscrubbed = async (
     allowChrome = undefined,
     signedInBrowser = null,
     signal = undefined,
+    cortexComplete = null,
+    playbookStore = null,
   } = {}
 ) => {
   if (!BROWSER_TOOL_NAMES.includes(name)) return fail(`Unknown browser tool: ${name}`);
@@ -1735,31 +1758,9 @@ const runBrowserToolUnscrubbed = async (
         if (!Array.isArray(args.actions) || args.actions.length === 0) {
           return fail('browser_batch needs a non-empty `actions` array.');
         }
-        if (args.actions.length > BATCH_MAX_ACTIONS) {
-          return fail(`browser_batch accepts at most ${BATCH_MAX_ACTIONS} actions per call.`);
+        if (args.actions.length > SPECULATIVE_MAX_ACTIONS) {
+          return fail(`browser_batch accepts at most ${SPECULATIVE_MAX_ACTIONS} actions per call.`);
         }
-        const normalizedSteps = args.actions.map((step, index) => normalizeBatchStep(step, index));
-        const stopOnError = args.stop_on_error !== false;
-        let activeTab = typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null;
-        const stepLines = [];
-        const collectedImages = [];
-        const BATCH_STATE_CHANGING = new Set([
-          'open',
-          'navigate',
-          'click',
-          'drag',
-          'fill',
-          'type',
-          'press',
-          'select',
-          'dialog',
-          'upload',
-        ]);
-        let completed = 0;
-        let failedAny = false;
-        let failedAction = null;
-        let hadStateChange = false;
-        let lastStepIncludedSnapshot = false;
         const stepContext = {
           threadId,
           agentId,
@@ -1770,128 +1771,194 @@ const runBrowserToolUnscrubbed = async (
           signedInBrowser,
           signal,
         };
-
-        for (let i = 0; i < normalizedSteps.length; i += 1) {
-          if (signal?.aborted) {
-            failedAny = true;
-            stepLines.push(`${i + 1}. cancelled (aborted after ${completed}/${normalizedSteps.length} steps)`);
-            break;
-          }
-          const { actionName, stepArgs: rawStepArgs } = normalizedSteps[i];
-          const isLast = i === normalizedSteps.length - 1;
-          const stepArgs = { ...rawStepArgs };
-
-          if (actionName === 'sleep') {
-            const ms = Math.max(0, Math.min(BATCH_MAX_SLEEP_MS, Math.round(Number(stepArgs.ms ?? stepArgs.duration_ms ?? 250) || 0)));
-            try {
-              await sleepWithSignal(ms, signal);
-              completed += 1;
-              stepLines.push(`${i + 1}. sleep: waited ${ms}ms`);
-            } catch (error) {
-              failedAny = true;
-              failedAction = actionName;
-              stepLines.push(`${i + 1}. sleep FAILED: ${error?.message ?? error}`);
-              if (stopOnError) break;
-            }
-            continue;
-          }
-
-          const toolName = `browser_${actionName}`;
-          if (actionName !== 'open' && !stepArgs.tab && activeTab) {
-            stepArgs.tab = activeTab;
-          }
-          let stepExplicitSnapshot = false;
-          if (BATCH_SNAPSHOT_CAPABLE.has(toolName)) {
-            const explicitFilter =
-              (toolName === 'browser_open' || toolName === 'browser_navigate') &&
-              (stepArgs.mode === 'text' || Boolean(stepArgs.query) || stepArgs.interactive_only === true);
-            stepExplicitSnapshot = stepArgs.snapshot === true || explicitFilter;
-            if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
-              stepArgs.snapshot = false;
-            } else if (isLast && stepArgs.snapshot === undefined) {
-              if (toolName === 'browser_drag') {
-                stepArgs.snapshot = args.snapshot === true;
-              } else if (args.snapshot === false) {
-                stepArgs.snapshot = false;
-              } else if (args.snapshot === true && toolName === 'browser_type') {
-                stepArgs.snapshot = true;
-              }
-            }
-          }
-
-          const res = await runBrowserTool(toolName, stepArgs, stepContext);
-          if (Array.isArray(res?.images) && res.images.length > 0 && collectedImages.length < BATCH_MAX_IMAGES) {
-            for (const img of res.images) {
-              if (collectedImages.length >= BATCH_MAX_IMAGES) break;
-              collectedImages.push(img);
-            }
-          }
-          if (res?.ok === false) {
-            failedAny = true;
-            failedAction = actionName;
-            stepLines.push(`${i + 1}. ${actionName} FAILED: ${res.text ?? 'Unknown error'}`);
-            if (stopOnError) break;
-            continue;
-          }
-          completed += 1;
-          if (BATCH_STATE_CHANGING.has(actionName)) hadStateChange = true;
-          lastStepIncludedSnapshot = actionName === 'snapshot' || stepExplicitSnapshot;
-          if (actionName === 'open') {
-            const remembered = lastTabByCaller.get(ownerKeyFor(caller));
-            if (remembered?.tabId) activeTab = remembered.tabId;
-          } else if (actionName === 'close') {
-            if (!stepArgs.tab || stepArgs.tab === activeTab) activeTab = null;
-          } else if (typeof stepArgs.tab === 'string' && stepArgs.tab.trim()) {
-            activeTab = stepArgs.tab.trim();
-          }
-          stepLines.push(`${i + 1}. ${actionName}: ${res?.text ?? 'ok'}`);
-        }
-
-        // If a batch stops on a failed step after earlier state-changing steps succeeded
-        // (e.g. form submit succeeded and navigated, then a follow-up wait_for failed),
-        // append a compact snapshot of the landing page so the caller does not burn an
-        // extra round-trip just to see where the tab landed.
-        if (
-          failedAny &&
-          completed > 0 &&
-          args.snapshot !== false &&
-          (hadStateChange || failedAction === 'wait_for') &&
-          !lastStepIncludedSnapshot
-        ) {
-          try {
-            const { backend, tab } = resolveBackendTab(activeTab ?? undefined, caller, resolveOpts(false));
-            if (tab) {
-              const recovery = await backend.runOnTab(
-                tab,
-                caller,
-                async () => {
-                  if (tab.dialog) {
-                    return `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
-                  }
-                  return inlineSnapshotText(tab, {
-                    enabled: true,
-                    diff: false,
-                    maxChars: Math.min(4_000, INLINE_SNAPSHOT_MAX_CHARS),
-                  });
-                },
-                { mutating: false, allowDialog: true }
-              );
-              if (recovery) {
-                stepLines.push(`Current page state after completed steps:\n${recovery}`);
-              }
-            }
-          } catch {}
-        }
-
-        const header = failedAny
-          ? `Batch stopped after ${completed}/${normalizedSteps.length} steps:`
-          : `Batch completed ${completed}/${normalizedSteps.length} step${normalizedSteps.length === 1 ? '' : 's'}:`;
-        const text = `${header}\n\n${stepLines.join('\n\n')}`;
+        const batchResult = await runSpeculativeBatch({
+          actions: args.actions,
+          initialTab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
+          stopOnError: args.stop_on_error !== false,
+          finalSnapshot: args.snapshot,
+          signal,
+          runStep: (toolName, stepArgs) => runBrowserTool(toolName, stepArgs, stepContext),
+          inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+          captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
+          resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
+        });
         return {
-          ok: !failedAny,
-          text,
-          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+          ok: batchResult.ok,
+          text: batchResult.text,
+          ...(Array.isArray(batchResult.images) && batchResult.images.length > 0
+            ? { images: batchResult.images }
+            : {}),
         };
+      }
+
+      case 'browser_run': {
+        if (typeof args.goal !== 'string' || !args.goal.trim()) {
+          return fail('browser_run needs a non-empty string `goal`.');
+        }
+        const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
+        const stepContext = {
+          threadId,
+          agentId,
+          projectPath,
+          accessMode: effectiveReadOnly ? 'read-only' : accessMode,
+          browserMode,
+          allowChrome,
+          signedInBrowser,
+          signal,
+        };
+        const target = args.target === 'chrome' ? 'chrome' : 'builtin';
+        const runStep = async (toolName, stepArgs) => {
+          const nextArgs =
+            toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
+              ? { ...stepArgs, target: 'chrome' }
+              : stepArgs;
+          const res = await runBrowserTool(toolName, nextArgs, stepContext);
+          if (toolName === 'browser_open' && res?.ok !== false) {
+            const remembered = lastTabByCaller.get(ownerKeyFor(caller));
+            if (remembered?.tabId) return { ...res, tabId: remembered.tabId };
+          }
+          return res;
+        };
+        const goalRes = await runBrowserGoal({
+          goal: args.goal,
+          url: typeof args.url === 'string' && args.url.trim() ? args.url.trim() : null,
+          tab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
+          target,
+          playbook: typeof args.playbook === 'string' && args.playbook.trim() ? args.playbook.trim() : null,
+          params: args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {},
+          savePlaybook: args.save_playbook === true,
+          usePlaybook: args.use_playbook !== false,
+          readOnly: effectiveReadOnly,
+          model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : null,
+          maxTurns: args.max_turns,
+          signal,
+          runStep,
+          inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+          captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
+          resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
+          getNetworkSummary: (tabId) => getCompactNetworkSummaryForTab(tabId, caller, resolveOpts),
+          complete: cortexComplete,
+          playbookStore,
+        });
+        return {
+          ok: goalRes.ok,
+          text: goalRes.text,
+          data: goalRes,
+        };
+      }
+
+      case 'browser_playbook': {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+        const store = playbookStore || createPlaybookStore();
+        if (action === 'routes') {
+          const query = [args.origin, args.query].filter((v) => typeof v === 'string' && v.trim()).join(' ').trim();
+          const routes = findMatchingRoutes(query, { limit: 12 });
+          if (routes.length === 0) {
+            return { ok: true, text: `No curated developer dashboard routes matched ${JSON.stringify(query)}.`, data: { routes: [] } };
+          }
+          const lines = routes.map((r) => `- [${r.platform}] ${r.title}: ${r.url} (${r.tags.slice(0, 4).join(', ')})`);
+          return {
+            ok: true,
+            text: `Curated routes (${routes.length}):\n${lines.join('\n')}`,
+            data: { routes },
+          };
+        }
+        if (action === 'list') {
+          const items = await store.list({
+            origin: typeof args.origin === 'string' ? args.origin : '',
+            query: typeof args.query === 'string' ? args.query : '',
+          });
+          if (items.length === 0) {
+            return { ok: true, text: 'No saved browser playbooks found.', data: { playbooks: [] } };
+          }
+          const lines = items.map((p) => {
+            const paramStr = p.params?.length ? ` · params: ${p.params.join(', ')}` : '';
+            return `- ${p.id} · ${p.name} (${p.steps.length} steps · runs: ${p.runCount ?? 0} · heals: ${p.healCount ?? 0}${paramStr})`;
+          });
+          return {
+            ok: true,
+            text: `Saved playbooks (${items.length}):\n${lines.join('\n')}`,
+            data: { playbooks: items },
+          };
+        }
+        if (action === 'get') {
+          const lookup = args.id || args.query;
+          if (!lookup) return fail('browser_playbook action "get" requires `id` (or `query`).');
+          const found = await store.get(lookup, { origin: typeof args.origin === 'string' ? args.origin : '' });
+          if (!found) return fail(`Playbook not found: ${lookup}`);
+          return {
+            ok: true,
+            text: JSON.stringify(found, null, 2),
+            data: { playbook: found },
+          };
+        }
+        if (action === 'delete') {
+          if (!args.id) return fail('browser_playbook action "delete" requires `id`.');
+          const deleted = await store.remove(args.id);
+          if (!deleted) return fail(`Playbook not found: ${args.id}`);
+          return { ok: true, text: `Deleted playbook ${args.id}.`, data: { deleted: true, id: args.id } };
+        }
+        if (action === 'run') {
+          const lookup = args.id || args.query;
+          if (!lookup) return fail('browser_playbook action "run" requires `id` (or `query`).');
+          const found = await store.get(lookup, { origin: typeof args.origin === 'string' ? args.origin : '' });
+          if (!found) return fail(`Playbook not found: ${lookup}`);
+          const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
+          const target = args.target === 'chrome' ? 'chrome' : 'builtin';
+          const stepContext = {
+            threadId,
+            agentId,
+            projectPath,
+            accessMode: effectiveReadOnly ? 'read-only' : accessMode,
+            browserMode,
+            allowChrome,
+            signedInBrowser,
+            signal,
+          };
+          const runStep = async (toolName, stepArgs) => {
+            const nextArgs =
+              toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
+                ? { ...stepArgs, target: 'chrome' }
+                : stepArgs;
+            const res = await runBrowserTool(toolName, nextArgs, stepContext);
+            if (toolName === 'browser_open' && res?.ok !== false) {
+              const remembered = lastTabByCaller.get(ownerKeyFor(caller));
+              if (remembered?.tabId) return { ...res, tabId: remembered.tabId };
+            }
+            return res;
+          };
+          const replayRes = await replayPlaybook({
+            playbook: found,
+            params: args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {},
+            tab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
+            readOnly: effectiveReadOnly,
+            signal,
+            runStep,
+            inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
+            persistPlaybook: (updated) => store.save(updated),
+            healStep:
+              args.heal !== false && !effectiveReadOnly
+                ? (healArgs) => healPlaybookStep({ ...healArgs, complete: cortexComplete })
+                : null,
+          });
+          if (!replayRes.ok) {
+            return {
+              ok: false,
+              text: `Playbook ${found.id} failed (${replayRes.status}): ${replayRes.reason}`,
+              data: replayRes,
+            };
+          }
+          const healNote = replayRes.healedSteps?.length
+            ? ` (auto-healed ${replayRes.healedSteps.length} step${replayRes.healedSteps.length === 1 ? '' : 's'} & updated playbook)`
+            : '';
+          const summaryLine = `Playbook ${found.id} completed${healNote}: ${replayRes.stepsRun} steps run, ${replayRes.skippedCount} skipped, ${replayRes.llmCalls} LLM calls.`;
+          return {
+            ok: true,
+            text: replayRes.lastOutput ? `${summaryLine}\n\n${replayRes.lastOutput}` : summaryLine,
+            data: replayRes,
+          };
+        }
+        return fail('browser_playbook `action` must be one of "list", "get", "run", "delete", or "routes".');
       }
 
       case 'browser_repl': {

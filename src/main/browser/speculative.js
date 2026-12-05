@@ -1,0 +1,884 @@
+// Speculative multi-step browser pipeline engine:
+// - Pre-step conditional branch guards (if_text, if_not_text, if_url_includes, if_present)
+// - Post-step inline expect assertions (text, text_gone, url_includes, present, absent, timeout_ms)
+// - Optional soft-skip steps (optional: true)
+// - Local execution at Shadow Engine speed, halting immediately on expect mismatch
+//   with structured mismatch details + fresh compact recovery snapshot.
+//
+// Pure Node ESM with zero Electron dependency so unit tests run offline.
+import { parseQueryClauses, matchesQueryClauses } from './snapshot.js';
+
+export const SPECULATIVE_MAX_ACTIONS = 25;
+export const SPECULATIVE_MAX_SLEEP_MS = 10_000;
+export const SPECULATIVE_MAX_EXPECT_TIMEOUT_MS = 10_000;
+export const SPECULATIVE_MAX_IMAGES = 4;
+
+export const SPECULATIVE_ALLOWED_ACTIONS = new Set([
+  'open',
+  'navigate',
+  'snapshot',
+  'click',
+  'scroll',
+  'hover',
+  'drag',
+  'upload',
+  'fill',
+  'type',
+  'press',
+  'select',
+  'evaluate',
+  'console',
+  'network',
+  'wait_for',
+  'dialog',
+  'resize',
+  'close',
+]);
+
+export const SPECULATIVE_SNAPSHOT_CAPABLE = new Set([
+  'browser_open',
+  'browser_navigate',
+  'browser_click',
+  'browser_drag',
+  'browser_fill',
+  'browser_type',
+  'browser_press',
+  'browser_select',
+  'browser_dialog',
+]);
+
+export const SPECULATIVE_STATE_CHANGING = new Set([
+  'open',
+  'navigate',
+  'click',
+  'drag',
+  'fill',
+  'type',
+  'press',
+  'select',
+  'dialog',
+  'upload',
+]);
+
+export const SPECULATIVE_READ_ONLY_ACTIONS = new Set([
+  'status',
+  'snapshot',
+  'console',
+  'network',
+  'wait_for',
+  'sleep',
+]);
+
+const SPECULATIVE_CONTROL_KEYS = new Set([
+  'if_text',
+  'ifText',
+  'if_not_text',
+  'ifNotText',
+  'if_url_includes',
+  'ifUrlIncludes',
+  'if_present',
+  'ifPresent',
+  'expect',
+  'optional',
+]);
+
+const ROLE_COMPAT = {
+  textbox: new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']),
+  searchbox: new Set(['searchbox', 'textbox', 'combobox']),
+  combobox: new Set(['combobox', 'listbox', 'button', 'textbox']),
+  listbox: new Set(['listbox', 'combobox', 'menu']),
+  button: new Set(['button', 'menuitem', 'tab', 'link']),
+  link: new Set(['link', 'button']),
+  checkbox: new Set(['checkbox', 'switch']),
+  switch: new Set(['switch', 'checkbox']),
+  radio: new Set(['radio']),
+};
+
+export const sleepWithSignal = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Batch cancelled.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Batch cancelled.'));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+
+const applyAlias = (target, canonical, aliases, transform) => {
+  if (target[canonical] !== undefined) return;
+  for (const alias of aliases) {
+    if (target[alias] !== undefined) {
+      target[canonical] = transform ? transform(target[alias]) : target[alias];
+      delete target[alias];
+      return;
+    }
+  }
+};
+
+const normalizePresenceTarget = (raw) => {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? { query: trimmed } : null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.role === 'string' && raw.role.trim()) out.role = raw.role.trim().toLowerCase();
+  if (typeof raw.name === 'string' && raw.name.trim()) out.name = raw.name.trim();
+  if (typeof raw.query === 'string' && raw.query.trim()) out.query = raw.query.trim();
+  return Object.keys(out).length > 0 ? out : null;
+};
+
+const normalizeExpectSpec = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const spec = {};
+  const text = raw.text;
+  const textGone = raw.text_gone ?? raw.textGone;
+  const urlIncludes = raw.url_includes ?? raw.urlIncludes ?? raw.url;
+  const present = normalizePresenceTarget(raw.present);
+  const absent = normalizePresenceTarget(raw.absent);
+  const timeoutRaw = raw.timeout_ms ?? raw.timeoutMs ?? raw.timeout;
+
+  if (typeof text === 'string' && text.trim()) spec.text = text.trim();
+  if (typeof textGone === 'string' && textGone.trim()) spec.text_gone = textGone.trim();
+  if (typeof urlIncludes === 'string' && urlIncludes.trim()) spec.url_includes = urlIncludes.trim();
+  if (present) spec.present = present;
+  if (absent) spec.absent = absent;
+  if (timeoutRaw !== undefined && timeoutRaw !== null) {
+    const n = Math.round(Number(timeoutRaw));
+    if (Number.isFinite(n) && n > 0) {
+      spec.timeout_ms = Math.min(SPECULATIVE_MAX_EXPECT_TIMEOUT_MS, n);
+    }
+  }
+  const hasAssertion = Boolean(spec.text || spec.text_gone || spec.url_includes || spec.present || spec.absent);
+  return hasAssertion ? spec : null;
+};
+
+const normalizeGuards = (raw) => {
+  if (!raw || typeof raw !== 'object') return null;
+  const guards = {};
+  const ifText = raw.if_text ?? raw.ifText;
+  const ifNotText = raw.if_not_text ?? raw.ifNotText;
+  const ifUrlIncludes = raw.if_url_includes ?? raw.ifUrlIncludes;
+  const ifPresent = normalizePresenceTarget(raw.if_present ?? raw.ifPresent);
+  if (typeof ifText === 'string' && ifText.trim()) guards.if_text = ifText.trim();
+  if (typeof ifNotText === 'string' && ifNotText.trim()) guards.if_not_text = ifNotText.trim();
+  if (typeof ifUrlIncludes === 'string' && ifUrlIncludes.trim()) guards.if_url_includes = ifUrlIncludes.trim();
+  if (ifPresent) guards.if_present = ifPresent;
+  return Object.keys(guards).length > 0 ? guards : null;
+};
+
+export const normalizeBatchStepArgs = (actionName, stepArgs) => {
+  if (actionName === 'wait_for') {
+    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
+    applyAlias(stepArgs, 'text_gone', ['textGone']);
+    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+  } else if (actionName === 'select') {
+    applyAlias(stepArgs, 'values', ['value'], (v) => (Array.isArray(v) ? v : [String(v)]));
+    if (typeof stepArgs.values === 'string') {
+      stepArgs.values = [stepArgs.values];
+    }
+  } else if (actionName === 'sleep') {
+    applyAlias(stepArgs, 'ms', ['duration', 'duration_ms', 'durationMs']);
+  } else if (actionName === 'dialog') {
+    applyAlias(stepArgs, 'prompt_text', ['promptText', 'text']);
+  } else if (actionName === 'network') {
+    applyAlias(stepArgs, 'url_includes', ['url', 'urlIncludes']);
+    applyAlias(stepArgs, 'json_only', ['jsonOnly']);
+    applyAlias(stepArgs, 'include_body', ['includeBody']);
+    applyAlias(stepArgs, 'request_id', ['requestId']);
+    applyAlias(stepArgs, 'failed_only', ['failedOnly']);
+    applyAlias(stepArgs, 'all_pages', ['allPages']);
+  } else if (actionName === 'open' || actionName === 'navigate' || actionName === 'snapshot') {
+    applyAlias(stepArgs, 'interactive_only', ['interactiveOnly']);
+    applyAlias(stepArgs, 'max_chars', ['maxChars']);
+    if (actionName === 'open') applyAlias(stepArgs, 'new_tab', ['newTab']);
+    if (actionName === 'navigate') {
+      applyAlias(stepArgs, 'wait_until', ['waitUntil']);
+      applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+    }
+  } else if (actionName === 'type') {
+    if (stepArgs.text === undefined && typeof stepArgs.value === 'string') {
+      stepArgs.text = stepArgs.value;
+      delete stepArgs.value;
+    }
+  } else if (actionName === 'press') {
+    if (stepArgs.key === undefined && typeof stepArgs.text === 'string') {
+      stepArgs.key = stepArgs.text;
+      delete stepArgs.text;
+    }
+  } else if (actionName === 'evaluate') {
+    applyAlias(stepArgs, 'expression', ['code', 'script']);
+    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+  } else if (actionName === 'scroll') {
+    applyAlias(stepArgs, 'into_view', ['intoView']);
+  } else if (actionName === 'fill') {
+    applyAlias(stepArgs, 'submit_ref', ['submitRef']);
+    applyAlias(stepArgs, 'submit_query', ['submitQuery']);
+  } else if (actionName === 'drag') {
+    applyAlias(stepArgs, 'from_ref', ['fromRef']);
+    applyAlias(stepArgs, 'from_query', ['fromQuery']);
+    applyAlias(stepArgs, 'from_role', ['fromRole']);
+    applyAlias(stepArgs, 'from_name', ['fromName']);
+    applyAlias(stepArgs, 'from_nth', ['fromNth']);
+    applyAlias(stepArgs, 'from_x', ['fromX']);
+    applyAlias(stepArgs, 'from_y', ['fromY']);
+    applyAlias(stepArgs, 'to_ref', ['toRef']);
+    applyAlias(stepArgs, 'to_query', ['toQuery']);
+    applyAlias(stepArgs, 'to_role', ['toRole']);
+    applyAlias(stepArgs, 'to_name', ['toName']);
+    applyAlias(stepArgs, 'to_nth', ['toNth']);
+    applyAlias(stepArgs, 'to_x', ['toX']);
+    applyAlias(stepArgs, 'to_y', ['toY']);
+  }
+  return stepArgs;
+};
+
+/**
+ * Normalizes a raw batch/pipeline step into `{ actionName, stepArgs, guards, expect, optional }`.
+ * Keeps `stepArgs` strictly clean of speculative control properties so downstream
+ * tool schema validation never rejects them.
+ */
+export const normalizeSpeculativeStep = (rawStep, index = 0) => {
+  if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
+    throw new Error(`Batch step ${index + 1} must be an object with an \`action\`.`);
+  }
+  const actionKey =
+    rawStep.action !== undefined
+      ? 'action'
+      : rawStep.tool !== undefined
+        ? 'tool'
+        : 'name';
+  const rawAction = rawStep[actionKey];
+  if (typeof rawAction !== 'string' || !rawAction.trim()) {
+    throw new Error(`Batch step ${index + 1} needs a string \`action\`.`);
+  }
+  const actionName = rawAction.trim().toLowerCase().replace(/^browser_/, '');
+  if (actionName === 'batch' || actionName === 'repl' || actionName === 'run' || actionName === 'playbook') {
+    throw new Error(`Batch step ${index + 1} cannot nest \`${rawAction}\` inside browser_batch.`);
+  }
+  if (actionName !== 'sleep' && !SPECULATIVE_ALLOWED_ACTIONS.has(actionName)) {
+    throw new Error(`Batch step ${index + 1} has unknown action "${rawAction}".`);
+  }
+
+  const nested =
+    rawStep.args && typeof rawStep.args === 'object' && !Array.isArray(rawStep.args)
+      ? rawStep.args
+      : rawStep.input && typeof rawStep.input === 'object' && !Array.isArray(rawStep.input)
+        ? rawStep.input
+        : {};
+
+  const mergedControl = { ...nested, ...rawStep };
+  const guards = normalizeGuards(mergedControl);
+  const expect = normalizeExpectSpec(mergedControl.expect);
+  const optional = mergedControl.optional === true;
+
+  const stepArgs = {};
+  for (const [key, value] of Object.entries(nested)) {
+    if (SPECULATIVE_CONTROL_KEYS.has(key)) continue;
+    stepArgs[key] = value;
+  }
+  for (const [key, value] of Object.entries(rawStep)) {
+    if (key === actionKey || key === 'args' || key === 'input' || SPECULATIVE_CONTROL_KEYS.has(key)) continue;
+    stepArgs[key] = value;
+  }
+  normalizeBatchStepArgs(actionName, stepArgs);
+  return { actionName, stepArgs, guards, expect, optional };
+};
+
+export const hasGuards = (guards) => Boolean(guards && Object.keys(guards).length > 0);
+export const hasExpect = (expectSpec) => Boolean(expectSpec && Object.keys(expectSpec).length > 0);
+
+/**
+ * Case-insensitive substring match with `|` OR clauses.
+ * Example: `"Accept all|Allow cookies"` matches if either substring appears.
+ */
+export const matchesTextPattern = (haystack, pattern) => {
+  if (typeof pattern !== 'string' || !pattern.trim()) return true;
+  const lower = String(haystack ?? '').toLowerCase();
+  const clauses = pattern
+    .split('|')
+    .map((c) => c.trim().toLowerCase())
+    .filter(Boolean);
+  if (clauses.length === 0) return true;
+  return clauses.some((clause) => lower.includes(clause));
+};
+
+const matchesUrlPattern = (url, pattern) => {
+  if (typeof pattern !== 'string' || !pattern.trim()) return true;
+  const lowerUrl = String(url ?? '').toLowerCase();
+  const clauses = pattern
+    .split('|')
+    .map((c) => c.trim().toLowerCase())
+    .filter(Boolean);
+  if (clauses.length === 0) return true;
+  return clauses.some((clause) => lowerUrl.includes(clause));
+};
+
+/**
+ * Parses compact accessibility outline lines (e.g. `- button "Save" [ref=e4]`)
+ * into structured ref candidates as a fallback when `tab.refs.meta` is unavailable.
+ */
+export const parseOutlineRefs = (outlineText) => {
+  const out = [];
+  if (typeof outlineText !== 'string' || !outlineText) return out;
+  const lines = outlineText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith('- ')) continue;
+    const body = trimmed.slice(2);
+    const refMatch = /\[ref=(e\d+)\]/i.exec(body);
+    const roleMatch = /^([a-zA-Z0-9_-]+)/.exec(body);
+    if (!roleMatch) continue;
+    const role = roleMatch[1].toLowerCase();
+    const rest = body.slice(roleMatch[0].length);
+    const quotedMatch = /^\s+"((?:[^"\\]|\\.)*)"/.exec(rest);
+    let name = '';
+    if (quotedMatch) {
+      try {
+        name = JSON.parse(`"${quotedMatch[1]}"`);
+      } catch {
+        name = quotedMatch[1];
+      }
+    }
+    const placeholderMatch = /\bplaceholder="([^"]*)"/i.exec(rest);
+    const valueMatch = /\bvalue="([^"]*)"/i.exec(rest);
+    out.push({
+      ref: refMatch ? refMatch[1] : null,
+      role,
+      name,
+      ...(placeholderMatch ? { placeholder: placeholderMatch[1] } : {}),
+      ...(valueMatch ? { value: valueMatch[1] } : {}),
+      line: trimmed,
+    });
+  }
+  return out;
+};
+
+const normalizeMatchText = (value) =>
+  String(value ?? '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const describePresenceTarget = (spec) => {
+  const normalized = normalizePresenceTarget(spec);
+  if (!normalized) return 'element';
+  const parts = [];
+  if (normalized.role) parts.push(`role=${JSON.stringify(normalized.role)}`);
+  if (normalized.name) parts.push(`name=${JSON.stringify(normalized.name)}`);
+  if (normalized.query) parts.push(`query=${JSON.stringify(normalized.query)}`);
+  return parts.join(' ');
+};
+
+/**
+ * Checks whether an element matching `spec` (`{ role?, name?, query? }` or string query)
+ * is present in the inspected page state (`state.refs` or fallback parsed `state.outline`).
+ */
+export const matchesPresenceSpec = (state, spec) => {
+  const target = normalizePresenceTarget(spec);
+  if (!target) return true;
+  const refs =
+    Array.isArray(state?.refs) && state.refs.length > 0
+      ? state.refs
+      : parseOutlineRefs(state?.outline ?? state?.text ?? '');
+  if (refs.length === 0) return false;
+
+  const wantRole = target.role || '';
+  const wantName = target.name ? normalizeMatchText(target.name) : '';
+  const clauses = target.query ? parseQueryClauses(target.query) : [];
+
+  for (const entry of refs) {
+    if (!entry || typeof entry !== 'object') continue;
+    const candRole = String(entry.role || '').trim().toLowerCase();
+    if (wantRole) {
+      const compat = ROLE_COMPAT[wantRole];
+      if (candRole !== wantRole && !(compat && compat.has(candRole))) continue;
+    }
+    const candName = normalizeMatchText(entry.name);
+    const candPh = normalizeMatchText(entry.placeholder);
+    const candVal = normalizeMatchText(entry.value);
+    const candOpts = Array.isArray(entry.options)
+      ? entry.options.map((o) => normalizeMatchText(o)).filter(Boolean).join(' ')
+      : '';
+    const combined = `${candName} ${candPh} ${candVal} ${candOpts}`.trim();
+
+    if (wantName) {
+      const nameHit =
+        (candName && candName.includes(wantName)) ||
+        (candPh && candPh.includes(wantName)) ||
+        (candVal && candVal.includes(wantName)) ||
+        (candOpts && candOpts.includes(wantName));
+      if (!nameHit) continue;
+    }
+
+    if (clauses.length > 0) {
+      const fullHaystack = `${candRole} ${combined} ${normalizeMatchText(entry.line)}`.trim();
+      if (!matchesQueryClauses(fullHaystack, clauses)) continue;
+    }
+
+    return true;
+  }
+  return false;
+};
+
+const combinedStateText = (state) => {
+  const parts = [];
+  if (typeof state?.text === 'string' && state.text) parts.push(state.text);
+  if (typeof state?.outline === 'string' && state.outline && state.outline !== state.text) {
+    parts.push(state.outline);
+  }
+  if (typeof state?.title === 'string' && state.title) parts.push(state.title);
+  return parts.join('\n');
+};
+
+/**
+ * Evaluates pre-step conditional guards against live page state.
+ * Returns `{ shouldRun: true, state? }` or `{ shouldRun: false, reason, state? }`.
+ */
+export const evaluateGuards = async (guards, inspectState, { tabId = null, signal } = {}) => {
+  if (!hasGuards(guards)) return { shouldRun: true };
+  if (typeof inspectState !== 'function') {
+    return { shouldRun: false, reason: 'no page state inspector available for guard evaluation' };
+  }
+  const needText = Boolean(guards.if_text || guards.if_not_text);
+  const needPresence = Boolean(guards.if_present);
+  const state = await inspectState({ tabId, needText, needPresence, signal });
+  if (!state) {
+    return { shouldRun: false, reason: 'no active tab available for guard evaluation' };
+  }
+
+  if (guards.if_url_includes && !matchesUrlPattern(state.url, guards.if_url_includes)) {
+    return {
+      shouldRun: false,
+      reason: `if_url_includes ${JSON.stringify(guards.if_url_includes)} did not match ${JSON.stringify(state.url || '')}`,
+      state,
+    };
+  }
+  if (guards.if_text) {
+    const haystack = combinedStateText(state);
+    if (!matchesTextPattern(haystack, guards.if_text)) {
+      return {
+        shouldRun: false,
+        reason: `if_text ${JSON.stringify(guards.if_text)} not found on page`,
+        state,
+      };
+    }
+  }
+  if (guards.if_not_text) {
+    const haystack = combinedStateText(state);
+    if (matchesTextPattern(haystack, guards.if_not_text)) {
+      return {
+        shouldRun: false,
+        reason: `if_not_text ${JSON.stringify(guards.if_not_text)} was present on page`,
+        state,
+      };
+    }
+  }
+  if (guards.if_present && !matchesPresenceSpec(state, guards.if_present)) {
+    return {
+      shouldRun: false,
+      reason: `if_present (${describePresenceTarget(guards.if_present)}) not found on page`,
+      state,
+    };
+  }
+  return { shouldRun: true, state };
+};
+
+const checkExpectOnce = (expectSpec, state) => {
+  if (!state) {
+    return { ok: false, reason: 'no active tab available to verify expect assertion' };
+  }
+  if (expectSpec.url_includes && !matchesUrlPattern(state.url, expectSpec.url_includes)) {
+    return {
+      ok: false,
+      reason: `expected URL to include ${JSON.stringify(expectSpec.url_includes)}, got ${JSON.stringify(state.url || '')}`,
+    };
+  }
+  if (expectSpec.text) {
+    const haystack = combinedStateText(state);
+    if (!matchesTextPattern(haystack, expectSpec.text)) {
+      return {
+        ok: false,
+        reason: `expected page text to match ${JSON.stringify(expectSpec.text)}`,
+      };
+    }
+  }
+  if (expectSpec.text_gone) {
+    const haystack = combinedStateText(state);
+    if (matchesTextPattern(haystack, expectSpec.text_gone)) {
+      return {
+        ok: false,
+        reason: `expected page text ${JSON.stringify(expectSpec.text_gone)} to disappear`,
+      };
+    }
+  }
+  if (expectSpec.present && !matchesPresenceSpec(state, expectSpec.present)) {
+    return {
+      ok: false,
+      reason: `expected element (${describePresenceTarget(expectSpec.present)}) to be present`,
+    };
+  }
+  if (expectSpec.absent && matchesPresenceSpec(state, expectSpec.absent)) {
+    return {
+      ok: false,
+      reason: `expected element (${describePresenceTarget(expectSpec.absent)}) to be absent`,
+    };
+  }
+  return { ok: true };
+};
+
+/**
+ * Evaluates post-step `expect` assertions with optional bounded local polling (`timeout_ms`).
+ */
+export const evaluateExpect = async (
+  expectSpec,
+  inspectState,
+  { tabId = null, signal, pollIntervalMs = 100 } = {}
+) => {
+  if (!hasExpect(expectSpec)) return { ok: true, expected: expectSpec, actualUrl: '' };
+  if (typeof inspectState !== 'function') {
+    return {
+      ok: false,
+      reason: 'no page state inspector available for expect assertion',
+      expected: expectSpec,
+      actualUrl: '',
+    };
+  }
+  const needText = Boolean(expectSpec.text || expectSpec.text_gone);
+  const needPresence = Boolean(expectSpec.present || expectSpec.absent);
+  const timeoutMs = Math.max(
+    0,
+    Math.min(SPECULATIVE_MAX_EXPECT_TIMEOUT_MS, Math.round(Number(expectSpec.timeout_ms ?? 0) || 0))
+  );
+  const deadline = Date.now() + timeoutMs;
+  let lastState = null;
+  let lastCheck = { ok: false, reason: 'expect assertion did not pass' };
+
+  for (;;) {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        reason: 'Batch cancelled while checking expect assertion.',
+        expected: expectSpec,
+        actualUrl: lastState?.url || '',
+        state: lastState,
+      };
+    }
+    lastState = await inspectState({ tabId, needText, needPresence, signal });
+    lastCheck = checkExpectOnce(expectSpec, lastState);
+    if (lastCheck.ok) {
+      return { ok: true, expected: expectSpec, actualUrl: lastState?.url || '', state: lastState };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleepWithSignal(Math.min(pollIntervalMs, remaining), signal);
+  }
+
+  return {
+    ok: false,
+    reason: lastCheck.reason,
+    expected: expectSpec,
+    actualUrl: lastState?.url || '',
+    state: lastState,
+  };
+};
+
+/**
+ * Executes a speculative batch of 1–25 steps with conditional guards, optional
+ * soft-skips, and post-step inline `expect` assertions.
+ */
+export const runSpeculativeBatch = async ({
+  actions,
+  initialTab = null,
+  stopOnError = true,
+  finalSnapshot = undefined,
+  signal = undefined,
+  readOnly = false,
+  runStep,
+  inspectState = null,
+  captureRecoverySnapshot = null,
+  resolveActiveTabAfterOpen = null,
+  pollIntervalMs = 100,
+} = {}) => {
+  if (!Array.isArray(actions) || actions.length === 0) {
+    return { ok: false, text: 'browser_batch needs a non-empty `actions` array.', steps: [] };
+  }
+  if (actions.length > SPECULATIVE_MAX_ACTIONS) {
+    return {
+      ok: false,
+      text: `browser_batch accepts at most ${SPECULATIVE_MAX_ACTIONS} actions per call.`,
+      steps: [],
+    };
+  }
+  if (typeof runStep !== 'function') {
+    throw new Error('runSpeculativeBatch requires a `runStep` handler.');
+  }
+
+  const normalizedSteps = actions.map((step, index) => normalizeSpeculativeStep(step, index));
+  let activeTab = typeof initialTab === 'string' && initialTab.trim() ? initialTab.trim() : null;
+  const stepLines = [];
+  const stepResults = [];
+  const collectedImages = [];
+  let completed = 0;
+  let skipped = 0;
+  let failedAny = false;
+  let failedAction = null;
+  let failure = null;
+  let expectMismatch = null;
+  let hadStateChange = false;
+  let lastStepIncludedSnapshot = false;
+  let lastInspectOutline = null;
+
+  for (let i = 0; i < normalizedSteps.length; i += 1) {
+    if (signal?.aborted) {
+      failedAny = true;
+      failure = { stepIndex: i, action: normalizedSteps[i].actionName, reason: 'cancelled' };
+      stepLines.push(`${i + 1}. cancelled (aborted after ${completed}/${normalizedSteps.length} steps)`);
+      stepResults.push({ index: i, action: normalizedSteps[i].actionName, status: 'cancelled' });
+      break;
+    }
+
+    const { actionName, stepArgs: rawStepArgs, guards, expect, optional } = normalizedSteps[i];
+    const isLast = i === normalizedSteps.length - 1;
+    const stepArgs = { ...rawStepArgs };
+    const effectiveTab =
+      actionName !== 'open' && typeof stepArgs.tab === 'string' && stepArgs.tab.trim()
+        ? stepArgs.tab.trim()
+        : activeTab;
+
+    // 1. Pre-step conditional branch guards
+    if (hasGuards(guards)) {
+      let guardRes;
+      try {
+        guardRes = await evaluateGuards(guards, inspectState, { tabId: effectiveTab, signal });
+      } catch (error) {
+        guardRes = { shouldRun: false, reason: `guard inspection error: ${error?.message ?? error}` };
+      }
+      if (!guardRes.shouldRun) {
+        skipped += 1;
+        stepResults.push({
+          index: i,
+          action: actionName,
+          status: 'skipped',
+          reason: guardRes.reason,
+        });
+        stepLines.push(`${i + 1}. ${actionName} SKIPPED: ${guardRes.reason}`);
+        continue;
+      }
+    }
+
+    // Read-only enforcement for non-read-only actions
+    if (readOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionName)) {
+      const reason = `browser_${actionName} is not allowed in read-only mode.`;
+      failedAny = true;
+      failedAction = actionName;
+      failure = { stepIndex: i, action: actionName, reason };
+      stepResults.push({ index: i, action: actionName, status: 'failed', reason });
+      stepLines.push(`${i + 1}. ${actionName} FAILED: ${reason}`);
+      if (stopOnError) break;
+      continue;
+    }
+
+    // 2. Execute the step
+    if (actionName === 'sleep') {
+      const ms = Math.max(
+        0,
+        Math.min(SPECULATIVE_MAX_SLEEP_MS, Math.round(Number(stepArgs.ms ?? stepArgs.duration_ms ?? 250) || 0))
+      );
+      try {
+        await sleepWithSignal(ms, signal);
+        completed += 1;
+        stepResults.push({ index: i, action: 'sleep', status: 'ok', text: `waited ${ms}ms` });
+        stepLines.push(`${i + 1}. sleep: waited ${ms}ms`);
+      } catch (error) {
+        const reason = error?.message ?? String(error);
+        if (optional) {
+          skipped += 1;
+          stepResults.push({ index: i, action: 'sleep', status: 'skipped', optional: true, reason });
+          stepLines.push(`${i + 1}. sleep SKIPPED (optional): ${reason}`);
+        } else {
+          failedAny = true;
+          failedAction = actionName;
+          failure = { stepIndex: i, action: actionName, reason };
+          stepResults.push({ index: i, action: 'sleep', status: 'failed', reason });
+          stepLines.push(`${i + 1}. sleep FAILED: ${reason}`);
+          if (stopOnError) break;
+        }
+      }
+      continue;
+    }
+
+    const toolName = `browser_${actionName}`;
+    if (actionName !== 'open' && !stepArgs.tab && activeTab) {
+      stepArgs.tab = activeTab;
+    }
+    let stepExplicitSnapshot = false;
+    if (SPECULATIVE_SNAPSHOT_CAPABLE.has(toolName)) {
+      const explicitFilter =
+        (toolName === 'browser_open' || toolName === 'browser_navigate') &&
+        (stepArgs.mode === 'text' || Boolean(stepArgs.query) || stepArgs.interactive_only === true);
+      stepExplicitSnapshot = stepArgs.snapshot === true || explicitFilter;
+      if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
+        stepArgs.snapshot = false;
+      } else if (isLast && stepArgs.snapshot === undefined) {
+        if (toolName === 'browser_drag') {
+          stepArgs.snapshot = finalSnapshot === true;
+        } else if (finalSnapshot === false) {
+          stepArgs.snapshot = false;
+        } else if (finalSnapshot === true && toolName === 'browser_type') {
+          stepArgs.snapshot = true;
+        }
+      }
+    }
+
+    let res;
+    try {
+      res = await runStep(toolName, stepArgs, { stepIndex: i, actionName, activeTab });
+    } catch (error) {
+      res = { ok: false, text: error?.message ?? String(error) };
+    }
+
+    if (Array.isArray(res?.images) && res.images.length > 0 && collectedImages.length < SPECULATIVE_MAX_IMAGES) {
+      for (const img of res.images) {
+        if (collectedImages.length >= SPECULATIVE_MAX_IMAGES) break;
+        collectedImages.push(img);
+      }
+    }
+
+    if (res?.ok === false) {
+      const reason = res.text ?? 'Unknown error';
+      if (optional) {
+        skipped += 1;
+        stepResults.push({ index: i, action: actionName, status: 'skipped', optional: true, reason });
+        stepLines.push(`${i + 1}. ${actionName} SKIPPED (optional): ${reason}`);
+        continue;
+      }
+      failedAny = true;
+      failedAction = actionName;
+      failure = { stepIndex: i, action: actionName, reason };
+      stepResults.push({ index: i, action: actionName, status: 'failed', reason });
+      stepLines.push(`${i + 1}. ${actionName} FAILED: ${reason}`);
+      if (stopOnError) break;
+      continue;
+    }
+
+    if (actionName === 'open') {
+      const resolvedTab = res?.tabId ?? (typeof resolveActiveTabAfterOpen === 'function' ? resolveActiveTabAfterOpen() : null);
+      if (resolvedTab) activeTab = resolvedTab;
+    } else if (actionName === 'close') {
+      if (!stepArgs.tab || stepArgs.tab === activeTab) activeTab = null;
+    } else if (typeof stepArgs.tab === 'string' && stepArgs.tab.trim()) {
+      activeTab = stepArgs.tab.trim();
+    }
+
+    if (SPECULATIVE_STATE_CHANGING.has(actionName)) hadStateChange = true;
+    lastStepIncludedSnapshot = actionName === 'snapshot' || stepExplicitSnapshot;
+
+    // 3. Post-step inline expect assertions
+    if (hasExpect(expect)) {
+      const expectRes = await evaluateExpect(expect, inspectState, {
+        tabId: activeTab,
+        signal,
+        pollIntervalMs,
+      });
+      if (!expectRes.ok) {
+        if (expectRes.state?.outline) lastInspectOutline = expectRes.state.outline;
+        if (optional) {
+          skipped += 1;
+          stepResults.push({
+            index: i,
+            action: actionName,
+            status: 'skipped',
+            optional: true,
+            reason: `expect mismatch: ${expectRes.reason}`,
+          });
+          stepLines.push(`${i + 1}. ${actionName} SKIPPED (optional expect): ${expectRes.reason}`);
+          continue;
+        }
+        failedAny = true;
+        failedAction = actionName;
+        expectMismatch = {
+          stepIndex: i,
+          action: actionName,
+          expected: expect,
+          actualUrl: expectRes.actualUrl || '',
+          reason: expectRes.reason,
+        };
+        failure = { stepIndex: i, action: actionName, reason: expectRes.reason, expectMismatch };
+        stepResults.push({
+          index: i,
+          action: actionName,
+          status: 'expect_failed',
+          text: res?.text ?? 'ok',
+          expectMismatch,
+        });
+        stepLines.push(
+          `${i + 1}. ${actionName} EXPECT FAILED: ${expectRes.reason}${expectRes.actualUrl ? ` (url: ${expectRes.actualUrl})` : ''}`
+        );
+        if (stopOnError) break;
+        continue;
+      }
+    }
+
+    completed += 1;
+    stepResults.push({
+      index: i,
+      action: actionName,
+      status: 'ok',
+      text: res?.text ?? 'ok',
+      ...(res?.data !== undefined ? { data: res.data } : {}),
+    });
+    stepLines.push(`${i + 1}. ${actionName}: ${res?.text ?? 'ok'}`);
+  }
+
+  // Recovery snapshot on failure or expect mismatch so caller / Motor Cortex can recover in 1 turn.
+  let recoverySnapshot = null;
+  const shouldAttachRecovery =
+    failedAny &&
+    finalSnapshot !== false &&
+    (Boolean(expectMismatch) ||
+      (completed > 0 && (hadStateChange || failedAction === 'wait_for') && !lastStepIncludedSnapshot));
+
+  if (shouldAttachRecovery) {
+    if (typeof captureRecoverySnapshot === 'function') {
+      try {
+        recoverySnapshot = await captureRecoverySnapshot(activeTab);
+      } catch {}
+    }
+    if (!recoverySnapshot && lastInspectOutline) {
+      recoverySnapshot = lastInspectOutline;
+    }
+    if (recoverySnapshot) {
+      stepLines.push(`Current page state after completed steps:\n${recoverySnapshot}`);
+    }
+  }
+
+  const total = normalizedSteps.length;
+  const skippedSuffix = skipped > 0 ? ` (${skipped} skipped)` : '';
+  const header = failedAny
+    ? `Batch stopped after ${completed}/${total} steps${skippedSuffix}:`
+    : `Batch completed ${completed}/${total} step${total === 1 ? '' : 's'}${skippedSuffix}:`;
+  const text = `${header}\n\n${stepLines.join('\n\n')}`;
+
+  return {
+    ok: !failedAny,
+    text,
+    ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+    steps: stepResults,
+    completed,
+    skipped,
+    total,
+    failedAny,
+    activeTab,
+    failure,
+    expectMismatch,
+    recoverySnapshot,
+  };
+};

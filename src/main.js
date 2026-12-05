@@ -43,6 +43,7 @@ import { createCompletedCodexQuestions } from './main/codex-questions.js';
 import { getCurrentGitBranch } from './main/git-utils.js';
 import { fxSteerableRunDrivers } from './main/fx-driver.js';
 import { configureFxProvider, installFx, readFxConnections } from './main/fx-provider.js';
+import { configureBrowserMotorCortex } from './main/browser/motor-cortex.js';
 import { antigravityRunDrivers, cancelAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { clearCachedAntigravityAcpInfo, onCachedAntigravityPlanTierChanged, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
@@ -780,6 +781,12 @@ configureFxProvider({
   getDurangoCredentials: () => durangoCredentials.get(),
   isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),
   readGatewayApiKey: readFxGatewayApiKey,
+});
+configureBrowserMotorCortex({
+  getDurangoCredentials: () => durangoCredentials.get(),
+  isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),
+  readGatewayApiKey: readFxGatewayApiKey,
+  playbooksPath: path.join(app.getPath('userData'), 'browser-playbooks.json'),
 });
 const durangoProfileMemory = createProfileMemoryCache({ getClient: () => durangoClient });
 // MCP servers from the Durango account (durango.sh Settings → Connectors),

@@ -51,6 +51,8 @@
     "test:mcp-bridge-compact": "node scripts/run-electron-test.mjs scripts/test-mcp-bridge-compact.mjs",
     "test:builtin-browser": "node scripts/run-electron-test.mjs scripts/test-builtin-browser.mjs",
     "test:browser-wave-a": "node --no-warnings scripts/test-browser-wave-a.mjs",
+    "test:browser-playbooks": "node --no-warnings scripts/test-browser-playbooks.mjs",
+    "test:browser-motor-cortex": "node --no-warnings scripts/test-browser-motor-cortex.mjs",
     "test:chrome-bridge": "node --no-warnings scripts/test-chrome-bridge.mjs",
     "test:app-tools": "node scripts/run-electron-test.mjs scripts/test-app-tools.mjs",
     "test:devices": "node scripts/run-electron-test.mjs scripts/test-devices.mjs",
