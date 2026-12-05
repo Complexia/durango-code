@@ -1284,11 +1284,11 @@ export const formatReadableTextSnapshot = ({
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
+  if (text && !queryMentionsSkipOrJump(queryClauses)) {
+    text = stripSkipNavNoise(text);
+  }
   if (queryClauses.length > 0 && text) {
-    if (!queryMentionsSkipOrJump(queryClauses)) {
-      text = stripSkipNavNoise(text);
-    }
-    text = text ? filterReadableTextByQuery(text, queryClauses) : '';
+    text = filterReadableTextByQuery(text, queryClauses);
   }
 
   if (!text) {

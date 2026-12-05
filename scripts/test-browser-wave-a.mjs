@@ -3197,6 +3197,133 @@ try {
           query: 'jump',
         });
         assert.match(queriedJump.text, /Jump to content/, 'Jump-to link preserved when query explicitly asks for "jump"');
+
+        // Unfiltered mode: "text" ALSO strips skip-nav boilerplate consistently across sites
+        const unfilteredText = formatReadableTextSnapshot({
+          tabId: 'c207',
+          url: 'https://the-internet.herokuapp.com/dynamic_loading/2',
+          title: 'The Internet',
+          bodyText: 'Skip to content\n\n#### Hello World!',
+        });
+        assert.match(unfilteredText.text, /Hello World!/);
+        assert.doesNotMatch(unfilteredText.text, /Skip to content/i, 'unfiltered text mode strips Skip to content');
+      }
+
+      // Live-bench regression: react-select aria-live="polite" highlight announcement while menu stays expanded
+      // must NOT trigger a false-positive selection; editable combobox must fall back to type + Enter and commit!
+      {
+        let menuOpen = true;
+        let selectedValue = 'Ocean';
+        let ariaLiveText = '';
+        let typedFilter = '';
+        let pressedEnter = false;
+
+        const rsTab = {
+          id: 'c208',
+          backend: 'chrome',
+          refs: createRefState(),
+          cdp: {
+            send: async (method, params) => {
+              if (method === 'DOM.resolveNode') return { object: { objectId: 'rs-combo-obj' } };
+              if (method === 'Runtime.releaseObject') return {};
+              if (method === 'Runtime.callFunctionOn') {
+                const fn = String(params?.functionDeclaration || '');
+                if (fn.includes('isCustomDropdown')) {
+                  return {
+                    result: {
+                      value: {
+                        ok: false,
+                        tag: 'input',
+                        role: 'combobox',
+                        isCustomDropdown: true,
+                        isEditableTrigger: true,
+                        expanded: menuOpen,
+                        controlIds: ['react-select-3-listbox'],
+                      },
+                    },
+                  };
+                }
+                if (fn.includes('hiddenInputValues')) {
+                  // Simulate READ_CUSTOM_DROPDOWN_STATE AFTER fix: aria-live excluded from containerText,
+                  // AND even if containerText somehow contained something, menuOpen + Ocean must reject!
+                  return {
+                    result: {
+                      value: {
+                        text: '',
+                        containerText: selectedValue,
+                        ariaLabel: '',
+                        inputValue: typedFilter,
+                        expanded: menuOpen,
+                        isEditableTrigger: true,
+                        hasEditableInput: true,
+                        controlIds: ['react-select-3-listbox'],
+                        hiddenInputValues: [],
+                        selectedOptions: ariaLiveText ? ['Purple'] : [],
+                        visibleOptionCount: menuOpen ? 10 : 0,
+                      },
+                    },
+                  };
+                }
+                if (fn.includes('aria-controls') && fn.includes('aria-owns')) {
+                  return { result: { value: ['react-select-3-listbox'] } };
+                }
+                if (fn.includes('isContentEditable') || fn.includes('select')) {
+                  return { result: { value: { ok: true, hadValue: Boolean(typedFilter) } } };
+                }
+                return { result: { value: { ok: true } } };
+              }
+              if (method === 'Runtime.evaluate') {
+                const expr = String(params?.expression || '');
+                if (expr.includes('preferOptionsOnly')) {
+                  return {
+                    result: {
+                      value: {
+                        matched: { x: 200, y: 310, label: 'Purple', selected: false },
+                        available: ['Ocean', 'Blue', 'Purple'],
+                        optionCount: 3,
+                        searchableInput: true,
+                        multiselectable: false,
+                      },
+                    },
+                  };
+                }
+                return { result: { value: { ok: true, hadValue: false } } };
+              }
+              if (method === 'Input.dispatchMouseEvent') {
+                if (params?.type === 'mouseReleased') {
+                  // Simulate flaky click that only highlights/focuses Purple (aria-live fires, menu stays open, value stays Ocean!)
+                  ariaLiveText = 'option Purple focused, 3 of 10';
+                  menuOpen = true;
+                  selectedValue = 'Ocean';
+                }
+                return {};
+              }
+              if (method === 'Input.insertText') {
+                typedFilter = String(params?.text || '');
+                return {};
+              }
+              if (method === 'Input.dispatchKeyEvent') {
+                if (params?.key === 'Enter' && params?.type === 'keyDown') {
+                  pressedEnter = true;
+                  if (typedFilter.toLowerCase() === 'purple') {
+                    selectedValue = 'Purple';
+                    menuOpen = false;
+                  }
+                }
+                return {};
+              }
+              return {};
+            },
+          },
+        };
+        const alloc = beginRefGeneration(rsTab.refs);
+        const rsRef = alloc(88, { role: 'combobox', name: '', visibleBox: true });
+
+        const res = await selectAction(rsTab, { ref: rsRef, values: ['Purple'] });
+        assert.match(res, /Selected \["Purple"\]/);
+        assert.equal(pressedEnter, true, 'fell back to type + Enter when menu stayed expanded with competing Ocean value');
+        assert.equal(selectedValue, 'Purple', 'actual react-select value committed to Purple');
+        assert.equal(menuOpen, false, 'menu closed after Enter commit');
       }
     }
   }

@@ -282,19 +282,65 @@ try {
   assert.equal(replayOk.playbook.healCount, 0);
   assert.equal(replayOk.lastOutput, 'Endpoint prod-hook active');
 
-  // 7. Read-only enforcement and Take Over/Revoke hard blocking during replay
+  // 7. Read-only enforcement: allows GET navigate/open/snapshot, still blocks mutating click/type/drag
+  let roNavRan = false;
   const roReplay = await replayPlaybook({
     playbook: saved,
     params: { endpointName: 'prod-hook' },
     tab: 't1',
     readOnly: true,
-    runStep: async () => {
-      throw new Error('runStep should not execute mutating navigate in read-only mode');
+    inspectState: async () => ({
+      url: 'https://dashboard.stripe.com/webhooks',
+      text: 'Webhooks',
+      outline: 'Tab t1',
+      refs: [],
+    }),
+    runStep: async (toolName) => {
+      if (toolName === 'browser_navigate') {
+        roNavRan = true;
+        return { ok: true, text: 'Navigated' };
+      }
+      throw new Error(`runStep should not execute mutating ${toolName} in read-only mode`);
     },
   });
+  assert.equal(roNavRan, true, 'read-only replay allows GET navigation');
   assert.equal(roReplay.ok, false);
   assert.equal(roReplay.status, 'blocked');
-  assert.match(roReplay.reason, /read-only/i);
+  assert.match(roReplay.reason, /browser_click is not allowed in read-only mode/i);
+
+  // Pure read-only playbook (navigate + snapshot) succeeds in readOnly mode, upgrading initial navigate -> open when tab is null
+  const readOnlyCompiled = compileTrajectoryToPlaybook({
+    origin: 'https://news.ycombinator.com',
+    name: 'hn-read',
+    steps: [
+      { action: 'navigate', url: 'https://news.ycombinator.com' },
+      { action: 'snapshot', mode: 'text' },
+    ],
+  });
+  assert.equal(readOnlyCompiled.ok, true);
+  const roToolsCalled = [];
+  const roPureReplay = await replayPlaybook({
+    playbook: readOnlyCompiled.playbook,
+    tab: null,
+    readOnly: true,
+    runStep: async (toolName, stepArgs) => {
+      roToolsCalled.push({ toolName, stepArgs });
+      if (toolName === 'browser_open') return { ok: true, tabId: 'c50', text: 'Opened c50' };
+      if (toolName === 'browser_snapshot') return { ok: true, text: 'Top story 1' };
+      return { ok: false, text: `Unexpected ${toolName}` };
+    },
+  });
+  assert.equal(roPureReplay.ok, true, `read-only navigate+snapshot playbook succeeds: ${roPureReplay.reason || ''}`);
+  assert.equal(roToolsCalled[0].toolName, 'browser_open', 'initial navigate upgrades to open when no tab is active');
+  assert.equal(roToolsCalled[1].toolName, 'browser_snapshot');
+  assert.equal(roToolsCalled[1].stepArgs.tab, 'c50');
+  assert.equal(roPureReplay.llmCalls, 0);
+
+  // Curated GitHub repositories route includes {{user}} template segment
+  const ghRoutes = findMatchingRoutes('github repos');
+  const ghRepos = ghRoutes.find((r) => r.id === 'github:repos');
+  assert.ok(ghRepos, 'github:repos curated route exists');
+  assert.equal(ghRepos.url, 'https://github.com/{{user}}?tab=repositories');
 
   let healCalledOnTakeOver = false;
   const takeOverReplay = await replayPlaybook({

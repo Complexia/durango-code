@@ -653,6 +653,100 @@ try {
     assert.equal(e2eBatch.ok, true, `e2e speculative browser_batch succeeded: ${e2eBatch.text}`);
     assert.match(e2eBatch.text, /1\. click SKIPPED:/);
     assert.match(e2eBatch.text, /2\. click:/);
+    assert.match(e2eBatch.text, /\[expect ok: text="All Finished!", url_includes="\/done"\]/);
+    assert.match(e2eBatch.text, /All Finished!/, 'final-step expect attaches post-expect snapshot');
+
+    // Final-step expect defers snapshot until AFTER async expect finishes (no stale pre-wait "Loading...")
+    let asyncPhase = 0;
+    const deferredExpectBatch = await runSpeculativeBatch({
+      initialTab: 't1',
+      actions: [
+        { action: 'click', name: 'Start', expect: { text: 'Hello World!', timeout_ms: 500 } },
+      ],
+      pollIntervalMs: 10,
+      runStep: async (toolName, stepArgs) => {
+        assert.equal(stepArgs.snapshot, false, 'pre-expect inline snapshot suppressed while expect waits');
+        asyncPhase = 1;
+        return { ok: true, text: 'Clicked Start' };
+      },
+      inspectState: async () => {
+        asyncPhase += 1;
+        if (asyncPhase < 3) {
+          return { url: 'https://demo.example.com/load', text: 'Loading...', outline: 'Tab t1\n- text "Loading..."', refs: [] };
+        }
+        return { url: 'https://demo.example.com/load', text: 'Hello World!', outline: 'Tab t1\n- heading "Hello World!"', refs: [] };
+      },
+      captureRecoverySnapshot: async () => 'Tab t1 · https://demo.example.com/load\n- heading "Hello World!"',
+    });
+    assert.equal(deferredExpectBatch.ok, true);
+    assert.match(deferredExpectBatch.text, /\[expect ok: text="Hello World!"\]/);
+    assert.match(deferredExpectBatch.text, /heading "Hello World!"/);
+    assert.doesNotMatch(deferredExpectBatch.text, /Loading\.\.\./);
+
+    // E2E browser_run with url + read_only: true + save_playbook: true works and compiles a replayable read playbook!
+    const roGoalRun = await runBrowserTool(
+      'browser_run',
+      {
+        url: 'https://demo.example.com/start',
+        goal: 'Read the welcome heading',
+        read_only: true,
+        playbook: 'demo-ro-read',
+        save_playbook: true,
+      },
+      {
+        ...ctx,
+        cortexComplete: async () =>
+          JSON.stringify({ status: 'done', result: 'Heading is Welcome Demo.' }),
+      }
+    );
+    assert.equal(roGoalRun.ok, true, `read_only browser_run with url succeeds: ${roGoalRun.text}`);
+    assert.match(roGoalRun.text, /saved_playbook=demo\.example\.com::demo-ro-read/);
+    assert.match(roGoalRun.text, /playbook_lookup=not_found/);
+    assert.match(roGoalRun.text, /turns=1/);
+
+    // Replay that saved read-only playbook with read_only: true in 0 LLM calls!
+    const roGoalReplay = await runBrowserTool(
+      'browser_playbook',
+      { action: 'run', id: 'demo.example.com::demo-ro-read', tab: 't1', read_only: true },
+      ctx
+    );
+    assert.equal(roGoalReplay.ok, true, `read_only playbook replay succeeds: ${roGoalReplay.text}`);
+    assert.match(roGoalReplay.text, /0 LLM calls/);
+    assert.match(roGoalReplay.text, /2 steps run/);
+
+    // 0-step read_only browser_run on already-open tab with save_playbook: true ALSO saves a replayable read playbook
+    const roZeroStepRun = await runBrowserTool(
+      'browser_run',
+      {
+        tab: 't1',
+        goal: 'Read the current page heading',
+        read_only: true,
+        playbook: 'demo-ro-zero-step',
+        save_playbook: true,
+      },
+      {
+        ...ctx,
+        cortexComplete: async () =>
+          JSON.stringify({ status: 'done', result: 'Heading is Welcome Demo.' }),
+      }
+    );
+    assert.equal(roZeroStepRun.ok, true, `0-step read_only browser_run saves playbook: ${roZeroStepRun.text}`);
+    assert.match(roZeroStepRun.text, /saved_playbook=demo\.example\.com::demo-ro-zero-step/);
+    await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-ro-read' }, ctx);
+    await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-ro-zero-step' }, ctx);
+
+    // Non-secret failed playbook save (no valid URL and 0 steps) explicitly reports playbook_not_saved=<reason>
+    const unsavedRun = await runBrowserGoal({
+      goal: 'Answer from blank state',
+      savePlaybook: true,
+      playbookStore: store,
+      inspectState: async () => ({ url: 'about:blank', text: 'Blank', outline: 'Blank', refs: [] }),
+      runStep: async () => ({ ok: true, text: 'ok' }),
+      complete: async () => JSON.stringify({ status: 'done', result: 'Blank page.' }),
+    });
+    assert.equal(unsavedRun.ok, true);
+    assert.equal(unsavedRun.savedPlaybook?.saved, false);
+    assert.match(unsavedRun.text, /playbook_not_saved=missing_origin/);
 
     // Reset state & test E2E browser_run with mock cortexComplete + save_playbook
     currentUrl = 'https://demo.example.com/start';

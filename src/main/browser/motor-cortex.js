@@ -548,7 +548,7 @@ export const buildCortexUserPrompt = ({
   sections.push(`Goal: ${String(goal || '').trim()}`);
   if (readOnly) {
     sections.push(
-      'Constraint: READ-ONLY MODE is active. You may ONLY inspect (snapshot, network, console, wait_for, sleep) — never click, type, fill, navigate, or mutate page state.'
+      'Constraint: READ-ONLY MODE is active. You may ONLY navigate/read (open, navigate, scroll, snapshot, network, console, wait_for, sleep) — never click, type, fill, select, drag, press, upload, dialog, or evaluate.'
     );
   }
   if (Array.isArray(routeHints) && routeHints.length > 0) {
@@ -714,9 +714,13 @@ export const formatGoalResultText = (summary) => {
   const meta = [];
   if (summary.activeTab) meta.push(`tab=${summary.activeTab}`);
   if (summary.usedPlaybook) meta.push(`playbook=${summary.playbookId}`);
+  else if (summary.playbookNotFound) meta.push('playbook_lookup=not_found');
   if (summary.healedSteps?.length) meta.push(`healed=${summary.healedSteps.length}`);
   if (summary.savedPlaybook?.saved) meta.push(`saved_playbook=${summary.savedPlaybook.id}`);
-  else if (summary.savedPlaybook?.reason === 'secret_tainted') meta.push('playbook_not_saved=secret_tainted');
+  else if (summary.savedPlaybook?.saved === false && summary.savedPlaybook.reason) {
+    meta.push(`playbook_not_saved=${summary.savedPlaybook.reason}`);
+  }
+  meta.push(`turns=${summary.turns ?? 0}`);
   meta.push(`steps=${summary.stepsExecuted ?? 0}`);
   meta.push(`llm_calls=${summary.llmCalls ?? 0}`);
   meta.push(`latency=${summary.latencyMs ?? 0}ms`);
@@ -802,6 +806,7 @@ export const runBrowserGoal = async ({
 
   // --- Phase 1: Try 0-LLM deterministic playbook replay first ----------------
   let existingPlaybook = null;
+  let playbookNotFound = false;
   if (playbook || usePlaybook !== false) {
     const initialState = activeTab ? await inspectCurrent() : null;
     const matchOrigin = extractOriginFromUrlOrState(url, initialState);
@@ -809,6 +814,7 @@ export const runBrowserGoal = async ({
       existingPlaybook = playbook;
     } else if (typeof playbook === 'string' && playbook.trim()) {
       existingPlaybook = await store.get(playbook.trim(), { origin: matchOrigin });
+      if (!existingPlaybook) playbookNotFound = true;
     } else if (usePlaybook !== false && matchOrigin) {
       existingPlaybook = await store.findMatching({ origin: matchOrigin, intent: cleanGoal });
     }
@@ -907,20 +913,6 @@ export const runBrowserGoal = async ({
   };
 
   if (url) {
-    if (readOnly) {
-      const summary = {
-        ok: false,
-        status: 'escalate',
-        reason: 'blocked',
-        message: 'Cannot open or navigate to a new URL in read-only mode.',
-        stepsExecuted: totalStepsExecuted,
-        llmCalls: totalLlmCalls,
-        turns: 0,
-        activeTab,
-        latencyMs: Date.now() - startedAt,
-      };
-      return { ...summary, text: formatGoalResultText(summary) };
-    }
     const openTool = activeTab ? 'browser_navigate' : 'browser_open';
     const openArgs = activeTab
       ? { tab: activeTab, url, snapshot: false }
@@ -1107,11 +1099,31 @@ export const runBrowserGoal = async ({
         const playbookName =
           typeof playbook === 'string' && playbook.trim() ? playbook.trim() : cleanGoal.slice(0, 64);
         const origin = extractOriginFromUrlOrState(url, pageState);
+        const effectiveUrl =
+          typeof url === 'string' && /^https?:\/\//i.test(url.trim())
+            ? url.trim()
+            : typeof pageState?.url === 'string' && /^https?:\/\//i.test(pageState.url.trim())
+              ? pageState.url.trim()
+              : null;
+        let trajectoryToCompile = executedTrajectory;
+        if (!touchedSecrets && effectiveUrl) {
+          if (executedTrajectory.length === 0) {
+            trajectoryToCompile = [
+              { action: 'navigate', url: effectiveUrl },
+              { action: 'snapshot', mode: 'text' },
+            ];
+          } else if (executedTrajectory.length === 1 && executedTrajectory[0]?.action === 'navigate') {
+            trajectoryToCompile = [
+              ...executedTrajectory,
+              { action: 'snapshot', mode: 'text' },
+            ];
+          }
+        }
         const compiled = compileTrajectoryToPlaybook({
           origin,
           name: playbookName,
           description: cleanGoal,
-          steps: executedTrajectory,
+          steps: trajectoryToCompile,
           touchedSecrets,
           refMetaMap,
         });
@@ -1129,6 +1141,7 @@ export const runBrowserGoal = async ({
         result: parsed.result,
         ...(parsed.data !== undefined ? { data: parsed.data } : {}),
         usedPlaybook: false,
+        ...(playbookNotFound ? { playbookNotFound: true } : {}),
         savedPlaybook,
         stepsExecuted: totalStepsExecuted,
         llmCalls: totalLlmCalls,

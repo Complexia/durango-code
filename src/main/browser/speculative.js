@@ -61,6 +61,9 @@ export const SPECULATIVE_STATE_CHANGING = new Set([
 ]);
 
 export const SPECULATIVE_READ_ONLY_ACTIONS = new Set([
+  'open',
+  'navigate',
+  'scroll',
   'status',
   'snapshot',
   'console',
@@ -719,13 +722,25 @@ export const runSpeculativeBatch = async ({
     if (actionName !== 'open' && !stepArgs.tab && activeTab) {
       stepArgs.tab = activeTab;
     }
+    const stepHasExpect = hasExpect(expect);
     let stepExplicitSnapshot = false;
+    let wantsPostExpectSnapshot = false;
     if (SPECULATIVE_SNAPSHOT_CAPABLE.has(toolName)) {
       const explicitFilter =
         (toolName === 'browser_open' || toolName === 'browser_navigate') &&
         (stepArgs.mode === 'text' || Boolean(stepArgs.query) || stepArgs.interactive_only === true);
       stepExplicitSnapshot = stepArgs.snapshot === true || explicitFilter;
-      if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
+      const wouldSnapshotOnLast =
+        isLast &&
+        stepArgs.snapshot === undefined &&
+        (toolName === 'browser_drag'
+          ? finalSnapshot === true
+          : finalSnapshot !== false && (toolName !== 'browser_type' || finalSnapshot === true || stepArgs.submit === true));
+      if (stepHasExpect && (stepExplicitSnapshot || wouldSnapshotOnLast)) {
+        // Defer snapshot until after `expect` finishes waiting so callers don't get a stale pre-wait snapshot.
+        wantsPostExpectSnapshot = true;
+        stepArgs.snapshot = false;
+      } else if (!isLast && stepArgs.snapshot === undefined && !explicitFilter) {
         stepArgs.snapshot = false;
       } else if (isLast && stepArgs.snapshot === undefined) {
         if (toolName === 'browser_drag') {
@@ -782,7 +797,9 @@ export const runSpeculativeBatch = async ({
     lastStepIncludedSnapshot = actionName === 'snapshot' || stepExplicitSnapshot;
 
     // 3. Post-step inline expect assertions
-    if (hasExpect(expect)) {
+    let expectNote = '';
+    let postExpectSnapshot = null;
+    if (stepHasExpect) {
       const expectRes = await evaluateExpect(expect, inspectState, {
         tabId: activeTab,
         signal,
@@ -825,17 +842,38 @@ export const runSpeculativeBatch = async ({
         if (stopOnError) break;
         continue;
       }
+      const checkedParts = [];
+      if (expect.text) checkedParts.push(`text=${JSON.stringify(expect.text)}`);
+      if (expect.text_gone) checkedParts.push(`text_gone=${JSON.stringify(expect.text_gone)}`);
+      if (expect.url_includes) checkedParts.push(`url_includes=${JSON.stringify(expect.url_includes)}`);
+      if (expect.present) checkedParts.push('present');
+      if (expect.absent) checkedParts.push('absent');
+      expectNote = checkedParts.length > 0 ? ` [expect ok: ${checkedParts.join(', ')}]` : ' [expect ok]';
+      if (wantsPostExpectSnapshot) {
+        if (typeof captureRecoverySnapshot === 'function') {
+          try {
+            postExpectSnapshot = await captureRecoverySnapshot(activeTab);
+          } catch {}
+        }
+        if (!postExpectSnapshot && expectRes.state?.outline) {
+          postExpectSnapshot = expectRes.state.outline;
+        }
+        if (postExpectSnapshot) lastStepIncludedSnapshot = true;
+      }
     }
 
     completed += 1;
+    const baseText = `${res?.text ?? 'ok'}${expectNote}`;
+    const finalStepText = postExpectSnapshot ? `${baseText}\n\n${postExpectSnapshot}` : baseText;
     stepResults.push({
       index: i,
       action: actionName,
       status: 'ok',
-      text: res?.text ?? 'ok',
+      text: finalStepText,
+      ...(stepHasExpect ? { expectPassed: true } : {}),
       ...(res?.data !== undefined ? { data: res.data } : {}),
     });
-    stepLines.push(`${i + 1}. ${actionName}: ${res?.text ?? 'ok'}`);
+    stepLines.push(`${i + 1}. ${actionName}: ${finalStepText}`);
   }
 
   // Recovery snapshot on failure or expect mismatch so caller / Motor Cortex can recover in 1 turn.

@@ -655,7 +655,7 @@ export const CURATED_ROUTE_MAPS = Object.freeze([
     hosts: ['github.com'],
     origin: 'https://github.com',
     routes: [
-      { id: 'github:repos', title: 'Repositories', url: 'https://github.com/?tab=repositories', tags: ['repos', 'repositories', 'code'] },
+      { id: 'github:repos', title: 'User Repositories', url: 'https://github.com/{{user}}?tab=repositories', tags: ['repos', 'repositories', 'code'] },
       { id: 'github:new-repo', title: 'New Repository', url: 'https://github.com/new', tags: ['new', 'create', 'repo', 'repository'] },
       { id: 'github:repo-settings', title: 'Repository Settings', url: 'https://github.com/{{owner}}/{{repo}}/settings', tags: ['settings', 'repo', 'configuration'] },
       { id: 'github:repo-secrets', title: 'Actions Secrets & Variables', url: 'https://github.com/{{owner}}/{{repo}}/settings/secrets/actions', tags: ['secrets', 'actions', 'env', 'variables', 'ci'] },
@@ -926,17 +926,18 @@ export const replayPlaybook = async ({
       return { outcome: 'ok', actionName, text: `waited ${ms}ms` };
     }
 
-    const toolName = `browser_${actionName}`;
-    if (actionName !== 'open' && !stepArgs.tab && activeTab) {
+    const effectiveAction = !activeTab && actionName === 'navigate' && stepArgs.url ? 'open' : actionName;
+    const toolName = `browser_${effectiveAction}`;
+    if (effectiveAction !== 'open' && !stepArgs.tab && activeTab) {
       stepArgs.tab = activeTab;
     }
-    if (!isLast && stepArgs.snapshot === undefined && actionName !== 'snapshot') {
+    if (!isLast && stepArgs.snapshot === undefined && effectiveAction !== 'snapshot') {
       stepArgs.snapshot = false;
     }
 
     let res;
     try {
-      res = await runStep(toolName, stepArgs, { stepIndex, actionName, activeTab, readOnly, signal });
+      res = await runStep(toolName, stepArgs, { stepIndex, actionName: effectiveAction, activeTab, readOnly, signal });
     } catch (error) {
       res = { ok: false, text: error?.message ?? String(error) };
     }
@@ -944,12 +945,12 @@ export const replayPlaybook = async ({
     if (res?.ok === false) {
       const reason = res.text ?? 'Unknown step failure';
       if (optional && !isHardAccessError(reason)) {
-        return { outcome: 'skipped', actionName, optional: true, reason };
+        return { outcome: 'skipped', actionName: effectiveAction, optional: true, reason };
       }
-      return { outcome: isHardAccessError(reason) ? 'blocked' : 'failed', actionName, reason };
+      return { outcome: isHardAccessError(reason) ? 'blocked' : 'failed', actionName: effectiveAction, reason };
     }
 
-    if (actionName === 'open' && res?.tabId) {
+    if (effectiveAction === 'open' && res?.tabId) {
       activeTab = res.tabId;
     } else if (typeof stepArgs.tab === 'string' && stepArgs.tab.trim()) {
       activeTab = stepArgs.tab.trim();

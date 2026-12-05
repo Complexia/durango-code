@@ -51,6 +51,7 @@ import {
 } from './browser/repl.js';
 import {
   SPECULATIVE_MAX_ACTIONS,
+  SPECULATIVE_READ_ONLY_ACTIONS,
   parseOutlineRefs,
   runSpeculativeBatch,
 } from './browser/speculative.js';
@@ -1604,6 +1605,10 @@ const runBrowserToolUnscrubbed = async (
                 annotate: args.annotate === true,
                 region: args.region ?? null,
               });
+              const regionScale =
+                shot.region && shot.width > 0 && shot.region.width > 0
+                  ? Math.round((shot.width / shot.region.width) * 10) / 10
+                  : 1;
               const flags = [
                 shot.region
                   ? `region ${shot.region.x},${shot.region.y} ${shot.region.width}×${shot.region.height}`
@@ -1611,6 +1616,7 @@ const runBrowserToolUnscrubbed = async (
                 shot.viewportWidth > 0 && shot.viewportHeight > 0
                   ? `viewport ${shot.viewportWidth}×${shot.viewportHeight} CSS px`
                   : null,
+                shot.region && regionScale > 1.05 ? `${regionScale}× zoom` : null,
                 args.annotate ? 'annotated' : null,
                 shot.maskedSecret ? 'secret masked' : null,
               ].filter(Boolean);
@@ -1684,12 +1690,12 @@ const runBrowserToolUnscrubbed = async (
                 newlyOpened = listActionableTabs(backend, caller).filter((t) => !beforeTabIds.has(t.id));
               }
               if (newlyOpened.length > 0) {
-                const settleDeadline = Date.now() + 150;
+                const settleDeadline = Date.now() + 500;
                 while (
                   Date.now() < settleDeadline &&
                   newlyOpened.some((t) => {
                     const u = getTabUrl(t);
-                    return (!u || u === 'about:blank') && isTabLoading(t);
+                    return !u || u === 'about:blank';
                   })
                 ) {
                   await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1800,7 +1806,7 @@ const runBrowserToolUnscrubbed = async (
           threadId,
           agentId,
           projectPath,
-          accessMode: effectiveReadOnly ? 'read-only' : accessMode,
+          accessMode,
           browserMode,
           allowChrome,
           signedInBrowser,
@@ -1808,6 +1814,10 @@ const runBrowserToolUnscrubbed = async (
         };
         const target = args.target === 'chrome' ? 'chrome' : 'builtin';
         const runStep = async (toolName, stepArgs) => {
+          const actionShort = String(toolName || '').replace(/^browser_/, '');
+          if (effectiveReadOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionShort)) {
+            return fail(`${toolName} is not allowed in read-only mode.`);
+          }
           const nextArgs =
             toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
               ? { ...stepArgs, target: 'chrome' }
@@ -1909,13 +1919,17 @@ const runBrowserToolUnscrubbed = async (
             threadId,
             agentId,
             projectPath,
-            accessMode: effectiveReadOnly ? 'read-only' : accessMode,
+            accessMode,
             browserMode,
             allowChrome,
             signedInBrowser,
             signal,
           };
           const runStep = async (toolName, stepArgs) => {
+            const actionShort = String(toolName || '').replace(/^browser_/, '');
+            if (effectiveReadOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionShort)) {
+              return fail(`${toolName} is not allowed in read-only mode.`);
+            }
             const nextArgs =
               toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
                 ? { ...stepArgs, target: 'chrome' }

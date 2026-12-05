@@ -2895,9 +2895,17 @@ const READ_CUSTOM_DROPDOWN_STATE = `function (controlIds) {
       if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return;
       if (node.id && excludedIdSet.has(node.id) && node !== el) return;
       const r = (node.getAttribute('role') || '').trim().toLowerCase();
-      if ((r === 'listbox' || r === 'menu' || r === 'option') && node !== el) return;
+      if ((r === 'listbox' || r === 'menu' || r === 'option' || r === 'status' || r === 'log' || r === 'alert') && node !== el) return;
+      const ariaLive = (node.getAttribute('aria-live') || '').trim().toLowerCase();
+      if (ariaLive && ariaLive !== 'off' && node !== el) return;
       const st = window.getComputedStyle ? window.getComputedStyle(node) : null;
       if (st && (st.display === 'none' || st.visibility === 'hidden')) return;
+      if (node !== el && st && node.getBoundingClientRect) {
+        const nr = node.getBoundingClientRect();
+        if (nr.width <= 1 && nr.height <= 1 && (st.overflow === 'hidden' || (st.clip && st.clip !== 'auto') || (st.clipPath && st.clipPath !== 'none'))) {
+          return;
+        }
+      }
       for (const child of node.childNodes || []) walk(child, depth + 1);
     };
     walk(root, 0);
@@ -3323,12 +3331,26 @@ const didCustomSelectionStick = (
   const targets = [...new Set([normSelText(matchedLabel), normSelText(wantedStr)].filter(Boolean))];
   if (targets.length === 0) return true;
 
+  const stillExpanded = Boolean(afterState.expanded) || (afterState.visibleOptionCount ?? 0) > 0;
+  const hasCompetingDisplay = customStateHasCompetingOption(afterState, available, targets, {
+    includeInputValue: false,
+  });
+
+  // For single-select editable comboboxes (e.g. react-select, MUI Autocomplete), an expanded
+  // menu with a competing displayed value means the option was only highlighted/focused, NOT committed.
+  if (!isMulti && isEditable && stillExpanded) {
+    return false;
+  }
+  if (!isMulti && hasCompetingDisplay) {
+    return false;
+  }
+
   const afterHasTarget = customStateContainsTarget(afterState, targets, { available });
   const beforeHasTarget = customStateContainsTarget(beforeState, targets, { available });
   if (afterHasTarget && (!beforeHasTarget || wasAlreadySelected)) {
     return true;
   }
-  if (afterHasTarget && beforeHasTarget && (!afterState.expanded || isMulti)) {
+  if (afterHasTarget && beforeHasTarget && (!stillExpanded || isMulti)) {
     return true;
   }
 
@@ -3345,7 +3367,7 @@ const didCustomSelectionStick = (
 
   // Non-editable trigger with a static prompt label (e.g. "Choose tier"): verify single-select closed.
   if (!isMulti && menuWasOpen) {
-    return !afterState.expanded && (afterState.visibleOptionCount ?? 0) === 0;
+    return !stillExpanded;
   }
 
   if (beforeState) {
