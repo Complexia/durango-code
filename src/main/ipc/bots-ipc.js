@@ -665,22 +665,43 @@ export function registerBotsIpc({
     return out;
   };
 
+  const botDraftAttachmentsRoot = () => path.join(app.getPath('userData'), 'bots', 'draft-attachments');
+  const safeBotDraftAttachmentName = (raw, fallback = 'pasted') => {
+    const cleaned = (typeof raw === 'string' && raw.trim() ? raw.trim() : fallback)
+      .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
+      .slice(0, 120);
+    return !cleaned || cleaned === '.' || cleaned === '..' ? fallback : cleaned;
+  };
+
   ipcMain.handle('bots:pickAttachments', async (event) => {
     const window = BrowserWindow.fromWebContents(event.sender) ?? undefined;
     const picked = await dialog.showOpenDialog(window, { title: 'Attach files', properties: ['openFile', 'multiSelections'] });
     if (picked.canceled) return { ok: true, files: [] };
     try {
       const files = await botAttachmentFiles(picked.filePaths.map((filePath) => ({ path: filePath })));
-      // Images come with a small data URL so the prompt box can show a thumbnail.
+      // Stage picked images into Durango Code's allowlisted draft-attachments dir
+      // so thumbnails stay readable across draft reloads under root containment,
+      // and return an inline data URL for immediate display in the prompt box.
       return {
         ok: true,
         files: await Promise.all(
           files.map(async ({ path: filePath, name, size, contentType }) => {
-            const preview =
-              /^image\/(png|jpeg|gif|webp)$/.test(contentType) && size <= BOT_ATTACHMENT_PREVIEW_MAX_BYTES
-                ? `data:${contentType};base64,${(await fs.readFile(filePath)).toString('base64')}`
-                : undefined;
-            return { path: filePath, name, size, ...(preview ? { preview } : {}) };
+            const isPreviewImage = /^image\/(png|jpeg|gif|webp)$/.test(contentType);
+            if (!isPreviewImage) {
+              return { path: filePath, name, size };
+            }
+            const dir = path.join(botDraftAttachmentsRoot(), crypto.randomUUID());
+            await fs.mkdir(dir, { recursive: true });
+            const stagedPath = path.join(dir, safeBotDraftAttachmentName(name, 'image'));
+            let preview;
+            if (size <= BOT_ATTACHMENT_PREVIEW_MAX_BYTES) {
+              const bytes = await fs.readFile(filePath);
+              await fs.writeFile(stagedPath, bytes);
+              preview = `data:${contentType};base64,${bytes.toString('base64')}`;
+            } else {
+              await fs.copyFile(filePath, stagedPath);
+            }
+            return { path: stagedPath, name, size, ...(preview ? { preview } : {}) };
           })
         ),
       };
@@ -689,12 +710,12 @@ export function registerBotsIpc({
     }
   });
 
-  // A pasted image (or file) → a temp file to attach like a picked one.
+  // A pasted or dropped image (or file) → stored under userData/bots/draft-attachments.
   ipcMain.handle('bots:saveAttachment', async (_event, input) => {
     const data = typeof input?.data === 'string' ? input.data : '';
     const bytes = Buffer.from(data, 'base64');
     if (!bytes.length || bytes.length > BOT_ATTACHMENT_MAX_BYTES) return { ok: false, error: 'That file is empty or over 25 MB.' };
-    const name = (typeof input?.name === 'string' && input.name.trim() ? input.name.trim() : 'pasted').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').slice(0, 120);
+    const name = safeBotDraftAttachmentName(input?.name, 'pasted');
     const detectedContentType = resolveAttachmentMimeType({ name, mimeType: input?.mimeType }, name);
     if (SUPPORTED_IMAGE_MIME_TYPES.has(detectedContentType)) {
       const validation = await validateImageBuffer(bytes, {
@@ -704,7 +725,7 @@ export function registerBotsIpc({
       });
       if (!validation.ok) return { ok: false, error: validation.message };
     }
-    const dir = path.join(app.getPath('temp'), 'durango-bot-attachments', crypto.randomUUID());
+    const dir = path.join(botDraftAttachmentsRoot(), crypto.randomUUID());
     await fs.mkdir(dir, { recursive: true });
     const filePath = path.join(dir, name);
     await fs.writeFile(filePath, bytes);

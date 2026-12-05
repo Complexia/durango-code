@@ -37,7 +37,12 @@ import { formatShortTime } from '../time';
 import { MarkdownContent, StreamingMarkdownContent } from '../markdown';
 import { CopyMessageButton } from '../chat';
 import { handleLightboxImageClick } from '../imageLightbox';
-import { localMediaSrc } from '../attachments';
+import {
+  getDefaultAllowedAttachmentRoots,
+  isEphemeralDropPath,
+  isPathInsideAnyRoot,
+  localMediaSrc,
+} from '../attachments';
 import { useBotsShellSlot } from '../botsShellSlot';
 import {
   appendBotDraftFiles,
@@ -1419,15 +1424,24 @@ const personFiles = (
 /** Always open: messages queue while the bot works, like texting a person. */
 const BOT_ATTACHMENTS_MAX = 10;
 
-/** A file from the clipboard or a drop with no path on disk: saved to a temp file first (bots:saveAttachment). */
+/** A file from the clipboard, an ephemeral drop, or an image outside allowed roots: saved into bots/draft-attachments (bots:saveAttachment). */
 const PREVIEW_TYPES = /^image\/(png|jpeg|gif|webp)$/;
+const PREVIEW_IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
+const BOT_ATTACHMENT_COPY_MAX_BYTES = 25 * 1024 * 1024;
 
 const fileToAttachment = async (file: File): Promise<BotAttachmentFile | null> => {
   const filePath = window.orion?.getPathForFile?.(file) ?? '';
+  const isPreviewImage = PREVIEW_TYPES.test(file.type) || PREVIEW_IMAGE_NAME.test(file.name);
   // A blob: URL thumbnail, released when the file is removed (or its sent message is forgotten).
   const withPreview = (attachment: BotAttachmentFile): BotAttachmentFile =>
-    PREVIEW_TYPES.test(file.type) ? { ...attachment, preview: URL.createObjectURL(file) } : attachment;
-  if (filePath) return withPreview({ path: filePath, name: file.name || 'file', size: file.size });
+    isPreviewImage ? { ...attachment, preview: URL.createObjectURL(file) } : attachment;
+  const needsCopy =
+    !filePath ||
+    isEphemeralDropPath(filePath) ||
+    (isPreviewImage &&
+      file.size <= BOT_ATTACHMENT_COPY_MAX_BYTES &&
+      !isPathInsideAnyRoot(filePath, getDefaultAllowedAttachmentRoots()));
+  if (!needsCopy) return withPreview({ path: filePath, name: file.name || 'file', size: file.size });
   const buffer = new Uint8Array(await file.arrayBuffer());
   let binary = '';
   for (let index = 0; index < buffer.length; index += 0x8000) binary += String.fromCharCode(...buffer.subarray(index, index + 0x8000));

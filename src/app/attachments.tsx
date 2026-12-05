@@ -1,7 +1,7 @@
 import React from 'react';
 import { FileText } from 'lucide-react';
 import { toast } from 'sonner';
-import { type FileAttachment } from '../store';
+import { useOrionStore, type FileAttachment } from '../store';
 import { handleLightboxImageClick } from './imageLightbox';
 
 export const imageFileNamePattern = /\.(apng|avif|gif|jpe?g|png|svg|webp)$/i;
@@ -207,6 +207,60 @@ const ephemeralDropPathPatterns = [
 export const isEphemeralDropPath = (path: string) =>
   ephemeralDropPathPatterns.some((pattern) => pattern.test(path));
 
+// Copy dropped/picked images and reasonably sized videos into Durango Code's
+// attachment dir when they live outside registered project/workspace roots:
+// `orion-attachment://` only serves files under allowed roots, and copying
+// from the browser `File` bytes preserves that containment while keeping
+// thumbnails durable even if the user later deletes a Desktop screenshot.
+export const MAX_COPIED_DROP_MEDIA_BYTES = 100 * 1024 * 1024;
+
+const normalizeRootComparisonPath = (value: string) => {
+  const normalized = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:/.test(normalized) ? normalized.toLowerCase() : normalized;
+};
+
+export const isPathInsideAnyRoot = (filePath: string, roots: readonly string[]) => {
+  if (!filePath || !roots.length) return false;
+  const candidate = normalizeRootComparisonPath(filePath);
+  if (!candidate || /(?:^|\/)\.\.(?:\/|$)/.test(candidate)) return false;
+  return roots.some((root) => {
+    const normalizedRoot = normalizeRootComparisonPath(root);
+    if (!normalizedRoot) return false;
+    return candidate.startsWith(`${normalizedRoot}/`);
+  });
+};
+
+export const getDefaultAllowedAttachmentRoots = (): string[] => {
+  try {
+    const state = useOrionStore.getState();
+    const roots = new Set<string>();
+    if (state.noProject?.path) roots.add(state.noProject.path);
+    for (const project of state.projects ?? []) {
+      if (project?.path) roots.add(project.path);
+    }
+    for (const thread of state.threads ?? []) {
+      if (thread?.durangoWorkspace?.workingDir) roots.add(thread.durangoWorkspace.workingDir);
+      if (thread?.durangoWorkspace?.path) roots.add(thread.durangoWorkspace.path);
+    }
+    return [...roots];
+  } catch {
+    return [];
+  }
+};
+
+export const shouldCopyDroppedAttachment = (
+  file: Pick<File, 'name' | 'type' | 'size'>,
+  droppedPath: string,
+  allowedRoots: readonly string[] = []
+) => {
+  if (!droppedPath) return true;
+  if (isEphemeralDropPath(droppedPath) || isHeicFile(file as File)) return true;
+  const isPreviewableMedia = isImageFile(file as File) || isVideoFile(file as File);
+  if (!isPreviewableMedia) return false;
+  if (file.size > MAX_COPIED_DROP_MEDIA_BYTES) return false;
+  return !isPathInsideAnyRoot(droppedPath, allowedRoots);
+};
+
 export const getDroppedFilePath = (file: File) => {
   const bridgePath = window.orion?.getPathForFile?.(file);
   if (bridgePath) return bridgePath;
@@ -216,16 +270,22 @@ export const getDroppedFilePath = (file: File) => {
 };
 
 // Turns picked, dropped or pasted files into attachments the agent can read:
-// a dropped file with a lasting path is referenced in place, anything else
-// (pasted images, transient drops) is copied into Durango Code's attachment
-// dir. Failures are toasted per file; null when attachments are unavailable.
-export const saveFilesAsAttachments = async (files: File[]): Promise<FileAttachment[] | null> => {
+// non-media files and project-local media with lasting paths are referenced in
+// place, while pasted files, transient drops, HEIC photos, and media dropped
+// from outside project roots (e.g. Desktop/Downloads) are copied into Durango
+// Code's attachment dir so thumbnails/lightboxes stay readable under root
+// containment. Failures are toasted per file; null when attachments are unavailable.
+export const saveFilesAsAttachments = async (
+  files: File[],
+  options?: { allowedRoots?: readonly string[] }
+): Promise<FileAttachment[] | null> => {
   const saveAttachment = window.orion?.saveAttachment ?? window.orion?.saveImageAttachment;
   if (!saveAttachment) {
     toast.error('Attachments are unavailable');
     return null;
   }
 
+  const allowedRoots = options?.allowedRoots ?? getDefaultAllowedAttachmentRoots();
   const savedAttachments: FileAttachment[] = [];
   for (const file of files) {
     const fallbackMimeType = isVideoFile(file)
@@ -234,7 +294,7 @@ export const saveFilesAsAttachments = async (files: File[]): Promise<FileAttachm
         ? 'image/*'
         : 'application/octet-stream';
     const droppedPath = getDroppedFilePath(file);
-    if (droppedPath && !isEphemeralDropPath(droppedPath) && !isHeicFile(file)) {
+    if (droppedPath && !shouldCopyDroppedAttachment(file, droppedPath, allowedRoots)) {
       savedAttachments.push({
         id: crypto.randomUUID(),
         name: file.name || droppedPath.split(/[\\/]/).pop() || 'file',

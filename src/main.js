@@ -1526,6 +1526,7 @@ app.whenReady().then(async () => {
     addRoot(browserScreenshotsDirectory());
     addRoot(path.join(userDataDir, 'devices', 'screenshots'));
     addRoot(path.join(userDataDir, 'bots', 'staged-attachments'));
+    addRoot(path.join(userDataDir, 'bots', 'draft-attachments'));
     const homeDir = os.homedir();
     const agyCliHome =
       typeof process.env.ANTIGRAVITY_CLI_HOME === 'string' && process.env.ANTIGRAVITY_CLI_HOME.trim()

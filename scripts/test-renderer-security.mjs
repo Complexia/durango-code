@@ -637,6 +637,7 @@ clearMcpAppResourceHandles();
   assert.match(mainSource, /addRoot\(browserScreenshotsDirectory\(\)\)/);
   assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'devices',\s*'screenshots'\)\)/);
   assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'bots',\s*'staged-attachments'\)\)/);
+  assert.match(mainSource, /addRoot\(path\.join\(userDataDir,\s*'bots',\s*'draft-attachments'\)\)/);
   assert.match(mainSource, /getRemoteAttachmentCacheDir:\s*\(\)\s*=>\s*path\.join\(getAttachmentDirectoryPath\(\),\s*'remote'\)/);
   assert.match(mainSource, /stopTurn:\s*\(input\)\s*=>\s*stopRemoteOwnedThreadTurn\(input\)/);
   assert.match(mainSource, /error\.status\s*=\s*response\.status/);

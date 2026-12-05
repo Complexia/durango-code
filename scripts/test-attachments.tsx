@@ -3,12 +3,16 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import {
+  MAX_COPIED_DROP_MEDIA_BYTES,
   attachmentKindLabel,
   buildPromptWithAttachments,
   isHeicFile,
   isImageFile,
+  isPathInsideAnyRoot,
   isVideoFile,
   remoteMediaSrc,
+  saveFilesAsAttachments,
+  shouldCopyDroppedAttachment,
 } from '../src/app/attachments';
 import {
   MarkdownBaseDirContext,
@@ -167,5 +171,153 @@ const webImageInRemoteHtml = renderToStaticMarkup(
   </MarkdownRemoteContext.Provider>
 );
 assert.match(webImageInRemoteHtml, /src="https:\/\/example\.com\/pic\.png"/);
+
+// Dropped/picked attachment copying policy for root containment.
+assert.equal(
+  isPathInsideAnyRoot('/Users/me/Desktop/projects/durango/code/icon.png', ['/Users/me/Desktop/projects/durango']),
+  true
+);
+assert.equal(
+  isPathInsideAnyRoot('/Users/me/Desktop/Screenshot 2026-12-05.png', ['/Users/me/Desktop/projects/durango']),
+  false
+);
+assert.equal(
+  isPathInsideAnyRoot('/Users/me/Desktop/projects/durango2/icon.png', ['/Users/me/Desktop/projects/durango']),
+  false,
+  'prefix-similar sibling folders must not match'
+);
+assert.equal(
+  isPathInsideAnyRoot('/Users/me/Desktop/projects/durango/../Screenshot.png', ['/Users/me/Desktop/projects/durango']),
+  false,
+  'parent-directory traversal segments must not match'
+);
+assert.equal(
+  isPathInsideAnyRoot('c:\\Users\\me\\repo\\assets\\shot.png', ['C:\\Users\\me\\repo']),
+  true,
+  'Windows drive-letter case and backslashes normalize cleanly'
+);
+
+const projectRoots = ['/Users/me/Desktop/projects/durango'];
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'Screenshot 2026-12-05 at 12.44.49\u202fPM.png', type: 'image/png', size: 4_500_000 },
+    '/Users/me/Desktop/Screenshot 2026-12-05 at 12.44.49\u202fPM.png',
+    projectRoots
+  ),
+  true,
+  'Desktop screenshots outside project roots must be copied into attachment storage'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'clip.mov', type: 'video/quicktime', size: 12_000_000 },
+    '/Users/me/Downloads/clip.mov',
+    projectRoots
+  ),
+  true,
+  'Dropped videos within size cap outside project roots must be copied'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'huge.mov', type: 'video/quicktime', size: MAX_COPIED_DROP_MEDIA_BYTES + 1 },
+    '/Users/me/Downloads/huge.mov',
+    projectRoots
+  ),
+  false,
+  'Oversize videos must not be buffered into renderer memory'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'logo.png', type: 'image/png', size: 20_000 },
+    '/Users/me/Desktop/projects/durango/assets/logo.png',
+    projectRoots
+  ),
+  false,
+  'Project-local images stay referenced at their real repo path'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'photo.heic', type: 'image/heic', size: 500_000 },
+    '/Users/me/Desktop/projects/durango/assets/photo.heic',
+    projectRoots
+  ),
+  true,
+  'HEIC photos always route through saveAttachment for JPEG conversion'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'notes.txt', type: 'text/plain', size: 128 },
+    '/Users/me/Desktop/notes.txt',
+    projectRoots
+  ),
+  false,
+  'Non-media files outside project roots stay referenced in place'
+);
+assert.equal(
+  shouldCopyDroppedAttachment(
+    { name: 'report.pdf', type: 'application/pdf', size: 4096 },
+    '/Users/me/Desktop/report.pdf',
+    projectRoots
+  ),
+  false,
+  'PDF files render as file tiles and stay referenced in place'
+);
+
+// End-to-end saveFilesAsAttachments: Desktop screenshot copies via IPC, project image and Desktop txt keep paths.
+{
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const savedCalls: Array<{ name: string; mimeType: string; byteLength: number }> = [];
+  const desktopShot = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'Screenshot 1.png', {
+    type: 'image/png',
+  });
+  const projectIcon = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'icon.png', {
+    type: 'image/png',
+  });
+  const desktopNotes = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+  const filePaths = new Map<File, string>([
+    [desktopShot, '/Users/me/Desktop/Screenshot 1.png'],
+    [projectIcon, '/Users/me/Desktop/projects/durango/assets/icon.png'],
+    [desktopNotes, '/Users/me/Desktop/notes.txt'],
+  ]);
+  (globalThis as { window?: unknown }).window = {
+    orion: {
+      getPathForFile: (file: File) => filePaths.get(file) ?? '',
+      saveAttachment: async (input: { name: string; mimeType: string; data: ArrayBuffer }) => {
+        savedCalls.push({
+          name: input.name,
+          mimeType: input.mimeType,
+          byteLength: input.data.byteLength,
+        });
+        return {
+          ok: true,
+          attachment: {
+            id: 'copied-1',
+            name: 'Screenshot-1.png',
+            path: '/Users/me/Library/Application Support/Orion/attachments/copied-1-Screenshot-1.png',
+            mimeType: 'image/png',
+            size: input.data.byteLength,
+          },
+        };
+      },
+    },
+  };
+  try {
+    const attached = await saveFilesAsAttachments([desktopShot, projectIcon, desktopNotes], {
+      allowedRoots: projectRoots,
+    });
+    assert.ok(attached);
+    assert.equal(attached.length, 3);
+    assert.equal(savedCalls.length, 1, 'only the Desktop screenshot should be copied via saveAttachment');
+    assert.equal(savedCalls[0].name, 'Screenshot 1.png');
+    assert.equal(
+      attached[0].path,
+      '/Users/me/Library/Application Support/Orion/attachments/copied-1-Screenshot-1.png'
+    );
+    assert.equal(attached[1].path, '/Users/me/Desktop/projects/durango/assets/icon.png');
+    assert.equal(attached[2].path, '/Users/me/Desktop/notes.txt');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+}
 
 console.log('Attachment tests passed.');
