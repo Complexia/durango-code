@@ -51,4 +51,4 @@ Complex third-party SPAs (admin tables, virtualized grids, multi-state sort head
 ## 4. Delegate heavy flows and clean up
 
 - **Delegate long UI flows:** When running on a high-effort reasoning model or inside a long coding thread, delegate multi-step browser navigation or dashboard exploration to a fast subagent (`spawn_subagent` with low/fast effort) so reasoning latency does not compound across dozens of clicks.
-- **Close tabs when done:** Call `browser_close` on tabs you opened and share the relevant URL in your reply.
+- **Close tabs when done:** Call `browser_close` on tabs you opened once the task is complete and share the relevant URL in your reply; leave Chrome tabs open when waiting for the user to finish a CAPTCHA, login, form, or confirmation.

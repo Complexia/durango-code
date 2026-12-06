@@ -910,7 +910,7 @@ try {
     const bridge = createChromeBridge({
       socketPath: sockPath,
       emit: (channel, payload) => events.push({ channel, payload }),
-      idleCloseMs: 600,
+      idleDetachMs: 600,
     });
     await bridge.start();
 
@@ -1474,7 +1474,7 @@ try {
     assert.equal(c2Tab.ownerKey, 'thread-a', 'early onCreated race resolved to ownerKey=thread-a');
     assert.equal(c2Tab.threadId, 'thread-a');
     assert.equal(c2Tab.controller, 'agent');
-    assert.ok(c2Tab.idleCloseTimer, 'idle close timer armed on raced tab');
+    assert.ok(c2Tab.idleDetachTimer, 'idle detach timer armed on raced tab');
 
     // Tab activation tracking + ensureAwake activates inactive tab ONLY inside agent window (skips user window!)
     {
@@ -2618,6 +2618,47 @@ try {
       assert.equal((await runBrowserTool('browser_close', { tab: batchPopupId }, CHROME_CTX)).ok, true);
     }
 
+    // Finished-turn cleanup and idle timeout MUST keep Chrome tabs open:
+    // - finished: true leaves agent Chrome tabs intact across turns
+    // - idle timeout detaches chrome.debugger without closing the tab, and next action re-attaches cleanly
+    {
+      const c2 = bridge.findTab('c2');
+      assert.ok(c2);
+      const snapBeforeIdle = await runBrowserTool('browser_snapshot', { tab: 'c2' }, CHROME_CTX);
+      assert.equal(snapBeforeIdle.ok, true);
+      assert.equal(c2.cdp.isAttached(), true, 'c2 debugger attached after snapshot');
+
+      const closeCountBefore = rpcLog.filter((r) => r.method === 'close_tab' && r.params?.tabId === 200).length;
+      bridge.closeThreadTabs({ threadId: 'thread-a', finished: true });
+      await sleep(40);
+      assert.ok(bridge.findTab('c2'), 'finished thread keeps Chrome tab c2 open across turns');
+      assert.equal(
+        rpcLog.filter((r) => r.method === 'close_tab' && r.params?.tabId === 200).length,
+        closeCountBefore,
+        'finished thread does not send close_tab for Chrome tabs'
+      );
+
+      const detachCountBefore = rpcLog.filter((r) => r.method === 'cdp_detach' && r.params?.tabId === 200).length;
+      await sleep(700);
+      assert.ok(bridge.findTab('c2'), 'idle timeout keeps Chrome tab c2 open instead of closing it');
+      assert.equal(
+        rpcLog.filter((r) => r.method === 'close_tab' && r.params?.tabId === 200).length,
+        closeCountBefore,
+        'idle timeout never closes Chrome tab c2'
+      );
+      assert.equal(
+        rpcLog.filter((r) => r.method === 'cdp_detach' && r.params?.tabId === 200).length,
+        detachCountBefore + 1,
+        'idle timeout detaches debugger on Chrome tab c2'
+      );
+      assert.equal(c2.cdp.isAttached(), false, 'c2 marked detached after idle timeout');
+      assert.equal(c2.refs.invalidated, 'detached', 'c2 refs invalidated on idle detach');
+
+      const snapAfterIdle = await runBrowserTool('browser_snapshot', { tab: 'c2' }, CHROME_CTX);
+      assert.equal(snapAfterIdle.ok, true, 'subsequent action cleanly re-attaches after idle detach');
+      assert.equal(c2.cdp.isAttached(), true, 'c2 re-attached on next action');
+    }
+
     // Finding 16: closeTab awaits confirmation and propagates chrome.tabs.remove error without deleting wrapper!
     closeShouldError = true;
     const failedClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
@@ -2629,6 +2670,23 @@ try {
     const okClose = await runBrowserTool('browser_close', { tab: 'c2' }, CHROME_CTX);
     assert.equal(okClose.ok, true);
     assert.equal(bridge.findTab('c2'), null, 'tab wrapper removed after close_tab succeeds');
+
+    // Deleting a thread (`finished: false`) still closes its agent-opened Chrome tabs (never user tabs).
+    {
+      const reopen = await runBrowserTool(
+        'browser_open',
+        { url: 'https://dash.example.com', target: 'chrome', snapshot: false },
+        { ...CHROME_CTX, projectPath: projectDir }
+      );
+      assert.equal(reopen.ok, true);
+      const reopenedId = /Opened Chrome tab (c\d+)/.exec(reopen.text)?.[1];
+      assert.ok(reopenedId);
+      assert.ok(bridge.findTab(reopenedId));
+      bridge.closeThreadTabs({ threadId: 'thread-a', finished: false });
+      await sleep(50);
+      assert.equal(bridge.findTab(reopenedId), null, 'thread deletion closes agent-opened Chrome tab');
+      assert.ok(bridge.findTab('c1'), 'thread deletion never closes user-opened Chrome tab');
+    }
 
     connA.client.destroy();
     await bridge.close();

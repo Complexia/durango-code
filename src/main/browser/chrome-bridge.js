@@ -50,7 +50,6 @@ const RECONNECT_GRACE_MS = 10 * 60_000;
 const MAX_INCOMING_LINE_CHARS = 32 * 1024 * 1024;
 const CDP_DOMAINS = ['Page.enable', 'DOM.enable', 'Accessibility.enable', 'Runtime.enable', 'Network.enable'];
 const CDP_ENABLE_TIMEOUT_MS = 3_000;
-const MAX_IDLE_CLOSED_TAB_IDS = 500;
 
 const WINDOWS_REG_KEYS = [
   `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
@@ -592,10 +591,12 @@ export const createChromeBridge = ({
   socketPath,
   authToken = crypto.randomBytes(32).toString('hex'),
   emit = () => {},
+  idleDetachMs,
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
   rpcTimeoutMs = RPC_DEFAULT_TIMEOUT_MS,
   reconnectGraceMs = RECONNECT_GRACE_MS,
 } = {}) => {
+  const effectiveIdleDetachMs = idleDetachMs ?? idleCloseMs;
   const expectedAuthToken = String(authToken || '').trim() || crypto.randomBytes(32).toString('hex');
   let wsToken = crypto.randomBytes(32).toString('hex');
 
@@ -612,20 +613,11 @@ export const createChromeBridge = ({
   const tabs = new Map(); // durangoTabId ("c1") -> tab wrapper
   const chromeToDurangoId = new Map(); // numeric chromeTabId -> "c1"
   const lastTabByOwner = new Map(); // ownerKey -> "c1"
-  const idleClosedTabIds = new Set();
   // Preserves agent tab ownership and IDs across brief extension disconnects,
   // keyed by `${profileId}:${chromeTabId}` so profiles can never collide.
   const disconnectedTabRegistry = new Map();
 
   let wsServer = null;
-
-  const rememberIdleClosedTab = (id) => {
-    idleClosedTabIds.delete(id);
-    idleClosedTabIds.add(id);
-    while (idleClosedTabIds.size > MAX_IDLE_CLOSED_TAB_IDS) {
-      idleClosedTabIds.delete(idleClosedTabIds.values().next().value);
-    }
-  };
 
   const registryKey = (profileId, chromeTabId) => `${profileId || 'default'}:${chromeTabId}`;
 
@@ -834,14 +826,23 @@ export const createChromeBridge = ({
     };
 
     const detach = () => {
+      const wasAttached = attached || attachPromise !== null;
       attachPromise = null;
       attached = false;
       tab.autoAttachEnabled = false;
       tab.focusEmulated = false;
       tab.mainFrameId = null;
       tab.enabledOopifSessions?.clear();
-      if (isConnected()) {
-        void rpc('cdp_detach', { tabId: tab.chromeTabId }, 3_000).catch(() => {});
+      tab.oopifSessions?.clear();
+      tab.oopifOwnerNodes?.clear();
+      invalidateShadowEngine(tab);
+      tab.inFlightNetwork?.clear();
+      if (wasAttached) {
+        invalidateRefs(tab.refs, 'detached');
+        if (isConnected()) {
+          void rpc('cdp_detach', { tabId: tab.chromeTabId }, 3_000).catch(() => {});
+        }
+        scheduleState();
       }
     };
 
@@ -858,25 +859,29 @@ export const createChromeBridge = ({
     return { attach, send, sendToSession, detach, markDetached, isAttached };
   };
 
-  const idleCloseExempt = (tab) =>
-    tab.openedBy === 'user' ||
-    tab.ownerKey === USER_OWNER ||
-    tab.controller === 'user' ||
-    tab.agentBusy > 0;
+  const idleDetachBusy = (tab) =>
+    tab.agentBusy > 0 || (tab.queuedMutatingCount || 0) > 0 || Boolean(tab.dialog);
 
-  const scheduleIdleClose = (tab) => {
-    if (tab.idleCloseTimer) clearTimeout(tab.idleCloseTimer);
-    if (tab.openedBy === 'user') return;
-    tab.idleCloseTimer = setTimeout(() => {
-      tab.idleCloseTimer = null;
+  // Detach chrome.debugger when a Chrome tab sits unused so Chrome drops the
+  // debugging banner/overhead without closing the tab or wiping page state.
+  const scheduleIdleDetach = (tab) => {
+    if (tab.idleDetachTimer) {
+      clearTimeout(tab.idleDetachTimer);
+      tab.idleDetachTimer = null;
+    }
+    if (!Number.isFinite(effectiveIdleDetachMs) || effectiveIdleDetachMs <= 0) return;
+    tab.idleDetachTimer = setTimeout(() => {
+      tab.idleDetachTimer = null;
       if (!tabs.has(tab.id)) return;
-      if (idleCloseExempt(tab)) {
-        scheduleIdleClose(tab);
+      if (idleDetachBusy(tab)) {
+        scheduleIdleDetach(tab);
         return;
       }
-      rememberIdleClosedTab(tab.id);
-      void closeTab(tab).catch(() => {});
-    }, idleCloseMs);
+      if (tab.cdp?.isAttached?.()) {
+        tab.cdp.detach();
+      }
+    }, effectiveIdleDetachMs);
+    tab.idleDetachTimer.unref?.();
   };
 
   const markTabActive = (tab) => {
@@ -893,9 +898,9 @@ export const createChromeBridge = ({
   const removeTabRecord = (tab) => {
     tabs.delete(tab.id);
     chromeToDurangoId.delete(tab.chromeTabId);
-    if (tab.idleCloseTimer) {
-      clearTimeout(tab.idleCloseTimer);
-      tab.idleCloseTimer = null;
+    if (tab.idleDetachTimer) {
+      clearTimeout(tab.idleDetachTimer);
+      tab.idleDetachTimer = null;
     }
     tab.pendingPress = null;
     tab.dialog = null;
@@ -987,7 +992,7 @@ export const createChromeBridge = ({
         } else if (raw.controller === 'agent') {
           tab.controller = 'agent';
         }
-        scheduleIdleClose(tab);
+        scheduleIdleDetach(tab);
       } else if (typeof raw.sharedByUser === 'boolean') {
         tab.sharedByUser = raw.sharedByUser;
         if (!raw.sharedByUser) tab.controller = 'user';
@@ -1082,7 +1087,7 @@ export const createChromeBridge = ({
       lastAgentActionAt: 0,
       lastUsedAt: merged.lastUsedAt ?? Date.now(),
       createdAt: Date.now(),
-      idleCloseTimer: null,
+      idleDetachTimer: null,
       navWaiters: new Set(),
       queue: Promise.resolve(),
     };
@@ -1213,7 +1218,7 @@ export const createChromeBridge = ({
     tab.cdp = createChromeTabCdp(tab);
     tabs.set(id, tab);
     chromeToDurangoId.set(raw.tabId, id);
-    if (openedBy === 'agent') scheduleIdleClose(tab);
+    if (openedBy === 'agent') scheduleIdleDetach(tab);
     scheduleState();
     return tab;
   };
@@ -1543,6 +1548,10 @@ export const createChromeBridge = ({
       const id = chromeToDurangoId.get(message.tabId);
       const tab = id ? tabs.get(id) : null;
       if (tab) {
+        if (tab.idleDetachTimer) {
+          clearTimeout(tab.idleDetachTimer);
+          tab.idleDetachTimer = null;
+        }
         tab.cdp.markDetached();
         tab.autoAttachEnabled = false;
         tab.focusEmulated = false;
@@ -1911,7 +1920,7 @@ export const createChromeBridge = ({
     }
     rejectAllPending('Durango Code is shutting down.');
     for (const tab of [...tabs.values()]) {
-      if (tab.idleCloseTimer) clearTimeout(tab.idleCloseTimer);
+      if (tab.idleDetachTimer) clearTimeout(tab.idleDetachTimer);
       tab.inFlightNetwork?.clear();
     }
     tabs.clear();
@@ -1972,11 +1981,6 @@ export const createChromeBridge = ({
       const id = String(tabArg).trim();
       const tab = findTab(id);
       if (!tab) {
-        if (idleClosedTabIds.has(id)) {
-          throw new Error(
-            `Tab ${tabArg} was closed after ${Math.round(idleCloseMs / 60_000)} minutes without use. Open the page again with browser_open({ target: "chrome" }).`
-          );
-        }
         throw new Error(`There is no Chrome tab ${tabArg}. browser_status lists the tabs you can use.`);
       }
       const access = checkTabAccess(tab, caller, { mutating, parents });
@@ -2040,7 +2044,9 @@ export const createChromeBridge = ({
           }
           return await fn(tab);
         } finally {
-          if (tabs.has(tab.id) && tab.openedBy === 'agent') scheduleIdleClose(tab);
+          if (tabs.has(tab.id) && (tab.openedBy === 'agent' || tab.sharedByUser)) {
+            scheduleIdleDetach(tab);
+          }
         }
       } finally {
         if (mutating) {
@@ -2129,11 +2135,16 @@ export const createChromeBridge = ({
   };
 
   const closeThreadTabs = ({ threadId, finished = false } = {}) => {
+    // Keep Chrome tabs open when a thread merely finishes a turn (`finished: true`):
+    // signed-in Chrome flows routinely pause for CAPTCHAs, logins, confirmations,
+    // or payments, and closing the last agent tab would close the Chrome window
+    // and lose unsaved progress. Only close agent-opened Chrome tabs when the
+    // thread itself is deleted (`finished: false`).
+    if (finished) return { ok: true };
     for (const tab of [...tabs.values()]) {
       // Never auto-close user Chrome tabs.
       if (tab.openedBy === 'user') continue;
       if (tab.threadId !== threadId) continue;
-      if (finished && tab.controller === 'user') continue;
       void closeTab(tab).catch(() => {});
     }
     return { ok: true };
