@@ -78,7 +78,7 @@ export const UPLOAD_RESUME_ATTEMPTS = 6;
 export const UNFINISHED_UPLOAD_TTL_MS = 30 * 60 * 1000;
 export const UNCLAIMED_UPLOAD_TTL_MS = 60 * 60 * 1000;
 // What this host supports beyond the base protocol, announced in `welcome`.
-export const HOST_FEATURES = ['uploads2', 'lan', 'health'];
+export const HOST_FEATURES = ['uploads2', 'lan', 'health', 'handover'];
 // The controller's connection that carries uploads, separate from the one
 // that carries the thread, closes after this long unused.
 export const TRANSFER_SESSION_IDLE_MS = 60_000;
@@ -730,6 +730,7 @@ const clientStatus = (machineId) => {
       error: null,
       protocolVersion: session.protocolVersion ?? null,
       pqSuite: session.pqSuite ?? null,
+      features: session.hostFeatures ? [...session.hostFeatures] : [],
       ...(session.antigravityHealth ? { antigravity: session.antigravityHealth } : {}),
     };
   }

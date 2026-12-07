@@ -1069,6 +1069,8 @@ export type RemoteMachineEntry = {
   protocolVersion?: number | null;
   /** Active post-quantum key-exchange suite (e.g. 'X25519+ML-KEM-1024'). */
   pqSuite?: string | null;
+  /** Optional feature flags advertised by the connected host (e.g. 'handover'). */
+  features?: string[];
   /** Cached Antigravity CLI health/storage reported by newer connected hosts. */
   antigravity?: RemoteAntigravityHealth | null;
 };
@@ -1165,8 +1167,8 @@ export type RemoteSnapshot = {
 /** Push from a controlled host, forwarded to the controller's renderer. */
 export type RemoteEvent = {
   machineId: string;
-  kind: 'turnEvent' | 'workspaceChanged' | 'turnClaimed';
-  payload: {
+  kind: 'turnEvent' | 'workspaceChanged' | 'turnClaimed' | 'systemResume';
+  payload?: {
     threadId?: string;
     runId?: string;
     type?: string;
@@ -1182,6 +1184,26 @@ export type RemoteEvent = {
     /** turnClaimed: the key the renderer passed to remoteRunTurn. */
     turnKey?: string;
   } | null;
+};
+
+export type HandoverThreadPayload = {
+  title: string;
+  modelId: string;
+  accessMode?: import('./store').AccessMode;
+  mcpServerIds?: string[];
+  codexReasoningEffort?: import('./store').CodexReasoningEffort;
+  codexServiceTier?: import('./store').CodexServiceTier;
+  claudeReasoningEffort?: import('./store').ClaudeReasoningEffort;
+  claudeContextWindow?: import('./store').ClaudeContextWindow;
+  grokReasoningEffort?: import('./store').GrokReasoningEffort;
+  museReasoningEffort?: import('./store').MuseReasoningEffort;
+  antigravityReasoningEffort?: import('./store').AntigravityReasoningEffort;
+  openCodeReasoningEffort?: string;
+  createdAt: string;
+  messages: import('./store').Message[];
+  btwExchanges?: import('./store').BtwExchange[];
+  wasRunning?: boolean;
+  durangoWorkspaceName?: string | null;
 };
 
 // A paired controller asked this (host) machine to run or stop a turn; the
@@ -1210,7 +1232,19 @@ export type RemoteCommandRequest = {
       | 'renameThread'
       | 'configureThread'
       | 'branchThread'
-      | 'deleteThread';
+      | 'deleteThread'
+      | 'importHandoverThread'
+      | 'finalizeHandoverThread';
+    /** stopTurn: when set, thread is being handed over to this machine name. */
+    handoverTargetName?: string;
+    /** importHandoverThread: source machine name & serialized thread payload. */
+    sourceMachineName?: string;
+    targetMachineName?: string;
+    autoContinue?: boolean;
+    thread?: HandoverThreadPayload;
+    gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
+    durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+    warnings?: string[];
     /** retryTurn: failed agent-run message id and recovery mode on the host. */
     messageId?: string;
     mode?: 'continue' | 'retry';
@@ -3393,6 +3427,76 @@ type OrionCodexBrowserIntegrationStatus = {
       }>;
       /** The threads of that machine shown here: their live streams come through. */
       remoteFollowThreads: (input: { machineId: string; threadIds: string[] }) => Promise<{ ok: boolean; error?: string }>;
+      remoteHandoverPreflight: (input: {
+        targetMachineId: string | null;
+        project: { id: string; name: string; path: string } | null;
+        hasGitChanges?: boolean;
+        branch?: string | null;
+      }) => Promise<{
+        ok: boolean;
+        projectId?: string;
+        projectName?: string;
+        isDurangoRepo?: boolean;
+        isGitRepo?: boolean;
+        dirty?: boolean;
+        error?: string;
+      }>;
+      remoteHandoverToMachine: (input: {
+        targetMachineId: string;
+        targetProjectId: string;
+        sourceThreadId: string;
+        workingDir?: string | null;
+        thread: HandoverThreadPayload;
+        autoContinue: boolean;
+      }) => Promise<{
+        ok: boolean;
+        threadId?: string;
+        projectId?: string;
+        durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+        branch?: string | null;
+        warnings?: string[];
+        error?: string;
+      }>;
+      remoteHandoverFromMachine: (input: {
+        sourceMachineId: string;
+        sourceThreadId: string;
+        localProjectId: string;
+        localProjectPath?: string | null;
+        localThreadId?: string;
+        stopIfRunning?: boolean;
+      }) => Promise<{
+        ok: boolean;
+        wasRunning?: boolean;
+        sourceMachineName?: string;
+        thread?: HandoverThreadPayload;
+        gitSummary?: import('./app/threadHandover').HandoverGitSummary | null;
+        durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+        warnings?: string[];
+        error?: string;
+      }>;
+      remoteHandoverBetweenMachines: (input: {
+        sourceMachineId: string;
+        sourceThreadId: string;
+        targetMachineId: string;
+        targetMachineName: string;
+        targetProjectId: string;
+        stopIfRunning?: boolean;
+        autoContinue: boolean;
+      }) => Promise<{
+        ok: boolean;
+        threadId?: string;
+        projectId?: string;
+        wasRunning?: boolean;
+        durangoWorkspace?: import('./store').ThreadDurangoWorkspace | null;
+        branch?: string | null;
+        warnings?: string[];
+        error?: string;
+      }>;
+      remoteHandoverFinalize: (input: {
+        machineId: string;
+        threadId: string;
+        targetMachineName: string;
+      }) => Promise<{ ok: boolean; error?: string }>;
       remoteListSkills: (input: {
         machineId: string;
         projectDir?: string | null;

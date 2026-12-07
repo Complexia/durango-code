@@ -3,7 +3,15 @@ import path from 'node:path';
 import { getCloudRepoLink } from '../../cloud-sync.js';
 import { getCurrentGitBranch, getDetachedGitHead, getGitRoot, readGitStatusEntries } from '../git-utils.js';
 import { readThreadsIndex } from '../thread-storage.js';
-import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote } from '../remote-control.js';
+import { createDurangoWorkspace, inspectDurangoWorkspaceProject } from '../durango-workspaces.js';
+import {
+  applyGitHandoverState,
+  captureGitHandoverState,
+  checkGitHandoverTarget,
+  decodeHandoverBundle,
+  encodeHandoverBundle,
+} from '../thread-handover-git.js';
+import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
 
 export function registerRemoteIpc({
@@ -232,6 +240,169 @@ export function registerRemoteIpc({
   ipcMain.handle('remote:userAction', afterRemoteControlInit((_event, input) => remoteUserAction(input)));
   ipcMain.handle('remote:threadState', afterRemoteControlInit((_event, input) => setRemoteThreadState(input)));
   ipcMain.handle('remote:followThreads', afterRemoteControlInit((_event, input) => followRemoteThreads(input)));
+  ipcMain.handle(
+    'remote:handoverPreflight',
+    afterRemoteControlInit(async (_event, input = {}) => {
+      const targetMachineId = typeof input.targetMachineId === 'string' && input.targetMachineId ? input.targetMachineId : null;
+      const project = input.project ?? null;
+      const hasGitChanges = input.hasGitChanges === true;
+      const branch = typeof input.branch === 'string' ? input.branch : null;
+      if (!targetMachineId) {
+        // Target is this machine (Remote -> Local handover).
+        const localPath = typeof project?.path === 'string' ? project.path : '';
+        if (!localPath || project?.id === REMOTE_NO_PROJECT_ID) {
+          return { ok: true, projectId: REMOTE_NO_PROJECT_ID, isDurangoRepo: false, isGitRepo: false };
+        }
+        const check = await checkGitHandoverTarget(localPath, {
+          hasGitChanges,
+          branch,
+          inspectDurangoProject: inspectDurangoWorkspaceProject,
+        });
+        return { ...check, projectId: project.id };
+      }
+      const resolved = await resolveRemoteProject({ machineId: targetMachineId, project });
+      if (!resolved.ok || !resolved.projectId) return resolved;
+      const check = await handoverPreflightRemote({
+        machineId: targetMachineId,
+        projectId: resolved.projectId,
+        hasGitChanges,
+        branch,
+      });
+      if (!check.ok) return check;
+      return { ...check, projectId: resolved.projectId, projectName: resolved.projectName };
+    })
+  );
+  ipcMain.handle(
+    'remote:handoverToMachine',
+    afterRemoteControlInit(async (_event, input = {}) => {
+      const targetMachineId = String(input.targetMachineId ?? '');
+      const targetProjectId = String(input.targetProjectId ?? REMOTE_NO_PROJECT_ID);
+      const workingDir = typeof input.workingDir === 'string' ? input.workingDir : null;
+      const thread = input.thread ?? null;
+      if (!targetMachineId || !thread) return { ok: false, error: 'Invalid handover parameters.' };
+      const gitState = workingDir ? await captureGitHandoverState(workingDir) : null;
+      const ownName = getRemoteControlState()?.machineName ?? 'This machine';
+      const bundle = {
+        version: 1,
+        sourceMachineName: ownName,
+        sourceThreadId: String(input.sourceThreadId ?? ''),
+        thread,
+        git: gitState,
+      };
+      let compressed;
+      try {
+        compressed = await encodeHandoverBundle(bundle);
+      } catch (error) {
+        return { ok: false, error: error?.message ?? 'Could not package thread for handover.' };
+      }
+      return handoverImportToRemote({
+        machineId: targetMachineId,
+        projectId: targetProjectId,
+        compressed,
+        autoContinue: input.autoContinue === true,
+      });
+    })
+  );
+  ipcMain.handle(
+    'remote:handoverFromMachine',
+    afterRemoteControlInit(async (_event, input = {}) => {
+      const sourceMachineId = String(input.sourceMachineId ?? '');
+      const sourceThreadId = String(input.sourceThreadId ?? '');
+      const localProjectPath = typeof input.localProjectPath === 'string' ? input.localProjectPath : null;
+      const localProjectId = typeof input.localProjectId === 'string' ? input.localProjectId : REMOTE_NO_PROJECT_ID;
+      const stopIfRunning = input.stopIfRunning !== false;
+      if (!sourceMachineId || !sourceThreadId) return { ok: false, error: 'Invalid handover parameters.' };
+      const ownName = getRemoteControlState()?.machineName ?? 'This machine';
+      const exported = await handoverExportFromRemote({
+        machineId: sourceMachineId,
+        threadId: sourceThreadId,
+        stopIfRunning,
+        targetMachineName: ownName,
+      });
+      if (!exported.ok || !exported.compressed) return exported;
+      let bundle;
+      try {
+        bundle = await decodeHandoverBundle(exported.compressed);
+      } catch (error) {
+        return { ok: false, error: error?.message ?? 'Could not decode thread handover archive.' };
+      }
+      let appliedGit = {
+        ok: true,
+        workingDir: localProjectPath,
+        branch: bundle.git?.branch ?? null,
+        durangoWorkspace: null,
+        warnings: [],
+      };
+      if (bundle.git && localProjectPath && localProjectId !== REMOTE_NO_PROJECT_ID) {
+        appliedGit = await applyGitHandoverState(localProjectPath, bundle.git, {
+          inspectDurangoProject: inspectDurangoWorkspaceProject,
+          createDurangoWorkspace,
+          workspaceNameHint: bundle.thread?.durangoWorkspaceName || bundle.git?.branch || bundle.thread?.title,
+          threadId: typeof input.localThreadId === 'string' ? input.localThreadId : undefined,
+        });
+        if (!appliedGit.ok) return appliedGit;
+      }
+      return {
+        ok: true,
+        wasRunning: exported.wasRunning === true,
+        sourceMachineName: bundle.sourceMachineName ?? 'Remote',
+        thread: bundle.thread,
+        gitSummary: bundle.git
+          ? {
+              branch: appliedGit.branch ?? bundle.git.branch ?? null,
+              unpushedCount: Number(bundle.git.unpushedCount) || 0,
+              changedFileCount: Number(bundle.git.changedFileCount) || 0,
+              dirty: Boolean(bundle.git.dirty),
+              workspaceName: appliedGit.durangoWorkspace?.name ?? null,
+            }
+          : null,
+        durangoWorkspace: appliedGit.durangoWorkspace ?? null,
+        warnings: appliedGit.warnings ?? [],
+      };
+    })
+  );
+  ipcMain.handle(
+    'remote:handoverBetweenMachines',
+    afterRemoteControlInit(async (_event, input = {}) => {
+      const sourceMachineId = String(input.sourceMachineId ?? '');
+      const sourceThreadId = String(input.sourceThreadId ?? '');
+      const targetMachineId = String(input.targetMachineId ?? '');
+      const targetMachineName = typeof input.targetMachineName === 'string' ? input.targetMachineName : 'another machine';
+      const targetProjectId = String(input.targetProjectId ?? REMOTE_NO_PROJECT_ID);
+      const stopIfRunning = input.stopIfRunning !== false;
+      const autoContinue = input.autoContinue === true;
+      if (!sourceMachineId || !sourceThreadId || !targetMachineId) {
+        return { ok: false, error: 'Invalid handover parameters.' };
+      }
+      const exported = await handoverExportFromRemote({
+        machineId: sourceMachineId,
+        threadId: sourceThreadId,
+        stopIfRunning,
+        targetMachineName,
+      });
+      if (!exported.ok || !exported.compressed) return exported;
+      const imported = await handoverImportToRemote({
+        machineId: targetMachineId,
+        projectId: targetProjectId,
+        compressed: exported.compressed,
+        autoContinue: autoContinue || exported.wasRunning === true,
+      });
+      if (!imported.ok) return imported;
+      await handoverFinalizeRemote({
+        machineId: sourceMachineId,
+        threadId: sourceThreadId,
+        targetMachineName,
+      }).catch(() => {});
+      return {
+        ...imported,
+        wasRunning: exported.wasRunning === true,
+      };
+    })
+  );
+  ipcMain.handle(
+    'remote:handoverFinalize',
+    afterRemoteControlInit((_event, input) => handoverFinalizeRemote(input))
+  );
   ipcMain.handle(
     'remote:listSkills',
     afterRemoteControlInit((_event, input) =>

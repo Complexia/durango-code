@@ -1103,29 +1103,49 @@ const scheduleLanUpgradeCheck = (session) => {
 
 /**
  * Called on OS powerMonitor resume: probe every active outbound session with a
- * short ping; tear down and reconnect any that silently died during sleep.
+ * short ping; tear down and reconnect any that silently died during sleep,
+ * immediately reconnect paired machines whose sockets already closed before
+ * wake, and notify the renderer to refresh watched remote threads.
  */
 export const probeClientSessionsOnResume = () => {
   const timeoutMs = Number.isFinite(remoteState.deps?.resumePingTimeoutMs)
     ? Math.max(1, remoteState.deps.resumePingTimeoutMs)
     : RESUME_PING_TIMEOUT_MS;
+  const activeMachineIds = new Set();
   for (const [key, session] of [...remoteState.clientSessions]) {
+    if (!session.transfer && session.machineId) activeMachineIds.add(session.machineId);
     if (!session.ready || !session.channel || session.channel.closed) continue;
-    void sendSessionRequest(session, { t: 'ping' }, timeoutMs).catch(() => {
-      if (remoteState.clientSessions.get(key) !== session) return;
-      const machineId = session.machineId;
-      const isTransfer = session.transfer;
-      closeClientSession(key, 'Connection lost during sleep.');
-      if (
-        !isTransfer &&
-        !remoteState.shuttingDown &&
-        remoteState.settings.enabled &&
-        remoteState.currentUserId &&
-        remoteState.remoteMachines.some((candidate) => candidate.id === machineId)
-      ) {
-        void ensureClientSession(machineId).catch(() => {});
-      }
-    });
+    void sendSessionRequest(session, { t: 'ping' }, timeoutMs)
+      .then(() => {
+        if (!session.transfer && remoteState.clientSessions.get(key) === session) {
+          const event = { machineId: session.machineId, kind: 'systemResume' };
+          remoteState.deps?.broadcast?.('remote:event', event);
+          notifyRemoteEventListeners(event);
+        }
+      })
+      .catch(() => {
+        if (remoteState.clientSessions.get(key) !== session) return;
+        const machineId = session.machineId;
+        const isTransfer = session.transfer;
+        closeClientSession(key, 'Connection lost during sleep.');
+        if (
+          !isTransfer &&
+          !remoteState.shuttingDown &&
+          remoteState.settings.enabled &&
+          remoteState.currentUserId &&
+          remoteState.remoteMachines.some((candidate) => candidate.id === machineId)
+        ) {
+          void ensureClientSession(machineId).catch(() => {});
+        }
+      });
+  }
+  // Reconnect paired machines whose sessions already closed before or during sleep
+  // instead of waiting for the renderer's 60s reconnect poll.
+  if (!remoteState.shuttingDown && remoteState.settings.enabled && remoteState.currentUserId) {
+    for (const machine of remoteState.remoteMachines) {
+      if (activeMachineIds.has(machine.id)) continue;
+      void ensureClientSession(machine.id).catch(() => {});
+    }
   }
 };
 
@@ -2376,6 +2396,203 @@ export const pushSkillToRemote = async (machineId, input) => {
     }
     const { t: _t, reqId: _reqId, ...rest } = response;
     return { ...rest, ok: true };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+const HANDOVER_CHUNK_BYTES = 3 * 1024 * 1024;
+const HANDOVER_IMPORT_TIMEOUT_MS = 180_000;
+
+/** Preflight check on a target remote host before stopping a running source thread. */
+export const handoverPreflightRemote = async ({ machineId, projectId, hasGitChanges = false, branch = null } = {}) => {
+  const targetMachineId = String(machineId ?? '');
+  try {
+    const response = await clientRequest(targetMachineId, {
+      t: 'handoverPreflight',
+      projectId,
+      hasGitChanges: Boolean(hasGitChanges),
+      ...(branch ? { branch } : {}),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(response, 'hand over threads') ??
+          response.error ??
+          'Target machine cannot accept this thread handover right now.',
+      };
+    }
+    return {
+      ok: true,
+      isDurangoRepo: response.isDurangoRepo === true,
+      isGitRepo: response.isGitRepo === true,
+      dirty: response.dirty === true,
+    };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/** Pull a thread's transcript and git handover bundle from a remote host. */
+export const handoverExportFromRemote = async ({
+  machineId,
+  threadId,
+  stopIfRunning = true,
+  targetMachineName = null,
+} = {}) => {
+  const sourceMachineId = String(machineId ?? '');
+  try {
+    const first = await clientRequest(
+      sourceMachineId,
+      {
+        t: 'handoverExport',
+        threadId: String(threadId ?? ''),
+        stopIfRunning: Boolean(stopIfRunning),
+        ...(targetMachineName ? { targetMachineName } : {}),
+      },
+      HANDOVER_IMPORT_TIMEOUT_MS
+    );
+    if (!first.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(first, 'hand over threads') ??
+          first.error ??
+          'Could not export the thread from that machine.',
+      };
+    }
+    let compressed;
+    if (typeof first.bundleBase64 === 'string' && first.bundleBase64) {
+      compressed = Buffer.from(first.bundleBase64, 'base64');
+    } else if (typeof first.transferId === 'string' && typeof first.chunkBase64 === 'string') {
+      const chunks = [Buffer.from(first.chunkBase64, 'base64')];
+      let nextOffset = first.nextOffset;
+      while (typeof nextOffset === 'number') {
+        const next = await clientRequest(
+          sourceMachineId,
+          { t: 'handoverExportChunk', transferId: first.transferId, offset: nextOffset },
+          REQUEST_TIMEOUT_MS
+        );
+        if (!next.ok || typeof next.chunkBase64 !== 'string') {
+          return { ok: false, error: next.error ?? 'Handover download was interrupted.' };
+        }
+        chunks.push(Buffer.from(next.chunkBase64, 'base64'));
+        nextOffset = next.nextOffset;
+      }
+      compressed = Buffer.concat(chunks);
+    } else {
+      return { ok: false, error: 'Host returned an empty handover archive.' };
+    }
+    return {
+      ok: true,
+      wasRunning: first.wasRunning === true,
+      project: first.project ?? null,
+      compressed,
+    };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/** Push a gzipped handover bundle to a target remote host and import/continue it there. */
+export const handoverImportToRemote = async ({
+  machineId,
+  projectId,
+  compressed,
+  autoContinue = false,
+} = {}) => {
+  const targetMachineId = String(machineId ?? '');
+  const buf = Buffer.isBuffer(compressed) ? compressed : Buffer.from(compressed);
+  try {
+    let response;
+    if (buf.length <= HANDOVER_CHUNK_BYTES) {
+      response = await clientRequest(
+        targetMachineId,
+        {
+          t: 'handoverImport',
+          projectId,
+          bundleBase64: buf.toString('base64'),
+          autoContinue: Boolean(autoContinue),
+        },
+        HANDOVER_IMPORT_TIMEOUT_MS
+      );
+    } else {
+      const begin = await clientRequest(
+        targetMachineId,
+        {
+          t: 'handoverImportBegin',
+          projectId,
+          totalBytes: buf.length,
+          autoContinue: Boolean(autoContinue),
+        },
+        REQUEST_TIMEOUT_MS
+      );
+      if (!begin.ok || typeof begin.transferId !== 'string') {
+        return {
+          ok: false,
+          error:
+            unsupportedMessage(begin, 'hand over threads') ??
+            begin.error ??
+            'Could not start handover transfer to that machine.',
+        };
+      }
+      for (let offset = 0; offset < buf.length; offset += HANDOVER_CHUNK_BYTES) {
+        const end = Math.min(buf.length, offset + HANDOVER_CHUNK_BYTES);
+        const chunkRes = await clientRequest(
+          targetMachineId,
+          {
+            t: 'handoverImportChunk',
+            transferId: begin.transferId,
+            chunkBase64: buf.subarray(offset, end).toString('base64'),
+          },
+          REQUEST_TIMEOUT_MS
+        );
+        if (!chunkRes.ok) {
+          return { ok: false, error: chunkRes.error ?? 'Handover upload failed.' };
+        }
+      }
+      response = await clientRequest(
+        targetMachineId,
+        {
+          t: 'handoverImportCommit',
+          transferId: begin.transferId,
+        },
+        HANDOVER_IMPORT_TIMEOUT_MS
+      );
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        error:
+          unsupportedMessage(response, 'hand over threads') ??
+          response.error ??
+          'Target machine could not import the thread.',
+      };
+    }
+    return {
+      ok: true,
+      threadId: response.threadId,
+      projectId: response.projectId ?? projectId,
+      durangoWorkspace: response.durangoWorkspace ?? null,
+      branch: response.branch ?? null,
+      warnings: Array.isArray(response.warnings) ? response.warnings : [],
+    };
+  } catch (error) {
+    return clientErrorResult(error);
+  }
+};
+
+/** Mark the old thread on a source remote host as handed over and settled. */
+export const handoverFinalizeRemote = async ({ machineId, threadId, targetMachineName } = {}) => {
+  const sourceMachineId = String(machineId ?? '');
+  try {
+    const response = await clientRequest(sourceMachineId, {
+      t: 'handoverFinalize',
+      threadId: String(threadId ?? ''),
+      ...(targetMachineName ? { targetMachineName } : {}),
+    });
+    return response.ok ? { ok: true } : { ok: false, error: response.error ?? 'Could not finalize handover.' };
   } catch (error) {
     return clientErrorResult(error);
   }

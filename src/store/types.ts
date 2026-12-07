@@ -831,6 +831,8 @@ export type Thread = {
   remoteHopDepth?: number;
   /** Persisted chain of remote machine ids that delegated work to this thread. */
   remoteOriginChain?: string[];
+  /** Set when this thread was handed over to another machine (omitted from remote snapshots). */
+  handedOverTo?: { machineName: string; at: string };
   /** Set when this thread is a provider-native subagent's live transcript (read-only). */
   subagent?: NativeSubagentInfo;
   /** Native subagent metadata retained by an editable branch copy. */

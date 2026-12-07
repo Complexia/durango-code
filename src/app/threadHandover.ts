@@ -1,0 +1,180 @@
+import type { Message } from '../store';
+
+// Pure helpers for thread handover between paired machines: normalizing
+// transcripts, formatting rich resume context so the target machine's agent
+// seamlessly picks up where the source left off, and building concise UI
+// notices.
+
+export const HANDOVER_CONTEXT_MAX_CHARS = 100_000;
+
+export type HandoverGitSummary = {
+  branch?: string | null;
+  unpushedCount?: number;
+  changedFileCount?: number;
+  dirty?: boolean;
+  workspaceName?: string | null;
+};
+
+const summarizeRecentActivities = (message: Message, maxItems = 12): string => {
+  const activities = Array.isArray(message.activities) ? message.activities : [];
+  if (activities.length === 0) return '';
+  const tail = activities.slice(-maxItems);
+  const lines = tail
+    .map((activity) => {
+      const label = [activity.title, activity.detail].filter(Boolean).join(' — ').trim();
+      if (!label) return null;
+      const status = activity.status ? ` [${activity.status}]` : '';
+      return `- ${label.slice(0, 240)}${status}`;
+    })
+    .filter((line): line is string => Boolean(line));
+  if (lines.length === 0) return '';
+  return `Recent tool/activity log:\n${lines.join('\n')}`;
+};
+
+/**
+ * Normalizes a thread's messages before importing onto a target machine:
+ * any in-flight `running` message is closed cleanly with a handover status.
+ */
+export const normalizeHandoverMessages = (
+  messages: Message[],
+  targetMachineName: string,
+  nowIso = new Date().toISOString()
+): Message[] =>
+  messages.map((message) => {
+    if (message.status !== 'running') return message;
+    return {
+      ...message,
+      status: 'stopped' as const,
+      completedAt: message.completedAt ?? nowIso,
+      statusText: `Handed over to ${targetMachineName}.`,
+    };
+  });
+
+/**
+ * Builds the `[Orion thread handover]` context injected on the target
+ * machine's first fresh provider session so the agent has the full prior
+ * conversation, git state, and (when handed over mid-run) exact work-in-progress.
+ */
+export const buildHandoverResumeContext = (
+  messages: Message[],
+  options: {
+    sourceMachineName: string;
+    targetMachineName: string;
+    wasRunning: boolean;
+    gitSummary?: HandoverGitSummary | null;
+    warnings?: string[];
+  }
+): string => {
+  const { sourceMachineName, targetMachineName, wasRunning, gitSummary, warnings = [] } = options;
+  const lastAgentIndex = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'agent') return i;
+    }
+    return -1;
+  })();
+
+  const entries = messages.flatMap((message, index) => {
+    if (message.role !== 'user' && message.role !== 'agent') return [];
+    const role = message.role === 'user' ? 'User' : 'Assistant';
+    const trimmed = (message.content ?? '').trim();
+    // Include recent tool/activity details for the final agent run when handing
+    // over mid-run so the target agent knows exactly what files/commands ran.
+    const activityBlock =
+      wasRunning && index === lastAgentIndex ? summarizeRecentActivities(message) : '';
+    if (!trimmed && !activityBlock) return [];
+    const attachments = (message.attachments ?? [])
+      .map((attachment) => `${attachment.name}: ${attachment.path}`)
+      .join('\n');
+    const body = [trimmed, activityBlock].filter(Boolean).join('\n\n');
+    return [`${role}:\n${body}${attachments ? `\n\nAttachments:\n${attachments}` : ''}`];
+  });
+
+  const selected: string[] = [];
+  let selectedChars = 0;
+  let truncated = false;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    const separatorChars = selected.length > 0 ? 6 : 0;
+    if (selectedChars + separatorChars + entry.length > HANDOVER_CONTEXT_MAX_CHARS) {
+      truncated = true;
+      if (selected.length === 0) selected.push(entry.slice(-HANDOVER_CONTEXT_MAX_CHARS));
+      break;
+    }
+    selected.unshift(entry);
+    selectedChars += separatorChars + entry.length;
+  }
+
+  const gitLines: string[] = [];
+  if (gitSummary?.branch) gitLines.push(`Branch: ${gitSummary.branch}`);
+  if (gitSummary?.workspaceName) gitLines.push(`Workspace: ${gitSummary.workspaceName}`);
+  if (gitSummary?.unpushedCount && gitSummary.unpushedCount > 0) {
+    gitLines.push(`Carried over ${gitSummary.unpushedCount} unpushed commit(s).`);
+  }
+  if (gitSummary?.dirty) {
+    gitLines.push(
+      gitSummary.changedFileCount
+        ? `Carried over ${gitSummary.changedFileCount} uncommitted change(s) into this workspace.`
+        : 'Carried over uncommitted working tree changes into this workspace.'
+    );
+  }
+  if (warnings.length > 0) {
+    gitLines.push(`Transfer notes: ${warnings.join(' ')}`);
+  }
+
+  const header = wasRunning
+    ? `This thread was actively running on ${sourceMachineName} and has been handed over to ${targetMachineName} to continue seamlessly.`
+    : `This thread was moved from ${sourceMachineName} to ${targetMachineName} so you can continue the same conversation here.`;
+
+  const instruction = wasRunning
+    ? 'Your previous run was paused mid-turn for the handover. All branch commits and uncommitted file changes have been brought into this workspace. Briefly orient yourself if needed (do not redo completed work) and continue directly from where you left off to finish the user’s request.'
+    : 'All conversation history, branch state, and uncommitted changes have been brought into this workspace. Continue naturally from the user’s next message.';
+
+  return [
+    '[Orion thread handover]',
+    header,
+    instruction,
+    ...(gitLines.length > 0 ? ['', ...gitLines] : []),
+    ...(truncated ? ['', 'Earlier messages were omitted to fit the context limit.'] : []),
+    ...(selected.length > 0 ? ['', selected.join('\n\n---\n\n')] : []),
+    '[/Orion thread handover]',
+  ].join('\n');
+};
+
+/**
+ * The internal prompt used when auto-continuing a running thread on the target
+ * machine (sent with `omitUserMessage: true` so no synthetic user bubble clutters
+ * the conversation).
+ */
+export const buildHandoverContinuePrompt = (sourceMachineName: string): string =>
+  `Continue seamlessly from where you left off before the thread was handed over from ${sourceMachineName}. Complete the in-progress task without redoing work already reflected in the workspace.`;
+
+/**
+ * Concise system divider message added to the transcript when a thread moves
+ * between machines.
+ */
+export const buildHandoverSystemNote = ({
+  sourceMachineName,
+  targetMachineName,
+  wasRunning,
+  gitSummary,
+  warnings = [],
+}: {
+  sourceMachineName: string;
+  targetMachineName: string;
+  wasRunning: boolean;
+  gitSummary?: HandoverGitSummary | null;
+  warnings?: string[];
+}): string => {
+  const verb = wasRunning ? 'Handed over' : 'Continued';
+  const parts = [`${verb} from ${sourceMachineName} to ${targetMachineName}`];
+  if (gitSummary?.branch) parts.push(`branch ${gitSummary.branch}`);
+  if (gitSummary?.dirty) {
+    parts.push(
+      gitSummary.changedFileCount
+        ? `${gitSummary.changedFileCount} uncommitted change${gitSummary.changedFileCount === 1 ? '' : 's'}`
+        : 'uncommitted changes'
+    );
+  }
+  const base = `${parts.join(' · ')}.`;
+  return warnings.length > 0 ? `${base} (${warnings[0]})` : base;
+};

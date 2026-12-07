@@ -76,6 +76,14 @@ import {
   settleUploadedAttachments,
 } from './host-uploads.js';
 import { handleLinkedFileRead } from './host-linked-files.js';
+import {
+  MAX_HANDOVER_ARCHIVE_BYTES,
+  applyGitHandoverState,
+  captureGitHandoverState,
+  checkGitHandoverTarget,
+  decodeHandoverBundle,
+  encodeHandoverBundle,
+} from '../thread-handover-git.js';
 
 // ---------------------------------------------------------------------------
 // Host side: TCP server, pairing, inbound sessions, renderer command bridge,
@@ -423,6 +431,7 @@ export const handleInboundConnection = (transport, { ip = null } = {}) => {
     clearTimeout(handshakeTimer);
     clearSessionPendingChunks(session);
     clearThreadTransfer(session);
+    clearHandoverTransfers(session);
     discardUnfinishedUploads(session);
     session.abortController.abort(new Error('The remote session closed.'));
     remoteState.inboundConnections.delete(session);
@@ -1145,7 +1154,8 @@ const buildSnapshot = async () => {
       .map((entry) => ({ shell: entry?.shell ?? entry, summary: entry?.summary ?? null, entry }))
       // A thread that itself runs on another machine is that machine's to
       // list: mirroring a mirror would loop between two paired machines.
-      .filter(({ shell }) => shell && typeof shell.id === 'string' && !shell.remote)
+      // Threads that were handed over to another machine are also omitted.
+      .filter(({ shell }) => shell && typeof shell.id === 'string' && !shell.remote && !shell.handedOverTo)
       .map(({ shell, summary, entry }) => {
         const base = {
           id: shell.id,
@@ -1593,6 +1603,127 @@ const resolveIncomingRemoteHop = (session, message) => {
   return {
     hopDepth,
     remoteOriginChain: mergedChain.length > 0 ? mergedChain : undefined,
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Thread handover transfers (host side).
+// Bounded gzipped bundles transferred inline (<= 3 MiB) or in 3 MiB chunks.
+
+const HANDOVER_CHUNK_BYTES = 3 * 1024 * 1024;
+const HANDOVER_TRANSFER_TTL_MS = 10 * 60 * 1000;
+const HANDOVER_MAX_TRANSFERS_PER_SESSION = 4;
+const HANDOVER_IMPORT_TIMEOUT_MS = 180_000;
+
+const clearHandoverTransfers = (session) => {
+  for (const entry of session.handoverExports?.values?.() ?? []) clearTimeout(entry.timer);
+  session.handoverExports?.clear?.();
+  for (const entry of session.handoverImports?.values?.() ?? []) clearTimeout(entry.timer);
+  session.handoverImports?.clear?.();
+};
+
+const retainHandoverExport = (session, compressed) => {
+  if (!session.handoverExports) session.handoverExports = new Map();
+  while (session.handoverExports.size >= HANDOVER_MAX_TRANSFERS_PER_SESSION) {
+    const oldestKey = session.handoverExports.keys().next().value;
+    const oldest = session.handoverExports.get(oldestKey);
+    if (oldest) clearTimeout(oldest.timer);
+    session.handoverExports.delete(oldestKey);
+  }
+  const transferId = crypto.randomUUID();
+  const timer = setTimeout(() => {
+    session.handoverExports?.delete(transferId);
+  }, HANDOVER_TRANSFER_TTL_MS);
+  timer.unref?.();
+  session.handoverExports.set(transferId, { compressed, timer });
+  return transferId;
+};
+
+const resolveHostProjectById = async (projectId) => {
+  const state = (await remoteState.deps.readStoreState?.()) ?? {};
+  const all = [
+    ...(state.noProject ? [state.noProject] : []),
+    ...(Array.isArray(state.projects) ? state.projects : []),
+  ];
+  return all.find((candidate) => candidate?.id === projectId) ?? null;
+};
+
+const executeHandoverImport = async (session, { projectId, compressed, autoContinue, acknowledgeClaim }) => {
+  let bundle;
+  try {
+    bundle = await decodeHandoverBundle(compressed);
+  } catch (error) {
+    return { ok: false, error: error?.message ?? 'Invalid handover archive.' };
+  }
+  const targetProjectId = typeof projectId === 'string' && projectId ? projectId : 'orion:no-project';
+  const project = await resolveHostProjectById(targetProjectId);
+  if (!project && targetProjectId !== 'orion:no-project') {
+    return { ok: false, error: 'Target project was not found on this machine.' };
+  }
+
+  let appliedGit = {
+    ok: true,
+    workingDir: project?.path ?? null,
+    branch: bundle.git?.branch ?? null,
+    durangoWorkspace: null,
+    warnings: [],
+  };
+  if (bundle.git && project?.path && targetProjectId !== 'orion:no-project') {
+    appliedGit = await applyGitHandoverState(project.path, bundle.git, {
+      inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
+      createDurangoWorkspace: remoteState.deps?.createDurangoWorkspace ?? null,
+      workspaceNameHint: bundle.thread?.durangoWorkspaceName || bundle.git?.branch || bundle.thread?.title,
+    });
+    if (!appliedGit.ok) {
+      return { ok: false, error: appliedGit.error ?? 'Could not apply git state on the target machine.' };
+    }
+  }
+
+  const onClaim = (completionTimeoutMs, claimedThreadId = null) => {
+    if (claimedThreadId && autoContinue) trackDeviceActiveTurn(session.deviceId, claimedThreadId);
+    acknowledgeClaim(completionTimeoutMs, claimedThreadId);
+  };
+  const sourceMachineName =
+    typeof bundle.sourceMachineName === 'string' && bundle.sourceMachineName.trim()
+      ? bundle.sourceMachineName.trim().slice(0, 120)
+      : (session.device?.name ?? 'Remote');
+
+  const result = await requestRendererCommand(
+    {
+      kind: 'importHandoverThread',
+      projectId: targetProjectId,
+      thread: bundle.thread,
+      autoContinue: Boolean(autoContinue),
+      sourceMachineName,
+      gitSummary: bundle.git
+        ? {
+            branch: appliedGit.branch ?? bundle.git.branch ?? null,
+            unpushedCount: Number(bundle.git.unpushedCount) || 0,
+            changedFileCount: Number(bundle.git.changedFileCount) || 0,
+            dirty: Boolean(bundle.git.dirty),
+            workspaceName: appliedGit.durangoWorkspace?.name ?? null,
+          }
+        : null,
+      ...(appliedGit.durangoWorkspace ? { durangoWorkspace: appliedGit.durangoWorkspace } : {}),
+      warnings: appliedGit.warnings ?? [],
+      source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+    },
+    Math.max(
+      HANDOVER_IMPORT_TIMEOUT_MS,
+      Number.isFinite(remoteState.deps?.runTurnTimeoutMs) ? remoteState.deps.runTurnTimeoutMs : RUN_TURN_TIMEOUT_MS
+    ),
+    session,
+    onClaim
+  );
+
+  if (result?.ok === true && typeof result.threadId === 'string' && result.threadId && autoContinue) {
+    trackDeviceActiveTurn(session.deviceId, result.threadId);
+  }
+  return {
+    ...result,
+    ...(appliedGit.durangoWorkspace ? { durangoWorkspace: appliedGit.durangoWorkspace } : {}),
+    ...(appliedGit.branch ? { branch: appliedGit.branch } : {}),
+    warnings: appliedGit.warnings ?? [],
   };
 };
 
@@ -2341,6 +2472,275 @@ const handleHostRequest = async (session, message) => {
             kind: 'threadState',
             threadId: String(message?.threadId ?? '').slice(0, 128),
             sidebarState,
+            source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+          },
+          Number.isFinite(remoteState.deps?.requestTimeoutMs)
+            ? Math.max(1, remoteState.deps.requestTimeoutMs)
+            : REQUEST_TIMEOUT_MS,
+          session,
+          acknowledgeClaim
+        );
+        respond(result);
+        return;
+      }
+      case 'handoverPreflight': {
+        const projectId = typeof message?.projectId === 'string' ? message.projectId : 'orion:no-project';
+        const project = await resolveHostProjectById(projectId);
+        if (!project && projectId !== 'orion:no-project') {
+          respond({ ok: false, error: 'Target project was not found on this machine.' });
+          return;
+        }
+        if (!project?.path || projectId === 'orion:no-project') {
+          respond({ ok: true, isDurangoRepo: false, isGitRepo: false });
+          return;
+        }
+        const check = await checkGitHandoverTarget(project.path, {
+          hasGitChanges: message?.hasGitChanges === true,
+          branch: typeof message?.branch === 'string' ? message.branch : null,
+          inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
+        });
+        respond(check);
+        return;
+      }
+      case 'handoverExport': {
+        const threadId = String(message?.threadId ?? '').slice(0, 128);
+        if (!threadId) {
+          respond({ ok: false, error: 'Missing thread id.' });
+          return;
+        }
+        const targetMachineName =
+          typeof message?.targetMachineName === 'string' && message.targetMachineName.trim()
+            ? message.targetMachineName.trim().slice(0, 120)
+            : (session.device?.name ?? 'another machine');
+        const stopIfRunning = message?.stopIfRunning !== false;
+        let stoppedRunning = false;
+        if (stopIfRunning) {
+          const stopRes = await requestRendererCommand(
+            {
+              kind: 'stopTurn',
+              threadId,
+              handoverTargetName: targetMachineName,
+              source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
+            },
+            Number.isFinite(remoteState.deps?.requestTimeoutMs)
+              ? Math.max(1, remoteState.deps.requestTimeoutMs)
+              : REQUEST_TIMEOUT_MS,
+            session,
+            acknowledgeClaim
+          );
+          if (stopRes?.ok === true) {
+            stoppedRunning = true;
+            untrackActiveThread(threadId);
+          }
+        }
+        // Read latest persisted copy of the thread.
+        let thread = null;
+        try {
+          if (remoteState.deps.readThreadById) {
+            thread = await remoteState.deps.readThreadById(threadId);
+          } else {
+            const threadsFile = await remoteState.deps.readThreadsFile?.({ threadId });
+            thread = (threadsFile?.threads ?? []).find((candidate) => candidate?.id === threadId) ?? null;
+          }
+        } catch {}
+        if (!thread) {
+          respond({ ok: false, error: 'Thread not found on this machine.' });
+          return;
+        }
+        const project = await resolveHostProjectById(thread.projectId);
+        const workingDir = thread.durangoWorkspace?.workingDir ?? thread.durangoWorkspace?.path ?? project?.path ?? null;
+        const gitState = workingDir ? await captureGitHandoverState(workingDir) : null;
+        const repoId =
+          project?.path && typeof remoteState.deps?.projectRepoIds === 'function'
+            ? (await remoteState.deps.projectRepoIds([project]).catch(() => null))?.get?.(project.path) ?? null
+            : null;
+        const wasRunning = stoppedRunning || thread.status === 'running';
+        const bundle = {
+          version: 1,
+          sourceMachineName: remoteState.identity?.machineName ?? 'Remote',
+          sourceThreadId: thread.id,
+          thread: {
+            title: thread.title,
+            modelId: thread.modelId,
+            accessMode: thread.accessMode,
+            mcpServerIds: thread.mcpServerIds,
+            codexReasoningEffort: thread.codexReasoningEffort,
+            codexServiceTier: thread.codexServiceTier,
+            claudeReasoningEffort: thread.claudeReasoningEffort,
+            claudeContextWindow: thread.claudeContextWindow,
+            grokReasoningEffort: thread.grokReasoningEffort,
+            museReasoningEffort: thread.museReasoningEffort,
+            antigravityReasoningEffort: thread.antigravityReasoningEffort,
+            openCodeReasoningEffort: thread.openCodeReasoningEffort,
+            createdAt: thread.createdAt,
+            messages: Array.isArray(thread.messages) ? thread.messages : [],
+            btwExchanges: Array.isArray(thread.btwExchanges) ? thread.btwExchanges : undefined,
+            wasRunning,
+            durangoWorkspaceName: thread.durangoWorkspace?.name ?? null,
+          },
+          git: gitState,
+        };
+        const compressed = await encodeHandoverBundle(bundle);
+        const projectMeta = project
+          ? { id: project.id, name: project.name, path: project.path, repoId }
+          : null;
+        if (compressed.length <= HANDOVER_CHUNK_BYTES) {
+          respond({
+            ok: true,
+            wasRunning,
+            project: projectMeta,
+            bundleBase64: compressed.toString('base64'),
+            totalBytes: compressed.length,
+          });
+          return;
+        }
+        const transferId = retainHandoverExport(session, compressed);
+        const end = Math.min(compressed.length, HANDOVER_CHUNK_BYTES);
+        respond({
+          ok: true,
+          wasRunning,
+          project: projectMeta,
+          transferId,
+          chunkBase64: compressed.subarray(0, end).toString('base64'),
+          offset: 0,
+          nextOffset: end < compressed.length ? end : null,
+          totalBytes: compressed.length,
+        });
+        return;
+      }
+      case 'handoverExportChunk': {
+        const transferId = String(message?.transferId ?? '');
+        const entry = session.handoverExports?.get(transferId);
+        if (!entry) {
+          respond({ ok: false, error: 'Handover export transfer expired.' });
+          return;
+        }
+        const offset = Number(message?.offset);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= entry.compressed.length) {
+          respond({ ok: false, error: 'Invalid handover chunk offset.' });
+          return;
+        }
+        const end = Math.min(entry.compressed.length, offset + HANDOVER_CHUNK_BYTES);
+        const nextOffset = end < entry.compressed.length ? end : null;
+        const chunkBase64 = entry.compressed.subarray(offset, end).toString('base64');
+        if (nextOffset === null) {
+          clearTimeout(entry.timer);
+          session.handoverExports.delete(transferId);
+        }
+        respond({ ok: true, chunkBase64, offset, nextOffset, totalBytes: entry.compressed.length });
+        return;
+      }
+      case 'handoverImport': {
+        const rawB64 = typeof message?.bundleBase64 === 'string' ? message.bundleBase64 : '';
+        if (!rawB64) {
+          respond({ ok: false, error: 'Missing handover bundle.' });
+          return;
+        }
+        const compressed = Buffer.from(rawB64, 'base64');
+        if (compressed.length === 0 || compressed.length > MAX_HANDOVER_ARCHIVE_BYTES) {
+          respond({ ok: false, error: 'Handover bundle exceeds transfer size limit.' });
+          return;
+        }
+        respond(
+          await executeHandoverImport(session, {
+            projectId: message?.projectId,
+            compressed,
+            autoContinue: message?.autoContinue === true,
+            acknowledgeClaim,
+          })
+        );
+        return;
+      }
+      case 'handoverImportBegin': {
+        const totalBytes = Number(message?.totalBytes);
+        if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0 || totalBytes > MAX_HANDOVER_ARCHIVE_BYTES) {
+          respond({ ok: false, error: 'Invalid handover transfer size.' });
+          return;
+        }
+        if (!session.handoverImports) session.handoverImports = new Map();
+        if (session.handoverImports.size >= HANDOVER_MAX_TRANSFERS_PER_SESSION) {
+          respond({ ok: false, error: 'Too many handover transfers in progress.' });
+          return;
+        }
+        const transferId = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          session.handoverImports?.delete(transferId);
+        }, HANDOVER_TRANSFER_TTL_MS);
+        timer.unref?.();
+        session.handoverImports.set(transferId, {
+          totalBytes,
+          receivedBytes: 0,
+          chunks: [],
+          projectId: typeof message?.projectId === 'string' ? message.projectId : 'orion:no-project',
+          autoContinue: message?.autoContinue === true,
+          timer,
+        });
+        respond({ ok: true, transferId });
+        return;
+      }
+      case 'handoverImportChunk': {
+        const transferId = String(message?.transferId ?? '');
+        const entry = session.handoverImports?.get(transferId);
+        if (!entry) {
+          respond({ ok: false, error: 'Handover import transfer expired.' });
+          return;
+        }
+        const chunkB64 = typeof message?.chunkBase64 === 'string' ? message.chunkBase64 : '';
+        if (!chunkB64) {
+          respond({ ok: false, error: 'Empty handover chunk.' });
+          return;
+        }
+        const chunk = Buffer.from(chunkB64, 'base64');
+        if (chunk.length === 0 || entry.receivedBytes + chunk.length > entry.totalBytes) {
+          clearTimeout(entry.timer);
+          session.handoverImports.delete(transferId);
+          respond({ ok: false, error: 'Handover chunk exceeds declared size.' });
+          return;
+        }
+        entry.chunks.push(chunk);
+        entry.receivedBytes += chunk.length;
+        respond({ ok: true, receivedBytes: entry.receivedBytes });
+        return;
+      }
+      case 'handoverImportCommit': {
+        const transferId = String(message?.transferId ?? '');
+        const entry = session.handoverImports?.get(transferId);
+        if (!entry) {
+          respond({ ok: false, error: 'Handover import transfer expired.' });
+          return;
+        }
+        clearTimeout(entry.timer);
+        session.handoverImports.delete(transferId);
+        if (entry.receivedBytes !== entry.totalBytes) {
+          respond({ ok: false, error: 'Handover transfer was incomplete.' });
+          return;
+        }
+        const compressed = Buffer.concat(entry.chunks, entry.totalBytes);
+        respond(
+          await executeHandoverImport(session, {
+            projectId: entry.projectId,
+            compressed,
+            autoContinue: entry.autoContinue,
+            acknowledgeClaim,
+          })
+        );
+        return;
+      }
+      case 'handoverFinalize': {
+        const threadId = String(message?.threadId ?? '').slice(0, 128);
+        const targetMachineName =
+          typeof message?.targetMachineName === 'string' && message.targetMachineName.trim()
+            ? message.targetMachineName.trim().slice(0, 120)
+            : 'another machine';
+        if (!threadId) {
+          respond({ ok: false, error: 'Missing thread id.' });
+          return;
+        }
+        const result = await requestRendererCommand(
+          {
+            kind: 'finalizeHandoverThread',
+            threadId,
+            targetMachineName,
             source: { machineId: session.deviceId, machineName: session.device?.name ?? 'Remote' },
           },
           Number.isFinite(remoteState.deps?.requestTimeoutMs)

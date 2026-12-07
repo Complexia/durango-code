@@ -890,11 +890,15 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
     return shell;
   });
   const liveIds = new Set(merged.threads.map((thread) => thread.id));
+  const remoteIds = new Set(merged.threads.filter((thread) => Boolean(thread.remote)).map((thread) => thread.id));
   for (const id of Object.keys(transcripts)) {
     if (!liveIds.has(id)) {
       delete transcripts[id];
       continue;
     }
+    // A thread running on another machine kept running there: never stamp
+    // "Interrupted by app restart." onto its mirrored transcript.
+    if (remoteIds.has(id)) continue;
     transcripts[id] = restoreTranscriptFromPreviousRun(
       transcripts[id],
       interruptedAtStartup.has(id),

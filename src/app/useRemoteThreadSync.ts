@@ -436,6 +436,26 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   React.useEffect(() => {
     if (!enabled) return undefined;
     const unsubscribe = window.orion?.onRemoteEvent?.((event: RemoteEvent) => {
+      if (event.kind === 'systemResume') {
+        // Laptop woke from sleep: drop cached versions for watched threads on
+        // this machine and refresh + re-follow immediately so running or
+        // finished remote turns reflect their true state without delay.
+        const machineThreadIds: string[] = [];
+        for (const thread of watchedRef.current) {
+          if (thread.remote?.machineId !== event.machineId || !thread.remote.threadId) continue;
+          versionsRef.current.delete(thread.id);
+          machineThreadIds.push(thread.remote.threadId);
+          schedule(thread.id, 0);
+        }
+        if (machineThreadIds.length > 0) {
+          void window.orion?.remoteFollowThreads?.({
+            machineId: event.machineId,
+            threadIds: machineThreadIds,
+          }).catch(() => {});
+        }
+        scheduleListRef.current(event.machineId);
+        return;
+      }
       if (event.kind !== 'workspaceChanged' && event.kind !== 'turnEvent') return;
       // Streamed into the mirror as it comes (below): no refresh needed.
       if (event.kind === 'turnEvent' && isStreamedEvent(event)) return;
