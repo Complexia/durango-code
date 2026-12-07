@@ -22,6 +22,30 @@
       <button id="reconnect-btn" class="btn btn-subtle" type="button" hidden>Reconnect</button>
     </header>
 
+    <div id="feedback-banner" class="feedback" hidden></div>
+
+    <section id="recording-section" class="section" hidden>
+      <div class="recording-card">
+        <div class="recording-head">
+          <span class="rec-dot"></span>
+          <span id="recording-status" class="recording-status">Recording flow · 0 steps</span>
+        </div>
+        <div id="recording-origin" class="recording-origin"></div>
+        <input
+          id="recording-name"
+          class="recording-input"
+          type="text"
+          maxlength="80"
+          placeholder="Playbook name (e.g. Rotate webhook secret)"
+          autocomplete="off"
+        />
+        <div class="recording-actions">
+          <button id="save-recording-btn" class="btn btn-primary" type="button">Save Playbook</button>
+          <button id="cancel-recording-btn" class="btn btn-subtle" type="button">Cancel</button>
+        </div>
+      </div>
+    </section>
+
     <section id="active-section" class="section" hidden>
       <div class="section-label">Current tab</div>
       <div class="card">
@@ -31,6 +55,10 @@
         </div>
         <div class="card-actions">
           <button id="share-btn" class="btn btn-primary" type="button"></button>
+          <button id="record-btn" class="btn btn-record" type="button" hidden>
+            <span class="rec-btn-dot"></span>
+            <span>Record Flow</span>
+          </button>
         </div>
       </div>
     </section>

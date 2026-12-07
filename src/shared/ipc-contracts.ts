@@ -282,6 +282,9 @@ export const IPC_CHANNELS = {
     installChromeHost: 'browser:installChromeHost',
     openChromeExtensionFolder: 'browser:openChromeExtensionFolder',
     chromeState: 'browser:chromeState',
+    listPlaybooks: 'browser:listPlaybooks',
+    deletePlaybook: 'browser:deletePlaybook',
+    playbooksChanged: 'browser:playbooksChanged',
   },
   devices: {
     setSettings: 'devices:setSettings',

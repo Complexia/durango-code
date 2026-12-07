@@ -607,6 +607,23 @@ function runBrowserReplWorker(req) {
           const res = await runTool('browser_network', withTab(args));
           return attachTextToString(res);
         },
+        async api(urlOrOpts, opts) {
+          let args;
+          if (typeof urlOrOpts === 'string') {
+            args = Object.assign({ action: 'call' }, isPlainObj(opts) ? opts : {}, { url: urlOrOpts });
+          } else if (isPlainObj(urlOrOpts)) {
+            args = Object.assign({}, urlOrOpts);
+          } else {
+            args = { action: 'discover' };
+          }
+          const res = await runTool('browser_api', withTab(args));
+          return attachTextToString(res);
+        },
+        async discoverApi(opts) {
+          const args = Object.assign({ action: 'discover' }, isPlainObj(opts) ? opts : {});
+          const res = await runTool('browser_api', withTab(args));
+          return attachTextToString(res);
+        },
         resize(opts) {
           return runTool('browser_resize', withTab(isPlainObj(opts) ? opts : {}));
         },

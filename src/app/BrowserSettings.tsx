@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { FolderOpen, Plug } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { BookMarked, ChevronDown, ChevronRight, FolderOpen, Plug, Trash2 } from 'lucide-react';
 import {
   defaultBrowserSettings,
   useOrionStore,
@@ -41,6 +41,55 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
   const [chromeStatus, setChromeStatus] = useState<OrionChromeExtensionStatus | null>(null);
   const [installState, setInstallState] = useState<'idle' | 'installing' | 'installed' | 'failed'>('idle');
   const [installError, setInstallError] = useState<string | null>(null);
+  const [playbooks, setPlaybooks] = useState<OrionBrowserPlaybookSummary[]>([]);
+  const [playbooksExpanded, setPlaybooksExpanded] = useState(true);
+  const [deletingPlaybookId, setDeletingPlaybookId] = useState<string | null>(null);
+  const [playbookError, setPlaybookError] = useState<string | null>(null);
+
+  const loadPlaybooks = useCallback(async () => {
+    try {
+      const res = await window.orion?.browser?.listPlaybooks?.();
+      if (res?.ok && Array.isArray(res.playbooks)) {
+        setPlaybooks(res.playbooks);
+        setPlaybookError(null);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    void loadPlaybooks();
+    const unsubscribe = window.orion?.onBrowserPlaybooksChanged?.(() => {
+      void loadPlaybooks();
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [loadPlaybooks]);
+
+  const handleDeletePlaybook = async (id: string) => {
+    setDeletingPlaybookId(id);
+    setPlaybookError(null);
+    try {
+      const res = await window.orion?.browser?.deletePlaybook?.(id);
+      if (res?.ok) {
+        setPlaybooks((prev) => prev.filter((item) => item.id !== id));
+      } else {
+        setPlaybookError(res?.error ?? 'Could not delete playbook.');
+      }
+    } catch (error) {
+      setPlaybookError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeletingPlaybookId(null);
+    }
+  };
+
+  const originHostLabel = (origin: string) => {
+    try {
+      return new URL(origin).host;
+    } catch {
+      return origin.replace(/^https?:\/\//, '');
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -284,6 +333,106 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
           </div>
         );
       })}
+
+      <div className="setting-row setting-row-stacked">
+        <div className="flex w-full items-start justify-between gap-3">
+          <div className="setting-label">
+            <div className="setting-label-title flex items-center gap-1.5">
+              <BookMarked size={14} className="opacity-80" />
+              <span>Saved Playbooks</span>
+            </div>
+            <div className="setting-label-desc">
+              Reusable browser flows saved by <code>browser_run</code> or recorded in the Chrome extension. Secrets and
+              passwords are never stored.
+              {playbookError && (
+                <>
+                  <br />
+                  <span className="text-red-400">{playbookError}</span>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="setting-row-actions shrink-0 gap-2">
+            <span className="provider-status-chip">
+              {playbooks.length} {playbooks.length === 1 ? 'playbook' : 'playbooks'}
+            </span>
+            {playbooks.length > 0 && (
+              <button
+                type="button"
+                className="provider-auth-button"
+                aria-expanded={playbooksExpanded}
+                onClick={() => setPlaybooksExpanded((prev) => !prev)}
+              >
+                {playbooksExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                {playbooksExpanded ? 'Hide' : 'Show'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {playbooks.length === 0 ? (
+          <div className="mt-2 w-full rounded-lg border border-dashed border-white/10 bg-white/[0.02] px-3 py-2.5 text-xs text-zinc-400">
+            No saved playbooks yet. Use <code>browser_run</code> with <code>save_playbook</code> or click{' '}
+            <strong>Record Flow</strong> in the Chrome extension.
+          </div>
+        ) : playbooksExpanded ? (
+          <div className="mt-2 flex w-full flex-col gap-1.5">
+            {playbooks.map((pb) => {
+              const host = originHostLabel(pb.origin);
+              const isDeleting = deletingPlaybookId === pb.id;
+              return (
+                <div
+                  key={pb.id}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.025] px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-zinc-100">{pb.name}</span>
+                      <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] text-zinc-300">{host}</span>
+                      <span className="text-[11px] text-zinc-400">
+                        {pb.stepCount} {pb.stepCount === 1 ? 'step' : 'steps'}
+                      </span>
+                      {pb.runCount > 0 && (
+                        <span className="text-[11px] text-zinc-400">
+                          · {pb.runCount} {pb.runCount === 1 ? 'run' : 'runs'}
+                        </span>
+                      )}
+                      {pb.healCount > 0 && (
+                        <span className="text-[11px] text-amber-300/90">
+                          · {pb.healCount} healed
+                        </span>
+                      )}
+                    </div>
+                    {pb.params.length > 0 && (
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        {pb.params.map((param) => (
+                          <span
+                            key={param}
+                            className="rounded border border-blue-400/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-blue-200"
+                          >
+                            {`{{${param}}}`}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-500/25 bg-red-500/10 px-2 py-1 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-50"
+                    disabled={isDeleting}
+                    onClick={() => {
+                      void handleDeletePlaybook(pb.id);
+                    }}
+                  >
+                    <Trash2 size={12} />
+                    {isDeleting ? 'Deleting…' : 'Delete'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
     </>
   );
 };

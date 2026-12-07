@@ -45,6 +45,7 @@ const ALLOWED_TOOLS = new Set([
   'browser_evaluate',
   'browser_console',
   'browser_network',
+  'browser_api',
   'browser_wait_for',
   'browser_dialog',
   'browser_resize',
@@ -86,6 +87,10 @@ const CAMEL_TO_SNAKE = Object.freeze({
   requestId: 'request_id',
   includeBody: 'include_body',
   allPages: 'all_pages',
+  autoCsrf: 'auto_csrf',
+  dryRun: 'dry_run',
+  readOnly: 'read_only',
+  toolName: 'tool_name',
   promptText: 'prompt_text',
   includeUserTabs: 'include_user_tabs',
   fromRef: 'from_ref',
@@ -693,6 +698,16 @@ export const createBrowserReplManager = ({
           out.body = entries[0].body;
         }
         return out;
+      }
+
+      if (toolName === 'browser_api') {
+        const data = scrubbedResult?.data && typeof scrubbedResult.data === 'object' ? scrubbedResult.data : null;
+        return {
+          text,
+          ok: scrubbedResult?.ok !== false,
+          ...(data ? data : {}),
+          ...(data?.json !== undefined ? { body: data.json } : {}),
+        };
       }
 
       if (toolName === 'browser_open') {

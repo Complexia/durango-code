@@ -865,7 +865,7 @@ try {
         runtime: {
           id: DURANGO_CHROME_EXTENSION_ID,
           lastError: null,
-          getManifest: () => ({ version: '1.2.1' }),
+          getManifest: () => ({ version: '1.2.2' }),
           connectNative: () => {
             const p = {
               posted: [],

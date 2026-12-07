@@ -19,6 +19,7 @@ import {
   queryCapturedNetwork,
   sanitizeCapturedUrl,
 } from './network-capture.js';
+import { createApiEndpointIndex } from './api-shortcut.js';
 import {
   isShadowEngineAttached,
   resolveShadowBackendNodeId,
@@ -127,6 +128,7 @@ export const createTabTelemetry = ({
   let consoleEntries = [];
   let networkEntries = [];
   const networkById = new Map();
+  const apiIndex = createApiEndpointIndex({ redactString });
   let pageEpoch = 0;
   let mainFrameId = null;
   let currentLoaderId = null;
@@ -195,6 +197,14 @@ export const createTabTelemetry = ({
       failed: false,
       errorText: '',
     };
+    apiIndex.recordRequest({
+      method: params.request?.method || 'GET',
+      url: params.request?.url || '',
+      type: reqType,
+      requestHeaders: params.request?.headers || null,
+      postData: params.request?.postData ?? null,
+      pageEpoch: entry.pageEpoch,
+    });
     if (existing) {
       Object.assign(existing, entry);
       return;
@@ -241,6 +251,26 @@ export const createTabTelemetry = ({
       entry.ok = status < 400;
       entry.failed = status >= 400;
     }
+    apiIndex.recordResponse({
+      method: entry.method,
+      url: response.url || entry.url,
+      status,
+      mimeType: entry.mimeType,
+    });
+  };
+
+  const recordNetworkResponseShape = (requestId, shape) => {
+    const id = String(requestId ?? '');
+    if (!id || !shape || typeof shape !== 'object') return false;
+    const entry = networkById.get(id);
+    if (!entry) return false;
+    return apiIndex.recordResponse({
+      method: entry.method,
+      url: entry.url,
+      status: entry.status,
+      mimeType: entry.mimeType,
+      jsonShape: shape,
+    });
   };
 
   const recordNetworkFailed = (params = {}) => {
@@ -276,17 +306,26 @@ export const createTabTelemetry = ({
     consoleEntries = [];
     networkEntries = [];
     networkById.clear();
+    apiIndex.clear();
   };
+
+  const getApiIndex = () => apiIndex;
+  const listApiEndpoints = (opts) => apiIndex.list(opts);
+  const getCsrfHints = (origin) => apiIndex.getCsrfHintsForOrigin(origin);
 
   return {
     recordConsole,
     recordNetworkRequest,
     recordNetworkResponse,
+    recordNetworkResponseShape,
     recordNetworkFailed,
     markNavigation,
     getPageEpoch,
     getConsole,
     getNetwork,
+    getApiIndex,
+    listApiEndpoints,
+    getCsrfHints,
     clear,
   };
 };

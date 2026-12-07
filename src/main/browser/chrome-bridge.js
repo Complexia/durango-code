@@ -35,6 +35,7 @@ import {
   sanitizeCapturedUrl,
 } from './network-capture.js';
 import { invalidateShadowEngine } from './shadow-engine.js';
+import { compileTrajectoryToPlaybook, savePlaybook } from './playbooks.js';
 
 export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 // Deterministic extension ID derived from the RSA-2048 public key in
@@ -707,6 +708,32 @@ export const createChromeBridge = ({
     return wsToken;
   };
 
+  const sendBridgeMessage = (payloadObj) => {
+    if (!isConnected()) return false;
+    let payload;
+    try {
+      payload = JSON.stringify(payloadObj);
+    } catch {
+      return false;
+    }
+    if (wsServer?.isConnected()) {
+      try {
+        if (wsServer.send(payload)) return true;
+      } catch {}
+    }
+    if (
+      activeSocket &&
+      !activeSocket.destroyed &&
+      Buffer.byteLength(payload, 'utf8') <= MAX_HOST_TO_EXTENSION_BYTES
+    ) {
+      try {
+        activeSocket.write(`${payload}\n`);
+        return true;
+      } catch {}
+    }
+    return false;
+  };
+
   const rpc = (method, params = {}, timeoutMs = rpcTimeoutMs) => {
     if (!isConnected()) {
       return Promise.reject(
@@ -1191,6 +1218,38 @@ export const createChromeBridge = ({
             tab.networkPageEpoch = res.pageEpoch;
           }
           if (Array.isArray(res?.entries)) {
+            const apiIdx = tab.telemetry.getApiIndex?.();
+            if (apiIdx) {
+              for (const entry of res.entries) {
+                if (!entry || typeof entry !== 'object') continue;
+                const safeHeaders = {};
+                if (entry.contentType) safeHeaders['content-type'] = entry.contentType;
+                if (Array.isArray(entry.csrfHeaderNames)) {
+                  for (const h of entry.csrfHeaderNames) {
+                    if (typeof h === 'string' && h.trim()) safeHeaders[h.trim()] = '1';
+                  }
+                }
+                apiIdx.recordRequest({
+                  method: entry.method || 'GET',
+                  url: entry.url || '',
+                  type: entry.type || '',
+                  requestHeaders: safeHeaders,
+                  postData: entry.graphqlOperation
+                    ? JSON.stringify({ operationName: entry.graphqlOperation })
+                    : null,
+                  pageEpoch: entry.pageEpoch ?? tab.networkPageEpoch ?? null,
+                });
+                if (typeof entry.status === 'number' || entry.mimeType || entry.jsonShape) {
+                  apiIdx.recordResponse({
+                    method: entry.method || 'GET',
+                    url: entry.url || '',
+                    status: typeof entry.status === 'number' ? entry.status : null,
+                    mimeType: entry.mimeType || '',
+                    jsonShape: entry.jsonShape ?? null,
+                  });
+                }
+              }
+            }
             const local = tab.telemetry.getNetwork({ failedOnly, clear });
             const combined =
               local.length === 0
@@ -1206,6 +1265,9 @@ export const createChromeBridge = ({
       }
       return tab.telemetry.getNetwork({ failedOnly, clear }).map(scrubNetworkEntry);
     };
+
+    tab.getApiEndpoints = (opts = {}) => tab.telemetry.listApiEndpoints?.(opts) ?? [];
+    tab.getCsrfHints = (origin) => tab.telemetry.getCsrfHints?.(origin || tab.url) ?? [];
 
     tab.waitForLoadSettle = (maxMs = 2_000) => {
       if (!tab.loading) return Promise.resolve();
@@ -1437,14 +1499,92 @@ export const createChromeBridge = ({
       return;
     }
 
+    if (event === 'recorded_playbook') {
+      const requestId = typeof message.requestId === 'string' ? message.requestId : null;
+      const rawName = String(message.name || message.title || 'Recorded Flow').trim() || 'Recorded Flow';
+      const rawOrigin = String(message.origin || message.startUrl || '').trim();
+      const cleanStartUrl = message.startUrl
+        ? sanitizeCapturedUrl(String(message.startUrl), { redactString: (text) => redactSecrets(text) })
+        : '';
+      const rawSteps = Array.isArray(message.steps) ? message.steps : [];
+      const compiled = compileTrajectoryToPlaybook({
+        name: rawName,
+        description: cleanStartUrl ? `Recorded in Chrome on ${cleanStartUrl}` : 'Recorded in Chrome extension',
+        origin: rawOrigin,
+        steps: rawSteps,
+      });
+      if (!compiled.ok || !compiled.playbook) {
+        sendBridgeMessage({
+          event: 'recorded_playbook_ack',
+          requestId,
+          ok: false,
+          reason: compiled.reason || 'compile_failed',
+          error: compiled.message || 'Could not compile recorded flow into a playbook.',
+        });
+        return;
+      }
+      void savePlaybook(compiled.playbook)
+        .then((saved) => {
+          sendBridgeMessage({
+            event: 'recorded_playbook_ack',
+            requestId,
+            ok: true,
+            id: saved.id,
+            name: saved.name,
+            stepCount: Array.isArray(saved.steps) ? saved.steps.length : 0,
+          });
+          emit('browser:playbooksChanged', { id: saved.id, action: 'recorded' });
+        })
+        .catch((error) => {
+          sendBridgeMessage({
+            event: 'recorded_playbook_ack',
+            requestId,
+            ok: false,
+            error: error?.message || String(error),
+          });
+        });
+      return;
+    }
+
     if (event === 'net_activity') {
       const id = chromeToDurangoId.get(message.tabId);
       const tab = id ? tabs.get(id) : null;
       if (tab) {
+        const apiIdx = tab.telemetry.getApiIndex?.();
         if (message.phase === 'start') {
           tab.inFlightNetwork.onRequestStart(message.requestId, message.type, message.url);
+          if (apiIdx && typeof message.url === 'string' && message.url) {
+            const safeHeaders = {};
+            if (typeof message.contentType === 'string' && message.contentType) {
+              safeHeaders['content-type'] = message.contentType;
+            }
+            if (Array.isArray(message.csrfHeaderNames)) {
+              for (const h of message.csrfHeaderNames) {
+                if (typeof h === 'string' && h.trim()) safeHeaders[h.trim()] = '1';
+              }
+            }
+            apiIdx.recordRequest({
+              method: message.method || 'GET',
+              url: message.url,
+              type: message.type || '',
+              requestHeaders: safeHeaders,
+              postData:
+                typeof message.graphqlOperation === 'string' && message.graphqlOperation
+                  ? JSON.stringify({ operationName: message.graphqlOperation })
+                  : null,
+              pageEpoch: tab.networkPageEpoch ?? tab.telemetry.getPageEpoch(),
+            });
+          }
         } else if (message.phase === 'end') {
           tab.inFlightNetwork.onRequestEnd(message.requestId);
+          if (apiIdx && typeof message.url === 'string' && message.url && (typeof message.status === 'number' || message.mimeType)) {
+            apiIdx.recordResponse({
+              method: message.method || 'GET',
+              url: message.url,
+              status: typeof message.status === 'number' ? message.status : null,
+              mimeType: message.mimeType || '',
+            });
+          }
         }
       }
       return;

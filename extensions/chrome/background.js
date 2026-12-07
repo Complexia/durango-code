@@ -63,6 +63,18 @@ const NON_JSON_EXT_RE =
 const NON_JSON_MIME_RE =
   /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm)/i;
 const GRAPHQL_URL_RE = /\/graphql(?:\b|\/|\?|$)/i;
+const CSRF_HEADER_NAME_RE =
+  /^(?:x-csrf-token|x-xsrf-token|x-csrftoken|csrf-token|xsrf-token|x-requested-with|x-anti-forgery-token|x-security-token)$/i;
+const GRAPHQL_OP_NAME_RE = /^[a-zA-Z0-9_.-]{1,80}$/;
+
+const RECORDER_WORLD_NAME = 'durango_recorder_v1';
+const RECORDER_BINDING_NAME = '__durangoRecordEvent';
+const RECORDER_MAX_STEPS = 40;
+const RECORDING_SAVE_TIMEOUT_MS = 4000;
+const RECORDER_SENSITIVE_FIELD_RE =
+  /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|security.?code|verification.?code|pin|ssn)/i;
+const RECORDER_SECRET_VALUE_RE =
+  /(?:dsr_[0-9a-f]{16,}|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b|\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bdgo_[A-Za-z0-9_-]{12,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----)/i;
 
 const FORWARDED_CDP_EVENTS = new Set([
   'Page.frameRequestedNavigation',
@@ -112,6 +124,12 @@ let agentWindowInitPromise = null;
 // to chrome.storage — to avoid flooding Native Messaging or disk on chatty pages).
 // tabId (number) -> { console: [], network: [], networkById: Map, inFlight: Set, pendingJson: Map, capturedBodies: Map, capturedBytes: number }
 const tabTelemetry = new Map();
+
+// Active "Record Once" playbook recording session (RAM-only).
+// null | { tabId, origin, startUrl, lastRecordedUrl, title, startedAt, steps: [], lastStepMeta, skippedSecretCount, bindingInstalled, scriptId, hadDebuggerAttached }
+let recordingState = null;
+let nextPlaybookAckId = 1;
+const pendingPlaybookAcks = new Map(); // requestId -> { resolve, timer }
 
 function utf8ByteLength(str) {
   const s = String(str ?? '');
@@ -461,6 +479,54 @@ function recordConsole(tabId, params = {}) {
   }
 }
 
+function extractSafeHeadersMeta(headers) {
+  let contentType = '';
+  const csrfHeaderNames = [];
+  const seenCsrf = new Set();
+  if (headers && typeof headers === 'object') {
+    for (const [rawKey, rawVal] of Object.entries(headers)) {
+      const key = String(rawKey || '').trim();
+      if (!key) continue;
+      const lower = key.toLowerCase();
+      if (lower === 'content-type' && !contentType && typeof rawVal === 'string') {
+        contentType = rawVal.split(';')[0].trim().slice(0, 120);
+      }
+      if (CSRF_HEADER_NAME_RE.test(lower) && !seenCsrf.has(lower)) {
+        seenCsrf.add(lower);
+        csrfHeaderNames.push(key);
+      }
+    }
+  }
+  return { contentType, csrfHeaderNames };
+}
+
+function extractGraphqlOperationName(rawUrl, postData) {
+  const urlStr = String(rawUrl || '');
+  const isGraphqlUrl = GRAPHQL_URL_RE.test(urlStr);
+  if (typeof postData === 'string' && postData.length > 0 && postData.length <= 65536) {
+    if (isGraphqlUrl || postData.includes('operationName')) {
+      try {
+        const parsed = JSON.parse(postData);
+        if (parsed && typeof parsed === 'object' && typeof parsed.operationName === 'string') {
+          const op = parsed.operationName.trim();
+          if (GRAPHQL_OP_NAME_RE.test(op)) return op;
+        }
+      } catch {
+        const match = /"operationName"\s*:\s*"([a-zA-Z0-9_.-]{1,80})"/.exec(postData);
+        if (match && GRAPHQL_OP_NAME_RE.test(match[1])) return match[1];
+      }
+    }
+  }
+  if (isGraphqlUrl && typeof URL === 'function') {
+    try {
+      const parsedUrl = new URL(urlStr);
+      const op = String(parsedUrl.searchParams.get('operationName') || '').trim();
+      if (GRAPHQL_OP_NAME_RE.test(op)) return op;
+    } catch {}
+  }
+  return null;
+}
+
 function recordNetworkRequest(tabId, params = {}) {
   const requestId = String(params.requestId ?? '');
   if (!requestId) return;
@@ -468,6 +534,8 @@ function recordNetworkRequest(tabId, params = {}) {
   const rawUrl = String(params.request?.url || '');
   const cleanUrl = sanitizeUrl(rawUrl);
   const reqType = String(params.type || '');
+  const { contentType, csrfHeaderNames } = extractSafeHeadersMeta(params.request?.headers);
+  const graphqlOperation = extractGraphqlOperationName(rawUrl, params.request?.postData);
   const isDocument = reqType.toLowerCase() === 'document';
   const isRedirect = Boolean(params.redirectResponse) || store.networkById.has(requestId);
   const frameId = typeof params.frameId === 'string' && params.frameId ? params.frameId : null;
@@ -494,6 +562,9 @@ function recordNetworkRequest(tabId, params = {}) {
     status: null,
     statusText: '',
     mimeType: '',
+    contentType: contentType || existing?.contentType || '',
+    ...(csrfHeaderNames.length > 0 ? { csrfHeaderNames } : existing?.csrfHeaderNames ? { csrfHeaderNames: existing.csrfHeaderNames } : {}),
+    ...(graphqlOperation ? { graphqlOperation } : existing?.graphqlOperation ? { graphqlOperation: existing.graphqlOperation } : {}),
     ok: null,
     failed: false,
     errorText: '',
@@ -524,8 +595,14 @@ function recordNetworkRequest(tabId, params = {}) {
       tabId,
       phase: 'start',
       requestId,
+      method: entry.method,
       type: reqType,
       url: cleanUrl,
+      ...(entry.contentType ? { contentType: entry.contentType } : {}),
+      ...(Array.isArray(entry.csrfHeaderNames) && entry.csrfHeaderNames.length > 0
+        ? { csrfHeaderNames: entry.csrfHeaderNames }
+        : {}),
+      ...(entry.graphqlOperation ? { graphqlOperation: entry.graphqlOperation } : {}),
     });
   }
 }
@@ -571,6 +648,15 @@ function recordNetworkResponse(tabId, params = {}) {
   entry.status = status;
   entry.statusText = String(response.statusText || '');
   entry.mimeType = String(response.mimeType || '');
+  const respHeadersMeta = extractSafeHeadersMeta(response.headers);
+  if (!entry.contentType && respHeadersMeta.contentType) {
+    entry.contentType = respHeadersMeta.contentType;
+  }
+  if (respHeadersMeta.csrfHeaderNames.length > 0) {
+    const merged = new Set(Array.isArray(entry.csrfHeaderNames) ? entry.csrfHeaderNames : []);
+    for (const h of respHeadersMeta.csrfHeaderNames) merged.add(h);
+    entry.csrfHeaderNames = [...merged];
+  }
   if (status !== null) {
     entry.ok = status < 400;
     entry.failed = status >= 400;
@@ -599,7 +685,17 @@ function recordNetworkFinished(tabId, params = {}) {
   const store = tabTelemetry.get(tabId);
   if (!store) return;
   if (store.inFlight.delete(requestId)) {
-    postNative({ event: 'net_activity', tabId, phase: 'end', requestId });
+    const entry = store.networkById.get(requestId);
+    postNative({
+      event: 'net_activity',
+      tabId,
+      phase: 'end',
+      requestId,
+      ...(entry?.method ? { method: entry.method } : {}),
+      ...(entry?.url ? { url: entry.url } : {}),
+      ...(typeof entry?.status === 'number' ? { status: entry.status } : {}),
+      ...(entry?.mimeType ? { mimeType: entry.mimeType } : {}),
+    });
   }
   const reqPageEpoch = store.pendingJson.get(requestId);
   if (reqPageEpoch === undefined) return;
@@ -843,6 +939,13 @@ async function saveState() {
 }
 
 function updateBadge() {
+  if (recordingState) {
+    try {
+      chrome.action.setBadgeText({ text: 'REC' });
+      chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+    } catch {}
+    return;
+  }
   let activeCount = 0;
   for (const meta of trackedTabs.values()) {
     if (meta.agentOwned || meta.sharedByUser) activeCount += 1;
@@ -963,6 +1066,10 @@ function connectWs(wsPort, wsToken) {
       }
       return;
     }
+    if (message.event === 'recorded_playbook_ack') {
+      handleRecordedPlaybookAck(message);
+      return;
+    }
     void handleIncomingRpc(message);
   };
 
@@ -1046,6 +1153,12 @@ function handleDisconnect({ resetBackoff = false } = {}) {
     } catch {}
   }
   detachAllDebuggers();
+  recordingState = null;
+  for (const [reqId, pending] of [...pendingPlaybookAcks.entries()]) {
+    clearTimeout(pending.timer);
+    pendingPlaybookAcks.delete(reqId);
+    pending.resolve({ ok: false, error: 'Disconnected from Durango Code.' });
+  }
   updateBadge();
   // Only reset backoff when a previously acknowledged connection drops.
   // Failed attempts (Durango Code closed / rejected) keep doubling up to 30s.
@@ -1595,13 +1708,599 @@ async function handleNativeMessage(message, sourcePort) {
     return;
   }
 
+  if (message.event === 'recorded_playbook_ack') {
+    handleRecordedPlaybookAck(message);
+    return;
+  }
+
   await handleIncomingRpc(message);
+}
+
+// ---- Isolated-World Interaction Recorder ("Record Once") -------------------
+
+// Self-contained isolated-world script: zero page-JS globals, capture-phase
+// listeners, durable semantic target extraction, and strict never-record-secrets.
+const RECORDER_SCRIPT_SOURCE = `(() => {
+  if (globalThis.__durangoRecorderV1) return;
+  globalThis.__durangoRecorderV1 = true;
+
+  const SENSITIVE_FIELD_RE = /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|security.?code|verification.?code|pin|ssn)/i;
+  const SECRET_VALUE_RE = /(?:dsr_[0-9a-f]{16,}|\\bBearer\\s+[A-Za-z0-9._~+/-]{12,}|\\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\\b|\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\\b|\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b|\\bxox[baprs]-[A-Za-z0-9-]{12,}\\b|\\bAKIA[0-9A-Z]{16}\\b|\\bAIza[0-9A-Za-z_-]{20,}\\b|\\bdgo_[A-Za-z0-9_-]{12,}\\b|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----)/i;
+  const ALLOWED_ROLES = new Set([
+    'button', 'link', 'textbox', 'searchbox', 'combobox',
+    'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'listbox'
+  ]);
+
+  const clean = (val, max = 80) => String(val ?? '').replace(/\\s+/g, ' ').trim().slice(0, max);
+
+  const emit = (step) => {
+    try {
+      const fn = globalThis['${RECORDER_BINDING_NAME}'];
+      if (typeof fn === 'function') fn(JSON.stringify(step));
+    } catch {}
+  };
+
+  const getRole = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    const explicit = clean(el.getAttribute('role') || '', 32).toLowerCase();
+    if (explicit && ALLOWED_ROLES.has(explicit)) return explicit;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'button' || tag === 'summary') return 'button';
+    if (tag === 'a' && (el.hasAttribute('href') || el.hasAttribute('onclick'))) return 'link';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'option') return 'option';
+    if (tag === 'input') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'search') return 'searchbox';
+      if (type === 'hidden' || type === 'file') return '';
+      return 'textbox';
+    }
+    if (el.isContentEditable) return 'textbox';
+    return '';
+  };
+
+  const findInteractive = (raw) => {
+    let el = raw && raw.nodeType === 1 ? raw : raw?.parentElement || null;
+    for (let depth = 0; el && depth < 7; depth += 1) {
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      if (tag === 'html' || tag === 'body') return null;
+      if (getRole(el)) return el;
+      if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) {
+        return el;
+      }
+      el = el.parentElement;
+    }
+    return null;
+  };
+
+  const getLabelText = (el) => {
+    try {
+      if (el.labels && el.labels.length > 0) {
+        const text = Array.from(el.labels).map((l) => clean(l.innerText || l.textContent, 80)).filter(Boolean).join(' ');
+        if (text) return clean(text, 80);
+      }
+    } catch {}
+    const wrapping = el.closest ? el.closest('label') : null;
+    if (wrapping) {
+      const text = clean(wrapping.innerText || wrapping.textContent, 80);
+      if (text) return text;
+    }
+    return '';
+  };
+
+  const getAccessibleName = (el, role) => {
+    if (!el || el.nodeType !== 1) return '';
+    const ariaLabel = clean(el.getAttribute('aria-label'), 80);
+    if (ariaLabel) return ariaLabel;
+    const labelledBy = clean(el.getAttribute('aria-labelledby'), 120);
+    if (labelledBy) {
+      const parts = labelledBy.split(/\\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? clean(ref.innerText || ref.textContent, 80) : '';
+      }).filter(Boolean);
+      if (parts.length > 0) return clean(parts.join(' '), 80);
+    }
+    const labelText = getLabelText(el);
+    if (labelText) return labelText;
+    const placeholder = clean(el.getAttribute('placeholder'), 80);
+    if (placeholder) return placeholder;
+    const title = clean(el.getAttribute('title') || el.getAttribute('alt'), 80);
+    if (title) return title;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'input') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'button' || type === 'submit' || type === 'reset') {
+        const val = clean(el.value, 80);
+        if (val) return val;
+      }
+      return '';
+    }
+    if (tag === 'textarea' || tag === 'select' || role === 'textbox' || role === 'searchbox' || role === 'combobox') {
+      return '';
+    }
+    const text = clean(el.innerText || el.textContent, 80);
+    return text;
+  };
+
+  const isSensitiveField = (el, name) => {
+    if (!el || el.nodeType !== 1) return false;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (type === 'password') return true;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac && /(password|cc-|one-time-code|current-password|new-password)/.test(ac)) return true;
+    const meta = [
+      el.getAttribute('name') || '',
+      el.getAttribute('id') || '',
+      el.getAttribute('placeholder') || '',
+      el.getAttribute('aria-label') || '',
+      name || '',
+    ].join(' ');
+    return SENSITIVE_FIELD_RE.test(meta);
+  };
+
+  const buildTarget = (el) => {
+    const role = getRole(el);
+    const name = getAccessibleName(el, role);
+    const fallbackQuery = name ? '' : clean(el.getAttribute('name') || el.getAttribute('id') || '', 60);
+    return { role, name, query: fallbackQuery };
+  };
+
+  document.addEventListener('click', (event) => {
+    if (event.button && event.button !== 0) return;
+    const el = findInteractive(event.target);
+    if (!el) return;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'select' || tag === 'option') return;
+    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag === 'input' && inputType === 'file') return;
+    const { role, name, query } = buildTarget(el);
+    if (!role && !name) return;
+    if (!name && !query) return;
+    emit({
+      action: 'click',
+      ...(role ? { role } : {}),
+      ...(name ? { name } : { query }),
+      tag,
+      inputType,
+      ts: Date.now(),
+    });
+  }, true);
+
+  document.addEventListener('change', (event) => {
+    const el = event.target && event.target.nodeType === 1 ? event.target : null;
+    if (!el) return;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag === 'input' && (inputType === 'file' || inputType === 'hidden' || inputType === 'submit' || inputType === 'button' || inputType === 'reset')) {
+      return;
+    }
+    const { role, name, query } = buildTarget(el);
+    if (tag === 'select') {
+      const selected = el.selectedOptions && el.selectedOptions[0]
+        ? clean(el.selectedOptions[0].textContent || el.selectedOptions[0].label || el.value, 120)
+        : clean(el.value, 120);
+      if (!selected) return;
+      emit({
+        action: 'select',
+        role: 'combobox',
+        ...(name ? { name } : { query: query || 'select' }),
+        values: [selected],
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
+      if (!name && !query) return;
+      emit({
+        action: 'click',
+        role: inputType,
+        ...(name ? { name } : { query }),
+        fromChange: true,
+        ts: Date.now(),
+      });
+      return;
+    }
+    const rawVal = String(el.value ?? '');
+    const sensitive = isSensitiveField(el, name) || SECRET_VALUE_RE.test(rawVal);
+    if (!name && !query) return;
+    if (sensitive) {
+      emit({
+        action: 'type',
+        role: role || 'textbox',
+        ...(name ? { name } : { query }),
+        text: '{{secret_value}}',
+        clear: true,
+        skippedSecret: true,
+        ts: Date.now(),
+      });
+      return;
+    }
+    emit({
+      action: 'type',
+      role: role || 'textbox',
+      ...(name ? { name } : { query }),
+      text: rawVal.slice(0, 200),
+      clear: true,
+      ts: Date.now(),
+    });
+  }, true);
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    const el = event.target && event.target.nodeType === 1 ? event.target : null;
+    if (!el) return;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag !== 'input' && tag !== 'textarea') return;
+    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag === 'input' && (inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'checkbox' || inputType === 'radio')) {
+      return;
+    }
+    emit({
+      action: 'press',
+      key: 'Enter',
+      ts: Date.now(),
+    });
+  }, true);
+})();`;
+
+function getRecordingSummary() {
+  if (!recordingState) return null;
+  return {
+    tabId: recordingState.tabId,
+    stepCount: recordingState.steps.length,
+    origin: recordingState.origin,
+    title: recordingState.title,
+    startedAt: recordingState.startedAt,
+    skippedSecretCount: recordingState.skippedSecretCount || 0,
+  };
+}
+
+function sameStepTarget(a, b) {
+  if (!a || !b) return false;
+  const aKey = String(a.name || a.query || '').trim().toLowerCase();
+  const bKey = String(b.name || b.query || '').trim().toLowerCase();
+  if (!aKey || !bKey || aKey !== bKey) return false;
+  if (a.role && b.role && a.role !== b.role) {
+    const textRoles = new Set(['textbox', 'searchbox', 'combobox']);
+    if (!(textRoles.has(a.role) && textRoles.has(b.role))) return false;
+  }
+  return true;
+}
+
+function handleRecordedBindingEvent(tabId, rawPayload) {
+  if (!recordingState || recordingState.tabId !== tabId) return;
+  if (typeof rawPayload !== 'string' || !rawPayload) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.action !== 'string') return;
+  const action = parsed.action.trim().toLowerCase();
+  const ts = typeof parsed.ts === 'number' ? parsed.ts : Date.now();
+
+  let step = null;
+  let skippedSecret = parsed.skippedSecret === true;
+
+  if (action === 'click') {
+    const role = typeof parsed.role === 'string' && parsed.role.trim() ? parsed.role.trim().toLowerCase() : '';
+    const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : '';
+    const query = typeof parsed.query === 'string' && parsed.query.trim() ? parsed.query.trim().slice(0, 80) : '';
+    if (!name && !query) return;
+    step = {
+      action: 'click',
+      ...(role ? { role } : {}),
+      ...(name ? { name } : { query }),
+    };
+  } else if (action === 'type') {
+    const role = typeof parsed.role === 'string' && parsed.role.trim() ? parsed.role.trim().toLowerCase() : 'textbox';
+    const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : '';
+    const query = typeof parsed.query === 'string' && parsed.query.trim() ? parsed.query.trim().slice(0, 80) : '';
+    if (!name && !query) return;
+    let text = typeof parsed.text === 'string' ? parsed.text.slice(0, 200) : '';
+    const targetHint = `${name} ${query}`;
+    if (
+      skippedSecret ||
+      RECORDER_SENSITIVE_FIELD_RE.test(targetHint) ||
+      (text && text !== '{{secret_value}}' && RECORDER_SECRET_VALUE_RE.test(text))
+    ) {
+      text = '{{secret_value}}';
+      skippedSecret = true;
+    }
+    step = {
+      action: 'type',
+      role,
+      ...(name ? { name } : { query }),
+      text,
+      clear: parsed.clear !== false,
+    };
+  } else if (action === 'select') {
+    const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : '';
+    const query = typeof parsed.query === 'string' && parsed.query.trim() ? parsed.query.trim().slice(0, 80) : '';
+    const values = Array.isArray(parsed.values)
+      ? parsed.values.map((v) => String(v ?? '').trim().slice(0, 120)).filter(Boolean)
+      : [];
+    if ((!name && !query) || values.length === 0) return;
+    step = {
+      action: 'select',
+      role: 'combobox',
+      ...(name ? { name } : { query }),
+      values,
+    };
+  } else if (action === 'press') {
+    const key = typeof parsed.key === 'string' && parsed.key.trim() ? parsed.key.trim().slice(0, 32) : '';
+    if (!key) return;
+    step = { action: 'press', key };
+  } else {
+    return;
+  }
+
+  if (skippedSecret) {
+    recordingState.skippedSecretCount = (recordingState.skippedSecretCount || 0) + 1;
+  }
+
+  const steps = recordingState.steps;
+  const lastStep = steps.length > 0 ? steps[steps.length - 1] : null;
+  const lastMeta = recordingState.lastStepMeta || null;
+
+  // Deduplicate rapid checkbox/radio click + change double-emission.
+  if (
+    step.action === 'click' &&
+    parsed.fromChange === true &&
+    lastStep?.action === 'click' &&
+    sameStepTarget(lastStep, step) &&
+    lastMeta &&
+    ts - lastMeta.ts <= 1500
+  ) {
+    return;
+  }
+
+  // Deduplicate click-on-textbox immediately followed by change/type on the same textbox.
+  if (
+    step.action === 'type' &&
+    lastStep?.action === 'click' &&
+    sameStepTarget(lastStep, step) &&
+    (lastStep.role === 'textbox' ||
+      lastStep.role === 'searchbox' ||
+      lastMeta?.tag === 'input' ||
+      lastMeta?.tag === 'textarea')
+  ) {
+    steps[steps.length - 1] = step;
+    recordingState.lastStepMeta = { ts, tag: parsed.tag || '', action: step.action };
+    return;
+  }
+
+  // Collapse consecutive type edits on the exact same field into the latest value.
+  if (step.action === 'type' && lastStep?.action === 'type' && sameStepTarget(lastStep, step)) {
+    steps[steps.length - 1] = step;
+    recordingState.lastStepMeta = { ts, tag: parsed.tag || '', action: step.action };
+    return;
+  }
+
+  if (steps.length >= RECORDER_MAX_STEPS) return;
+  steps.push(step);
+  recordingState.lastStepMeta = { ts, tag: parsed.tag || '', action: step.action };
+}
+
+function handleRecordedPlaybookAck(message) {
+  const reqId = typeof message.requestId === 'string' ? message.requestId : null;
+  if (reqId && pendingPlaybookAcks.has(reqId)) {
+    const pending = pendingPlaybookAcks.get(reqId);
+    pendingPlaybookAcks.delete(reqId);
+    clearTimeout(pending.timer);
+    pending.resolve({
+      ok: message.ok === true,
+      id: message.id || null,
+      name: message.name || '',
+      stepCount: typeof message.stepCount === 'number' ? message.stepCount : 0,
+      reason: message.reason || null,
+      error: message.error || null,
+    });
+  }
+}
+
+async function cleanupRecording({ detachIfTemporary = true } = {}) {
+  const state = recordingState;
+  recordingState = null;
+  updateBadge();
+  if (!state) return null;
+  const tabId = state.tabId;
+  if (attachedTabs.has(tabId)) {
+    if (state.scriptId) {
+      await Promise.resolve(
+        chrome.debugger.sendCommand({ tabId }, 'Page.removeScriptToEvaluateOnNewDocument', {
+          identifier: state.scriptId,
+        })
+      ).catch(() => {});
+    }
+    if (state.bindingInstalled) {
+      await Promise.resolve(
+        chrome.debugger.sendCommand({ tabId }, 'Runtime.removeBinding', {
+          name: RECORDER_BINDING_NAME,
+        })
+      ).catch(() => {});
+    }
+    if (detachIfTemporary && !state.hadDebuggerAttached) {
+      const meta = trackedTabs.get(tabId);
+      const isTracked = Boolean(meta && (meta.agentOwned || meta.sharedByUser));
+      if (!isTracked) {
+        await detachDebugger(tabId);
+      }
+    }
+  }
+  return state;
+}
+
+async function startRecording(rawTabId) {
+  if (!connected) {
+    throw new Error('Connect to Durango Code before recording a flow.');
+  }
+  const tabId = Number(rawTabId);
+  if (!Number.isInteger(tabId)) {
+    throw new Error('Recording requires a valid tab.');
+  }
+  const tab = await chrome.tabs.get(tabId);
+  const rawUrl = String(tab?.url || '');
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Open an HTTP(S) page to record a flow.');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('Recording is only supported on HTTP(S) pages.');
+  }
+
+  if (recordingState) {
+    await cleanupRecording({ detachIfTemporary: true });
+  }
+
+  const hadDebuggerAttached = attachedTabs.has(tabId);
+  await ensureDebuggerAttached(tabId);
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
+    await chrome.debugger.sendCommand({ tabId }, 'Page.enable', {});
+    try {
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.addBinding', {
+        name: RECORDER_BINDING_NAME,
+        executionContextName: RECORDER_WORLD_NAME,
+      });
+    } catch {
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.addBinding', {
+        name: RECORDER_BINDING_NAME,
+      });
+    }
+    const added = await chrome.debugger.sendCommand(
+      { tabId },
+      'Page.addScriptToEvaluateOnNewDocument',
+      {
+        source: RECORDER_SCRIPT_SOURCE,
+        worldName: RECORDER_WORLD_NAME,
+      }
+    );
+    const scriptId = typeof added?.identifier === 'string' ? added.identifier : null;
+
+    // Immediately inject into the currently loaded document's isolated world.
+    try {
+      const tree = await chrome.debugger.sendCommand({ tabId }, 'Page.getFrameTree', {});
+      const frameId = tree?.frameTree?.frame?.id;
+      if (frameId) {
+        const world = await chrome.debugger.sendCommand({ tabId }, 'Page.createIsolatedWorld', {
+          frameId,
+          worldName: RECORDER_WORLD_NAME,
+          grantUniveralAccess: false,
+        });
+        if (typeof world?.executionContextId === 'number') {
+          await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+            expression: RECORDER_SCRIPT_SOURCE,
+            contextId: world.executionContextId,
+          });
+        }
+      }
+    } catch {
+      // If immediate injection fails on a navigating frame, addScriptToEvaluateOnNewDocument handles next load.
+    }
+
+    const cleanStartUrl = sanitizeUrl(rawUrl);
+    recordingState = {
+      tabId,
+      origin: parsedUrl.origin,
+      startUrl: cleanStartUrl,
+      lastRecordedUrl: cleanStartUrl,
+      title: String(tab.title || '').trim(),
+      startedAt: Date.now(),
+      steps: [],
+      lastStepMeta: null,
+      skippedSecretCount: 0,
+      bindingInstalled: true,
+      scriptId,
+      hadDebuggerAttached,
+    };
+    updateBadge();
+    return { recording: getRecordingSummary() };
+  } catch (error) {
+    if (!hadDebuggerAttached) {
+      const meta = trackedTabs.get(tabId);
+      if (!meta || (!meta.agentOwned && !meta.sharedByUser)) {
+        await detachDebugger(tabId);
+      }
+    }
+    throw error;
+  }
+}
+
+async function stopRecording({ name = '' } = {}) {
+  const state = await cleanupRecording({ detachIfTemporary: true });
+  if (!state) {
+    return { ok: false, error: 'No active recording.' };
+  }
+  if (!Array.isArray(state.steps) || state.steps.length === 0) {
+    return { ok: false, error: 'No interactions recorded yet.' };
+  }
+  const cleanName = String(name || '').trim() || state.title || 'Recorded Flow';
+  const requestId = `rec-${Date.now().toString(36)}-${nextPlaybookAckId++}`;
+  const ackPromise = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingPlaybookAcks.delete(requestId);
+      resolve({
+        ok: true,
+        pending: true,
+        name: cleanName,
+        stepCount: state.steps.length,
+        skippedSecretCount: state.skippedSecretCount || 0,
+      });
+    }, RECORDING_SAVE_TIMEOUT_MS);
+    pendingPlaybookAcks.set(requestId, { resolve, timer });
+  });
+
+  const sent = postNative({
+    event: 'recorded_playbook',
+    requestId,
+    name: cleanName,
+    origin: state.origin,
+    startUrl: state.startUrl,
+    title: state.title,
+    steps: state.steps,
+    skippedSecretCount: state.skippedSecretCount || 0,
+  });
+
+  if (!sent) {
+    const pending = pendingPlaybookAcks.get(requestId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingPlaybookAcks.delete(requestId);
+    }
+    return { ok: false, error: 'Not connected to Durango Code.' };
+  }
+
+  const ack = await ackPromise;
+  return {
+    ...ack,
+    skippedSecretCount: state.skippedSecretCount || 0,
+  };
+}
+
+async function cancelRecording() {
+  await cleanupRecording({ detachIfTemporary: true });
+  return { ok: true };
 }
 
 // ---- Chrome listeners ------------------------------------------------------
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (typeof source?.tabId !== 'number') return;
+  if (method === 'Runtime.bindingCalled') {
+    if (params?.name === RECORDER_BINDING_NAME) {
+      handleRecordedBindingEvent(source.tabId, params?.payload);
+    }
+    return;
+  }
   if (method === 'Runtime.consoleAPICalled') {
     recordConsole(source.tabId, params || {});
     return;
@@ -1639,6 +2338,10 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (typeof source?.tabId !== 'number') return;
   const tabId = source.tabId;
   attachedTabs.delete(tabId);
+  if (recordingState && recordingState.tabId === tabId) {
+    recordingState = null;
+    updateBadge();
+  }
   const store = tabTelemetry.get(tabId);
   if (store) clearTabNetworkCaptures(store);
   const reasonStr = String(reason || '');
@@ -1662,6 +2365,10 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  if (recordingState && recordingState.tabId === tabId) {
+    recordingState = null;
+    updateBadge();
+  }
   deferredCreatedTabs.delete(tabId);
   tabTelemetry.delete(tabId);
   const existed = trackedTabs.delete(tabId);
@@ -1708,6 +2415,25 @@ chrome.tabs.onActivated?.addListener?.((activeInfo) => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && !changeInfo.title && !changeInfo.status) return;
+  if (recordingState && recordingState.tabId === tabId) {
+    if (typeof changeInfo.url === 'string' && /^https?:\/\//i.test(changeInfo.url)) {
+      const cleanUrl = sanitizeUrl(changeInfo.url);
+      if (cleanUrl && cleanUrl !== recordingState.lastRecordedUrl) {
+        recordingState.lastRecordedUrl = cleanUrl;
+        const lastStep = recordingState.steps[recordingState.steps.length - 1];
+        if (
+          recordingState.steps.length < RECORDER_MAX_STEPS &&
+          !(lastStep?.action === 'navigate' && lastStep.url === cleanUrl)
+        ) {
+          recordingState.steps.push({ action: 'navigate', url: cleanUrl });
+          recordingState.lastStepMeta = { ts: Date.now(), tag: '', action: 'navigate' };
+        }
+      }
+    }
+    if (typeof changeInfo.title === 'string' && changeInfo.title.trim() && !recordingState.title) {
+      recordingState.title = changeInfo.title.trim();
+    }
+  }
   if (deferredCreatedTabs.has(tabId)) {
     deferredCreatedTabs.set(tabId, tab);
     return;
@@ -1775,7 +2501,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
           const activeTab = activeTabs[0] ? serializeTab(activeTabs[0]) : null;
           const agentTabs = serialized.filter((t) => t.agentOwned || t.sharedByUser);
-          sendResponse({ ok: true, connected, activeTab, agentTabs });
+          sendResponse({
+            ok: true,
+            connected,
+            activeTab,
+            agentTabs,
+            recording: getRecordingSummary(),
+          });
+          return;
+        }
+        case 'popup_start_recording': {
+          const res = await startRecording(message.tabId);
+          sendResponse({ ok: true, ...res });
+          return;
+        }
+        case 'popup_stop_recording': {
+          const res = await stopRecording({ name: message.name });
+          sendResponse(res);
+          return;
+        }
+        case 'popup_cancel_recording': {
+          const res = await cancelRecording();
+          sendResponse(res);
           return;
         }
         case 'popup_set_controller': {

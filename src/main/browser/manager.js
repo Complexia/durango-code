@@ -384,6 +384,11 @@ export const createBrowserManager = ({
       return merged;
     };
     const wc = view.webContents;
+    tab.getApiEndpoints = (opts = {}) => tab.telemetry.listApiEndpoints(opts);
+    tab.getCsrfHints = (origin) => {
+      const targetOrigin = origin || (wc.isDestroyed() ? '' : wc.getURL());
+      return tab.telemetry.getCsrfHints(targetOrigin);
+    };
     tab.waitForLoadSettle = (maxMs = 3_000) => {
       if (wc.isDestroyed() || !wc.isLoading()) return Promise.resolve();
       return new Promise((resolve) => {
@@ -530,6 +535,7 @@ export const createBrowserManager = ({
               byteLength: parsed.byteLength,
               shape: parsed.shape,
             });
+            tab.telemetry.recordNetworkResponseShape?.(reqId, parsed.shape);
           })
           .catch(() => {});
       },

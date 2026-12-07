@@ -44,6 +44,7 @@ import { getCurrentGitBranch } from './main/git-utils.js';
 import { fxSteerableRunDrivers } from './main/fx-driver.js';
 import { configureFxProvider, installFx, readFxConnections } from './main/fx-provider.js';
 import { configureBrowserMotorCortex } from './main/browser/motor-cortex.js';
+import { deletePlaybook, listPlaybooks } from './main/browser/playbooks.js';
 import { antigravityRunDrivers, cancelAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { clearCachedAntigravityAcpInfo, onCachedAntigravityPlanTierChanged, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
@@ -1460,6 +1461,40 @@ ipcMain.handle('browser:openChromeExtensionFolder', async () => {
   const err = await shell.openPath(dir);
   if (err) return { ok: false, error: err, path: dir };
   return { ok: true, path: dir };
+});
+ipcMain.handle('browser:listPlaybooks', async (_event, opts = {}) => {
+  try {
+    const records = await listPlaybooks(opts && typeof opts === 'object' ? opts : {});
+    const playbooks = records.map((rec) => ({
+      id: rec.id,
+      origin: rec.origin,
+      name: rec.name,
+      slug: rec.slug,
+      description: rec.description || '',
+      params: Array.isArray(rec.params) ? rec.params : [],
+      stepCount: Array.isArray(rec.steps) ? rec.steps.length : 0,
+      createdAt: rec.createdAt || '',
+      updatedAt: rec.updatedAt || '',
+      runCount: Number(rec.runCount) || 0,
+      healCount: Number(rec.healCount) || 0,
+      lastRunAt: rec.lastRunAt ?? null,
+      lastStatus: rec.lastStatus ?? null,
+    }));
+    return { ok: true, playbooks };
+  } catch (error) {
+    return { ok: false, playbooks: [], error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:deletePlaybook', async (_event, id) => {
+  try {
+    const deleted = await deletePlaybook(id);
+    if (deleted) {
+      sendToAllWindows('browser:playbooksChanged', { id: String(id || ''), action: 'deleted' });
+    }
+    return { ok: true, deleted };
+  } catch (error) {
+    return { ok: false, deleted: false, error: error?.message ?? String(error) };
+  }
 });
 
 // First-party skills install in the background; only the skills list and

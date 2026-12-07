@@ -1720,8 +1720,32 @@ type OrionCodexBrowserIntegrationStatus = {
     nativeHostPaths: string[];
     extensionId: string;
     extensionDir: string;
+    extensionVersion?: string | null;
+    expectedExtensionVersion?: string | null;
+    extensionOutdated?: boolean;
     socketPath: string;
     detail: string;
+  };
+
+  type OrionBrowserPlaybookSummary = {
+    id: string;
+    origin: string;
+    name: string;
+    slug: string;
+    description: string;
+    params: string[];
+    stepCount: number;
+    createdAt: string;
+    updatedAt: string;
+    runCount: number;
+    healCount: number;
+    lastRunAt: string | null;
+    lastStatus: string | null;
+  };
+
+  type OrionBrowserPlaybooksChangedEvent = {
+    id?: string | null;
+    action?: 'recorded' | 'saved' | 'deleted' | 'updated';
   };
 
   type OrionBrowserResult = { ok: boolean; error?: string };
@@ -1752,6 +1776,8 @@ type OrionCodexBrowserIntegrationStatus = {
     chromeStatus: () => Promise<OrionChromeExtensionStatus>;
     installChromeHost: () => Promise<OrionBrowserResult & { status?: OrionChromeExtensionStatus }>;
     openChromeExtensionFolder: () => Promise<OrionBrowserResult & { path?: string }>;
+    listPlaybooks: (opts?: { origin?: string; query?: string }) => Promise<{ ok: boolean; playbooks: OrionBrowserPlaybookSummary[]; error?: string }>;
+    deletePlaybook: (id: string) => Promise<OrionBrowserResult & { deleted?: boolean }>;
   };
 
   interface Window {
@@ -3086,6 +3112,7 @@ type OrionCodexBrowserIntegrationStatus = {
       browser: OrionBrowserApi;
       onBrowserState: (callback: (state: OrionBrowserState) => void) => () => void;
       onBrowserChromeState: (callback: (state: OrionChromeBridgeState) => void) => () => void;
+      onBrowserPlaybooksChanged: (callback: (event: OrionBrowserPlaybooksChangedEvent) => void) => () => void;
       onUserAction: (
         callback: (
           request:

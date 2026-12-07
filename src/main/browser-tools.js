@@ -66,6 +66,12 @@ import {
   healPlaybookStep,
   runBrowserGoal,
 } from './browser/motor-cortex.js';
+import {
+  discoverStructuredInterfaces,
+  executeSameOriginApiCall,
+  executeWebMcpTool,
+  formatApiDiscoveryOutput,
+} from './browser/api-shortcut.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -708,6 +714,36 @@ export const BROWSER_TOOLS = [
         include_body: { type: 'boolean', description: 'Include scrubbed JSON response bodies for all matching requests (auto-enabled when `request_id` or `path` is set).' },
         all_pages: { type: 'boolean', description: 'Include requests from earlier navigations in this tab instead of scoping to the current page (default false).' },
         clear: { type: 'boolean', description: 'Clear the tab\'s network buffer after reading.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_api',
+    description: `Discover structured site APIs (observed same-origin XHR/Fetch/GraphQL endpoints, WebMCP tools, OpenAPI links, JSON-LD actions) or run an authenticated same-origin API / WebMCP call inside the signed-in tab without scraping the DOM. Strictly enforces same-origin boundaries, read-only mode (GET/HEAD only), live Take Over/Revoke grants, in-page auto-CSRF attachment, optional dry_run preview, and secret redaction. ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        action: {
+          type: 'string',
+          enum: ['discover', 'call', 'webmcp_call'],
+          description: 'Operation: "discover" (list observed same-origin APIs + WebMCP/OpenAPI/JSON-LD), "call" (authenticated same-origin fetch), or "webmcp_call" (invoke a WebMCP tool). Inferred from `url` or `tool_name` when omitted.',
+        },
+        url: { type: 'string', description: 'For "call": same-origin absolute URL or relative path (e.g. "/api/v1/items"). Cross-origin URLs are rejected.' },
+        method: { type: 'string', description: 'HTTP method ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"; default "GET"). Also filters endpoints in "discover".' },
+        headers: { type: 'object', description: 'Optional safe request headers (forbidden headers like Cookie/Host/Origin are stripped; HttpOnly cookies attach automatically).' },
+        body: { description: 'Optional JSON object/array or string request body for POST/PUT/PATCH/DELETE.' },
+        auto_csrf: { type: 'boolean', description: 'Automatically attach same-origin CSRF meta/cookie header inside the page for mutating calls (default true; token never leaves browser).' },
+        dry_run: { type: 'boolean', description: 'Preview the exact redacted same-origin API call (blast-radius summary) without executing it.' },
+        read_only: { type: 'boolean', description: 'Restrict to non-mutating GET/HEAD calls (blocks POST/PUT/PATCH/DELETE).' },
+        tool_name: { type: 'string', description: 'For "webmcp_call": name of the discovered navigator.modelContext tool to invoke.' },
+        arguments: { type: 'object', description: 'For "webmcp_call": argument object passed to the WebMCP tool.' },
+        url_includes: { type: 'string', description: 'For "discover": filter observed endpoints by URL substring.' },
+        path: { type: 'string', description: 'For "call": optional dot/bracket JSON path to extract from a JSON response (e.g. "data.items").' },
+        offset: { type: 'integer', minimum: 0, description: 'Zero-based slice offset for JSON array responses.' },
+        limit: { type: 'integer', minimum: 1, description: 'Maximum endpoints (discover) or JSON array items (call) to return.' },
+        timeout_ms: { type: 'integer', minimum: 500, maximum: 30000, description: 'Request timeout in ms (default 15000, max 30000).' },
       },
       additionalProperties: false,
     },
@@ -2035,6 +2071,116 @@ const runBrowserToolUnscrubbed = async (
           };
         }
         return fail('browser_playbook `action` must be one of "list", "get", "run", "delete", or "routes".');
+      }
+
+      case 'browser_api': {
+        const rawAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+        const action =
+          rawAction ||
+          (typeof args.tool_name === 'string' && args.tool_name.trim()
+            ? 'webmcp_call'
+            : typeof args.url === 'string' && args.url.trim()
+              ? 'call'
+              : 'discover');
+        const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
+
+        if (action === 'discover') {
+          const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(false));
+          return await backend.runOnTab(
+            tab,
+            caller,
+            async () => {
+              const currentUrl = getTabUrl(tab);
+              let origin = '';
+              try {
+                origin = new URL(currentUrl).origin;
+              } catch {}
+              const endpoints =
+                typeof tab.getApiEndpoints === 'function'
+                  ? await tab.getApiEndpoints({
+                      origin: origin || undefined,
+                      method: args.method,
+                      urlIncludes: args.url_includes,
+                      limit: args.limit,
+                    })
+                  : [];
+              const structured = await discoverStructuredInterfaces(tab, {
+                timeoutMs: Number.isFinite(Number(args.timeout_ms)) ? Number(args.timeout_ms) : 4_000,
+              });
+              const text = formatApiDiscoveryOutput({
+                tabId: tab.id,
+                origin: origin || currentUrl,
+                endpoints,
+                structured,
+              });
+              return {
+                ok: true,
+                text,
+                data: { origin: origin || currentUrl, endpoints, structured },
+              };
+            },
+            { mutating: false, signal }
+          );
+        }
+
+        if (action === 'call') {
+          const method = String(args.method || 'GET').trim().toUpperCase();
+          const isReadMethod = method === 'GET' || method === 'HEAD';
+          const isMutating = !isReadMethod && args.dry_run !== true;
+          const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(isMutating));
+          return await backend.runOnTab(
+            tab,
+            caller,
+            async () => {
+              const currentUrl = getTabUrl(tab);
+              let origin = '';
+              try {
+                origin = new URL(currentUrl).origin;
+              } catch {}
+              const observedCsrfHeaders =
+                typeof tab.getCsrfHints === 'function' && origin ? await tab.getCsrfHints(origin) : [];
+              const res = await executeSameOriginApiCall(tab, {
+                url: args.url,
+                method,
+                headers: args.headers,
+                body: args.body,
+                autoCsrf: args.auto_csrf !== false,
+                observedCsrfHeaders,
+                readOnly: effectiveReadOnly,
+                dryRun: args.dry_run === true,
+                path: args.path,
+                offset: args.offset,
+                limit: args.limit,
+                timeoutMs: args.timeout_ms,
+                redactString: redactSecrets,
+              });
+              return { ok: res.ok !== false, text: res.text, data: res };
+            },
+            { mutating: isMutating, signal }
+          );
+        }
+
+        if (action === 'webmcp_call') {
+          const isMutating = !effectiveReadOnly;
+          const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(isMutating));
+          return await backend.runOnTab(
+            tab,
+            caller,
+            async () => {
+              const res = await executeWebMcpTool(tab, {
+                toolName: args.tool_name,
+                args: args.arguments && typeof args.arguments === 'object' ? args.arguments : {},
+                readOnly: effectiveReadOnly,
+                timeoutMs: args.timeout_ms,
+                redactString: redactSecrets,
+              });
+              return { ok: res.ok !== false, text: res.text, data: res };
+            },
+            { mutating: isMutating, signal }
+          );
+        }
+
+        return fail('browser_api `action` must be "discover", "call", or "webmcp_call".');
       }
 
       case 'browser_repl': {

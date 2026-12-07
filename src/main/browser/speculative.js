@@ -29,6 +29,7 @@ export const SPECULATIVE_ALLOWED_ACTIONS = new Set([
   'evaluate',
   'console',
   'network',
+  'api',
   'wait_for',
   'dialog',
   'resize',
@@ -58,6 +59,7 @@ export const SPECULATIVE_STATE_CHANGING = new Set([
   'select',
   'dialog',
   'upload',
+  'api',
 ]);
 
 export const SPECULATIVE_READ_ONLY_ACTIONS = new Set([
@@ -68,6 +70,7 @@ export const SPECULATIVE_READ_ONLY_ACTIONS = new Set([
   'snapshot',
   'console',
   'network',
+  'api',
   'wait_for',
   'sleep',
 ]);
@@ -240,6 +243,13 @@ export const normalizeBatchStepArgs = (actionName, stepArgs) => {
     applyAlias(stepArgs, 'to_nth', ['toNth']);
     applyAlias(stepArgs, 'to_x', ['toX']);
     applyAlias(stepArgs, 'to_y', ['toY']);
+  } else if (actionName === 'api') {
+    applyAlias(stepArgs, 'url_includes', ['urlIncludes']);
+    applyAlias(stepArgs, 'auto_csrf', ['autoCsrf']);
+    applyAlias(stepArgs, 'dry_run', ['dryRun']);
+    applyAlias(stepArgs, 'read_only', ['readOnly']);
+    applyAlias(stepArgs, 'tool_name', ['toolName']);
+    applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
   }
   return stepArgs;
 };

@@ -3,15 +3,55 @@
 const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 const reconnectBtn = document.getElementById('reconnect-btn');
+const feedbackBanner = document.getElementById('feedback-banner');
+const recordingSection = document.getElementById('recording-section');
+const recordingStatus = document.getElementById('recording-status');
+const recordingOrigin = document.getElementById('recording-origin');
+const recordingNameInput = document.getElementById('recording-name');
+const saveRecordingBtn = document.getElementById('save-recording-btn');
+const cancelRecordingBtn = document.getElementById('cancel-recording-btn');
 const activeSection = document.getElementById('active-section');
 const activeTitle = document.getElementById('active-title');
 const activeUrl = document.getElementById('active-url');
 const shareBtn = document.getElementById('share-btn');
+const recordBtn = document.getElementById('record-btn');
 const agentCount = document.getElementById('agent-count');
 const agentList = document.getElementById('agent-list');
 const agentEmpty = document.getElementById('agent-empty');
 
 let currentState = null;
+let feedbackTimer = null;
+let recordingPollTimer = null;
+
+function showFeedback(text, kind = 'success') {
+  if (!feedbackBanner) return;
+  if (feedbackTimer) {
+    clearTimeout(feedbackTimer);
+    feedbackTimer = null;
+  }
+  feedbackBanner.textContent = text;
+  feedbackBanner.className = `feedback ${kind === 'error' ? 'error' : 'success'}`;
+  feedbackBanner.hidden = false;
+  feedbackTimer = setTimeout(() => {
+    feedbackBanner.hidden = true;
+    feedbackTimer = null;
+  }, 4500);
+}
+
+function isHttpUrl(url) {
+  return typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'));
+}
+
+function syncRecordingPoll(isRecording) {
+  if (isRecording && !recordingPollTimer) {
+    recordingPollTimer = setInterval(() => {
+      void refresh();
+    }, 1200);
+  } else if (!isRecording && recordingPollTimer) {
+    clearInterval(recordingPollTimer);
+    recordingPollTimer = null;
+  }
+}
 
 function send(message) {
   return new Promise((resolve) => {
@@ -39,6 +79,18 @@ function render(state) {
   statusText.textContent = connected ? 'Connected to Durango Code' : 'Durango Code not running';
   reconnectBtn.hidden = connected;
 
+  const recording = state?.recording || null;
+  if (recording) {
+    recordingSection.hidden = false;
+    const count = Number(recording.stepCount) || 0;
+    recordingStatus.textContent = `Recording flow · ${count} step${count === 1 ? '' : 's'}`;
+    recordingOrigin.textContent = formatUrl(recording.origin || '');
+    saveRecordingBtn.disabled = count === 0;
+  } else {
+    recordingSection.hidden = true;
+  }
+  syncRecordingPoll(Boolean(recording));
+
   const active = state?.activeTab || null;
   if (active && active.url && !active.url.startsWith('chrome://') && !active.url.startsWith('chrome-extension://')) {
     activeSection.hidden = false;
@@ -54,8 +106,11 @@ function render(state) {
       shareBtn.className = 'btn btn-primary';
       shareBtn.textContent = 'Let agent use this tab';
     }
+    const canRecord = connected && !recording && isHttpUrl(active.url);
+    recordBtn.hidden = !canRecord;
   } else {
     activeSection.hidden = true;
+    recordBtn.hidden = true;
   }
 
   const tabs = Array.isArray(state?.agentTabs) ? state.agentTabs : [];
@@ -165,6 +220,55 @@ shareBtn.addEventListener('click', async () => {
     });
   }
   await refresh();
+});
+
+recordBtn.addEventListener('click', async () => {
+  const active = currentState?.activeTab;
+  if (!active) return;
+  recordBtn.disabled = true;
+  const res = await send({ type: 'popup_start_recording', tabId: active.tabId });
+  recordBtn.disabled = false;
+  if (res?.ok) {
+    recordingNameInput.value = '';
+    showFeedback('Recording started — perform the flow in this tab, then click Save Playbook.', 'success');
+  } else {
+    showFeedback(res?.error || 'Could not start recording.', 'error');
+  }
+  await refresh();
+});
+
+saveRecordingBtn.addEventListener('click', async () => {
+  saveRecordingBtn.disabled = true;
+  cancelRecordingBtn.disabled = true;
+  const name = recordingNameInput.value.trim();
+  const res = await send({ type: 'popup_stop_recording', name });
+  saveRecordingBtn.disabled = false;
+  cancelRecordingBtn.disabled = false;
+  if (res?.ok) {
+    recordingNameInput.value = '';
+    const count = Number(res.stepCount) || 0;
+    const secretNote =
+      res.skippedSecretCount > 0
+        ? ` (${res.skippedSecretCount} secret field${res.skippedSecretCount === 1 ? '' : 's'} parameterized)`
+        : '';
+    showFeedback(`Saved playbook (${count} step${count === 1 ? '' : 's'})${secretNote}`, 'success');
+  } else {
+    showFeedback(res?.error || 'Could not save playbook.', 'error');
+  }
+  await refresh();
+});
+
+cancelRecordingBtn.addEventListener('click', async () => {
+  cancelRecordingBtn.disabled = true;
+  await send({ type: 'popup_cancel_recording' });
+  cancelRecordingBtn.disabled = false;
+  recordingNameInput.value = '';
+  showFeedback('Recording cancelled.', 'success');
+  await refresh();
+});
+
+window.addEventListener('unload', () => {
+  syncRecordingPoll(false);
 });
 
 void refresh();
