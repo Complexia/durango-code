@@ -1952,7 +1952,7 @@ try {
         extensionDir: path.resolve('extensions', 'chrome'),
       });
       assert.equal(extStatus.extensionVersion, '1.0.0');
-      assert.equal(extStatus.expectedExtensionVersion, '1.2.2');
+      assert.equal(extStatus.expectedExtensionVersion, '1.2.3');
       assert.equal(extStatus.extensionOutdated, true);
       assert.match(extStatus.detail, /reload extension/i);
 

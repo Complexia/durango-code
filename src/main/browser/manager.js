@@ -6,7 +6,8 @@
 // Each tab has an owner (a thread, `thread:agent` for a Claude Task subagent,
 // or `user`), a controller (`agent` or `user`), one action queue, and its
 // snapshot ref state. Agent tools reach tabs through browser-tools.js.
-import { WebContentsView } from 'electron';
+import { WebContentsView, session as electronSession } from 'electron';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createCdp } from './cdp.js';
@@ -43,8 +44,31 @@ import {
   releaseDownloadPath,
   setBrowserDownloadHandlers,
 } from './security.js';
-import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, waitForNavigation } from './actions.js';
+import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, snapshotTab, waitForNavigation } from './actions.js';
 import { invalidateShadowEngine } from './shadow-engine.js';
+import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
+
+const WARM_POOL_DEFAULT_SIZE = 1;
+const WARM_POOL_MAX_SIZE = 2;
+const WARM_POOL_IDLE_MS = 5 * 60_000;
+
+const cookieDomainMatchesHost = (cookieDomain, hostname) => {
+  const host = String(hostname ?? '').toLowerCase();
+  const raw = String(cookieDomain ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  const domain = raw.startsWith('.') ? raw.slice(1) : raw;
+  if (!domain) return false;
+  return host === domain || host.endsWith(`.${domain}`);
+};
+
+const normalizeElectronSameSite = (value) => {
+  const lower = String(value ?? '').toLowerCase();
+  if (lower === 'no_restriction' || lower === 'none') return 'no_restriction';
+  if (lower === 'lax') return 'lax';
+  if (lower === 'strict') return 'strict';
+  if (lower === 'unspecified') return 'unspecified';
+  return undefined;
+};
 
 const HIDDEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const STATE_DEBOUNCE_MS = 40;
@@ -80,8 +104,19 @@ export const createBrowserManager = ({
   awakeIdleMs = TAB_AWAKE_IDLE_MS,
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
   previewSeenMs = PREVIEW_SEEN_MS,
+  warmPoolSize = WARM_POOL_DEFAULT_SIZE,
+  warmPoolIdleMs = WARM_POOL_IDLE_MS,
 }) => {
   const tabs = new Map(); // id -> tab
+  const maxWarmPoolSize = Math.min(
+    WARM_POOL_MAX_SIZE,
+    Math.max(0, Number.isFinite(Number(warmPoolSize)) ? Math.round(Number(warmPoolSize)) : WARM_POOL_DEFAULT_SIZE)
+  );
+  const warmPool = []; // Pre-warmed hidden blank WebContentsViews (never in `tabs` or `state()`)
+  let warmPoolIdleTimer = null;
+  let warmPoolScheduled = false;
+  let browserUsedOnce = false;
+  let disposed = false;
   // Agent tabs closed for sitting unused, so a later call naming one says why.
   const MAX_IDLE_CLOSED_TAB_IDS = 500;
   const idleClosedTabIds = new Set();
@@ -253,17 +288,160 @@ export const createBrowserManager = ({
     tab.humanInputUntil = Date.now() + HUMAN_INPUT_GRACE_MS;
   };
 
-  // `adoptWebContents`: a popup's WebContents created by Electron for
-  // window.open / target=_blank (it is already loading its URL).
-  const createTab = ({ ownerKey, threadId = null, agentId = null, projectPath = null, openedBy, controller, fullAccess = false, adoptWebContents = null }) => {
-    const limits = checkTabLimits(tabs.values(), ownerKey);
-    if (!limits.ok) throw new Error(limits.reason);
+  // ---- Pre-warmed tab pool ------------------------------------------------------
+
+  const destroyWarmEntry = (entry) => {
+    if (!entry) return;
+    try {
+      entry.cleanupWarmListeners?.();
+    } catch {}
+    try {
+      entry.cdp?.detach();
+    } catch {}
+    try {
+      const wc = entry.view?.webContents;
+      if (wc && !wc.isDestroyed()) wc.close();
+    } catch {}
+  };
+
+  const drainWarmPool = () => {
+    if (warmPoolIdleTimer) {
+      clearTimeout(warmPoolIdleTimer);
+      warmPoolIdleTimer = null;
+    }
+    while (warmPool.length > 0) {
+      destroyWarmEntry(warmPool.pop());
+    }
+  };
+
+  const scheduleWarmPoolIdleDrain = () => {
+    if (warmPoolIdleTimer) {
+      clearTimeout(warmPoolIdleTimer);
+      warmPoolIdleTimer = null;
+    }
+    if (disposed || warmPool.length === 0) return;
+    warmPoolIdleTimer = setTimeout(() => {
+      warmPoolIdleTimer = null;
+      drainWarmPool();
+    }, warmPoolIdleMs);
+    warmPoolIdleTimer.unref?.();
+  };
+
+  const createWarmEntry = () => {
     getBrowserSession();
     const view = new WebContentsView({
       webPreferences: browserGuestWebPreferences(),
-      ...(adoptWebContents ? { webContents: adoptWebContents } : {}),
     });
     view.setBackgroundColor('#ffffff');
+    // Note: Do NOT call setBounds/setVisible(false) before attachToWindow() adds
+    // the view to a BrowserWindow, or Electron keeps a 0×0 viewport.
+    const wc = view.webContents;
+    const hooks = { current: null };
+    const entry = {
+      view,
+      hooks,
+      crashed: false,
+      autoAttachEnabled: false,
+      cdp: null,
+      cleanupWarmListeners: null,
+    };
+    const evictSelf = () => {
+      entry.crashed = true;
+      const idx = warmPool.indexOf(entry);
+      if (idx !== -1) warmPool.splice(idx, 1);
+      destroyWarmEntry(entry);
+    };
+    const onGone = () => evictSelf();
+    const onDestroyed = () => {
+      const idx = warmPool.indexOf(entry);
+      if (idx !== -1) warmPool.splice(idx, 1);
+    };
+    wc.on('render-process-gone', onGone);
+    wc.once('destroyed', onDestroyed);
+    entry.cleanupWarmListeners = () => {
+      wc.removeListener('render-process-gone', onGone);
+      wc.removeListener('destroyed', onDestroyed);
+    };
+    entry.cdp = createCdp(wc, {
+      hasOpenDialog: () => hooks.current?.hasOpenDialog?.() ?? false,
+      onAutoAttachChange: (enabled) => {
+        entry.autoAttachEnabled = Boolean(enabled);
+        hooks.current?.onAutoAttachChange?.(enabled);
+      },
+      onDetach: (reason) => hooks.current?.onDetach?.(reason),
+      onDialog: (dialog) => hooks.current?.onDialog?.(dialog),
+      onNavigationStarted: (url) => hooks.current?.onNavigationStarted?.(url),
+      onMainFrameNavigated: (url, frame) => hooks.current?.onMainFrameNavigated?.(url, frame),
+      onConsole: (params) => hooks.current?.onConsole?.(params),
+      onNetworkRequest: (params) => hooks.current?.onNetworkRequest?.(params),
+      onNetworkResponse: (params) => hooks.current?.onNetworkResponse?.(params),
+      onNetworkFinished: (params) => hooks.current?.onNetworkFinished?.(params),
+      onNetworkFailed: (params) => hooks.current?.onNetworkFailed?.(params),
+      onTargetAttached: (params, parentSessionId) => hooks.current?.onTargetAttached?.(params, parentSessionId),
+      onTargetDetached: (params) => hooks.current?.onTargetDetached?.(params),
+    });
+    wc.loadURL('about:blank').catch(() => {});
+    void entry.cdp.attach().catch(() => {});
+    return entry;
+  };
+
+  const replenishWarmPool = () => {
+    if (disposed || !browserUsedOnce || maxWarmPoolSize <= 0) return;
+    if (warmPool.length >= maxWarmPoolSize || warmPoolScheduled) return;
+    warmPoolScheduled = true;
+    const timer = setTimeout(() => {
+      warmPoolScheduled = false;
+      if (disposed || !browserUsedOnce || maxWarmPoolSize <= 0) return;
+      while (warmPool.length < maxWarmPoolSize) {
+        try {
+          const entry = createWarmEntry();
+          if (disposed) {
+            destroyWarmEntry(entry);
+            return;
+          }
+          warmPool.push(entry);
+        } catch {
+          break;
+        }
+      }
+      scheduleWarmPoolIdleDrain();
+    }, 0);
+    timer.unref?.();
+  };
+
+  const popHealthyWarmEntry = () => {
+    while (warmPool.length > 0) {
+      const entry = warmPool.shift();
+      if (!entry || entry.crashed || entry.view.webContents.isDestroyed()) {
+        destroyWarmEntry(entry);
+        continue;
+      }
+      try {
+        entry.cleanupWarmListeners?.();
+      } catch {}
+      scheduleWarmPoolIdleDrain();
+      return entry;
+    }
+    return null;
+  };
+
+  // `adoptWebContents`: a popup's WebContents created by Electron for
+  // window.open / target=_blank (it is already loading its URL).
+  // `warmEntry`: a pre-warmed blank WebContentsView popped from `warmPool`.
+  const createTab = ({ ownerKey, threadId = null, agentId = null, projectPath = null, openedBy, controller, fullAccess = false, adoptWebContents = null, warmEntry = null }) => {
+    const limits = checkTabLimits(tabs.values(), ownerKey);
+    if (!limits.ok) {
+      if (warmEntry) destroyWarmEntry(warmEntry);
+      throw new Error(limits.reason);
+    }
+    getBrowserSession();
+    const view = warmEntry
+      ? warmEntry.view
+      : new WebContentsView({
+          webPreferences: browserGuestWebPreferences(),
+          ...(adoptWebContents ? { webContents: adoptWebContents } : {}),
+        });
+    if (!warmEntry) view.setBackgroundColor('#ffffff');
     const id = `t${nextTabNumber}`;
     nextTabNumber += 1;
     const tab = {
@@ -288,7 +466,10 @@ export const createBrowserManager = ({
       capturedResponseBytes: 0,
       pendingCapturableRequests: new Map(),
       captureEpoch: 0,
-      autoAttachEnabled: false,
+      autoAttachEnabled: warmEntry ? Boolean(warmEntry.autoAttachEnabled) : false,
+      turboActive: false,
+      turboAllowImages: false,
+      turboScriptId: null,
       oopifSessions: new Map(),
       oopifOwnerNodes: new Map(),
       enabledOopifSessions: new Set(),
@@ -429,7 +610,7 @@ export const createBrowserManager = ({
         setDialog(null);
       },
     });
-    tab.cdp = createCdp(wc, {
+    const cdpCallbacks = {
       hasOpenDialog: () => Boolean(tab.dialog),
       onAutoAttachChange: (enabled) => {
         tab.autoAttachEnabled = Boolean(enabled);
@@ -437,6 +618,9 @@ export const createBrowserManager = ({
       onDetach: () => {
         tab.autoAttachEnabled = false;
         tab.focusEmulated = false;
+        tab.turboActive = false;
+        tab.turboAllowImages = false;
+        tab.turboScriptId = null;
         invalidateShadowEngine(tab);
         tab.inFlightNetwork.clear();
         tab.captureEpoch = (tab.captureEpoch || 0) + 1;
@@ -564,7 +748,13 @@ export const createBrowserManager = ({
           tab.enabledOopifSessions.delete(params.sessionId);
         }
       },
-    });
+    };
+    if (warmEntry) {
+      warmEntry.hooks.current = cdpCallbacks;
+      tab.cdp = warmEntry.cdp;
+    } else {
+      tab.cdp = createCdp(wc, cdpCallbacks);
+    }
     attachGuestPolicy(wc, {
       getProjectPath: () => tab.projectPath,
       getFullAccess: () => tab.fullAccess,
@@ -643,8 +833,9 @@ export const createBrowserManager = ({
       if (tabs.get(tab.id) === tab) closeTab(tab);
     });
     // Give the tab a document (and renderer) right away, then attach CDP so a
-    // dialog the page opens on load is tracked. An adopted popup is already loading.
-    if (!adoptWebContents) wc.loadURL('about:blank').catch(() => {});
+    // dialog the page opens on load is tracked. Adopted popups and pre-warmed
+    // tabs already have a document & renderer.
+    if (!adoptWebContents && !warmEntry) wc.loadURL('about:blank').catch(() => {});
     void tab.cdp.attach().catch(() => {});
     tabs.set(id, tab);
     attachToWindow(tab);
@@ -732,7 +923,49 @@ export const createBrowserManager = ({
     }, idleCloseMs);
   };
 
-  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, postBody = null, referrer = null, caller = null } = {}) => {
+  const waitForTurboNavigation = async (tab, url, { timeoutMs, signal } = {}) => {
+    const wc = tab.view.webContents;
+    const landmarkController = new AbortController();
+    const onExternalAbort = () => landmarkController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) landmarkController.abort(signal.reason);
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    let failedResult = null;
+    let resolveFail = null;
+    const failPromise = new Promise((resolve) => {
+      resolveFail = resolve;
+    });
+    const onFail = (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame && errorCode !== -3) {
+        failedResult = { status: 'failed', errorCode, errorDescription, url: validatedURL };
+        landmarkController.abort(new Error('did-fail-load'));
+        resolveFail?.(failedResult);
+      }
+    };
+    wc.on('did-fail-load', onFail);
+    try {
+      const landmark = await Promise.race([
+        waitForTurboLandmark(tab, {
+          timeoutMs,
+          signal: landmarkController.signal,
+          ignoreBlank: url !== 'about:blank',
+        }).then((res) => ({ kind: 'landmark', res })),
+        failPromise.then((res) => ({ kind: 'fail', res })),
+      ]);
+      if (failedResult || landmark.kind === 'fail') {
+        return failedResult || landmark.res;
+      }
+      if (landmark.res.settled) return { status: 'loaded', turboReason: landmark.res.reason };
+      if (landmark.res.reason === 'aborted') return { status: 'aborted' };
+      return { status: 'timeout' };
+    } finally {
+      wc.removeListener('did-fail-load', onFail);
+      signal?.removeEventListener?.('abort', onExternalAbort);
+    }
+  };
+
+  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, postBody = null, referrer = null, caller = null, turbo, allowImages = false, signal } = {}) => {
     const url = normalizeBrowserUrl(rawUrl);
     const fullAccess =
       caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);
@@ -746,7 +979,23 @@ export const createBrowserManager = ({
     if (!tab.dialog) {
       await tab.cdp.attach().catch(() => {});
     }
+    if (turbo === true) {
+      await enableTurboMode(tab, { allowImages });
+    } else if (turbo === false && tab.turboActive) {
+      await disableTurboMode(tab);
+    }
     const timeout = navigationTimeout(timeoutMs);
+    if (turbo === true && waitUntil !== 'none') {
+      const turboTimeout = timeoutMs !== undefined ? timeout : 4_000;
+      const turboWaiter = waitForTurboNavigation(tab, url, { timeoutMs: turboTimeout, signal });
+      // loadURL rejects for aborted/failed loads; the waiter reports those.
+      wc.loadURL(url, loadOptionsFor({ postBody, referrer })).catch(() => {});
+      const result = await turboWaiter;
+      if (result.status === 'aborted') {
+        return describeNavigation(tab, { status: 'failed', errorCode: -3, errorDescription: 'ERR_ABORTED', url }, turboTimeout);
+      }
+      return describeNavigation(tab, result, turboTimeout);
+    }
     const waiter = waitForNavigation(wc, { waitUntil, timeoutMs: timeout });
     // loadURL rejects for aborted/failed loads; the waiter reports those.
     wc.loadURL(url, loadOptionsFor({ postBody, referrer })).catch(() => {});
@@ -926,7 +1175,9 @@ export const createBrowserManager = ({
     return result;
   };
 
-  const openTabForAgent = async (caller, { url, waitUntil, timeoutMs } = {}) => {
+  const openTabForAgent = async (caller, { url, waitUntil, timeoutMs, turbo, allowImages = false, signal } = {}) => {
+    browserUsedOnce = true;
+    const warmEntry = popHealthyWarmEntry();
     const tab = createTab({
       ownerKey: ownerKeyFor(caller),
       threadId: caller.threadId,
@@ -935,17 +1186,351 @@ export const createBrowserManager = ({
       openedBy: 'agent',
       controller: 'agent',
       fullAccess: (caller.accessMode ?? 'full-access') === 'full-access',
+      warmEntry,
     });
+    replenishWarmPool();
     touch(tab, caller);
     emitEvent({ type: 'agent-opened', tabId: tab.id, threadId: tab.threadId });
     if (!url || normalizeBrowserUrl(url) === 'about:blank') {
+      if (turbo === true) {
+        await enableTurboMode(tab, { allowImages });
+      }
       return { tab, text: `Opened tab ${tab.id} (blank).` };
     }
     try {
-      const navigation = await runOnTab(tab, caller, () => loadUrl(tab, url, { waitUntil, timeoutMs }), { mutating: true });
+      const navigation = await runOnTab(
+        tab,
+        caller,
+        () => loadUrl(tab, url, { waitUntil, timeoutMs, turbo, allowImages, signal }),
+        { mutating: true }
+      );
       return { tab, text: `Opened tab ${tab.id}. ${navigation.text}`, ok: navigation.ok };
     } catch (error) {
       return { tab, text: `Opened tab ${tab.id}, but: ${error?.message ?? error}`, ok: false };
+    }
+  };
+
+  // ---- Ephemeral Ghost Tab Execution --------------------------------------------
+
+  const runGhostTabTask = async ({
+    url: rawUrl,
+    cookies = [],
+    turbo = true,
+    allowImages = false,
+    mode = 'text',
+    query = '',
+    maxChars = 4_000,
+    maxLines = 80,
+    interactiveOnly = false,
+    timeoutMs = 12_000,
+    signal,
+  } = {}) => {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        cancelled: true,
+        url: String(rawUrl ?? ''),
+        title: '',
+        text: '',
+        error: 'Aborted before launch.',
+      };
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(String(rawUrl ?? '').trim());
+    } catch {
+      return {
+        ok: false,
+        cancelled: false,
+        url: String(rawUrl ?? ''),
+        title: '',
+        text: '',
+        error: `Invalid ghost tab URL: ${JSON.stringify(rawUrl)}.`,
+      };
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return {
+        ok: false,
+        cancelled: false,
+        url: parsedUrl.href,
+        title: '',
+        text: '',
+        error: `Ghost tabs only allow http: and https: URLs (blocked ${parsedUrl.protocol}).`,
+      };
+    }
+
+    const effectiveTimeoutMs = Math.min(30_000, Math.max(500, Math.round(Number(timeoutMs) || 12_000)));
+    const deadline = Date.now() + effectiveTimeoutMs;
+    const randomId = crypto.randomBytes(12).toString('hex');
+    const partition = `durango-ghost-${randomId}`;
+    const ses = electronSession.fromPartition(partition, { cache: false });
+
+    try {
+      ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+      ses.setPermissionCheckHandler(() => false);
+      ses.setDevicePermissionHandler?.(() => false);
+      ses.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
+      ses.on('will-download', (_event, item) => {
+        try {
+          item.cancel();
+        } catch {}
+      });
+    } catch {}
+
+    let view = null;
+    let wc = null;
+    let ghostTab = null;
+    const taskController = new AbortController();
+    const onExternalAbort = () => {
+      taskController.abort(signal?.reason);
+      try {
+        if (wc && !wc.isDestroyed()) wc.stop();
+      } catch {}
+    };
+    if (signal) {
+      if (signal.aborted) taskController.abort(signal.reason);
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const hardTimer = setTimeout(() => {
+      taskController.abort(new Error(`Ghost tab timed out after ${effectiveTimeoutMs}ms.`));
+      try {
+        if (wc && !wc.isDestroyed()) wc.stop();
+      } catch {}
+    }, effectiveTimeoutMs);
+    hardTimer.unref?.();
+
+    try {
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        for (const cookie of cookies) {
+          if (taskController.signal.aborted) break;
+          if (!cookie || typeof cookie !== 'object' || !cookie.name) continue;
+          if (!cookieDomainMatchesHost(cookie.domain, parsedUrl.hostname)) continue;
+          const cookieHost = cookie.domain
+            ? String(cookie.domain).replace(/^\./, '')
+            : parsedUrl.hostname;
+          const cookiePath = typeof cookie.path === 'string' && cookie.path.startsWith('/') ? cookie.path : '/';
+          const cookieScheme = cookie.secure ? 'https:' : parsedUrl.protocol;
+          const details = {
+            url: `${cookieScheme}//${cookieHost}${cookiePath}`,
+            name: String(cookie.name),
+            value: String(cookie.value ?? ''),
+            path: cookiePath,
+            secure: Boolean(cookie.secure),
+            httpOnly: Boolean(cookie.httpOnly),
+          };
+          if (cookie.domain && !cookie.hostOnly) details.domain = String(cookie.domain);
+          const sameSite = normalizeElectronSameSite(cookie.sameSite);
+          if (sameSite) details.sameSite = sameSite;
+          if (typeof cookie.expirationDate === 'number' && Number.isFinite(cookie.expirationDate)) {
+            details.expirationDate = cookie.expirationDate;
+          }
+          try {
+            await ses.cookies.set(details);
+          } catch {}
+        }
+      }
+
+      if (taskController.signal.aborted) {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: parsedUrl.href,
+          title: '',
+          text: '',
+          error: signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
+        };
+      }
+
+      view = new WebContentsView({
+        webPreferences: {
+          session: ses,
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          nodeIntegrationInSubFrames: false,
+          webSecurity: true,
+          allowRunningInsecureContent: false,
+          backgroundThrottling: false,
+          spellcheck: false,
+          safeDialogs: true,
+          navigateOnDragDrop: false,
+        },
+      });
+      view.setBackgroundColor('#ffffff');
+      view.setBounds(HIDDEN_BOUNDS);
+      view.setVisible(false);
+      wc = view.webContents;
+
+      attachGuestPolicy(wc, {
+        getProjectPath: () => null,
+        getFullAccess: () => false,
+        onBlocked: () => {},
+        onPopup: () => null,
+      });
+
+      ghostTab = {
+        id: `g-${randomId.slice(0, 8)}`,
+        backend: 'builtin',
+        view,
+        refs: createRefState(),
+        shadowWorld: null,
+        shadowLastTree: null,
+        autoAttachEnabled: false,
+        turboActive: false,
+        turboAllowImages: false,
+        turboScriptId: null,
+        oopifSessions: new Map(),
+        oopifOwnerNodes: new Map(),
+        enabledOopifSessions: new Set(),
+        secretTaintedNodes: new Map(),
+        secretTaintedByEval: false,
+        dialog: null,
+        navEpoch: 0,
+        cdp: null,
+        guestDialogs: null,
+      };
+
+      ghostTab.guestDialogs = routeGuestDialogs(wc, {
+        onOpen: () => {
+          // Immediately dismiss any modal JS dialog so a ghost tab never hangs.
+          try {
+            ghostTab.guestDialogs?.cancelAll();
+          } catch {}
+        },
+        onClose: () => {},
+      });
+
+      ghostTab.cdp = createCdp(wc, {
+        hasOpenDialog: () => false,
+        onAutoAttachChange: (enabled) => {
+          ghostTab.autoAttachEnabled = Boolean(enabled);
+        },
+        onNavigationStarted: () => {
+          ghostTab.navEpoch += 1;
+        },
+        onMainFrameNavigated: () => {
+          ghostTab.navEpoch += 1;
+          invalidateShadowEngine(ghostTab);
+          ghostTab.oopifSessions.clear();
+          ghostTab.oopifOwnerNodes.clear();
+          ghostTab.enabledOopifSessions.clear();
+          invalidateRefs(ghostTab.refs, 'navigation');
+        },
+        onTargetAttached: (params, parentSessionId = null) => {
+          if (params?.sessionId && params?.targetInfo) {
+            ghostTab.oopifSessions.set(params.sessionId, {
+              targetId: params.targetInfo.targetId,
+              type: params.targetInfo.type,
+              url: params.targetInfo.url || '',
+              parentSessionId: parentSessionId || null,
+            });
+          }
+        },
+        onTargetDetached: (params) => {
+          if (params?.sessionId) {
+            ghostTab.oopifSessions.delete(params.sessionId);
+            ghostTab.oopifOwnerNodes.delete(params.sessionId);
+            ghostTab.enabledOopifSessions.delete(params.sessionId);
+          }
+        },
+      });
+
+      await ghostTab.cdp.attach();
+      if (turbo !== false) {
+        await enableTurboMode(ghostTab, { allowImages });
+      }
+
+      const remainingForNav = Math.max(250, deadline - Date.now());
+      let navResult;
+      if (turbo !== false) {
+        const navPromise = waitForTurboNavigation(ghostTab, parsedUrl.href, {
+          timeoutMs: remainingForNav,
+          signal: taskController.signal,
+        });
+        wc.loadURL(parsedUrl.href).catch(() => {});
+        navResult = await navPromise;
+      } else {
+        const waiter = waitForNavigation(wc, { waitUntil: 'load', timeoutMs: remainingForNav });
+        const onAbortWait = () => waiter.cancel();
+        taskController.signal.addEventListener('abort', onAbortWait, { once: true });
+        wc.loadURL(parsedUrl.href).catch(() => {});
+        try {
+          navResult = await Promise.race([
+            waiter.promise,
+            new Promise((resolve) => {
+              if (taskController.signal.aborted) resolve({ status: 'aborted' });
+              else taskController.signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true });
+            }),
+          ]);
+        } finally {
+          taskController.signal.removeEventListener('abort', onAbortWait);
+        }
+      }
+
+      if (taskController.signal.aborted || navResult?.status === 'aborted') {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href,
+          title: wc.isDestroyed() ? '' : wc.getTitle() || '',
+          text: '',
+          error: signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
+        };
+      }
+
+      if (navResult?.status === 'failed') {
+        return {
+          ok: false,
+          cancelled: false,
+          url: navResult.url || parsedUrl.href,
+          title: wc.isDestroyed() ? '' : wc.getTitle() || '',
+          text: '',
+          error: `${navResult.errorDescription || 'Navigation failed'} (${navResult.errorCode})`,
+        };
+      }
+
+      const snap = await snapshotTab(ghostTab, {
+        mode: mode === 'outline' ? 'outline' : 'text',
+        query: typeof query === 'string' ? query : '',
+        maxChars,
+        maxLines,
+        interactiveOnly: Boolean(interactiveOnly),
+      });
+
+      return {
+        ok: true,
+        cancelled: false,
+        url: snap.url || (wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href),
+        title: snap.title || (wc.isDestroyed() ? '' : wc.getTitle() || ''),
+        text: snap.text || '',
+        refCount: snap.refCount || 0,
+        lineCount: snap.lineCount || 0,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        cancelled: Boolean(signal?.aborted),
+        url: wc && !wc.isDestroyed() ? wc.getURL() || parsedUrl.href : parsedUrl.href,
+        title: wc && !wc.isDestroyed() ? wc.getTitle() || '' : '',
+        text: '',
+        error: signal?.aborted ? 'Cancelled.' : error?.message ?? String(error),
+      };
+    } finally {
+      clearTimeout(hardTimer);
+      signal?.removeEventListener?.('abort', onExternalAbort);
+      try {
+        ghostTab?.guestDialogs?.cancelAll();
+      } catch {}
+      try {
+        ghostTab?.cdp?.detach();
+      } catch {}
+      try {
+        if (wc && !wc.isDestroyed()) wc.close();
+      } catch {}
+      await ses.clearStorageData().catch(() => {});
+      await ses.clearCache().catch(() => {});
+      await ses.clearAuthCache?.().catch?.(() => {});
     }
   };
 
@@ -1246,6 +1831,20 @@ export const createBrowserManager = ({
     } catch {}
   })();
 
+  const dispose = () => {
+    disposed = true;
+    drainWarmPool();
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+    for (const tab of [...tabs.values()]) closeTab(tab);
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+    }
+  };
+
   return {
     tabs,
     get parents() {
@@ -1259,22 +1858,14 @@ export const createBrowserManager = ({
     resolveTabForCaller,
     runOnTab,
     openTabForAgent,
+    runGhostTabTask,
     tabsVisibleTo,
     touch,
     applyLayout,
     userActions,
     emitEvent,
     scheduleState,
-    closeAll: () => {
-      if (stateTimer) {
-        clearTimeout(stateTimer);
-        stateTimer = null;
-      }
-      for (const tab of [...tabs.values()]) closeTab(tab);
-      if (stateTimer) {
-        clearTimeout(stateTimer);
-        stateTimer = null;
-      }
-    },
+    closeAll: dispose,
+    dispose,
   };
 };

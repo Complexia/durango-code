@@ -1748,6 +1748,17 @@ type OrionCodexBrowserIntegrationStatus = {
     action?: 'recorded' | 'saved' | 'deleted' | 'updated';
   };
 
+  type OrionBrowserGhostDomainEntry = {
+    domain: string;
+    addedAt: string;
+  };
+
+  type OrionBrowserGhostDomainsChangedEvent = {
+    action?: 'added' | 'removed';
+    domain?: string | null;
+    domains?: OrionBrowserGhostDomainEntry[];
+  };
+
   type OrionBrowserResult = { ok: boolean; error?: string };
 
   type OrionBrowserApi = {
@@ -1778,6 +1789,17 @@ type OrionCodexBrowserIntegrationStatus = {
     openChromeExtensionFolder: () => Promise<OrionBrowserResult & { path?: string }>;
     listPlaybooks: (opts?: { origin?: string; query?: string }) => Promise<{ ok: boolean; playbooks: OrionBrowserPlaybookSummary[]; error?: string }>;
     deletePlaybook: (id: string) => Promise<OrionBrowserResult & { deleted?: boolean }>;
+    listGhostDomains: () => Promise<{ ok: boolean; domains: OrionBrowserGhostDomainEntry[]; error?: string }>;
+    setGhostDomain: (input: {
+      domain: string;
+      allowed: boolean;
+    }) => Promise<
+      OrionBrowserResult & {
+        domain?: string | null;
+        removed?: boolean;
+        domains: OrionBrowserGhostDomainEntry[];
+      }
+    >;
   };
 
   interface Window {
@@ -3113,6 +3135,7 @@ type OrionCodexBrowserIntegrationStatus = {
       onBrowserState: (callback: (state: OrionBrowserState) => void) => () => void;
       onBrowserChromeState: (callback: (state: OrionChromeBridgeState) => void) => () => void;
       onBrowserPlaybooksChanged: (callback: (event: OrionBrowserPlaybooksChangedEvent) => void) => () => void;
+      onBrowserGhostDomainsChanged: (callback: (event: OrionBrowserGhostDomainsChangedEvent) => void) => () => void;
       onUserAction: (
         callback: (
           request:

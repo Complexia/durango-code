@@ -1333,6 +1333,15 @@ function applyShareChangeSync(tabId, shared) {
   return { tabId, sharedByUser: shared, controller, shouldDetach: !shared };
 }
 
+function cookieMatchesHostname(cookie, targetHost) {
+  const rawDomain = String(cookie?.domain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '');
+  if (!rawDomain || !targetHost) return false;
+  return targetHost === rawDomain || targetHost.endsWith(`.${rawDomain}`);
+}
+
 // ---- RPC handlers ----------------------------------------------------------
 
 async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
@@ -1663,6 +1672,71 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       if (applied.shouldDetach) await detachDebugger(tabId);
       await saveState();
       return { tabId, sharedByUser: applied.sharedByUser, controller: applied.controller };
+    }
+
+    case 'get_domain_cookies': {
+      const rawOrigin = String(params.origin ?? '').trim();
+      let parsedOrigin;
+      try {
+        parsedOrigin = new URL(rawOrigin);
+      } catch {
+        throw new Error('get_domain_cookies requires a valid http(s) origin.');
+      }
+      if (
+        (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') ||
+        !parsedOrigin.hostname
+      ) {
+        throw new Error('get_domain_cookies requires a valid http(s) origin.');
+      }
+      const targetOrigin = parsedOrigin.origin;
+      const targetHost = parsedOrigin.hostname.toLowerCase();
+
+      const allTabs = await chrome.tabs.query({});
+      let chosenTab = null;
+      let chosenPriority = -1;
+      for (const tab of allTabs) {
+        if (typeof tab?.id !== 'number' || typeof tab.url !== 'string' || !tab.url) continue;
+        let tabUrl;
+        try {
+          tabUrl = new URL(tab.url);
+        } catch {
+          continue;
+        }
+        if (tabUrl.origin !== targetOrigin) continue;
+        const meta = trackedTabs.get(tab.id);
+        const isTracked = Boolean(meta && (meta.agentOwned || meta.sharedByUser));
+        const isAttached = attachedTabs.has(tab.id);
+        const priority = (isAttached ? 2 : 0) + (isTracked ? 1 : 0);
+        if (priority > chosenPriority) {
+          chosenTab = tab;
+          chosenPriority = priority;
+          if (priority === 3) break;
+        }
+      }
+
+      if (!chosenTab) {
+        return { ok: true, cookies: [], note: 'no_matching_tab' };
+      }
+
+      const tabId = chosenTab.id;
+      const wasAttached = attachedTabs.has(tabId);
+      let attachedTemporarily = false;
+      if (!wasAttached) {
+        await ensureDebuggerAttached(tabId);
+        attachedTemporarily = true;
+      }
+      try {
+        const res = await chrome.debugger.sendCommand({ tabId }, 'Network.getCookies', {
+          urls: [targetOrigin],
+        });
+        const rawCookies = Array.isArray(res?.cookies) ? res.cookies : [];
+        const cookies = rawCookies.filter((cookie) => cookieMatchesHostname(cookie, targetHost));
+        return { ok: true, cookies };
+      } finally {
+        if (attachedTemporarily) {
+          await detachDebugger(tabId);
+        }
+      }
     }
 
     default:

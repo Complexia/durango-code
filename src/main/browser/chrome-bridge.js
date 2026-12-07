@@ -36,6 +36,7 @@ import {
 } from './network-capture.js';
 import { invalidateShadowEngine } from './shadow-engine.js';
 import { compileTrajectoryToPlaybook, savePlaybook } from './playbooks.js';
+import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
 export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
 // Deterministic extension ID derived from the RSA-2048 public key in
@@ -1377,7 +1378,11 @@ export const createChromeBridge = ({
     }
   };
 
-  const loadUrl = async (tab, rawUrl, { waitUntil = 'load', timeoutMs, caller = null } = {}) => {
+  const loadUrl = async (
+    tab,
+    rawUrl,
+    { waitUntil = 'load', timeoutMs, caller = null, turbo, allowImages = false, signal } = {}
+  ) => {
     const url = normalizeBrowserUrl(rawUrl);
     const fullAccess =
       caller?.accessMode !== undefined ? caller.accessMode === 'full-access' : Boolean(tab.fullAccess);
@@ -1386,7 +1391,16 @@ export const createChromeBridge = ({
     if (!verdict.ok) throw new Error(verdict.reason);
     const timeout = navigationTimeout(timeoutMs);
     await tab.cdp.attach().catch(() => {});
-    const waiter = waitForChromeNavigation(tab, { waitUntil, timeoutMs: timeout });
+    if (turbo === true) {
+      await enableTurboMode(tab, { allowImages: allowImages === true }).catch(() => {});
+    } else if (turbo === false && tab.turboActive) {
+      await disableTurboMode(tab).catch(() => {});
+    }
+    const useTurboSettle = turbo === true && waitUntil !== 'none';
+    const waiter = waitForChromeNavigation(tab, {
+      waitUntil: useTurboSettle ? 'domcontentloaded' : waitUntil,
+      timeoutMs: timeout,
+    });
     tab.loading = true;
     try {
       const nav = await tab.cdp.send('Page.navigate', { url }, timeout);
@@ -1407,6 +1421,9 @@ export const createChromeBridge = ({
       }
     }
     const result = await waiter.promise;
+    if (useTurboSettle && result.status === 'ok') {
+      await waitForTurboLandmark(tab, { timeoutMs: Math.min(timeout, 4_000), signal }).catch(() => {});
+    }
     tab.loading = false;
     return describeNavigation(tab, result, timeout);
   };
@@ -2199,7 +2216,10 @@ export const createChromeBridge = ({
     return result;
   };
 
-  const openTabForAgent = async (caller, { url, waitUntil = 'load', timeoutMs } = {}) => {
+  const openTabForAgent = async (
+    caller,
+    { url, waitUntil = 'load', timeoutMs, turbo, allowImages = false, signal } = {}
+  ) => {
     if (!isConnected()) {
       throw new Error(
         'The Durango Chrome Extension is not connected. Open Settings → Computer Use → Browser use to install the Native Host and load the Durango Chrome Extension in Chrome.'
@@ -2248,7 +2268,7 @@ export const createChromeBridge = ({
       const navigation = await runOnTab(
         tab,
         caller,
-        () => loadUrl(tab, targetUrl, { waitUntil, timeoutMs, caller }),
+        () => loadUrl(tab, targetUrl, { waitUntil, timeoutMs, caller, turbo, allowImages, signal }),
         { mutating: true }
       );
       return { tab, text: `Opened Chrome tab ${tab.id}. ${navigation.text}`, ok: navigation.ok };
@@ -2288,6 +2308,22 @@ export const createChromeBridge = ({
       void closeTab(tab).catch(() => {});
     }
     return { ok: true };
+  };
+
+  const getCookiesForOrigin = async (origin) => {
+    const raw = String(origin ?? '').trim();
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error('getCookiesForOrigin requires a valid http(s) origin.');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      throw new Error('getCookiesForOrigin requires a valid http(s) origin.');
+    }
+    if (!isConnected()) return [];
+    const res = await rpc('get_domain_cookies', { origin: parsed.origin }, 5_000);
+    return Array.isArray(res?.cookies) ? res.cookies : [];
   };
 
   const setThreadParents = (map) => {
@@ -2330,6 +2366,7 @@ export const createChromeBridge = ({
     navigateHistory,
     closeTab,
     closeThreadTabs,
+    getCookiesForOrigin,
     setThreadParents,
   };
 };

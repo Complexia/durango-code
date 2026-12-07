@@ -72,6 +72,13 @@ import {
   executeWebMcpTool,
   formatApiDiscoveryOutput,
 } from './browser/api-shortcut.js';
+import {
+  GHOST_DEFAULT_CONCURRENCY,
+  GHOST_MAX_CONCURRENCY,
+  GHOST_MAX_URLS,
+  runParallelGhostBatch,
+} from './browser/ghost-workers.js';
+import { isGhostDomainAllowed } from './browser/ghost-domains.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -197,6 +204,14 @@ export const BROWSER_TOOLS = [
           enum: ['builtin', 'chrome'],
           description: 'Which browser to open the tab in: "builtin" (default, isolated panel) or "chrome" (user\'s signed-in Chrome via the Durango Chrome Extension).',
         },
+        turbo: {
+          type: 'boolean',
+          description: 'Enable Turbo non-visual fast navigation (blocks trackers/fonts/media/images, disables CSS animations, settles at primary landmark for 200–400ms loads).',
+        },
+        allow_images: {
+          type: 'boolean',
+          description: 'When `turbo` is true, keep images enabled while still blocking trackers, fonts, and media.',
+        },
         snapshot: snapshotDefaultTrueProperty,
         ...snapshotFilterProperties,
       },
@@ -206,7 +221,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_navigate',
     description:
-      'Navigate a tab to a URL, or go back, forward or reload it. Returns an inline snapshot unless `wait_until: "none"` or `snapshot: false` (supports `mode: "text"`, `interactive_only`, `query`, and `max_chars` to avoid follow-up snapshots or oversized outlines).',
+      'Navigate a tab to a URL, or go back, forward or reload it. Returns an inline snapshot unless `wait_until: "none"` or `snapshot: false` (supports `turbo: true`, `mode: "text"`, `interactive_only`, `query`, and `max_chars` to avoid follow-up snapshots or oversized outlines).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -219,6 +234,14 @@ export const BROWSER_TOOLS = [
           description: 'When to return: after the load event (default), after DOMContentLoaded, or right away.',
         },
         timeout_ms: { type: 'integer', minimum: 100, maximum: 30000, description: 'How long to wait for the page (default 15000, at most 30000).' },
+        turbo: {
+          type: 'boolean',
+          description: 'Enable (true) or disable (false) Turbo fast non-visual navigation on this tab.',
+        },
+        allow_images: {
+          type: 'boolean',
+          description: 'When `turbo` is true, keep images enabled while still blocking trackers, fonts, and media.',
+        },
         snapshot: snapshotDefaultTrueProperty,
         ...snapshotFilterProperties,
       },
@@ -745,6 +768,67 @@ export const BROWSER_TOOLS = [
         limit: { type: 'integer', minimum: 1, description: 'Maximum endpoints (discover) or JSON array items (call) to return.' },
         timeout_ms: { type: 'integer', minimum: 500, maximum: 30000, description: 'Request timeout in ms (default 15000, max 30000).' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_parallel',
+    description: `Inspect up to ${GHOST_MAX_URLS} pages in parallel using invisible Turbo background tabs, or speculatively race competing routes/filters (\`mode: "race"\`) and return the first match immediately. Public pages run out of the box; authenticated session-cloned Ghost Tabs (\`authenticated: true\`) mirror cookies from Chrome into ephemeral in-memory partitions ONLY for domains explicitly opted in under Settings → Browser → Ghost Tab Domains (all cookies/storage are wiped immediately when the batch finishes). ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        urls: {
+          type: 'array',
+          minItems: 1,
+          maxItems: GHOST_MAX_URLS,
+          description: 'List of 1–10 HTTP(S) URLs (strings or `{ url, label?, query?, mode?, max_chars?, max_lines? }` objects).',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  url: { type: 'string' },
+                  label: { type: 'string' },
+                  query: { type: 'string' },
+                  mode: { type: 'string', enum: ['text', 'outline'] },
+                  max_chars: { type: 'integer', minimum: 400, maximum: 24000 },
+                  max_lines: { type: 'integer', minimum: 1, maximum: 500 },
+                },
+                required: ['url'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        mode: {
+          type: 'string',
+          enum: ['all', 'race'],
+          description: '"all" (default, inspect all pages concurrently) or "race" (speculative tab forking: return the first tab matching `match_text`/`match_url`/`match_query` and cancel the rest).',
+        },
+        authenticated: {
+          type: 'boolean',
+          description: 'Clone session cookies from signed-in Chrome into an ephemeral in-memory partition (requires every target domain to be explicitly opted in by the user).',
+        },
+        turbo: { type: 'boolean', description: 'Use Turbo Mode asset/tracker blocking and landmark settle (default true).' },
+        allow_images: { type: 'boolean', description: 'When `turbo` is true, keep images enabled.' },
+        concurrency: {
+          type: 'integer',
+          minimum: 1,
+          maximum: GHOST_MAX_CONCURRENCY,
+          description: `Maximum parallel ghost tabs (default ${GHOST_DEFAULT_CONCURRENCY}, max ${GHOST_MAX_CONCURRENCY}).`,
+        },
+        snapshot_mode: { type: 'string', enum: ['text', 'outline'], description: 'Default extraction mode per tab ("text" default or "outline").' },
+        query: { type: 'string', description: 'Default `query` filter (supports `|` OR clauses) applied to each tab.' },
+        max_chars: { type: 'integer', minimum: 400, maximum: 24000, description: 'Default max chars per tab excerpt (default 4000).' },
+        max_lines: { type: 'integer', minimum: 1, maximum: 500, description: 'Default max lines per tab in text mode (default 80).' },
+        interactive_only: { type: 'boolean', description: 'For outline mode, only include interactive elements.' },
+        match_text: { type: 'string', description: 'For `mode: "race"`: win when a tab output matches this text (supports `|` OR clauses).' },
+        match_url: { type: 'string', description: 'For `mode: "race"`: win when a tab final URL contains this substring.' },
+        match_query: { type: 'string', description: 'For `mode: "race"`: win when a tab matches this query.' },
+        timeout_ms: { type: 'integer', minimum: 1000, maximum: 30000, description: 'Per-tab navigation timeout in ms (default 12000, max 30000).' },
+      },
+      required: ['urls'],
       additionalProperties: false,
     },
   },
@@ -1488,7 +1572,12 @@ const runBrowserToolUnscrubbed = async (
                 current,
                 caller,
                 async (tab) => {
-                  const nav = await chrome.loadUrl(tab, args.url ?? 'about:blank', { caller });
+                  const nav = await chrome.loadUrl(tab, args.url ?? 'about:blank', {
+                    caller,
+                    turbo: args.turbo,
+                    allowImages: args.allow_images === true,
+                    signal,
+                  });
                   const snap =
                     nav.ok !== false
                       ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false, ...inlineOpts })
@@ -1506,7 +1595,12 @@ const runBrowserToolUnscrubbed = async (
               };
             }
           }
-          const opened = await chrome.openTabForAgent(caller, { url: args.url });
+          const opened = await chrome.openTabForAgent(caller, {
+            url: args.url,
+            turbo: args.turbo,
+            allowImages: args.allow_images === true,
+            signal,
+          });
           if (opened.tab) rememberLastTab(caller, opened.tab);
           const snapText =
             opened.ok !== false && opened.tab && wantsSnapshot
@@ -1539,7 +1633,12 @@ const runBrowserToolUnscrubbed = async (
               current,
               caller,
               async (tab) => {
-                const nav = await mgr.loadUrl(tab, args.url ?? 'about:blank', { caller });
+                const nav = await mgr.loadUrl(tab, args.url ?? 'about:blank', {
+                  caller,
+                  turbo: args.turbo,
+                  allowImages: args.allow_images === true,
+                  signal,
+                });
                 const snap =
                   nav.ok !== false
                     ? await inlineSnapshotText(tab, { enabled: wantsSnapshot, diff: false, ...inlineOpts })
@@ -1562,7 +1661,12 @@ const runBrowserToolUnscrubbed = async (
             );
           }
         }
-        const opened = await mgr.openTabForAgent(caller, { url: args.url });
+        const opened = await mgr.openTabForAgent(caller, {
+          url: args.url,
+          turbo: args.turbo,
+          allowImages: args.allow_images === true,
+          signal,
+        });
         if (opened.tab) rememberLastTab(caller, opened.tab);
         const snapText =
           opened.ok !== false && opened.tab && wantsSnapshot
@@ -1624,7 +1728,14 @@ const runBrowserToolUnscrubbed = async (
               }
             } else {
               if (!args.url) return { navigated: fail('browser_navigate needs a `url` or an `action`.'), snapText: null };
-              nav = await backend.loadUrl(tab, args.url, { waitUntil: args.wait_until, timeoutMs: args.timeout_ms, caller });
+              nav = await backend.loadUrl(tab, args.url, {
+                waitUntil: args.wait_until,
+                timeoutMs: args.timeout_ms,
+                caller,
+                turbo: args.turbo,
+                allowImages: args.allow_images === true,
+                signal,
+              });
             }
             const snap =
               nav.ok !== false
@@ -2181,6 +2292,47 @@ const runBrowserToolUnscrubbed = async (
         }
 
         return fail('browser_api `action` must be "discover", "call", or "webmcp_call".');
+      }
+
+      case 'browser_parallel': {
+        if (!mgr || typeof mgr.runGhostTabTask !== 'function') {
+          return fail('Parallel Ghost Tabs require the built-in browser runtime.');
+        }
+        const authenticated = args.authenticated === true;
+        if (authenticated && !chromeAllowed) {
+          return fail(chromePermissionError(browserMode, accessMode));
+        }
+        if (authenticated && (!chrome || !chrome.isConnected())) {
+          return fail(
+            'Authenticated Ghost Tabs require the Durango Chrome Extension to be connected (for domain-scoped cookie mirroring).'
+          );
+        }
+        const batchRes = await runParallelGhostBatch({
+          tasks: args.urls,
+          mode: args.mode === 'race' ? 'race' : 'all',
+          authenticated,
+          turbo: args.turbo !== false,
+          allowImages: args.allow_images === true,
+          concurrency: args.concurrency,
+          timeoutMs: args.timeout_ms,
+          matchText: args.match_text || '',
+          matchUrl: args.match_url || '',
+          matchQuery: args.match_query || '',
+          defaultMode: args.snapshot_mode === 'outline' ? 'outline' : 'text',
+          defaultQuery: args.query || '',
+          defaultMaxChars: args.max_chars,
+          defaultMaxLines: args.max_lines,
+          interactiveOnly: args.interactive_only === true,
+          isDomainAllowed: (hostname) => isGhostDomainAllowed(hostname),
+          getCookiesForOrigin: async (origin) =>
+            chrome && typeof chrome.getCookiesForOrigin === 'function'
+              ? await chrome.getCookiesForOrigin(origin)
+              : [],
+          executeGhostTask: (taskOpts) => mgr.runGhostTabTask(taskOpts),
+          redactString: redactSecrets,
+          signal,
+        });
+        return { ok: batchRes.ok !== false, text: batchRes.text, data: batchRes };
       }
 
       case 'browser_repl': {

@@ -45,6 +45,12 @@ import { fxSteerableRunDrivers } from './main/fx-driver.js';
 import { configureFxProvider, installFx, readFxConnections } from './main/fx-provider.js';
 import { configureBrowserMotorCortex } from './main/browser/motor-cortex.js';
 import { deletePlaybook, listPlaybooks } from './main/browser/playbooks.js';
+import {
+  addGhostDomain,
+  listGhostDomains,
+  removeGhostDomain,
+  setGhostDomainStorePath,
+} from './main/browser/ghost-domains.js';
 import { antigravityRunDrivers, cancelAntigravityRun } from './main/antigravity-driver.js';
 import { antigravitySessionManager } from './main/antigravity-session-manager.js';
 import { clearCachedAntigravityAcpInfo, onCachedAntigravityPlanTierChanged, setAntigravityClientVersion } from './main/antigravity-models-probe.js';
@@ -790,6 +796,7 @@ configureBrowserMotorCortex({
   readGatewayApiKey: readFxGatewayApiKey,
   playbooksPath: path.join(app.getPath('userData'), 'browser-playbooks.json'),
 });
+setGhostDomainStorePath(path.join(app.getPath('userData'), 'browser-ghost-domains.json'));
 const durangoProfileMemory = createProfileMemoryCache({ getClient: () => durangoClient });
 // MCP servers from the Durango account (durango.sh Settings → Connectors),
 // added to runs next to Durango Code's own MCP servers while signed in.
@@ -1494,6 +1501,42 @@ ipcMain.handle('browser:deletePlaybook', async (_event, id) => {
     return { ok: true, deleted };
   } catch (error) {
     return { ok: false, deleted: false, error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:listGhostDomains', async () => {
+  try {
+    const domains = await listGhostDomains();
+    return { ok: true, domains };
+  } catch (error) {
+    return { ok: false, domains: [], error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:setGhostDomain', async (_event, input = {}) => {
+  try {
+    const domainInput = typeof input === 'string' ? input : input?.domain;
+    const allowed = typeof input === 'object' && input !== null ? input.allowed !== false : true;
+    if (allowed) {
+      const result = await addGhostDomain(domainInput);
+      if (result.ok) {
+        sendToAllWindows('browser:ghostDomainsChanged', {
+          action: 'added',
+          domain: result.domain,
+          domains: result.domains,
+        });
+      }
+      return result;
+    }
+    const result = await removeGhostDomain(domainInput);
+    if (result.ok && result.removed) {
+      sendToAllWindows('browser:ghostDomainsChanged', {
+        action: 'removed',
+        domain: result.domain ?? String(domainInput || '').trim().toLowerCase(),
+        domains: result.domains,
+      });
+    }
+    return result;
+  } catch (error) {
+    return { ok: false, domains: [], error: error?.message ?? String(error) };
   }
 });
 

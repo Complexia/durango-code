@@ -205,10 +205,14 @@ export const normalizeBatchStepArgs = (actionName, stepArgs) => {
     applyAlias(stepArgs, 'interactive_only', ['interactiveOnly']);
     applyAlias(stepArgs, 'max_chars', ['maxChars']);
     if (actionName === 'snapshot') applyAlias(stepArgs, 'max_lines', ['maxLines']);
-    if (actionName === 'open') applyAlias(stepArgs, 'new_tab', ['newTab']);
+    if (actionName === 'open') {
+      applyAlias(stepArgs, 'new_tab', ['newTab']);
+      applyAlias(stepArgs, 'allow_images', ['allowImages']);
+    }
     if (actionName === 'navigate') {
       applyAlias(stepArgs, 'wait_until', ['waitUntil']);
       applyAlias(stepArgs, 'timeout_ms', ['timeout', 'timeoutMs']);
+      applyAlias(stepArgs, 'allow_images', ['allowImages']);
     }
   } else if (actionName === 'type') {
     if (stepArgs.text === undefined && typeof stepArgs.value === 'string') {

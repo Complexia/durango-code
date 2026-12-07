@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { BookMarked, ChevronDown, ChevronRight, FolderOpen, Plug, Trash2 } from 'lucide-react';
+import { type FormEvent, useCallback, useEffect, useState } from 'react';
+import { BookMarked, ChevronDown, ChevronRight, FolderOpen, Ghost, Plug, Plus, Trash2, X } from 'lucide-react';
 import {
   defaultBrowserSettings,
   useOrionStore,
@@ -45,6 +45,11 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
   const [playbooksExpanded, setPlaybooksExpanded] = useState(true);
   const [deletingPlaybookId, setDeletingPlaybookId] = useState<string | null>(null);
   const [playbookError, setPlaybookError] = useState<string | null>(null);
+  const [ghostDomains, setGhostDomains] = useState<OrionBrowserGhostDomainEntry[]>([]);
+  const [ghostDomainInput, setGhostDomainInput] = useState('');
+  const [savingGhostDomain, setSavingGhostDomain] = useState(false);
+  const [removingGhostDomain, setRemovingGhostDomain] = useState<string | null>(null);
+  const [ghostDomainError, setGhostDomainError] = useState<string | null>(null);
 
   const loadPlaybooks = useCallback(async () => {
     try {
@@ -52,6 +57,16 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
       if (res?.ok && Array.isArray(res.playbooks)) {
         setPlaybooks(res.playbooks);
         setPlaybookError(null);
+      }
+    } catch {}
+  }, []);
+
+  const loadGhostDomains = useCallback(async () => {
+    try {
+      const res = await window.orion?.browser?.listGhostDomains?.();
+      if (res?.ok && Array.isArray(res.domains)) {
+        setGhostDomains(res.domains);
+        setGhostDomainError(null);
       }
     } catch {}
   }, []);
@@ -65,6 +80,60 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
       unsubscribe?.();
     };
   }, [loadPlaybooks]);
+
+  useEffect(() => {
+    void loadGhostDomains();
+    const unsubscribe = window.orion?.onBrowserGhostDomainsChanged?.((event) => {
+      if (Array.isArray(event?.domains)) {
+        setGhostDomains(event.domains);
+        setGhostDomainError(null);
+      } else {
+        void loadGhostDomains();
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [loadGhostDomains]);
+
+  const handleAddGhostDomain = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = ghostDomainInput.trim();
+    if (!trimmed || savingGhostDomain) return;
+    setSavingGhostDomain(true);
+    setGhostDomainError(null);
+    try {
+      const res = await window.orion?.browser?.setGhostDomain?.({ domain: trimmed, allowed: true });
+      if (res?.ok) {
+        if (Array.isArray(res.domains)) setGhostDomains(res.domains);
+        setGhostDomainInput('');
+      } else {
+        setGhostDomainError(res?.error ?? 'Could not allow domain.');
+      }
+    } catch (error) {
+      setGhostDomainError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSavingGhostDomain(false);
+    }
+  };
+
+  const handleRemoveGhostDomain = async (domain: string) => {
+    setRemovingGhostDomain(domain);
+    setGhostDomainError(null);
+    try {
+      const res = await window.orion?.browser?.setGhostDomain?.({ domain, allowed: false });
+      if (res?.ok) {
+        if (Array.isArray(res.domains)) setGhostDomains(res.domains);
+        else setGhostDomains((prev) => prev.filter((item) => item.domain !== domain));
+      } else {
+        setGhostDomainError(res?.error ?? 'Could not remove domain.');
+      }
+    } catch (error) {
+      setGhostDomainError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRemovingGhostDomain(null);
+    }
+  };
 
   const handleDeletePlaybook = async (id: string) => {
     setDeletingPlaybookId(id);
@@ -432,6 +501,87 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
             })}
           </div>
         ) : null}
+      </div>
+
+      <div className="setting-row setting-row-stacked">
+        <div className="flex w-full items-start justify-between gap-3">
+          <div className="setting-label">
+            <div className="setting-label-title flex items-center gap-1.5">
+              <Ghost size={14} className="opacity-80" />
+              <span>Parallel Ghost Tabs (Opt-In Domains)</span>
+            </div>
+            <div className="setting-label-desc">
+              Public parallel tabs always work automatically. Authenticated session-cloned Ghost Tabs copy cookies from
+              your signed-in Chrome into isolated parallel tabs and require explicit per-domain opt-in (for example,{' '}
+              <code>dashboard.stripe.com</code> or <code>*.railway.com</code>).
+              {ghostDomainError && (
+                <>
+                  <br />
+                  <span className="text-red-400">{ghostDomainError}</span>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="setting-row-actions shrink-0">
+            <span className="provider-status-chip">
+              {ghostDomains.length} {ghostDomains.length === 1 ? 'domain' : 'domains'}
+            </span>
+          </div>
+        </div>
+
+        <form onSubmit={(event) => void handleAddGhostDomain(event)} className="mt-2 flex w-full items-center gap-2">
+          <input
+            type="text"
+            value={ghostDomainInput}
+            onChange={(event) => {
+              setGhostDomainInput(event.target.value);
+              if (ghostDomainError) setGhostDomainError(null);
+            }}
+            placeholder="dashboard.stripe.com or *.railway.com"
+            aria-label="Allow domain for authenticated Ghost Tabs"
+            className="min-w-0 flex-1 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-blue-400/50 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="provider-auth-button shrink-0"
+            disabled={savingGhostDomain || !ghostDomainInput.trim()}
+          >
+            <Plus size={13} />
+            {savingGhostDomain ? 'Allowing…' : 'Allow'}
+          </button>
+        </form>
+
+        {ghostDomains.length === 0 ? (
+          <div className="mt-2 w-full rounded-lg border border-dashed border-white/10 bg-white/[0.02] px-3 py-2.5 text-xs text-zinc-400">
+            No opted-in domains yet. Add a domain above to allow authenticated parallel Ghost Tabs on that site.
+          </div>
+        ) : (
+          <div className="mt-2 flex w-full flex-wrap gap-1.5">
+            {ghostDomains.map((entry) => {
+              const isRemoving = removingGhostDomain === entry.domain;
+              return (
+                <div
+                  key={entry.domain}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.03] py-1 pl-2.5 pr-1.5 text-xs text-zinc-200"
+                >
+                  <span className="font-mono text-[11.5px]">{entry.domain}</span>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-zinc-400 transition hover:bg-red-500/15 hover:text-red-300 disabled:opacity-50"
+                    disabled={isRemoving}
+                    aria-label={`Remove ${entry.domain}`}
+                    onClick={() => {
+                      void handleRemoveGhostDomain(entry.domain);
+                    }}
+                  >
+                    <X size={11} />
+                    <span>{isRemoving ? 'Removing…' : 'Remove'}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </>
   );

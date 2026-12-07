@@ -285,6 +285,9 @@ export const IPC_CHANNELS = {
     listPlaybooks: 'browser:listPlaybooks',
     deletePlaybook: 'browser:deletePlaybook',
     playbooksChanged: 'browser:playbooksChanged',
+    listGhostDomains: 'browser:listGhostDomains',
+    setGhostDomain: 'browser:setGhostDomain',
+    ghostDomainsChanged: 'browser:ghostDomainsChanged',
   },
   devices: {
     setSettings: 'devices:setSettings',

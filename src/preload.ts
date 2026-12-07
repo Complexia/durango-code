@@ -326,10 +326,13 @@ const orionApi: OrionBridgeApi = {
     openChromeExtensionFolder: () => ipcRenderer.invoke(IPC_CHANNELS.browser.openChromeExtensionFolder),
     listPlaybooks: (opts) => ipcRenderer.invoke(IPC_CHANNELS.browser.listPlaybooks, opts),
     deletePlaybook: (id) => ipcRenderer.invoke(IPC_CHANNELS.browser.deletePlaybook, id),
+    listGhostDomains: () => ipcRenderer.invoke(IPC_CHANNELS.browser.listGhostDomains),
+    setGhostDomain: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.setGhostDomain, input),
   },
   onBrowserState: (callback) => subscribe(IPC_CHANNELS.browser.state, callback),
   onBrowserChromeState: (callback) => subscribe(IPC_CHANNELS.browser.chromeState, callback),
   onBrowserPlaybooksChanged: (callback) => subscribe(IPC_CHANNELS.browser.playbooksChanged, callback),
+  onBrowserGhostDomainsChanged: (callback) => subscribe(IPC_CHANNELS.browser.ghostDomainsChanged, callback),
   // request_user_action / resolve_user_action from any agent run.
   onUserAction: (callback) => subscribe(IPC_CHANNELS.agent.userAction, callback),
   // Tells an agent a user action is done without interrupting it.

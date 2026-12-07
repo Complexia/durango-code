@@ -348,6 +348,18 @@ function runBrowserReplWorker(req) {
         close(tab) {
           return doClose(tab);
         },
+        async parallel(urlsOrOpts, opts) {
+          let args;
+          if (Array.isArray(urlsOrOpts)) {
+            args = Object.assign({}, isPlainObj(opts) ? opts : {}, { urls: urlsOrOpts });
+          } else if (isPlainObj(urlsOrOpts)) {
+            args = Object.assign({}, urlsOrOpts);
+          } else {
+            args = { urls: [] };
+          }
+          const res = await runTool('browser_parallel', args);
+          return attachTextToString(res);
+        },
         sleep(ms) {
           return doSleep(ms);
         },
@@ -622,6 +634,18 @@ function runBrowserReplWorker(req) {
         async discoverApi(opts) {
           const args = Object.assign({ action: 'discover' }, isPlainObj(opts) ? opts : {});
           const res = await runTool('browser_api', withTab(args));
+          return attachTextToString(res);
+        },
+        async parallel(urlsOrOpts, opts) {
+          let args;
+          if (Array.isArray(urlsOrOpts)) {
+            args = Object.assign({}, isPlainObj(opts) ? opts : {}, { urls: urlsOrOpts });
+          } else if (isPlainObj(urlsOrOpts)) {
+            args = Object.assign({}, urlsOrOpts);
+          } else {
+            args = { urls: [] };
+          }
+          const res = await runTool('browser_parallel', args);
           return attachTextToString(res);
         },
         resize(opts) {
