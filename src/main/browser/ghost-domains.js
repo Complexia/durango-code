@@ -4,8 +4,6 @@
 //   subdomains (`*.cloudflare.com`) with strict dot-boundary matching
 // - Pure Node ESM with zero Electron dependency so unit tests run offline.
 import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import { writeFileAtomic } from '../atomic-write.js';
 
 export const GHOST_DOMAIN_STORE_VERSION = 1;
@@ -15,6 +13,27 @@ const DNS_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
 const HAS_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const HTTP_SCHEME_RE = /^https?:\/\//i;
 const NON_PORT_SCHEME_RE = /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i;
+
+// Two-label public/multi-tenant suffixes where a leading wildcard (`*.co.uk`,
+// `*.vercel.app`, etc.) would grant broad access across unrelated tenants.
+const WILDCARD_BLOCKED_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'co.jp',
+  'co.nz',
+  'com.br',
+  'github.io',
+  'vercel.app',
+  'netlify.app',
+  'pages.dev',
+  'herokuapp.com',
+  'amazonaws.com',
+]);
 
 /**
  * Normalizes and validates a Ghost Tab domain pattern.
@@ -69,6 +88,9 @@ export const normalizeGhostDomain = (raw) => {
   }
   const tld = labels[labels.length - 1];
   if (!DNS_TLD_RE.test(tld)) return null;
+  if (wildcard && labels.length === 2 && WILDCARD_BLOCKED_PUBLIC_SUFFIXES.has(input)) {
+    return null;
+  }
 
   return wildcard ? `*.${input}` : input;
 };
@@ -122,10 +144,14 @@ const extractHostname = (hostnameOrUrl) => {
 
 // ---- Persistent Atomic Store ------------------------------------------------
 
-let defaultGhostDomainStorePath = path.join(os.tmpdir(), 'durango-browser-ghost-domains.json');
+let defaultGhostDomainStorePath = null;
 const storeWriteQueues = new Map();
 
 export const setGhostDomainStorePath = (filePath) => {
+  if (filePath === null) {
+    defaultGhostDomainStorePath = null;
+    return;
+  }
   if (typeof filePath === 'string' && filePath.trim()) {
     defaultGhostDomainStorePath = filePath.trim();
   }
@@ -182,7 +208,9 @@ export const createGhostDomainStore = ({ filePath = null } = {}) => {
   const resolvePath = () => filePath || defaultGhostDomainStorePath;
 
   const list = async () => {
-    const data = await readStoreFile(resolvePath());
+    const targetPath = resolvePath();
+    if (!targetPath) return [];
+    const data = await readStoreFile(targetPath);
     return data.domains;
   };
 
@@ -198,6 +226,14 @@ export const createGhostDomainStore = ({ filePath = null } = {}) => {
       };
     }
     const targetPath = resolvePath();
+    if (!targetPath) {
+      return {
+        ok: false,
+        domain: null,
+        domains: [],
+        error: 'Ghost domain store path is not configured.',
+      };
+    }
     return serializeStoreWrite(targetPath, async () => {
       const data = await readStoreFile(targetPath);
       const exists = data.domains.some((entry) => entry.domain === domain);
@@ -219,6 +255,15 @@ export const createGhostDomainStore = ({ filePath = null } = {}) => {
     const fallback = typeof rawDomain === 'string' ? rawDomain.trim().toLowerCase() : '';
     const needle = normalized || fallback;
     const targetPath = resolvePath();
+    if (!targetPath) {
+      return {
+        ok: false,
+        removed: false,
+        domain: null,
+        domains: [],
+        error: 'Ghost domain store path is not configured.',
+      };
+    }
     return serializeStoreWrite(targetPath, async () => {
       const data = await readStoreFile(targetPath);
       if (!needle) {

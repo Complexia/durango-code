@@ -51,7 +51,7 @@ import {
 } from './browser/repl.js';
 import {
   SPECULATIVE_MAX_ACTIONS,
-  SPECULATIVE_READ_ONLY_ACTIONS,
+  isSpeculativeStepReadOnly,
   parseOutlineRefs,
   runSpeculativeBatch,
 } from './browser/speculative.js';
@@ -71,7 +71,9 @@ import {
   executeSameOriginApiCall,
   executeWebMcpTool,
   formatApiDiscoveryOutput,
+  validateSameOriginApiCall,
 } from './browser/api-shortcut.js';
+import { disableTurboMode, enableTurboMode } from './browser/turbo.js';
 import {
   GHOST_DEFAULT_CONCURRENCY,
   GHOST_MAX_CONCURRENCY,
@@ -1349,7 +1351,16 @@ const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
       const title = tab?.getTitle?.() ?? tab?.view?.webContents?.getTitle?.() ?? '';
       if (tab.dialog) {
         const dialogText = `Tab ${tab.id} · ${pageLine(tab)}\nA ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`;
-        return { tabId: tab.id, url, title, dialog: tab.dialog, outline: dialogText, text: dialogText, refs: [] };
+        return {
+          tabId: tab.id,
+          url,
+          title,
+          controller: tab.controller,
+          dialog: tab.dialog,
+          outline: dialogText,
+          text: dialogText,
+          refs: [],
+        };
       }
       const snap = await snapshotTab(tab, {
         maxChars: 12_000,
@@ -1366,7 +1377,7 @@ const inspectTabState = async ({ tabId, caller, resolveOpts }) => {
       } else {
         refs.push(...parseOutlineRefs(outline));
       }
-      return { tabId: tab.id, url, title, outline, text: outline, refs };
+      return { tabId: tab.id, url, title, controller: tab.controller, outline, text: outline, refs };
     },
     { mutating: false, allowDialog: true }
   );
@@ -1727,6 +1738,9 @@ const runBrowserToolUnscrubbed = async (
                 nav = await backend.navigateHistory(tab, args.action, {
                   waitUntil: args.wait_until ?? 'load',
                   timeoutMs: args.timeout_ms,
+                  turbo: args.turbo,
+                  allowImages: args.allow_images === true,
+                  signal,
                 });
               } else {
                 const wc = tab.view.webContents;
@@ -1740,6 +1754,11 @@ const runBrowserToolUnscrubbed = async (
                 const timeout = navigationTimeout(args.timeout_ms);
                 if (!tab.dialog) {
                   await tab.cdp.attach().catch(() => {});
+                  if (args.turbo === true) {
+                    await enableTurboMode(tab, { allowImages: args.allow_images === true }).catch(() => {});
+                  } else if (args.turbo === false && tab.turboActive) {
+                    await disableTurboMode(tab).catch(() => {});
+                  }
                 }
                 const waiter = waitForNavigation(wc, { waitUntil: args.wait_until ?? 'load', timeoutMs: timeout });
                 if (args.action === 'back') history.goBack();
@@ -1796,7 +1815,19 @@ const runBrowserToolUnscrubbed = async (
             }
             const notes = [];
             if (args.live_stream === true) {
-              await startCompositorStream(tab).catch(() => {});
+              const liveStreamRefusal =
+                accessMode === 'read-only'
+                  ? 'Live compositor stream is disabled in Read only mode.'
+                  : tab.controller === 'user'
+                    ? 'Live compositor stream cannot be started while the user is controlling this tab.'
+                    : tab.backend === 'chrome' && tab.openedBy === 'user' && !tab.sharedByUser
+                      ? 'Live compositor stream is not allowed on an unshared user Chrome tab until the user clicks "Let agent use this tab".'
+                      : null;
+              if (liveStreamRefusal) {
+                notes.push(`(${liveStreamRefusal})`);
+              } else {
+                await startCompositorStream(tab).catch(() => {});
+              }
             } else if (args.live_stream === false) {
               await stopCompositorStream(tab).catch(() => {});
             }
@@ -1877,7 +1908,7 @@ const runBrowserToolUnscrubbed = async (
         const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(true));
         rememberLastTab(caller, tab);
         const action = {
-          browser_click: clickAction,
+          browser_click: (targetTab, targetArgs) => clickAction(targetTab, targetArgs, { signal }),
           browser_scroll: scrollAction,
           browser_hover: hoverAction,
           browser_drag: dragAction,
@@ -2018,9 +2049,11 @@ const runBrowserToolUnscrubbed = async (
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
         });
         try {
-          const finalTabId = batchResult.tabId || args.tab || lastTabByCaller.get(ownerKeyFor(caller))?.tabId || null;
+          const finalTabId =
+            batchResult.activeTab || args.tab || lastTabByCaller.get(ownerKeyFor(caller))?.tabId || null;
           let origin = '';
           let startUrl = '';
+          let tabSecretTainted = false;
           for (const step of args.actions) {
             if (typeof step?.url === 'string' && /^https?:\/\//i.test(step.url)) {
               startUrl = step.url;
@@ -2029,6 +2062,17 @@ const runBrowserToolUnscrubbed = async (
               } catch {}
               break;
             }
+          }
+          if (finalTabId) {
+            try {
+              const resolvedFinal = resolveBackendTab(finalTabId, caller, resolveOpts(false));
+              if (resolvedFinal?.tab) {
+                tabSecretTainted = Boolean(
+                  resolvedFinal.tab.secretTaintedByEval ||
+                    (resolvedFinal.tab.secretTaintedNodes?.size ?? 0) > 0
+                );
+              }
+            } catch {}
           }
           if (!origin && finalTabId) {
             const tabState = await inspectTabState({ tabId: finalTabId, caller, resolveOpts }).catch(() => null);
@@ -2048,15 +2092,15 @@ const runBrowserToolUnscrubbed = async (
             status: batchResult.ok ? 'done' : 'failed',
             durationMs: Date.now() - batchStartedAt,
             llmCalls: 0,
-            steps: (batchResult.stepResults || []).map((s, idx) => ({
-              index: idx + 1,
+            steps: (batchResult.steps || []).map((s, idx) => ({
+              index: idx,
               action: s.action || 'step',
               target: s.target || '',
               status: s.status || (s.ok ? 'ok' : 'failed'),
               durationMs: s.durationMs ?? 0,
-              error: s.error || undefined,
+              error: s.reason || s.error || undefined,
             })),
-            rawSteps: batchResult.ok ? args.actions : [],
+            rawSteps: batchResult.ok && !tabSecretTainted ? args.actions : [],
           });
         } catch {}
         return {
@@ -2073,6 +2117,11 @@ const runBrowserToolUnscrubbed = async (
           return fail('browser_run needs a non-empty string `goal`.');
         }
         const effectiveReadOnly = args.read_only === true || accessMode === 'read-only';
+        const rawTabId = typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null;
+        const explicitTarget =
+          args.target === 'chrome' ? 'chrome' : args.target === 'builtin' ? 'builtin' : null;
+        const target =
+          explicitTarget ?? (rawTabId && /^c\d+$/i.test(rawTabId) ? 'chrome' : 'builtin');
         const stepContext = {
           threadId,
           agentId,
@@ -2083,16 +2132,25 @@ const runBrowserToolUnscrubbed = async (
           signedInBrowser,
           signal,
         };
-        const target = args.target === 'chrome' ? 'chrome' : 'builtin';
         const runStep = async (toolName, stepArgs) => {
           const actionShort = String(toolName || '').replace(/^browser_/, '');
-          if (effectiveReadOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionShort)) {
+          if (effectiveReadOnly && !isSpeculativeStepReadOnly(actionShort, stepArgs)) {
             return fail(`${toolName} is not allowed in read-only mode.`);
           }
-          const nextArgs =
+          if (
+            explicitTarget === 'builtin' &&
+            toolName === 'browser_open' &&
+            stepArgs?.target === 'chrome'
+          ) {
+            return fail('browser_open cannot pivot to target "chrome" when browser_run targets "builtin".');
+          }
+          let nextArgs =
             toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
               ? { ...stepArgs, target: 'chrome' }
               : stepArgs;
+          if (effectiveReadOnly && toolName === 'browser_api') {
+            nextArgs = { ...nextArgs, read_only: true };
+          }
           const res = await runBrowserTool(toolName, nextArgs, stepContext);
           if (toolName === 'browser_open' && res?.ok !== false) {
             const remembered = lastTabByCaller.get(ownerKeyFor(caller));
@@ -2104,7 +2162,7 @@ const runBrowserToolUnscrubbed = async (
         const goalRes = await runBrowserGoal({
           goal: args.goal,
           url: typeof args.url === 'string' && args.url.trim() ? args.url.trim() : null,
-          tab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
+          tab: rawTabId,
           target,
           playbook: typeof args.playbook === 'string' && args.playbook.trim() ? args.playbook.trim() : null,
           params: args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {},
@@ -2124,20 +2182,27 @@ const runBrowserToolUnscrubbed = async (
           runStep,
           runRepl: effectiveReadOnly
             ? null
-            : ({ code, tab: replTab, timeout_ms }) =>
-                getBrowserReplManager().run(
-                  { code, tab: replTab, timeout_ms },
-                  {
-                    threadId,
-                    agentId,
-                    projectPath,
-                    accessMode,
-                    browserMode,
-                    allowChrome,
-                    signedInBrowser,
-                  },
-                  { signal }
-                ),
+            : async ({ code, tab: replTab, timeout_ms }) => {
+                const replMgr = getBrowserReplManager();
+                const synthCaller = {
+                  threadId,
+                  agentId: `${agentId || 'main'}:cortex-synth:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+                  projectPath,
+                  accessMode,
+                  browserMode,
+                  allowChrome: target === 'builtin' ? false : allowChrome,
+                  signedInBrowser,
+                };
+                try {
+                  return await replMgr.run(
+                    { code, tab: replTab, timeout_ms, reset: true },
+                    synthCaller,
+                    { signal }
+                  );
+                } finally {
+                  replMgr.disposeForOwner?.(synthCaller);
+                }
+              },
           waitForHumanHandoff: (handoffOpts) => copilotHub.watchForBarrierClearance(handoffOpts),
           requestApproval: (approvalOpts) => copilotHub.requestMutationApproval(approvalOpts),
           recordTimeline: (entry) => copilotHub.recordRun(entry),
@@ -2148,6 +2213,9 @@ const runBrowserToolUnscrubbed = async (
           complete: cortexComplete,
           playbookStore,
         });
+        if (goalRes.savedPlaybook?.saved && goalRes.savedPlaybook?.id) {
+          copilotHub.notifyPlaybooksChanged({ id: goalRes.savedPlaybook.id, action: 'saved' });
+        }
         return {
           ok: goalRes.ok,
           text: goalRes.text,
@@ -2204,6 +2272,7 @@ const runBrowserToolUnscrubbed = async (
           if (!args.id) return fail('browser_playbook action "delete" requires `id`.');
           const deleted = await store.remove(args.id);
           if (!deleted) return fail(`Playbook not found: ${args.id}`);
+          getBrowserCopilotHub().notifyPlaybooksChanged({ id: String(args.id), action: 'deleted' });
           return { ok: true, text: `Deleted playbook ${args.id}.`, data: { deleted: true, id: args.id } };
         }
         if (action === 'run') {
@@ -2225,13 +2294,16 @@ const runBrowserToolUnscrubbed = async (
           };
           const runStep = async (toolName, stepArgs) => {
             const actionShort = String(toolName || '').replace(/^browser_/, '');
-            if (effectiveReadOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionShort)) {
+            if (effectiveReadOnly && !isSpeculativeStepReadOnly(actionShort, stepArgs)) {
               return fail(`${toolName} is not allowed in read-only mode.`);
             }
-            const nextArgs =
+            let nextArgs =
               toolName === 'browser_open' && !stepArgs.target && target === 'chrome'
                 ? { ...stepArgs, target: 'chrome' }
                 : stepArgs;
+            if (effectiveReadOnly && toolName === 'browser_api') {
+              nextArgs = { ...nextArgs, read_only: true };
+            }
             const res = await runBrowserTool(toolName, nextArgs, stepContext);
             if (toolName === 'browser_open' && res?.ok !== false) {
               const remembered = lastTabByCaller.get(ownerKeyFor(caller));
@@ -2339,6 +2411,41 @@ const runBrowserToolUnscrubbed = async (
           const isReadMethod = method === 'GET' || method === 'HEAD';
           const isMutating = !isReadMethod && args.dry_run !== true;
           const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(isMutating));
+          let expectedOrigin = null;
+          if (isMutating && args.preview_mutations === true) {
+            const preUrl = getTabUrl(tab);
+            const validated = validateSameOriginApiCall({
+              tabUrl: preUrl,
+              url: args.url,
+              method,
+              headers: args.headers,
+              body: args.body,
+              readOnly: effectiveReadOnly,
+              redactString: redactSecrets,
+            });
+            expectedOrigin = validated.origin;
+            const preview = summarizeMutationBlastRadius({
+              kind: 'api_write',
+              origin: validated.origin,
+              url: validated.url,
+              method: validated.method,
+              body: args.body,
+            });
+            const approval = await getBrowserCopilotHub().requestMutationApproval({
+              threadId,
+              tabId: tab.id,
+              backend: tab.backend || 'builtin',
+              preview,
+              signal,
+            });
+            if (!approval.approved) {
+              return {
+                ok: false,
+                text: `Same-origin API ${method} ${preview.url} cancelled by user (${approval.reason}).`,
+                data: { ok: false, cancelled: true, reason: approval.reason, preview },
+              };
+            }
+          }
           return await backend.runOnTab(
             tab,
             caller,
@@ -2348,31 +2455,15 @@ const runBrowserToolUnscrubbed = async (
               try {
                 origin = new URL(currentUrl).origin;
               } catch {}
+              if (expectedOrigin && origin !== expectedOrigin) {
+                return {
+                  ok: false,
+                  text: `Same-origin API ${method} aborted: tab origin changed from "${expectedOrigin}" to "${origin || 'unknown'}" while waiting for approval.`,
+                  data: { ok: false, reason: 'origin_changed', expectedOrigin, actualOrigin: origin },
+                };
+              }
               const observedCsrfHeaders =
                 typeof tab.getCsrfHints === 'function' && origin ? await tab.getCsrfHints(origin) : [];
-              if (isMutating && args.preview_mutations === true) {
-                const preview = summarizeMutationBlastRadius({
-                  kind: 'api_call',
-                  origin,
-                  url: args.url,
-                  method,
-                  body: args.body,
-                });
-                const approval = await getBrowserCopilotHub().requestMutationApproval({
-                  threadId,
-                  tabId: tab.id,
-                  backend: tab.backend || 'builtin',
-                  preview,
-                  signal,
-                });
-                if (!approval.approved) {
-                  return {
-                    ok: false,
-                    text: `Same-origin API ${method} ${preview.url} cancelled by user (${approval.reason}).`,
-                    data: { ok: false, cancelled: true, reason: approval.reason, preview },
-                  };
-                }
-              }
               const res = await executeSameOriginApiCall(tab, {
                 url: args.url,
                 method,
@@ -2397,10 +2488,56 @@ const runBrowserToolUnscrubbed = async (
         if (action === 'webmcp_call') {
           const isMutating = !effectiveReadOnly;
           const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(isMutating));
+          let expectedOrigin = null;
+          if (isMutating && args.preview_mutations === true) {
+            const preUrl = getTabUrl(tab);
+            let preOrigin = '';
+            try {
+              preOrigin = new URL(preUrl).origin;
+            } catch {}
+            expectedOrigin = preOrigin || null;
+            const toolName = String(args.tool_name || '').trim();
+            const preview = summarizeMutationBlastRadius({
+              kind: 'webmcp_call',
+              origin: preOrigin,
+              url: preUrl,
+              action: 'webmcp_call',
+              target: toolName,
+              body: args.arguments && typeof args.arguments === 'object' ? args.arguments : null,
+              steps: [{ action: 'webmcp_call', tool_name: toolName, url: preUrl }],
+            });
+            const approval = await getBrowserCopilotHub().requestMutationApproval({
+              threadId,
+              tabId: tab.id,
+              backend: tab.backend || 'builtin',
+              preview,
+              signal,
+            });
+            if (!approval.approved) {
+              return {
+                ok: false,
+                text: `WebMCP tool "${toolName || 'unknown'}" cancelled by user (${approval.reason}).`,
+                data: { ok: false, cancelled: true, reason: approval.reason, preview },
+              };
+            }
+          }
           return await backend.runOnTab(
             tab,
             caller,
             async () => {
+              if (expectedOrigin) {
+                let liveOrigin = '';
+                try {
+                  liveOrigin = new URL(getTabUrl(tab)).origin;
+                } catch {}
+                if (liveOrigin !== expectedOrigin) {
+                  return {
+                    ok: false,
+                    text: `WebMCP tool call aborted: tab origin changed from "${expectedOrigin}" to "${liveOrigin || 'unknown'}" while waiting for approval.`,
+                    data: { ok: false, reason: 'origin_changed', expectedOrigin, actualOrigin: liveOrigin },
+                  };
+                }
+              }
               const res = await executeWebMcpTool(tab, {
                 toolName: args.tool_name,
                 args: args.arguments && typeof args.arguments === 'object' ? args.arguments : {},

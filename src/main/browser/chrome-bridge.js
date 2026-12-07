@@ -590,6 +590,36 @@ const constantTimeEqual = (a, b) => {
   return crypto.timingSafeEqual(bufA, bufB);
 };
 
+const parseSemverParts = (version) => {
+  if (typeof version !== 'string') return null;
+  const cleaned = version.trim().replace(/^v/i, '').split('-')[0];
+  if (!cleaned) return null;
+  const parts = cleaned.split('.').map((p) => Number(p));
+  if (parts.length === 0 || parts.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  return parts;
+};
+
+const isVersionAtLeast = (version, minVersion) => {
+  const actual = parseSemverParts(version);
+  const minimum = parseSemverParts(minVersion);
+  if (!actual || !minimum) return false;
+  const len = Math.max(actual.length, minimum.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = actual[i] ?? 0;
+    const b = minimum[i] ?? 0;
+    if (a > b) return true;
+    if (a < b) return false;
+  }
+  return true;
+};
+
+const clearCompositorFrames = (tab) => {
+  if (tab?.compositorStream && typeof tab.compositorStream === 'object') {
+    tab.compositorStream.frames = [];
+    tab.compositorStream.lastFrameHash = null;
+  }
+};
+
 export const createChromeBridge = ({
   socketPath,
   authToken = crypto.randomBytes(32).toString('hex'),
@@ -860,11 +890,16 @@ export const createChromeBridge = ({
       attached = false;
       tab.autoAttachEnabled = false;
       tab.focusEmulated = false;
+      tab.turboActive = false;
+      tab.turboAllowImages = false;
+      tab.turboScriptId = null;
+      tab.turboTargetHost = '';
       tab.mainFrameId = null;
       tab.enabledOopifSessions?.clear();
       tab.oopifSessions?.clear();
       tab.oopifOwnerNodes?.clear();
       invalidateShadowEngine(tab);
+      void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
       tab.inFlightNetwork?.clear();
       if (wasAttached) {
         invalidateRefs(tab.refs, 'detached');
@@ -880,12 +915,26 @@ export const createChromeBridge = ({
       attached = false;
       tab.autoAttachEnabled = false;
       tab.focusEmulated = false;
+      tab.turboActive = false;
+      tab.turboAllowImages = false;
+      tab.turboScriptId = null;
+      tab.turboTargetHost = '';
       tab.enabledOopifSessions?.clear();
     };
 
     const isAttached = () => attached;
 
-    return { attach, send, sendToSession, detach, markDetached, isAttached };
+    return {
+      attach,
+      send,
+      sendToSession,
+      detach,
+      markDetached,
+      isAttached,
+      get hasShadowDirtyListener() {
+        return isVersionAtLeast(connectedExtensionVersion, '1.2.4');
+      },
+    };
   };
 
   const idleDetachBusy = (tab) =>
@@ -934,6 +983,7 @@ export const createChromeBridge = ({
     tab.pendingPress = null;
     tab.dialog = null;
     invalidateShadowEngine(tab);
+    void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
     tab.inFlightNetwork?.clear();
     tab.focusEmulated = false;
     tab.enabledOopifSessions?.clear();
@@ -1393,7 +1443,7 @@ export const createChromeBridge = ({
     const timeout = navigationTimeout(timeoutMs);
     await tab.cdp.attach().catch(() => {});
     if (turbo === true) {
-      await enableTurboMode(tab, { allowImages: allowImages === true }).catch(() => {});
+      await enableTurboMode(tab, { allowImages: allowImages === true, targetUrl: url }).catch(() => {});
     } else if (turbo === false && tab.turboActive) {
       await disableTurboMode(tab).catch(() => {});
     }
@@ -1422,7 +1472,7 @@ export const createChromeBridge = ({
       }
     }
     const result = await waiter.promise;
-    if (useTurboSettle && result.status === 'ok') {
+    if (useTurboSettle && (result.status === 'loaded' || result.status === 'ok')) {
       await waitForTurboLandmark(tab, { timeoutMs: Math.min(timeout, 4_000), signal }).catch(() => {});
     }
     tab.loading = false;
@@ -1654,6 +1704,10 @@ export const createChromeBridge = ({
         if (tab.controller === 'user') {
           const wasFocusEmulated = tab.focusEmulated;
           tab.focusEmulated = false;
+          void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
+          if (tab.turboActive) {
+            void disableTurboMode(tab).catch(() => {});
+          }
           if (wasFocusEmulated && tab.cdp.isAttached() && isConnected()) {
             void rpc(
               'cdp_send',
@@ -1677,9 +1731,13 @@ export const createChromeBridge = ({
       if (tab && tab.openedBy === 'user') {
         tab.sharedByUser = message.sharedByUser === true;
         tab.controller = tab.sharedByUser ? (message.controller === 'user' ? 'user' : 'agent') : 'user';
-        if (tab.controller === 'user') {
+        if (tab.controller === 'user' || !tab.sharedByUser) {
           const wasFocusEmulated = tab.focusEmulated;
           tab.focusEmulated = false;
+          void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
+          if (tab.turboActive) {
+            void disableTurboMode(tab).catch(() => {});
+          }
           if (wasFocusEmulated && tab.cdp.isAttached() && isConnected()) {
             void rpc(
               'cdp_send',
@@ -1713,13 +1771,17 @@ export const createChromeBridge = ({
         tab.cdp.markDetached();
         tab.autoAttachEnabled = false;
         tab.focusEmulated = false;
+        tab.turboActive = false;
+        tab.turboAllowImages = false;
+        tab.turboScriptId = null;
+        tab.turboTargetHost = '';
         tab.mainFrameId = null;
         tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.dialog = null;
         invalidateShadowEngine(tab);
-        void stopCompositorStream(tab).catch(() => {});
+        void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
         tab.inFlightNetwork?.clear();
         invalidateRefs(tab.refs, 'detached');
         if (message.reason === 'canceled_by_user') {
@@ -1740,7 +1802,13 @@ export const createChromeBridge = ({
         return;
       }
       if (method === 'Runtime.bindingCalled' && !sessionId && params?.name === SHADOW_NOTIFY_BINDING) {
-        markShadowEngineDirty(tab);
+        if (
+          !tab.shadowWorld?.contextId ||
+          !params?.executionContextId ||
+          params.executionContextId === tab.shadowWorld.contextId
+        ) {
+          markShadowEngineDirty(tab);
+        }
         return;
       }
       if (method === 'Page.frameRequestedNavigation' && !sessionId) {
@@ -1773,6 +1841,7 @@ export const createChromeBridge = ({
         tab.secretTaintedNodes?.clear();
         tab.secretTaintedByEval = false;
         invalidateShadowEngine(tab);
+        clearCompositorFrames(tab);
         tab.inFlightNetwork?.clear();
         invalidateRefs(tab.refs, 'navigation');
         scheduleState();
@@ -1792,6 +1861,8 @@ export const createChromeBridge = ({
           }
           if (isMainFrameNav) {
             tab.url = params.url;
+            markShadowEngineDirty(tab);
+            clearCompositorFrames(tab);
             scheduleState();
           }
         }
@@ -2320,7 +2391,7 @@ export const createChromeBridge = ({
     return { ok: true };
   };
 
-  const getCookiesForOrigin = async (origin) => {
+  const getCookiesForOriginWithMeta = async (origin, { urls } = {}) => {
     const raw = String(origin ?? '').trim();
     let parsed;
     try {
@@ -2331,9 +2402,30 @@ export const createChromeBridge = ({
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
       throw new Error('getCookiesForOrigin requires a valid http(s) origin.');
     }
-    if (!isConnected()) return [];
-    const res = await rpc('get_domain_cookies', { origin: parsed.origin }, 5_000);
-    return Array.isArray(res?.cookies) ? res.cookies : [];
+    if (!isConnected()) return { cookies: [], note: 'disconnected' };
+    const rpcParams = { origin: parsed.origin };
+    if (Array.isArray(urls) && urls.length > 0) {
+      const validUrls = urls
+        .map((u) => String(u ?? '').trim())
+        .filter((u) => {
+          try {
+            return new URL(u).origin === parsed.origin;
+          } catch {
+            return false;
+          }
+        });
+      if (validUrls.length > 0) rpcParams.urls = validUrls;
+    }
+    const res = await rpc('get_domain_cookies', rpcParams, 5_000);
+    return {
+      cookies: Array.isArray(res?.cookies) ? res.cookies : [],
+      note: typeof res?.note === 'string' && res.note ? res.note : null,
+    };
+  };
+
+  const getCookiesForOrigin = async (origin, opts = {}) => {
+    const res = await getCookiesForOriginWithMeta(origin, opts);
+    return res.cookies;
   };
 
   const setThreadParents = (map) => {
@@ -2377,6 +2469,7 @@ export const createChromeBridge = ({
     closeTab,
     closeThreadTabs,
     getCookiesForOrigin,
+    getCookiesForOriginWithMeta,
     setThreadParents,
   };
 };

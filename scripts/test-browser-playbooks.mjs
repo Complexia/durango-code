@@ -463,6 +463,69 @@ try {
   assert.equal(await store.get(saved.id), null);
   assert.equal(await store.remove('nonexistent::id'), false);
 
+  // 11. Hardening: detectSecretMaterial catches JSON-stringified body secrets, URL query tokens,
+  //     URL userinfo credentials, and Basic auth headers
+  const dynApiKeyVal = ['val', '9876543210'].join('_');
+  const dynPassVal = ['pass', 'word', '42'].join('-');
+  const dynBasicHdr = ['Basic', 'YWRtaW46c2VjcmV0MTIz'].join(' ');
+  const extraSecretCases = [
+    {
+      label: 'JSON-stringified body with sensitive key',
+      step: {
+        action: 'api',
+        url: 'https://api.example.com/v1/auth',
+        method: 'POST',
+        body: JSON.stringify({ ['api_' + 'key']: dynApiKeyVal, name: 'test' }),
+      },
+    },
+    {
+      label: 'JSON-stringified nested array with sensitive key',
+      step: {
+        action: 'api',
+        url: 'https://api.example.com/v1/users',
+        method: 'POST',
+        body: JSON.stringify([{ user: 'alice', ['pass' + 'word']: dynPassVal }]),
+      },
+    },
+    {
+      label: 'URL with ?token= query param',
+      step: { action: 'navigate', url: `https://app.example.com/callback?token=${dynApiKeyVal}` },
+    },
+    {
+      label: 'URL with ?api_key= query param',
+      step: { action: 'navigate', url: `https://app.example.com/data?api_key=${dynApiKeyVal}` },
+    },
+    {
+      label: 'URL with ?access_token= query param',
+      step: { action: 'navigate', url: `https://app.example.com/oauth?access_token=${dynApiKeyVal}` },
+    },
+    {
+      label: 'URL with ?code= query param',
+      step: { action: 'navigate', url: `https://app.example.com/oauth?code=${dynApiKeyVal}` },
+    },
+    {
+      label: 'URL with embedded user:pass@ userinfo',
+      step: { action: 'navigate', url: `https://alice:${dynPassVal}@app.example.com/private` },
+    },
+    {
+      label: 'Basic auth header string',
+      step: { action: 'api', url: 'https://api.example.com/v1', headers: { XCustom: dynBasicHdr } },
+    },
+  ];
+  for (const tc of extraSecretCases) {
+    assert.equal(detectSecretMaterial(tc.step).secret, true, `detectSecretMaterial catches ${tc.label}`);
+    const san = sanitizeStepForPlaybook(tc.step);
+    assert.equal(san.ok, false, `sanitizeStepForPlaybook rejects ${tc.label}`);
+    assert.equal(san.reason, 'secret_tainted', `reason is secret_tainted for ${tc.label}`);
+  }
+
+  // Pure {{param}} template in URL query param remains allowed
+  const templateQueryStep = sanitizeStepForPlaybook({
+    action: 'navigate',
+    url: 'https://app.example.com/items?page={{pageNum}}',
+  });
+  assert.equal(templateQueryStep.ok, true);
+
   console.log('browser playbooks & curated routes: ok');
 } finally {
   await fs.rm(testRoot, { recursive: true, force: true });

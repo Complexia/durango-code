@@ -15,6 +15,8 @@ import {
 const SECRET_SCRUB_PATTERNS = [
   /dsr_[0-9a-f]{32}/gi,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}/gi,
+  /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
+  /\b(?:Cookie|Set-Cookie)\s*:\s*[^\n;]{6,}/gi,
   /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
   /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
@@ -27,7 +29,9 @@ const SECRET_SCRUB_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g,
 ];
 
-const scrubText = (input) => {
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+const scrubRawText = (input) => {
   let text = redactSecrets(String(input ?? ''));
   for (const re of SECRET_SCRUB_PATTERNS) {
     text = text.replace(re, '[secret]');
@@ -35,7 +39,17 @@ const scrubText = (input) => {
   return text;
 };
 
-const scrubUrl = (rawUrl) => sanitizeCapturedUrl(String(rawUrl ?? ''), { redactString: scrubText });
+const scrubUrl = (rawUrl) => sanitizeCapturedUrl(String(rawUrl ?? ''), { redactString: scrubRawText });
+
+const scrubText = (input) => {
+  let text = scrubRawText(input);
+  if (text.includes('://')) {
+    text = text.replace(URL_IN_TEXT_RE, (match) =>
+      sanitizeCapturedUrl(match, { redactString: scrubRawText })
+    );
+  }
+  return text;
+};
 
 // ---- 1. Risk Classification & Blast-Radius Preview --------------------------
 
@@ -54,7 +68,16 @@ const SENSITIVE_BODY_KEY_RE =
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 export const HIGH_RISK_CATEGORIES = Object.freeze(
-  new Set(['billing', 'destructive_action', 'dns_network', 'credentials_env'])
+  new Set([
+    'billing',
+    'destructive_action',
+    'dns_network',
+    'credentials_env',
+    'webmcp_call',
+    'evaluate',
+    'upload',
+    'repl_synthesis',
+  ])
 );
 
 const CATEGORY_LABELS = Object.freeze({
@@ -62,9 +85,20 @@ const CATEGORY_LABELS = Object.freeze({
   dns_network: 'DNS / network change',
   credentials_env: 'Credentials / env change',
   destructive_action: 'Destructive action',
+  webmcp_call: 'WebMCP tool call',
+  evaluate: 'Page script evaluation',
+  upload: 'File upload',
+  repl_synthesis: 'Synthesized script',
   api_write: 'API write',
   settings_change: 'Settings change',
 });
+
+const safeFileBasename = (rawPath) => {
+  const s = String(rawPath ?? '').trim();
+  if (!s) return '';
+  const parts = s.split(/[\\/]/);
+  return scrubText(parts[parts.length - 1] || s).slice(0, 80);
+};
 
 const extractSafeStepDescriptors = (steps) => {
   if (!Array.isArray(steps) || steps.length === 0) return [];
@@ -74,7 +108,19 @@ const extractSafeStepDescriptors = (steps) => {
     const action = String(raw.action || raw.tool || '').replace(/^browser_/, '').trim().toLowerCase();
     const method = typeof raw.method === 'string' ? raw.method.trim().toUpperCase() : '';
     const stepUrl = typeof raw.url === 'string' && raw.url.trim() ? scrubUrl(raw.url) : '';
-    const targetParts = [raw.name, raw.query, raw.label, raw.submit_query]
+    const toolName =
+      typeof raw.tool_name === 'string' && raw.tool_name.trim()
+        ? scrubText(raw.tool_name.trim())
+        : typeof raw.toolName === 'string' && raw.toolName.trim()
+          ? scrubText(raw.toolName.trim())
+          : '';
+    const isWebMcp =
+      action === 'webmcp_call' ||
+      (action === 'api' && (String(raw.apiAction || '').toLowerCase() === 'webmcp_call' || Boolean(toolName)));
+    const isEvaluate = action === 'evaluate';
+    const isUpload = action === 'upload' || (Array.isArray(raw.files) && raw.files.length > 0);
+
+    const targetParts = [raw.name, raw.query, raw.label, raw.submit_query, toolName]
       .filter((v) => typeof v === 'string' && v.trim())
       .map((v) => scrubText(v.trim()));
     if (Array.isArray(raw.fields)) {
@@ -85,13 +131,43 @@ const extractSafeStepDescriptors = (steps) => {
         }
       }
     }
+    const fileNames = Array.isArray(raw.files)
+      ? raw.files.map(safeFileBasename).filter(Boolean).slice(0, 8)
+      : [];
+    if (fileNames.length > 0) {
+      targetParts.push(fileNames.join(', '));
+    }
+
+    const classificationTerms = [...targetParts];
+    if (typeof raw.expression === 'string' && raw.expression.trim()) {
+      classificationTerms.push(scrubText(raw.expression.trim()).slice(0, 400));
+    }
+    if (typeof raw.text === 'string' && raw.text.trim()) {
+      classificationTerms.push(scrubText(raw.text.trim()).slice(0, 200));
+    }
+    if (typeof raw.key === 'string' && raw.key.trim()) {
+      classificationTerms.push(scrubText(raw.key.trim()).slice(0, 64));
+    }
+    if (Array.isArray(raw.files)) {
+      for (const f of raw.files.slice(0, 8)) {
+        if (typeof f === 'string' && f.trim()) {
+          classificationTerms.push(scrubText(f.trim()).slice(0, 200));
+        }
+      }
+    }
+
     const target = targetParts[0] || stepUrl || (typeof raw.role === 'string' ? raw.role.trim() : '');
     out.push({
       action: action || 'step',
       method,
       url: stepUrl,
+      toolName,
+      isWebMcp,
+      isEvaluate,
+      isUpload,
       target,
       allTargets: targetParts,
+      classificationTerms,
     });
   }
   return out;
@@ -223,10 +299,15 @@ export const summarizeMutationBlastRadius = ({
     effectiveAction,
     effectiveTarget,
     ...bodyKeys,
-    ...stepDescriptors.flatMap((s) => [s.action, s.method, s.url, ...s.allTargets]),
+    ...stepDescriptors.flatMap((s) => [s.action, s.method, s.url, s.toolName, ...s.classificationTerms]),
   ]
     .filter(Boolean)
     .join(' ');
+
+  const hasWebMcp = kind === 'webmcp_call' || effectiveAction === 'webmcp_call' || stepDescriptors.some((s) => s.isWebMcp);
+  const hasEvaluate = kind === 'evaluate' || effectiveAction === 'evaluate' || stepDescriptors.some((s) => s.isEvaluate);
+  const hasUpload = kind === 'upload' || effectiveAction === 'upload' || stepDescriptors.some((s) => s.isUpload);
+  const hasReplSynth = kind === 'repl_synthesis' || effectiveAction === 'synthesize_repl';
 
   let category = 'settings_change';
   if (BILLING_RE.test(corpus)) {
@@ -237,15 +318,27 @@ export const summarizeMutationBlastRadius = ({
     category = 'credentials_env';
   } else if (effectiveMethod === 'DELETE' || DESTRUCTIVE_RE.test(corpus)) {
     category = 'destructive_action';
+  } else if (hasReplSynth) {
+    category = 'repl_synthesis';
+  } else if (hasWebMcp) {
+    category = 'webmcp_call';
+  } else if (hasEvaluate) {
+    category = 'evaluate';
+  } else if (hasUpload) {
+    category = 'upload';
   } else if (
     (effectiveMethod && WRITE_METHODS.has(effectiveMethod)) ||
     kind === 'api_write' ||
+    kind === 'api_call' ||
     stepDescriptors.some((s) => s.action === 'api' && WRITE_METHODS.has(s.method))
   ) {
     category = 'api_write';
   }
 
-  const riskLevel = HIGH_RISK_CATEGORIES.has(category) ? 'high' : 'medium';
+  const riskLevel =
+    HIGH_RISK_CATEGORIES.has(category) || hasWebMcp || hasEvaluate || hasUpload || hasReplSynth
+      ? 'high'
+      : 'medium';
   const label = CATEGORY_LABELS[category] || 'Settings change';
   const host = hostLabel(scrubbedOrigin, scrubbedUrl);
   const pathRef = shortUrlPath(scrubbedUrl);
@@ -546,9 +639,8 @@ export const createRunTimelineStore = ({
     entry.publicRecord.compiledPlaybookId = saved.id;
 
     safeEmit('browser:playbooksChanged', {
-      action: 'created',
-      playbookId: saved.id,
-      name: saved.name,
+      id: saved.id,
+      action: 'saved',
     });
     safeEmit('browser:timelinesChanged', {
       runId: entry.publicRecord.id,
@@ -630,16 +722,40 @@ export const createBrowserCopilotHub = ({
     safeEmit('browser:handoffState', { handoffs: listActiveHandoffs() });
   };
 
+  const notifyPlaybooksChanged = (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    safeEmit('browser:playbooksChanged', payload);
+  };
+
+  const VALID_ACTIONS_BY_KIND = Object.freeze({
+    human_handoff: new Set(['resume', 'cancel']),
+    mutation_approval: new Set(['approve', 'cancel']),
+  });
+
   const resolveHandoff = (handoffId, action) => {
     const id = String(handoffId || '').trim();
     const normalizedAction = String(action || '').trim().toLowerCase();
-    if (!['resume', 'approve', 'cancel'].includes(normalizedAction)) {
-      return { ok: false, handoffId: id, action: normalizedAction };
-    }
     const entry = activeHandoffs.get(id);
     if (!entry) {
-      return { ok: false, handoffId: id, action: normalizedAction };
+      return {
+        ok: false,
+        handoffId: id,
+        action: normalizedAction,
+        error: 'Handoff not found or already resolved.',
+      };
     }
+    const allowed = VALID_ACTIONS_BY_KIND[entry.record.kind];
+    if (!allowed || !allowed.has(normalizedAction)) {
+      return {
+        ok: false,
+        handoffId: id,
+        action: normalizedAction,
+        error: `Invalid action "${normalizedAction}" for ${entry.record.kind}.`,
+      };
+    }
+    try {
+      entry.cancelTimers?.();
+    } catch {}
     activeHandoffs.delete(id);
     entry.record.status = normalizedAction === 'cancel' ? 'cancelled' : 'resolved';
     try {
@@ -649,6 +765,38 @@ export const createBrowserCopilotHub = ({
     return { ok: true, handoffId: id, action: normalizedAction };
   };
 
+  const cancelMatchingHandoffs = (predicate) => {
+    let count = 0;
+    for (const [id, entry] of [...activeHandoffs.entries()]) {
+      if (!predicate(entry.record)) continue;
+      try {
+        entry.cancelTimers?.();
+      } catch {}
+      activeHandoffs.delete(id);
+      entry.record.status = 'cancelled';
+      try {
+        entry.resolve({ action: 'cancel', manual: false });
+      } catch {}
+      count += 1;
+    }
+    if (count > 0) emitHandoffs();
+    return count;
+  };
+
+  const cancelHandoffsForTab = (tabId) => {
+    const id = String(tabId || '').trim();
+    if (!id) return 0;
+    return cancelMatchingHandoffs((rec) => rec.tabId === id);
+  };
+
+  const cancelHandoffsForThread = (threadId) => {
+    const id = String(threadId || '').trim();
+    if (!id) return 0;
+    return cancelMatchingHandoffs((rec) => rec.threadId === id);
+  };
+
+  const cancelAllHandoffs = () => cancelMatchingHandoffs(() => true);
+
   const watchForBarrierClearance = async ({
     threadId = null,
     tabId = null,
@@ -656,6 +804,7 @@ export const createBrowserCopilotHub = ({
     reason = '2fa',
     message = '',
     barrierUrl = '',
+    initialBarrierDetected = undefined,
     inspectState,
     detectBarrier,
     pollMs = 200,
@@ -668,6 +817,7 @@ export const createBrowserCopilotHub = ({
     }
 
     const id = `handoff_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const normalizedReason = String(reason || '2fa').trim().toLowerCase();
     const scrubbedBarrierUrl = scrubUrl(barrierUrl);
     const scrubbedMessage = scrubText(message);
     const record = {
@@ -687,20 +837,39 @@ export const createBrowserCopilotHub = ({
     const maxWaitMs = Math.max(50, Math.round(Number(timeoutMs) || 120_000));
 
     let settled = false;
+    let manualResolving = false;
     let pollTimer = null;
     let timeoutTimer = null;
     let onAbort = null;
+
+    const clearTimers = () => {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
 
     const resultPromise = new Promise((resolve) => {
       const finish = (outcome) => {
         if (settled) return;
         settled = true;
+        clearTimers();
         resolve(outcome);
       };
 
       activeHandoffs.set(id, {
         record,
+        cancelTimers: () => {
+          manualResolving = true;
+          clearTimers();
+        },
         resolve: async ({ action }) => {
+          manualResolving = true;
+          clearTimers();
           if (action === 'cancel') {
             finish({ resumed: false, reason: 'cancelled', elapsedMs: Date.now() - startedAt });
             return;
@@ -726,6 +895,7 @@ export const createBrowserCopilotHub = ({
       timeoutTimer = setTimeout(() => {
         finish({ resumed: false, reason: 'timeout', elapsedMs: Date.now() - startedAt });
       }, maxWaitMs);
+      timeoutTimer.unref?.();
 
       if (signal) {
         onAbort = () => {
@@ -738,30 +908,71 @@ export const createBrowserCopilotHub = ({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      if (typeof inspectState === 'function' && typeof detectBarrier === 'function') {
+      // NEVER auto-poll for destructive_confirmation — wait strictly for explicit user Resume/Cancel.
+      const canAutoPoll =
+        normalizedReason !== 'destructive_confirmation' &&
+        typeof inspectState === 'function' &&
+        typeof detectBarrier === 'function';
+
+      if (canAutoPoll) {
         let cleanReads = 0;
+        let checkedInitial = typeof initialBarrierDetected === 'boolean';
+        let barrierDetectedOnInitial = initialBarrierDetected === true;
+        let effectiveBarrierUrl = String(barrierUrl || '');
+
         const schedulePoll = () => {
-          if (settled) return;
+          if (settled || manualResolving) return;
           pollTimer = setTimeout(async () => {
             pollTimer = null;
-            if (settled) return;
+            if (settled || manualResolving) return;
             try {
               const state = await inspectState({ tabId });
-              if (settled) return;
+              if (settled || manualResolving) return;
               if (isNonEmptyState(state)) {
+                // Pause auto-resume while the user actively holds Take Over on the tab.
+                if (state.controller === 'user') {
+                  cleanReads = 0;
+                  schedulePoll();
+                  return;
+                }
+                if (!effectiveBarrierUrl && state.url) {
+                  effectiveBarrierUrl = String(state.url);
+                }
                 const probeState = {
                   ...state,
                   snapshotText: state.snapshotText ?? state.outline ?? state.text ?? '',
                   isBuiltin: state.isBuiltin ?? backend !== 'chrome',
                 };
                 const barrier = await detectBarrier(probeState);
-                if (settled) return;
-                if (!isBarrierActive(barrier)) {
-                  const navigatedAway = Boolean(
-                    barrierUrl && state.url && state.url !== barrierUrl
-                  );
-                  cleanReads += 1;
-                  if (navigatedAway || cleanReads >= 1) {
+                if (settled || manualResolving) return;
+                const activeNow = isBarrierActive(barrier);
+                const navigatedAway = Boolean(
+                  effectiveBarrierUrl && state.url && state.url !== effectiveBarrierUrl
+                );
+
+                if (!checkedInitial) {
+                  checkedInitial = true;
+                  if (activeNow) {
+                    barrierDetectedOnInitial = true;
+                    cleanReads = 0;
+                  } else if (navigatedAway) {
+                    // Already navigated away from barrier URL with no barrier active.
+                    finish({
+                      resumed: true,
+                      reason: 'cleared',
+                      elapsedMs: Date.now() - startedAt,
+                      finalUrl: scrubUrl(state.url || ''),
+                      finalState: state,
+                    });
+                    return;
+                  } else {
+                    // detectBarrier did NOT trigger on the initial page (e.g. visual CAPTCHA
+                    // or Chrome auth_required): require real navigation away or manual Resume Now.
+                    barrierDetectedOnInitial = false;
+                    cleanReads = 0;
+                  }
+                } else if (!activeNow) {
+                  if (navigatedAway) {
                     finish({
                       resumed: true,
                       reason: 'cleared',
@@ -771,7 +982,21 @@ export const createBrowserCopilotHub = ({
                     });
                     return;
                   }
+                  if (barrierDetectedOnInitial) {
+                    cleanReads += 1;
+                    if (cleanReads >= 2) {
+                      finish({
+                        resumed: true,
+                        reason: 'cleared',
+                        elapsedMs: Date.now() - startedAt,
+                        finalUrl: scrubUrl(state.url || ''),
+                        finalState: state,
+                      });
+                      return;
+                    }
+                  }
                 } else {
+                  barrierDetectedOnInitial = true;
                   cleanReads = 0;
                 }
               }
@@ -780,6 +1005,7 @@ export const createBrowserCopilotHub = ({
             }
             schedulePoll();
           }, intervalMs);
+          pollTimer.unref?.();
         };
         schedulePoll();
       }
@@ -788,8 +1014,7 @@ export const createBrowserCopilotHub = ({
     try {
       return await resultPromise;
     } finally {
-      if (pollTimer) clearTimeout(pollTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
+      clearTimers();
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       const existed = activeHandoffs.delete(id);
       if (existed) emitHandoffs();
@@ -845,16 +1070,26 @@ export const createBrowserCopilotHub = ({
     let timeoutTimer = null;
     let onAbort = null;
 
+    const clearTimers = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
+
     const resultPromise = new Promise((resolve) => {
       const finish = (outcome) => {
         if (settled) return;
         settled = true;
+        clearTimers();
         resolve(outcome);
       };
 
       activeHandoffs.set(id, {
         record,
+        cancelTimers: clearTimers,
         resolve: ({ action }) => {
+          clearTimers();
           if (action === 'approve') {
             finish({ approved: true, reason: 'approved', elapsedMs: Date.now() - startedAt });
           } else {
@@ -868,6 +1103,7 @@ export const createBrowserCopilotHub = ({
       timeoutTimer = setTimeout(() => {
         finish({ approved: false, reason: 'timeout', elapsedMs: Date.now() - startedAt });
       }, maxWaitMs);
+      timeoutTimer.unref?.();
 
       if (signal) {
         onAbort = () => {
@@ -884,7 +1120,7 @@ export const createBrowserCopilotHub = ({
     try {
       return await resultPromise;
     } finally {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
+      clearTimers();
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       const existed = activeHandoffs.delete(id);
       if (existed) emitHandoffs();
@@ -895,7 +1131,11 @@ export const createBrowserCopilotHub = ({
     activeHandoffs,
     listActiveHandoffs,
     emitHandoffs,
+    notifyPlaybooksChanged,
     resolveHandoff,
+    cancelHandoffsForTab,
+    cancelHandoffsForThread,
+    cancelAllHandoffs,
     watchForBarrierClearance,
     requestMutationApproval,
     setEmitter,

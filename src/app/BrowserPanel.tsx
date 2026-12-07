@@ -87,7 +87,14 @@ const formatHandoffReason = (reason: string) => {
   if (!normalized) return 'Action required';
   if (normalized === '2fa' || normalized === 'mfa' || normalized === 'otp' || normalized === 'two_factor') return '2FA';
   if (normalized === 'captcha') return 'CAPTCHA';
-  if (normalized === 'sign_in' || normalized === 'signin' || normalized === 'login' || normalized === 'auth' || normalized === 'sso') {
+  if (
+    normalized === 'auth_required' ||
+    normalized === 'sign_in' ||
+    normalized === 'signin' ||
+    normalized === 'login' ||
+    normalized === 'auth' ||
+    normalized === 'sso'
+  ) {
     return 'Sign-in';
   }
   if (normalized === 'payment' || normalized === 'checkout' || normalized === 'billing') return 'Payment';
@@ -99,23 +106,37 @@ const formatHandoffReason = (reason: string) => {
 const useBrowserHandoffs = () => {
   const [handoffs, setHandoffs] = useState<OrionBrowserHandoffItem[]>([]);
   const [resolvingById, setResolvingById] = useState<Record<string, 'resume' | 'approve' | 'cancel'>>({});
+  const [errorById, setErrorById] = useState<Record<string, string>>({});
+  const receivedPushRef = useRef(false);
 
   useEffect(() => {
     let active = true;
+    receivedPushRef.current = false;
+    const unsubscribe = window.orion?.onBrowserHandoffState?.((payload) => {
+      if (Array.isArray(payload?.handoffs)) {
+        receivedPushRef.current = true;
+        setHandoffs(payload.handoffs);
+        const liveIds = new Set(payload.handoffs.map((item) => item.id));
+        setErrorById((prev) => {
+          const next: Record<string, string> = {};
+          let changed = false;
+          for (const [id, msg] of Object.entries(prev)) {
+            if (liveIds.has(id)) next[id] = msg;
+            else changed = true;
+          }
+          return changed ? next : prev;
+        });
+      }
+    });
     const loadInitial = async () => {
       try {
         const res = await window.orion?.browser?.listHandoffs?.();
-        if (active && res?.ok && Array.isArray(res.handoffs)) {
+        if (active && !receivedPushRef.current && res?.ok && Array.isArray(res.handoffs)) {
           setHandoffs(res.handoffs);
         }
       } catch {}
     };
     void loadInitial();
-    const unsubscribe = window.orion?.onBrowserHandoffState?.((payload) => {
-      if (Array.isArray(payload?.handoffs)) {
-        setHandoffs(payload.handoffs);
-      }
-    });
     return () => {
       active = false;
       unsubscribe?.();
@@ -124,12 +145,28 @@ const useBrowserHandoffs = () => {
 
   const resolveHandoff = useCallback(async (handoffId: string, action: 'resume' | 'approve' | 'cancel') => {
     setResolvingById((prev) => ({ ...prev, [handoffId]: action }));
+    setErrorById((prev) => {
+      if (!(handoffId in prev)) return prev;
+      const next = { ...prev };
+      delete next[handoffId];
+      return next;
+    });
     try {
       const res = await window.orion?.browser?.resolveHandoff?.({ handoffId, action });
       if (res?.ok) {
         setHandoffs((prev) => prev.filter((item) => item.id !== handoffId));
+      } else {
+        setErrorById((prev) => ({
+          ...prev,
+          [handoffId]: res?.error || 'Could not resolve handoff. Please try again.',
+        }));
       }
-    } catch {} finally {
+    } catch (error) {
+      setErrorById((prev) => ({
+        ...prev,
+        [handoffId]: error instanceof Error ? error.message : 'Could not resolve handoff. Please try again.',
+      }));
+    } finally {
       setResolvingById((prev) => {
         if (!(handoffId in prev)) return prev;
         const next = { ...prev };
@@ -139,17 +176,18 @@ const useBrowserHandoffs = () => {
     }
   }, []);
 
-  return { handoffs, resolvingById, resolveHandoff };
+  return { handoffs, resolvingById, errorById, resolveHandoff };
 };
 
 type BrowserHandoffCardProps = {
   handoff: OrionBrowserHandoffItem;
   pendingAction?: 'resume' | 'approve' | 'cancel';
+  errorMessage?: string;
   onResolve: (handoffId: string, action: 'resume' | 'approve' | 'cancel') => void;
   variant: 'floating' | 'inline';
 };
 
-const BrowserHandoffCard = ({ handoff, pendingAction, onResolve, variant }: BrowserHandoffCardProps) => {
+const BrowserHandoffCard = ({ handoff, pendingAction, errorMessage, onResolve, variant }: BrowserHandoffCardProps) => {
   const isBusy = Boolean(pendingAction);
   const isMutation = handoff.kind === 'mutation_approval';
   const preview = handoff.preview ?? null;
@@ -241,6 +279,12 @@ const BrowserHandoffCard = ({ handoff, pendingAction, onResolve, variant }: Brow
           </div>
         )}
 
+        {errorMessage && (
+          <div className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-200 break-words" role="alert">
+            {errorMessage}
+          </div>
+        )}
+
         <div className="mt-2.5 flex items-center justify-end gap-2">
           <button
             type="button"
@@ -308,6 +352,12 @@ const BrowserHandoffCard = ({ handoff, pendingAction, onResolve, variant }: Brow
         </div>
       )}
 
+      {errorMessage && (
+        <div className="mt-2 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-200 break-words" role="alert">
+          {errorMessage}
+        </div>
+      )}
+
       <div className="mt-2.5 flex items-center justify-end gap-2">
         <button
           type="button"
@@ -333,7 +383,7 @@ const BrowserHandoffCard = ({ handoff, pendingAction, onResolve, variant }: Brow
 
 /** Standalone floating overlay for Chrome/built-in browser handoffs & mutation approvals. */
 export const BrowserHandoffOverlay = () => {
-  const { handoffs, resolvingById, resolveHandoff } = useBrowserHandoffs();
+  const { handoffs, resolvingById, errorById, resolveHandoff } = useBrowserHandoffs();
   if (handoffs.length === 0) return null;
   return (
     <div
@@ -345,6 +395,7 @@ export const BrowserHandoffOverlay = () => {
           key={handoff.id}
           handoff={handoff}
           pendingAction={resolvingById[handoff.id]}
+          errorMessage={errorById[handoff.id]}
           onResolve={(id, action) => {
             void resolveHandoff(id, action);
           }}
@@ -397,7 +448,7 @@ export const BrowserPanel = ({
   const [editingUrl, setEditingUrl] = useState(false);
   const [promptText, setPromptText] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const { handoffs, resolvingById, resolveHandoff } = useBrowserHandoffs();
+  const { handoffs, resolvingById, errorById, resolveHandoff } = useBrowserHandoffs();
   const tab = useMemo(() => tabs.find((candidate) => candidate.id === selectedTabId) ?? null, [tabs, selectedTabId]);
 
   // Keep the URL field on the page's URL unless the person is typing.
@@ -608,6 +659,7 @@ export const BrowserPanel = ({
             key={handoff.id}
             handoff={handoff}
             pendingAction={resolvingById[handoff.id]}
+            errorMessage={errorById[handoff.id]}
             onResolve={(id, action) => {
               void resolveHandoff(id, action);
             }}
@@ -923,6 +975,7 @@ export const BrowserPanel = ({
           key={handoff.id}
           handoff={handoff}
           pendingAction={resolvingById[handoff.id]}
+          errorMessage={errorById[handoff.id]}
           onResolve={(id, action) => {
             void resolveHandoff(id, action);
           }}

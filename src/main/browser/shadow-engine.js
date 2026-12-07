@@ -20,13 +20,13 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 5) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 6) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
     return {
       ok: true,
-      version: 5,
+      version: 6,
       reused: true,
       pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
     };
@@ -241,32 +241,14 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     };
   };
 
-  let cancelPushNotify = null;
-  const cancelPendingPushNotify = () => {
-    if (cancelPushNotify) {
-      cancelPushNotify();
-      cancelPushNotify = null;
-    }
-  };
-
-  const schedulePushNotify = () => {
-    if (cancelPushNotify) return;
-    if (typeof globalThis.__durangoShadowNotify !== 'function') return;
-    cancelPushNotify = nextFrame(() => {
-      cancelPushNotify = null;
-      if (!dirty) return;
-      try {
-        if (typeof globalThis.__durangoShadowNotify === 'function') {
-          globalThis.__durangoShadowNotify(String(snapshotVersion));
-        }
-      } catch {}
-    });
-  };
-
   const markDirtyInternal = () => {
     const wasClean = !dirty;
     dirty = true;
-    if (wasClean) schedulePushNotify();
+    if (wasClean && typeof globalThis.__durangoShadowNotify === 'function') {
+      try {
+        globalThis.__durangoShadowNotify(String(snapshotVersion));
+      } catch {}
+    }
   };
 
   const notifyMutation = () => {
@@ -328,11 +310,14 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     const markInteractiveChange = () => { mutationSeq += 1; lastMutationAt = Date.now(); markDirtyInternal(); };
     document.addEventListener('input', markInteractiveChange, { capture: true, passive: true });
     document.addEventListener('change', markInteractiveChange, { capture: true, passive: true });
+    document.addEventListener('reset', markInteractiveChange, { capture: true, passive: true });
     document.addEventListener('focusin', markDirtyInternal, { capture: true, passive: true });
     document.addEventListener('focusout', markDirtyInternal, { capture: true, passive: true });
     document.addEventListener('scroll', markDirtyInternal, { capture: true, passive: true });
     window.addEventListener('scroll', markDirtyInternal, { capture: true, passive: true });
     window.addEventListener('resize', markDirtyInternal, { passive: true });
+    window.addEventListener('hashchange', markDirtyInternal, { passive: true });
+    window.addEventListener('popstate', markDirtyInternal, { passive: true });
     window.addEventListener('pagehide', () => {
       pageHidden = true;
       markDirtyInternal();
@@ -712,6 +697,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
           title: lastSnapshotCache.title,
           readyState: document.readyState || '',
           iframeCount: lastSnapshotCache.iframeCount,
+          hasCanvas: Boolean(lastSnapshotCache.hasCanvas),
+          hasPasswordValue: Boolean(lastSnapshotCache.hasPasswordValue),
+          hasFormControls: Boolean(lastSnapshotCache.hasFormControls),
         };
       }
       return {
@@ -722,6 +710,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         title: lastSnapshotCache.title,
         readyState: document.readyState || '',
         iframeCount: lastSnapshotCache.iframeCount,
+        hasCanvas: Boolean(lastSnapshotCache.hasCanvas),
+        hasPasswordValue: Boolean(lastSnapshotCache.hasPasswordValue),
+        hasFormControls: Boolean(lastSnapshotCache.hasFormControls),
         tree: lastSnapshotCache.tree,
       };
     }
@@ -730,6 +721,8 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     const layoutTableCache = new WeakMap();
     let walked = 0;
     let iframeCount = 0;
+    let hasCanvas = false;
+    let hasPasswordValue = false;
     const nextTrackedFormControls = [];
     let nextFormOverflow = false;
 
@@ -786,6 +779,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       if (tag === 'IFRAME') {
         if (isVisibleIframe(el)) iframeCount += 1;
         return;
+      }
+      if (tag === 'CANVAS') {
+        hasCanvas = true;
       }
 
       let style = null;
@@ -871,6 +867,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         if (!BLOCKED_TEXT_INPUT_TYPES.has(t)) {
           const rawVal = typeof el.value === 'string' ? el.value : '';
           if (rawVal.length > 0) {
+            if (t === 'password') hasPasswordValue = true;
             if (t === 'password' || isTainted) { value = '••••••'; masked = true; }
             else value = cleanText(rawVal, NAME_MAX);
           }
@@ -1000,9 +997,25 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       for (let i = 0; i < children.length; i += 1) tree.push(children[i]);
     }
 
+    if (!hasCanvas && typeof document.querySelector === 'function') {
+      try {
+        hasCanvas = Boolean(document.querySelector('canvas'));
+      } catch {}
+    }
+    if (!hasPasswordValue) {
+      const pwdSet = new Set();
+      collectPasswordInputs(document.documentElement || document.body, pwdSet, new Set());
+      for (const pwdEl of pwdSet) {
+        if (pwdEl && pwdEl.isConnected && typeof pwdEl.value === 'string' && pwdEl.value.length > 0) {
+          hasPasswordValue = true;
+          break;
+        }
+      }
+    }
+    const hasFormControls = nextTrackedFormControls.length > 0 || nextFormOverflow;
+
     snapshotVersion += 1;
     dirty = false;
-    cancelPendingPushNotify();
     lastActiveEl = activeEl;
     trackedFormControls = nextTrackedFormControls;
     formFingerprintOverflow = nextFormOverflow;
@@ -1011,6 +1024,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       url: curUrl,
       title: curTitle,
       iframeCount,
+      hasCanvas,
+      hasPasswordValue,
+      hasFormControls,
       tree,
     };
 
@@ -1022,6 +1038,9 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       title: curTitle,
       readyState: document.readyState || '',
       iframeCount,
+      hasCanvas,
+      hasPasswordValue,
+      hasFormControls,
       tree,
     };
   };
@@ -1990,7 +2009,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 5,
+    version: 6,
     getElement,
     snapshot,
     extractText,
@@ -2010,7 +2029,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
 
   return {
     ok: true,
-    version: 5,
+    version: 6,
     reused: false,
     pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
   };
@@ -2058,9 +2077,15 @@ export const isShadowEngineAttached = (tab) => {
   return true;
 };
 
+export const matchesShadowContext = (tab, params) =>
+  !tab?.shadowWorld?.contextId ||
+  !params?.executionContextId ||
+  params.executionContextId === tab.shadowWorld.contextId;
+
 export const markShadowEngineDirty = (tab) => {
   if (!tab) return;
   tab.shadowDirty = true;
+  tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
 };
 
 export const invalidateShadowEngine = (tab) => {
@@ -2068,7 +2093,11 @@ export const invalidateShadowEngine = (tab) => {
   tab.shadowWorld = null;
   tab.shadowLastTree = null;
   tab.shadowDirty = true;
+  tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
   tab.shadowPushEnabled = false;
+  tab.shadowHasFormControls = false;
+  tab.hasCanvas = false;
+  tab.hasPasswordValue = false;
   tab.shadowLastTreeAt = 0;
   tab.shadowLastTreeUrl = '';
   tab.shadowLastTaintedKey = '';
@@ -2153,10 +2182,11 @@ export const ensureShadowEngine = async (tab, { timeoutMs = 2_000 } = {}) => {
       tab.shadowLastTreeUrl = '';
       tab.shadowLastTaintedKey = '';
       tab.shadowDirty = true;
+      tab.shadowDirtySeq = (tab.shadowDirtySeq || 0) + 1;
       tab.shadowPushEnabled = Boolean(
         addBindingOk &&
           install.result.value.pushSupported === true &&
-          tab.cdp?.hasShadowDirtyListener !== false
+          tab.cdp?.hasShadowDirtyListener === true
       );
       return shadowWorld;
     } catch {
@@ -2233,6 +2263,32 @@ export const evalInShadowWorld = async (
   }
 };
 
+const FORM_CONTROL_ROLES = new Set([
+  'textbox',
+  'searchbox',
+  'combobox',
+  'listbox',
+  'checkbox',
+  'radio',
+  'switch',
+  'spinbutton',
+  'slider',
+]);
+
+const treeHasFormControls = (nodes) => {
+  if (!Array.isArray(nodes)) return false;
+  const stack = [...nodes];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (typeof node.r === 'string' && FORM_CONTROL_ROLES.has(node.r)) return true;
+    if (Array.isArray(node.c)) {
+      for (let i = 0; i < node.c.length; i += 1) stack.push(node.c[i]);
+    }
+  }
+  return false;
+};
+
 export const shadowSnapshot = async (
   tab,
   { knownVersion = 0, secretTaintedSids = [], force = false, forceFresh = false, timeoutMs = 3_000 } = {}
@@ -2255,6 +2311,7 @@ export const shadowSnapshot = async (
     force !== true &&
     tab?.shadowPushEnabled === true &&
     tab.shadowDirty === false &&
+    tab.shadowHasFormControls !== true &&
     tab.shadowLastTree &&
     !loading &&
     !tab.dialog &&
@@ -2275,6 +2332,9 @@ export const shadowSnapshot = async (
         url: (isWrapped && cached.url) || tabUrl,
         title: isWrapped && cached.title !== undefined ? cached.title : currentTabTitle(tab),
         iframeCount: 0,
+        hasCanvas: Boolean(tab.hasCanvas),
+        hasPasswordValue: Boolean(tab.hasPasswordValue),
+        hasFormControls: false,
         tree,
         cached: true,
         zeroRpc: true,
@@ -2289,28 +2349,41 @@ export const shadowSnapshot = async (
     secretTaintedSids: taintedList,
     force: Boolean(force || forceFresh),
   });
+  const preEvalEpoch = tab.navEpoch ?? 0;
+  const seqBefore = tab.shadowDirtySeq || 0;
   const res = await evalInShadowWorld(
     tab,
     `globalThis.__durangoShadow ? globalThis.__durangoShadow.snapshot(${payload}) : null`,
     { returnByValue: true, timeoutMs, retryOnce: true, autoAttach: true }
   );
   if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  tab.hasCanvas = Boolean(res.value.hasCanvas);
+  tab.hasPasswordValue = Boolean(res.value.hasPasswordValue);
+  tab.shadowHasFormControls =
+    typeof res.value.hasFormControls === 'boolean'
+      ? res.value.hasFormControls
+      : Array.isArray(res.value.tree)
+        ? treeHasFormControls(res.value.tree)
+        : Boolean(tab.shadowHasFormControls);
   if (res.value.iframeCount === 0) {
     const postEpoch = tab.navEpoch ?? 0;
-    if (Array.isArray(res.value.tree)) {
-      tab.shadowLastTree = {
-        version: res.value.version,
-        navEpoch: postEpoch,
-        tree: res.value.tree,
-        url: res.value.url,
-        title: res.value.title,
-      };
-    }
-    if (Array.isArray(res.value.tree) || (res.value.unchanged && tab.shadowLastTree)) {
-      tab.shadowLastTreeAt = Date.now();
-      tab.shadowLastTreeUrl = currentTabUrl(tab);
-      tab.shadowLastTaintedKey = taintedKey;
-      tab.shadowDirty = false;
+    const concurrentMutation = (tab.shadowDirtySeq || 0) !== seqBefore || postEpoch !== preEvalEpoch;
+    if (!concurrentMutation) {
+      if (Array.isArray(res.value.tree)) {
+        tab.shadowLastTree = {
+          version: res.value.version,
+          navEpoch: postEpoch,
+          tree: res.value.tree,
+          url: res.value.url,
+          title: res.value.title,
+        };
+      }
+      if (Array.isArray(res.value.tree) || (res.value.unchanged && tab.shadowLastTree)) {
+        tab.shadowLastTreeAt = Date.now();
+        tab.shadowLastTreeUrl = currentTabUrl(tab);
+        tab.shadowLastTaintedKey = taintedKey;
+        tab.shadowDirty = false;
+      }
     }
   }
   return res.value;

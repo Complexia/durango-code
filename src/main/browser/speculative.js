@@ -70,10 +70,59 @@ export const SPECULATIVE_READ_ONLY_ACTIONS = new Set([
   'snapshot',
   'console',
   'network',
-  'api',
   'wait_for',
   'sleep',
 ]);
+
+const ALWAYS_READ_ONLY_ACTIONS = new Set([
+  'open',
+  'navigate',
+  'scroll',
+  'status',
+  'snapshot',
+  'wait_for',
+  'sleep',
+]);
+
+const READ_ONLY_API_METHODS = new Set(['GET', 'HEAD']);
+
+/**
+ * Authoritative read-only classifier for a speculative/playbook/Motor Cortex step.
+ * - Allows `open`, `navigate`, `scroll`, `status`, `snapshot`, `wait_for`, `sleep`.
+ * - Allows `console` and `network` ONLY when `clear !== true`.
+ * - Allows `api` ONLY when `action === 'discover'` (or inferred discover with no url/tool_name)
+ *   OR a non-`webmcp_call` request whose method is omitted / `GET` / `HEAD`.
+ */
+export const isSpeculativeStepReadOnly = (actionShort, stepArgs = {}) => {
+  const action = String(actionShort || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^browser_/, '');
+  if (!action) return false;
+  if (ALWAYS_READ_ONLY_ACTIONS.has(action)) return true;
+
+  const args = stepArgs && typeof stepArgs === 'object' ? stepArgs : {};
+  if (action === 'console' || action === 'network') {
+    return args.clear !== true;
+  }
+  if (action === 'api') {
+    const rawApiAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    if (rawApiAction === 'discover') return true;
+    if (rawApiAction === 'webmcp_call') return false;
+    const rawToolName =
+      typeof args.tool_name === 'string'
+        ? args.tool_name.trim()
+        : typeof args.toolName === 'string'
+          ? args.toolName.trim()
+          : '';
+    if (rawToolName) return false;
+    const rawUrl = typeof args.url === 'string' ? args.url.trim() : '';
+    if (!rawApiAction && !rawUrl) return true; // inferred 'discover'
+    const method = args.method ? String(args.method).trim().toUpperCase() : 'GET';
+    return READ_ONLY_API_METHODS.has(method);
+  }
+  return false;
+};
 
 const SPECULATIVE_CONTROL_KEYS = new Set([
   'if_text',
@@ -693,7 +742,7 @@ export const runSpeculativeBatch = async ({
     }
 
     // Read-only enforcement for non-read-only actions
-    if (readOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionName)) {
+    if (readOnly && !isSpeculativeStepReadOnly(actionName, stepArgs)) {
       const reason = `browser_${actionName} is not allowed in read-only mode.`;
       failedAny = true;
       failedAction = actionName;
@@ -702,6 +751,9 @@ export const runSpeculativeBatch = async ({
       stepLines.push(`${i + 1}. ${actionName} FAILED: ${reason}`);
       if (stopOnError) break;
       continue;
+    }
+    if (readOnly && actionName === 'api') {
+      stepArgs.read_only = true;
     }
 
     // 2. Execute the step

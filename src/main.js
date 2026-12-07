@@ -1365,7 +1365,12 @@ handleBrowserIpc('browser:answerDownload', 'answerDownload');
 handleBrowserIpc('browser:setOptions', 'setOptions');
 ipcMain.handle('browser:closeThreadTabs', async (_event, input) => {
   try {
-    if (input?.threadId) disposeBrowserReplForThread(input.threadId);
+    if (input?.threadId) {
+      disposeBrowserReplForThread(input.threadId);
+      if (!input.finished) {
+        getBrowserCopilotHub().cancelHandoffsForThread(input.threadId);
+      }
+    }
     chromeBridge?.closeThreadTabs?.(input ?? {});
     return await getBrowserManagerInstance().userActions.closeThreadTabs(input ?? {});
   } catch (error) {
@@ -2285,6 +2290,7 @@ const appShutdownError = () =>
 let stopSkillsWatcherRef = () => {};
 
 app.on('before-quit', () => {
+  getBrowserCopilotHub().cancelAllHandoffs();
   void disposeBrowserReplAll();
   disposeAntigravityLogin();
   void disposeActiveProbeProcesses();

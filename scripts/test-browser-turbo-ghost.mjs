@@ -26,6 +26,12 @@ import {
   runParallelGhostBatch,
   validateGhostUrls,
 } from '../src/main/browser/ghost-workers.js';
+import {
+  createGhostDomainStore,
+  getGhostDomainStorePath,
+  normalizeGhostDomain,
+  setGhostDomainStorePath,
+} from '../src/main/browser/ghost-domains.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -81,32 +87,32 @@ const makeMockTab = ({ failCommands = new Set(), onSend } = {}) => {
     '*intercom.io*',
     '*facebook.net*',
     '*fullstory.com*',
-    '*.woff',
-    '*.woff2',
-    '*.ttf',
-    '*.otf',
-    '*.eot',
-    '*.mp4',
-    '*.webm',
-    '*.mov',
-    '*.mp3',
-    '*.wav',
-    '*.ogg',
-    '*.png',
-    '*.jpg',
-    '*.jpeg',
-    '*.gif',
-    '*.webp',
-    '*.avif',
-    '*.ico',
+    '*.woff*',
+    '*.woff2*',
+    '*.ttf*',
+    '*.otf*',
+    '*.eot*',
+    '*.mp4*',
+    '*.webm*',
+    '*.mov*',
+    '*.mp3*',
+    '*.wav*',
+    '*.ogg*',
+    '*.png*',
+    '*.jpg*',
+    '*.jpeg*',
+    '*.gif*',
+    '*.webp*',
+    '*.avif*',
+    '*.ico*',
   ]) {
     assert.ok(TURBO_BLOCKED_URL_PATTERNS.includes(pat), `expected pattern ${pat}`);
   }
   assert.ok(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*google-analytics.com*'));
-  assert.ok(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.woff2'));
-  assert.ok(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.mp4'));
-  assert.equal(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.png'), false, 'allowImages keeps png');
-  assert.equal(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.webp'), false, 'allowImages keeps webp');
+  assert.ok(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.woff2*'));
+  assert.ok(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.mp4*'));
+  assert.equal(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.png*'), false, 'allowImages keeps png');
+  assert.equal(TURBO_NON_IMAGE_BLOCKED_PATTERNS.includes('*.webp*'), false, 'allowImages keeps webp');
   assert.match(TURBO_ZERO_ANIMATION_CSS, /animation-duration:\s*0ms\s*!important/);
   assert.match(TURBO_ZERO_ANIMATION_CSS, /transition-duration:\s*0ms\s*!important/);
   assert.match(TURBO_ZERO_ANIMATION_CSS, /scroll-behavior:\s*auto\s*!important/);
@@ -180,6 +186,36 @@ const makeMockTab = ({ failCommands = new Set(), onSend } = {}) => {
 
   const disableMissing = await disableTurboMode(null);
   assert.equal(disableMissing.ok, false);
+
+  // Target-host exclusion: navigating directly to intercom.io / segment.io / mixpanel.com
+  // excludes matching tracker pattern so the app itself is never blocked by ERR_BLOCKED_BY_CLIENT.
+  const intercomTab = makeMockTab();
+  const intercomEnabled = await enableTurboMode(intercomTab, { targetUrl: 'https://app.intercom.io/inbox' });
+  assert.equal(intercomEnabled.ok, true);
+  const intercomBlocked = intercomTab.calls.find((c) => c.method === 'Network.setBlockedURLs').params.urls;
+  assert.equal(intercomBlocked.includes('*intercom.io*'), false, 'target host tracker pattern excluded');
+  assert.equal(intercomBlocked.includes('*segment.io*'), true, 'other tracker patterns remain blocked');
+  assert.equal(intercomBlocked.includes('*.png*'), true, 'query-string image pattern present');
+
+  // Navigating the same tab to another host updates blocked URLs without duplicating document script
+  const exampleEnabled = await enableTurboMode(intercomTab, { targetUrl: 'https://app.example.com/home' });
+  assert.equal(exampleEnabled.ok, true);
+  assert.equal(exampleEnabled.alreadyActive, undefined);
+  const blockedCalls = intercomTab.calls.filter((c) => c.method === 'Network.setBlockedURLs');
+  assert.equal(blockedCalls.length, 2);
+  assert.equal(blockedCalls[1].params.urls.includes('*intercom.io*'), true);
+  assert.equal(
+    intercomTab.calls.filter((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument').length,
+    1
+  );
+
+  // disableTurboMode preserves turboScriptId if removeScriptToEvaluateOnNewDocument fails transiently
+  const stickyTab = makeMockTab({ failCommands: new Set(['Page.removeScriptToEvaluateOnNewDocument']) });
+  await enableTurboMode(stickyTab);
+  assert.equal(stickyTab.turboScriptId, 'script-1');
+  const stickyDisabled = await disableTurboMode(stickyTab);
+  assert.equal(stickyDisabled.ok, false);
+  assert.equal(stickyTab.turboScriptId, 'script-1', 'scriptId retained when remove failed on attached session');
 }
 
 // =============================================================================
@@ -578,6 +614,137 @@ const makeMockTab = ({ failCommands = new Set(), onSend } = {}) => {
   assert.equal(serialized.includes(linearCookieVal), false, 'Linear cookie value never leaks into batch result');
   assert.ok(authed.results[0].text.includes(SECRET_REDACTED));
   assert.ok(authed.results[2].text.includes(SECRET_REDACTED));
+}
+
+// =============================================================================
+// 8. Hardening regressions: Ghost domains, redirect blocking, allowImages,
+//    cookie entropy scrubbing, cookie-note warnings, and race teardown
+// =============================================================================
+{
+  // 8a. Reject 2-label public suffixes for wildcards, allow exact/3-label, clean default store path
+  for (const bad of [
+    '*.co.uk',
+    '*.com.au',
+    '*.org.uk',
+    '*.github.io',
+    '*.vercel.app',
+    '*.netlify.app',
+    '*.pages.dev',
+    '*.herokuapp.com',
+    '*.amazonaws.com',
+  ]) {
+    assert.equal(normalizeGhostDomain(bad), null, `must reject public suffix wildcard ${bad}`);
+  }
+  assert.equal(normalizeGhostDomain('myapp.vercel.app'), 'myapp.vercel.app');
+  assert.equal(normalizeGhostDomain('*.team.vercel.app'), '*.team.vercel.app');
+
+  setGhostDomainStorePath(null);
+  assert.equal(getGhostDomainStorePath(), null);
+  const unsetStore = createGhostDomainStore();
+  assert.deepEqual(await unsetStore.list(), []);
+  assert.equal(await unsetStore.isAllowed('github.com'), false);
+
+  // 8b. Authenticated Ghost Tabs require https: (except localhost/127.0.0.1)
+  const insecureAuthed = await runParallelGhostBatch({
+    tasks: ['http://github.com/org/repo'],
+    authenticated: true,
+    isDomainAllowed: async () => true,
+    executeGhostTask: async () => ({ ok: true, text: 'nope' }),
+  });
+  assert.equal(insecureAuthed.ok, false);
+  assert.match(insecureAuthed.error, /require https: URLs/i);
+
+  // 8c. Redirect to non-opted-in domain is discarded & marked failed + allowImages forwarded
+  const receivedTaskOpts = [];
+  const optedSet = new Set(['github.com']);
+  const redirBatch = await runParallelGhostBatch({
+    tasks: ['https://github.com/org/repo', 'https://github.com/org/redirect'],
+    authenticated: true,
+    allowImages: true,
+    isDomainAllowed: async (host) => optedSet.has(host),
+    getCookiesForOrigin: async () => ({ cookies: [], note: 'no_matching_tab' }),
+    executeGhostTask: async (opts) => {
+      receivedTaskOpts.push(opts);
+      if (opts.index === 1) {
+        return {
+          ok: true,
+          url: 'https://untrusted.example.org/login',
+          title: 'Untrusted',
+          text: 'LEAKED_REDIRECT_BODY',
+        };
+      }
+      return { ok: true, url: opts.url, title: 'Repo', text: 'Safe repo page' };
+    },
+  });
+  assert.equal(receivedTaskOpts[0].allowImages, true, 'allowImages forwarded to executeGhostTask');
+  assert.equal(receivedTaskOpts[0].authenticated, true, 'authenticated forwarded to executeGhostTask');
+  assert.equal(typeof receivedTaskOpts[0].isDomainAllowed, 'function', 'isDomainAllowed forwarded');
+  assert.equal(redirBatch.results[0].ok, true);
+  assert.equal(redirBatch.results[1].ok, false);
+  assert.match(redirBatch.results[1].error, /Blocked redirect to non-opted-in domain/);
+  assert.equal(redirBatch.results[1].text, '');
+  assert.ok(!redirBatch.text.includes('LEAKED_REDIRECT_BODY'));
+  assert.ok(Array.isArray(redirBatch.warnings) && redirBatch.warnings.length === 1, 'no_matching_tab warning surfaced');
+  assert.match(redirBatch.text, /Warning:.*No shared or agent-controlled Chrome tab/);
+
+  // 8d. Cookie entropy scrubbing: keeps plain literals ("dark", "true", "auto", "grid", "en-US"),
+  //     scrubs high-entropy values AND their URL-encoded / decoded variants
+  const highEntropyVal = ['tok', 'plus+slash/eq=fixture', '9988'].join('_');
+  const encodedVal = encodeURIComponent(highEntropyVal);
+  const shortSensitiveVal = ['sid', '998877'].join('_'); // len 10, httpOnly + sensitive name
+  const entropyBatch = await runParallelGhostBatch({
+    tasks: ['https://github.com/org/dashboard'],
+    authenticated: true,
+    isDomainAllowed: async (host) => host === 'github.com',
+    getCookiesForOrigin: async () => [
+      { name: 'theme', value: 'dark', httpOnly: false },
+      { name: 'beta', value: 'true', httpOnly: false },
+      { name: 'layout', value: 'grid', httpOnly: false },
+      { name: 'mode', value: 'auto', httpOnly: false },
+      { name: 'locale', value: 'en-US', httpOnly: false },
+      { name: 'session_id', value: shortSensitiveVal, httpOnly: true },
+      { name: 'auth_blob', value: highEntropyVal, httpOnly: true },
+    ],
+    executeGhostTask: async ({ url }) => ({
+      ok: true,
+      url,
+      title: 'Dashboard',
+      text: `Theme is dark, beta is true, layout grid, auto en-US. raw=${highEntropyVal} enc=${encodedVal} sid=${shortSensitiveVal}`,
+    }),
+  });
+  assert.equal(entropyBatch.ok, true);
+  const outText = entropyBatch.results[0].text;
+  assert.ok(outText.includes('Theme is dark, beta is true, layout grid, auto en-US.'), 'plain UI words preserved');
+  assert.equal(outText.includes(highEntropyVal), false, 'raw high-entropy cookie scrubbed');
+  assert.equal(outText.includes(encodedVal), false, 'URL-encoded cookie variant scrubbed');
+  assert.equal(outText.includes(shortSensitiveVal), false, 'short httpOnly sensitive cookie scrubbed');
+
+  // 8e. Race mode awaits bounded teardown of losing worker cleanup before returning
+  let loserCleanupDone = false;
+  const raceTeardown = await runParallelGhostBatch({
+    tasks: ['https://app.example.com/fast', 'https://app.example.com/slow'],
+    mode: 'race',
+    concurrency: 2,
+    executeGhostTask: ({ index, url, signal }) =>
+      new Promise((resolve) => {
+        if (index === 0) {
+          setTimeout(() => resolve({ ok: true, url, title: 'Fast', text: 'Winner content' }), 15);
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => {
+            setTimeout(() => {
+              loserCleanupDone = true;
+              resolve({ ok: false, cancelled: true, url, text: '' });
+            }, 40);
+          },
+          { once: true }
+        );
+      }),
+  });
+  assert.equal(raceTeardown.ok, true);
+  assert.equal(loserCleanupDone, true, 'race mode waited for losing worker cleanup before returning');
 }
 
 console.log('test-browser-turbo-ghost: all assertions passed');

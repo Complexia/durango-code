@@ -12,11 +12,11 @@ import path from 'node:path';
 import { writeFileAtomic } from '../atomic-write.js';
 import { SECRET_TYPED, hasSecretRef } from '../secret-requests.js';
 import {
-  SPECULATIVE_READ_ONLY_ACTIONS,
   evaluateExpect as defaultEvaluateExpect,
   evaluateGuards as defaultEvaluateGuards,
   hasExpect,
   hasGuards,
+  isSpeculativeStepReadOnly,
   normalizeSpeculativeStep,
   sleepWithSignal,
 } from './speculative.js';
@@ -37,6 +37,7 @@ const SENSITIVE_FIELD_TARGET_RE =
 const SECRET_VALUE_PATTERNS = [
   { name: 'secret_ref', re: /dsr_[0-9a-f]{32}/i },
   { name: 'bearer_token', re: /\bBearer\s+[A-Za-z0-9._~+/-]{12,}/i },
+  { name: 'basic_auth', re: /\bBasic\s+[A-Za-z0-9+/=]{8,}/i },
   { name: 'cookie_header', re: /\b(?:Cookie|Set-Cookie)\s*:\s*[^;\n]{8,}/i },
   { name: 'stripe_key', re: /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
   { name: 'openai_key', re: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/ },
@@ -49,20 +50,64 @@ const SECRET_VALUE_PATTERNS = [
   { name: 'private_key_block', re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/ },
 ];
 
+const SENSITIVE_URL_PARAM_RE =
+  /^(?:token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|code|secret|password|passwd|pwd|key|session[_-]?id|sig|signature|jwt|bearer|client[_-]?secret|private[_-]?key)$/i;
+
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+const detectUrlSecrets = (text) => {
+  if (typeof text !== 'string' || !text.includes('://')) return null;
+  const matches = text.match(URL_IN_TEXT_RE);
+  if (!matches) return null;
+  for (const rawCandidate of matches) {
+    const cleaned = rawCandidate.replace(/[),.;]+$/, '');
+    let parsed;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      continue;
+    }
+    if (parsed.username || parsed.password) {
+      let decodedPass = parsed.password;
+      let decodedUser = parsed.username;
+      try {
+        decodedPass = decodeURIComponent(parsed.password);
+        decodedUser = decodeURIComponent(parsed.username);
+      } catch {}
+      const userIsTemplate = !decodedUser || PURE_TEMPLATE_RE.test(decodedUser.trim());
+      const passIsTemplate = !decodedPass || PURE_TEMPLATE_RE.test(decodedPass.trim());
+      if (!userIsTemplate || !passIsTemplate) {
+        return 'url_userinfo';
+      }
+    }
+    for (const [paramKey, paramVal] of parsed.searchParams.entries()) {
+      if (!SENSITIVE_URL_PARAM_RE.test(paramKey)) continue;
+      const valTrimmed = String(paramVal || '').trim();
+      if (valTrimmed && !PURE_TEMPLATE_RE.test(valTrimmed)) {
+        return `url_query_param:${paramKey}`;
+      }
+    }
+  }
+  return null;
+};
+
 const containsSecretString = (text) => {
   if (typeof text !== 'string' || !text) return null;
   if (hasSecretRef(text)) return 'secret_ref';
   for (const { name, re } of SECRET_VALUE_PATTERNS) {
     if (re.test(text)) return name;
   }
+  const urlHit = detectUrlSecrets(text);
+  if (urlHit) return urlHit;
   return null;
 };
 
 /**
  * Recursively inspects a value for secret refs, API keys, tokens, cookies,
- * passwords, or secret-tainted symbols. Pure `{{param}}` templates are allowed.
+ * passwords, URL credentials/tokens, JSON-stringified bodies, or secret-tainted
+ * symbols. Pure `{{param}}` templates are allowed.
  */
-export const detectSecretMaterial = (value, { keyHint = '', targetHint = '' } = {}) => {
+export const detectSecretMaterial = (value, { keyHint = '', targetHint = '', _depth = 0 } = {}) => {
   if (value === null || value === undefined) return { secret: false };
   if (typeof value === 'string') {
     const trimmed = value.trim();
@@ -77,12 +122,32 @@ export const detectSecretMaterial = (value, { keyHint = '', targetHint = '' } = 
       if (targetHint && SENSITIVE_FIELD_TARGET_RE.test(targetHint)) {
         return { secret: true, reason: 'sensitive_field_value' };
       }
+      // Inspect stringified JSON payloads (e.g. API request bodies) recursively.
+      if (
+        _depth < 6 &&
+        ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+          (trimmed.startsWith('[') && trimmed.endsWith(']')))
+      ) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object') {
+            const nestedCheck = detectSecretMaterial(parsed, {
+              keyHint: '',
+              targetHint,
+              _depth: _depth + 1,
+            });
+            if (nestedCheck.secret) return nestedCheck;
+          }
+        } catch {
+          // Not valid JSON; ignore.
+        }
+      }
     }
     return { secret: false };
   }
   if (Array.isArray(value)) {
     for (const item of value) {
-      const check = detectSecretMaterial(item, { keyHint, targetHint });
+      const check = detectSecretMaterial(item, { keyHint, targetHint, _depth: _depth + 1 });
       if (check.secret) return check;
     }
     return { secret: false };
@@ -105,6 +170,7 @@ export const detectSecretMaterial = (value, { keyHint = '', targetHint = '' } = 
       const check = detectSecretMaterial(v, {
         keyHint: k,
         targetHint: isTypedPayloadKey ? localTargetHint : '',
+        _depth: _depth + 1,
       });
       if (check.secret) return check;
     }
@@ -931,7 +997,7 @@ export const replayPlaybook = async ({
       }
     }
 
-    if (readOnly && !SPECULATIVE_READ_ONLY_ACTIONS.has(actionName)) {
+    if (readOnly && !isSpeculativeStepReadOnly(actionName, stepArgs)) {
       return {
         outcome: 'blocked',
         actionName,
@@ -947,6 +1013,9 @@ export const replayPlaybook = async ({
 
     const effectiveAction = !activeTab && actionName === 'navigate' && stepArgs.url ? 'open' : actionName;
     const toolName = `browser_${effectiveAction}`;
+    if (readOnly && effectiveAction === 'api') {
+      stepArgs.read_only = true;
+    }
     if (effectiveAction !== 'open' && !stepArgs.tab && activeTab) {
       stepArgs.tab = activeTab;
     }

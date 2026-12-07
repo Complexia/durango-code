@@ -6,6 +6,7 @@
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DOMAINS = ['Page.enable', 'DOM.enable', 'Accessibility.enable', 'Runtime.enable', 'Network.enable'];
 const ATTACH_STEP_TIMEOUT_MS = 3_000;
+const BLANK_BOOTSTRAP_TIMEOUT_MS = 1_500;
 
 const withTimeout = (promise, timeoutMs, label) => {
   let timer = null;
@@ -39,6 +40,8 @@ export const createCdp = (
   } = {}
 ) => {
   let attachPromise = null;
+  let attached = false;
+  let attachToken = 0;
   let mainFrameId = null;
   const dbg = webContents.debugger;
 
@@ -88,15 +91,17 @@ export const createCdp = (
     } else if (method === 'Target.detachedFromTarget') {
       onTargetDetached?.(params);
     } else if (method === 'Page.screencastFrame') {
-      onScreencastFrame?.(params);
+      if (!sessionId) onScreencastFrame?.(params);
     } else if (method === 'Runtime.bindingCalled') {
-      if (params?.name === '__durangoShadowNotify') {
+      if (!sessionId && params?.name === '__durangoShadowNotify') {
         onShadowDirty?.(params);
       }
     }
   };
 
   const handleDetach = (_event, reason) => {
+    attachToken += 1;
+    attached = false;
     attachPromise = null;
     onAutoAttachChange?.(false);
     onDetach?.(reason);
@@ -104,8 +109,13 @@ export const createCdp = (
 
   const attach = () => {
     if (attachPromise) return attachPromise;
-    attachPromise = (async () => {
+    const token = attachToken;
+    const ensureNotCancelled = () => {
       if (webContents.isDestroyed()) throw new Error('The tab is closed.');
+      if (token !== attachToken) throw new Error('The tab debugger was detached.');
+    };
+    const currentAttach = (async () => {
+      ensureNotCancelled();
       // A brand-new WebContentsView that has never navigated has no renderer process
       // yet (OS PID 0) and will not answer CDP domain enables. Give it an initial
       // blank document first, without interrupting adopted popups or target="_blank"
@@ -125,8 +135,12 @@ export const createCdp = (
         !webContents.isLoading() &&
         typeof webContents.loadURL === 'function'
       ) {
-        await webContents.loadURL('about:blank').catch(() => {});
-        if (webContents.isDestroyed()) throw new Error('The tab is closed.');
+        await withTimeout(
+          webContents.loadURL('about:blank').catch(() => {}),
+          BLANK_BOOTSTRAP_TIMEOUT_MS,
+          'about:blank bootstrap'
+        ).catch(() => {});
+        ensureNotCancelled();
       }
       if (!dbg.isAttached()) {
         try {
@@ -139,21 +153,20 @@ export const createCdp = (
         dbg.on('message', handleMessage);
         dbg.on('detach', handleDetach);
       }
+      attached = true;
       // A tab that never navigated has no renderer yet and answers nothing;
       // never let enabling a domain hold every later command.
       let complete = true;
+      let pageEnabled = true;
       await Promise.all(
         DOMAINS.map((method) =>
           withTimeout(dbg.sendCommand(method, {}), ATTACH_STEP_TIMEOUT_MS, method).catch(() => {
             complete = false;
+            if (method === 'Page.enable') pageEnabled = false;
           })
         )
       );
-      // Enable again on the next command once the page has a renderer.
-      if (!complete) {
-        queueMicrotask(() => { attachPromise = null; });
-        return;
-      }
+      ensureNotCancelled();
       await Promise.all([
         !hasOpenDialog?.()
           ? withTimeout(
@@ -166,21 +179,31 @@ export const createCdp = (
               'Target.setAutoAttach'
             )
               .then(() => {
-                onAutoAttachChange?.(true);
+                if (token === attachToken) onAutoAttachChange?.(true);
               })
               .catch(() => {})
           : Promise.resolve(),
-        withTimeout(dbg.sendCommand('Page.getFrameTree', {}), ATTACH_STEP_TIMEOUT_MS, 'Page.getFrameTree')
-          .then((tree) => {
-            mainFrameId = tree?.frameTree?.frame?.id ?? null;
-          })
-          .catch(() => {}),
+        pageEnabled
+          ? withTimeout(dbg.sendCommand('Page.getFrameTree', {}), ATTACH_STEP_TIMEOUT_MS, 'Page.getFrameTree')
+              .then((tree) => {
+                if (token === attachToken) mainFrameId = tree?.frameTree?.frame?.id ?? null;
+              })
+              .catch(() => {})
+          : Promise.resolve(),
       ]);
+      ensureNotCancelled();
+      // Enable again on the next command once the page has a renderer.
+      if (!complete) {
+        queueMicrotask(() => {
+          if (attachPromise === currentAttach) attachPromise = null;
+        });
+      }
     })();
-    attachPromise.catch(() => {
-      attachPromise = null;
+    attachPromise = currentAttach;
+    currentAttach.catch(() => {
+      if (attachPromise === currentAttach) attachPromise = null;
     });
-    return attachPromise;
+    return currentAttach;
   };
 
   const send = async (method, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS) => {
@@ -195,6 +218,8 @@ export const createCdp = (
   };
 
   const detach = () => {
+    attachToken += 1;
+    attached = false;
     try {
       dbg.removeListener('message', handleMessage);
       dbg.removeListener('detach', handleDetach);
@@ -205,6 +230,8 @@ export const createCdp = (
     onDetach?.('detached');
   };
 
+  const isAttached = () => Boolean(attached && !webContents.isDestroyed() && webContents.debugger.isAttached());
+
   const hasShadowDirtyListener = typeof onShadowDirty === 'function';
 
   return {
@@ -212,6 +239,7 @@ export const createCdp = (
     send,
     sendToSession,
     detach,
+    isAttached,
     hasShadowDirtyListener,
     get mainFrameId() { return mainFrameId; },
   };

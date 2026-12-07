@@ -26,6 +26,8 @@ import { createPlaybookStore } from '../src/main/browser/playbooks.js';
 
 const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'orion-browser-copilot-'));
 const playbookStore = createPlaybookStore({ filePath: path.join(testRoot, 'playbooks.json') });
+// Keep Node event loop alive while awaiting unref'd hub timers in standalone unit tests.
+const keepAlive = setInterval(() => {}, 60_000);
 
 try {
   // =========================================================================
@@ -366,9 +368,12 @@ try {
     assert.equal(timeline.getRun(cleanRun.id).compiledPlaybookId, 'app.example.com::check-usage');
     assert.ok(
       emitted.some(
-        (e) => e.channel === 'browser:playbooksChanged' && e.payload.playbookId === 'app.example.com::check-usage'
+        (e) =>
+          e.channel === 'browser:playbooksChanged' &&
+          e.payload.id === 'app.example.com::check-usage' &&
+          e.payload.action === 'saved'
       ),
-      'emitted browser:playbooksChanged on promotion'
+      'emitted browser:playbooksChanged with { id, action: "saved" } on promotion'
     );
     const persistedPb = await playbookStore.get('app.example.com::check-usage');
     assert.ok(persistedPb, 'promoted playbook persisted in store');
@@ -446,26 +451,40 @@ try {
     });
     assert.doesNotMatch(promptWithoutHint, /synthesize_repl/);
 
-    // 4a. runBrowserGoal executes runRepl on synthesize_repl and tracks synthesizedScripts
+    // 4a. runBrowserGoal executes runRepl on synthesize_repl ONLY after repetitive loop is detected
+    // and marks run non-compilable (rawSteps: [] and skips savePlaybook).
     const replCalls = [];
     const timelineEvents = [];
     const synthRun = await runBrowserGoal({
       goal: 'Bulk archive 5 rows',
       tab: 't1',
+      savePlaybook: true,
       playbookStore,
       inspectState: async () => ({
         url: 'https://app.example.com/items',
-        outline: '- heading "Items"',
-        refs: [],
+        outline: '- heading "Items"\n- button "Archive 1" [ref=e1]\n- button "Archive 2" [ref=e2]',
+        refs: [
+          { ref: 'e1', role: 'button', name: 'Archive 1' },
+          { ref: 'e2', role: 'button', name: 'Archive 2' },
+        ],
       }),
       runStep: async () => ({ ok: true, text: 'ok' }),
-      runRepl: async ({ code, tab }) => {
-        replCalls.push({ code, tab });
+      runRepl: async ({ code, tab, timeout_ms }) => {
+        replCalls.push({ code, tab, timeout_ms });
         return { ok: true, text: 'Archived 5 items' };
       },
       recordTimeline: (rec) => timelineEvents.push(rec),
       complete: async ({ turn }) => {
         if (turn === 1) {
+          return JSON.stringify({
+            status: 'steps',
+            steps: [
+              { action: 'click', role: 'button', name: 'Archive 1' },
+              { action: 'click', role: 'button', name: 'Archive 2' },
+            ],
+          });
+        }
+        if (turn === 2) {
           return JSON.stringify({
             status: 'synthesize_repl',
             summary: 'Archive all 5 rows in one script',
@@ -479,9 +498,137 @@ try {
     assert.equal(synthRun.synthesizedScripts, 1);
     assert.equal(replCalls.length, 1);
     assert.equal(replCalls[0].tab, 't1');
+    assert.ok(replCalls[0].timeout_ms >= 1_000 && replCalls[0].timeout_ms <= 20_000);
     assert.match(synthRun.text, /repl_scripts=1/);
+    assert.equal(synthRun.savedPlaybook?.saved, false, 'run with synthesize_repl not compiled to playbook');
+    assert.equal(synthRun.savedPlaybook?.reason, 'contains_synthesized_repl');
     assert.equal(timelineEvents.length, 1);
     assert.equal(timelineEvents[0].synthesizedScripts, 1);
+    assert.deepEqual(timelineEvents[0].rawSteps, [], 'rawSteps cleared when run used synthesize_repl');
+
+    // 4a-bis. synthesize_repl rejected on turn 1 when NO repetitive loop exists
+    let prematureReplRan = false;
+    const prematureSynthRun = await runBrowserGoal({
+      goal: 'Bulk archive rows',
+      tab: 't1',
+      playbookStore,
+      inspectState: async () => ({
+        url: 'https://app.example.com/items',
+        outline: '- heading "Items"',
+        refs: [],
+      }),
+      runStep: async () => ({ ok: true, text: 'ok' }),
+      runRepl: async () => {
+        prematureReplRan = true;
+        return { ok: true, text: 'should not run' };
+      },
+      complete: async ({ turn }) => {
+        if (turn === 1) {
+          return JSON.stringify({
+            status: 'synthesize_repl',
+            summary: 'Premature script',
+            code: 'return await page.evaluate(() => document.title);',
+          });
+        }
+        return JSON.stringify({ status: 'done', result: 'Fell back cleanly.' });
+      },
+    });
+    assert.equal(prematureSynthRun.ok, true);
+    assert.equal(prematureReplRan, false, 'synthesize_repl rejected on turn 1 without repetitive loop');
+    assert.equal(prematureSynthRun.synthesizedScripts, 0);
+
+    // 4a-ter. synthesize_repl gated behind requestApproval when previewMutations: true & timeout clamped to deadline
+    let gatedReplRan = false;
+    let approvalPreviewSeen = null;
+    const gatedCancelRun = await runBrowserGoal({
+      goal: 'Bulk archive rows',
+      tab: 't1',
+      previewMutations: true,
+      timeoutMs: 4_000,
+      playbookStore,
+      requestApproval: async ({ preview }) => {
+        approvalPreviewSeen = preview;
+        return { approved: false, reason: 'cancelled', elapsedMs: 10 };
+      },
+      inspectState: async () => ({
+        url: 'https://app.example.com/items',
+        outline: '- button "Archive 1" [ref=e1]\n- button "Archive 2" [ref=e2]',
+        refs: [
+          { ref: 'e1', role: 'button', name: 'Archive 1' },
+          { ref: 'e2', role: 'button', name: 'Archive 2' },
+        ],
+      }),
+      runStep: async () => ({ ok: true, text: 'ok' }),
+      runRepl: async () => {
+        gatedReplRan = true;
+        return { ok: true, text: 'should not run' };
+      },
+      complete: async ({ turn }) => {
+        if (turn === 1) {
+          return JSON.stringify({
+            status: 'steps',
+            steps: [
+              { action: 'click', role: 'button', name: 'Archive 1' },
+              { action: 'click', role: 'button', name: 'Archive 2' },
+            ],
+          });
+        }
+        return JSON.stringify({
+          status: 'synthesize_repl',
+          summary: 'Archive remaining items',
+          code: 'return await page.click({ query: "Archive" });',
+        });
+      },
+    });
+    assert.equal(gatedCancelRun.ok, false);
+    assert.equal(gatedCancelRun.escalationReason, 'user_cancelled_mutation');
+    assert.equal(gatedReplRan, false, 'runRepl blocked when mutation approval denied');
+    assert.equal(approvalPreviewSeen?.riskLevel, 'high', 'synthesize_repl preview classified high risk');
+
+    // Clamp runRepl timeout_ms to remaining deadline (< 20_000) & escalate immediately on Take Over
+    let observedClampedTimeout = 0;
+    const takeOverReplRun = await runBrowserGoal({
+      goal: 'Bulk archive rows',
+      tab: 't1',
+      timeoutMs: 3_000,
+      playbookStore,
+      inspectState: async () => ({
+        url: 'https://app.example.com/items',
+        outline: '- button "Archive 1" [ref=e1]\n- button "Archive 2" [ref=e2]',
+        refs: [
+          { ref: 'e1', role: 'button', name: 'Archive 1' },
+          { ref: 'e2', role: 'button', name: 'Archive 2' },
+        ],
+      }),
+      runStep: async () => ({ ok: true, text: 'ok' }),
+      runRepl: async ({ timeout_ms }) => {
+        observedClampedTimeout = timeout_ms;
+        return { ok: false, text: 'The user is controlling this tab (Take Over active).' };
+      },
+      complete: async ({ turn }) => {
+        if (turn === 1) {
+          return JSON.stringify({
+            status: 'steps',
+            steps: [
+              { action: 'click', role: 'button', name: 'Archive 1' },
+              { action: 'click', role: 'button', name: 'Archive 2' },
+            ],
+          });
+        }
+        return JSON.stringify({
+          status: 'synthesize_repl',
+          summary: 'Archive items',
+          code: 'return await page.click({ query: "Archive" });',
+        });
+      },
+    });
+    assert.ok(
+      observedClampedTimeout >= 1_000 && observedClampedTimeout <= 3_000,
+      `expected runRepl timeout_ms clamped to remaining deadline (<=3000), got ${observedClampedTimeout}`
+    );
+    assert.equal(takeOverReplRun.ok, false);
+    assert.equal(takeOverReplRun.status, 'escalate');
+    assert.equal(takeOverReplRun.reason, 'blocked');
 
     // 4b. synthesize_repl is blocked in readOnly mode (never invokes runRepl)
     let replRanInReadOnly = false;
@@ -646,7 +793,175 @@ try {
     assert.equal(approvedStepRan, true, 'approved destructive step executed');
   }
 
+  // =========================================================================
+  // PART 6: Hardening Regressions (Handoff Safety, Action Validation, High-Risk Preview)
+  // =========================================================================
+  {
+    const hub = createBrowserCopilotHub({
+      savePlaybookFn: (pb) => playbookStore.save(pb),
+    });
+
+    // 6a. resolveHandoff rejects mismatched action WITHOUT cancelling active handoff
+    const mutPreview = summarizeMutationBlastRadius({
+      kind: 'webmcp_call',
+      url: 'https://app.example.com/tools',
+      action: 'webmcp_call',
+      target: 'update_records',
+      steps: [{ action: 'webmcp_call', tool_name: 'update_records' }],
+    });
+    assert.equal(mutPreview.riskLevel, 'high', 'webmcp_call classified high risk');
+
+    const evalPreview = summarizeMutationBlastRadius({
+      url: 'https://app.example.com/settings',
+      steps: [{ action: 'evaluate', expression: 'document.title' }],
+    });
+    assert.equal(evalPreview.riskLevel, 'high', 'evaluate classified high risk');
+
+    const uploadPreview = summarizeMutationBlastRadius({
+      url: 'https://app.example.com/import',
+      steps: [{ action: 'upload', files: ['/tmp/data.csv'] }],
+    });
+    assert.equal(uploadPreview.riskLevel, 'high', 'upload classified high risk');
+
+    const approvalWait = hub.requestMutationApproval({
+      threadId: 'thread-validate',
+      tabId: 't1',
+      backend: 'builtin',
+      preview: mutPreview,
+      timeoutMs: 3_000,
+    });
+    const [pendingApp] = hub.listActiveHandoffs();
+    assert.ok(pendingApp);
+    // Wrong action ('resume') on mutation_approval must be rejected without cancelling
+    const badRes = hub.resolveHandoff(pendingApp.id, 'resume');
+    assert.equal(badRes.ok, false);
+    assert.match(badRes.error || '', /Invalid action/);
+    assert.equal(hub.listActiveHandoffs().length, 1, 'handoff remains active after invalid action');
+    // Now approve succeeds
+    const okRes = hub.resolveHandoff(pendingApp.id, 'approve');
+    assert.equal(okRes.ok, true);
+    assert.equal((await approvalWait).approved, true);
+
+    // 6b. watchForBarrierClearance NEVER auto-resumes on destructive_confirmation
+    let destructivePolls = 0;
+    const destructiveWatch = hub.watchForBarrierClearance({
+      threadId: 'thread-destr',
+      tabId: 'c1',
+      backend: 'chrome',
+      reason: 'destructive_confirmation',
+      message: 'Confirm irreversible deletion',
+      barrierUrl: 'https://app.example.com/delete',
+      pollMs: 20,
+      timeoutMs: 120,
+      inspectState: async () => {
+        destructivePolls += 1;
+        return { url: 'https://app.example.com/other', outline: 'Clean page' };
+      },
+      detectBarrier: () => ({ escalate: false }),
+    });
+    const destrRes = await destructiveWatch;
+    assert.equal(destrRes.resumed, false);
+    assert.equal(destrRes.reason, 'timeout');
+    assert.equal(destructivePolls, 0, 'destructive_confirmation never auto-polls');
+
+    // 6c. Same-URL visual CAPTCHA / Chrome auth_required where detectBarrier is false initially
+    // MUST NOT auto-resume on same URL, ONLY after actual navigation away!
+    let visualPoll = 0;
+    const visualWatch = hub.watchForBarrierClearance({
+      threadId: 'thread-visual',
+      tabId: 'c1',
+      backend: 'chrome',
+      reason: 'auth_required',
+      message: 'Sign in on Chrome',
+      barrierUrl: 'https://accounts.example.com/login',
+      pollMs: 20,
+      timeoutMs: 2_000,
+      inspectState: async () => {
+        visualPoll += 1;
+        if (visualPoll <= 4) {
+          return { url: 'https://accounts.example.com/login', outline: '- button "Continue"' };
+        }
+        return { url: 'https://app.example.com/home', outline: '- heading "Home"' };
+      },
+      detectBarrier: () => ({ escalate: false }),
+    });
+    const visualRes = await visualWatch;
+    assert.equal(visualRes.resumed, true);
+    assert.equal(visualRes.reason, 'cleared');
+    assert.equal(visualRes.finalUrl, 'https://app.example.com/home');
+    assert.ok(visualPoll >= 5, `expected no premature same-URL resume; polls=${visualPoll}`);
+
+    // 6d. When detectBarrier WAS true initially, same-URL clearance requires >= 2 consecutive clean reads
+    // AND pauses while state.controller === 'user'
+    let sameUrlPoll = 0;
+    const sameUrlWatch = hub.watchForBarrierClearance({
+      threadId: 'thread-sameurl',
+      tabId: 't1',
+      backend: 'builtin',
+      reason: '2fa',
+      message: 'Enter 2FA code',
+      barrierUrl: 'https://app.example.com/spa',
+      pollMs: 20,
+      timeoutMs: 2_000,
+      inspectState: async () => {
+        sameUrlPoll += 1;
+        if (sameUrlPoll === 1) {
+          return { url: 'https://app.example.com/spa', outline: 'Two-factor authentication', controller: 'agent' };
+        }
+        if (sameUrlPoll === 2) {
+          // User holds Take Over -> must NOT count as clean read
+          return { url: 'https://app.example.com/spa', outline: 'Dashboard loaded', controller: 'user' };
+        }
+        // Polls 3 and 4: clean reads on same URL with controller !== 'user' -> resumes on poll 4 (2nd clean read)
+        return { url: 'https://app.example.com/spa', outline: 'Dashboard loaded', controller: 'agent' };
+      },
+      detectBarrier: (s) => ({ escalate: /Two-factor/i.test(s.snapshotText || '') }),
+    });
+    const sameUrlRes = await sameUrlWatch;
+    assert.equal(sameUrlRes.resumed, true);
+    assert.equal(sameUrlRes.reason, 'cleared');
+    assert.equal(sameUrlPoll, 4, 'paused during user Take Over and required 2 consecutive clean reads on same URL');
+
+    // 6e. cancelHandoffsForThread cancels pending handoffs for that thread only
+    const threadAPromise = hub.watchForBarrierClearance({
+      threadId: 'thread-A',
+      tabId: 't1',
+      reason: 'destructive_confirmation',
+      timeoutMs: 5_000,
+    });
+    const threadBPromise = hub.watchForBarrierClearance({
+      threadId: 'thread-B',
+      tabId: 't2',
+      reason: 'destructive_confirmation',
+      timeoutMs: 5_000,
+    });
+    assert.equal(hub.cancelHandoffsForThread('thread-A'), 1);
+    assert.equal((await threadAPromise).reason, 'cancelled');
+    assert.equal(hub.listActiveHandoffs().length, 1);
+    assert.equal(hub.cancelAllHandoffs(), 1);
+    assert.equal((await threadBPromise).reason, 'cancelled');
+
+    // 6f. Timeline scrubbing strips Basic auth, Cookie headers, and URL query tokens
+    const basicToken = ['Basic', 'dXNlcjpwYXNzMTIzNDU2'].join(' ');
+    const cookieHdr = ['Cookie', ': session_id=abc123def456'].join('');
+    const scrubbedRun = hub.recordRun({
+      threadId: 'thread-scrub',
+      goal: `Call with ${basicToken} and ${cookieHdr} on https://api.example.com/v1?access_token=top_secret_val`,
+      status: 'done',
+      steps: [
+        `navigate "https://user:pass99@api.example.com/v1?token=leak_me" -> ok`,
+      ],
+    });
+    const serializedScrub = JSON.stringify(scrubbedRun);
+    assert.equal(serializedScrub.includes('dXNlcjpwYXNzMTIzNDU2'), false, 'Basic auth scrubbed');
+    assert.equal(serializedScrub.includes('abc123def456'), false, 'Cookie header scrubbed');
+    assert.equal(serializedScrub.includes('top_secret_val'), false, 'URL query access_token scrubbed');
+    assert.equal(serializedScrub.includes('leak_me'), false, 'step URL query token scrubbed');
+    assert.equal(serializedScrub.includes('pass99'), false, 'step URL userinfo scrubbed');
+  }
+
   console.log('✓ browser-copilot tests passed');
 } finally {
+  clearInterval(keepAlive);
   await fs.rm(testRoot, { recursive: true, force: true }).catch(() => {});
 }

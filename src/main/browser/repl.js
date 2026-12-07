@@ -641,7 +641,10 @@ export const createBrowserReplManager = ({
       const rawArgs = payload?.args && typeof payload.args === 'object' ? payload.args : {};
       const canonicalArgs = normalizeToolArgs(rawArgs);
 
-      const rawResult = await runTool(toolName, canonicalArgs, call.callerContext);
+      const rawResult = await runTool(toolName, canonicalArgs, {
+        ...call.callerContext,
+        signal: call.signal,
+      });
       assertActive(call);
       call.toolCalls += 1;
 
@@ -1230,8 +1233,14 @@ export const createBrowserReplManager = ({
     }
   };
 
+  const disposeForOwner = (callerContext) => {
+    const key = ownerKeyFor(callerContext);
+    return key ? disposeSession(key) : false;
+  };
+
   return {
     run,
+    disposeForOwner,
     disposeForThread,
     disposeAll,
     get activeSessionCount() {

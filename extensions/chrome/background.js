@@ -72,9 +72,9 @@ const RECORDER_BINDING_NAME = '__durangoRecordEvent';
 const RECORDER_MAX_STEPS = 40;
 const RECORDING_SAVE_TIMEOUT_MS = 4000;
 const RECORDER_SENSITIVE_FIELD_RE =
-  /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|security.?code|verification.?code|pin|ssn)/i;
+  /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|card[_-]?num(?:ber)?|cardnumber|security.?code|verification|one[-_ ]?time|enter\s+code|auth\s+code|pin|ssn)/i;
 const RECORDER_SECRET_VALUE_RE =
-  /(?:dsr_[0-9a-f]{16,}|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b|\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bdgo_[A-Za-z0-9_-]{12,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----)/i;
+  /(?:dsr_[0-9a-f]{16,}|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b|\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bdgo_[A-Za-z0-9_-]{12,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|\b\d{3}-\d{2}-\d{4}\b|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d))/i;
 
 const FORWARDED_CDP_EVENTS = new Set([
   'Page.frameRequestedNavigation',
@@ -98,6 +98,10 @@ const MUTATING_CDP_METHODS = new Set([
   'Page.navigateToHistoryEntry',
   'Page.reload',
   'Page.handleJavaScriptDialog',
+  'Page.startScreencast',
+  'Page.addScriptToEvaluateOnNewDocument',
+  'Page.removeScriptToEvaluateOnNewDocument',
+  'Network.setBlockedURLs',
   'Runtime.evaluate',
   'Runtime.callFunctionOn',
   'DOM.setFileInputFiles',
@@ -117,6 +121,9 @@ function isMutatingCdpMethod(method) {
 // tabId (number) -> { agentOwned, sharedByUser, controller, ownerKey?, threadId?, agentId?, projectPath?, openerTabId? }
 const trackedTabs = new Map();
 const attachedTabs = new Set();
+// Ref-count of temporary debugger attachments (e.g. get_domain_cookies) so
+// concurrent operations never detach a tab while another caller is using it.
+const tempAttachCount = new Map();
 // Dedicated unfocused Chrome window ID for agent-opened tabs (persisted in session storage).
 let agentWindowId = null;
 // Serializes initial dedicated agent window creation across concurrent open_tab calls.
@@ -1260,6 +1267,7 @@ async function ensureDebuggerAttached(tabId) {
 }
 
 async function detachDebugger(tabId) {
+  tempAttachCount.delete(tabId);
   const store = tabTelemetry.get(tabId);
   if (store) clearTabNetworkCaptures(store);
   if (!attachedTabs.has(tabId)) return;
@@ -1292,6 +1300,16 @@ function clearFocusEmulationBestEffort(tabId) {
   } catch {}
 }
 
+function stopActiveAgentSideEffectsBestEffort(tabId) {
+  if (!attachedTabs.has(tabId)) return;
+  try {
+    Promise.resolve(chrome.debugger.sendCommand({ tabId }, 'Page.stopScreencast', {})).catch(() => {});
+  } catch {}
+  try {
+    Promise.resolve(chrome.debugger.sendCommand({ tabId }, 'Network.setBlockedURLs', { urls: [] })).catch(() => {});
+  } catch {}
+}
+
 function applyControllerChangeSync(tabId, controller) {
   const existing = trackedTabs.get(tabId);
   if (!existing || (!existing.agentOwned && !existing.sharedByUser)) {
@@ -1299,7 +1317,10 @@ function applyControllerChangeSync(tabId, controller) {
   }
   const next = controller === 'user' ? 'user' : 'agent';
   existing.controller = next;
-  if (next === 'user') clearFocusEmulationBestEffort(tabId);
+  if (next === 'user') {
+    clearFocusEmulationBestEffort(tabId);
+    stopActiveAgentSideEffectsBestEffort(tabId);
+  }
   // Notify Electron synchronously BEFORE awaiting storage so in-flight RPCs
   // see the Take Over immediately on both sides.
   postNative({ event: 'tab_controller_changed', tabId, controller: next });
@@ -1312,7 +1333,10 @@ function applyShareChangeSync(tabId, shared) {
   if (existing?.agentOwned) {
     const controller = shared ? 'agent' : 'user';
     existing.controller = controller;
-    if (controller === 'user') clearFocusEmulationBestEffort(tabId);
+    if (controller === 'user') {
+      clearFocusEmulationBestEffort(tabId);
+      stopActiveAgentSideEffectsBestEffort(tabId);
+    }
     postNative({ event: 'tab_controller_changed', tabId, controller });
     updateBadge();
     return { tabId, sharedByUser: false, controller, shouldDetach: false };
@@ -1323,6 +1347,7 @@ function applyShareChangeSync(tabId, shared) {
   } else {
     trackedTabs.delete(tabId);
     clearFocusEmulationBestEffort(tabId);
+    stopActiveAgentSideEffectsBestEffort(tabId);
   }
   postNative({
     event: 'tab_shared_changed',
@@ -1584,6 +1609,8 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
     case 'cdp_attach': {
       const tabId = Number(params.tabId);
       if (!Number.isInteger(tabId)) throw new Error('cdp_attach requires a numeric tabId.');
+      // Explicit CDP attach promotes any temporary attachment to persistent.
+      tempAttachCount.delete(tabId);
       await ensureDebuggerAttached(tabId);
       return { attached: true, tabId };
     }
@@ -1602,6 +1629,7 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       if (!cdpMethod) throw new Error('cdp_send requires a CDP method.');
       const mutating = isMutatingCdpMethod(cdpMethod);
       if (mutating) assertMutatingGrant(tabId, cdpMethod);
+      tempAttachCount.delete(tabId);
       await ensureDebuggerAttached(tabId);
       // Re-check synchronously right before executing in case Take Over / Revoke
       // happened while chrome.debugger.attach was awaiting.
@@ -1692,11 +1720,39 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
       const targetOrigin = parsedOrigin.origin;
       const targetHost = parsedOrigin.hostname.toLowerCase();
 
+      let cookieUrls = [targetOrigin];
+      if (Array.isArray(params.urls) && params.urls.length > 0) {
+        const validUrls = [];
+        const seenUrls = new Set();
+        for (const rawU of params.urls) {
+          try {
+            const parsedU = new URL(String(rawU ?? '').trim());
+            if (parsedU.origin === targetOrigin && !seenUrls.has(parsedU.href)) {
+              seenUrls.add(parsedU.href);
+              validUrls.push(parsedU.href);
+            }
+          } catch {}
+        }
+        if (validUrls.length > 0) {
+          if (!seenUrls.has(targetOrigin) && !seenUrls.has(`${targetOrigin}/`)) {
+            validUrls.push(targetOrigin);
+          }
+          cookieUrls = validUrls;
+        }
+      }
+
       const allTabs = await chrome.tabs.query({});
       let chosenTab = null;
       let chosenPriority = -1;
       for (const tab of allTabs) {
         if (typeof tab?.id !== 'number' || typeof tab.url !== 'string' || !tab.url) continue;
+        // Never attach to incognito tabs.
+        if (tab.incognito === true) continue;
+        // Strictly restrict to agent-owned or user-shared tabs currently controlled by the agent.
+        const meta = trackedTabs.get(tab.id);
+        if (!meta || (!meta.agentOwned && !meta.sharedByUser) || meta.controller === 'user') {
+          continue;
+        }
         let tabUrl;
         try {
           tabUrl = new URL(tab.url);
@@ -1704,10 +1760,8 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
           continue;
         }
         if (tabUrl.origin !== targetOrigin) continue;
-        const meta = trackedTabs.get(tab.id);
-        const isTracked = Boolean(meta && (meta.agentOwned || meta.sharedByUser));
         const isAttached = attachedTabs.has(tab.id);
-        const priority = (isAttached ? 2 : 0) + (isTracked ? 1 : 0);
+        const priority = (isAttached ? 2 : 0) + (meta.agentOwned ? 1 : 0);
         if (priority > chosenPriority) {
           chosenTab = tab;
           chosenPriority = priority;
@@ -1721,21 +1775,38 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
 
       const tabId = chosenTab.id;
       const wasAttached = attachedTabs.has(tabId);
-      let attachedTemporarily = false;
-      if (!wasAttached) {
-        await ensureDebuggerAttached(tabId);
-        attachedTemporarily = true;
+      const isAlreadyTemp = tempAttachCount.has(tabId);
+      let usedTempAttach = false;
+      if (!wasAttached || isAlreadyTemp) {
+        tempAttachCount.set(tabId, (tempAttachCount.get(tabId) || 0) + 1);
+        usedTempAttach = true;
       }
       try {
+        if (!wasAttached) {
+          await ensureDebuggerAttached(tabId);
+        }
+        // Re-check grant synchronously in case Take Over / Revoke occurred during attach.
+        const liveMeta = trackedTabs.get(tabId);
+        if (!liveMeta || (!liveMeta.agentOwned && !liveMeta.sharedByUser) || liveMeta.controller === 'user') {
+          return { ok: true, cookies: [], note: 'no_matching_tab' };
+        }
         const res = await chrome.debugger.sendCommand({ tabId }, 'Network.getCookies', {
-          urls: [targetOrigin],
+          urls: cookieUrls,
         });
         const rawCookies = Array.isArray(res?.cookies) ? res.cookies : [];
         const cookies = rawCookies.filter((cookie) => cookieMatchesHostname(cookie, targetHost));
         return { ok: true, cookies };
       } finally {
-        if (attachedTemporarily) {
-          await detachDebugger(tabId);
+        if (usedTempAttach && tempAttachCount.has(tabId)) {
+          const remaining = (tempAttachCount.get(tabId) || 1) - 1;
+          if (remaining <= 0) {
+            tempAttachCount.delete(tabId);
+            if (!recordingState || recordingState.tabId !== tabId) {
+              await detachDebugger(tabId);
+            }
+          } else {
+            tempAttachCount.set(tabId, remaining);
+          }
         }
       }
     }
@@ -1799,8 +1870,8 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
   if (globalThis.__durangoRecorderV1) return;
   globalThis.__durangoRecorderV1 = true;
 
-  const SENSITIVE_FIELD_RE = /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|security.?code|verification.?code|pin|ssn)/i;
-  const SECRET_VALUE_RE = /(?:dsr_[0-9a-f]{16,}|\\bBearer\\s+[A-Za-z0-9._~+/-]{12,}|\\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\\b|\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\\b|\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b|\\bxox[baprs]-[A-Za-z0-9-]{12,}\\b|\\bAKIA[0-9A-Z]{16}\\b|\\bAIza[0-9A-Za-z_-]{20,}\\b|\\bdgo_[A-Za-z0-9_-]{12,}\\b|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----)/i;
+  const SENSITIVE_FIELD_RE = /(password|passwd|passcode|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|otp|2fa|mfa|cvv|cvc|credit.?card|card[_-]?num(?:ber)?|cardnumber|security.?code|verification|one[-_ ]?time|enter\\s+code|auth\\s+code|pin|ssn)/i;
+  const SECRET_VALUE_RE = /(?:dsr_[0-9a-f]{16,}|\\bBearer\\s+[A-Za-z0-9._~+/-]{12,}|\\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\\b|\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\\b|\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b|\\bxox[baprs]-[A-Za-z0-9-]{12,}\\b|\\bAKIA[0-9A-Z]{16}\\b|\\bAIza[0-9A-Za-z_-]{20,}\\b|\\bdgo_[A-Za-z0-9_-]{12,}\\b|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|\\b\\d{3}-\\d{2}-\\d{4}\\b|(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d))/i;
   const ALLOWED_ROLES = new Set([
     'button', 'link', 'textbox', 'searchbox', 'combobox',
     'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'listbox'
@@ -1907,6 +1978,19 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
     if (type === 'password') return true;
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
     if (ac && /(password|cc-|one-time-code|current-password|new-password)/.test(ac)) return true;
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const cs = getComputedStyle(el);
+        const textSec =
+          (cs && (cs.webkitTextSecurity || (typeof cs.getPropertyValue === 'function' ? cs.getPropertyValue('-webkit-text-security') : ''))) || '';
+        if (textSec && textSec !== 'none') return true;
+      }
+    } catch {}
+    const inputMode = (el.getAttribute('inputmode') || '').toLowerCase();
+    const maxLen = Number(el.getAttribute('maxlength'));
+    if (inputMode === 'numeric' && Number.isFinite(maxLen) && maxLen >= 4 && maxLen <= 8) {
+      return true;
+    }
     const meta = [
       el.getAttribute('name') || '',
       el.getAttribute('id') || '',
@@ -1924,7 +2008,8 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
     return { role, name, query: fallbackQuery };
   };
 
-  document.addEventListener('click', (event) => {
+  const onClick = (event) => {
+    if (!event || !event.isTrusted) return;
     if (event.button && event.button !== 0) return;
     const el = findInteractive(event.target);
     if (!el) return;
@@ -1943,9 +2028,10 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
       inputType,
       ts: Date.now(),
     });
-  }, true);
+  };
 
-  document.addEventListener('change', (event) => {
+  const onChange = (event) => {
+    if (!event || !event.isTrusted) return;
     const el = event.target && event.target.nodeType === 1 ? event.target : null;
     if (!el) return;
     const tag = el.tagName ? el.tagName.toLowerCase() : '';
@@ -2003,9 +2089,10 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
       clear: true,
       ts: Date.now(),
     });
-  }, true);
+  };
 
-  document.addEventListener('keydown', (event) => {
+  const onKeydown = (event) => {
+    if (!event || !event.isTrusted) return;
     if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
     const el = event.target && event.target.nodeType === 1 ? event.target : null;
     if (!el) return;
@@ -2020,7 +2107,18 @@ const RECORDER_SCRIPT_SOURCE = `(() => {
       key: 'Enter',
       ts: Date.now(),
     });
-  }, true);
+  };
+
+  document.addEventListener('click', onClick, true);
+  document.addEventListener('change', onChange, true);
+  document.addEventListener('keydown', onKeydown, true);
+
+  globalThis.__durangoStopRecorder = () => {
+    try { document.removeEventListener('click', onClick, true); } catch {}
+    try { document.removeEventListener('change', onChange, true); } catch {}
+    try { document.removeEventListener('keydown', onKeydown, true); } catch {}
+    globalThis.__durangoRecorderV1 = false;
+  };
 })();`;
 
 function getRecordingSummary() {
@@ -2187,6 +2285,21 @@ async function cleanupRecording({ detachIfTemporary = true } = {}) {
   if (!state) return null;
   const tabId = state.tabId;
   if (attachedTabs.has(tabId)) {
+    const contextIds = new Set();
+    if (typeof state.isolatedContextId === 'number') contextIds.add(state.isolatedContextId);
+    if (state.isolatedContextIds) {
+      for (const cid of state.isolatedContextIds) {
+        if (typeof cid === 'number') contextIds.add(cid);
+      }
+    }
+    for (const contextId of contextIds) {
+      await Promise.resolve(
+        chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+          expression: 'try { globalThis.__durangoStopRecorder && globalThis.__durangoStopRecorder(); } catch {}',
+          contextId,
+        })
+      ).catch(() => {});
+    }
     if (state.scriptId) {
       await Promise.resolve(
         chrome.debugger.sendCommand({ tabId }, 'Page.removeScriptToEvaluateOnNewDocument', {
@@ -2238,6 +2351,9 @@ async function startRecording(rawTabId) {
 
   const hadDebuggerAttached = attachedTabs.has(tabId);
   await ensureDebuggerAttached(tabId);
+  let bindingInstalled = false;
+  let scriptId = null;
+  let isolatedContextId = null;
   try {
     await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
     await chrome.debugger.sendCommand({ tabId }, 'Page.enable', {});
@@ -2246,10 +2362,11 @@ async function startRecording(rawTabId) {
         name: RECORDER_BINDING_NAME,
         executionContextName: RECORDER_WORLD_NAME,
       });
-    } catch {
-      await chrome.debugger.sendCommand({ tabId }, 'Runtime.addBinding', {
-        name: RECORDER_BINDING_NAME,
-      });
+      bindingInstalled = true;
+    } catch (bindError) {
+      throw new Error(
+        `Could not bind isolated recorder world (${bindError?.message || bindError}). Recording aborted.`
+      );
     }
     const added = await chrome.debugger.sendCommand(
       { tabId },
@@ -2259,7 +2376,7 @@ async function startRecording(rawTabId) {
         worldName: RECORDER_WORLD_NAME,
       }
     );
-    const scriptId = typeof added?.identifier === 'string' ? added.identifier : null;
+    scriptId = typeof added?.identifier === 'string' ? added.identifier : null;
 
     // Immediately inject into the currently loaded document's isolated world.
     try {
@@ -2272,9 +2389,10 @@ async function startRecording(rawTabId) {
           grantUniveralAccess: false,
         });
         if (typeof world?.executionContextId === 'number') {
+          isolatedContextId = world.executionContextId;
           await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
             expression: RECORDER_SCRIPT_SOURCE,
-            contextId: world.executionContextId,
+            contextId: isolatedContextId,
           });
         }
       }
@@ -2293,13 +2411,40 @@ async function startRecording(rawTabId) {
       steps: [],
       lastStepMeta: null,
       skippedSecretCount: 0,
-      bindingInstalled: true,
+      bindingInstalled,
       scriptId,
+      isolatedContextId,
+      isolatedContextIds: new Set(typeof isolatedContextId === 'number' ? [isolatedContextId] : []),
+      mainWorldContextIds: new Set(),
       hadDebuggerAttached,
     };
     updateBadge();
     return { recording: getRecordingSummary() };
   } catch (error) {
+    if (attachedTabs.has(tabId)) {
+      if (typeof isolatedContextId === 'number') {
+        await Promise.resolve(
+          chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+            expression: 'try { globalThis.__durangoStopRecorder && globalThis.__durangoStopRecorder(); } catch {}',
+            contextId: isolatedContextId,
+          })
+        ).catch(() => {});
+      }
+      if (scriptId) {
+        await Promise.resolve(
+          chrome.debugger.sendCommand({ tabId }, 'Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: scriptId,
+          })
+        ).catch(() => {});
+      }
+      if (bindingInstalled) {
+        await Promise.resolve(
+          chrome.debugger.sendCommand({ tabId }, 'Runtime.removeBinding', {
+            name: RECORDER_BINDING_NAME,
+          })
+        ).catch(() => {});
+      }
+    }
     if (!hadDebuggerAttached) {
       const meta = trackedTabs.get(tabId);
       if (!meta || (!meta.agentOwned && !meta.sharedByUser)) {
@@ -2370,8 +2515,35 @@ async function cancelRecording() {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (typeof source?.tabId !== 'number') return;
+  if (method === 'Runtime.executionContextCreated') {
+    if (recordingState && recordingState.tabId === source.tabId && params?.context) {
+      const ctx = params.context;
+      if (typeof ctx.id === 'number') {
+        if (ctx.name === RECORDER_WORLD_NAME) {
+          recordingState.isolatedContextId = ctx.id;
+          recordingState.isolatedContextIds?.add(ctx.id);
+        } else if (ctx.auxData?.isDefault === true) {
+          recordingState.mainWorldContextIds?.add(ctx.id);
+        }
+      }
+    }
+    return;
+  }
   if (method === 'Runtime.bindingCalled') {
     if (params?.name === RECORDER_BINDING_NAME) {
+      if (recordingState && recordingState.tabId === source.tabId) {
+        const ctxId = params?.executionContextId;
+        if (typeof ctxId === 'number') {
+          if (recordingState.mainWorldContextIds?.has(ctxId)) return;
+          if (
+            recordingState.isolatedContextIds &&
+            recordingState.isolatedContextIds.size > 0 &&
+            !recordingState.isolatedContextIds.has(ctxId)
+          ) {
+            return;
+          }
+        }
+      }
       handleRecordedBindingEvent(source.tabId, params?.payload);
     } else if (params?.name === '__durangoShadowNotify') {
       postNative({
@@ -2383,6 +2555,22 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       });
     }
     return;
+  }
+  if (method === 'Page.screencastFrame') {
+    const meta = trackedTabs.get(source.tabId);
+    if (!meta || (!meta.agentOwned && !meta.sharedByUser) || meta.controller === 'user') {
+      if (params?.sessionId !== undefined) {
+        Promise.resolve(
+          chrome.debugger.sendCommand({ tabId: source.tabId }, 'Page.screencastFrameAck', {
+            sessionId: params.sessionId,
+          })
+        ).catch(() => {});
+      }
+      Promise.resolve(
+        chrome.debugger.sendCommand({ tabId: source.tabId }, 'Page.stopScreencast', {})
+      ).catch(() => {});
+      return;
+    }
   }
   if (method === 'Runtime.consoleAPICalled') {
     recordConsole(source.tabId, params || {});
@@ -2421,6 +2609,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (typeof source?.tabId !== 'number') return;
   const tabId = source.tabId;
   attachedTabs.delete(tabId);
+  tempAttachCount.delete(tabId);
   if (recordingState && recordingState.tabId === tabId) {
     recordingState = null;
     updateBadge();
@@ -2448,6 +2637,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  tempAttachCount.delete(tabId);
   if (recordingState && recordingState.tabId === tabId) {
     recordingState = null;
     updateBadge();
@@ -2500,16 +2690,24 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && !changeInfo.title && !changeInfo.status) return;
   if (recordingState && recordingState.tabId === tabId) {
     if (typeof changeInfo.url === 'string' && /^https?:\/\//i.test(changeInfo.url)) {
-      const cleanUrl = sanitizeUrl(changeInfo.url);
-      if (cleanUrl && cleanUrl !== recordingState.lastRecordedUrl) {
-        recordingState.lastRecordedUrl = cleanUrl;
-        const lastStep = recordingState.steps[recordingState.steps.length - 1];
-        if (
-          recordingState.steps.length < RECORDER_MAX_STEPS &&
-          !(lastStep?.action === 'navigate' && lastStep.url === cleanUrl)
-        ) {
-          recordingState.steps.push({ action: 'navigate', url: cleanUrl });
-          recordingState.lastStepMeta = { ts: Date.now(), tag: '', action: 'navigate' };
+      let sameOriginNav = false;
+      try {
+        sameOriginNav = new URL(changeInfo.url).origin === recordingState.origin;
+      } catch {
+        sameOriginNav = false;
+      }
+      if (sameOriginNav) {
+        const cleanUrl = sanitizeUrl(changeInfo.url);
+        if (cleanUrl && cleanUrl !== recordingState.lastRecordedUrl) {
+          recordingState.lastRecordedUrl = cleanUrl;
+          const lastStep = recordingState.steps[recordingState.steps.length - 1];
+          if (
+            recordingState.steps.length < RECORDER_MAX_STEPS &&
+            !(lastStep?.action === 'navigate' && lastStep.url === cleanUrl)
+          ) {
+            recordingState.steps.push({ action: 'navigate', url: cleanUrl });
+            recordingState.lastStepMeta = { ts: Date.now(), tag: '', action: 'navigate' };
+          }
         }
       }
     }

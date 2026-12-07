@@ -24,30 +24,30 @@ export const TURBO_TRACKER_BLOCKED_PATTERNS = Object.freeze([
 ]);
 
 export const TURBO_FONT_BLOCKED_PATTERNS = Object.freeze([
-  '*.woff',
-  '*.woff2',
-  '*.ttf',
-  '*.otf',
-  '*.eot',
+  '*.woff*',
+  '*.woff2*',
+  '*.ttf*',
+  '*.otf*',
+  '*.eot*',
 ]);
 
 export const TURBO_MEDIA_BLOCKED_PATTERNS = Object.freeze([
-  '*.mp4',
-  '*.webm',
-  '*.mov',
-  '*.mp3',
-  '*.wav',
-  '*.ogg',
+  '*.mp4*',
+  '*.webm*',
+  '*.mov*',
+  '*.mp3*',
+  '*.wav*',
+  '*.ogg*',
 ]);
 
 export const TURBO_IMAGE_BLOCKED_PATTERNS = Object.freeze([
-  '*.png',
-  '*.jpg',
-  '*.jpeg',
-  '*.gif',
-  '*.webp',
-  '*.avif',
-  '*.ico',
+  '*.png*',
+  '*.jpg*',
+  '*.jpeg*',
+  '*.gif*',
+  '*.webp*',
+  '*.avif*',
+  '*.ico*',
 ]);
 
 export const TURBO_NON_IMAGE_BLOCKED_PATTERNS = Object.freeze([
@@ -177,22 +177,50 @@ const sleepWithSignal = (ms, signal) => {
   });
 };
 
+const extractTargetHostname = (rawUrl) => {
+  const s = String(rawUrl ?? '').trim();
+  if (!s) return '';
+  try {
+    return new URL(s).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+};
+
+const patternMatchesHostname = (pattern, hostname) => {
+  if (!hostname) return false;
+  const stripped = String(pattern || '').replace(/^\*+|\*+$/g, '').toLowerCase();
+  if (!stripped || stripped.startsWith('.')) return false;
+  return hostname === stripped || hostname.endsWith(`.${stripped}`);
+};
+
 /**
  * Enables Turbo Mode on a browser tab via CDP.
  * Blocks trackers/analytics/ads, webfonts, media, and optionally images,
  * and injects zero-animation CSS on current and future documents.
  */
-export const enableTurboMode = async (tab, { allowImages = false } = {}) => {
+export const enableTurboMode = async (tab, { allowImages = false, targetUrl = '' } = {}) => {
   const allowImg = Boolean(allowImages);
   if (!tab || !tab.cdp || typeof tab.cdp.send !== 'function') {
     return { ok: false, active: false, allowImages: allowImg, error: 'Tab CDP interface is unavailable.' };
   }
 
-  const urls = allowImg ? [...TURBO_NON_IMAGE_BLOCKED_PATTERNS] : [...TURBO_BLOCKED_URL_PATTERNS];
+  const basePatterns = allowImg ? TURBO_NON_IMAGE_BLOCKED_PATTERNS : TURBO_BLOCKED_URL_PATTERNS;
+  const effectiveTargetUrl =
+    targetUrl || (typeof tab.getUrl === 'function' ? tab.getUrl() : typeof tab.url === 'string' ? tab.url : '');
+  const targetHost = extractTargetHostname(effectiveTargetUrl);
+  const urls = targetHost
+    ? basePatterns.filter((pat) => !patternMatchesHostname(pat, targetHost))
+    : [...basePatterns];
 
-  // If already enabled with the exact same image setting and document script installed,
-  // avoid redundant CDP work.
-  if (tab.turboActive === true && Boolean(tab.turboAllowImages) === allowImg && tab.turboScriptId) {
+  // If already enabled with the exact same image setting, target host exclusion,
+  // and document script installed, avoid redundant CDP work.
+  if (
+    tab.turboActive === true &&
+    Boolean(tab.turboAllowImages) === allowImg &&
+    String(tab.turboTargetHost || '') === targetHost &&
+    tab.turboScriptId
+  ) {
     return {
       ok: true,
       active: true,
@@ -270,6 +298,7 @@ export const enableTurboMode = async (tab, { allowImages = false } = {}) => {
 
   tab.turboActive = true;
   tab.turboAllowImages = allowImg;
+  tab.turboTargetHost = targetHost;
 
   return {
     ok: true,
@@ -290,8 +319,12 @@ export const disableTurboMode = async (tab) => {
 
   const scriptId = tab.turboScriptId ?? null;
   let lastError = null;
+  let scriptRemoved = !scriptId;
+  const cdpAttached =
+    Boolean(tab.cdp && typeof tab.cdp.send === 'function') &&
+    (typeof tab.cdp.isAttached !== 'function' || tab.cdp.isAttached() !== false);
 
-  if (tab.cdp && typeof tab.cdp.send === 'function') {
+  if (cdpAttached) {
     try {
       await tab.cdp.send('Network.setBlockedURLs', { urls: [] }, 2_000);
     } catch (error) {
@@ -305,8 +338,13 @@ export const disableTurboMode = async (tab) => {
           { identifier: scriptId },
           2_000
         );
+        scriptRemoved = true;
       } catch (error) {
-        lastError ??= error?.message ?? String(error);
+        const msg = error?.message ?? String(error);
+        lastError ??= msg;
+        if (/detached|closed|not attached|target closed|session closed|no target/i.test(String(msg))) {
+          scriptRemoved = true;
+        }
       }
     }
 
@@ -319,11 +357,17 @@ export const disableTurboMode = async (tab) => {
     } catch {
       // Ignore if page is navigating or destroyed.
     }
+  } else {
+    // CDP is detached/unavailable, so any previous document script registration is gone.
+    scriptRemoved = true;
   }
 
   tab.turboActive = false;
   tab.turboAllowImages = false;
-  tab.turboScriptId = null;
+  tab.turboTargetHost = '';
+  if (scriptRemoved) {
+    tab.turboScriptId = null;
+  }
 
   return {
     ok: !lastError,
@@ -339,13 +383,23 @@ export const disableTurboMode = async (tab) => {
  */
 export const waitForTurboLandmark = async (
   tab,
-  { timeoutMs = 4_000, pollMs = 25, signal, ignoreBlank = false } = {}
+  {
+    timeoutMs = 4_000,
+    pollMs = 25,
+    signal,
+    ignoreBlank = false,
+    expectedNavEpoch = null,
+    previousUrl = '',
+  } = {}
 ) => {
   const start = Date.now();
   const clampedTimeout = Math.max(50, Math.round(Number(timeoutMs) || 4_000));
   const clampedPoll = Math.max(5, Math.round(Number(pollMs) || 25));
   const deadline = start + clampedTimeout;
+  const hasExpectedEpoch = typeof expectedNavEpoch === 'number' && Number.isFinite(expectedNavEpoch);
+  const prevUrl = typeof previousUrl === 'string' ? previousUrl.trim() : '';
   let lastUrl = '';
+  let sawTransition = false;
 
   const readFallbackUrl = () => {
     try {
@@ -406,8 +460,20 @@ export const waitForTurboLandmark = async (
       const val = res?.result?.value;
       if (val && typeof val === 'object') {
         if (typeof val.url === 'string' && val.url) lastUrl = val.url;
+        const epochReady =
+          !hasExpectedEpoch ||
+          typeof tab.navEpoch !== 'number' ||
+          tab.navEpoch >= expectedNavEpoch;
+        if (val.readyState === 'loading' || (prevUrl && val.url && val.url !== prevUrl)) {
+          sawTransition = true;
+        }
+        const stalePreviousPage =
+          Boolean(prevUrl) &&
+          val.url === prevUrl &&
+          !sawTransition &&
+          !(hasExpectedEpoch && typeof tab.navEpoch === 'number' && tab.navEpoch >= expectedNavEpoch);
         const isBlankSkipped = ignoreBlank && (val.url === 'about:blank' || val.url === '');
-        if (val.ready === true && !isBlankSkipped) {
+        if (val.ready === true && epochReady && !stalePreviousPage && !isBlankSkipped) {
           return {
             settled: true,
             reason: String(val.reason || 'landmark'),

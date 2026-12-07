@@ -20,10 +20,15 @@ import {
   sanitizeCapturedUrl,
 } from './network-capture.js';
 import { createApiEndpointIndex } from './api-shortcut.js';
-import { getLiveCompositorFrame } from './compositor-stream.js';
+import {
+  getLiveCompositorFrame,
+  invalidateCompositorFrames,
+  stopCompositorStream,
+} from './compositor-stream.js';
 import { groundSpatialTarget, isVisualOrCanvasPage } from './spatial-grounding.js';
 import {
   isShadowEngineAttached,
+  markShadowEngineDirty,
   resolveShadowBackendNodeId,
   resolveShadowObjectId,
   shadowFillBatch,
@@ -435,7 +440,7 @@ export const snapshotTab = async (
         { type: 'mouseMoved', x: tab.lastHoverPoint.x, y: tab.lastHoverPoint.y },
         1_000
       );
-      tab.shadowDirty = true;
+      markShadowEngineDirty(tab);
       tab.shadowLastTree = null;
     } catch {}
     tab.lastHoverPoint = null;
@@ -486,7 +491,6 @@ export const snapshotTab = async (
       force: Boolean(tab.shadowDirty),
     });
     if (shadowSnap && shadowSnap.iframeCount === 0) {
-      tab.shadowDirty = false;
       const postEpoch = tab.navEpoch ?? 0;
       let tree = null;
       if (shadowSnap.unchanged && cached && cached.navEpoch === postEpoch && cached.version === shadowSnap.version) {
@@ -1190,7 +1194,7 @@ const recoverDetachedRef = async (tab, ref, target) => {
   if (!wantName) return null;
 
   try {
-    tab.shadowDirty = true;
+    markShadowEngineDirty(tab);
     await snapshotTab(tab, { preserveRefs: true });
   } catch {
     return null;
@@ -2108,7 +2112,43 @@ const settleAfterAction = async (
   }
 };
 
-export const clickAction = async (tab, args) => {
+const checkPointIsCrossOriginIframe = async (tab, x, y) => {
+  if (!tab?.cdp?.send) return false;
+  try {
+    const res = await tab.cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          try {
+            const el = document.elementFromPoint(${Number(x)}, ${Number(y)});
+            if (!el || el.tagName !== 'IFRAME') return false;
+            try {
+              const doc = el.contentDocument;
+              if (!doc) return true;
+              const frameOrigin = el.contentWindow?.location?.origin;
+              if (frameOrigin && frameOrigin !== 'null' && location.origin && frameOrigin !== location.origin) {
+                return true;
+              }
+              return false;
+            } catch {
+              return true;
+            }
+          } catch {
+            return false;
+          }
+        })()`,
+        returnByValue: true,
+        timeout: 1_000,
+      },
+      1_500
+    );
+    return res?.result?.value === true;
+  } catch {
+    return false;
+  }
+};
+
+export const clickAction = async (tab, args, { signal } = {}) => {
   const hasPoint =
     Number.isFinite(Number(args.x)) &&
     Number.isFinite(Number(args.y)) &&
@@ -2128,24 +2168,36 @@ export const clickAction = async (tab, args) => {
         args.spatial_fallback !== false &&
         (args.spatial_fallback === true ||
           isVisualOrCanvasPage({
-            outlineText: tab.lastSnapshotText || '',
-            interactiveCount: tab.refs?.map?.size ?? 0,
+            outlineText: tab.lastSnapshot?.text || '',
+            hasCanvas: Boolean(tab.hasCanvas),
+            interactiveCount: (tab.refs?.map?.size ?? 0) + (tab.refs?.shadowIds?.size ?? 0),
           }));
       if (!canSpatial) throw semanticErr;
       const grounded = await groundSpatialTarget({
         tab,
         target: targetQuery,
+        signal,
         captureFrame: async (t) => {
           const shot = await captureScreenshot(t, { annotate: false });
           return {
             data: shot.data,
             mimeType: shot.mimeType || 'image/jpeg',
+            imageWidth: shot.width || shot.viewportWidth || 1280,
+            imageHeight: shot.height || shot.viewportHeight || 800,
             viewportWidth: shot.viewportWidth || shot.width || 1280,
             viewportHeight: shot.viewportHeight || shot.height || 800,
           };
         },
       }).catch(() => null);
       if (!grounded?.ok || !grounded.found) throw semanticErr;
+      if (args.spatial_fallback !== true) {
+        const hitsCrossOriginIframe = await checkPointIsCrossOriginIframe(tab, grounded.x, grounded.y);
+        if (hitsCrossOriginIframe) {
+          throw new Error(
+            `Refused auto-fallback spatial click at (${grounded.x}, ${grounded.y}) because the target lands on a cross-origin iframe. Pass spatial_fallback: true or explicit x/y to click it intentionally.`
+          );
+        }
+      }
       spatialMatch = grounded;
     }
   }
@@ -2161,7 +2213,11 @@ export const clickAction = async (tab, args) => {
     beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
   });
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   await settleAfterAction(tab, 5_000, before);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const what = hasPoint
     ? `(${target.x}, ${target.y})`
     : spatialMatch
@@ -2199,7 +2255,8 @@ export const hoverAction = async (tab, args) => {
   tab.lastHoverPoint = { x: target.x, y: target.y, at: Date.now() };
   // Pure CSS :hover reveals do not trigger DOM MutationObserver, so always
   // invalidate the Shadow Engine snapshot cache and wait briefly for paint/rAF.
-  tab.shadowDirty = true;
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   tab.shadowLastTree = null;
   let settledPaint = false;
   if (tab.cdp?.send && !tab.dialog) {
@@ -2350,9 +2407,12 @@ export const dragAction = async (tab, args = {}) => {
     beforeMutationSeq: typeof from.mutationSeq === 'number' ? from.mutationSeq : null,
   });
   await dispatchDrag(tab, { fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, steps });
-  tab.shadowDirty = true;
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   tab.shadowLastTree = null;
   await settleAfterAction(tab, 3_000, before);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const dialogSuffix = tab.dialog
     ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.`
     : '';
@@ -2406,10 +2466,16 @@ export const scrollAction = async (tab, args) => {
         }
       }
       if (res?.detached) throw new Error(`Element ${resolved.ref} is no longer on the page. Take a new browser_snapshot.`);
-      if (res?.ok) return `Scrolled ${what} into view in tab ${tab.id}.`;
+      if (res?.ok) {
+        markShadowEngineDirty(tab);
+        invalidateCompositorFrames(tab);
+        return `Scrolled ${what} into view in tab ${tab.id}.`;
+      }
     }
     const backendNodeId = await resolveBackendNodeIdForTarget(tab, target, activeRef);
     await sendCdp(tab, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }, undefined, target.sessionId);
+    markShadowEngineDirty(tab);
+    invalidateCompositorFrames(tab);
     return `Scrolled ${what} into view in tab ${tab.id}.`;
   }
 
@@ -2451,7 +2517,11 @@ export const scrollAction = async (tab, args) => {
     deltaX,
     deltaY,
   });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   await sleep(80);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const where = resolved ? `on ${resolved.matchedLabel || resolved.ref} ` : '';
   return `Scrolled ${where}(dx=${deltaX}, dy=${deltaY}) in tab ${tab.id}.`;
 };
@@ -2523,6 +2593,8 @@ export const uploadAction = async (tab, args, caller = null) => {
     undefined,
     target.sessionId
   );
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const names = resolvedPaths.map((p) => path.basename(p)).join(', ');
   return `Uploaded ${resolvedPaths.length} file${resolvedPaths.length === 1 ? '' : 's'} (${names}) to ${resolved.matchedLabel || resolved.ref} in tab ${tab.id}.`;
 };
@@ -2738,7 +2810,11 @@ export const pressAction = async (tab, args) => {
   const { keyCode } = parseKeyCombo(args.key);
   const before = captureNavState(tab);
   await pressKey(tab, args.key);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   await settleAfterAction(tab, 5_000, { ...before, expectNavigation: keyCode === 'Return' });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   return `Pressed ${args.key} in tab ${tab.id}. Now at ${pageLine(tab)}.`;
 };
 
@@ -2823,6 +2899,10 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
         : `Element ${ref} (${check?.tag}${check?.type ? ` type=${check.type}` : ''}) does not take text. Pick a textbox ref from browser_snapshot.`
     );
   }
+  if (secretTyped || check.isPassword) {
+    if (check.isPassword && text.length > 0) tab.hasPasswordValue = true;
+    void stopCompositorStream(tab).catch(() => {});
+  }
   tab.markAgentInput?.();
   if (hasWebContents(tab)) {
     const wc = tab.view.webContents;
@@ -2874,10 +2954,16 @@ export const typeAction = async (tab, args) => {
     clear: args.clear === true,
     secretTyped,
   });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   if (args.submit === true) {
     const before = captureNavState(tab);
     await pressKey(tab, 'Enter');
+    markShadowEngineDirty(tab);
+    invalidateCompositorFrames(tab);
     await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
+    markShadowEngineDirty(tab);
+    invalidateCompositorFrames(tab);
   }
   const typed = secretTyped
     ? 'the secret'
@@ -3732,7 +3818,7 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
             didCustomSelectionStick(beforeState, st, verifyOpts)
           );
           if (didCustomSelectionStick(beforeState, afterState, verifyOpts)) {
-            tab.shadowDirty = true;
+            markShadowEngineDirty(tab);
             tab.shadowLastTree = null;
             return [wantedStrings[0]];
           }
@@ -3750,7 +3836,7 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
       isEditable,
       prevState: beforeState,
     });
-    tab.shadowDirty = true;
+    markShadowEngineDirty(tab);
     tab.shadowLastTree = null;
     return [confirmedLabel];
   }
@@ -3791,7 +3877,7 @@ const selectCustomDropdown = async (tab, { ref, objectId, sessionId, normalized,
       `No option of ${ref} matches ${JSON.stringify(normalized)}. Options: ${JSON.stringify(lastAvailable)}.`
     );
   }
-  tab.shadowDirty = true;
+  markShadowEngineDirty(tab);
   tab.shadowLastTree = null;
   return selectedLabels;
 };
@@ -3905,9 +3991,13 @@ export const selectAction = async (tab, args) => {
   const resolved = await resolveRefOrSemantic(tab, args, { kind: 'select', preferValues: values });
   if (!resolved) throw new Error('browser_select needs a `ref` or semantic target (`query`/`role`/`name`) of a <select> or dropdown.');
   const selected = await selectFieldOptions(tab, { ref: resolved.ref, values });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const labels = Array.isArray(selected) ? selected : selected.labels;
   const rawValues = Array.isArray(selected) ? [] : selected.values;
   await settleAfterAction(tab, 2_000);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const what = resolved.matchedLabel || resolved.ref;
   const valueNote = formatSelectedOptionValues(labels, rawValues);
   return `Selected ${JSON.stringify(labels)}${valueNote} in ${what} (tab ${tab.id}).`;
@@ -4002,6 +4092,11 @@ export const fillAction = async (tab, args) => {
   }
   await tab.ensureAwake?.();
   const argsSecretTyped = Boolean(args[Symbol.for('durango.secretTyped')]);
+  const hasAnySecretField =
+    argsSecretTyped || args.fields.some((f) => Boolean(f && typeof f === 'object' && f[Symbol.for('durango.secretTyped')]));
+  if (hasAnySecretField) {
+    void stopCompositorStream(tab).catch(() => {});
+  }
   const hasSubmitQuery = typeof args.submit_query === 'string' && args.submit_query.trim().length > 0;
   const anySemantic =
     hasSubmitQuery ||
@@ -4091,6 +4186,9 @@ export const fillAction = async (tab, args) => {
       }
 
       if (batchOps.length > 0) {
+        if (batchOps.some((op) => op.isSecret)) {
+          void stopCompositorStream(tab).catch(() => {});
+        }
         tab.markAgentInput?.();
         const batchRes = await shadowFillBatch(tab, batchOps);
         if (batchRes && Array.isArray(batchRes.results) && batchRes.results.length > 0) {
@@ -4099,6 +4197,10 @@ export const fillAction = async (tab, args) => {
             const r = batchRes.results[k];
             const op = batchOps[k];
             if (r.ok) {
+              if (r.isPassword && typeof op.value === 'string' && op.value.length > 0) {
+                tab.hasPasswordValue = true;
+                void stopCompositorStream(tab).catch(() => {});
+              }
               if (op.isSecret) {
                 if (!tab.secretTaintedNodes) tab.secretTaintedNodes = new Map();
                 const isPassword = Boolean(r.isPassword);
@@ -4165,6 +4267,9 @@ export const fillAction = async (tab, args) => {
     if (tab.dialog) break;
   }
 
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
+
   let submitSuffix = '';
   if (!tab.dialog) {
     let submitResolved = null;
@@ -4184,12 +4289,20 @@ export const fillAction = async (tab, args) => {
         beforeMutationSeq: typeof point.mutationSeq === 'number' ? point.mutationSeq : null,
       });
       await dispatchClick(tab, point);
+      markShadowEngineDirty(tab);
+      invalidateCompositorFrames(tab);
       await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
+      markShadowEngineDirty(tab);
+      invalidateCompositorFrames(tab);
       submitSuffix = ` and clicked ${submitResolved.matchedLabel || submitRef}`;
     } else if (args.submit === true) {
       const before = captureNavState(tab);
       await pressKey(tab, 'Enter');
+      markShadowEngineDirty(tab);
+      invalidateCompositorFrames(tab);
       await settleAfterAction(tab, 5_000, { ...before, expectNavigation: true });
+      markShadowEngineDirty(tab);
+      invalidateCompositorFrames(tab);
       submitSuffix = ' and pressed Enter';
     }
   }
@@ -4210,6 +4323,7 @@ export const evaluateAction = async (tab, args) => {
   tab.markAgentInput?.();
   if (args[Symbol.for('durango.secretTyped')]) {
     tab.secretTaintedByEval = true;
+    void stopCompositorStream(tab).catch(() => {});
   }
   let result;
   let exceptionDetails;
@@ -4228,7 +4342,8 @@ export const evaluateAction = async (tab, args) => {
   } finally {
     // Page scripts evaluated directly may mutate DOM/form values without triggering
     // MutationObserver attributes (e.g. programmatic `.value`/`.checked` changes).
-    tab.shadowDirty = true;
+    markShadowEngineDirty(tab);
+    invalidateCompositorFrames(tab);
     tab.shadowLastTree = null;
   }
   if (exceptionDetails) {
@@ -4308,7 +4423,11 @@ export const dialogAction = async (tab, args) => {
   const dialog = tab.dialog;
   const before = captureNavState(tab);
   await answerTabDialog(tab, { accept: args.accept, promptText: args.prompt_text });
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   await settleAfterAction(tab, 3_000, before);
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   const next = tab.dialog ? ` Another ${tab.dialog.type} dialog is open now: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : '';
   return `${args.accept !== false ? 'Accepted' : 'Dismissed'} the ${dialog.type} dialog ${JSON.stringify(dialog.message)} in tab ${tab.id}.${next}`;
 };
@@ -4318,6 +4437,8 @@ export const resizeAction = async (tab, args) => {
   if (args.preset === 'reset' || (args.preset === undefined && args.width === undefined && args.height === undefined)) {
     await cdp.send('Emulation.clearDeviceMetricsOverride', {});
     tab.viewport = null;
+    markShadowEngineDirty(tab);
+    invalidateCompositorFrames(tab);
     return `Tab ${tab.id} uses the panel's size again.`;
   }
   const preset = args.preset ? RESIZE_PRESETS[args.preset] : null;
@@ -4334,6 +4455,8 @@ export const resizeAction = async (tab, args) => {
     mobile: preset?.mobile ?? false,
   });
   tab.viewport = { width, height };
+  markShadowEngineDirty(tab);
+  invalidateCompositorFrames(tab);
   return `Tab ${tab.id} now renders at ${width}×${height}${preset?.mobile ? ' as a mobile device' : ''}.`;
 };
 
@@ -4689,7 +4812,13 @@ export const captureScreenshot = async (tab, { directory, annotate = false, regi
   }
 
   // 0ms Live Compositor Frame Buffer fast path when streaming is warm and no overlays/crops/masks apply.
-  if (!annotate && !region && (!tab.secretTaintedNodes || tab.secretTaintedNodes.size === 0)) {
+  if (
+    !annotate &&
+    !region &&
+    !tab.hasPasswordValue &&
+    !tab.hasPasswordInputs &&
+    (!tab.secretTaintedNodes || tab.secretTaintedNodes.size === 0)
+  ) {
     const live = getLiveCompositorFrame(tab);
     if (live?.data) {
       const jpeg = Buffer.from(live.data, 'base64');

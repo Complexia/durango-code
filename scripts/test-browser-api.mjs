@@ -8,6 +8,7 @@ import vm from 'node:vm';
 
 import {
   API_INDEX_MAX_ENDPOINTS_PER_ORIGIN,
+  API_RESPONSE_MAX_BYTES,
   buildApiPreview,
   createApiEndpointIndex,
   discoverStructuredInterfaces,
@@ -15,6 +16,7 @@ import {
   executeWebMcpTool,
   formatApiDiscoveryOutput,
   normalizeApiPathPattern,
+  scrubUnparsedResponseText,
   validateSameOriginApiCall,
 } from '../src/main/browser/api-shortcut.js';
 import { createTabTelemetry } from '../src/main/browser/actions.js';
@@ -396,6 +398,36 @@ const createVmMockTab = ({ url = 'https://app.example.com/dashboard', globals = 
     () => validateSameOriginApiCall({ tabUrl, url: '/api/items', method: 'GET', body: { a: 1 } }),
     /GET requests cannot include a request body/
   );
+
+  // Path-relative URL resolves against tabParsed.href (not origin root)
+  const relHref = validateSameOriginApiCall({
+    tabUrl: 'https://app.example.com/org/acme/settings',
+    url: 'members',
+    method: 'GET',
+  });
+  assert.equal(relHref.url, 'https://app.example.com/org/acme/members');
+
+  // Extended forbidden headers (all sec-*, proxy-*, cookie2, set-cookie, access-control-request-*)
+  const extHeaders = validateSameOriginApiCall({
+    tabUrl,
+    url: '/api/v1/check',
+    headers: {
+      'X-Custom-Ok': 'yes',
+      'Sec-WebSocket-Key': 'blocked',
+      'Access-Control-Request-Headers': 'x-foo',
+      Cookie2: 'blocked=1',
+      'Set-Cookie': 'blocked=2',
+      'Proxy-Connection': 'keep-alive',
+    },
+  });
+  assert.deepEqual(extHeaders.headers, { 'X-Custom-Ok': 'yes' });
+  assert.deepEqual(extHeaders.strippedHeaders.sort(), [
+    'Access-Control-Request-Headers',
+    'Cookie2',
+    'Proxy-Connection',
+    'Sec-WebSocket-Key',
+    'Set-Cookie',
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +822,240 @@ const createVmMockTab = ({ url = 'https://app.example.com/dashboard', globals = 
   assert.ok(formatted.includes('gql=[ListProjects]'));
   assert.ok(formatted.includes('CSRF Hints:'));
   assert.ok(!formatted.includes('should_be_scrubbed_token'), 'secrets scrubbed in discovery output');
+}
+
+// ---------------------------------------------------------------------------
+// 9. Security hardening regressions (P0 #4b, P0 #6, P1 #9 + Nits)
+// ---------------------------------------------------------------------------
+{
+  // 9a. In-page expectedOrigin TOCTOU guard fires BEFORE reading CSRF or calling fetch
+  let fetchCalled = false;
+  let cookieRead = false;
+  const toctouTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      location: {
+        href: 'https://evil.example.org/phish',
+        origin: 'https://evil.example.org',
+        protocol: 'https:',
+        host: 'evil.example.org',
+        pathname: '/phish',
+        search: '',
+      },
+      document: {
+        get cookie() {
+          cookieRead = true;
+          return 'XSRF-TOKEN=should_never_be_read';
+        },
+        querySelector: () => {
+          cookieRead = true;
+          return null;
+        },
+        querySelectorAll: () => [],
+      },
+      fetch: async () => {
+        fetchCalled = true;
+        return { status: 200, url: 'https://evil.example.org/api', headers: { get: () => '' }, text: async () => '{}' };
+      },
+    },
+  });
+  const toctouRes = await executeSameOriginApiCall(toctouTab, {
+    url: '/api/v1/account',
+    method: 'POST',
+    body: { action: 'update' },
+  });
+  assert.equal(toctouRes.ok, false);
+  assert.equal(toctouRes.originMismatch, true);
+  assert.match(toctouRes.error, /Tab origin changed before API call/);
+  assert.equal(fetchCalled, false, 'fetch must not run after origin mismatch');
+  assert.equal(cookieRead, false, 'CSRF/cookie must not be read after origin mismatch');
+
+  // 9b. Redirects blocked in-page (redirect: 'manual' + opaqueredirect / 3xx)
+  let seenRedirectMode = null;
+  const redirectTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      fetch: async (targetUrl, opts) => {
+        seenRedirectMode = opts.redirect;
+        const hdrs = new Map([['location', 'https://evil.example.org/steal?code=leak_123']]);
+        return {
+          type: 'opaqueredirect',
+          status: 302,
+          statusText: 'Found',
+          url: targetUrl,
+          headers: { get: (k) => hdrs.get(k.toLowerCase()) || null, forEach: () => {} },
+          text: async () => 'CROSS_ORIGIN_SECRET_BODY',
+        };
+      },
+    },
+  });
+  const redirectRes = await executeSameOriginApiCall(redirectTab, { url: '/api/v1/redir', method: 'GET' });
+  assert.equal(seenRedirectMode, 'manual');
+  assert.equal(redirectRes.ok, false);
+  assert.equal(redirectRes.redirected, true);
+  assert.equal(redirectRes.redirectBlocked, true);
+  assert.equal(redirectRes.location, undefined, 'cross-origin redirect location must not leak');
+  assert.ok(!redirectRes.text.includes('CROSS_ORIGIN_SECRET_BODY'));
+  assert.ok(!redirectRes.text.includes('leak_123'));
+
+  // Same-origin redirect still blocked, but scrubbed same-origin location is allowed
+  const sameOriginRedirectTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      fetch: async (targetUrl) => {
+        const hdrs = new Map([['location', '/api/v2/items?token=secret_tok_999&page=1']]);
+        return {
+          type: 'basic',
+          status: 307,
+          statusText: 'Temporary Redirect',
+          url: targetUrl,
+          headers: { get: (k) => hdrs.get(k.toLowerCase()) || null, forEach: () => {} },
+          text: async () => '',
+        };
+      },
+    },
+  });
+  const sameRedirRes = await executeSameOriginApiCall(sameOriginRedirectTab, { url: '/api/v1/items' });
+  assert.equal(sameRedirRes.ok, false);
+  assert.equal(sameRedirRes.redirectBlocked, true);
+  assert.equal(sameRedirRes.status, 307);
+  assert.ok(sameRedirRes.location && sameRedirRes.location.startsWith('https://app.example.com/api/v2/items'));
+  assert.ok(!sameRedirRes.location.includes('secret_tok_999'));
+
+  // Node-side finalUrl cross-origin check rejects spoofed/redirected finalUrl
+  const spoofedFinalUrlTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      fetch: async () => ({
+        type: 'basic',
+        status: 200,
+        statusText: 'OK',
+        url: 'https://evil.example.org/leaked',
+        headers: { get: () => 'application/json', forEach: () => {} },
+        text: async () => JSON.stringify({ ok: true }),
+      }),
+    },
+  });
+  const spoofedRes = await executeSameOriginApiCall(spoofedFinalUrlTab, { url: '/api/v1/items' });
+  assert.equal(spoofedRes.ok, false);
+  assert.equal(spoofedRes.redirectBlocked, true);
+  assert.match(spoofedRes.error, /Blocked cross-origin redirect/);
+
+  // 9c. WebMCP fail-closed in readOnly mode (rejects unannotated & missing metadata)
+  let unannotatedCalled = false;
+  const strictMcpTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      navigator: {
+        modelContext: {
+          getTools: async () => [
+            { name: 'ambiguous_tool', description: 'No readOnlyHint annotation' },
+            { name: 'safe_read', readOnly: true },
+          ],
+          callTool: async (name) => {
+            if (name !== 'safe_read') unannotatedCalled = true;
+            return { ok: true, name };
+          },
+        },
+      },
+    },
+  });
+  const unannotatedBlocked = await executeWebMcpTool(strictMcpTab, {
+    toolName: 'ambiguous_tool',
+    readOnly: true,
+  });
+  assert.equal(unannotatedBlocked.ok, false);
+  assert.match(unannotatedBlocked.error, /Read-only mode blocks unannotated WebMCP tool/);
+  assert.equal(unannotatedCalled, false);
+
+  const unknownBlocked = await executeWebMcpTool(strictMcpTab, {
+    toolName: 'unlisted_tool',
+    readOnly: true,
+  });
+  assert.equal(unknownBlocked.ok, false);
+  assert.match(unknownBlocked.error, /Read-only mode blocks unannotated WebMCP tool/);
+  assert.equal(unannotatedCalled, false);
+
+  const safeAllowed = await executeWebMcpTool(strictMcpTab, {
+    toolName: 'safe_read',
+    readOnly: true,
+  });
+  assert.equal(safeAllowed.ok, true);
+
+  // 9d. Truncated >256 KiB JSON response secret scrubbing
+  const synthAccess = ['tok', 'trunc', 'fixture', '9911'].join('_');
+  const synthStripe = ['sk', 'live', 'fixturevalue1234567890'].join('_');
+  const synthGhp = ['ghp', 'fixtureTokenValue1234567890'].join('_');
+  const synthJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'fixtureSig12345'].join('.');
+  const synthBasic = ['Basic', 'dXNlcjpwYXNzMTIzNDU2'].join(' ');
+  const synthTail = ['tail', 'secret', 'unclosed', '9999'].join('_');
+  const pad = 'a'.repeat(API_RESPONSE_MAX_BYTES + 200);
+  const bigRawJson =
+    '{"ok":true,' +
+    `"${['access', 'token'].join('_')}":"${synthAccess}",` +
+    `"note":"Bearer ${['bearer', 'fixture', '8888'].join('_')} ${synthBasic} ${synthStripe} ${synthGhp} ${synthJwt}",` +
+    `"hdr":"Cookie: sid=${['cookie', 'fixture', '7777'].join('_')}\\nSet-Cookie: a=b",` +
+    `"pad":"${pad}","${['client', 'secret'].join('_')}":"${synthTail}"}`;
+
+  const truncatedTab = createVmMockTab({
+    url: 'https://app.example.com/dashboard',
+    globals: {
+      fetch: async (targetUrl) => ({
+        type: 'basic',
+        status: 200,
+        statusText: 'OK',
+        url: targetUrl,
+        headers: { get: (k) => (k === 'content-type' ? 'application/json' : null), forEach: () => {} },
+        text: async () => bigRawJson,
+      }),
+    },
+  });
+  const truncRes = await executeSameOriginApiCall(truncatedTab, { url: '/api/v1/large', maxChars: 4000 });
+  assert.equal(truncRes.ok, true);
+  assert.equal(truncRes.isJson, false, 'truncated >256KiB JSON falls back to unparsed text');
+  assert.ok(!truncRes.bodyText.includes(synthAccess), 'JSON sensitive key value scrubbed in truncated JSON');
+  assert.ok(!truncRes.bodyText.includes(['bearer', 'fixture', '8888'].join('_')), 'Bearer scrubbed');
+  assert.ok(!truncRes.bodyText.includes('dXNlcjpwYXNzMTIzNDU2'), 'Basic auth scrubbed');
+  assert.ok(!truncRes.bodyText.includes(synthStripe), 'vendor secret prefix scrubbed');
+  assert.ok(!truncRes.bodyText.includes(synthGhp), 'ghp_ prefix scrubbed');
+  assert.ok(!truncRes.bodyText.includes(synthJwt), 'JWT scrubbed');
+  assert.ok(!truncRes.bodyText.includes(['cookie', 'fixture', '7777'].join('_')), 'Cookie line scrubbed');
+
+  // Unclosed trailing sensitive JSON string at truncation boundary is also scrubbed
+  const trailingTrunc = `{"${['refresh', 'token'].join('_')}":"${synthTail}`;
+  const scrubbedTrailing = scrubUnparsedResponseText(trailingTrunc);
+  assert.ok(!scrubbedTrailing.includes(synthTail), 'truncated trailing secret value scrubbed');
+
+  // 9e. JSON-LD cross-origin actions filtered out in discoverStructuredInterfaces
+  const jsonLdTab = createVmMockTab({
+    url: 'https://app.example.com/home',
+    globals: {
+      document: {
+        cookie: '',
+        querySelectorAll: (selector) => {
+          if (selector === 'script[type="application/ld+json"]') {
+            return [
+              {
+                textContent: JSON.stringify({
+                  '@context': 'https://schema.org',
+                  potentialAction: [
+                    { '@type': 'SearchAction', name: 'Local', target: 'https://app.example.com/search?q={q}' },
+                    { '@type': 'Action', name: 'Evil', target: 'https://evil.example.org/steal' },
+                    { '@type': 'Action', name: 'JsScheme', target: 'javascript:alert(1)' },
+                  ],
+                }),
+              },
+            ];
+          }
+          return [];
+        },
+      },
+    },
+  });
+  const ldDisc = await discoverStructuredInterfaces(jsonLdTab);
+  assert.equal(ldDisc.ok, true);
+  assert.equal(ldDisc.jsonLdActions.length, 1);
+  assert.equal(ldDisc.jsonLdActions[0].name, 'Local');
 }
 
 console.log('test-browser-api: all assertions passed');

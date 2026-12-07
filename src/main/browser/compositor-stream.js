@@ -13,11 +13,45 @@ export const COMPOSITOR_DEFAULT_EVERY_NTH_FRAME = 12;
 export const COMPOSITOR_DEFAULT_IDLE_STOP_MS = 20_000;
 export const COMPOSITOR_DEFAULT_MAX_AGE_MS = 1_500;
 export const COMPOSITOR_MAX_RING_FRAMES = 2;
+export const COMPOSITOR_MAX_CONCURRENT_STREAMS = 3;
+
+const activeStreamTabs = new Set();
+
+const jpegDimensions = (buf) => {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = buf[offset + 1];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2) break;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb)) {
+      if (offset + 9 <= buf.length) {
+        return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
+      }
+      break;
+    }
+    offset += 2 + segLen;
+  }
+  return null;
+};
+
+const isTabCdpAttached = (tab) =>
+  typeof tab?.cdp?.isAttached === 'function' ? tab.cdp.isAttached() === true : true;
 
 export const createCompositorStreamState = () => ({
   active: false,
   frames: [],
   frameSeq: 0,
+  streamEpoch: 0,
   deltaSkippedCount: 0,
   lastFrameHash: null,
   idleTimer: null,
@@ -35,7 +69,43 @@ export const ensureCompositorStreamState = (tab) => {
 };
 
 export const isTabSecretTaintedForStream = (tab) =>
-  Boolean(tab?.secretTaintedByEval === true || (tab?.secretTaintedNodes?.size ?? 0) > 0);
+  Boolean(
+    tab?.secretTaintedByEval === true ||
+      (tab?.secretTaintedNodes?.size ?? 0) > 0 ||
+      tab?.hasPasswordInputs === true ||
+      tab?.hasPasswordValue === true
+  );
+
+export const invalidateCompositorFrames = (tab) => {
+  const state = tab?.compositorStream;
+  if (!state || typeof state !== 'object') return false;
+  state.frames = [];
+  state.lastFrameHash = null;
+  return true;
+};
+
+const evictOldestStreamIfNeeded = async (incomingTab) => {
+  for (const candidate of [...activeStreamTabs]) {
+    if (!candidate?.compositorStream?.active) {
+      activeStreamTabs.delete(candidate);
+    }
+  }
+  while (!activeStreamTabs.has(incomingTab) && activeStreamTabs.size >= COMPOSITOR_MAX_CONCURRENT_STREAMS) {
+    let oldest = null;
+    let oldestTs = Infinity;
+    for (const candidate of activeStreamTabs) {
+      if (candidate === incomingTab) continue;
+      const st = candidate.compositorStream;
+      const activityTs = Math.max(Number(st?.lastReadAt) || 0, Number(st?.startedAt) || 0);
+      if (activityTs < oldestTs) {
+        oldestTs = activityTs;
+        oldest = candidate;
+      }
+    }
+    if (!oldest) break;
+    await stopCompositorStream(oldest).catch(() => {});
+  }
+};
 
 const clearIdleTimer = (state) => {
   if (state?.idleTimer) {
@@ -80,8 +150,20 @@ export const startCompositorStream = async (
     return { ok: false, reason: 'secret_tainted' };
   }
 
+  state.streamEpoch = (Number(state.streamEpoch) || 0) + 1;
+  const myEpoch = state.streamEpoch;
+
+  await evictOldestStreamIfNeeded(tab);
+  if (state.streamEpoch !== myEpoch) {
+    return { ok: false, active: false, reason: 'stopped' };
+  }
+
   if (typeof tab.cdp.attach === 'function') {
     await tab.cdp.attach();
+  }
+
+  if (state.streamEpoch !== myEpoch) {
+    return { ok: false, active: false, reason: 'stopped' };
   }
 
   if (isTabSecretTaintedForStream(tab)) {
@@ -119,32 +201,59 @@ export const startCompositorStream = async (
     everyNthFrame: normEveryNthFrame,
   });
 
+  if (state.streamEpoch !== myEpoch) {
+    if (!state.active && isTabCdpAttached(tab) && typeof tab.cdp.send === 'function') {
+      try {
+        await tab.cdp.send('Page.stopScreencast', {});
+      } catch {}
+    }
+    return { ok: false, active: false, reason: 'stopped' };
+  }
+
   if (isTabSecretTaintedForStream(tab)) {
-    await stopCompositorStream(tab);
+    if (isTabCdpAttached(tab) && typeof tab.cdp.send === 'function') {
+      try {
+        await tab.cdp.send('Page.stopScreencast', {});
+      } catch {}
+    }
+    await stopCompositorStream(tab, { skipRemoteStop: true });
     return { ok: false, reason: 'secret_tainted' };
+  }
+
+  await evictOldestStreamIfNeeded(tab);
+  if (state.streamEpoch !== myEpoch) {
+    if (!state.active && isTabCdpAttached(tab) && typeof tab.cdp.send === 'function') {
+      try {
+        await tab.cdp.send('Page.stopScreencast', {});
+      } catch {}
+    }
+    return { ok: false, active: false, reason: 'stopped' };
   }
 
   state.active = true;
   state.startedAt = Date.now();
   state.idleStopMs = normIdleStopMs;
+  activeStreamTabs.add(tab);
   resetIdleTimer(tab);
 
   return { ok: true, active: true };
 };
 
-export const stopCompositorStream = async (tab) => {
+export const stopCompositorStream = async (tab, { skipRemoteStop = false } = {}) => {
+  activeStreamTabs.delete(tab);
   if (!tab || typeof tab !== 'object' || !tab.compositorStream) {
     return { ok: true, active: false };
   }
   const state = tab.compositorStream;
   const wasActive = state.active === true;
+  state.streamEpoch = (Number(state.streamEpoch) || 0) + 1;
   clearIdleTimer(state);
   state.active = false;
   state.frames = [];
   state.lastFrameHash = null;
 
-  const attached = typeof tab.cdp?.isAttached === 'function' ? tab.cdp.isAttached() : true;
-  if (wasActive && attached && tab.cdp && typeof tab.cdp.send === 'function') {
+  const attached = isTabCdpAttached(tab);
+  if (!skipRemoteStop && wasActive && attached && tab.cdp && typeof tab.cdp.send === 'function') {
     try {
       await tab.cdp.send('Page.stopScreencast', {});
     } catch {
@@ -160,8 +269,15 @@ export const handleScreencastFrame = (tab, params = {}) => {
     return { accepted: false, reason: 'no_tab' };
   }
 
-  // Always acknowledge immediately so Chromium never stalls its screencast pipeline.
-  if (params && params.sessionId !== undefined && tab.cdp && typeof tab.cdp.send === 'function') {
+  const attached = isTabCdpAttached(tab);
+  // Always acknowledge immediately while CDP is attached so Chromium never stalls its screencast pipeline.
+  if (
+    attached &&
+    params &&
+    params.sessionId !== undefined &&
+    tab.cdp &&
+    typeof tab.cdp.send === 'function'
+  ) {
     try {
       const ack = tab.cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId });
       if (ack && typeof ack.catch === 'function') {
@@ -179,7 +295,7 @@ export const handleScreencastFrame = (tab, params = {}) => {
     state.frames = [];
     state.lastFrameHash = null;
     if (wasActive) {
-      void stopCompositorStream(tab).catch(() => {});
+      void stopCompositorStream(tab, { skipRemoteStop: !attached }).catch(() => {});
     }
     return { accepted: false, reason: 'secret_tainted' };
   }
@@ -202,15 +318,22 @@ export const handleScreencastFrame = (tab, params = {}) => {
     return { accepted: true, deduplicated: true, frameSeq: latest.frameSeq, hash };
   }
 
+  const rawBuf = Buffer.from(params.data, 'base64');
+  const dims = jpegDimensions(rawBuf);
+  const imageWidth = Number(params.metadata?.imageWidth) || dims?.width || null;
+  const imageHeight = Number(params.metadata?.imageHeight) || dims?.height || null;
+
   const frame = {
     frameSeq: ++state.frameSeq,
     ts: now,
     data: params.data,
     mimeType: 'image/jpeg',
-    byteLength: Buffer.byteLength(params.data, 'base64'),
+    byteLength: rawBuf.byteLength,
     hash,
     viewportWidth: Number(params.metadata?.deviceWidth) || null,
     viewportHeight: Number(params.metadata?.deviceHeight) || null,
+    imageWidth,
+    imageHeight,
     pageScaleFactor: Number(params.metadata?.pageScaleFactor) || 1,
   };
 
@@ -258,6 +381,9 @@ export const getLiveCompositorFrame = (tab, { maxAgeMs = COMPOSITOR_DEFAULT_MAX_
     byteLength: latest.byteLength,
     viewportWidth: latest.viewportWidth,
     viewportHeight: latest.viewportHeight,
+    ...(latest.imageWidth ? { imageWidth: latest.imageWidth } : {}),
+    ...(latest.imageHeight ? { imageHeight: latest.imageHeight } : {}),
+    pageScaleFactor: latest.pageScaleFactor || 1,
     ageMs: Math.max(0, now - latest.ts),
     frameSeq: latest.frameSeq,
     fromLiveBuffer: true,

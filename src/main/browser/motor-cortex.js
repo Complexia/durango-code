@@ -9,8 +9,9 @@
 // Pure Node ESM using standard global `fetch` (zero Electron / zero `bun` dependency).
 import { fxGatewayModelId } from '../fx-provider.js';
 import { hasSecretRef, redactSecrets } from '../secret-requests.js';
+import { sanitizeCapturedUrl } from './network-capture.js';
 import {
-  SPECULATIVE_READ_ONLY_ACTIONS,
+  isSpeculativeStepReadOnly,
   normalizeSpeculativeStep,
   runSpeculativeBatch,
 } from './speculative.js';
@@ -22,6 +23,7 @@ import {
   normalizeOrigin,
   replayPlaybook,
   setPlaybookStorePath,
+  substitutePlaybookParams,
 } from './playbooks.js';
 import { summarizeMutationBlastRadius } from './copilot.js';
 
@@ -191,6 +193,8 @@ export const resolveCortexProviders = async ({
 const INFERENCE_SCRUB_PATTERNS = [
   /dsr_[0-9a-f]{32}/gi,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}/gi,
+  /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
+  /\b(?:Cookie|Set-Cookie)\s*:\s*[^\n;]{6,}/gi,
   /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
   /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
@@ -203,14 +207,26 @@ const INFERENCE_SCRUB_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g,
 ];
 
-/**
- * Scrubs Durango secret store values AND common secret/token patterns before
- * sending any browser context to an inference endpoint.
- */
-export const scrubForInference = (input) => {
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+const scrubRawForInference = (input) => {
   let text = redactSecrets(String(input ?? ''));
   for (const re of INFERENCE_SCRUB_PATTERNS) {
     text = text.replace(re, '[secret]');
+  }
+  return text;
+};
+
+/**
+ * Scrubs Durango secret store values, common secret/token/auth/cookie patterns,
+ * and URL query tokens/userinfo before sending any browser context to an inference endpoint.
+ */
+export const scrubForInference = (input) => {
+  let text = scrubRawForInference(input);
+  if (text.includes('://')) {
+    text = text.replace(URL_IN_TEXT_RE, (match) =>
+      sanitizeCapturedUrl(match, { redactString: scrubRawForInference })
+    );
   }
   return text;
 };
@@ -639,12 +655,13 @@ export const buildCortexUserPrompt = ({
   routeHints = [],
   actionLog = [],
   lastFailure = null,
+  lastReplOutput = '',
   pageState = null,
   networkSummary = '',
   formatHint = '',
 }) => {
   const sections = [];
-  sections.push(`Goal: ${String(goal || '').trim()}`);
+  sections.push(`Goal: ${scrubForInference(String(goal || '').trim())}`);
   if (readOnly) {
     sections.push(
       'Constraint: READ-ONLY MODE is active. You may ONLY navigate/read (open, navigate, scroll, snapshot, network, console, wait_for, sleep) — never click, type, fill, select, drag, press, upload, dialog, or evaluate.'
@@ -658,7 +675,9 @@ export const buildCortexUserPrompt = ({
   }
   if (Array.isArray(actionLog) && actionLog.length > 0) {
     const recent = actionLog.slice(-CORTEX_MAX_ACTION_LOG);
-    sections.push(`Recent actions (${recent.length}):\n${recent.map((line, i) => `${i + 1}. ${line}`).join('\n')}`);
+    sections.push(
+      `Recent actions (${recent.length}):\n${recent.map((line, i) => `${i + 1}. ${scrubForInference(line)}`).join('\n')}`
+    );
   }
   if (allowReplSynthesis && !readOnly) {
     const loop = detectRepetitiveLoop(actionLog);
@@ -683,6 +702,9 @@ export const buildCortexUserPrompt = ({
     CORTEX_MAX_SNAPSHOT_CHARS
   );
   pageParts.push(snapBody);
+  if (lastReplOutput) {
+    pageParts.push(`\nLast synthesized REPL output:\n${String(lastReplOutput).slice(0, 400)}`);
+  }
   if (networkSummary) {
     pageParts.push(`\nCaptured JSON network summary:\n${String(networkSummary).slice(0, 1_000)}`);
   }
@@ -718,10 +740,10 @@ export const healPlaybookStep = async ({
   );
 
   const userContent = [
-    `Playbook: ${playbook?.name || playbook?.id || 'unnamed'} (origin: ${playbook?.origin || 'unknown'})`,
+    `Playbook: ${scrubForInference(playbook?.name || playbook?.id || 'unnamed')} (origin: ${scrubForInference(playbook?.origin || 'unknown')})`,
     `Failed step index: ${stepIndex + 1}`,
-    `Original template step: ${JSON.stringify(originalTemplateStep ?? failedStep)}`,
-    `Executed step: ${JSON.stringify(failedStep)}`,
+    `Original template step: ${scrubForInference(JSON.stringify(originalTemplateStep ?? failedStep))}`,
+    `Executed step: ${scrubForInference(JSON.stringify(failedStep))}`,
     `Error: ${scrubForInference(error)}`,
     `Current page state:\n${wrapUntrustedWebContent(pageParts.join('\n'))}`,
   ].join('\n\n');
@@ -780,21 +802,22 @@ const fingerprintSteps = (steps) => {
 
 const summarizeStepForLog = (step, result) => {
   const action = step?.action || step?.tool || 'step';
-  const target =
+  const rawTarget =
     step?.url ||
     step?.query ||
     step?.name ||
     step?.ref ||
     (step?.key ? `key=${step.key}` : '') ||
     '';
+  const target = rawTarget ? scrubForInference(String(rawTarget)).slice(0, 60) : '';
   const status = result?.status || 'ok';
   const detail =
     status === 'ok'
       ? ''
       : result?.reason
-        ? ` (${String(result.reason).slice(0, 90)})`
+        ? ` (${scrubForInference(String(result.reason)).slice(0, 90)})`
         : '';
-  return `${action}${target ? ` ${JSON.stringify(String(target).slice(0, 60))}` : ''} -> ${status}${detail}`;
+  return `${action}${target ? ` ${JSON.stringify(target)}` : ''} -> ${status}${detail}`;
 };
 
 const extractOriginFromUrlOrState = (url, pageState) => {
@@ -852,6 +875,128 @@ const enrichRawStepForTimeline = (rawStep, refMetaMap) => {
     }
   }
   return rawStep;
+};
+
+const resolveStepArgsForBlastRadius = (norm, refMetaMap) => {
+  const next = { ...(norm.stepArgs || {}) };
+  const applyMeta = (obj, refKey) => {
+    const rawRef = typeof obj[refKey] === 'string' ? obj[refKey].trim() : '';
+    if (!rawRef || !refMetaMap) return;
+    const meta = refMetaMap.get(rawRef);
+    if (!meta || typeof meta !== 'object') return;
+    if (refKey === 'ref') {
+      if (!obj.role && meta.role) obj.role = String(meta.role).trim().toLowerCase();
+      if (!obj.name && meta.name) obj.name = String(meta.name).trim();
+      else if (!obj.query && meta.placeholder) obj.query = String(meta.placeholder).trim();
+    } else if (refKey === 'submit_ref') {
+      if (!obj.submit_query && (meta.name || meta.placeholder)) {
+        obj.submit_query = String(meta.name || meta.placeholder).trim();
+      }
+    }
+  };
+
+  if (typeof next.ref === 'string') applyMeta(next, 'ref');
+  if (typeof next.submit_ref === 'string') applyMeta(next, 'submit_ref');
+  if (Array.isArray(next.fields)) {
+    next.fields = next.fields.map((field) => {
+      if (!field || typeof field !== 'object') return field;
+      const copy = { ...field };
+      if (typeof copy.ref === 'string') applyMeta(copy, 'ref');
+      return copy;
+    });
+  }
+  return next;
+};
+
+const resolveBatchMutationPreview = ({ rawSteps, refMetaMap, origin = '', fallbackUrl = '' }) => {
+  const mutatingNorms = [];
+  let batchNavUrl = '';
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    let norm;
+    try {
+      norm = normalizeSpeculativeStep(rawSteps[i], i);
+    } catch {
+      continue;
+    }
+    if ((norm.actionName === 'navigate' || norm.actionName === 'open') && typeof norm.stepArgs?.url === 'string' && norm.stepArgs.url.trim()) {
+      batchNavUrl = norm.stepArgs.url.trim();
+    }
+    if (!isSpeculativeStepReadOnly(norm.actionName, norm.stepArgs)) {
+      const resolvedArgs = resolveStepArgsForBlastRadius(norm, refMetaMap);
+      const apiAction =
+        norm.actionName === 'api'
+          ? String(
+              resolvedArgs.action ||
+                (resolvedArgs.tool_name || resolvedArgs.toolName ? 'webmcp_call' : 'call')
+            )
+              .trim()
+              .toLowerCase()
+          : '';
+      const isWebMcp = norm.actionName === 'api' && apiAction === 'webmcp_call';
+      const isApiWrite =
+        norm.actionName === 'api' &&
+        !isWebMcp &&
+        WRITE_API_METHODS.has(String(resolvedArgs.method || 'GET').toUpperCase());
+      mutatingNorms.push({
+        norm: { ...norm, stepArgs: resolvedArgs },
+        isApiWrite,
+        isWebMcp,
+        effectiveStepUrl: batchNavUrl,
+      });
+    }
+  }
+  if (mutatingNorms.length === 0) return null;
+
+  const webMcpEntry = mutatingNorms.find((m) => m.isWebMcp);
+  const apiWriteEntry = mutatingNorms.find((m) => m.isApiWrite);
+  const primaryEntry = webMcpEntry || apiWriteEntry || mutatingNorms[0];
+  const primary = primaryEntry.norm;
+
+  const baseUrl = primaryEntry.effectiveStepUrl || batchNavUrl || fallbackUrl || '';
+  let previewUrl = baseUrl;
+  if (apiWriteEntry?.norm?.stepArgs?.url) {
+    const rawApiUrl = String(apiWriteEntry.norm.stepArgs.url).trim();
+    try {
+      previewUrl = baseUrl ? new URL(rawApiUrl, baseUrl).toString() : rawApiUrl;
+    } catch {
+      previewUrl = rawApiUrl;
+    }
+  }
+
+  const effectiveOrigin = origin || normalizeOrigin(previewUrl) || normalizeOrigin(baseUrl);
+  const kind = webMcpEntry
+    ? 'webmcp_call'
+    : apiWriteEntry
+      ? 'api_write'
+      : primary.actionName === 'evaluate'
+        ? 'evaluate'
+        : primary.actionName === 'upload'
+          ? 'upload'
+          : 'browser_action';
+
+  return summarizeMutationBlastRadius({
+    kind,
+    origin: effectiveOrigin,
+    url: previewUrl,
+    method: apiWriteEntry ? String(apiWriteEntry.norm.stepArgs?.method || 'POST').toUpperCase() : '',
+    action: webMcpEntry ? 'webmcp_call' : primary.actionName,
+    target:
+      webMcpEntry?.norm?.stepArgs?.tool_name ||
+      webMcpEntry?.norm?.stepArgs?.toolName ||
+      apiWriteEntry?.norm?.stepArgs?.url ||
+      primary.stepArgs?.name ||
+      primary.stepArgs?.query ||
+      primary.stepArgs?.role ||
+      primary.stepArgs?.ref ||
+      '',
+    body: webMcpEntry
+      ? (webMcpEntry.norm.stepArgs?.arguments ?? null)
+      : (apiWriteEntry?.norm?.stepArgs?.body ?? null),
+    steps: mutatingNorms.map(({ norm, isWebMcp }) => ({
+      ...norm.stepArgs,
+      action: isWebMcp ? 'webmcp_call' : norm.actionName,
+    })),
+  });
 };
 
 /**
@@ -970,9 +1115,10 @@ export const runBrowserGoal = async ({
     };
     if (typeof recordTimeline === 'function') {
       try {
-        const rawStepsForTimeline = touchedSecrets
-          ? []
-          : executedTrajectory.map((s) => enrichRawStepForTimeline(s, refMetaMap));
+        const rawStepsForTimeline =
+          touchedSecrets || synthesizedScripts > 0
+            ? []
+            : executedTrajectory.map((s) => enrichRawStepForTimeline(s, refMetaMap));
         recordTimeline({
           threadId,
           kind: enriched.usedPlaybook ? 'playbook' : 'run',
@@ -995,7 +1141,7 @@ export const runBrowserGoal = async ({
 
   const allowLoginWall = /\b(?:sign in|log in|login|register|signup)\b/i.test(cleanGoal);
 
-  const attemptAutoResume = async (reason, message) => {
+  const attemptAutoResume = async (reason, message, { initialBarrierDetected = undefined } = {}) => {
     if (
       autoResume !== true ||
       typeof waitForHumanHandoff !== 'function' ||
@@ -1012,6 +1158,7 @@ export const runBrowserGoal = async ({
       reason,
       message,
       barrierUrl,
+      ...(typeof initialBarrierDetected === 'boolean' ? { initialBarrierDetected } : {}),
       inspectState: inspectCurrent,
       detectBarrier: (state) =>
         detectEscalationBarrier({
@@ -1056,6 +1203,53 @@ export const runBrowserGoal = async ({
   }
 
   if (existingPlaybook) {
+    // Gate mutating playbook replays behind Blast-Radius Preview when previewMutations is enabled.
+    if (previewMutations === true && typeof requestApproval === 'function' && !readOnly) {
+      let previewSteps = existingPlaybook.steps;
+      try {
+        previewSteps = substitutePlaybookParams(existingPlaybook.steps, params);
+      } catch {
+        // If required params are missing, replayPlaybook below will return validation_error.
+        previewSteps = null;
+      }
+      if (Array.isArray(previewSteps) && previewSteps.length > 0) {
+        const playbookPreview = resolveBatchMutationPreview({
+          rawSteps: previewSteps,
+          refMetaMap,
+          origin: existingPlaybook.origin || extractOriginFromUrlOrState(url, pageState),
+          fallbackUrl: pageState?.url || url || existingPlaybook.origin || '',
+        });
+        if (playbookPreview && (playbookPreview.riskLevel === 'high' || playbookPreview.category === 'api_write')) {
+          const approval = await requestApproval({
+            threadId,
+            tabId: activeTab,
+            backend: effectiveBackend,
+            preview: playbookPreview,
+            signal,
+          });
+          if (!approval?.approved) {
+            return finalize({
+              ok: false,
+              status: 'escalated',
+              reason: 'user_cancelled_mutation',
+              escalationReason: 'user_cancelled_mutation',
+              message: `Playbook "${existingPlaybook.name}" mutation cancelled (${approval?.reason || 'cancelled'}): ${playbookPreview.headline}`,
+              preview: playbookPreview,
+              usedPlaybook: true,
+              playbookId: existingPlaybook.id,
+              stepsExecuted: totalStepsExecuted,
+              llmCalls: totalLlmCalls,
+              turns: 0,
+              activeTab,
+              latencyMs: Date.now() - startedAt,
+            });
+          }
+          deadline += Math.max(0, Number(approval.elapsedMs) || 0);
+          actionLog.push(`mutation_approval: approved (${playbookPreview.category})`);
+        }
+      }
+    }
+
     const replayRes = await replayPlaybook({
       playbook: existingPlaybook,
       params,
@@ -1164,6 +1358,7 @@ export const runBrowserGoal = async ({
 
   // --- Phase 3: Fast Browser Motor Cortex Speculative Loop -------------------
   let lastFailure = null;
+  let lastReplOutput = '';
   let formatHint = '';
   let lastStepFingerprint = null;
   let consecutiveSameStepCount = 0;
@@ -1208,7 +1403,9 @@ export const runBrowserGoal = async ({
       allowLoginWall,
     });
     if (barrier.escalate) {
-      const resumedOutcome = await attemptAutoResume(barrier.reason, barrier.message);
+      const resumedOutcome = await attemptAutoResume(barrier.reason, barrier.message, {
+        initialBarrierDetected: true,
+      });
       if (resumedOutcome.resumed) {
         lastFailure = null;
       } else {
@@ -1243,10 +1440,12 @@ export const runBrowserGoal = async ({
       routeHints,
       actionLog,
       lastFailure,
+      lastReplOutput,
       pageState,
       networkSummary,
       formatHint,
     });
+    lastReplOutput = '';
     const messages = [
       { role: 'system', content: MOTOR_CORTEX_SYSTEM_PROMPT },
       { role: 'user', content: userPrompt },
@@ -1301,7 +1500,16 @@ export const runBrowserGoal = async ({
     formatHint = '';
 
     if (parsed.status === 'escalate') {
-      const resumedOutcome = await attemptAutoResume(parsed.reason, parsed.message);
+      const initialDet = detectEscalationBarrier({
+        url: pageState?.url || url || '',
+        title: pageState?.title || '',
+        snapshotText: pageState?.outline || pageState?.text || '',
+        isBuiltin,
+        allowLoginWall,
+      });
+      const resumedOutcome = await attemptAutoResume(parsed.reason, parsed.message, {
+        initialBarrierDetected: Boolean(initialDet.escalate),
+      });
       if (resumedOutcome.resumed) {
         lastFailure = null;
         continue;
@@ -1332,6 +1540,13 @@ export const runBrowserGoal = async ({
           : 'browser_repl synthesis is not available in this run. Emit regular steps instead.';
         continue;
       }
+      const loopCheck = detectRepetitiveLoop(actionLog);
+      if (!loopCheck.detected) {
+        actionLog.push('synthesize_repl rejected -> no repetitive loop detected');
+        lastFailure =
+          'synthesize_repl is only allowed after a repetitive interactive loop (>= 2 repeated click/type/fill/select/scroll actions). Emit regular speculative steps instead.';
+        continue;
+      }
       if (detectSecretMaterial(parsed.code).secret) {
         touchedSecrets = true;
         actionLog.push('synthesize_repl blocked -> secret material detected');
@@ -1348,9 +1563,51 @@ export const runBrowserGoal = async ({
         });
       }
 
+      if (previewMutations === true && typeof requestApproval === 'function') {
+        const replPreview = summarizeMutationBlastRadius({
+          kind: 'repl_synthesis',
+          origin: extractOriginFromUrlOrState(url, pageState),
+          url: pageState?.url || url || '',
+          action: 'synthesize_repl',
+          target: parsed.summary || 'Synthesized browser_repl script',
+          steps: [
+            {
+              action: 'synthesize_repl',
+              name: parsed.summary || 'Synthesized browser_repl script',
+              expression: parsed.code,
+            },
+          ],
+        });
+        const approval = await requestApproval({
+          threadId,
+          tabId: activeTab,
+          backend: effectiveBackend,
+          preview: replPreview,
+          signal,
+        });
+        if (!approval?.approved) {
+          return finalize({
+            ok: false,
+            status: 'escalated',
+            reason: 'user_cancelled_mutation',
+            escalationReason: 'user_cancelled_mutation',
+            message: `Mutation cancelled (${approval?.reason || 'cancelled'}): ${replPreview.headline}`,
+            preview: replPreview,
+            stepsExecuted: totalStepsExecuted,
+            llmCalls: totalLlmCalls,
+            turns: turnsUsed,
+            activeTab,
+            latencyMs: Date.now() - startedAt,
+          });
+        }
+        deadline += Math.max(0, Number(approval.elapsedMs) || 0);
+        actionLog.push(`mutation_approval: approved (${replPreview.category})`);
+      }
+
+      const replTimeoutMs = Math.min(20_000, Math.max(1_000, deadline - Date.now()));
       let replRes;
       try {
-        replRes = await runRepl({ code: parsed.code, tab: activeTab, timeout_ms: 20_000, signal });
+        replRes = await runRepl({ code: parsed.code, tab: activeTab, timeout_ms: replTimeoutMs, signal });
       } catch (err) {
         replRes = { ok: false, text: err?.message ?? String(err) };
       }
@@ -1368,14 +1625,26 @@ export const runBrowserGoal = async ({
             : replRes?.result !== undefined
               ? JSON.stringify(replRes.result)
               : '';
-      const compactReplOut = scrubForInference(rawReplText).replace(/\s+/g, ' ').trim().slice(0, 160);
-      const summaryLabel = parsed.summary ? ` ${JSON.stringify(parsed.summary.slice(0, 60))}` : '';
-      actionLog.push(
-        `synthesize_repl${summaryLabel} -> ${replOk ? 'ok' : 'error'}${compactReplOut ? ` (${compactReplOut})` : ''}`
-      );
+      if (TAKE_OVER_OR_REVOKE_RE.test(rawReplText)) {
+        return finalize({
+          ok: false,
+          status: 'escalate',
+          reason: 'blocked',
+          message: scrubForInference(rawReplText) || 'Tab control was taken over or revoked during synthesized script.',
+          stepsExecuted: totalStepsExecuted,
+          llmCalls: totalLlmCalls,
+          turns: turnsUsed,
+          activeTab,
+          latencyMs: Date.now() - startedAt,
+        });
+      }
+      const compactReplOut = scrubForInference(rawReplText).replace(/\s+/g, ' ').trim().slice(0, 320);
+      const summaryLabel = parsed.summary ? ` ${JSON.stringify(scrubForInference(parsed.summary).slice(0, 60))}` : '';
+      actionLog.push(`synthesize_repl${summaryLabel} -> ${replOk ? 'ok' : 'error'}`);
+      lastReplOutput = compactReplOut;
       lastFailure = replOk
         ? null
-        : `Synthesized browser_repl script failed: ${compactReplOut || 'execution error'}`;
+        : 'Synthesized browser_repl script failed (inspect untrusted REPL output in current browser state).';
       pageState = await inspectCurrent();
       captureRefMeta(pageState);
       continue;
@@ -1386,57 +1655,65 @@ export const runBrowserGoal = async ({
       let savedPlaybook = null;
       const shouldSave = savePlaybook === true || (typeof playbook === 'string' && playbook.trim() && !existingPlaybook);
       if (shouldSave) {
-        const playbookName =
-          typeof playbook === 'string' && playbook.trim() ? playbook.trim() : cleanGoal.slice(0, 64);
-        const origin = extractOriginFromUrlOrState(url, pageState);
-        const effectiveUrl =
-          typeof url === 'string' && /^https?:\/\//i.test(url.trim())
-            ? url.trim()
-            : typeof pageState?.url === 'string' && /^https?:\/\//i.test(pageState.url.trim())
-              ? pageState.url.trim()
-              : null;
-        let trajectoryToCompile = executedTrajectory;
-        if (!touchedSecrets && effectiveUrl) {
-          const snapshotExtractStep = { action: 'snapshot', mode: 'text' };
-          const mergedExtract = parsed.extract || (extract && typeof extract === 'object' ? extract : null);
-          if (mergedExtract?.query) snapshotExtractStep.query = mergedExtract.query;
-          if (mergedExtract?.max_lines) snapshotExtractStep.max_lines = mergedExtract.max_lines;
-          if (mergedExtract?.max_chars) snapshotExtractStep.max_chars = mergedExtract.max_chars;
-          // If the goal asks for "top N" or "first N" items and no explicit filter was supplied,
-          // bound the synthesized read-playbook snapshot so 0-LLM replays return a concise excerpt.
-          if (!snapshotExtractStep.query && !snapshotExtractStep.max_lines && !snapshotExtractStep.max_chars) {
-            const topMatch = /\b(?:top|first)\s+(\d{1,2})\b/i.exec(cleanGoal);
-            if (topMatch) {
-              const count = Math.max(1, Math.min(20, Number(topMatch[1])));
-              snapshotExtractStep.max_lines = Math.min(60, Math.max(8, count * 4));
-              snapshotExtractStep.max_chars = Math.min(4_000, Math.max(800, count * 400));
+        if (synthesizedScripts > 0) {
+          savedPlaybook = {
+            saved: false,
+            reason: 'contains_synthesized_repl',
+            message: 'Runs that executed synthesized browser_repl scripts cannot be compiled into declarative playbooks.',
+          };
+        } else {
+          const playbookName =
+            typeof playbook === 'string' && playbook.trim() ? playbook.trim() : cleanGoal.slice(0, 64);
+          const origin = extractOriginFromUrlOrState(url, pageState);
+          const effectiveUrl =
+            typeof url === 'string' && /^https?:\/\//i.test(url.trim())
+              ? url.trim()
+              : typeof pageState?.url === 'string' && /^https?:\/\//i.test(pageState.url.trim())
+                ? pageState.url.trim()
+                : null;
+          let trajectoryToCompile = executedTrajectory;
+          if (!touchedSecrets && effectiveUrl) {
+            const snapshotExtractStep = { action: 'snapshot', mode: 'text' };
+            const mergedExtract = parsed.extract || (extract && typeof extract === 'object' ? extract : null);
+            if (mergedExtract?.query) snapshotExtractStep.query = mergedExtract.query;
+            if (mergedExtract?.max_lines) snapshotExtractStep.max_lines = mergedExtract.max_lines;
+            if (mergedExtract?.max_chars) snapshotExtractStep.max_chars = mergedExtract.max_chars;
+            // If the goal asks for "top N" or "first N" items and no explicit filter was supplied,
+            // bound the synthesized read-playbook snapshot so 0-LLM replays return a concise excerpt.
+            if (!snapshotExtractStep.query && !snapshotExtractStep.max_lines && !snapshotExtractStep.max_chars) {
+              const topMatch = /\b(?:top|first)\s+(\d{1,2})\b/i.exec(cleanGoal);
+              if (topMatch) {
+                const count = Math.max(1, Math.min(20, Number(topMatch[1])));
+                snapshotExtractStep.max_lines = Math.min(60, Math.max(8, count * 4));
+                snapshotExtractStep.max_chars = Math.min(4_000, Math.max(800, count * 400));
+              }
+            }
+            if (executedTrajectory.length === 0) {
+              trajectoryToCompile = [
+                { action: 'navigate', url: effectiveUrl },
+                snapshotExtractStep,
+              ];
+            } else if (executedTrajectory.length === 1 && executedTrajectory[0]?.action === 'navigate') {
+              trajectoryToCompile = [
+                ...executedTrajectory,
+                snapshotExtractStep,
+              ];
             }
           }
-          if (executedTrajectory.length === 0) {
-            trajectoryToCompile = [
-              { action: 'navigate', url: effectiveUrl },
-              snapshotExtractStep,
-            ];
-          } else if (executedTrajectory.length === 1 && executedTrajectory[0]?.action === 'navigate') {
-            trajectoryToCompile = [
-              ...executedTrajectory,
-              snapshotExtractStep,
-            ];
+          const compiled = compileTrajectoryToPlaybook({
+            origin,
+            name: playbookName,
+            description: cleanGoal,
+            steps: trajectoryToCompile,
+            touchedSecrets,
+            refMetaMap,
+          });
+          if (compiled.ok && compiled.playbook) {
+            const persisted = await store.save(compiled.playbook);
+            savedPlaybook = { saved: true, id: persisted.id, steps: persisted.steps.length };
+          } else {
+            savedPlaybook = { saved: false, reason: compiled.reason, message: compiled.message };
           }
-        }
-        const compiled = compileTrajectoryToPlaybook({
-          origin,
-          name: playbookName,
-          description: cleanGoal,
-          steps: trajectoryToCompile,
-          touchedSecrets,
-          refMetaMap,
-        });
-        if (compiled.ok && compiled.playbook) {
-          const persisted = await store.save(compiled.playbook);
-          savedPlaybook = { saved: true, id: persisted.id, steps: persisted.steps.length };
-        } else {
-          savedPlaybook = { saved: false, reason: compiled.reason, message: compiled.message };
         }
       }
 
@@ -1491,7 +1768,7 @@ export const runBrowserGoal = async ({
           lastFailure = err?.message ?? String(err);
           continue;
         }
-        if (!SPECULATIVE_READ_ONLY_ACTIONS.has(norm.actionName)) {
+        if (!isSpeculativeStepReadOnly(norm.actionName, norm.stepArgs)) {
           return finalize({
             ok: false,
             status: 'escalate',
@@ -1507,71 +1784,39 @@ export const runBrowserGoal = async ({
       }
     }
 
-    // Mutation Blast-Radius Preview & Approval gate for high-risk mutations / API writes
+    // Mutation Blast-Radius Preview & Approval gate for high-risk mutations / API writes / WebMCP / evaluate / upload
     if (previewMutations === true && typeof requestApproval === 'function') {
-      const mutatingNorms = [];
-      for (let i = 0; i < steps.length; i += 1) {
-        let norm;
-        try {
-          norm = normalizeSpeculativeStep(steps[i], i);
-        } catch {
-          continue;
-        }
-        const isApiWrite =
-          norm.actionName === 'api' &&
-          WRITE_API_METHODS.has(String(norm.stepArgs?.method || 'GET').toUpperCase());
-        const isMutatingAction = !SPECULATIVE_READ_ONLY_ACTIONS.has(norm.actionName) || isApiWrite;
-        if (isMutatingAction) {
-          mutatingNorms.push({ norm, isApiWrite });
-        }
-      }
-      if (mutatingNorms.length > 0) {
-        const apiWriteEntry = mutatingNorms.find((m) => m.isApiWrite);
-        const primary = (apiWriteEntry || mutatingNorms[0]).norm;
-        const preview = summarizeMutationBlastRadius({
-          kind: apiWriteEntry ? 'api_write' : 'browser_action',
-          origin: extractOriginFromUrlOrState(url, pageState),
-          url: apiWriteEntry?.norm?.stepArgs?.url || pageState?.url || url || '',
-          method: apiWriteEntry
-            ? String(apiWriteEntry.norm.stepArgs?.method || 'POST').toUpperCase()
-            : '',
-          action: primary.actionName,
-          target:
-            apiWriteEntry?.norm?.stepArgs?.url ||
-            primary.stepArgs?.name ||
-            primary.stepArgs?.query ||
-            primary.stepArgs?.role ||
-            primary.stepArgs?.ref ||
-            '',
-          body: apiWriteEntry?.norm?.stepArgs?.body ?? null,
-          steps: mutatingNorms.map(({ norm }) => ({ action: norm.actionName, ...norm.stepArgs })),
+      const preview = resolveBatchMutationPreview({
+        rawSteps: steps,
+        refMetaMap,
+        origin: extractOriginFromUrlOrState(url, pageState),
+        fallbackUrl: pageState?.url || url || '',
+      });
+      if (preview && (preview.riskLevel === 'high' || preview.category === 'api_write')) {
+        const approval = await requestApproval({
+          threadId,
+          tabId: activeTab,
+          backend: effectiveBackend,
+          preview,
+          signal,
         });
-        if (preview.riskLevel === 'high' || preview.category === 'api_write') {
-          const approval = await requestApproval({
-            threadId,
-            tabId: activeTab,
-            backend: effectiveBackend,
+        if (!approval?.approved) {
+          return finalize({
+            ok: false,
+            status: 'escalated',
+            reason: 'user_cancelled_mutation',
+            escalationReason: 'user_cancelled_mutation',
+            message: `Mutation cancelled (${approval?.reason || 'cancelled'}): ${preview.headline}`,
             preview,
-            signal,
+            stepsExecuted: totalStepsExecuted,
+            llmCalls: totalLlmCalls,
+            turns: turnsUsed,
+            activeTab,
+            latencyMs: Date.now() - startedAt,
           });
-          if (!approval?.approved) {
-            return finalize({
-              ok: false,
-              status: 'escalated',
-              reason: 'user_cancelled_mutation',
-              escalationReason: 'user_cancelled_mutation',
-              message: `Mutation cancelled (${approval?.reason || 'cancelled'}): ${preview.headline}`,
-              preview,
-              stepsExecuted: totalStepsExecuted,
-              llmCalls: totalLlmCalls,
-              turns: turnsUsed,
-              activeTab,
-              latencyMs: Date.now() - startedAt,
-            });
-          }
-          deadline += Math.max(0, Number(approval.elapsedMs) || 0);
-          actionLog.push(`mutation_approval: approved (${preview.category})`);
         }
+        deadline += Math.max(0, Number(approval.elapsedMs) || 0);
+        actionLog.push(`mutation_approval: approved (${preview.category})`);
       }
     }
 

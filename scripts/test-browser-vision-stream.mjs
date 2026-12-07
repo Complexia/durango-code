@@ -12,12 +12,14 @@ import {
   COMPOSITOR_DEFAULT_MAX_HEIGHT,
   COMPOSITOR_DEFAULT_MAX_WIDTH,
   COMPOSITOR_DEFAULT_QUALITY,
+  COMPOSITOR_MAX_CONCURRENT_STREAMS,
   COMPOSITOR_MAX_RING_FRAMES,
   createCompositorStreamState,
   ensureCompositorStreamState,
   getCompositorStreamStats,
   getLiveCompositorFrame,
   handleScreencastFrame,
+  invalidateCompositorFrames,
   isTabSecretTaintedForStream,
   startCompositorStream,
   stopCompositorStream,
@@ -30,29 +32,54 @@ import {
   isVisualOrCanvasPage,
   parseSpatialGroundingResponse,
 } from '../src/main/browser/spatial-grounding.js';
+import {
+  ensureShadowEngine,
+  markShadowEngineDirty,
+  matchesShadowContext,
+  shadowSnapshot,
+} from '../src/main/browser/shadow-engine.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
 
-const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, taintedNodes = [] } = {}) => {
+const makeMockTab = ({
+  id = 't1',
+  failCommands = new Set(),
+  secretTaintedByEval = false,
+  taintedNodes = [],
+  attached = true,
+  onSend = null,
+} = {}) => {
   const calls = [];
   let attachCount = 0;
+  let isAttachedFlag = attached;
   return {
-    id: 't1',
+    id,
     secretTaintedByEval,
     secretTaintedNodes: new Map(taintedNodes.map((k) => [k, { tainted: true }])),
     calls,
+    setAttached(val) {
+      isAttachedFlag = Boolean(val);
+    },
     get attachCount() {
       return attachCount;
     },
     cdp: {
+      isAttached() {
+        return isAttachedFlag;
+      },
       async attach() {
         if (failCommands.has('attach')) throw new Error('attach failed');
         attachCount += 1;
+        isAttachedFlag = true;
       },
       async send(method, params = {}) {
         calls.push({ method, params });
+        if (typeof onSend === 'function') {
+          const override = await onSend(method, params);
+          if (override !== undefined) return override;
+        }
         if (failCommands.has(method)) throw new Error(`${method} failed`);
         return {};
       },
@@ -71,7 +98,8 @@ const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, ta
   assert.equal(COMPOSITOR_DEFAULT_IDLE_STOP_MS, 20_000);
   assert.equal(COMPOSITOR_DEFAULT_MAX_AGE_MS, 1_500);
   assert.equal(COMPOSITOR_MAX_RING_FRAMES, 2);
-  assert.equal(SPATIAL_MIN_CONFIDENCE, 0.35);
+  assert.equal(COMPOSITOR_MAX_CONCURRENT_STREAMS, 3);
+  assert.equal(SPATIAL_MIN_CONFIDENCE, 0.65);
   assert.equal(SPATIAL_DEFAULT_TIMEOUT_MS, 8_000);
 
   const fresh = createCompositorStreamState();
@@ -79,6 +107,7 @@ const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, ta
     active: false,
     frames: [],
     frameSeq: 0,
+    streamEpoch: 0,
     deltaSkippedCount: 0,
     lastFrameHash: null,
     idleTimer: null,
@@ -337,8 +366,12 @@ const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, ta
 {
   assert.equal(isVisualOrCanvasPage({ hasCanvas: true, interactiveCount: 40, outlineText: 'a'.repeat(500) }), true);
   assert.equal(isVisualOrCanvasPage({ outlineText: 'Figma WebGL viewport', interactiveCount: 2 }), true);
-  assert.equal(isVisualOrCanvasPage({ outlineText: 'Interactive SVG diagram', interactiveCount: 3 }), true);
+  assert.equal(isVisualOrCanvasPage({ outlineText: 'Interactive SVG diagram', interactiveCount: 3 }), false);
   assert.equal(isVisualOrCanvasPage({ outlineText: 'Canvas editor', interactiveCount: 0 }), true);
+  // Empty / whitespace-only snapshot text without hasCanvas means no snapshot yet -> MUST return false (P0 #1)
+  assert.equal(isVisualOrCanvasPage({ outlineText: '', hasCanvas: false, interactiveCount: 0 }), false);
+  assert.equal(isVisualOrCanvasPage({ outlineText: '   \n  ', hasCanvas: false, interactiveCount: 0 }), false);
+  assert.equal(isVisualOrCanvasPage({}), false);
   // Normal web page with SVG icons and plenty of interactive controls -> false
   assert.equal(
     isVisualOrCanvasPage({
@@ -347,7 +380,7 @@ const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, ta
     }),
     false
   );
-  // Empty / tiny outline with 0 interactive elements -> true (likely visual/canvas)
+  // Non-empty tiny outline with 0 interactive elements -> true (likely visual/canvas)
   assert.equal(isVisualOrCanvasPage({ outlineText: 'Loading...', interactiveCount: 0 }), true);
   // Rich long text page with 0 interactive elements -> false
   assert.equal(isVisualOrCanvasPage({ outlineText: 'Article content '.repeat(30), interactiveCount: 0 }), false);
@@ -654,6 +687,354 @@ const makeMockTab = ({ failCommands = new Set(), secretTaintedByEval = false, ta
   assert.equal(warmRes.y, 420);
 
   await stopCompositorStream(tab);
+}
+
+// =============================================================================
+// 9. P0 #1 / P1 #17 / P2 #24: Spatial confidence floor, image->CSS scaling,
+//    no auto-warm by default, and single overall deadline across providers
+// =============================================================================
+{
+  // (a) Default 0.65 confidence floor rejects 0.50 and accepts 0.65
+  const belowFloor = parseSpatialGroundingResponse(
+    JSON.stringify({ found: true, x: 400, y: 300, confidence: 0.5, label: 'Ambiguous' }),
+    { viewportWidth: 1280, viewportHeight: 800 }
+  );
+  assert.equal(belowFloor.ok, true);
+  assert.equal(belowFloor.found, false);
+  assert.equal(belowFloor.reason, 'low_confidence');
+
+  const atFloor = parseSpatialGroundingResponse(
+    JSON.stringify({ found: true, x: 400, y: 300, confidence: 0.65, label: 'Exact floor' }),
+    { viewportWidth: 1280, viewportHeight: 800 }
+  );
+  assert.equal(atFloor.ok, true);
+  assert.equal(atFloor.found, true);
+  assert.equal(atFloor.x, 400);
+  assert.equal(atFloor.y, 300);
+
+  // (b) Image->CSS coordinate rescaling: 1280x720 image on 1920x1080 viewport
+  const rescaled = parseSpatialGroundingResponse(
+    JSON.stringify({ found: true, x: 640, y: 360, confidence: 0.9, label: 'Center button' }),
+    { viewportWidth: 1920, viewportHeight: 1080, imageWidth: 1280, imageHeight: 720, pageScaleFactor: 1 }
+  );
+  assert.equal(rescaled.ok, true);
+  assert.equal(rescaled.found, true);
+  assert.equal(rescaled.x, 960);
+  assert.equal(rescaled.y, 540);
+
+  // With pageScaleFactor = 2
+  const rescaledZoom = parseSpatialGroundingResponse(
+    JSON.stringify({ found: true, x: 640, y: 360, confidence: 0.9, label: 'Zoomed' }),
+    { viewportWidth: 1920, viewportHeight: 1080, imageWidth: 1280, imageHeight: 720, pageScaleFactor: 2 }
+  );
+  assert.equal(rescaledZoom.x, 480);
+  assert.equal(rescaledZoom.y, 270);
+
+  // Normalized [0..1000] coordinates scaled to viewport
+  const rescaledNorm = parseSpatialGroundingResponse(
+    JSON.stringify({ found: true, x: 500, y: 250, normalized: true, confidence: 0.85, label: 'Norm' }),
+    { viewportWidth: 1920, viewportHeight: 1080, imageWidth: 1280, imageHeight: 720 }
+  );
+  assert.equal(rescaledNorm.x, 960);
+  assert.equal(rescaledNorm.y, 270);
+
+  // (c) groundSpatialTarget defaults warmStream = false (does NOT start Page.startScreencast!)
+  const coldNoWarmTab = makeMockTab({ id: 't-no-warm' });
+  const noWarmRes = await groundSpatialTarget({
+    tab: coldNoWarmTab,
+    target: 'Canvas node',
+    captureFrame: async () => ({
+      data: b64('one-off-frame'),
+      mimeType: 'image/jpeg',
+      imageWidth: 1280,
+      imageHeight: 720,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+    }),
+    complete: async (args) => {
+      assert.equal(args.imageWidth, 1280);
+      assert.equal(args.imageHeight, 720);
+      assert.equal(args.viewportWidth, 1920);
+      assert.equal(args.viewportHeight, 1080);
+      return JSON.stringify({ found: true, x: 640, y: 360, confidence: 0.9, label: 'Node' });
+    },
+  });
+  await sleep(15);
+  assert.equal(noWarmRes.ok, true);
+  assert.equal(noWarmRes.found, true);
+  assert.equal(noWarmRes.x, 960);
+  assert.equal(noWarmRes.y, 540);
+  assert.equal(coldNoWarmTab.compositorStream?.active ?? false, false);
+  assert.equal(coldNoWarmTab.calls.some((c) => c.method === 'Page.startScreencast'), false);
+
+  // (d) Single overall deadline across multiple provider/model candidates
+  const syntheticCred = ['unit', 'vision', 'token'].join('-');
+  let fetchAttempts = 0;
+  const slowFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      fetchAttempts += 1;
+      const onAbort = () => reject(init.signal.reason || new Error('aborted'));
+      if (init.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      callSpatialGroundingVision({
+        target: 'Play button',
+        imageBase64: b64('img'),
+        timeoutMs: 90,
+        fetchImpl: slowFetch,
+        env: {},
+        sources: {
+          getDurangoCredentials: async () => ({ baseUrl: 'https://durango.example', key: syntheticCred }),
+          isDurangoSignedIn: async () => true,
+          readGatewayApiKey: async () => null,
+        },
+      }),
+    /timed out/i
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(fetchAttempts, 1, 'overall deadline stops iterating models once budget expires');
+  assert.ok(elapsedMs < 400, `overall deadline enforced quickly (${elapsedMs}ms)`);
+
+  // AbortSignal cancels immediately before any network attempt
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('caller_cancelled'));
+  let abortedAttempts = 0;
+  await assert.rejects(
+    () =>
+      callSpatialGroundingVision({
+        target: 'Play button',
+        imageBase64: b64('img'),
+        signal: preAborted.signal,
+        fetchImpl: async () => {
+          abortedAttempts += 1;
+          return { ok: true, status: 200, text: async () => '{}' };
+        },
+        env: {},
+        sources: {
+          getDurangoCredentials: async () => ({ baseUrl: 'https://durango.example', key: syntheticCred }),
+          isDurangoSignedIn: async () => true,
+          readGatewayApiKey: async () => null,
+        },
+      }),
+    /caller_cancelled/
+  );
+  assert.equal(abortedAttempts, 0);
+}
+
+// =============================================================================
+// 10. P1 #13 / P1 #17 / P2 #23: skipRemoteStop, detached guard, start/stop epoch
+//     race, global max concurrent streams cap, invalidateCompositorFrames, passwords
+// =============================================================================
+{
+  // (a) skipRemoteStop: true never sends Page.stopScreencast
+  const tabSkip = makeMockTab({ id: 't-skip' });
+  await startCompositorStream(tabSkip, { idleStopMs: 10_000 });
+  tabSkip.calls.length = 0;
+  await stopCompositorStream(tabSkip, { skipRemoteStop: true });
+  assert.equal(tabSkip.compositorStream.active, false);
+  assert.equal(tabSkip.calls.length, 0, 'skipRemoteStop skips Page.stopScreencast');
+
+  // (b) isAttached() === false never calls cdp.send in stopCompositorStream OR handleScreencastFrame
+  const tabDetached = makeMockTab({ id: 't-detached' });
+  await startCompositorStream(tabDetached, { idleStopMs: 10_000 });
+  tabDetached.setAttached(false);
+  tabDetached.calls.length = 0;
+
+  const frameRes = handleScreencastFrame(tabDetached, { sessionId: 88, data: b64('detached-frame') });
+  assert.equal(frameRes.accepted, true);
+  assert.equal(
+    tabDetached.calls.some((c) => c.method === 'Page.screencastFrameAck'),
+    false,
+    'detached tab must never send Page.screencastFrameAck'
+  );
+
+  await stopCompositorStream(tabDetached);
+  assert.equal(tabDetached.compositorStream.active, false);
+  assert.equal(
+    tabDetached.calls.some((c) => c.method === 'Page.stopScreencast'),
+    false,
+    'detached tab must never send Page.stopScreencast'
+  );
+
+  // (c) startCompositorStream / stopCompositorStream epoch race
+  let releaseStart = null;
+  const raceTab = makeMockTab({
+    id: 't-race',
+    onSend: async (method) => {
+      if (method === 'Page.startScreencast') {
+        await new Promise((resolve) => {
+          releaseStart = resolve;
+        });
+      }
+      return {};
+    },
+  });
+  const startPromise = startCompositorStream(raceTab, { idleStopMs: 10_000 });
+  // Wait until Page.startScreencast is in-flight
+  await sleep(10);
+  assert.ok(typeof releaseStart === 'function', 'Page.startScreencast is in-flight');
+  const stopDuringStart = await stopCompositorStream(raceTab);
+  assert.deepEqual(stopDuringStart, { ok: true, active: false });
+  releaseStart();
+  const startResult = await startPromise;
+  assert.equal(startResult.ok, false);
+  assert.equal(startResult.active, false);
+  assert.equal(startResult.reason, 'stopped');
+  assert.equal(raceTab.compositorStream.active, false, 'in-flight start must NOT resurrect active=true after stop');
+  assert.ok(
+    raceTab.calls.some((c) => c.method === 'Page.stopScreencast'),
+    'in-flight start immediately sends Page.stopScreencast when epoch mismatched'
+  );
+
+  // (d) Global max concurrent streams cap (COMPOSITOR_MAX_CONCURRENT_STREAMS = 3)
+  const capTabs = [
+    makeMockTab({ id: 'cap-1' }),
+    makeMockTab({ id: 'cap-2' }),
+    makeMockTab({ id: 'cap-3' }),
+    makeMockTab({ id: 'cap-4' }),
+  ];
+  await startCompositorStream(capTabs[0], { idleStopMs: 10_000 });
+  await sleep(5);
+  await startCompositorStream(capTabs[1], { idleStopMs: 10_000 });
+  await sleep(5);
+  await startCompositorStream(capTabs[2], { idleStopMs: 10_000 });
+  await sleep(5);
+  // Touch capTabs[0] via getLiveCompositorFrame so capTabs[1] becomes the oldest idle stream!
+  handleScreencastFrame(capTabs[0], { sessionId: 1, data: b64('cap0-frame') });
+  assert.ok(getLiveCompositorFrame(capTabs[0]));
+  await sleep(5);
+
+  await startCompositorStream(capTabs[3], { idleStopMs: 10_000 });
+  assert.equal(capTabs[0].compositorStream.active, true, 'recently read stream stays active');
+  assert.equal(capTabs[1].compositorStream.active, false, 'oldest idle stream evicted when cap exceeded');
+  assert.equal(capTabs[2].compositorStream.active, true);
+  assert.equal(capTabs[3].compositorStream.active, true);
+  assert.ok(capTabs[1].calls.some((c) => c.method === 'Page.stopScreencast'));
+
+  for (const t of capTabs) await stopCompositorStream(t);
+
+  // (e) invalidateCompositorFrames clears buffered frames & hash without stopping the stream
+  const invTab = makeMockTab({ id: 't-inv' });
+  await startCompositorStream(invTab, { idleStopMs: 10_000 });
+  const sameData = b64('before-action-pixels');
+  handleScreencastFrame(invTab, { sessionId: 1, data: sameData, metadata: { deviceWidth: 1280, deviceHeight: 800 } });
+  assert.ok(getLiveCompositorFrame(invTab));
+
+  assert.equal(invalidateCompositorFrames(invTab), true);
+  assert.equal(invTab.compositorStream.active, true, 'stream stays active after frame invalidation');
+  assert.equal(invTab.compositorStream.frames.length, 0);
+  assert.equal(invTab.compositorStream.lastFrameHash, null);
+  assert.equal(getLiveCompositorFrame(invTab), null, 'pre-action pixels are not returned after invalidation');
+
+  // Identical post-action frame is accepted cleanly (not deduplicated against cleared hash)
+  const postRes = handleScreencastFrame(invTab, { sessionId: 2, data: sameData });
+  assert.equal(postRes.accepted, true);
+  assert.equal(postRes.deduplicated, false);
+  assert.ok(getLiveCompositorFrame(invTab));
+
+  // (f) Password inputs / values taint stream and refuse live frame reads
+  invTab.hasPasswordInputs = true;
+  assert.equal(isTabSecretTaintedForStream(invTab), true);
+  assert.equal(getLiveCompositorFrame(invTab), null);
+  assert.equal(invTab.compositorStream.active, false);
+
+  const pwdValTab = makeMockTab({ id: 't-pwd-val' });
+  pwdValTab.hasPasswordValue = true;
+  assert.equal(isTabSecretTaintedForStream(pwdValTab), true);
+  const pwdStart = await startCompositorStream(pwdValTab);
+  assert.deepEqual(pwdStart, { ok: false, reason: 'secret_tainted' });
+}
+
+// =============================================================================
+// 11. P1 #12 / P2 #25: Shadow Engine push-dirty fail-closed, seq race, & context match
+// =============================================================================
+{
+  const tabA = { shadowWorld: { contextId: 42 } };
+  assert.equal(matchesShadowContext(tabA, { executionContextId: 42 }), true);
+  assert.equal(matchesShadowContext(tabA, { executionContextId: 99 }), false);
+  assert.equal(matchesShadowContext(tabA, {}), true);
+  assert.equal(matchesShadowContext({}, { executionContextId: 99 }), true);
+
+  // Fail closed when hasShadowDirtyListener is omitted (not explicitly true)
+  const noListenerTab = {
+    navEpoch: 0,
+    mainFrameId: 'f1',
+    url: 'https://example.test/',
+    cdp: {
+      async send(method) {
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+        if (method === 'Runtime.addBinding') return {};
+        if (method === 'Runtime.evaluate') return { result: { value: { ok: true, version: 6, pushSupported: true } } };
+        return {};
+      },
+    },
+  };
+  await ensureShadowEngine(noListenerTab);
+  assert.equal(noListenerTab.shadowPushEnabled, false, 'shadowPushEnabled must fail closed unless hasShadowDirtyListener === true');
+
+  // Concurrent markShadowEngineDirty during shadowSnapshot preserves shadowDirty = true
+  let evalCount = 0;
+  const seqTab = {
+    navEpoch: 0,
+    mainFrameId: 'f1',
+    url: 'https://example.test/',
+    cdp: {
+      hasShadowDirtyListener: true,
+      async send(method, params) {
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 8 };
+        if (method === 'Runtime.addBinding') return {};
+        if (method === 'Runtime.evaluate' && String(params.expression).includes('__durangoShadow.snapshot')) {
+          evalCount += 1;
+          if (evalCount === 1) {
+            // Simulate concurrent mutation arriving mid-snapshot
+            markShadowEngineDirty(seqTab);
+          }
+          return {
+            result: {
+              value: {
+                unchanged: false,
+                version: evalCount,
+                url: 'https://example.test/',
+                title: 'Test',
+                iframeCount: 0,
+                hasCanvas: true,
+                hasPasswordValue: false,
+                hasFormControls: false,
+                tree: [{ r: 'button', id: 1, n: 'Go' }],
+              },
+            },
+          };
+        }
+        return { result: { value: { ok: true, version: 6, pushSupported: true } } };
+      },
+    },
+  };
+  await ensureShadowEngine(seqTab);
+  assert.equal(seqTab.shadowPushEnabled, true);
+  await shadowSnapshot(seqTab);
+  assert.equal(seqTab.shadowDirty, true, 'concurrent mutation during snapshot must NOT be clobbered to shadowDirty=false');
+  assert.equal(seqTab.hasCanvas, true);
+  assert.equal(seqTab.hasPasswordValue, false);
+
+  // Next clean snapshot clears shadowDirty and enables 0-RPC hit when no form controls exist
+  await shadowSnapshot(seqTab);
+  assert.equal(seqTab.shadowDirty, false);
+  const zeroRpcSnap = await shadowSnapshot(seqTab);
+  assert.equal(zeroRpcSnap.zeroRpc, true);
+  assert.equal(evalCount, 2);
+
+  // When shadowHasFormControls is true, 0-RPC bypass is skipped so programmatic value changes are never missed
+  seqTab.shadowHasFormControls = true;
+  const freshSnap = await shadowSnapshot(seqTab);
+  assert.equal(Boolean(freshSnap.zeroRpc), false);
+  assert.equal(evalCount, 3);
 }
 
 console.log('test-browser-vision-stream: all assertions passed');

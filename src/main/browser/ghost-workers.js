@@ -17,9 +17,78 @@ export const GHOST_MAX_TIMEOUT_MS = 30_000;
 
 const GHOST_MIN_MAX_CHARS = 200;
 const GHOST_MAX_MAX_CHARS = 40_000;
+const GHOST_MIN_DEFAULT_MAX_CHARS = 400;
+const GHOST_MAX_DEFAULT_MAX_CHARS = 24_000;
 const GHOST_MIN_MAX_LINES = 5;
 const GHOST_MAX_MAX_LINES = 1_000;
+const GHOST_MIN_DEFAULT_MAX_LINES = 1;
+const GHOST_MAX_DEFAULT_MAX_LINES = 500;
+const GHOST_MIN_TIMEOUT_MS = 1_000;
+const GHOST_RACE_TEARDOWN_CAP_MS = 2_000;
 const GHOST_DEFAULT_OUTPUT_MAX_CHARS = 24_000;
+
+const COMMON_PLAIN_COOKIE_VALUES = new Set([
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'dark',
+  'light',
+  'auto',
+  'list',
+  'grid',
+  'en-us',
+  'en_us',
+]);
+const SENSITIVE_COOKIE_NAME_RE = /(session|token|auth|sid|jwt|csrf|xsrf|key|secret)/i;
+
+const isLocalLoopbackHost = (hostname) => {
+  const host = String(hostname ?? '').trim().toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+};
+
+const isAllowedAuthenticatedUrl = (rawUrl) => {
+  try {
+    const parsed = new URL(String(rawUrl ?? '').trim());
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && isLocalLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
+const collectSensitiveCookieValues = (cookies) => {
+  const values = new Set();
+  for (const cookie of Array.isArray(cookies) ? cookies : []) {
+    if (!cookie || typeof cookie.value !== 'string') continue;
+    const raw = cookie.value;
+    if (!raw) continue;
+    const normalized = raw.trim().toLowerCase();
+    if (COMMON_PLAIN_COOKIE_VALUES.has(normalized)) continue;
+    const name = typeof cookie.name === 'string' ? cookie.name : '';
+    const qualifies =
+      raw.length >= 12 ||
+      (raw.length >= 8 && (cookie.httpOnly === true || SENSITIVE_COOKIE_NAME_RE.test(name)));
+    if (!qualifies) continue;
+    values.add(raw);
+    try {
+      const encoded = encodeURIComponent(raw);
+      if (encoded && encoded !== raw) values.add(encoded);
+    } catch {}
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (
+        decoded &&
+        decoded !== raw &&
+        decoded.length >= 8 &&
+        !COMMON_PLAIN_COOKIE_VALUES.has(decoded.trim().toLowerCase())
+      ) {
+        values.add(decoded);
+      }
+    } catch {}
+  }
+  return [...values];
+};
 
 const NO_MATCH_SENTINEL_RE =
   /^- \((?:no (?:elements|text|lines) matched query|the page has no (?:accessible|readable) content).*\)$/i;
@@ -157,7 +226,7 @@ export const matchesRaceCondition = (result, { matchText = '', matchUrl = '', ma
 };
 
 const makeScrubber = (redactString, cookieSecretValues = []) => {
-  const secretValues = cookieSecretValues.filter((v) => typeof v === 'string' && v.length >= 4);
+  const secretValues = cookieSecretValues.filter((v) => typeof v === 'string' && v.length >= 8);
   return (input) => {
     let text = String(input ?? '');
     if (!text) return '';
@@ -224,6 +293,8 @@ export const formatParallelGhostOutput = (summary, { maxChars = GHOST_DEFAULT_OU
   const cancelledCount = Number(summary.cancelledCount ?? results.filter((r) => r?.cancelled).length);
 
   const sections = [];
+  const warnings = Array.isArray(summary.warnings) ? summary.warnings.filter(Boolean) : [];
+  const warningBlock = warnings.length > 0 ? warnings.map((w) => `Warning: ${w}`).join('\n') : '';
 
   if (mode === 'race') {
     const winner = summary.winner || null;
@@ -231,6 +302,7 @@ export const formatParallelGhostOutput = (summary, { maxChars = GHOST_DEFAULT_OU
       sections.push(
         `Ghost race winner found in ${durationMs}ms (${results.length} tabs, ${cancelledCount} cancelled)`
       );
+      if (warningBlock) sections.push(warningBlock);
       const labelPart = winner.label ? ` ${winner.label}` : '';
       const titlePart = winner.title ? ` · ${JSON.stringify(winner.title)}` : '';
       const winnerHeader = `Winner [${winner.index + 1}/${results.length}]${labelPart} · ${winner.url}${titlePart} (${Math.round(winner.durationMs || 0)}ms)`;
@@ -255,6 +327,7 @@ export const formatParallelGhostOutput = (summary, { maxChars = GHOST_DEFAULT_OU
       sections.push(
         `Ghost race found no matching tab in ${durationMs}ms (${results.length} tabs: ${succeededCount} ok, ${failedCount} failed, ${cancelledCount} cancelled)`
       );
+      if (warningBlock) sections.push(warningBlock);
       for (const r of results) {
         if (!r) continue;
         const rLabel = r.label ? ` ${r.label}` : '';
@@ -270,6 +343,7 @@ export const formatParallelGhostOutput = (summary, { maxChars = GHOST_DEFAULT_OU
     cancelledCount > 0 ? `, ${cancelledCount} cancelled` : ''
   }) in ${durationMs}ms`;
   sections.push(header);
+  if (warningBlock) sections.push(warningBlock);
 
   const okCount = Math.max(1, succeededCount);
   const perOkBudget = Math.max(200, Math.floor((budget - header.length - results.length * 140) / okCount));
@@ -302,6 +376,7 @@ export const runParallelGhostBatch = async ({
   mode = 'all',
   authenticated = false,
   turbo = true,
+  allowImages = false,
   concurrency = GHOST_DEFAULT_CONCURRENCY,
   timeoutMs = GHOST_DEFAULT_TIMEOUT_MS,
   matchText = '',
@@ -336,12 +411,29 @@ export const runParallelGhostBatch = async ({
   }
 
   // Strict Opt-In Security Invariant:
-  // When authenticated === true, EVERY unique target hostname must be explicitly
-  // opted in BEFORE cloning any cookies or launching any ghost tabs.
+  // When authenticated === true:
+  // 1) Require https: for every target URL (except localhost/127.0.0.1 for local tests).
+  // 2) EVERY unique target hostname must be explicitly opted in BEFORE cloning any cookies
+  //    or launching any ghost tabs.
   const cookiesByOrigin = new Map();
   const cookieSecretValues = [];
+  const cookieWarnings = [];
 
   if (authenticated === true) {
+    const insecureUrls = normalizedTasks
+      .filter((task) => !isAllowedAuthenticatedUrl(task.url))
+      .map((task) => task.url);
+    if (insecureUrls.length > 0) {
+      const error = `Authenticated Ghost Tabs require https: URLs (except localhost/127.0.0.1). Rejected: ${insecureUrls.join(', ')}.`;
+      return {
+        ok: false,
+        mode: batchMode,
+        authenticated: true,
+        error,
+        text: error,
+      };
+    }
+
     const uniqueHostnames = [];
     const seenHosts = new Set();
     for (const task of normalizedTasks) {
@@ -379,28 +471,46 @@ export const runParallelGhostBatch = async ({
     // All domains are opted in: fetch domain-scoped cookies per unique origin once.
     // Cookies stay strictly in memory and are never logged or returned to callers.
     const uniqueOrigins = [];
-    const seenOrigins = new Set();
+    const urlsByOrigin = new Map();
     for (const task of normalizedTasks) {
-      if (!seenOrigins.has(task.origin)) {
-        seenOrigins.add(task.origin);
+      if (!urlsByOrigin.has(task.origin)) {
         uniqueOrigins.push(task.origin);
+        urlsByOrigin.set(task.origin, []);
       }
+      const list = urlsByOrigin.get(task.origin);
+      if (!list.includes(task.url)) list.push(task.url);
     }
 
     if (typeof getCookiesForOrigin === 'function') {
       for (const origin of uniqueOrigins) {
         let originCookies = [];
+        let fetchNote = null;
         try {
-          const fetched = await getCookiesForOrigin(origin);
-          if (Array.isArray(fetched)) originCookies = fetched;
+          const fetched = await getCookiesForOrigin(origin, { urls: urlsByOrigin.get(origin) });
+          if (Array.isArray(fetched)) {
+            originCookies = fetched;
+          } else if (fetched && typeof fetched === 'object') {
+            if (Array.isArray(fetched.cookies)) originCookies = fetched.cookies;
+            if (typeof fetched.note === 'string' && fetched.note.trim()) {
+              fetchNote = fetched.note.trim();
+            }
+          }
         } catch {
           originCookies = [];
+          fetchNote = 'cookie_fetch_error';
         }
         cookiesByOrigin.set(origin, originCookies);
-        for (const cookie of originCookies) {
-          if (cookie && typeof cookie.value === 'string' && cookie.value.length >= 4) {
-            cookieSecretValues.push(cookie.value);
+        if (originCookies.length === 0 && fetchNote) {
+          if (fetchNote === 'no_matching_tab') {
+            cookieWarnings.push(
+              `No shared or agent-controlled Chrome tab is open on ${origin} to mirror cookies from; pages may load logged out.`
+            );
+          } else {
+            cookieWarnings.push(`Could not mirror cookies for ${origin} (${fetchNote}); pages may load logged out.`);
           }
+        }
+        for (const secretVal of collectSensitiveCookieValues(originCookies)) {
+          cookieSecretValues.push(secretVal);
         }
       }
     }
@@ -411,10 +521,12 @@ export const runParallelGhostBatch = async ({
     GHOST_MAX_CONCURRENCY,
     Math.max(1, Math.round(Number(concurrency) || GHOST_DEFAULT_CONCURRENCY))
   );
-  const effectiveTimeoutMs = Math.min(
-    GHOST_MAX_TIMEOUT_MS,
-    Math.max(500, Math.round(Number(timeoutMs) || GHOST_DEFAULT_TIMEOUT_MS))
-  );
+  const effectiveTimeoutMs =
+    clampInt(timeoutMs, GHOST_MIN_TIMEOUT_MS, GHOST_MAX_TIMEOUT_MS) ?? GHOST_DEFAULT_TIMEOUT_MS;
+  const effectiveDefaultMaxChars =
+    clampInt(defaultMaxChars, GHOST_MIN_DEFAULT_MAX_CHARS, GHOST_MAX_DEFAULT_MAX_CHARS) ?? 4_000;
+  const effectiveDefaultMaxLines =
+    clampInt(defaultMaxLines, GHOST_MIN_DEFAULT_MAX_LINES, GHOST_MAX_DEFAULT_MAX_LINES) ?? 80;
 
   const batchController = new AbortController();
   const onExternalAbort = () => batchController.abort(signal?.reason);
@@ -424,6 +536,7 @@ export const runParallelGhostBatch = async ({
   }
 
   const results = new Array(normalizedTasks.length).fill(null);
+  const activeTaskPromises = new Set();
   let winner = null;
   let nextIndex = 0;
 
@@ -451,34 +564,88 @@ export const runParallelGhostBatch = async ({
 
       const taskMode = task.mode || defaultMode || 'text';
       const taskQuery = task.query || defaultQuery || '';
-      const taskMaxChars = task.maxChars || defaultMaxChars;
-      const taskMaxLines = task.maxLines || defaultMaxLines;
+      const taskMaxChars = task.maxChars || effectiveDefaultMaxChars;
+      const taskMaxLines = task.maxLines || effectiveDefaultMaxLines;
       const cookies = authenticated ? cookiesByOrigin.get(task.origin) || [] : [];
 
       try {
-        const raw = await raceWithAbort(
-          Promise.resolve().then(() =>
-            executeGhostTask({
-              index: task.index,
-              url: task.url,
-              origin: task.origin,
-              hostname: task.hostname,
-              label: task.label,
-              cookies,
-              turbo: Boolean(turbo),
-              mode: taskMode,
-              query: taskQuery,
-              maxChars: taskMaxChars,
-              maxLines: taskMaxLines,
-              interactiveOnly: Boolean(interactiveOnly),
-              timeoutMs: effectiveTimeoutMs,
-              signal: taskController.signal,
-            })
-          ),
-          taskController.signal
+        const taskPromise = Promise.resolve().then(() =>
+          executeGhostTask({
+            index: task.index,
+            url: task.url,
+            origin: task.origin,
+            hostname: task.hostname,
+            label: task.label,
+            authenticated: Boolean(authenticated),
+            isDomainAllowed: typeof isDomainAllowed === 'function' ? isDomainAllowed : null,
+            cookies,
+            turbo: Boolean(turbo),
+            allowImages: Boolean(allowImages),
+            mode: taskMode,
+            query: taskQuery,
+            maxChars: taskMaxChars,
+            maxLines: taskMaxLines,
+            interactiveOnly: Boolean(interactiveOnly),
+            timeoutMs: effectiveTimeoutMs,
+            signal: taskController.signal,
+          })
         );
+        const trackedPromise = taskPromise.then(
+          () => {},
+          () => {}
+        );
+        activeTaskPromises.add(trackedPromise);
+        trackedPromise.finally(() => {
+          activeTaskPromises.delete(trackedPromise);
+        });
+
+        const raw = await raceWithAbort(taskPromise, taskController.signal);
 
         const taskDurationMs = Date.now() - taskStartedAt;
+
+        // Defense-in-depth for authenticated Ghost Tabs: verify final URL after redirects
+        // still targets an explicitly opted-in domain over HTTPS (or local loopback).
+        let redirectBlockedError = null;
+        if (authenticated === true && raw?.ok !== false && !raw?.cancelled && raw?.url) {
+          let finalParsed = null;
+          try {
+            finalParsed = new URL(String(raw.url).trim());
+          } catch {
+            finalParsed = null;
+          }
+          if (!finalParsed || !isAllowedAuthenticatedUrl(finalParsed.href)) {
+            redirectBlockedError = 'Blocked redirect to non-opted-in domain';
+          } else {
+            let finalAllowed = false;
+            if (typeof isDomainAllowed === 'function') {
+              try {
+                finalAllowed = Boolean(await isDomainAllowed(finalParsed.hostname.toLowerCase()));
+              } catch {
+                finalAllowed = false;
+              }
+            }
+            if (!finalAllowed) {
+              redirectBlockedError = `Blocked redirect to non-opted-in domain (${finalParsed.hostname.toLowerCase()})`;
+            }
+          }
+        }
+
+        if (redirectBlockedError) {
+          results[task.index] = {
+            index: task.index,
+            url: scrub(task.url),
+            requestedUrl: scrub(task.url),
+            label: scrub(task.label),
+            title: '',
+            ok: false,
+            cancelled: false,
+            text: '',
+            error: scrub(redirectBlockedError),
+            durationMs: taskDurationMs,
+          };
+          continue;
+        }
+
         // Scrub all returned strings BEFORE truncation.
         const scrubbedUrl = scrub(raw?.url || task.url);
         const scrubbedTitle = scrub(raw?.title || '');
@@ -541,6 +708,19 @@ export const runParallelGhostBatch = async ({
 
   try {
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    // In race mode (or after abort), await bounded teardown so losing Ghost Tabs
+    // finish tearing down cleanly before returning.
+    if (activeTaskPromises.size > 0) {
+      let teardownTimer = null;
+      await Promise.race([
+        Promise.allSettled([...activeTaskPromises]),
+        new Promise((resolve) => {
+          teardownTimer = setTimeout(resolve, GHOST_RACE_TEARDOWN_CAP_MS);
+          teardownTimer.unref?.();
+        }),
+      ]);
+      if (teardownTimer) clearTimeout(teardownTimer);
+    }
   } finally {
     signal?.removeEventListener('abort', onExternalAbort);
   }
@@ -581,6 +761,7 @@ export const runParallelGhostBatch = async ({
       failedCount,
       cancelledCount,
       durationMs,
+      ...(cookieWarnings.length > 0 ? { warnings: cookieWarnings.map(scrub) } : {}),
       ...(winner ? {} : { error: 'No ghost tab matched the race condition.' }),
     };
     const text = scrub(formatParallelGhostOutput(summary, { maxChars: maxOutputChars }));
@@ -597,6 +778,7 @@ export const runParallelGhostBatch = async ({
     failedCount,
     cancelledCount,
     durationMs,
+    ...(cookieWarnings.length > 0 ? { warnings: cookieWarnings.map(scrub) } : {}),
   };
   const text = scrub(formatParallelGhostOutput(summary, { maxChars: maxOutputChars }));
   return { ...summary, text };

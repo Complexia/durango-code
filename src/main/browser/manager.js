@@ -45,13 +45,14 @@ import {
   setBrowserDownloadHandlers,
 } from './security.js';
 import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, snapshotTab, waitForNavigation } from './actions.js';
-import { invalidateShadowEngine, markShadowEngineDirty } from './shadow-engine.js';
-import { handleScreencastFrame, stopCompositorStream } from './compositor-stream.js';
+import { invalidateShadowEngine, markShadowEngineDirty, matchesShadowContext } from './shadow-engine.js';
+import { handleScreencastFrame, invalidateCompositorFrames, stopCompositorStream } from './compositor-stream.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
 const WARM_POOL_DEFAULT_SIZE = 1;
 const WARM_POOL_MAX_SIZE = 2;
 const WARM_POOL_IDLE_MS = 5 * 60_000;
+const GHOST_POOL_SIZE = 10;
 
 const cookieDomainMatchesHost = (cookieDomain, hostname) => {
   const host = String(hostname ?? '').toLowerCase();
@@ -118,6 +119,10 @@ export const createBrowserManager = ({
   let warmPoolScheduled = false;
   let browserUsedOnce = false;
   let disposed = false;
+  // Reusable in-memory partition slots & concurrency cap for Ghost Tabs (P1 #14, P2 #22).
+  const ghostSlots = new Map();
+  const ghostWaiters = [];
+  const activeGhostControllers = new Set();
   // Agent tabs closed for sitting unused, so a later call naming one says why.
   const MAX_IDLE_CLOSED_TAB_IDS = 500;
   const idleClosedTabIds = new Set();
@@ -351,11 +356,13 @@ export const createBrowserManager = ({
       const idx = warmPool.indexOf(entry);
       if (idx !== -1) warmPool.splice(idx, 1);
       destroyWarmEntry(entry);
+      scheduleWarmPoolIdleDrain();
     };
     const onGone = () => evictSelf();
     const onDestroyed = () => {
       const idx = warmPool.indexOf(entry);
       if (idx !== -1) warmPool.splice(idx, 1);
+      scheduleWarmPoolIdleDrain();
     };
     wc.on('render-process-gone', onGone);
     wc.once('destroyed', onDestroyed);
@@ -632,7 +639,7 @@ export const createBrowserManager = ({
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
         if (!tab.guestDialogs?.installed) tab.dialog = null;
-        void stopCompositorStream(tab).catch(() => {});
+        void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
         invalidateRefs(tab.refs, 'detached');
       },
       onDialog: (dialog) => {
@@ -646,6 +653,10 @@ export const createBrowserManager = ({
         tab.lastNavCommittedAt = Date.now();
         abandonPendingPress();
         invalidateShadowEngine(tab);
+        invalidateCompositorFrames(tab);
+        tab.hasCanvas = false;
+        tab.hasPasswordValue = false;
+        tab.hasPasswordInputs = false;
         tab.inFlightNetwork.clear();
         const curPageEpoch = tab.telemetry.markNavigation({
           frameId: frame?.id ?? null,
@@ -755,8 +766,10 @@ export const createBrowserManager = ({
       onScreencastFrame: (params) => {
         handleScreencastFrame(tab, params);
       },
-      onShadowDirty: () => {
-        markShadowEngineDirty(tab);
+      onShadowDirty: (params) => {
+        if (matchesShadowContext(tab, params)) {
+          markShadowEngineDirty(tab);
+        }
       },
     };
     if (warmEntry) {
@@ -826,6 +839,7 @@ export const createBrowserManager = ({
       tab.dialog = null;
       tab.pendingPress = null;
       invalidateShadowEngine(tab);
+      void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
       tab.inFlightNetwork.clear();
       tab.captureEpoch = (tab.captureEpoch || 0) + 1;
       tab.pendingCapturableRequests.clear();
@@ -871,6 +885,7 @@ export const createBrowserManager = ({
       wc.setBackgroundThrottling(true);
     } catch {}
     tab.asleep = true;
+    void stopCompositorStream(tab).catch(() => {});
     // Focus emulation also keeps a hidden page rendering on its own.
     if (tab.focusEmulated) void setFocusEmulation(tab, false);
   };
@@ -935,6 +950,8 @@ export const createBrowserManager = ({
 
   const waitForTurboNavigation = async (tab, url, { timeoutMs, signal } = {}) => {
     const wc = tab.view.webContents;
+    const effectiveTimeout = Math.max(100, Math.round(Number(timeoutMs) || 4_000));
+    const deadline = Date.now() + effectiveTimeout;
     const landmarkController = new AbortController();
     const onExternalAbort = () => landmarkController.abort(signal?.reason);
     if (signal) {
@@ -954,10 +971,59 @@ export const createBrowserManager = ({
       }
     };
     wc.on('did-fail-load', onFail);
+
+    // Wait for the new navigation to commit before probing landmarks so an
+    // already-loaded tab never settles immediately on the outgoing document.
+    let resolveCommit = null;
+    const commitPromise = new Promise((resolve) => {
+      resolveCommit = resolve;
+    });
+    const onDidNavigate = () => resolveCommit?.({ kind: 'committed' });
+    const onDidNavigateInPage = (_event, _navUrl, isMainFrame) => {
+      if (isMainFrame !== false) resolveCommit?.({ kind: 'committed' });
+    };
+    const onDomReady = () => resolveCommit?.({ kind: 'committed' });
+    const onCommitAbort = () => resolveCommit?.({ kind: 'aborted' });
+    const commitTimer = setTimeout(() => resolveCommit?.({ kind: 'timeout' }), effectiveTimeout);
+    commitTimer.unref?.();
+    wc.on('did-navigate', onDidNavigate);
+    wc.on('did-navigate-in-page', onDidNavigateInPage);
+    wc.on('dom-ready', onDomReady);
+    if (landmarkController.signal.aborted) {
+      resolveCommit?.({ kind: 'aborted' });
+    } else {
+      landmarkController.signal.addEventListener('abort', onCommitAbort, { once: true });
+    }
+
     try {
+      const committed = await Promise.race([
+        commitPromise,
+        failPromise.then((res) => ({ kind: 'fail', res })),
+      ]);
+      clearTimeout(commitTimer);
+      wc.removeListener('did-navigate', onDidNavigate);
+      wc.removeListener('did-navigate-in-page', onDidNavigateInPage);
+      wc.removeListener('dom-ready', onDomReady);
+      landmarkController.signal.removeEventListener('abort', onCommitAbort);
+
+      if (failedResult || committed.kind === 'fail') {
+        return failedResult || committed.res;
+      }
+      if (committed.kind === 'aborted') {
+        return { status: 'aborted' };
+      }
+      if (committed.kind === 'timeout') {
+        return { status: 'timeout' };
+      }
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { status: 'timeout' };
+      }
+
       const landmark = await Promise.race([
         waitForTurboLandmark(tab, {
-          timeoutMs,
+          timeoutMs: remainingMs,
           signal: landmarkController.signal,
           ignoreBlank: url !== 'about:blank',
         }).then((res) => ({ kind: 'landmark', res })),
@@ -970,7 +1036,12 @@ export const createBrowserManager = ({
       if (landmark.res.reason === 'aborted') return { status: 'aborted' };
       return { status: 'timeout' };
     } finally {
+      clearTimeout(commitTimer);
+      wc.removeListener('did-navigate', onDidNavigate);
+      wc.removeListener('did-navigate-in-page', onDidNavigateInPage);
+      wc.removeListener('dom-ready', onDomReady);
       wc.removeListener('did-fail-load', onFail);
+      landmarkController.signal.removeEventListener('abort', onCommitAbort);
       signal?.removeEventListener?.('abort', onExternalAbort);
     }
   };
@@ -990,9 +1061,9 @@ export const createBrowserManager = ({
       await tab.cdp.attach().catch(() => {});
     }
     if (turbo === true) {
-      await enableTurboMode(tab, { allowImages });
-    } else if (turbo === false && tab.turboActive) {
-      await disableTurboMode(tab);
+      await enableTurboMode(tab, { allowImages, targetUrl: url });
+    } else if (turbo !== true && tab.turboActive) {
+      await disableTurboMode(tab).catch(() => {});
     }
     const timeout = navigationTimeout(timeoutMs);
     if (turbo === true && waitUntil !== 'none') {
@@ -1057,6 +1128,7 @@ export const createBrowserManager = ({
     tab.guestDialogs.cancelAll();
     tab.pendingPress = null;
     invalidateShadowEngine(tab);
+    void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
     tab.inFlightNetwork?.clear();
     tab.captureEpoch = (tab.captureEpoch || 0) + 1;
     tab.capturedResponses?.clear();
@@ -1186,10 +1258,13 @@ export const createBrowserManager = ({
   };
 
   const openTabForAgent = async (caller, { url, waitUntil, timeoutMs, turbo, allowImages = false, signal } = {}) => {
+    const ownerKey = ownerKeyFor(caller);
+    const limits = checkTabLimits(tabs.values(), ownerKey);
+    if (!limits.ok) throw new Error(limits.reason);
     browserUsedOnce = true;
     const warmEntry = popHealthyWarmEntry();
     const tab = createTab({
-      ownerKey: ownerKeyFor(caller),
+      ownerKey,
       threadId: caller.threadId,
       agentId: caller.agentId ?? null,
       projectPath: caller.projectPath ?? null,
@@ -1203,7 +1278,7 @@ export const createBrowserManager = ({
     emitEvent({ type: 'agent-opened', tabId: tab.id, threadId: tab.threadId });
     if (!url || normalizeBrowserUrl(url) === 'about:blank') {
       if (turbo === true) {
-        await enableTurboMode(tab, { allowImages });
+        await enableTurboMode(tab, { allowImages, targetUrl: url || 'about:blank' });
       }
       return { tab, text: `Opened tab ${tab.id} (blank).` };
     }
@@ -1222,9 +1297,142 @@ export const createBrowserManager = ({
 
   // ---- Ephemeral Ghost Tab Execution --------------------------------------------
 
+  const clearGhostSession = async (ses) => {
+    await ses.clearStorageData().catch(() => {});
+    await ses.clearCache().catch(() => {});
+    await ses.clearAuthCache?.().catch?.(() => {});
+  };
+
+  const getOrCreateGhostSlot = (slotIndex) => {
+    const existing = ghostSlots.get(slotIndex);
+    if (existing) return existing;
+    const partition = `durango-ghost-slot-${slotIndex}`;
+    const ses = electronSession.fromPartition(partition, { cache: false });
+    const slot = {
+      index: slotIndex,
+      partition,
+      ses,
+      inUse: false,
+      activePolicy: null,
+    };
+    try {
+      ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+      ses.setPermissionCheckHandler(() => false);
+      ses.setDevicePermissionHandler?.(() => false);
+      ses.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
+      ses.on('will-download', (_event, item) => {
+        try {
+          item.cancel();
+        } catch {}
+      });
+      ses.webRequest?.onBeforeSendHeaders((details, callback) => {
+        const policy = slot.activePolicy;
+        if (!policy || !policy.authenticated || typeof policy.checkHostAsync !== 'function') {
+          callback({});
+          return;
+        }
+        let reqUrl;
+        try {
+          reqUrl = new URL(details.url);
+        } catch {
+          callback({});
+          return;
+        }
+        if (reqUrl.protocol !== 'http:' && reqUrl.protocol !== 'https:') {
+          callback({});
+          return;
+        }
+        const host = reqUrl.hostname.toLowerCase();
+        Promise.resolve()
+          .then(() => policy.checkHostAsync(host))
+          .then((allowed) => {
+            if (allowed) {
+              callback({});
+              return;
+            }
+            const headers = details.requestHeaders || {};
+            const hasCookieHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
+            if (
+              hasCookieHeader ||
+              details.resourceType === 'mainFrame' ||
+              details.resourceType === 'subFrame'
+            ) {
+              callback({ cancel: true });
+              return;
+            }
+            callback({});
+          })
+          .catch(() => {
+            callback({ cancel: true });
+          });
+      });
+    } catch {}
+    ghostSlots.set(slotIndex, slot);
+    return slot;
+  };
+
+  const acquireGhostSlot = (signal) => {
+    if (disposed) return Promise.reject(new Error('Browser manager was disposed.'));
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    }
+    for (let i = 0; i < GHOST_POOL_SIZE; i += 1) {
+      const slot = getOrCreateGhostSlot(i);
+      if (!slot.inUse) {
+        slot.inUse = true;
+        return Promise.resolve(slot);
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        resolve: null,
+        reject: null,
+        signal,
+        onAbort: null,
+      };
+      const cleanup = () => {
+        if (waiter.onAbort && signal) {
+          signal.removeEventListener('abort', waiter.onAbort);
+        }
+      };
+      waiter.resolve = (slot) => {
+        cleanup();
+        resolve(slot);
+      };
+      waiter.reject = (err) => {
+        cleanup();
+        reject(err);
+      };
+      waiter.onAbort = () => {
+        const idx = ghostWaiters.indexOf(waiter);
+        if (idx !== -1) ghostWaiters.splice(idx, 1);
+        waiter.reject(signal?.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      };
+      if (signal) {
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      ghostWaiters.push(waiter);
+    });
+  };
+
+  const releaseGhostSlot = async (slot) => {
+    if (!slot) return;
+    slot.activePolicy = null;
+    await clearGhostSession(slot.ses);
+    while (!disposed && ghostWaiters.length > 0) {
+      const next = ghostWaiters.shift();
+      if (next.signal?.aborted) continue;
+      next.resolve(slot);
+      return;
+    }
+    slot.inUse = false;
+  };
+
   const runGhostTabTask = async ({
     url: rawUrl,
     cookies = [],
+    authenticated = false,
+    isDomainAllowed = null,
     turbo = true,
     allowImages = false,
     mode = 'text',
@@ -1235,6 +1443,16 @@ export const createBrowserManager = ({
     timeoutMs = 12_000,
     signal,
   } = {}) => {
+    if (disposed) {
+      return {
+        ok: false,
+        cancelled: true,
+        url: String(rawUrl ?? ''),
+        title: '',
+        text: '',
+        error: 'Browser manager was disposed.',
+      };
+    }
     if (signal?.aborted) {
       return {
         ok: false,
@@ -1270,33 +1488,86 @@ export const createBrowserManager = ({
       };
     }
 
+    const enforceOptIn = authenticated === true && typeof isDomainAllowed === 'function';
+    const hostAllowCache = new Map();
+    const checkHostAsync = async (hostname) => {
+      const host = String(hostname ?? '').trim().toLowerCase();
+      if (!host) return false;
+      if (hostAllowCache.has(host)) return hostAllowCache.get(host);
+      try {
+        const allowed = Boolean(await isDomainAllowed(host));
+        hostAllowCache.set(host, allowed);
+        return allowed;
+      } catch {
+        hostAllowCache.set(host, false);
+        return false;
+      }
+    };
+    const checkHostSync = (hostname) => {
+      const host = String(hostname ?? '').trim().toLowerCase();
+      if (!host) return false;
+      if (hostAllowCache.has(host)) return hostAllowCache.get(host);
+      try {
+        const res = isDomainAllowed(host);
+        if (res && typeof res.then === 'function') {
+          // Async policy cannot block synchronously in Electron navigation events: fail closed.
+          void res.then((val) => hostAllowCache.set(host, Boolean(val))).catch(() => hostAllowCache.set(host, false));
+          return false;
+        }
+        const allowed = Boolean(res);
+        hostAllowCache.set(host, allowed);
+        return allowed;
+      } catch {
+        hostAllowCache.set(host, false);
+        return false;
+      }
+    };
+
+    if (enforceOptIn) {
+      const initialAllowed = await checkHostAsync(parsedUrl.hostname);
+      if (!initialAllowed) {
+        return {
+          ok: false,
+          cancelled: false,
+          url: parsedUrl.href,
+          title: '',
+          text: '',
+          error: `Authenticated Ghost Tabs require per-domain opt-in. Blocked: ${parsedUrl.hostname}.`,
+        };
+      }
+    }
+
     const effectiveTimeoutMs = Math.min(30_000, Math.max(500, Math.round(Number(timeoutMs) || 12_000)));
     const deadline = Date.now() + effectiveTimeoutMs;
-    const randomId = crypto.randomBytes(12).toString('hex');
-    const partition = `durango-ghost-${randomId}`;
-    const ses = electronSession.fromPartition(partition, { cache: false });
+    const randomId = crypto.randomBytes(8).toString('hex');
 
-    try {
-      ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-      ses.setPermissionCheckHandler(() => false);
-      ses.setDevicePermissionHandler?.(() => false);
-      ses.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
-      ses.on('will-download', (_event, item) => {
-        try {
-          item.cancel();
-        } catch {}
-      });
-    } catch {}
-
+    let slot = null;
     let view = null;
     let wc = null;
     let ghostTab = null;
+    let blockedNavReason = null;
+
     const taskController = new AbortController();
+    activeGhostControllers.add(taskController);
+
+    const abortActiveGhost = () => {
+      try {
+        ghostTab?.guestDialogs?.cancelAll();
+      } catch {}
+      try {
+        ghostTab?.cdp?.detach();
+      } catch {}
+      try {
+        if (wc && !wc.isDestroyed()) {
+          wc.stop();
+          wc.close();
+        }
+      } catch {}
+    };
+    taskController.signal.addEventListener('abort', abortActiveGhost, { once: true });
+
     const onExternalAbort = () => {
       taskController.abort(signal?.reason);
-      try {
-        if (wc && !wc.isDestroyed()) wc.stop();
-      } catch {}
     };
     if (signal) {
       if (signal.aborted) taskController.abort(signal.reason);
@@ -1304,36 +1575,57 @@ export const createBrowserManager = ({
     }
     const hardTimer = setTimeout(() => {
       taskController.abort(new Error(`Ghost tab timed out after ${effectiveTimeoutMs}ms.`));
-      try {
-        if (wc && !wc.isDestroyed()) wc.stop();
-      } catch {}
     }, effectiveTimeoutMs);
     hardTimer.unref?.();
 
     try {
+      slot = await acquireGhostSlot(taskController.signal);
+      const ses = slot.ses;
+      await clearGhostSession(ses);
+      slot.activePolicy = enforceOptIn
+        ? { authenticated: true, isDomainAllowed, checkHostAsync }
+        : null;
+
+      if (taskController.signal.aborted) {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: parsedUrl.href,
+          title: '',
+          text: '',
+          error: signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
+        };
+      }
+
       if (Array.isArray(cookies) && cookies.length > 0) {
         for (const cookie of cookies) {
           if (taskController.signal.aborted) break;
           if (!cookie || typeof cookie !== 'object' || !cookie.name) continue;
           if (!cookieDomainMatchesHost(cookie.domain, parsedUrl.hostname)) continue;
-          const cookieHost = cookie.domain
-            ? String(cookie.domain).replace(/^\./, '')
-            : parsedUrl.hostname;
           const cookiePath = typeof cookie.path === 'string' && cookie.path.startsWith('/') ? cookie.path : '/';
           const cookieScheme = cookie.secure ? 'https:' : parsedUrl.protocol;
           const details = {
-            url: `${cookieScheme}//${cookieHost}${cookiePath}`,
+            // Pin strictly as host-only for `parsedUrl.hostname` by omitting `details.domain`
+            // (prevents sibling leakage on parent domains like `.corp.com` and preserves `__Host-` cookies).
+            url: `${cookieScheme}//${parsedUrl.hostname}${cookiePath}`,
             name: String(cookie.name),
             value: String(cookie.value ?? ''),
             path: cookiePath,
             secure: Boolean(cookie.secure),
             httpOnly: Boolean(cookie.httpOnly),
           };
-          if (cookie.domain && !cookie.hostOnly) details.domain = String(cookie.domain);
           const sameSite = normalizeElectronSameSite(cookie.sameSite);
           if (sameSite) details.sameSite = sameSite;
-          if (typeof cookie.expirationDate === 'number' && Number.isFinite(cookie.expirationDate)) {
-            details.expirationDate = cookie.expirationDate;
+          const expires =
+            typeof cookie.expires === 'number' && Number.isFinite(cookie.expires) && cookie.expires > 0
+              ? cookie.expires
+              : typeof cookie.expirationDate === 'number' &&
+                  Number.isFinite(cookie.expirationDate) &&
+                  cookie.expirationDate > 0
+                ? cookie.expirationDate
+                : null;
+          if (expires !== null) {
+            details.expirationDate = expires;
           }
           try {
             await ses.cookies.set(details);
@@ -1368,8 +1660,6 @@ export const createBrowserManager = ({
         },
       });
       view.setBackgroundColor('#ffffff');
-      view.setBounds(HIDDEN_BOUNDS);
-      view.setVisible(false);
       wc = view.webContents;
 
       attachGuestPolicy(wc, {
@@ -1379,8 +1669,47 @@ export const createBrowserManager = ({
         onPopup: () => null,
       });
 
+      if (enforceOptIn) {
+        const guardOptInNav = (event, targetUrl, isMainFrame = true) => {
+          let nextParsed;
+          try {
+            nextParsed = new URL(String(targetUrl ?? ''));
+          } catch {
+            event.preventDefault();
+            if (isMainFrame) {
+              blockedNavReason = `Blocked ghost tab navigation to invalid URL: ${JSON.stringify(targetUrl)}.`;
+            }
+            return;
+          }
+          if (nextParsed.protocol === 'about:' && nextParsed.href === 'about:blank') return;
+          if (
+            (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') ||
+            !checkHostSync(nextParsed.hostname)
+          ) {
+            event.preventDefault();
+            if (isMainFrame) {
+              blockedNavReason = `Authenticated Ghost Tab blocked navigation to non-opted-in host: ${nextParsed.hostname || nextParsed.href}.`;
+              taskController.abort(new Error(blockedNavReason));
+            }
+          }
+        };
+        wc.on('will-redirect', (details, legacyUrl) => {
+          const targetUrl = typeof details?.url === 'string' ? details.url : legacyUrl;
+          const isMainFrame = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : true;
+          guardOptInNav(details, targetUrl, isMainFrame);
+        });
+        wc.on('will-navigate', (details, legacyUrl) => {
+          const targetUrl = typeof details?.url === 'string' ? details.url : legacyUrl;
+          const isMainFrame = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : true;
+          guardOptInNav(details, targetUrl, isMainFrame);
+        });
+        wc.on('will-frame-navigate', (details) => {
+          guardOptInNav(details, details?.url, Boolean(details?.isMainFrame));
+        });
+      }
+
       ghostTab = {
-        id: `g-${randomId.slice(0, 8)}`,
+        id: `g-${randomId}`,
         backend: 'builtin',
         view,
         refs: createRefState(),
@@ -1447,8 +1776,29 @@ export const createBrowserManager = ({
       });
 
       await ghostTab.cdp.attach();
+      if (taskController.signal.aborted) {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: parsedUrl.href,
+          title: '',
+          text: '',
+          error: blockedNavReason || (signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`),
+        };
+      }
+
       if (turbo !== false) {
-        await enableTurboMode(ghostTab, { allowImages });
+        await enableTurboMode(ghostTab, { allowImages, targetUrl: parsedUrl.href });
+      }
+      if (taskController.signal.aborted) {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: parsedUrl.href,
+          title: '',
+          text: '',
+          error: blockedNavReason || (signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`),
+        };
       }
 
       const remainingForNav = Math.max(250, deadline - Date.now());
@@ -1478,6 +1828,17 @@ export const createBrowserManager = ({
         }
       }
 
+      if (blockedNavReason) {
+        return {
+          ok: false,
+          cancelled: false,
+          url: wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href,
+          title: '',
+          text: '',
+          error: blockedNavReason,
+        };
+      }
+
       if (taskController.signal.aborted || navResult?.status === 'aborted') {
         return {
           ok: false,
@@ -1486,6 +1847,17 @@ export const createBrowserManager = ({
           title: wc.isDestroyed() ? '' : wc.getTitle() || '',
           text: '',
           error: signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
+        };
+      }
+
+      if (navResult?.status === 'timeout') {
+        return {
+          ok: false,
+          cancelled: false,
+          url: wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href,
+          title: wc.isDestroyed() ? '' : wc.getTitle() || '',
+          text: '',
+          error: `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
         };
       }
 
@@ -1500,6 +1872,40 @@ export const createBrowserManager = ({
         };
       }
 
+      if (enforceOptIn) {
+        const finalNavUrl = wc.isDestroyed() ? '' : wc.getURL() || '';
+        let finalAllowed = false;
+        try {
+          const finalParsed = new URL(finalNavUrl);
+          if (finalParsed.protocol === 'http:' || finalParsed.protocol === 'https:') {
+            finalAllowed = await checkHostAsync(finalParsed.hostname);
+          }
+        } catch {
+          finalAllowed = false;
+        }
+        if (!finalAllowed) {
+          return {
+            ok: false,
+            cancelled: false,
+            url: finalNavUrl || parsedUrl.href,
+            title: '',
+            text: '',
+            error: `Authenticated Ghost Tab blocked final URL outside opted-in domains: ${finalNavUrl || '(empty)'}.`,
+          };
+        }
+      }
+
+      if (taskController.signal.aborted) {
+        return {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          url: wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href,
+          title: '',
+          text: '',
+          error: signal?.aborted ? 'Cancelled.' : `Ghost tab timed out after ${effectiveTimeoutMs}ms.`,
+        };
+      }
+
       const snap = await snapshotTab(ghostTab, {
         mode: mode === 'outline' ? 'outline' : 'text',
         query: typeof query === 'string' ? query : '',
@@ -1508,10 +1914,33 @@ export const createBrowserManager = ({
         interactiveOnly: Boolean(interactiveOnly),
       });
 
+      const resolvedFinalUrl = snap.url || (wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href);
+      if (enforceOptIn) {
+        let snapHostAllowed = false;
+        try {
+          const snapParsed = new URL(resolvedFinalUrl);
+          if (snapParsed.protocol === 'http:' || snapParsed.protocol === 'https:') {
+            snapHostAllowed = await checkHostAsync(snapParsed.hostname);
+          }
+        } catch {
+          snapHostAllowed = false;
+        }
+        if (!snapHostAllowed) {
+          return {
+            ok: false,
+            cancelled: false,
+            url: resolvedFinalUrl,
+            title: '',
+            text: '',
+            error: `Authenticated Ghost Tab blocked snapshot from non-opted-in URL: ${resolvedFinalUrl}.`,
+          };
+        }
+      }
+
       return {
         ok: true,
         cancelled: false,
-        url: snap.url || (wc.isDestroyed() ? parsedUrl.href : wc.getURL() || parsedUrl.href),
+        url: resolvedFinalUrl,
         title: snap.title || (wc.isDestroyed() ? '' : wc.getTitle() || ''),
         text: snap.text || '',
         refCount: snap.refCount || 0,
@@ -1520,27 +1949,21 @@ export const createBrowserManager = ({
     } catch (error) {
       return {
         ok: false,
-        cancelled: Boolean(signal?.aborted),
+        cancelled: Boolean(signal?.aborted) && !blockedNavReason,
         url: wc && !wc.isDestroyed() ? wc.getURL() || parsedUrl.href : parsedUrl.href,
         title: wc && !wc.isDestroyed() ? wc.getTitle() || '' : '',
         text: '',
-        error: signal?.aborted ? 'Cancelled.' : error?.message ?? String(error),
+        error: blockedNavReason || (signal?.aborted ? 'Cancelled.' : error?.message ?? String(error)),
       };
     } finally {
       clearTimeout(hardTimer);
+      activeGhostControllers.delete(taskController);
+      taskController.signal.removeEventListener('abort', abortActiveGhost);
       signal?.removeEventListener?.('abort', onExternalAbort);
-      try {
-        ghostTab?.guestDialogs?.cancelAll();
-      } catch {}
-      try {
-        ghostTab?.cdp?.detach();
-      } catch {}
-      try {
-        if (wc && !wc.isDestroyed()) wc.close();
-      } catch {}
-      await ses.clearStorageData().catch(() => {});
-      await ses.clearCache().catch(() => {});
-      await ses.clearAuthCache?.().catch?.(() => {});
+      abortActiveGhost();
+      if (slot) {
+        await releaseGhostSlot(slot);
+      }
     }
   };
 
@@ -1578,8 +2001,9 @@ export const createBrowserManager = ({
       const tab = findTab(tabId);
       if (!tab) return { ok: false, error: 'No such tab.' };
       markHumanInput(tab);
+      if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
       try {
-        await loadUrl(tab, url, { waitUntil: 'none' });
+        await loadUrl(tab, url, { waitUntil: 'none', turbo: false });
         return { ok: true };
       } catch (error) {
         tab.lastBlocked = error?.message ?? String(error);
@@ -1723,6 +2147,8 @@ export const createBrowserManager = ({
       const tab = findTab(tabId);
       if (!tab) return { ok: false };
       tab.controller = 'user';
+      void stopCompositorStream(tab).catch(() => {});
+      if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
       void setFocusEmulation(tab, false);
       scheduleState();
       return { ok: true };
@@ -1760,6 +2186,8 @@ export const createBrowserManager = ({
       for (const [owner, id] of lastTabByOwner) {
         if (id === tab.id) lastTabByOwner.delete(owner);
       }
+      void stopCompositorStream(tab).catch(() => {});
+      if (tab.turboActive) void disableTurboMode(tab).catch(() => {});
       void setFocusEmulation(tab, false);
       scheduleState();
       return { ok: true };
@@ -1843,6 +2271,18 @@ export const createBrowserManager = ({
 
   const dispose = () => {
     disposed = true;
+    for (const controller of [...activeGhostControllers]) {
+      try {
+        controller.abort(new Error('Browser manager was disposed.'));
+      } catch {}
+    }
+    activeGhostControllers.clear();
+    while (ghostWaiters.length > 0) {
+      const waiter = ghostWaiters.shift();
+      try {
+        waiter.reject(new Error('Browser manager was disposed.'));
+      } catch {}
+    }
     drainWarmPool();
     if (stateTimer) {
       clearTimeout(stateTimer);

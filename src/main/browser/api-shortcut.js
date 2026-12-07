@@ -28,6 +28,8 @@ const CSRF_TOKEN_CARRYING_HEADER_RE = /^(?:x-csrf-token|x-xsrf-token|csrf-token|
 
 const FORBIDDEN_REQUEST_HEADER_EXACT = new Set([
   'cookie',
+  'cookie2',
+  'set-cookie',
   'host',
   'origin',
   'referer',
@@ -43,7 +45,7 @@ const FORBIDDEN_REQUEST_HEADER_EXACT = new Set([
   'date',
   'via',
 ]);
-const FORBIDDEN_REQUEST_HEADER_PREFIXES = ['sec-fetch-', 'proxy-', 'sec-ch-'];
+const FORBIDDEN_REQUEST_HEADER_PREFIXES = ['sec-', 'proxy-', 'access-control-request-'];
 
 const SENSITIVE_BODY_KEY_RE =
   /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|csrf[_-]?token|xsrf[_-]?token|x[-_]?auth[-_]?token|session[_-]?id|(?:[a-z0-9_-]+[_-])?api[_-]?key|secret|secret[_-]?key|[a-z0-9_-]+_secret|(?:client|signing|webhook|token|app|shared|api|auth|jwt|oauth|hmac|master|encryption)[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|cookies?|set[-_]?cookie|authorization|bearer|jwt|credentials?)$/i;
@@ -60,6 +62,26 @@ const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 const DSR_REF_RE = /dsr_[a-zA-Z0-9_-]+/g;
 const BEARER_VALUE_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const BASIC_AUTH_VALUE_RE = /\b(Basic)\s+[A-Za-z0-9+/=]{6,}/gi;
+const COOKIE_HEADER_LINE_RE = /\b((?:Set-)?Cookie2?)\s*:\s*[^\r\n]+/gi;
+const JSON_SENSITIVE_KV_RE =
+  /("(?:access_token|refresh_token|id_token|auth_token|session_token|api_key|apikey|client_secret|secret_key|secret|password|passwd|pwd|passphrase|csrf_token|xsrf_token|session_id|private_key|signing_secret|webhook_secret|authorization|cookie|cookies|set-cookie|set_cookie|token|bearer|jwt|credential|credentials)"\s*:\s*)"(?:\\.|[^"\\])*"/gi;
+const JSON_SENSITIVE_KV_TRUNCATED_RE =
+  /("(?:access_token|refresh_token|id_token|auth_token|session_token|api_key|apikey|client_secret|secret_key|secret|password|passwd|pwd|passphrase|csrf_token|xsrf_token|session_id|private_key|signing_secret|webhook_secret|authorization|cookie|cookies|set-cookie|set_cookie|token|bearer|jwt|credential|credentials)"\s*:\s*)"(?:\\.|[^"\\])*$/gi;
+const VENDOR_SECRET_RE =
+  /(?:\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b|\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bdgo_[A-Za-z0-9_-]{8,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b|-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n]+-----|$))/g;
+
+export const scrubUnparsedResponseText = (text, redactString) => {
+  let out = String(text ?? '');
+  if (!out) return '';
+  out = out.replace(JSON_SENSITIVE_KV_RE, '$1"[redacted]"');
+  out = out.replace(JSON_SENSITIVE_KV_TRUNCATED_RE, '$1"[redacted]');
+  out = out.replace(BEARER_VALUE_RE, '$1 [redacted]');
+  out = out.replace(BASIC_AUTH_VALUE_RE, '$1 [redacted]');
+  out = out.replace(COOKIE_HEADER_LINE_RE, '$1: [redacted]');
+  out = out.replace(VENDOR_SECRET_RE, '[redacted]');
+  return makeCombinedRedactor(redactString)(out);
+};
 
 const clampTimeout = (value, fallback, max, min = 500) => {
   const n = Number(value);
@@ -617,6 +639,15 @@ const DISCOVERY_PAGE_SCRIPT = `(async () => {
   try {
     const scripts = document.querySelectorAll('script[type="application/ld+json"]');
     const seenActions = new Set();
+    const isSameOriginHttpTarget = (raw) => {
+      if (!raw) return false;
+      try {
+        const u = new URL(raw, location.href);
+        return (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === location.origin;
+      } catch {
+        return false;
+      }
+    };
     const collectAction = (act) => {
       if (out.jsonLdActions.length >= 15 || !act || typeof act !== 'object') return;
       if (Array.isArray(act)) {
@@ -641,7 +672,9 @@ const DISCOVERY_PAGE_SCRIPT = `(async () => {
           }
         }
       }
-      if (!rawType && !name && !target && !urlTemplate) return;
+      if (!target && !urlTemplate) return;
+      if (target && !isSameOriginHttpTarget(target)) return;
+      if (urlTemplate && !isSameOriginHttpTarget(urlTemplate)) return;
       const sig = rawType + '|' + name + '|' + target + '|' + urlTemplate + '|' + httpMethod;
       if (seenActions.has(sig)) return;
       seenActions.add(sig);
@@ -839,10 +872,29 @@ export const discoverStructuredInterfaces = async (
         }))
     : [];
 
+  const isSameOriginHttpActionUrl = (raw) => {
+    const candidate = String(raw ?? '').trim();
+    if (!candidate || !resolvedOrigin) return false;
+    try {
+      const parsed = new URL(candidate, val.url || tabUrl || resolvedOrigin);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === resolvedOrigin;
+    } catch {
+      return false;
+    }
+  };
+
   const jsonLdActions = Array.isArray(val.jsonLdActions)
     ? val.jsonLdActions
         .slice(0, 15)
-        .filter((a) => a && typeof a === 'object')
+        .filter((a) => {
+          if (!a || typeof a !== 'object') return false;
+          const hasTarget = typeof a.target === 'string' && a.target.trim().length > 0;
+          const hasTemplate = typeof a.urlTemplate === 'string' && a.urlTemplate.trim().length > 0;
+          if (!hasTarget && !hasTemplate) return false;
+          if (hasTarget && !isSameOriginHttpActionUrl(a.target)) return false;
+          if (hasTemplate && !isSameOriginHttpActionUrl(a.urlTemplate)) return false;
+          return true;
+        })
         .map((a) => ({
           type: combinedRedact(String(a.type || 'Action')).slice(0, 80),
           name: combinedRedact(String(a.name || '')).slice(0, 120),
@@ -926,7 +978,7 @@ export const validateSameOriginApiCall = ({
 
   let resolved;
   try {
-    resolved = new URL(rawTarget, tabParsed.origin);
+    resolved = new URL(rawTarget, tabParsed.href);
   } catch {
     throw new Error(`Invalid API target URL: ${combinedRedact(rawTarget)}`);
   }
@@ -1125,6 +1177,7 @@ export const buildApiPreview = (
 };
 
 const buildInPageFetchExpression = ({
+  expectedOrigin,
   targetUrl,
   method,
   headers,
@@ -1135,6 +1188,7 @@ const buildInPageFetchExpression = ({
   maxBytes,
 }) => `(async () => {
   const cfg = ${JSON.stringify({
+    expectedOrigin,
     targetUrl,
     method,
     headers,
@@ -1145,6 +1199,15 @@ const buildInPageFetchExpression = ({
     maxBytes,
   })};
   const startedAt = Date.now();
+  const currentOrigin = typeof location === 'object' && location ? String(location.origin || '') : '';
+  if (cfg.expectedOrigin && currentOrigin !== cfg.expectedOrigin) {
+    return {
+      ok: false,
+      originMismatch: true,
+      error: 'Tab origin changed before API call (' + currentOrigin + ' !== ' + cfg.expectedOrigin + ').',
+      durationMs: Date.now() - startedAt,
+    };
+  }
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -1209,12 +1272,43 @@ const buildInPageFetchExpression = ({
     const fetchOpts = {
       method: cfg.method,
       credentials: 'include',
+      redirect: 'manual',
       headers: reqHeaders,
       ...(controller ? { signal: controller.signal } : {}),
       ...(cfg.body !== null && cfg.body !== undefined ? { body: cfg.body } : {}),
     };
 
     const res = await fetch(cfg.targetUrl, fetchOpts);
+    const resType = String(res && res.type ? res.type : '').toLowerCase();
+    const resStatus = Number(res && res.status) || 0;
+    if (resType === 'opaqueredirect' || (resStatus >= 300 && resStatus < 400)) {
+      let rawLocation = '';
+      try {
+        rawLocation = String(res.headers && res.headers.get ? res.headers.get('location') || '' : '');
+      } catch {}
+      let sameOriginLocation = '';
+      if (rawLocation && cfg.expectedOrigin) {
+        try {
+          const parsedLoc = new URL(rawLocation, cfg.targetUrl);
+          if (
+            (parsedLoc.protocol === 'http:' || parsedLoc.protocol === 'https:') &&
+            parsedLoc.origin === cfg.expectedOrigin
+          ) {
+            sameOriginLocation = parsedLoc.toString();
+          }
+        } catch {}
+      }
+      return {
+        ok: false,
+        redirected: true,
+        redirectBlocked: true,
+        status: resStatus,
+        ...(sameOriginLocation ? { location: sameOriginLocation } : {}),
+        error: 'Blocked redirect from same-origin API call.',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
     const contentType = String(res.headers && res.headers.get ? res.headers.get('content-type') || '' : '');
     const safeHeaders = {};
     const unsafeRe = /^(?:set-cookie2?|cookie|authorization|proxy-authenticate|www-authenticate)$|(?:token|secret|password|credential|session|api-?key|auth)/i;
@@ -1364,6 +1458,7 @@ export const executeSameOriginApiCall = async (
 
   const clampedTimeout = clampTimeout(timeoutMs, API_DEFAULT_TIMEOUT_MS, API_MAX_TIMEOUT_MS, 500);
   const expression = buildInPageFetchExpression({
+    expectedOrigin: validated.origin,
     targetUrl: validated.url,
     method: validated.method,
     headers: validated.headers,
@@ -1438,9 +1533,21 @@ export const executeSameOriginApiCall = async (
   const resVal = evalRes?.result?.value;
   if (!resVal || typeof resVal !== 'object' || resVal.ok !== true) {
     const errMsg = combinedRedact(resVal?.error || 'Same-origin fetch did not return a response.');
+    let safeLocation;
+    if (typeof resVal?.location === 'string' && resVal.location) {
+      try {
+        const parsedLoc = new URL(resVal.location);
+        if (
+          (parsedLoc.protocol === 'http:' || parsedLoc.protocol === 'https:') &&
+          parsedLoc.origin === validated.origin
+        ) {
+          safeLocation = sanitizeCapturedUrl(parsedLoc.toString(), { redactString: combinedRedact });
+        }
+      } catch {}
+    }
     return {
       ok: false,
-      status: 0,
+      status: Number(resVal?.status) || 0,
       statusText: '',
       url: validated.scrubbedUrl,
       method: validated.method,
@@ -1454,6 +1561,39 @@ export const executeSameOriginApiCall = async (
       durationMs: Number(resVal?.durationMs) || Date.now() - startedAt,
       csrfAttached: null,
       aborted: Boolean(resVal?.aborted),
+      ...(resVal?.redirected ? { redirected: true } : {}),
+      ...(resVal?.redirectBlocked ? { redirectBlocked: true } : {}),
+      ...(resVal?.originMismatch ? { originMismatch: true } : {}),
+      ...(safeLocation ? { location: safeLocation } : {}),
+      error: errMsg,
+      text: `${validated.method} ${validated.scrubbedUrl} FAILED: ${errMsg}`,
+    };
+  }
+
+  const rawFinalUrl = String(resVal.finalUrl || validated.url);
+  let finalOrigin = '';
+  try {
+    finalOrigin = new URL(rawFinalUrl).origin;
+  } catch {}
+  if (!finalOrigin || finalOrigin !== validated.origin) {
+    const errMsg = `Blocked cross-origin redirect from same-origin API call (${finalOrigin || 'invalid origin'} !== ${validated.origin}).`;
+    return {
+      ok: false,
+      status: 0,
+      statusText: '',
+      url: validated.scrubbedUrl,
+      method: validated.method,
+      contentType: '',
+      headers: {},
+      isJson: false,
+      json: null,
+      slice: null,
+      bodyText: '',
+      byteLength: 0,
+      durationMs: Number(resVal.durationMs) || Date.now() - startedAt,
+      csrfAttached: null,
+      redirected: true,
+      redirectBlocked: true,
       error: errMsg,
       text: `${validated.method} ${validated.scrubbedUrl} FAILED: ${errMsg}`,
     };
@@ -1461,7 +1601,7 @@ export const executeSameOriginApiCall = async (
 
   const status = Number(resVal.status) || 0;
   const statusText = combinedRedact(String(resVal.statusText || ''));
-  const scrubbedUrl = sanitizeCapturedUrl(resVal.finalUrl || validated.url, {
+  const scrubbedUrl = sanitizeCapturedUrl(rawFinalUrl, {
     redactString: combinedRedact,
   });
   const contentType = normalizeMime(resVal.contentType || '');
@@ -1529,7 +1669,7 @@ export const executeSameOriginApiCall = async (
   }
 
   if (!isJson) {
-    scrubbedBodyText = combinedRedact(rawBodyText);
+    scrubbedBodyText = scrubUnparsedResponseText(rawBodyText, redactString);
   }
 
   // Format output and ALWAYS scrub before truncating
@@ -1617,12 +1757,25 @@ const buildWebMcpInvokeExpression = ({ toolName, args, readOnly, timeoutMs }) =>
 
   try {
     const toolMeta = await findTool();
-    if (cfg.readOnly && toolMeta && typeof toolMeta === 'object') {
-      const ann = toolMeta.annotations || {};
-      if (ann.readOnlyHint === false || ann.destructiveHint === true || toolMeta.readOnly === false) {
+    if (cfg.readOnly) {
+      const ann = toolMeta && typeof toolMeta === 'object' ? toolMeta.annotations || {} : null;
+      const isExplicitlyMutating = Boolean(
+        toolMeta &&
+          typeof toolMeta === 'object' &&
+          (ann?.readOnlyHint === false || ann?.destructiveHint === true || toolMeta.readOnly === false)
+      );
+      const isExplicitlyReadOnly = Boolean(
+        toolMeta &&
+          typeof toolMeta === 'object' &&
+          (ann?.readOnlyHint === true || toolMeta.readOnly === true) &&
+          ann?.destructiveHint !== true
+      );
+      if (isExplicitlyMutating || !isExplicitlyReadOnly) {
         return {
           ok: false,
-          error: 'Read-only mode blocks mutating WebMCP tool "' + cfg.toolName + '".',
+          error: isExplicitlyMutating
+            ? 'Read-only mode blocks mutating WebMCP tool "' + cfg.toolName + '".'
+            : 'Read-only mode blocks unannotated WebMCP tool "' + cfg.toolName + '" (requires explicit readOnlyHint: true).',
           durationMs: Date.now() - startedAt,
         };
       }

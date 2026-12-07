@@ -1744,8 +1744,8 @@ type OrionCodexBrowserIntegrationStatus = {
   };
 
   type OrionBrowserPlaybooksChangedEvent = {
-    id?: string | null;
-    action?: 'recorded' | 'saved' | 'deleted' | 'updated';
+    id: string;
+    action: 'recorded' | 'deleted' | 'saved';
   };
 
   type OrionBrowserGhostDomainEntry = {
@@ -1866,12 +1866,12 @@ type OrionCodexBrowserIntegrationStatus = {
         domains: OrionBrowserGhostDomainEntry[];
       }
     >;
-    listHandoffs: () => Promise<{ ok: boolean; handoffs: OrionBrowserHandoffItem[] }>;
+    listHandoffs: () => Promise<{ ok: boolean; handoffs: OrionBrowserHandoffItem[]; error?: string }>;
     resolveHandoff: (input: {
       handoffId: string;
       action: 'resume' | 'approve' | 'cancel';
-    }) => Promise<{ ok: boolean; handoffId?: string; action?: string }>;
-    listRunTimelines: (opts?: { threadId?: string; limit?: number }) => Promise<{ ok: boolean; runs: OrionBrowserRunTimeline[] }>;
+    }) => Promise<{ ok: boolean; handoffId?: string; action?: string; error?: string }>;
+    listRunTimelines: (opts?: { threadId?: string; limit?: number }) => Promise<{ ok: boolean; runs: OrionBrowserRunTimeline[]; error?: string }>;
     promoteRunToPlaybook: (input: {
       runId: string;
       name?: string;

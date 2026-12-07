@@ -12,6 +12,7 @@ import path from 'node:path';
 import {
   evaluateExpect,
   evaluateGuards,
+  isSpeculativeStepReadOnly,
   normalizeSpeculativeStep,
   runSpeculativeBatch,
 } from '../src/main/browser/speculative.js';
@@ -852,6 +853,111 @@ try {
     const delRes = await runBrowserTool('browser_playbook', { action: 'delete', id: 'demo.example.com::demo-continue' }, ctx);
     assert.equal(delRes.ok, true);
     assert.match(delRes.text, /Deleted playbook/);
+
+    // Hardening regressions:
+    // 1. isSpeculativeStepReadOnly enforces strict read-only boundaries on api / network / console
+    assert.equal(isSpeculativeStepReadOnly('open', { url: 'https://example.com' }), true);
+    assert.equal(isSpeculativeStepReadOnly('navigate', { url: 'https://example.com' }), true);
+    assert.equal(isSpeculativeStepReadOnly('snapshot', {}), true);
+    assert.equal(isSpeculativeStepReadOnly('network', { json_only: true }), true);
+    assert.equal(isSpeculativeStepReadOnly('network', { clear: true }), false, 'network({ clear: true }) blocked');
+    assert.equal(isSpeculativeStepReadOnly('console', { clear: true }), false, 'console({ clear: true }) blocked');
+    assert.equal(isSpeculativeStepReadOnly('api', { action: 'discover' }), true, 'api discover allowed');
+    assert.equal(isSpeculativeStepReadOnly('api', {}), true, 'inferred api discover allowed');
+    assert.equal(isSpeculativeStepReadOnly('api', { url: '/api/items', method: 'GET' }), true, 'api GET allowed');
+    assert.equal(isSpeculativeStepReadOnly('api', { url: '/api/items', method: 'HEAD' }), true, 'api HEAD allowed');
+    assert.equal(isSpeculativeStepReadOnly('api', { url: '/api/items' }), true, 'api default GET allowed');
+    assert.equal(isSpeculativeStepReadOnly('api', { url: '/api/items', method: 'POST' }), false, 'api POST blocked');
+    assert.equal(isSpeculativeStepReadOnly('api', { url: '/api/items', method: 'DELETE' }), false, 'api DELETE blocked');
+    assert.equal(
+      isSpeculativeStepReadOnly('api', { action: 'webmcp_call', tool_name: 'update_item' }),
+      false,
+      'api webmcp_call blocked'
+    );
+    assert.equal(
+      isSpeculativeStepReadOnly('api', { tool_name: 'update_item' }),
+      false,
+      'inferred webmcp_call blocked'
+    );
+    assert.equal(isSpeculativeStepReadOnly('click', { name: 'Save' }), false);
+
+    // 2. runSpeculativeBatch blocks mutating api POST & forces read_only: true on GET in readOnly mode
+    const roApiSeen = [];
+    const roApiBatch = await runSpeculativeBatch({
+      initialTab: 't1',
+      readOnly: true,
+      actions: [
+        { action: 'api', url: '/api/items', method: 'GET' },
+        { action: 'api', url: '/api/items', method: 'POST', body: { name: 'bad' } },
+      ],
+      runStep: async (toolName, stepArgs) => {
+        roApiSeen.push({ toolName, stepArgs: { ...stepArgs } });
+        return { ok: true, text: 'ok' };
+      },
+    });
+    assert.equal(roApiBatch.ok, false);
+    assert.equal(roApiSeen.length, 1, 'only GET ran before POST was blocked');
+    assert.equal(roApiSeen[0].stepArgs.read_only, true, 'read_only: true forced on browser_api in readOnly mode');
+
+    // 3. browser_run with explicit target: 'builtin' blocks browser_open pivoting to target: 'chrome'
+    const pivotRun = await runBrowserTool(
+      'browser_run',
+      {
+        tab: 't1',
+        target: 'builtin',
+        goal: 'Try pivoting to Chrome',
+      },
+      {
+        ...ctx,
+        cortexComplete: async ({ turn }) =>
+          turn === 1
+            ? JSON.stringify({
+                status: 'steps',
+                steps: [{ action: 'open', url: 'https://demo.example.com/done', target: 'chrome' }],
+              })
+            : JSON.stringify({ status: 'done', result: 'Stopped pivot.' }),
+      }
+    );
+    assert.equal(pivotRun.ok, true);
+    assert.equal(pivotRun.data?.stepsExecuted, 0, 'chrome pivot step was blocked inside builtin run');
+
+    // 4. browser_snapshot rejects live_stream: true when accessMode === 'read-only' or user controls tab
+    let screencastStarted = false;
+    const origCdpSend = mockTab.cdp.send;
+    mockTab.cdp.send = async (method, params) => {
+      if (method === 'Page.startScreencast') screencastStarted = true;
+      return origCdpSend(method, params);
+    };
+    const roStreamSnap = await runBrowserTool(
+      'browser_snapshot',
+      { tab: 't1', live_stream: true },
+      { ...ctx, accessMode: 'read-only' }
+    );
+    assert.equal(roStreamSnap.ok, true);
+    assert.equal(screencastStarted, false, 'live_stream blocked in read-only mode');
+    assert.match(roStreamSnap.text, /Live compositor stream is disabled in Read only mode/);
+
+    mockTab.controller = 'user';
+    const userCtrlStreamSnap = await runBrowserTool(
+      'browser_snapshot',
+      { tab: 't1', live_stream: true },
+      ctx
+    );
+    assert.equal(userCtrlStreamSnap.ok, true);
+    assert.equal(screencastStarted, false, 'live_stream blocked while user controls tab');
+    assert.match(userCtrlStreamSnap.text, /Live compositor stream cannot be started while the user is controlling/);
+    mockTab.controller = 'agent';
+    mockTab.cdp.send = origCdpSend;
+
+    // 5. scrubForInference scrubs Basic auth, Cookie headers, and URL query tokens
+    const dynBasic = ['Basic', 'dXNlcjpzZWNyZXQ5OTk='].join(' ');
+    const dynCookie = ['Cookie', ': sid=xyz987654321'].join('');
+    const scrubbedInf = scrubForInference(
+      `Header ${dynBasic} and ${dynCookie} url https://app.example.com/cb?token=tok_secret_99`
+    );
+    assert.equal(scrubbedInf.includes('dXNlcjpzZWNyZXQ5OTk='), false, 'Basic auth scrubbed from inference');
+    assert.equal(scrubbedInf.includes('xyz987654321'), false, 'Cookie header scrubbed from inference');
+    assert.equal(scrubbedInf.includes('tok_secret_99'), false, 'URL query token scrubbed from inference');
 
     setBrowserManager(null);
   }
