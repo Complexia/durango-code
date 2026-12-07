@@ -7,14 +7,15 @@ import {
   formatRemoteAntigravityBackupDetail,
   formatRemoteAntigravityStorageSummary,
 } from '../remote-antigravity-health.js';
+import { resolvePendingHandoverTarget, type PendingHandoverTarget } from './threadHandover';
 
 // Above the prompt box, left of the branch picker: which machine the thread's
 // agents run on. This machine, or any machine paired under Remote control.
 // - Before the first message: pick any machine to run on.
 // - While a turn is actively running: open the list and click "Hand over" on
 //   any online machine to seamlessly transfer and continue running there.
-// - When idle/finished: click any online machine in the list to switch and
-//   continue the same thread there (conversation, branch, uncommitted changes).
+// - When idle/finished: click any online machine in the list to stage the
+//   switch; the thread hands over when the user sends their next message.
 
 const statusLabel: Record<RemoteMachineEntry['status'], string> = {
   connected: 'Online',
@@ -71,12 +72,16 @@ type Props = {
   lockReason?: string;
   /** Target machine display name while a handover is actively in flight. */
   handingOverTo?: string | null;
+  /** Staged machine switch for an idle started thread (executes on next send). */
+  pendingTarget?: PendingHandoverTarget | null;
   /** Called for a fresh (empty) thread to change the target machine. */
   onChange: (machine: RemoteMachineEntry | null) => void;
+  /** Called on an idle started thread to stage (or clear) a deferred handover. */
+  onStageHandover: (machine: RemoteMachineEntry | null) => void;
   /**
-   * Called to transfer a started thread to another machine (`null` = this
-   * machine). `autoContinue` is true when triggered from "Hand over" on a
-   * running thread.
+   * Called to transfer a running thread immediately to another machine (`null`
+   * = this machine). `autoContinue` is true when triggered from "Hand over" on
+   * a running thread.
    */
   onHandover: (machine: RemoteMachineEntry | null, options: { autoContinue: boolean }) => void;
   onManage: () => void;
@@ -92,7 +97,9 @@ const MachinePicker = React.memo(function MachinePicker({
   locked,
   lockReason,
   handingOverTo = null,
+  pendingTarget = null,
   onChange,
+  onStageHandover,
   onHandover,
   onManage,
 }: Props) {
@@ -123,29 +130,51 @@ const MachinePicker = React.memo(function MachinePicker({
     if (effectiveLocked && open) setOpen(false);
   }, [effectiveLocked, open]);
 
-  const current = value ? machines.find((machine) => machine.id === value.machineId) : null;
-  const label = value ? (current?.name ?? value.machineName) : localName;
-  const Icon = value ? MonitorSmartphone : Monitor;
+  const actualMachineId = value?.machineId ?? null;
+  const actualMachine = value ? machines.find((machine) => machine.id === value.machineId) ?? null : null;
+  const actualLabel = value ? (actualMachine?.name ?? value.machineName) : localName;
+
+  const activePendingTarget = resolvePendingHandoverTarget(actualMachineId, pendingTarget, {
+    isStarted,
+    isRunning,
+  });
+
+  const displayMachineId = activePendingTarget ? activePendingTarget.machineId : actualMachineId;
+  const displayMachine = displayMachineId
+    ? machines.find((machine) => machine.id === displayMachineId) ?? null
+    : null;
+  const displayLabel = activePendingTarget
+    ? displayMachineId
+      ? (displayMachine?.name ?? activePendingTarget.machineName)
+      : localName
+    : actualLabel;
+  const displayIsRemote = Boolean(displayMachineId);
+  const Icon = displayIsRemote ? MonitorSmartphone : Monitor;
   const title = isBusy
     ? `Handing over thread to ${handingOverTo}…`
     : locked
-      ? (lockReason ?? `This thread runs on ${label}.`)
+      ? (lockReason ?? `This thread runs on ${actualLabel}.`)
       : isRunning
-        ? `Running on ${label} — click to hand over to another online machine`
-        : isStarted
-          ? `On ${label} — click to continue this thread on another machine`
-          : 'Machine this thread’s agents run on';
+        ? `Running on ${actualLabel} — click to hand over to another online machine`
+        : activePendingTarget
+          ? `Will hand over from ${actualLabel} to ${displayLabel} when you send your next message`
+          : isStarted
+            ? `On ${actualLabel} — click to continue this thread on another machine`
+            : 'Machine this thread’s agents run on';
 
   const headerNote = isRunning
     ? 'Hand over running thread'
-    : isStarted
-      ? 'Continue this thread on'
-      : 'Run this thread’s agents on';
+    : activePendingTarget
+      ? 'Hand over on next message'
+      : isStarted
+        ? 'Continue this thread on'
+        : 'Run this thread’s agents on';
 
-  const isLocalSelected = !value;
+  const isActualLocal = actualMachineId === null;
+  const isLocalSelected = displayMachineId === null;
   // Remote -> Local requires the current source remote host to be online so we
   // can export its latest transcript & git state.
-  const sourceRemoteOnline = !value || current?.status === 'connected';
+  const sourceRemoteOnline = !value || actualMachine?.status === 'connected';
 
   const triggerHandover = (machine: RemoteMachineEntry | null, autoContinue: boolean) => {
     setOpen(false);
@@ -156,7 +185,7 @@ const MachinePicker = React.memo(function MachinePicker({
     <div className="shell-branch-control machine-picker" ref={rootRef}>
       <button
         type="button"
-        className={`shell-branch-trigger machine-picker-trigger${value ? ' remote' : ''}${isBusy ? ' handing-over' : ''}`}
+        className={`shell-branch-trigger machine-picker-trigger${displayIsRemote ? ' remote' : ''}${isBusy ? ' handing-over' : ''}`}
         onClick={() => {
           if (!effectiveLocked) setOpen((wasOpen) => !wasOpen);
         }}
@@ -166,8 +195,10 @@ const MachinePicker = React.memo(function MachinePicker({
         aria-expanded={open}
       >
         {isBusy ? <Loader2 size={13} className="machine-picker-spinner" /> : <Icon size={14} />}
-        <span className="truncate">{isBusy ? `Handing over to ${handingOverTo}…` : label}</span>
-        {!isBusy && value && current && <span className={`machine-status-dot ${current.status}`} />}
+        <span className="truncate">{isBusy ? `Handing over to ${handingOverTo}…` : displayLabel}</span>
+        {!isBusy && displayIsRemote && displayMachine && (
+          <span className={`machine-status-dot ${displayMachine.status}`} />
+        )}
         {!effectiveLocked && <ChevronDown size={13} className={`project-pill-chevron ${open ? 'open' : ''}`} />}
       </button>
       {open && !effectiveLocked && (
@@ -175,14 +206,14 @@ const MachinePicker = React.memo(function MachinePicker({
           <div className="branch-picker-note">{headerNote}</div>
 
           {/* Local machine ("This machine") row */}
-          {isRunning && !isLocalSelected ? (
+          {isRunning && !isActualLocal ? (
             <div
               role="menuitem"
               className={`branch-picker-item machine-picker-handover-row${sourceRemoteOnline ? '' : ' disabled'}`}
               title={
                 sourceRemoteOnline
                   ? `Hand over running thread to ${localName}`
-                  : `${label} must be online to hand over this thread`
+                  : `${actualLabel} must be online to hand over this thread`
               }
             >
               <Monitor size={13} />
@@ -205,10 +236,10 @@ const MachinePicker = React.memo(function MachinePicker({
               type="button"
               role="menuitem"
               className={`branch-picker-item ${isLocalSelected ? 'selected' : ''}`}
-              disabled={!isLocalSelected && isStarted && !sourceRemoteOnline}
+              disabled={!isActualLocal && isStarted && !sourceRemoteOnline}
               title={
-                !isLocalSelected && isStarted && !sourceRemoteOnline
-                  ? `${label} must be online to move this thread here`
+                !isActualLocal && isStarted && !sourceRemoteOnline
+                  ? `${actualLabel} must be online to move this thread here`
                   : undefined
               }
               onClick={() => {
@@ -216,10 +247,10 @@ const MachinePicker = React.memo(function MachinePicker({
                   setOpen(false);
                   return;
                 }
+                setOpen(false);
                 if (isStarted) {
-                  triggerHandover(null, false);
+                  onStageHandover(null);
                 } else {
-                  setOpen(false);
                   onChange(null);
                 }
               }}
@@ -227,7 +258,7 @@ const MachinePicker = React.memo(function MachinePicker({
               <Monitor size={13} />
               <span className="truncate">{localName}</span>
               <span className="machine-picker-hint">
-                {isLocalSelected && isRunning ? (
+                {isActualLocal && isRunning ? (
                   <>
                     <span className="machine-status-dot connected" />
                     Running
@@ -242,18 +273,19 @@ const MachinePicker = React.memo(function MachinePicker({
 
           {/* Paired remote machines */}
           {machines.map((machine) => {
-            const selected = value?.machineId === machine.id;
+            const isActual = actualMachineId === machine.id;
+            const selected = displayMachineId === machine.id;
             const online = machine.status === 'connected';
-            const canTransferTo = !selected && online && sourceRemoteOnline;
-            const disabledReason = !selected && isStarted
+            const canTransferTo = !isActual && online && sourceRemoteOnline;
+            const disabledReason = !isActual && isStarted
               ? !online
                 ? `${machine.name} must be online to ${isRunning ? 'hand over' : 'continue'} this thread there`
                 : !sourceRemoteOnline
-                  ? `${label} must be online to move this thread`
+                  ? `${actualLabel} must be online to move this thread`
                   : undefined
               : undefined;
 
-            if (isRunning && !selected) {
+            if (isRunning && !isActual) {
               return (
                 <div
                   key={machine.id}
@@ -292,17 +324,17 @@ const MachinePicker = React.memo(function MachinePicker({
                 type="button"
                 role="menuitem"
                 className={`branch-picker-item ${selected ? 'selected' : ''}`}
-                disabled={!selected && isStarted && !canTransferTo}
+                disabled={!isActual && isStarted && !canTransferTo}
                 title={machineTooltip(machine, localAntigravityVersion, disabledReason)}
                 onClick={() => {
                   if (selected) {
                     setOpen(false);
                     return;
                   }
+                  setOpen(false);
                   if (isStarted) {
-                    triggerHandover(machine, false);
+                    onStageHandover(machine);
                   } else {
-                    setOpen(false);
                     onChange(machine);
                   }
                 }}
@@ -311,7 +343,7 @@ const MachinePicker = React.memo(function MachinePicker({
                 <span className="truncate">{machine.name}</span>
                 <span className="machine-picker-hint">
                   <span className={`machine-status-dot ${machine.status}`} />
-                  {selected && isRunning ? 'Running' : statusLabel[machine.status]}
+                  {isActual && isRunning ? 'Running' : statusLabel[machine.status]}
                 </span>
                 {selected && <Check size={13} />}
               </button>

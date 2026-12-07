@@ -17,7 +17,9 @@ import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  nextPendingHandoverState,
   normalizeHandoverMessages,
+  resolvePendingHandoverTarget,
 } from '../src/app/threadHandover.ts';
 
 const execFileAsync = promisify(execFile);
@@ -246,6 +248,47 @@ const run = async () => {
 
     const continuePrompt = buildHandoverContinuePrompt('MacBook Pro');
     assert.ok(continuePrompt.includes('MacBook Pro'));
+
+    // 7. Deferred idle handover staging helpers
+    // Local -> Remote stages remote target
+    const stagedRemote = nextPendingHandoverState(null, { id: 'm-omarchy', name: 'omarchy' }, 'MacBook Pro');
+    assert.deepEqual(stagedRemote, { machineId: 'm-omarchy', machineName: 'omarchy' });
+    // Switching back to Local clears staged target
+    assert.equal(nextPendingHandoverState(null, null, 'MacBook Pro'), null);
+    // Remote -> Local stages null machineId with local machine name
+    const stagedLocal = nextPendingHandoverState('m-omarchy', null, 'MacBook Pro');
+    assert.deepEqual(stagedLocal, { machineId: null, machineName: 'MacBook Pro' });
+    // Remote A -> Remote B stages Remote B; switching back to Remote A clears
+    assert.deepEqual(
+      nextPendingHandoverState('m-omarchy', { id: 'm-studio', name: 'Mac Studio' }, 'MacBook Pro'),
+      { machineId: 'm-studio', machineName: 'Mac Studio' }
+    );
+    assert.equal(
+      nextPendingHandoverState('m-omarchy', { id: 'm-omarchy', name: 'omarchy' }, 'MacBook Pro'),
+      null
+    );
+
+    // Resolution only applies to idle started threads targeting a different machine
+    assert.deepEqual(
+      resolvePendingHandoverTarget(null, stagedRemote, { isStarted: true, isRunning: false }),
+      stagedRemote
+    );
+    assert.equal(
+      resolvePendingHandoverTarget(null, stagedRemote, { isStarted: false, isRunning: false }),
+      null
+    );
+    assert.equal(
+      resolvePendingHandoverTarget(null, stagedRemote, { isStarted: true, isRunning: true }),
+      null
+    );
+    assert.equal(
+      resolvePendingHandoverTarget('m-omarchy', stagedRemote, { isStarted: true, isRunning: false }),
+      null
+    );
+    assert.deepEqual(
+      resolvePendingHandoverTarget('m-omarchy', stagedLocal, { isStarted: true, isRunning: false }),
+      stagedLocal
+    );
 
     console.log('test-thread-handover: all assertions passed');
   } finally {

@@ -238,7 +238,10 @@ import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
   buildHandoverSystemNote,
+  nextPendingHandoverState,
   normalizeHandoverMessages,
+  resolvePendingHandoverTarget,
+  type PendingHandoverTarget,
 } from './app/threadHandover';
 import { useRemoteThreadSync, type RemoteThreadSync } from './app/useRemoteThreadSync';
 import { buildPromptWithAttachments, saveFilesAsAttachments } from './app/attachments';
@@ -3445,6 +3448,32 @@ const App: React.FC = () => {
   );
   const localMachineName = remoteControlState?.machineName ?? 'This machine';
   const [handingOverByThread, setHandingOverByThread] = useState<Record<string, string>>({});
+  const [pendingHandoverByThread, setPendingHandoverByThread] = useState<Record<string, PendingHandoverTarget>>({});
+  const clearPendingHandover = useCallback((threadId: string) => {
+    setPendingHandoverByThread((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+  }, []);
+  const stageThreadHandover = useCallback(
+    (threadId: string, machine: RemoteMachineEntry | null) => {
+      const thread = useOrionStore.getState().threads.find((candidate) => candidate.id === threadId);
+      if (!thread) return;
+      const nextTarget = nextPendingHandoverState(thread.remote?.machineId ?? null, machine, localMachineName);
+      setPendingHandoverByThread((prev) => {
+        if (!nextTarget) {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        }
+        return { ...prev, [threadId]: nextTarget };
+      });
+    },
+    [localMachineName]
+  );
   // A thread left running on a machine that is no longer paired (or with
   // remote control off) can't be followed or stopped from here: it shows as
   // stopped rather than running forever. Turning remote control back on and
@@ -7715,36 +7744,43 @@ const App: React.FC = () => {
   const handleHandoverThread = async (
     threadId: string,
     targetMachine: RemoteMachineEntry | null,
-    { autoContinue }: { autoContinue: boolean }
-  ) => {
-    if (handingOverByThread[threadId]) return;
+    { autoContinue, forUserPrompt = false }: { autoContinue: boolean; forUserPrompt?: boolean }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (handingOverByThread[threadId]) {
+      return { ok: false, error: 'A thread handover is already in progress.' };
+    }
     const state = useOrionStore.getState();
     const thread = state.threads.find((candidate) => candidate.id === threadId);
-    if (!thread) return;
+    if (!thread) return { ok: false, error: 'Thread no longer exists.' };
     const sourceRemote = thread.remote ?? null;
     const targetMachineId = targetMachine?.id ?? null;
-    if ((sourceRemote?.machineId ?? null) === targetMachineId) return;
+    if ((sourceRemote?.machineId ?? null) === targetMachineId) {
+      clearPendingHandover(threadId);
+      return { ok: true };
+    }
 
     if (targetMachine) {
       const unsupported = remoteThreadRunError(thread.modelId);
       if (unsupported) {
         toast.error('Cannot move this thread remotely', { description: unsupported });
-        return;
+        return { ok: false, error: unsupported };
       }
       if (
         Array.isArray(targetMachine.features) &&
         targetMachine.features.length > 0 &&
         !targetMachine.features.includes('handover')
       ) {
-        toast.error(`Update Durango Code on ${targetMachine.name} to hand over threads.`);
-        return;
+        const message = `Update Durango Code on ${targetMachine.name} to hand over threads.`;
+        toast.error(message);
+        return { ok: false, error: message };
       }
     }
     if (sourceRemote) {
       const sourceEntry = remoteMachines.find((candidate) => candidate.id === sourceRemote.machineId);
       if (sourceEntry && sourceEntry.status !== 'connected') {
-        toast.error(`${sourceEntry.name} must be online to move this thread.`);
-        return;
+        const message = `${sourceEntry.name} must be online to move this thread.`;
+        toast.error(message);
+        return { ok: false, error: message };
       }
       if (
         sourceEntry &&
@@ -7752,8 +7788,9 @@ const App: React.FC = () => {
         sourceEntry.features.length > 0 &&
         !sourceEntry.features.includes('handover')
       ) {
-        toast.error(`Update Durango Code on ${sourceEntry.name} to hand over threads.`);
-        return;
+        const message = `Update Durango Code on ${sourceEntry.name} to hand over threads.`;
+        toast.error(message);
+        return { ok: false, error: message };
       }
     }
 
@@ -7774,18 +7811,18 @@ const App: React.FC = () => {
         hasGitChanges: Boolean(projectRef),
       });
       if (!preflight?.ok) {
-        toast.error(`Could not move thread to ${targetLabel}`, {
-          description: preflight?.error ?? `Could not reach ${targetLabel}.`,
-        });
-        return;
+        const error = preflight?.error ?? `Could not reach ${targetLabel}.`;
+        toast.error(`Could not move thread to ${targetLabel}`, { description: error });
+        return { ok: false, error };
       }
 
       // Case A: Local -> Remote
       if (!sourceRemote && targetMachine) {
         const wasRunning =
-          thread.status === 'running' ||
-          Boolean(activeRunsByThreadRef.current[threadId]) ||
-          pendingTurnStartsRef.current.has(threadId);
+          !forUserPrompt &&
+          (thread.status === 'running' ||
+            Boolean(activeRunsByThreadRef.current[threadId]) ||
+            pendingTurnStartsRef.current.has(threadId));
         if (wasRunning) {
           await stopThreadTree({
             rootThreadId: threadId,
@@ -7800,7 +7837,7 @@ const App: React.FC = () => {
         const freshTranscript = latestState.transcripts[threadId];
         const workingDir = projectRef && project ? threadWorkingDir(freshThread, project) : null;
         const normalizedMessages = normalizeHandoverMessages(loaded, targetMachine.name);
-        const shouldContinue = autoContinue || wasRunning;
+        const shouldContinue = !forUserPrompt && (autoContinue || wasRunning);
 
         const transferred = await window.orion?.remoteHandoverToMachine?.({
           targetMachineId: targetMachine.id,
@@ -7829,10 +7866,9 @@ const App: React.FC = () => {
           },
         });
         if (!transferred?.ok || !transferred.threadId) {
-          toast.error(`Could not hand over to ${targetMachine.name}`, {
-            description: transferred?.error ?? `${targetMachine.name} rejected the handover.`,
-          });
-          return;
+          const error = transferred?.error ?? `${targetMachine.name} rejected the handover.`;
+          toast.error(`Could not hand over to ${targetMachine.name}`, { description: error });
+          return { ok: false, error };
         }
         const hostThreadId = transferred.threadId;
         // Drop any duplicate mirror that a background listing may have imported first.
@@ -7846,6 +7882,7 @@ const App: React.FC = () => {
             useOrionStore.getState().deleteThread(duplicate.id);
           }
         }
+        clearPendingHandover(threadId);
         updateThread(threadId, {
           status: shouldContinue ? 'running' : freshThread.status === 'running' ? 'idle' : freshThread.status,
           agentSessionIds: {},
@@ -7862,17 +7899,17 @@ const App: React.FC = () => {
           },
         });
         if (shouldContinue) remoteThreadSync.markStarted(threadId);
-        remoteThreadSync.refreshSoon(threadId, { force: true });
+        if (!forUserPrompt) remoteThreadSync.refreshSoon(threadId, { force: true });
         toast.success(
           shouldContinue ? `Handed over to ${targetMachine.name}` : `Switched thread to ${targetMachine.name}`,
           transferred.warnings?.length ? { description: transferred.warnings[0] } : undefined
         );
-        return;
+        return { ok: true };
       }
 
       // Case B: Remote -> Local
       if (sourceRemote?.threadId && !targetMachine) {
-        const stopIfRunning = autoContinue || thread.status === 'running';
+        const stopIfRunning = !forUserPrompt && (autoContinue || thread.status === 'running');
         const pulled = await window.orion?.remoteHandoverFromMachine?.({
           sourceMachineId: sourceRemote.machineId,
           sourceThreadId: sourceRemote.threadId,
@@ -7882,12 +7919,11 @@ const App: React.FC = () => {
           stopIfRunning,
         });
         if (!pulled?.ok || !pulled.thread) {
-          toast.error(`Could not move thread from ${sourceRemote.machineName}`, {
-            description: pulled?.error ?? `Could not export from ${sourceRemote.machineName}.`,
-          });
-          return;
+          const error = pulled?.error ?? `Could not export from ${sourceRemote.machineName}.`;
+          toast.error(`Could not move thread from ${sourceRemote.machineName}`, { description: error });
+          return { ok: false, error };
         }
-        const shouldContinue = autoContinue || pulled.wasRunning === true;
+        const shouldContinue = !forUserPrompt && (autoContinue || (stopIfRunning && pulled.wasRunning === true));
         const sourceName = pulled.sourceMachineName ?? sourceRemote.machineName;
         const normalizedMessages = normalizeHandoverMessages(pulled.thread.messages ?? [], localMachineName);
         const warnings = pulled.warnings ?? [];
@@ -7921,10 +7957,14 @@ const App: React.FC = () => {
           .catch(() => {});
         remoteThreadSync.clearStarted(threadId);
         remoteActiveRunsRef.current.delete(threadId);
+        const localEdits = new Set(sourceRemote.localEditedSettings ?? []);
         const importedModelId =
-          pulled.thread.modelId && agentModelsRef.current.some((m) => m.id === pulled.thread!.modelId)
+          !localEdits.has('modelId') &&
+          pulled.thread.modelId &&
+          agentModelsRef.current.some((m) => m.id === pulled.thread!.modelId)
             ? pulled.thread.modelId
             : thread.modelId;
+        clearPendingHandover(threadId);
         useOrionStore.getState().updateThreadTranscript(threadId, () => ({
           messages: [...normalizedMessages, systemNote],
           ...(pulled.thread?.btwExchanges ? { btwExchanges: pulled.thread.btwExchanges } : {}),
@@ -7933,7 +7973,9 @@ const App: React.FC = () => {
           remote: undefined,
           status: 'idle',
           modelId: importedModelId,
-          ...(pulled.thread.accessMode ? { accessMode: pulled.thread.accessMode } : {}),
+          ...(!localEdits.has('accessMode') && pulled.thread.accessMode
+            ? { accessMode: pulled.thread.accessMode }
+            : {}),
           agentSessionIds: {},
           pendingForkProviders: undefined,
           pendingResumeContext: resumeContext,
@@ -7961,29 +8003,29 @@ const App: React.FC = () => {
           shouldContinue ? `Handed over to ${localMachineName}` : `Switched thread to ${localMachineName}`,
           warnings.length ? { description: warnings[0] } : undefined
         );
-        return;
+        return { ok: true };
       }
 
       // Case C: Remote A -> Remote B
       if (sourceRemote?.threadId && targetMachine) {
-        const shouldContinue = autoContinue || thread.status === 'running';
+        const stopIfRunning = !forUserPrompt && (autoContinue || thread.status === 'running');
+        const shouldContinue = !forUserPrompt && (autoContinue || thread.status === 'running');
         const moved = await window.orion?.remoteHandoverBetweenMachines?.({
           sourceMachineId: sourceRemote.machineId,
           sourceThreadId: sourceRemote.threadId,
           targetMachineId: targetMachine.id,
           targetMachineName: targetMachine.name,
           targetProjectId: preflight.projectId ?? 'orion:no-project',
-          stopIfRunning: shouldContinue,
+          stopIfRunning,
           autoContinue: shouldContinue,
         });
         if (!moved?.ok || !moved.threadId) {
-          toast.error(`Could not hand over to ${targetMachine.name}`, {
-            description: moved?.error ?? `Could not transfer thread to ${targetMachine.name}.`,
-          });
-          return;
+          const error = moved?.error ?? `Could not transfer thread to ${targetMachine.name}.`;
+          toast.error(`Could not hand over to ${targetMachine.name}`, { description: error });
+          return { ok: false, error };
         }
         const newHostThreadId = moved.threadId;
-        const effectiveRunning = shouldContinue || moved.wasRunning === true;
+        const effectiveRunning = !forUserPrompt && (shouldContinue || (stopIfRunning && moved.wasRunning === true));
         dismissRemoteThread(sourceRemote.machineId, sourceRemote.threadId);
         for (const duplicate of useOrionStore.getState().threads) {
           if (
@@ -7996,6 +8038,7 @@ const App: React.FC = () => {
           }
         }
         remoteThreadSync.clearStarted(threadId);
+        clearPendingHandover(threadId);
         updateThread(threadId, {
           status: effectiveRunning ? 'running' : thread.status === 'running' ? 'idle' : thread.status,
           remote: {
@@ -8003,20 +8046,26 @@ const App: React.FC = () => {
             machineName: targetMachine.name,
             threadId: newHostThreadId,
             projectId: moved.projectId ?? preflight.projectId,
-            hostSettings: remoteSettingsOf(thread),
+            hostSettings: sourceRemote.hostSettings ?? remoteSettingsOf(thread),
+            ...(sourceRemote.localEditedSettings?.length
+              ? { localEditedSettings: sourceRemote.localEditedSettings }
+              : {}),
           },
         });
         if (effectiveRunning) remoteThreadSync.markStarted(threadId);
-        remoteThreadSync.refreshSoon(threadId, { force: true });
+        if (!forUserPrompt) remoteThreadSync.refreshSoon(threadId, { force: true });
         toast.success(
           effectiveRunning ? `Handed over to ${targetMachine.name}` : `Switched thread to ${targetMachine.name}`,
           moved.warnings?.length ? { description: moved.warnings[0] } : undefined
         );
+        return { ok: true };
       }
+
+      return { ok: false, error: `Could not move thread to ${targetLabel}.` };
     } catch (error) {
-      toast.error(`Could not move thread to ${targetLabel}`, {
-        description: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      toast.error(`Could not move thread to ${targetLabel}`, { description: message });
+      return { ok: false, error: message };
     } finally {
       setHandingOverByThread((prev) => {
         if (!(threadId in prev)) return prev;
@@ -8034,6 +8083,7 @@ const App: React.FC = () => {
       toast.error('This is a read-only subagent transcript. Steer from the parent thread.');
       return;
     }
+    if (handingOverByThread[selectedThreadId]) return;
     // Guard against being used directly as an event handler (onClick passes
     // the event as the first argument) — only real strings override the draft.
     const forcedText = typeof overrideText === 'string' ? overrideText : null;
@@ -8087,6 +8137,119 @@ const App: React.FC = () => {
         return;
       }
       composerDraft.setText('');
+      return;
+    }
+
+    // Deferred handover for an idle started thread: the user switched machines
+    // in the dropdown and is now sending their prompt. Transfer the thread
+    // first, then dispatch the prompt on the destination machine.
+    const threadCurrentlyRunning =
+      isSending ||
+      selectedThread.status === 'running' ||
+      pendingTurnStartsRef.current.has(selectedThreadId);
+    const activePendingHandover = resolvePendingHandoverTarget(
+      selectedThread.remote?.machineId ?? null,
+      pendingHandoverByThread[selectedThreadId],
+      {
+        isStarted: selectedThread.summary.messageCount > 0 || Boolean(selectedThread.remote?.threadId),
+        isRunning: threadCurrentlyRunning,
+      }
+    );
+    if (activePendingHandover) {
+      const submittedThreadId = selectedThreadId;
+      let targetMachine: RemoteMachineEntry | null = null;
+      if (activePendingHandover.machineId !== null) {
+        targetMachine =
+          remoteMachines.find((candidate) => candidate.id === activePendingHandover.machineId) ?? null;
+        if (!targetMachine) {
+          clearPendingHandover(submittedThreadId);
+          toast.error(`${activePendingHandover.machineName} is no longer paired.`);
+          return;
+        }
+        if (targetMachine.status !== 'connected') {
+          const currentLabel = selectedThread.remote?.machineName ?? localMachineName;
+          toast.error(
+            `${targetMachine.name} is offline — reconnect it or switch back to ${currentLabel} to send.`
+          );
+          return;
+        }
+      }
+      const submittedInput = draftText;
+      const submittedAttachments = draftAttachments;
+      const targetLabel = targetMachine ? targetMachine.name : localMachineName;
+      composerDraft.updateThreadDraft(submittedThreadId, () => ({ text: '', attachments: [] }));
+      composerDraft.setStarting(submittedThreadId, true);
+      const handoverTurn = pendingTurnPlaceholders(selectedThread, promptText, submittedAttachments);
+      if (handoverTurn) {
+        handoverTurn.runMessage.statusText = `Handing over to ${targetLabel}…`;
+        pinThreadToBottom(submittedThreadId);
+        pendingTurns.set(submittedThreadId, handoverTurn);
+      }
+      const handoverResult = await handleHandoverThread(submittedThreadId, targetMachine, {
+        autoContinue: false,
+        forUserPrompt: true,
+      });
+      if (!handoverResult.ok) {
+        if (handoverTurn) pendingTurns.clear(submittedThreadId, handoverTurn);
+        composerDraft.setStarting(submittedThreadId, false);
+        restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
+        return;
+      }
+      setEditingMessages((current) => {
+        if (!(submittedThreadId in current)) return current;
+        const { [submittedThreadId]: _cleared, ...rest } = current;
+        return rest;
+      });
+      const handedThread = useOrionStore.getState().threads.find((candidate) => candidate.id === submittedThreadId);
+      if (!handedThread) {
+        if (handoverTurn) pendingTurns.clear(submittedThreadId, handoverTurn);
+        composerDraft.setStarting(submittedThreadId, false);
+        return;
+      }
+      if (handedThread.remote) {
+        if (handoverTurn) pendingTurns.clear(submittedThreadId, handoverTurn);
+        const result = await startRemoteTurn(submittedThreadId, promptText, submittedAttachments);
+        composerDraft.setStarting(submittedThreadId, false);
+        composerDraft.flush();
+        if (!result.ok) {
+          restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
+          toast.error(result.error ?? `${handedThread.remote.machineName} could not start the agent.`);
+          return;
+        }
+        setModelPickerOpen(false);
+        setCodexSettingsOpen(false);
+        setAccessModeOpen(false);
+        return;
+      }
+      const localTurn = handoverTurn
+        ? {
+            ...handoverTurn,
+            runMessage: { ...handoverTurn.runMessage, statusText: "I'm working on this now." },
+          }
+        : null;
+      if (localTurn) pendingTurns.set(submittedThreadId, localTurn);
+      let result: { ok: boolean; error?: string };
+      try {
+        const turnStart = startTurnForThread(submittedThreadId, promptText, submittedAttachments);
+        composerDraft.flush();
+        result = await turnStart;
+      } catch (error) {
+        if (localTurn) pendingTurns.clear(submittedThreadId, localTurn);
+        composerDraft.setStarting(submittedThreadId, false);
+        restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
+        toast.error(error instanceof Error ? error.message : 'The agent turn could not start');
+        return;
+      }
+      if (localTurn) pendingTurns.clear(submittedThreadId, localTurn);
+      composerDraft.setStarting(submittedThreadId, false);
+      if (!result.ok) {
+        restoreComposerDraft(submittedThreadId, submittedInput, submittedAttachments);
+        toast.error(result.error);
+        return;
+      }
+      setModelPickerOpen(false);
+      setCodexSettingsOpen(false);
+      setAccessModeOpen(false);
       return;
     }
 
@@ -11414,11 +11577,13 @@ const App: React.FC = () => {
                 : 'Subagent threads stay on their parent thread’s machine.'
             }
             handingOverTo={handingOverByThread[selectedThread.id] ?? null}
+            pendingTarget={pendingHandoverByThread[selectedThread.id] ?? null}
             onChange={(machine) =>
               updateThread(selectedThread.id, {
                 remote: machine ? { machineId: machine.id, machineName: machine.name } : undefined,
               })
             }
+            onStageHandover={(machine) => stageThreadHandover(selectedThread.id, machine)}
             onHandover={(machine, options) => void handleHandoverThread(selectedThread.id, machine, options)}
             onManage={openRemoteControlSettings}
           />

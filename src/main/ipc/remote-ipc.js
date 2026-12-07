@@ -385,7 +385,7 @@ export function registerRemoteIpc({
         machineId: targetMachineId,
         projectId: targetProjectId,
         compressed: exported.compressed,
-        autoContinue: autoContinue || exported.wasRunning === true,
+        autoContinue: autoContinue || (stopIfRunning && exported.wasRunning === true),
       });
       if (!imported.ok) return imported;
       await handoverFinalizeRemote({

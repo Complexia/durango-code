@@ -7,6 +7,44 @@ import type { Message } from '../store';
 
 export const HANDOVER_CONTEXT_MAX_CHARS = 100_000;
 
+export type PendingHandoverTarget = {
+  /** Target machine id, or `null` when handing over back to this (local) machine. */
+  machineId: string | null;
+  machineName: string;
+};
+
+/**
+ * Returns the active deferred handover target for an idle started thread, or
+ * `null` when the thread is fresh, actively running, or already on that machine.
+ */
+export const resolvePendingHandoverTarget = (
+  actualMachineId: string | null,
+  pendingTarget: PendingHandoverTarget | null | undefined,
+  options: { isStarted: boolean; isRunning: boolean }
+): PendingHandoverTarget | null => {
+  if (!options.isStarted || options.isRunning || !pendingTarget) return null;
+  if (pendingTarget.machineId === actualMachineId) return null;
+  return pendingTarget;
+};
+
+/**
+ * Computes the next staged handover target when the user picks a machine on an
+ * idle started thread. Picking the thread's actual current machine clears the
+ * staged handover (`null`).
+ */
+export const nextPendingHandoverState = (
+  actualMachineId: string | null,
+  selectedMachine: { id: string; name: string } | null,
+  localName: string
+): PendingHandoverTarget | null => {
+  const nextMachineId = selectedMachine?.id ?? null;
+  if (nextMachineId === actualMachineId) return null;
+  return {
+    machineId: nextMachineId,
+    machineName: selectedMachine?.name ?? localName,
+  };
+};
+
 export type HandoverGitSummary = {
   branch?: string | null;
   unpushedCount?: number;
