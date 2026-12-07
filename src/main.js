@@ -99,6 +99,7 @@ import {
   resolveChromeBridgeSocketPath,
   resolveChromeBridgeTokenPath,
   resolveStableChromeExtensionDir,
+  shouldAutoInstallChromeNativeHost,
 } from './main/browser/chrome-bridge.js';
 import chromeNativeHostSource from './chrome-native-host.cjs?raw';
 import { browserScreenshotsDirectory } from './main/browser/security.js';
@@ -1391,6 +1392,8 @@ ipcMain.handle('browser:setVisible', (_event, visible) => getBrowserManagerInsta
 // -------------------- Durango Chrome Extension Bridge --------------------
 let chromeBridge = null;
 let chromeBridgeInitPromise = null;
+let chromeNativeHostAutoInstallPromise = null;
+let lastChromeNativeHostError = null;
 const getRawChromeExtensionDir = () =>
   chromeExtensionDirectory({
     isPackaged: app.isPackaged,
@@ -1402,6 +1405,49 @@ const getStableChromeExtensionDir = async () =>
     sourceDir: getRawChromeExtensionDir(),
     userDataDir: app.getPath('userData'),
   });
+const ensureChromeNativeHostAutoInstalled = (bridge) => {
+  if (!chromeNativeHostAutoInstallPromise) {
+    chromeNativeHostAutoInstallPromise = (async () => {
+      try {
+        const userDataDir = app.getPath('userData');
+        const initialHostInstalled = app.isPackaged
+          ? false
+          : getChromeExtensionStatus({ userDataDir, bridge }).nativeHostInstalled;
+        if (
+          !shouldAutoInstallChromeNativeHost({
+            isPackaged: app.isPackaged,
+            env: process.env,
+            nativeHostInstalled: initialHostInstalled,
+          })
+        ) {
+          return;
+        }
+        const tokenPath = resolveChromeBridgeTokenPath({ userDataDir, socketPath: bridge.socketPath });
+        const installed = await installChromeNativeHost({
+          userDataDir,
+          socketPath: bridge.socketPath,
+          tokenPath,
+          authToken: bridge.authToken,
+          shimSource: chromeNativeHostSource,
+          execPath: process.execPath,
+        });
+        if (!installed.ok) {
+          lastChromeNativeHostError = installed.error ?? 'Could not install the Native Messaging host.';
+          console.warn('Could not auto-install Chrome Native Messaging host:', lastChromeNativeHostError);
+          return;
+        }
+        lastChromeNativeHostError = null;
+        if (installed.changed) {
+          sendToAllWindows('browser:chromeState', bridge.status());
+        }
+      } catch (error) {
+        lastChromeNativeHostError = error?.message ?? String(error);
+        console.warn('Could not auto-install Chrome Native Messaging host:', error);
+      }
+    })();
+  }
+  return chromeNativeHostAutoInstallPromise;
+};
 const ensureChromeBridge = async () => {
   if (!chromeBridgeInitPromise) {
     chromeBridgeInitPromise = (async () => {
@@ -1418,6 +1464,7 @@ const ensureChromeBridge = async () => {
       await chromeBridge.start().catch((error) => {
         console.error('Failed to start Chrome extension bridge:', error);
       });
+      void ensureChromeNativeHostAutoInstalled(chromeBridge);
       return chromeBridge;
     })();
     chromeBridgeInitPromise.catch(() => {
@@ -1435,10 +1482,12 @@ const currentChromeStatus = async () =>
     userDataDir: app.getPath('userData'),
     bridge: chromeBridge,
     extensionDir: await getStableChromeExtensionDir(),
+    nativeHostError: lastChromeNativeHostError,
   });
 
 ipcMain.handle('browser:chromeStatus', async () => {
-  await ensureChromeBridge();
+  const bridge = await ensureChromeBridge();
+  await ensureChromeNativeHostAutoInstalled(bridge);
   return currentChromeStatus();
 });
 ipcMain.handle('browser:installChromeHost', async () => {
@@ -1454,14 +1503,18 @@ ipcMain.handle('browser:installChromeHost', async () => {
       shimSource: chromeNativeHostSource,
       execPath: process.execPath,
     });
+    lastChromeNativeHostError = installed.ok
+      ? null
+      : installed.error ?? 'Could not install the Native Messaging host.';
     const status = await currentChromeStatus();
     sendToAllWindows('browser:chromeState', bridge.status());
     if (!installed.ok) {
-      return { ok: false, error: installed.error ?? 'Could not install the Native Messaging host.', status };
+      return { ok: false, error: lastChromeNativeHostError, status };
     }
     return { ok: true, status };
   } catch (error) {
-    return { ok: false, error: error?.message ?? String(error) };
+    lastChromeNativeHostError = error?.message ?? String(error);
+    return { ok: false, error: lastChromeNativeHostError };
   }
 });
 ipcMain.handle('browser:openChromeExtensionFolder', async () => {

@@ -17,16 +17,24 @@ import {
   DURANGO_CHROME_EXTENSION_ID,
   MAX_HOST_TO_EXTENSION_BYTES,
   NATIVE_HOST_NAME,
+  buildNativeHostManifest,
   chromeNativeMessagingManifestDirs,
   createChromeBridge,
+  detectInstalledChromeExtension,
   ensureChromeBridgeAuthToken,
   ensureVerifiedOwnerDir,
   extensionIdFromPublicKey,
+  getAllowedChromeExtensionIds,
   getChromeExtensionStatus,
   installChromeNativeHost,
   resolveChromeBridgeSocketPath,
+  resolveChromeWebStoreUrl,
   resolveStableChromeExtensionDir,
+  shouldAutoInstallChromeNativeHost,
+  supportedChromiumBrowsers,
 } from '../src/main/browser/chrome-bridge.js';
+import { createChromeWsServer } from '../src/main/browser/ws-transport.js';
+import { packageChromeExtension } from './package-chrome-extension.mjs';
 import {
   BROWSER_TOOL_NAMES,
   READ_ONLY_BROWSER_TOOL_NAMES,
@@ -368,6 +376,307 @@ try {
           : { status: 1, stdout: '' },
     });
     assert.equal(winStatusValidReg.nativeHostInstalled, true, 'Windows status true when registry points to valid manifest');
+
+    // 3b. Idempotent install, multi-browser discovery (macOS/Linux/Windows including Arc/Brave/Edge/Chromium),
+    //     auto-install policy, dual Web Store + unpacked extension IDs, profile extension detection, and CWS packager
+    {
+      // Idempotency: second identical install reports changed: false and leaves mtime untouched
+      const idemUserData = path.join(testRoot, 'idemUserData');
+      const idemManifestDir = path.join(testRoot, 'idemManifests');
+      const firstInstall = await installChromeNativeHost({
+        userDataDir: idemUserData,
+        socketPath: path.join(testRoot, 'idem.sock'),
+        shimSource,
+        execPath: '/usr/bin/durango-code',
+        platform: 'linux',
+        manifestDirs: [idemManifestDir],
+      });
+      assert.equal(firstInstall.ok, true);
+      assert.equal(firstInstall.changed, true, 'first native host install writes files');
+      const manifestMtime1 = (await fs.stat(firstInstall.manifestPaths[0])).mtimeMs;
+      await sleep(20);
+      const secondInstall = await installChromeNativeHost({
+        userDataDir: idemUserData,
+        socketPath: path.join(testRoot, 'idem.sock'),
+        shimSource,
+        execPath: '/usr/bin/durango-code',
+        platform: 'linux',
+        manifestDirs: [idemManifestDir],
+      });
+      assert.equal(secondInstall.ok, true);
+      assert.equal(secondInstall.changed, false, 'repeat native host install is idempotent');
+      const manifestMtime2 = (await fs.stat(secondInstall.manifestPaths[0])).mtimeMs;
+      assert.equal(manifestMtime2, manifestMtime1, 'idempotent install does not rewrite unchanged manifest');
+
+      // Auto-install policy matrix
+      assert.equal(shouldAutoInstallChromeNativeHost({ isPackaged: true, nativeHostInstalled: true, env: {} }), true);
+      assert.equal(shouldAutoInstallChromeNativeHost({ isPackaged: true, nativeHostInstalled: false, env: {} }), true);
+      assert.equal(shouldAutoInstallChromeNativeHost({ isPackaged: false, nativeHostInstalled: false, env: {} }), true);
+      assert.equal(shouldAutoInstallChromeNativeHost({ isPackaged: false, nativeHostInstalled: true, env: {} }), false);
+      assert.equal(
+        shouldAutoInstallChromeNativeHost({ isPackaged: false, nativeHostInstalled: false, env: { ORION_DEV_USER_DATA: '/tmp/dev' } }),
+        false,
+        'isolated scratch dev profile skips auto-install'
+      );
+      assert.equal(
+        shouldAutoInstallChromeNativeHost({ isPackaged: true, nativeHostInstalled: false, env: { DURANGO_AUTO_INSTALL_CHROME_HOST: '0' } }),
+        false,
+        'explicit env override disables auto-install'
+      );
+      assert.equal(
+        shouldAutoInstallChromeNativeHost({ isPackaged: false, nativeHostInstalled: true, env: { DURANGO_AUTO_INSTALL_CHROME_HOST: '1' } }),
+        true,
+        'explicit env override forces auto-install'
+      );
+
+      // Multi-browser discovery across macOS, Linux, and Windows (including Arc, Brave, Edge, Chromium)
+      const macHome = path.join(testRoot, 'macHome');
+      const macAppSupport = path.join(macHome, 'Library', 'Application Support');
+      for (const rel of [
+        'Google/Chrome',
+        'Chromium',
+        'BraveSoftware/Brave-Browser',
+        'Arc/User Data',
+        'Microsoft Edge',
+      ]) {
+        await fs.mkdir(path.join(macAppSupport, rel), { recursive: true });
+      }
+      const macDirs = chromeNativeMessagingManifestDirs({ homeDir: macHome, platform: 'darwin', env: {} });
+      assert.ok(macDirs.some((d) => d.includes('Google/Chrome/NativeMessagingHosts')));
+      assert.ok(macDirs.some((d) => d.includes('Chromium/NativeMessagingHosts')));
+      assert.ok(macDirs.some((d) => d.includes('BraveSoftware/Brave-Browser/NativeMessagingHosts')));
+      assert.ok(macDirs.some((d) => d.includes('Arc/User Data/NativeMessagingHosts')));
+      assert.ok(macDirs.some((d) => d.includes('Microsoft Edge/NativeMessagingHosts')));
+
+      const linuxXdg = path.join(testRoot, 'linuxXdg');
+      for (const rel of ['chromium', 'BraveSoftware/Brave-Browser', 'microsoft-edge', 'google-chrome-unstable']) {
+        await fs.mkdir(path.join(linuxXdg, rel), { recursive: true });
+      }
+      const linuxDirs = chromeNativeMessagingManifestDirs({
+        homeDir: testRoot,
+        platform: 'linux',
+        env: { XDG_CONFIG_HOME: linuxXdg },
+      });
+      assert.ok(linuxDirs.some((d) => d.includes('google-chrome/NativeMessagingHosts')));
+      assert.ok(linuxDirs.some((d) => d.includes('google-chrome-unstable/NativeMessagingHosts')));
+      assert.ok(linuxDirs.some((d) => d.includes('chromium/NativeMessagingHosts')));
+      assert.ok(linuxDirs.some((d) => d.includes('BraveSoftware/Brave-Browser/NativeMessagingHosts')));
+      assert.ok(linuxDirs.some((d) => d.includes('microsoft-edge/NativeMessagingHosts')));
+
+      const winLocalAppData = path.join(testRoot, 'winLocalAppData');
+      await fs.mkdir(
+        path.join(winLocalAppData, 'Packages', 'TheBrowserCompany.Arc_ttt1ap7aakyb4', 'LocalCache', 'Local', 'Arc', 'User Data'),
+        { recursive: true }
+      );
+      const winBrowsers = supportedChromiumBrowsers({
+        homeDir: testRoot,
+        platform: 'win32',
+        env: { LOCALAPPDATA: winLocalAppData },
+      });
+      assert.ok(winBrowsers.some((b) => b.name === 'Google Chrome'));
+      assert.ok(winBrowsers.some((b) => b.name === 'Brave'));
+      assert.ok(winBrowsers.some((b) => b.name === 'Microsoft Edge'));
+      assert.ok(winBrowsers.some((b) => b.name === 'Chromium'));
+      assert.ok(winBrowsers.some((b) => b.name === 'Arc'), 'Arc MSIX user data dir detected on Windows');
+
+      // Dual ID support: Web Store ID + unpacked ID both authorized in manifest and WS server
+      const fakeWebStoreId = 'bcdefghijklmnopabcdefghijklmnopa';
+      const dualEnv = { DURANGO_CHROME_WEB_STORE_EXTENSION_ID: fakeWebStoreId };
+      const allowedDual = getAllowedChromeExtensionIds({ env: dualEnv });
+      assert.deepEqual(allowedDual, [fakeWebStoreId, DURANGO_CHROME_EXTENSION_ID]);
+      assert.equal(
+        resolveChromeWebStoreUrl({ env: dualEnv }),
+        `https://chromewebstore.google.com/detail/durango-code-browser-bridge/${fakeWebStoreId}`
+      );
+      const dualManifest = buildNativeHostManifest({ launcherPath: '/bin/host', env: dualEnv });
+      assert.deepEqual(dualManifest.allowed_origins, [
+        `chrome-extension://${fakeWebStoreId}/`,
+        `chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`,
+      ]);
+      // Existing single-ID manifest is treated as stale when a Web Store ID is configured
+      const staleWithCws = getChromeExtensionStatus({
+        userDataDir: idemUserData,
+        platform: 'linux',
+        env: dualEnv,
+        manifestDirs: [idemManifestDir],
+        browserUserDataDirs: [],
+      });
+      assert.equal(
+        staleWithCws.nativeHostInstalled,
+        false,
+        'manifest missing newly configured Web Store ID must trigger refresh'
+      );
+      // Re-installing refreshes allowed_origins to include both IDs
+      const refreshedDual = await installChromeNativeHost({
+        userDataDir: idemUserData,
+        socketPath: path.join(testRoot, 'idem.sock'),
+        shimSource,
+        execPath: '/usr/bin/durango-code',
+        platform: 'linux',
+        env: dualEnv,
+        manifestDirs: [idemManifestDir],
+      });
+      assert.equal(refreshedDual.ok, true);
+      assert.equal(refreshedDual.changed, true);
+      const validWithCws = getChromeExtensionStatus({
+        userDataDir: idemUserData,
+        platform: 'linux',
+        env: dualEnv,
+        manifestDirs: [idemManifestDir],
+        browserUserDataDirs: [],
+      });
+      assert.equal(validWithCws.nativeHostInstalled, true);
+      assert.equal(validWithCws.webStoreExtensionId, fakeWebStoreId);
+      assert.ok(validWithCws.webStoreUrl.includes(fakeWebStoreId));
+
+      // WS transport accepts both unpacked ID and Web Store ID origins and rejects unknown IDs
+      const dualWs = createChromeWsServer({
+        authToken: 'dual-ws-secret',
+        expectedExtensionIds: [fakeWebStoreId, DURANGO_CHROME_EXTENSION_ID],
+      });
+      const { port: dualWsPort } = await dualWs.start();
+      const probeUpgrade = (origin) =>
+        new Promise((resolve) => {
+          const sock = net.createConnection({ host: '127.0.0.1', port: dualWsPort }, () => {
+            const key = Buffer.from('0123456789abcdef').toString('base64');
+            sock.write(
+              `GET / HTTP/1.1\r\nHost: 127.0.0.1:${dualWsPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\nOrigin: ${origin}\r\n\r\n`
+            );
+          });
+          let head = '';
+          sock.on('data', (chunk) => {
+            head += chunk.toString('utf8');
+            if (head.includes('\r\n\r\n')) {
+              sock.destroy();
+              resolve(head.split('\r\n')[0]);
+            }
+          });
+          sock.on('error', () => resolve('ERROR'));
+        });
+      assert.match(await probeUpgrade(`chrome-extension://${fakeWebStoreId}`), /101 Switching Protocols/);
+      assert.match(await probeUpgrade(`chrome-extension://${DURANGO_CHROME_EXTENSION_ID}`), /101 Switching Protocols/);
+      assert.match(await probeUpgrade('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), /403 Forbidden/);
+      await dualWs.close();
+
+      // Extension profile detection & setupState transitions
+      const fakeBrowserRoot = path.join(testRoot, 'fakeChromiumProfile');
+      const fakeDefaultProfile = path.join(fakeBrowserRoot, 'Default');
+      await fs.mkdir(fakeDefaultProfile, { recursive: true });
+      const existingUnpackedDir = path.join(codeDir, 'extensions', 'chrome');
+
+      // 1) Neither host nor extension
+      const stBothMissing = getChromeExtensionStatus({
+        platform: 'linux',
+        manifestDirs: [path.join(testRoot, 'emptyManifests')],
+        browserUserDataDirs: [{ name: 'Chromium', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(stBothMissing.nativeHostInstalled, false);
+      assert.equal(stBothMissing.extensionInstalled, false);
+      assert.equal(stBothMissing.setupState, 'missing-host-and-extension');
+
+      // 2) Extension installed (unpacked in Preferences) before native host
+      await fs.writeFile(
+        path.join(fakeDefaultProfile, 'Preferences'),
+        JSON.stringify({
+          extensions: {
+            settings: {
+              [DURANGO_CHROME_EXTENSION_ID]: { state: 1, path: existingUnpackedDir },
+            },
+          },
+        })
+      );
+      const stMissingHost = getChromeExtensionStatus({
+        platform: 'linux',
+        manifestDirs: [path.join(testRoot, 'emptyManifests')],
+        browserUserDataDirs: [{ name: 'Chromium', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(stMissingHost.nativeHostInstalled, false);
+      assert.equal(stMissingHost.extensionInstalled, true);
+      assert.equal(stMissingHost.extensionEnabled, true);
+      assert.deepEqual(stMissingHost.extensionBrowsers, ['Chromium']);
+      assert.equal(stMissingHost.setupState, 'missing-host');
+
+      // 3) Both host and enabled extension installed, bridge not yet connected
+      const stWaiting = getChromeExtensionStatus({
+        platform: 'linux',
+        manifestDirs: [idemManifestDir],
+        browserUserDataDirs: [{ name: 'Chromium', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(stWaiting.nativeHostInstalled, true);
+      assert.equal(stWaiting.extensionInstalled, true);
+      assert.equal(stWaiting.setupState, 'waiting-for-connection');
+
+      // 4) Extension installed but disabled (state: 0)
+      await fs.writeFile(
+        path.join(fakeDefaultProfile, 'Preferences'),
+        JSON.stringify({
+          extensions: {
+            settings: {
+              [DURANGO_CHROME_EXTENSION_ID]: { state: 0, disable_reasons: [1], path: existingUnpackedDir },
+            },
+          },
+        })
+      );
+      const stDisabled = getChromeExtensionStatus({
+        platform: 'linux',
+        manifestDirs: [idemManifestDir],
+        browserUserDataDirs: [{ name: 'Chromium', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(stDisabled.extensionInstalled, true);
+      assert.equal(stDisabled.extensionEnabled, false);
+      assert.equal(stDisabled.setupState, 'extension-disabled');
+
+      // 5) Deleted unpacked path does not produce a false positive
+      await fs.writeFile(
+        path.join(fakeDefaultProfile, 'Preferences'),
+        JSON.stringify({
+          extensions: {
+            settings: {
+              [DURANGO_CHROME_EXTENSION_ID]: { state: 1, path: path.join(testRoot, 'nonexistent-ext-dir') },
+            },
+          },
+        })
+      );
+      const stDeletedPath = getChromeExtensionStatus({
+        platform: 'linux',
+        manifestDirs: [idemManifestDir],
+        browserUserDataDirs: [{ name: 'Chromium', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(stDeletedPath.extensionInstalled, false);
+      assert.equal(stDeletedPath.setupState, 'missing-extension');
+
+      // 6) Packed Web Store extension detected via Extensions/<storeId>/<version>/manifest.json
+      const packedDir = path.join(fakeDefaultProfile, 'Extensions', fakeWebStoreId, '1.2.4_0');
+      await fs.mkdir(packedDir, { recursive: true });
+      await fs.writeFile(path.join(packedDir, 'manifest.json'), JSON.stringify({ name: 'Durango Code Browser Bridge', version: '1.2.4' }));
+      const detectedPacked = detectInstalledChromeExtension({
+        env: dualEnv,
+        browserUserDataDirs: [{ name: 'Google Chrome', userDataDir: fakeBrowserRoot }],
+      });
+      assert.equal(detectedPacked.installed, true);
+      assert.equal(detectedPacked.enabled, true);
+      assert.deepEqual(detectedPacked.browsers, ['Google Chrome']);
+      assert.deepEqual(detectedPacked.extensionIds, [fakeWebStoreId]);
+
+      // 7) Reproducible Chrome Web Store zip packaging (strips key, deterministic SHA-256)
+      const zipOut1 = path.join(testRoot, 'cws-pack-1.zip');
+      const zipOut2 = path.join(testRoot, 'cws-pack-2.zip');
+      const pack1 = await packageChromeExtension({ outPath: zipOut1 });
+      const pack2 = await packageChromeExtension({ outPath: zipOut2 });
+      assert.equal(pack1.keyStripped, true);
+      assert.equal(pack1.sha256, pack2.sha256, 'packaging produces bit-for-bit reproducible zip');
+      assert.equal(pack1.unpackedExtensionId, DURANGO_CHROME_EXTENSION_ID);
+      assert.ok(pack1.files.includes('manifest.json'));
+      assert.ok(pack1.files.includes('background.js'));
+      assert.ok(pack1.files.includes('popup.html'));
+      assert.ok(pack1.files.includes('icon-128.png'));
+      assert.ok(!pack1.files.some((f) => f.endsWith('.md') || f.startsWith('.')));
+      // Verify source manifest still retains its pinned key
+      const srcManifestAfterPack = JSON.parse(
+        await fs.readFile(path.join(codeDir, 'extensions', 'chrome', 'manifest.json'), 'utf8')
+      );
+      assert.ok(typeof srcManifestAfterPack.key === 'string' && srcManifestAfterPack.key.length > 100);
+    }
   }
 
   // 4. Real extensions/chrome/background.js MV3 worker tests (Take Over, canceled_by_user,

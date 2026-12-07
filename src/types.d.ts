@@ -1715,10 +1715,26 @@ type OrionCodexBrowserIntegrationStatus = {
     sharedTabCount: number;
   };
 
+  type OrionChromeSetupState =
+    | 'connected'
+    | 'missing-host-and-extension'
+    | 'missing-host'
+    | 'missing-extension'
+    | 'extension-disabled'
+    | 'waiting-for-connection';
+
   type OrionChromeExtensionStatus = OrionChromeBridgeState & {
     nativeHostInstalled: boolean;
     nativeHostPaths: string[];
+    nativeHostError?: string | null;
+    extensionInstalled?: boolean;
+    extensionEnabled?: boolean | null;
+    extensionBrowsers?: string[];
+    setupState?: OrionChromeSetupState;
     extensionId: string;
+    allowedExtensionIds?: string[];
+    webStoreExtensionId?: string;
+    webStoreUrl?: string;
     extensionDir: string;
     extensionVersion?: string | null;
     expectedExtensionVersion?: string | null;

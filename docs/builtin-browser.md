@@ -54,10 +54,15 @@ any `cN` tab ID from `browser_status`):
   `com.complexia.orion.chrome_bridge` via Chrome Native Messaging →
   `src/chrome-native-host.cjs` (4-byte LE length-prefixed JSON ↔ NDJSON) →
   `src/main/browser/chrome-bridge.js` Unix socket / Windows named pipe.
-- **Deterministic ID:** `extensions/chrome/manifest.json` pins an RSA-2048
-  public `key` so unpacked loads always get the deterministic extension ID
-  `DURANGO_CHROME_EXTENSION_ID`, matching `allowed_origins` in the installed
-  Native Messaging manifest.
+- **Deterministic ID & Chrome Web Store:** `extensions/chrome/manifest.json`
+  pins an RSA-2048 public `key` so unpacked loads always get the deterministic
+  extension ID `DURANGO_CHROME_UNPACKED_EXTENSION_ID`. When a Chrome Web Store
+  ID is configured in `src/shared/chrome-extension-config.js`, both IDs are
+  authorized in Native Messaging `allowed_origins` and the loopback WebSocket
+  server. The desktop app automatically installs/refreshes the Native Messaging
+  host silently on launch across Chrome, Brave, Edge, Arc, and Chromium. See
+  `docs/chrome-web-store-listing.md` and `bun run package:chrome-extension` for
+  Chrome Web Store packaging and publishing.
 - **Tab isolation & safety:** Agent-opened Chrome tabs (`cN`) live in a blue
   `"Durango"` tab group, respect Take over / Hand back from the extension popup,
   and auto-close after idle or thread finish. Existing user Chrome tabs are

@@ -12,6 +12,7 @@
   "scripts": {
     "start": "electron-forge start",
     "package": "electron-forge package",
+    "package:chrome-extension": "node --no-warnings scripts/package-chrome-extension.mjs",
     "make": "electron-forge make",
     "deploy": "node scripts/deploy.mjs",
     "test:unit": "node scripts/run-tests.mjs --unit",
@@ -60,6 +61,7 @@
     "test:browser-playbooks": "node --no-warnings scripts/test-browser-playbooks.mjs",
     "test:browser-motor-cortex": "node --no-warnings scripts/test-browser-motor-cortex.mjs",
     "test:chrome-bridge": "node --no-warnings scripts/test-chrome-bridge.mjs",
+    "test:chrome-extension-setup": "bun scripts/test-chrome-extension-setup.ts",
     "test:app-tools": "node scripts/run-electron-test.mjs scripts/test-app-tools.mjs",
     "test:devices": "node scripts/run-electron-test.mjs scripts/test-devices.mjs",
     "test:durango-dispatch": "node --no-warnings --experimental-strip-types scripts/test-durango-dispatch.mjs",

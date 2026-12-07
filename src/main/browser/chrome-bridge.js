@@ -1,7 +1,7 @@
 // Main-process bridge to the open-source Durango Chrome Extension
 // (extensions/chrome/) over Native Messaging -> local socket (src/chrome-native-host.cjs).
 // Pure Node (no Electron imports) so unit tests run directly under Node.
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
@@ -9,6 +9,17 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { promisify } from 'node:util';
+import {
+  DURANGO_CHROME_EXTENSION_ID,
+  DURANGO_CHROME_UNPACKED_EXTENSION_ID,
+  DURANGO_CHROME_WEB_STORE_EXTENSION_ID,
+  DURANGO_CHROME_WEB_STORE_URL,
+  NATIVE_HOST_NAME,
+  getAllowedChromeExtensionIds,
+  resolveChromeWebStoreExtensionId,
+  resolveChromeWebStoreUrl,
+} from '../../shared/chrome-extension-config.js';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
   USER_OWNER,
@@ -39,11 +50,19 @@ import { handleScreencastFrame, stopCompositorStream } from './compositor-stream
 import { compileTrajectoryToPlaybook, savePlaybook } from './playbooks.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
-export const NATIVE_HOST_NAME = 'com.complexia.orion.chrome_bridge';
-// Deterministic extension ID derived from the RSA-2048 public key in
-// code/extensions/chrome/manifest.json.
-export const DURANGO_CHROME_EXTENSION_ID = 'eniemklcapmpgpcfhakjkaphfnbhamol';
+export {
+  DURANGO_CHROME_EXTENSION_ID,
+  DURANGO_CHROME_UNPACKED_EXTENSION_ID,
+  DURANGO_CHROME_WEB_STORE_EXTENSION_ID,
+  DURANGO_CHROME_WEB_STORE_URL,
+  NATIVE_HOST_NAME,
+  getAllowedChromeExtensionIds,
+  resolveChromeWebStoreExtensionId,
+  resolveChromeWebStoreUrl,
+};
 export const MAX_HOST_TO_EXTENSION_BYTES = 1024 * 1024;
+
+const execFileAsync = promisify(execFile);
 
 const UNIX_SOCKET_MAX_PATH_BYTES = 100;
 const RPC_DEFAULT_TIMEOUT_MS = 15_000;
@@ -271,6 +290,172 @@ export const resolveStableChromeExtensionDir = async ({
 };
 
 /**
+ * Supported Chromium-based browsers and their profile/NativeMessagingHosts locations
+ * across macOS, Linux, and Windows (Chrome, Chrome Beta/Canary, Chromium, Brave,
+ * Arc, and Microsoft Edge).
+ */
+export const supportedChromiumBrowsers = ({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+} = {}) => {
+  if (platform === 'darwin') {
+    const appSupport = path.join(homeDir, 'Library', 'Application Support');
+    return [
+      {
+        name: 'Google Chrome',
+        userDataDir: path.join(appSupport, 'Google', 'Chrome'),
+        nativeMessagingDir: path.join(appSupport, 'Google', 'Chrome', 'NativeMessagingHosts'),
+        primary: true,
+      },
+      {
+        name: 'Google Chrome Canary',
+        userDataDir: path.join(appSupport, 'Google', 'Chrome Canary'),
+        nativeMessagingDir: path.join(appSupport, 'Google', 'Chrome Canary', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Google Chrome Beta',
+        userDataDir: path.join(appSupport, 'Google', 'Chrome Beta'),
+        nativeMessagingDir: path.join(appSupport, 'Google', 'Chrome Beta', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Chromium',
+        userDataDir: path.join(appSupport, 'Chromium'),
+        nativeMessagingDir: path.join(appSupport, 'Chromium', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Brave',
+        userDataDir: path.join(appSupport, 'BraveSoftware', 'Brave-Browser'),
+        nativeMessagingDir: path.join(appSupport, 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Arc',
+        userDataDir: path.join(appSupport, 'Arc', 'User Data'),
+        nativeMessagingDir: path.join(appSupport, 'Arc', 'User Data', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Microsoft Edge',
+        userDataDir: path.join(appSupport, 'Microsoft Edge'),
+        nativeMessagingDir: path.join(appSupport, 'Microsoft Edge', 'NativeMessagingHosts'),
+        primary: false,
+      },
+    ];
+  }
+  if (platform === 'linux') {
+    const configDir =
+      typeof env?.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()
+        ? env.XDG_CONFIG_HOME.trim()
+        : path.join(homeDir, '.config');
+    return [
+      {
+        name: 'Google Chrome',
+        userDataDir: path.join(configDir, 'google-chrome'),
+        nativeMessagingDir: path.join(configDir, 'google-chrome', 'NativeMessagingHosts'),
+        primary: true,
+      },
+      {
+        name: 'Google Chrome Beta',
+        userDataDir: path.join(configDir, 'google-chrome-beta'),
+        nativeMessagingDir: path.join(configDir, 'google-chrome-beta', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Google Chrome Dev',
+        userDataDir: path.join(configDir, 'google-chrome-unstable'),
+        nativeMessagingDir: path.join(configDir, 'google-chrome-unstable', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Chromium',
+        userDataDir: path.join(configDir, 'chromium'),
+        nativeMessagingDir: path.join(configDir, 'chromium', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Brave',
+        userDataDir: path.join(configDir, 'BraveSoftware', 'Brave-Browser'),
+        nativeMessagingDir: path.join(configDir, 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'),
+        primary: false,
+      },
+      {
+        name: 'Microsoft Edge',
+        userDataDir: path.join(configDir, 'microsoft-edge'),
+        nativeMessagingDir: path.join(configDir, 'microsoft-edge', 'NativeMessagingHosts'),
+        primary: false,
+      },
+    ];
+  }
+  if (platform === 'win32') {
+    const localAppData =
+      typeof env?.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim()
+        ? env.LOCALAPPDATA.trim()
+        : path.join(homeDir, 'AppData', 'Local');
+    const browsers = [
+      {
+        name: 'Google Chrome',
+        userDataDir: path.join(localAppData, 'Google', 'Chrome', 'User Data'),
+        nativeMessagingDir: null,
+        primary: true,
+      },
+      {
+        name: 'Google Chrome Beta',
+        userDataDir: path.join(localAppData, 'Google', 'Chrome Beta', 'User Data'),
+        nativeMessagingDir: null,
+        primary: false,
+      },
+      {
+        name: 'Google Chrome Canary',
+        userDataDir: path.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
+        nativeMessagingDir: null,
+        primary: false,
+      },
+      {
+        name: 'Chromium',
+        userDataDir: path.join(localAppData, 'Chromium', 'User Data'),
+        nativeMessagingDir: null,
+        primary: false,
+      },
+      {
+        name: 'Brave',
+        userDataDir: path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+        nativeMessagingDir: null,
+        primary: false,
+      },
+      {
+        name: 'Microsoft Edge',
+        userDataDir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+        nativeMessagingDir: null,
+        primary: false,
+      },
+    ];
+    // Arc on Windows stores profiles under MSIX Packages/TheBrowserCompany.Arc_*.
+    const packagesDir = path.join(localAppData, 'Packages');
+    try {
+      if (fsSync.existsSync(packagesDir)) {
+        const entries = fsSync.readdirSync(packagesDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory() && /^TheBrowserCompany\.Arc_/i.test(entry.name)) {
+            browsers.push({
+              name: 'Arc',
+              userDataDir: path.join(packagesDir, entry.name, 'LocalCache', 'Local', 'Arc', 'User Data'),
+              nativeMessagingDir: null,
+              primary: false,
+            });
+          }
+        }
+      }
+    } catch {}
+    return browsers;
+  }
+  return [];
+};
+
+/**
  * NativeMessagingHosts directories for Chrome and Chromium-based browsers.
  * The primary Chrome directory is always included; sibling browsers (Canary,
  * Brave, Arc, Edge, Chromium) are included when their parent profile dir exists.
@@ -281,42 +466,158 @@ export const chromeNativeMessagingManifestDirs = ({
   env = process.env,
   includeExistingOnly = false,
 } = {}) => {
-  if (platform === 'darwin') {
-    const appSupport = path.join(homeDir, 'Library', 'Application Support');
-    const primary = path.join(appSupport, 'Google', 'Chrome', 'NativeMessagingHosts');
-    const extras = [
-      path.join(appSupport, 'Google', 'Chrome Canary', 'NativeMessagingHosts'),
-      path.join(appSupport, 'Google', 'Chrome Beta', 'NativeMessagingHosts'),
-      path.join(appSupport, 'Chromium', 'NativeMessagingHosts'),
-      path.join(appSupport, 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'),
-      path.join(appSupport, 'Arc', 'User Data', 'NativeMessagingHosts'),
-      path.join(appSupport, 'Microsoft Edge', 'NativeMessagingHosts'),
-    ];
-    const dirs = includeExistingOnly ? [] : [primary];
-    for (const candidate of includeExistingOnly ? [primary, ...extras] : extras) {
-      if (fsSync.existsSync(path.dirname(candidate))) dirs.push(candidate);
+  const browsers = supportedChromiumBrowsers({ homeDir, platform, env }).filter((b) => b.nativeMessagingDir);
+  const dirs = [];
+  for (const browser of browsers) {
+    if (!includeExistingOnly && browser.primary) {
+      dirs.push(browser.nativeMessagingDir);
+      continue;
     }
-    return [...new Set(dirs)];
-  }
-  if (platform === 'linux') {
-    const configDir =
-      typeof env?.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()
-        ? env.XDG_CONFIG_HOME.trim()
-        : path.join(homeDir, '.config');
-    const primary = path.join(configDir, 'google-chrome', 'NativeMessagingHosts');
-    const extras = [
-      path.join(configDir, 'google-chrome-beta', 'NativeMessagingHosts'),
-      path.join(configDir, 'chromium', 'NativeMessagingHosts'),
-      path.join(configDir, 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'),
-      path.join(configDir, 'microsoft-edge', 'NativeMessagingHosts'),
-    ];
-    const dirs = includeExistingOnly ? [] : [primary];
-    for (const candidate of includeExistingOnly ? [primary, ...extras] : extras) {
-      if (fsSync.existsSync(path.dirname(candidate))) dirs.push(candidate);
+    if (fsSync.existsSync(browser.userDataDir)) {
+      dirs.push(browser.nativeMessagingDir);
     }
-    return [...new Set(dirs)];
   }
-  return [];
+  return [...new Set(dirs)];
+};
+
+const MAX_BROWSER_PROFILES_PER_APP = 24;
+
+const listBrowserProfileDirs = (userDataDir) => {
+  if (!userDataDir || !fsSync.existsSync(userDataDir)) return [];
+  const profiles = [];
+  const defaultDir = path.join(userDataDir, 'Default');
+  if (fsSync.existsSync(defaultDir)) profiles.push(defaultDir);
+  try {
+    const entries = fsSync.readdirSync(userDataDir, { withFileTypes: true });
+    const numbered = entries
+      .filter((entry) => entry.isDirectory() && /^Profile \d+$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (const name of numbered) {
+      if (profiles.length >= MAX_BROWSER_PROFILES_PER_APP) break;
+      profiles.push(path.join(userDataDir, name));
+    }
+  } catch {}
+  return profiles;
+};
+
+const isExtensionEntryPresentOnDisk = (profileDir, extensionId, entry) => {
+  const entryPath = typeof entry?.path === 'string' ? entry.path.trim() : '';
+  if (!entryPath) return true;
+  if (path.isAbsolute(entryPath)) {
+    return fsSync.existsSync(entryPath);
+  }
+  // Chrome Web Store extensions store relative version dirs like "1.2.4_0" under Extensions/<id>/.
+  const extRoot = path.join(profileDir, 'Extensions', extensionId);
+  if (fsSync.existsSync(extRoot)) {
+    return fsSync.existsSync(path.join(extRoot, entryPath));
+  }
+  return true;
+};
+
+const hasPackedExtensionDir = (profileDir, extensionId) => {
+  const extDir = path.join(profileDir, 'Extensions', extensionId);
+  try {
+    if (!fsSync.existsSync(extDir)) return false;
+    const entries = fsSync.readdirSync(extDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && fsSync.existsSync(path.join(extDir, entry.name, 'manifest.json'))) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+};
+
+/**
+ * Inspects local Chromium-based browser profiles to detect whether the Durango
+ * Chrome Extension (Web Store or unpacked) is installed and whether it is enabled.
+ * Uses a fast substring pre-check before parsing Preferences JSON so profiles
+ * without our extension skip JSON parsing entirely.
+ */
+export const detectInstalledChromeExtension = ({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+  extensionIds = null,
+  webStoreExtensionId = null,
+  extraExtensionIds = [],
+  browserUserDataDirs = null,
+} = {}) => {
+  const targetIds =
+    Array.isArray(extensionIds) && extensionIds.length > 0
+      ? [...new Set(extensionIds.map((id) => String(id ?? '').trim().toLowerCase()).filter((id) => /^[a-p]{32}$/.test(id)))]
+      : getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
+
+  if (targetIds.length === 0) {
+    return { installed: false, enabled: null, browsers: [], extensionIds: [] };
+  }
+
+  const browsers = Array.isArray(browserUserDataDirs)
+    ? browserUserDataDirs.map((entry, idx) =>
+        typeof entry === 'string'
+          ? { name: path.basename(entry) || `Browser ${idx + 1}`, userDataDir: entry }
+          : { name: String(entry?.name || `Browser ${idx + 1}`), userDataDir: String(entry?.userDataDir || '') }
+      )
+    : supportedChromiumBrowsers({ homeDir, platform, env });
+
+  const foundBrowsers = new Set();
+  const foundIds = new Set();
+  let anyEnabled = false;
+
+  for (const browser of browsers) {
+    const profileDirs = listBrowserProfileDirs(browser.userDataDir);
+    for (const profileDir of profileDirs) {
+      const matchedInPrefs = new Set();
+      for (const prefName of ['Secure Preferences', 'Preferences']) {
+        const prefPath = path.join(profileDir, prefName);
+        let raw;
+        try {
+          if (!fsSync.existsSync(prefPath)) continue;
+          raw = fsSync.readFileSync(prefPath, 'utf8');
+        } catch {
+          continue;
+        }
+        if (!targetIds.some((id) => raw.includes(id))) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        const settings = parsed?.extensions?.settings;
+        if (!settings || typeof settings !== 'object') continue;
+        for (const id of targetIds) {
+          const entry = settings[id];
+          if (!entry || typeof entry !== 'object') continue;
+          if (!isExtensionEntryPresentOnDisk(profileDir, id, entry)) continue;
+          matchedInPrefs.add(id);
+          foundIds.add(id);
+          foundBrowsers.add(browser.name);
+          const disabledByState = entry.state === 0;
+          const disabledByReasons = Array.isArray(entry.disable_reasons) && entry.disable_reasons.length > 0;
+          if (!disabledByState && !disabledByReasons) {
+            anyEnabled = true;
+          }
+        }
+      }
+      for (const id of targetIds) {
+        if (matchedInPrefs.has(id)) continue;
+        if (hasPackedExtensionDir(profileDir, id)) {
+          foundIds.add(id);
+          foundBrowsers.add(browser.name);
+          anyEnabled = true;
+        }
+      }
+    }
+  }
+
+  return {
+    installed: foundIds.size > 0,
+    enabled: foundIds.size === 0 ? null : anyEnabled,
+    browsers: [...foundBrowsers],
+    extensionIds: [...foundIds],
+  };
 };
 
 const posixQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -326,7 +627,7 @@ const writeIfChanged = async (filePath, content, mode = null) => {
     const existing = await fs.readFile(filePath, 'utf8');
     if (existing === content) {
       if (mode !== null) await fs.chmod(filePath, mode).catch(() => {});
-      return;
+      return false;
     }
   } catch {}
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -334,16 +635,16 @@ const writeIfChanged = async (filePath, content, mode = null) => {
   await fs.writeFile(temp, content, { mode: mode ?? 0o644 });
   if (mode !== null) await fs.chmod(temp, mode).catch(() => {});
   await fs.rename(temp, filePath);
+  return true;
 };
 
-export const buildNativeHostManifest = ({ launcherPath, extraExtensionIds = [] }) => {
-  const ids = [
-    DURANGO_CHROME_EXTENSION_ID,
-    ...(Array.isArray(extraExtensionIds) ? extraExtensionIds : []),
-  ]
-    .map((id) => String(id ?? '').trim().toLowerCase())
-    .filter((id) => /^[a-p]{32}$/.test(id));
-  const uniqueIds = [...new Set(ids)];
+export const buildNativeHostManifest = ({
+  launcherPath,
+  env = process.env,
+  webStoreExtensionId = null,
+  extraExtensionIds = [],
+}) => {
+  const uniqueIds = getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
   return {
     name: NATIVE_HOST_NAME,
     description: 'Durango Code Browser Bridge',
@@ -351,6 +652,32 @@ export const buildNativeHostManifest = ({ launcherPath, extraExtensionIds = [] }
     type: 'stdio',
     allowed_origins: uniqueIds.map((id) => `chrome-extension://${id}/`),
   };
+};
+
+/**
+ * Decides whether desktop app startup should automatically install/refresh the
+ * Chrome Native Messaging host silently in the background.
+ * - Packaged builds always refresh on launch (idempotent, silent).
+ * - Isolated scratch profiles (`ORION_DEV_USER_DATA`) skip auto-install so test
+ *   runs never clobber the user's real browser NativeMessagingHosts.
+ * - Normal dev runs only auto-install when no valid host is installed yet.
+ * - Explicit `DURANGO_AUTO_INSTALL_CHROME_HOST=0|1` overrides both.
+ */
+export const shouldAutoInstallChromeNativeHost = ({
+  isPackaged = false,
+  env = process.env,
+  nativeHostInstalled = false,
+} = {}) => {
+  const override = typeof env?.DURANGO_AUTO_INSTALL_CHROME_HOST === 'string'
+    ? env.DURANGO_AUTO_INSTALL_CHROME_HOST.trim()
+    : '';
+  if (override === '0' || override.toLowerCase() === 'false') return false;
+  if (override === '1' || override.toLowerCase() === 'true') return true;
+  if (isPackaged) return true;
+  if (typeof env?.ORION_DEV_USER_DATA === 'string' && env.ORION_DEV_USER_DATA.trim()) {
+    return false;
+  }
+  return !nativeHostInstalled;
 };
 
 const parseWindowsRegDefaultValue = (stdout) => {
@@ -362,10 +689,29 @@ const parseWindowsRegDefaultValue = (stdout) => {
   return '';
 };
 
+const runWindowsRegAddAsync = async (key, valuePath) => {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'reg',
+      ['add', key, '/ve', '/t', 'REG_SZ', '/d', valuePath, '/f'],
+      { windowsHide: true, encoding: 'utf8' }
+    );
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    return {
+      status: typeof error?.code === 'number' ? error.code : 1,
+      stdout: error?.stdout || '',
+      stderr: error?.stderr || '',
+      error: typeof error?.code === 'number' ? null : error,
+    };
+  }
+};
+
 /**
- * Installs the Native Messaging host shim, executable launcher, per-install
- * auth token file, and manifest(s) so Chrome can connect to Durango Code's
- * authenticated local socket.
+ * Installs or refreshes the Native Messaging host shim, executable launcher,
+ * per-install auth token file, and manifest(s) so Chrome, Brave, Edge, Arc,
+ * and Chromium can connect to Durango Code's authenticated local socket.
+ * Idempotent: leaves unchanged files untouched on disk.
  */
 export const installChromeNativeHost = async ({
   userDataDir,
@@ -377,6 +723,7 @@ export const installChromeNativeHost = async ({
   homeDir = os.homedir(),
   platform = process.platform,
   env = process.env,
+  webStoreExtensionId = null,
   extraExtensionIds = [],
   manifestDirs = null,
   runRegAdd = null,
@@ -391,8 +738,12 @@ export const installChromeNativeHost = async ({
     explicitToken: authToken,
   });
 
+  let changed = false;
+
   const shimPath = path.join(userDataDir, 'chrome-native-host.cjs');
-  await writeIfChanged(shimPath, shimSource, platform === 'win32' ? null : 0o755);
+  if (await writeIfChanged(shimPath, shimSource, platform === 'win32' ? null : 0o755)) {
+    changed = true;
+  }
 
   // On Linux AppImage launches, `process.execPath` points inside a transient
   // `/tmp/.mount_*` directory that vanishes on exit; point Chrome at $APPIMAGE.
@@ -409,27 +760,26 @@ export const installChromeNativeHost = async ({
     platform === 'win32'
       ? `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${effectiveExecPath}" "${shimPath}" --socket "${socketPath}" --token-file "${resolvedTokenPath}" %*\r\n`
       : `#!/bin/sh\n# Written by Durango Code: Native Messaging host launcher for Chrome.\nELECTRON_RUN_AS_NODE=1 exec ${posixQuote(effectiveExecPath)} ${posixQuote(shimPath)} --socket ${posixQuote(socketPath)} --token-file ${posixQuote(resolvedTokenPath)} "$@"\n`;
-  await writeIfChanged(launcherPath, launcherContent, platform === 'win32' ? null : 0o755);
+  if (await writeIfChanged(launcherPath, launcherContent, platform === 'win32' ? null : 0o755)) {
+    changed = true;
+  }
 
-  const manifest = buildNativeHostManifest({ launcherPath, extraExtensionIds });
+  const allowedExtensionIds = getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
+  const manifest = buildNativeHostManifest({ launcherPath, env, webStoreExtensionId, extraExtensionIds });
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
   const installedPaths = [];
 
   if (platform === 'win32') {
     const manifestPath = path.join(userDataDir, `${NATIVE_HOST_NAME}.json`);
-    await writeIfChanged(manifestPath, manifestJson);
+    if (await writeIfChanged(manifestPath, manifestJson)) {
+      changed = true;
+    }
     installedPaths.push(manifestPath);
-    const execReg =
-      runRegAdd ??
-      ((key, valuePath) =>
-        spawnSync('reg', ['add', key, '/ve', '/t', 'REG_SZ', '/d', valuePath, '/f'], {
-          windowsHide: true,
-          encoding: 'utf8',
-        }));
+    const execReg = runRegAdd ?? runWindowsRegAddAsync;
     const regErrors = [];
     for (const key of WINDOWS_REG_KEYS) {
       try {
-        const res = execReg(key, manifestPath);
+        const res = await execReg(key, manifestPath);
         if (res && typeof res === 'object') {
           if (res.error) {
             regErrors.push(`${key}: ${res.error.message || String(res.error)}`);
@@ -445,6 +795,7 @@ export const installChromeNativeHost = async ({
     if (regErrors.length > 0) {
       return {
         ok: false,
+        changed,
         error: `Failed to register Native Messaging host in Windows Registry: ${regErrors.join('; ')}`,
         shimPath,
         launcherPath,
@@ -452,6 +803,7 @@ export const installChromeNativeHost = async ({
         tokenPath: resolvedTokenPath,
         authToken: resolvedAuthToken,
         extensionId: DURANGO_CHROME_EXTENSION_ID,
+        allowedExtensionIds,
         manifestPaths: installedPaths,
       };
     }
@@ -461,39 +813,45 @@ export const installChromeNativeHost = async ({
       : chromeNativeMessagingManifestDirs({ homeDir, platform, env });
     for (const dir of targetDirs) {
       const targetFile = path.join(dir, `${NATIVE_HOST_NAME}.json`);
-      await writeIfChanged(targetFile, manifestJson);
+      if (await writeIfChanged(targetFile, manifestJson)) {
+        changed = true;
+      }
       installedPaths.push(targetFile);
     }
   }
 
   return {
     ok: true,
+    changed,
     shimPath,
     launcherPath,
     socketPath,
     tokenPath: resolvedTokenPath,
     authToken: resolvedAuthToken,
     extensionId: DURANGO_CHROME_EXTENSION_ID,
+    allowedExtensionIds,
     manifestPaths: installedPaths,
   };
 };
 
-const isValidInstalledManifestFile = (file) => {
+const isValidInstalledManifestFile = (file, requiredExtensionIds = [DURANGO_CHROME_EXTENSION_ID]) => {
   try {
     const parsed = JSON.parse(fsSync.readFileSync(file, 'utf8'));
-    return Boolean(
-      parsed?.name === NATIVE_HOST_NAME &&
-        typeof parsed.path === 'string' &&
-        fsSync.existsSync(parsed.path) &&
-        Array.isArray(parsed.allowed_origins) &&
-        parsed.allowed_origins.includes(`chrome-extension://${DURANGO_CHROME_EXTENSION_ID}/`)
-    );
+    if (
+      parsed?.name !== NATIVE_HOST_NAME ||
+      typeof parsed.path !== 'string' ||
+      !fsSync.existsSync(parsed.path) ||
+      !Array.isArray(parsed.allowed_origins)
+    ) {
+      return false;
+    }
+    return requiredExtensionIds.every((id) => parsed.allowed_origins.includes(`chrome-extension://${id}/`));
   } catch {
     return false;
   }
 };
 
-/** Inspects whether the Native Messaging host is installed and Chrome is connected. */
+/** Inspects whether the Native Messaging host is installed, whether the extension is installed, and whether Chrome is connected. */
 export const getChromeExtensionStatus = ({
   userDataDir = '',
   homeDir = os.homedir(),
@@ -502,9 +860,22 @@ export const getChromeExtensionStatus = ({
   bridge = null,
   extensionDir = '',
   expectedExtensionVersion = null,
+  webStoreExtensionId = null,
+  webStoreUrl = null,
+  extraExtensionIds = [],
   manifestDirs = null,
+  browserUserDataDirs = null,
   runRegQuery = null,
+  nativeHostError = null,
 } = {}) => {
+  const allowedExtensionIds = getAllowedChromeExtensionIds({ env, webStoreExtensionId, extraExtensionIds });
+  const resolvedWebStoreExtensionId = resolveChromeWebStoreExtensionId({ env, webStoreExtensionId });
+  const resolvedWebStoreUrl = resolveChromeWebStoreUrl({
+    env,
+    webStoreExtensionId: resolvedWebStoreExtensionId || null,
+    webStoreUrl,
+  });
+
   const installedManifestPaths = [];
   if (platform === 'win32') {
     const execRegQuery =
@@ -521,7 +892,11 @@ export const getChromeExtensionStatus = ({
         if (!res || res.error || (typeof res.status === 'number' && res.status !== 0)) continue;
         const manifestFile =
           typeof res.value === 'string' ? res.value.trim() : parseWindowsRegDefaultValue(res.stdout);
-        if (manifestFile && !seen.has(manifestFile) && isValidInstalledManifestFile(manifestFile)) {
+        if (
+          manifestFile &&
+          !seen.has(manifestFile) &&
+          isValidInstalledManifestFile(manifestFile, allowedExtensionIds)
+        ) {
           seen.add(manifestFile);
           installedManifestPaths.push(manifestFile);
         }
@@ -533,7 +908,7 @@ export const getChromeExtensionStatus = ({
       : chromeNativeMessagingManifestDirs({ homeDir, platform, env, includeExistingOnly: true });
     for (const dir of dirs) {
       const file = path.join(dir, `${NATIVE_HOST_NAME}.json`);
-      if (isValidInstalledManifestFile(file)) installedManifestPaths.push(file);
+      if (isValidInstalledManifestFile(file, allowedExtensionIds)) installedManifestPaths.push(file);
     }
   }
 
@@ -546,6 +921,16 @@ export const getChromeExtensionStatus = ({
     sharedTabCount: 0,
   };
   const connected = Boolean(bridgeStatus.connected);
+  const detectedExtension = detectInstalledChromeExtension({
+    homeDir,
+    platform,
+    env,
+    extensionIds: allowedExtensionIds,
+    browserUserDataDirs,
+  });
+  const extensionInstalled = connected || detectedExtension.installed;
+  const extensionEnabled = connected ? true : detectedExtension.enabled;
+  const extensionBrowsers = detectedExtension.browsers;
   const expected =
     (typeof expectedExtensionVersion === 'string' && expectedExtensionVersion.trim()
       ? expectedExtensionVersion.trim()
@@ -556,19 +941,48 @@ export const getChromeExtensionStatus = ({
       : null;
   const extensionOutdated = Boolean(connected && actual && expected && actual !== expected);
   const tabCountLabel = `${bridgeStatus.tabCount} open tab${bridgeStatus.tabCount === 1 ? '' : 's'}`;
-  const detail = connected
-    ? extensionOutdated
+
+  let setupState;
+  let detail;
+  if (connected) {
+    setupState = 'connected';
+    detail = extensionOutdated
       ? `Connected to Chrome (v${actual} — reload extension in chrome://extensions to update to v${expected}; ${tabCountLabel})`
-      : `Connected to Chrome (${tabCountLabel})`
-    : nativeHostInstalled
-      ? 'Native host installed — load the Durango Chrome Extension in Chrome to connect.'
-      : 'Click Install Native Host, then load the Durango Chrome Extension in Chrome.';
+      : `Connected to Chrome (${tabCountLabel})`;
+  } else if (!nativeHostInstalled && !extensionInstalled) {
+    setupState = 'missing-host-and-extension';
+    detail = resolvedWebStoreUrl
+      ? 'Native host and Chrome extension are not installed yet. Click Install Native Host, then Add from Chrome Web Store.'
+      : 'Native host and Chrome extension are not installed yet. Click Install Native Host, then load the unpacked extension folder in chrome://extensions.';
+  } else if (!nativeHostInstalled && extensionInstalled) {
+    setupState = 'missing-host';
+    detail = 'The Durango Chrome Extension is installed, but the Native Messaging host is missing. Click Install Native Host (or Repair Native Host) to connect.';
+  } else if (nativeHostInstalled && !extensionInstalled) {
+    setupState = 'missing-extension';
+    detail = resolvedWebStoreUrl
+      ? 'Native host is ready — install the Durango Chrome Extension from the Chrome Web Store to connect.'
+      : 'Native host is ready — load the Durango Chrome Extension in chrome://extensions to connect.';
+  } else if (extensionEnabled === false) {
+    setupState = 'extension-disabled';
+    detail = 'The Durango Chrome Extension is installed but disabled. Open chrome://extensions and enable "Durango Code Browser Bridge".';
+  } else {
+    setupState = 'waiting-for-connection';
+    detail = 'Native host and extension are installed — open your browser or click Reconnect in the extension popup.';
+  }
 
   return {
     connected,
     nativeHostInstalled,
     nativeHostPaths: installedManifestPaths,
+    nativeHostError: nativeHostInstalled ? null : nativeHostError || null,
+    extensionInstalled,
+    extensionEnabled,
+    extensionBrowsers,
+    setupState,
     extensionId: DURANGO_CHROME_EXTENSION_ID,
+    allowedExtensionIds,
+    webStoreExtensionId: resolvedWebStoreExtensionId,
+    webStoreUrl: resolvedWebStoreUrl,
     extensionDir,
     extensionVersion: actual,
     expectedExtensionVersion: expected,
@@ -628,7 +1042,12 @@ export const createChromeBridge = ({
   idleCloseMs = AGENT_TAB_IDLE_CLOSE_MS,
   rpcTimeoutMs = RPC_DEFAULT_TIMEOUT_MS,
   reconnectGraceMs = RECONNECT_GRACE_MS,
+  allowedExtensionIds = null,
 } = {}) => {
+  const effectiveAllowedExtensionIds =
+    Array.isArray(allowedExtensionIds) && allowedExtensionIds.length > 0
+      ? allowedExtensionIds
+      : getAllowedChromeExtensionIds({ env: process.env });
   const effectiveIdleDetachMs = idleDetachMs ?? idleCloseMs;
   const expectedAuthToken = String(authToken || '').trim() || crypto.randomBytes(32).toString('hex');
   let wsToken = crypto.randomBytes(32).toString('hex');
@@ -2091,7 +2510,7 @@ export const createChromeBridge = ({
 
   wsServer = createChromeWsServer({
     authToken: wsToken,
-    expectedExtensionId: DURANGO_CHROME_EXTENSION_ID,
+    expectedExtensionIds: effectiveAllowedExtensionIds,
     onAuthenticated: ({ profileId }) => {
       if (!isConnected() || !activeProfileId || !profileId || profileId !== activeProfileId) {
         return false;

@@ -25,16 +25,35 @@ const constantTimeEqual = (a, b) => {
   return crypto.timingSafeEqual(bufA, bufB);
 };
 
-const isAllowedOrigin = (originHeader, expectedExtensionId) => {
+const normalizeAllowedExtensionIds = (expectedExtensionId, expectedExtensionIds) => {
+  const list = [];
+  if (typeof expectedExtensionId === 'string' && expectedExtensionId.trim()) {
+    list.push(expectedExtensionId.trim().toLowerCase());
+  }
+  if (Array.isArray(expectedExtensionIds) || expectedExtensionIds instanceof Set) {
+    for (const id of expectedExtensionIds) {
+      if (typeof id === 'string' && id.trim()) {
+        list.push(id.trim().toLowerCase());
+      }
+    }
+  }
+  const unique = [...new Set(list)];
+  return unique.length > 0 ? new Set(unique) : null;
+};
+
+const isAllowedOrigin = (originHeader, allowedExtensionIds) => {
   const raw = String(originHeader ?? '').trim();
   if (!raw) return true; // Missing Origin allowed only when ws_auth token validates.
   const lower = raw.toLowerCase();
   // Never allow web pages (prevents cross-site WebSocket hijacking from any site).
   if (lower.startsWith('http://') || lower.startsWith('https://')) return false;
   if (!lower.startsWith('chrome-extension://')) return false;
-  if (!expectedExtensionId) return true;
-  const expectedPrefix = `chrome-extension://${String(expectedExtensionId).trim().toLowerCase()}`;
-  return lower === expectedPrefix || lower === `${expectedPrefix}/`;
+  if (!allowedExtensionIds || allowedExtensionIds.size === 0) return true;
+  for (const id of allowedExtensionIds) {
+    const expectedPrefix = `chrome-extension://${id}`;
+    if (lower === expectedPrefix || lower === `${expectedPrefix}/`) return true;
+  }
+  return false;
 };
 
 const encodeFrame = (opcode, payload = Buffer.alloc(0)) => {
@@ -81,6 +100,7 @@ const writeHttpError = (socket, statusLine) => {
 export const createChromeWsServer = ({
   authToken,
   expectedExtensionId = null,
+  expectedExtensionIds = null,
   onAuthenticated = null,
   onMessage = null,
   onClose = null,
@@ -89,10 +109,7 @@ export const createChromeWsServer = ({
   preAuthMaxPayloadBytes = PRE_AUTH_MAX_PAYLOAD_BYTES,
 } = {}) => {
   let expectedToken = String(authToken ?? '').trim();
-  const normalizedExpectedExtId =
-    typeof expectedExtensionId === 'string' && expectedExtensionId.trim()
-      ? expectedExtensionId.trim().toLowerCase()
-      : null;
+  const allowedExtensionIds = normalizeAllowedExtensionIds(expectedExtensionId, expectedExtensionIds);
   const maxBytes = Math.max(1024, Number(maxPayloadBytes) || DEFAULT_MAX_PAYLOAD_BYTES);
   const pendingLimit = Math.max(1, Number(maxPendingClients) || MAX_PENDING_CLIENTS);
   const preAuthMaxBytes = Math.min(maxBytes, Math.max(256, Number(preAuthMaxPayloadBytes) || PRE_AUTH_MAX_PAYLOAD_BYTES));
@@ -157,7 +174,7 @@ export const createChromeWsServer = ({
         return;
       }
       const incomingExtId = typeof parsed.extensionId === 'string' ? parsed.extensionId.trim().toLowerCase() : '';
-      if (normalizedExpectedExtId && incomingExtId !== normalizedExpectedExtId) {
+      if (allowedExtensionIds && !allowedExtensionIds.has(incomingExtId)) {
         closeClientSocket(client, 4001, 'Unexpected extension ID');
         return;
       }
@@ -428,7 +445,7 @@ export const createChromeWsServer = ({
       writeHttpError(socket, '400 Bad Request');
       return;
     }
-    if (!isAllowedOrigin(req.headers.origin, normalizedExpectedExtId)) {
+    if (!isAllowedOrigin(req.headers.origin, allowedExtensionIds)) {
       writeHttpError(socket, '403 Forbidden');
       return;
     }

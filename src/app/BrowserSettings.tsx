@@ -1,16 +1,20 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   BookMarked,
   Check,
   ChevronDown,
   ChevronRight,
+  Circle,
   Clock,
   FolderOpen,
   Ghost,
   History,
   Plug,
   Plus,
+  RefreshCw,
   Sparkles,
+  SquareArrowOutUpRight,
   Trash2,
   X,
 } from 'lucide-react';
@@ -24,6 +28,7 @@ import {
 } from '../store';
 import { agentProviders } from '../agentCatalog';
 import { claudeBrowserSetting, universalProviderBrowserSetting } from '../shared/browser-mode.js';
+import { deriveChromeExtensionSetupModel, type ChromeSetupStepState } from './chromeExtensionSetup';
 import { SelectMenu } from './SelectMenu';
 
 // Providers configured via the unified SelectMenu browser rows (Claude has its
@@ -53,6 +58,7 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
   const setBrowserSettings = useOrionStore((state) => state.setBrowserSettings);
   const [clearState, setClearState] = useState<'idle' | 'clearing' | 'cleared' | 'failed'>('idle');
   const [chromeStatus, setChromeStatus] = useState<OrionChromeExtensionStatus | null>(null);
+  const [refreshingChromeStatus, setRefreshingChromeStatus] = useState(false);
   const [installState, setInstallState] = useState<'idle' | 'installing' | 'installed' | 'failed'>('idle');
   const [installError, setInstallError] = useState<string | null>(null);
   const [playbooks, setPlaybooks] = useState<OrionBrowserPlaybookSummary[]>([]);
@@ -271,6 +277,17 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
     }
   };
 
+  const refreshChromeStatus = useCallback(async () => {
+    setRefreshingChromeStatus(true);
+    try {
+      const status = await window.orion?.browser?.chromeStatus?.();
+      if (status) setChromeStatus(status);
+    } catch {
+    } finally {
+      setRefreshingChromeStatus(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const loadStatus = async () => {
@@ -280,21 +297,35 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
       } catch {}
     };
     void loadStatus();
+    const handleFocus = () => {
+      void loadStatus();
+    };
+    window.addEventListener('focus', handleFocus);
     const unsubscribe = window.orion?.onBrowserChromeState?.((bridgeState) => {
-      setChromeStatus((prev) =>
-        prev
-          ? {
-              ...prev,
-              connected: bridgeState.connected,
-              tabCount: bridgeState.tabCount,
-              agentTabCount: bridgeState.agentTabCount,
-              sharedTabCount: bridgeState.sharedTabCount,
-            }
-          : prev
-      );
+      let connectionChanged = false;
+      setChromeStatus((prev) => {
+        if (!prev) {
+          connectionChanged = true;
+          return prev;
+        }
+        connectionChanged = prev.connected !== bridgeState.connected;
+        return {
+          ...prev,
+          connected: bridgeState.connected,
+          extensionInstalled: bridgeState.connected ? true : prev.extensionInstalled,
+          extensionEnabled: bridgeState.connected ? true : prev.extensionEnabled,
+          tabCount: bridgeState.tabCount,
+          agentTabCount: bridgeState.agentTabCount,
+          sharedTabCount: bridgeState.sharedTabCount,
+        };
+      });
+      if (connectionChanged) {
+        void loadStatus();
+      }
     });
     return () => {
       active = false;
+      window.removeEventListener('focus', handleFocus);
       unsubscribe?.();
     };
   }, []);
@@ -313,6 +344,7 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
         }
       } else {
         setInstallState('failed');
+        if (result?.status) setChromeStatus(result.status);
         setInstallError(result?.error ?? 'Could not install the Native Messaging host.');
       }
     } catch (error) {
@@ -329,41 +361,133 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
     }
   };
 
-  const statusChipLabel = chromeStatus?.connected
-    ? `Connected · ${chromeStatus.tabCount} tab${chromeStatus.tabCount === 1 ? '' : 's'}`
-    : chromeStatus?.nativeHostInstalled
-      ? 'Native host installed — waiting for Chrome'
-      : 'Not set up';
+  const handleOpenChromeWebStore = async (url: string) => {
+    setInstallError(null);
+    try {
+      await window.orion?.openExternalUrl?.(url);
+    } catch (error) {
+      setInstallError(error instanceof Error ? error.message : String(error));
+    }
+  };
 
-  const statusChipClass = chromeStatus?.connected
-    ? 'authenticated'
-    : chromeStatus?.nativeHostInstalled
-      ? ''
-      : 'unauthenticated';
+  const chromeSetup = deriveChromeExtensionSetupModel(chromeStatus);
+
+  const renderChecklistIcon = (state: ChromeSetupStepState) => {
+    if (state === 'done') {
+      return (
+        <span
+          className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-emerald-400/35 bg-emerald-500/15 text-emerald-300"
+          aria-label="Complete"
+        >
+          <Check size={10.5} strokeWidth={2.5} />
+        </span>
+      );
+    }
+    if (state === 'warning') {
+      return (
+        <span
+          className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-amber-400/35 bg-amber-500/15 text-amber-300"
+          aria-label="Action needed"
+        >
+          <AlertCircle size={10.5} strokeWidth={2.3} />
+        </span>
+      );
+    }
+    if (state === 'missing') {
+      return (
+        <span
+          className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-red-400/35 bg-red-500/15 text-red-300"
+          aria-label="Missing"
+        >
+          <X size={10.5} strokeWidth={2.5} />
+        </span>
+      );
+    }
+    return (
+      <span
+        className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] text-zinc-400"
+        aria-label="Waiting"
+      >
+        <Circle size={8} />
+      </span>
+    );
+  };
 
   return (
     <>
       <div className="setting-row setting-row-stacked">
-        <div className="setting-label">
-          <div className="setting-label-title">Durango Chrome Extension (all models)</div>
-          <div className="setting-label-desc">
-            Lets every model (Claude, Codex, Antigravity, Grok, Kimi, OpenCode, fx, Muse) use your signed-in Chrome
-            through the unified <code>browser_*</code> tools — with isolated &ldquo;Durango&rdquo; tab groups, 1-click
-            Take over / Hand back, and read-only protection on your existing tabs until you share one.
-            <br />
-            Setup: click <strong>Install Native Host</strong>, open <code>chrome://extensions</code> with Developer
-            mode on, click <strong>Open Extension Folder</strong>, and drag the revealed folder onto the page (or click{' '}
-            <strong>Load unpacked</strong> and select it).
-            {installError && (
-              <>
-                <br />
-                <span className="text-red-400">{installError}</span>
-              </>
-            )}
+        <div className="flex w-full items-start justify-between gap-3">
+          <div className="setting-label">
+            <div className="setting-label-title">Durango Chrome Extension (all models)</div>
+            <div className="setting-label-desc">
+              Lets every model (Claude, Codex, Antigravity, Grok, Kimi, OpenCode, fx, Muse) use your signed-in browser
+              through the unified <code>browser_*</code> tools — with isolated &ldquo;Durango&rdquo; tab groups, 1-click
+              Take over / Hand back, and read-only protection on your existing tabs until you share one.
+              <br />
+              The Native Messaging host is installed and refreshed automatically whenever Durango Code launches.
+            </div>
           </div>
+          <span className={`provider-status-chip shrink-0 ${chromeSetup.chipClass}`}>{chromeSetup.chipLabel}</span>
         </div>
-        <div className="setting-row-actions flex-wrap gap-2">
-          <span className={`provider-status-chip ${statusChipClass}`}>{statusChipLabel}</span>
+
+        <div
+          className="mt-2 flex w-full flex-col gap-1.5 rounded-lg border border-white/10 bg-white/[0.025] p-2.5"
+          role="list"
+          aria-label="Durango Chrome Extension setup checklist"
+        >
+          {chromeSetup.steps.map((step) => (
+            <div key={step.id} className="flex items-start gap-2.5 text-xs" role="listitem">
+              {renderChecklistIcon(step.state)}
+              <div className="min-w-0 flex-1">
+                <span className="font-medium text-zinc-100">{step.label}</span>
+                <span className="text-zinc-400"> — {step.summary}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {chromeSetup.guidance && (
+          <div className="mt-1.5 w-full text-xs text-zinc-300">{chromeSetup.guidance}</div>
+        )}
+
+        {installError && <div className="mt-1 w-full text-xs text-red-400">{installError}</div>}
+
+        <div className="setting-row-actions mt-2 flex-wrap gap-2">
+          {chromeSetup.webStoreUrl ? (
+            <>
+              <button
+                type="button"
+                className="provider-auth-button"
+                onClick={() => {
+                  void handleOpenChromeWebStore(chromeSetup.webStoreUrl);
+                }}
+              >
+                <SquareArrowOutUpRight size={13} />
+                Add from Chrome Web Store
+              </button>
+              <button
+                type="button"
+                className="provider-auth-button"
+                onClick={() => {
+                  void handleOpenExtensionFolder();
+                }}
+              >
+                <FolderOpen size={13} />
+                Open Extension Folder (unpacked)
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="provider-auth-button"
+              onClick={() => {
+                void handleOpenExtensionFolder();
+              }}
+            >
+              <FolderOpen size={13} />
+              Open Extension Folder
+            </button>
+          )}
           <button
             type="button"
             className="provider-auth-button"
@@ -374,20 +498,21 @@ export const BuiltinBrowserSettings = ({ providerSettings, setProviderOptions }:
           >
             <Plug size={13} />
             {installState === 'installing'
-              ? 'Installing…'
+              ? 'Repairing…'
               : chromeStatus?.nativeHostInstalled
-                ? 'Reinstall Native Host'
+                ? 'Repair Native Host'
                 : 'Install Native Host'}
           </button>
           <button
             type="button"
             className="provider-auth-button"
+            disabled={refreshingChromeStatus}
             onClick={() => {
-              void handleOpenExtensionFolder();
+              void refreshChromeStatus();
             }}
           >
-            <FolderOpen size={13} />
-            Open Extension Folder
+            <RefreshCw size={13} className={refreshingChromeStatus ? 'animate-spin' : ''} />
+            {refreshingChromeStatus ? 'Checking…' : 'Refresh'}
           </button>
         </div>
       </div>

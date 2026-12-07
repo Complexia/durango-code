@@ -2210,9 +2210,10 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     <div className="setting-label">
                       <div className="setting-label-title">Codex</div>
                       <div className="setting-label-desc">
-                        Built-in only, or your signed-in Chrome through the ChatGPT extension or Chrome’s debugging
-                        server (chrome-devtools-mcp) plus the built-in browser. With your Chrome, Codex uses it for
-                        anything that needs your logins and the built-in browser for everything else.
+                        Built-in only, or your signed-in Chrome through the Durango Chrome Extension (recommended, works
+                        with all models), OpenAI’s separate ChatGPT extension (Codex only), or Chrome’s debugging server
+                        (chrome-devtools-mcp) plus the built-in browser. With your Chrome, Codex uses it for anything
+                        that needs your logins and the built-in browser for everything else.
                       </div>
                     </div>
                     <div className="browser-use-mode-options" role="group" aria-label="Codex browser use mode">
@@ -2247,9 +2248,12 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   {codexBrowserMode === 'extension' && (
                     <div className="setting-row">
                       <div className="setting-label">
-                        <div className="setting-label-title">Codex extension setup</div>
+                        <div className="setting-label-title">OpenAI ChatGPT extension setup (Codex only)</div>
                         <div className="setting-label-desc">
-                          {codexBrowserIntegration?.detail ?? 'Checking the browser tools and Chrome extension setup…'}
+                          Separate from the Durango Chrome Extension below — only used when Codex is set to{' '}
+                          <strong>Your Chrome (ChatGPT ext)</strong>.
+                          <br />
+                          {codexBrowserIntegration?.detail ?? 'Checking OpenAI’s Codex browser plugin and ChatGPT Chrome extension setup…'}
                         </div>
                       </div>
                       <div className="setting-row-actions">
@@ -2276,7 +2280,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                           }}
                         >
                           <SquareArrowOutUpRight size={13} />
-                          {codexBrowserIntegration?.ready ? 'View extension' : 'Install extension'}
+                          {codexBrowserIntegration?.ready ? 'View ChatGPT extension' : 'Install ChatGPT extension'}
                         </button>
                       </div>
                     </div>
