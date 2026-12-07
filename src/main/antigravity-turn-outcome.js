@@ -19,12 +19,23 @@ const API_ERROR = /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Messag
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
 const PREPAID_WALLET_EMPTY =
   /\breason:(?:(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED)_PREPAID(?:_[A-Z_]+)?|PREPAID_(?:[A-Z_]+_)?(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED))\b|prepaid\s+(?:balance\s+(?:is\s+)?insufficient|wallet\s+(?:is\s+)?empty|credits?\s+(?:are\s+)?(?:depleted|exhausted|insufficient))|insufficient\s+prepaid\s+(?:balance|credits?)|empty\s+prepaid\s+wallet/i;
+const ROLLING_5H_LIMIT =
+  /\b(?:reason:[A-Z0-9_]*?(?:FIVE_HOUR|ROLLING_5H|5H_(?:USAGE|QUOTA|LIMIT))[A-Z0-9_]*|(?:FIVE_HOUR|ROLLING_5H)(?:_[A-Z0-9_]+)?|rolling[- ]+(?:5|five)[- ]?h(?:our)?(?:\s+(?:usage|quota|limit|window))?|(?:5|five)[- ]?hour\s+(?:usage\s+)?(?:limit|quota|cap|window)|5h\s+(?:usage\s+)?(?:limit|quota|cap|window))\b/i;
+const FIVE_HOUR_MENTION = /\b(?:(?:5|five)[- ]?hour|5h\s+usage|rolling[- _]?5h|FIVE_HOUR|ROLLING_5H)\b/i;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
+const HTTP_403_MARKER = /\b(?:HTTP\s+403|403\s+Forbidden|code[:\s]+403|status[:\s]+403)\b/i;
+const PERMISSION_DENIED_403 = /\bPERMISSION_DENIED\b[\s\S]*\b403\b|\b403\b[\s\S]*\bPERMISSION_DENIED\b/;
+const ACCOUNT_NOTICE_403 =
+  /\b(?:reason:(?:ACCOUNT_(?:SUSPENDED|DISABLED|RESTRICTED|TERMINATED|LOCKED)|(?:TOS|TERMS_OF_SERVICE)_VIOLATION|BILLING_(?:ACCOUNT_)?(?:DISABLED|SUSPENDED|DELINQUENT|REQUIRED))|ACCOUNT_SUSPENDED|TOS_VIOLATION|TERMS_OF_SERVICE_VIOLATION|BILLING_DISABLED|BILLING_ACCOUNT_DISABLED)\b|(?:account\s+(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted|terminated|locked)|violat(?:ed|ing|ion\s+of)\s+(?:the\s+|our\s+)?(?:terms\s+of\s+service|tos|acceptable\s+use)|terms\s+of\s+service\s+(?:violation|suspension|notice)|billing\s+(?:account\s+)?(?:has\s+been\s+|is\s+)?(?:disabled|suspended|delinquent|required|issue))/i;
+const APPEAL_ACTION_HINT =
+  /\b(?:appeal|suspend(?:ed|ing)?|suspension|violat(?:e|ed|ing|ion)|terms\s+of\s+service|tos|policy|abuse|restrict(?:ed|ion)|disabled\s+account|account\s+disabled)\b/i;
+const BILLING_ACTION_HINT = /\b(?:billing|credits?|payment|invoice|subscription|plan|wallet|delinquent)\b/i;
+const HTTPS_URL_CANDIDATE = /https:\/\/[^\s<>"'`\x00-\x1f\x7f\\]+/gi;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
-const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
-const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
-const RETRY_DELAY = /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
+const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s,\]]+)/;
+const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s,\]]|$)/;
+const RETRY_DELAY = /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s,\]]|$)/;
 const GO_DURATION_PART = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
 const DURATION_UNIT_MS = { ns: 1e-6, us: 1e-3, 'µs': 1e-3, 'μs': 1e-3, ms: 1, s: 1000, m: 60000, h: 3600000 };
 const TRANSIENT_STATUSES = new Set(['UNAVAILABLE', 'INTERNAL', 'DEADLINE_EXCEEDED', 'ABORTED']);
@@ -219,11 +230,151 @@ const resetSuffix = (resetAt) =>
 
 const cleanStatus = (rawStatus) => String(rawStatus || '').replace(/[\x00-\x1f].*$/, '').trim();
 
+const stripTrailingUrlPunctuation = (raw) => {
+  let candidate = raw;
+  while (candidate.length > 8) {
+    const last = candidate[candidate.length - 1];
+    if (/[.,;:!?'"`>}\]]/.test(last)) {
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      const opens = (candidate.match(/\(/g) || []).length;
+      const closes = (candidate.match(/\)/g) || []).length;
+      if (closes > opens) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return candidate;
+};
+
+const extractSafeHttpsUrl = (text) => {
+  const normalized = String(text ?? '')
+    .replace(/\\\//g, '/')
+    .replace(/\\u0026/gi, '&');
+  for (const match of normalized.matchAll(HTTPS_URL_CANDIDATE)) {
+    const index = match.index ?? 0;
+    if (index > 0 && /[A-Za-z0-9_+-]/.test(normalized[index - 1])) continue;
+    if (/(?:javascript|data|vbscript|file):$/i.test(normalized.slice(0, index))) continue;
+    const candidate = stripTrailingUrlPunctuation(match[0]);
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' && parsed.hostname) {
+        return parsed.href;
+      }
+    } catch {
+      // Ignore malformed URL candidates and keep scanning.
+    }
+  }
+  return null;
+};
+
+const tryExtractJsonMessage = (source) => {
+  const text = String(source ?? '');
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const start = text.indexOf('{', searchFrom);
+    if (start === -1) return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end !== -1) {
+      try {
+        const parsed = JSON.parse(text.slice(start, end + 1));
+        const nested = parsed?.error?.message ?? parsed?.message;
+        if (typeof nested === 'string' && nested.trim()) {
+          return nested.trim();
+        }
+      } catch {
+        // Not valid JSON; keep scanning for the next object.
+      }
+    }
+    searchFrom = start + 1;
+  }
+  return null;
+};
+
+const stripNoiseFromErrorText = (raw) => {
+  let cleaned = String(raw ?? '');
+  cleaned = cleaned.replace(
+    /(?:\r?\n|\s+)(?:goroutine\s+\d+\b[\s\S]*|Traceback\s+\(most recent call last\)[\s\S]*|at\s+\S+\s+\([^)]+:\d+:\d+\)[\s\S]*)$/i,
+    ''
+  );
+  cleaned = cleaned.replace(/\[(?:type\.googleapis\.com\/|google\.rpc\.)[\s\S]*?\]/g, ' ');
+  cleaned = cleaned.replace(/\b(?:reason|domain|metadata):[^\s,\]]+/g, ' ');
+  cleaned = cleaned.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\uFFFD]+/g, ' ');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  cleaned = cleaned.replace(/^[,;:\-\]]+\s*/, '').replace(/\s*[[\]]+$/, '').trim();
+  return cleaned;
+};
+
+const formatHttp403Notice = (value, apiError) => {
+  const apiMessage = apiError ? String(apiError[2] || '').trim() : '';
+  const fromJson = tryExtractJsonMessage(apiMessage) ?? tryExtractJsonMessage(value);
+  const rawCandidate = fromJson ?? (apiMessage || value);
+  const cleaned = stripNoiseFromErrorText(rawCandidate);
+  const message =
+    cleaned && !/^(?:PERMISSION_DENIED|403|HTTP\s+403)$/i.test(cleaned)
+      ? cleaned
+      : apiMessage && !apiMessage.startsWith('{')
+        ? stripNoiseFromErrorText(apiMessage) || 'Antigravity denied this request (HTTP 403).'
+        : 'Antigravity denied this request (HTTP 403).';
+
+  const actionUrl = extractSafeHttpsUrl(fromJson || apiMessage) ?? extractSafeHttpsUrl(value);
+  let actionLabel;
+  if (actionUrl) {
+    const context = `${actionUrl} ${message} ${value}`;
+    if (APPEAL_ACTION_HINT.test(context)) {
+      actionLabel = 'Review & appeal';
+    } else if (BILLING_ACTION_HINT.test(context)) {
+      actionLabel = 'Manage billing';
+    } else {
+      actionLabel = 'Learn more';
+    }
+  }
+
+  return {
+    message,
+    brokenSession: false,
+    retryable: false,
+    code: 'http-403',
+    ...(actionUrl ? { actionUrl, actionLabel } : {}),
+  };
+};
+
 /**
  * The turn's failure from its error step's text:
- * `{ message, brokenSession, retryable, resumeWith? }`, or null when the text
- * shows no error. `brokenSession` means every later prompt to this native
- * session would fail the same way.
+ * `{ message, brokenSession, retryable, resumeWith?, code?, suggestModelSwitch?, actionUrl?, actionLabel? }`,
+ * or null when the text shows no error. `brokenSession` means every later
+ * prompt to this native session would fail the same way.
  */
 export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel = false, now = Date.now() } = {}) => {
   const value = String(text ?? '');
@@ -240,7 +391,20 @@ export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel
       retryable: false,
     };
   }
-  if (stopReason === 'refusal' || QUOTA_EXHAUSTED.test(value)) {
+  const isRolling5hLimit =
+    ROLLING_5H_LIMIT.test(value) ||
+    ((stopReason === 'refusal' || QUOTA_EXHAUSTED.test(value) || /\b(?:429|RESOURCE_EXHAUSTED)\b/i.test(value)) &&
+      FIVE_HOUR_MENTION.test(value));
+  if (isRolling5hLimit) {
+    return {
+      message: `5-hour usage limit reached for this Antigravity model.${resetSuffix(resetAtFrom(value, now))} Select another model to keep working.`,
+      brokenSession: false,
+      retryable: false,
+      code: 'rolling-5h-limit',
+      suggestModelSwitch: true,
+    };
+  }
+  if (QUOTA_EXHAUSTED.test(value)) {
     return {
       message: `You have reached your Antigravity quota for this period.${resetSuffix(resetAtFrom(value, now))} Check \`/usage\` in \`agy\` or the Antigravity app.`,
       brokenSession: false,
@@ -252,6 +416,21 @@ export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel
       message:
         "Antigravity's saved conversation can no longer be sent to the model. Send your message again: Durango Code starts a fresh Antigravity session for it.",
       brokenSession: true,
+      retryable: false,
+    };
+  }
+  const isHttp403 =
+    (apiError && apiError[1] === '403') ||
+    HTTP_403_MARKER.test(value) ||
+    PERMISSION_DENIED_403.test(value) ||
+    ACCOUNT_NOTICE_403.test(value);
+  if (isHttp403) {
+    return formatHttp403Notice(value, apiError);
+  }
+  if (stopReason === 'refusal') {
+    return {
+      message: `You have reached your Antigravity quota for this period.${resetSuffix(resetAtFrom(value, now))} Check \`/usage\` in \`agy\` or the Antigravity app.`,
+      brokenSession: false,
       retryable: false,
     };
   }

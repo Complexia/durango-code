@@ -273,6 +273,23 @@ export const ApprovalCard = ({
                 </div>
               </div>
             )}
+            {approval.autoReview?.decision === 'escalated' && (
+              <div className="approval-reason approval-auto-review">
+                <ShieldAlert size={14} aria-hidden="true" />
+                <div>
+                  <strong>
+                    Escalated by auto-review
+                    {approval.autoReview.mode ? ` (${approval.autoReview.mode})` : ''}
+                  </strong>
+                  <span>
+                    {approval.autoReview.triggerDetail ||
+                      (approval.autoReview.triggerType
+                        ? `Trigger: ${approval.autoReview.triggerType}`
+                        : 'Requires manual confirmation.')}
+                  </span>
+                </div>
+              </div>
+            )}
             {approval.warning && (
               <div className="approval-reason">
                 <ShieldAlert size={14} aria-hidden="true" />
@@ -284,6 +301,7 @@ export const ApprovalCard = ({
             )}
             {approval.command && <CodeBlock label="Command" text={approval.command} />}
             {approval.path && <CodeBlock label="File" text={approval.path} />}
+            {approval.diff && <CodeBlock label="Changes" text={approval.diff} />}
             {approval.url && <CodeBlock label="URL" text={approval.url} />}
             {approval.blockedPath && approval.blockedPath !== approval.path && (
               <CodeBlock label="Outside the allowed folders" text={approval.blockedPath} />

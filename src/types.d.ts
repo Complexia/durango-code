@@ -2826,7 +2826,7 @@ type OrionCodexBrowserIntegrationStatus = {
           antigravitySandbox?: boolean;
           antigravityAgent?: string;
           antigravityAdditionalDirectories?: string[];
-          antigravityAutoCompactOverride?: number | null;
+          antigravityAutoCompactOverride?: number | string | null;
           extraArgs?: string;
         };
         /** Project-level Antigravity `--agent` / `--add-dir` overrides layered over global defaults. */
@@ -2998,10 +2998,18 @@ type OrionCodexBrowserIntegrationStatus = {
         chunk?: string;
         exitCode?: number | null;
         error?: string;
+        /** error events only: optional machine-readable error code reported by the provider. */
+        errorCode?: string;
         /** error events only: true when the failure is transient and can be resumed/retried cleanly. */
         retryable?: boolean;
         /** error events only: whether a one-click resume should send 'Continue.' or resend the prompt. */
         resumeWith?: 'continue' | 'retry';
+        /** error events only: true when switching models is recommended to resolve the error. */
+        suggestModelSwitch?: boolean;
+        /** error events only: optional https:// URL for an actionable resolution link. */
+        actionUrl?: string;
+        /** error events only: optional button label for actionUrl. */
+        actionLabel?: string;
         command?: string;
         providerId?: string;
         sessionId?: string;
@@ -3036,6 +3044,13 @@ type OrionCodexBrowserIntegrationStatus = {
           sources?: Array<{ url: string; title?: string }>;
           plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
           status?: 'running' | 'done' | 'error' | 'waiting';
+          autoReview?: {
+            decision: 'auto_approved' | 'escalated';
+            mode?: string;
+            triggerType?: string;
+            triggerDetail?: string;
+            label?: string;
+          };
         };
         /** goal events: the codex goal's latest state (null after clear). */
         goal?: import('./store').ThreadGoal | null;

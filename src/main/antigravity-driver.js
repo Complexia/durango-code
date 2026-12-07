@@ -7,7 +7,6 @@ import { isPreapprovedOrionTool } from './thread-reader-routing.js';
 import { buildAcpPromptBlocks } from './acp-prompt-blocks.js';
 import { spawnInShell } from './shell-env.js';
 import {
-  countDiffLines,
   formatToolInput,
   formatToolOutput,
   normalizePlanStepStatus,
@@ -24,6 +23,7 @@ import {
 } from './antigravity-turn-outcome.js';
 import {
   ANTIGRAVITY_SUBAGENT_TOOLS,
+  ANTIGRAVITY_WORKFLOW_TOOLS,
   antigravityChildReports,
   antigravityChildState,
   antigravityPendingReply,
@@ -32,6 +32,7 @@ import {
   resolveAntigravityChild,
 } from './antigravity-child-work.js';
 import {
+  TOOL_TEXT_LIMIT,
   antigravityCommandOutlivesPrompt,
   antigravityEditDiff,
   antigravityIsDaemonTool,
@@ -41,6 +42,9 @@ import {
   boundCommandText,
   boundQuestionText,
   closeAntigravitySession,
+  extractAntigravityAutoReview,
+  extractAntigravityContentDiff,
+  formatAntigravityAutoReviewReason,
   readAntigravityPreEditFile,
   sanitizeAntigravityToolPayload,
 } from './antigravity-protocol.js';
@@ -254,6 +258,23 @@ const supportsAdditionalDirectories = (agentCapabilities) =>
   agentCapabilities?.sessionCapabilities?.additionalDirectories != null ||
   agentCapabilities?.session_capabilities?.additionalDirectories != null;
 
+const supportsSessionFork = (agentCapabilities) =>
+  agentCapabilities?.sessionCapabilities?.fork != null ||
+  agentCapabilities?.session_capabilities?.fork != null;
+
+const serializeAutoReview = (autoReview) => {
+  if (!autoReview || typeof autoReview !== 'object') return undefined;
+  const formatted = formatAntigravityAutoReviewReason(autoReview);
+  const serialized = {
+    ...(autoReview.decision ? { decision: autoReview.decision } : {}),
+    ...(autoReview.mode ? { mode: autoReview.mode } : {}),
+    ...(autoReview.triggerType ? { triggerType: autoReview.triggerType } : {}),
+    ...(autoReview.triggerDetail ? { triggerDetail: autoReview.triggerDetail } : {}),
+    ...(formatted?.label ? { label: formatted.label } : {}),
+  };
+  return Object.keys(serialized).length ? serialized : undefined;
+};
+
 const normalizeAdditionalDirectory = (entry, cwd) => {
   const trimmed = typeof entry === 'string' ? entry.trim() : '';
   if (!trimmed) return '';
@@ -339,6 +360,7 @@ export const createAntigravityAcpDriver = ({
   systemPromptAppend = '',
   attachments = [],
   resumeSessionId,
+  forkSession = false,
   accessMode,
   extraWorkspaceDirs = [],
   additionalDirectories = [],
@@ -440,6 +462,9 @@ export const createAntigravityAcpDriver = ({
   let lastSentPromptBlocks = null;
   let retryTimer = null;
   let retryWake = null;
+  let warmSessionReused = false;
+  let warmSessionRecovered = false;
+  let recoverWarmSessionFn = null;
   // Native questions & interactive approvals waiting on the user, by request id.
   const pendingUserInputs = new Map();
   const allConfiguredMcps = [...(Array.isArray(mcpServers) ? mcpServers : []), ...(Array.isArray(httpMcpServers) ? httpMcpServers : [])];
@@ -509,6 +534,8 @@ export const createAntigravityAcpDriver = ({
     if (state.output) activity.output = formatToolOutput(state.output);
     if (typeof state.exitCode === 'number') activity.exitCode = state.exitCode;
     if (state.diff) activity.diff = state.diff;
+    const autoReview = serializeAutoReview(state.autoReview);
+    if (autoReview) activity.autoReview = autoReview;
     if (state.mcpApp) activity.mcpApp = state.mcpApp;
     return activity;
   };
@@ -582,26 +609,44 @@ export const createAntigravityAcpDriver = ({
     }
     const previousStatus = state.status;
     const previousOutput = state.output;
+    const previousAutoReview = state.autoReview;
 
     if (typeof update.name === 'string' && update.name) state.toolName = update.name;
     if (typeof update.title === 'string' && update.title) state.rawTitle = update.title;
     if (update.kind) state.kind = update.kind === 'write' ? 'edit' : update.kind;
-    if (ANTIGRAVITY_SUBAGENT_TOOLS.has(state.toolName) && !children.has(id) && update._meta?.is_mcp_tool_call !== true) {
+    const extractedAutoReview = extractAntigravityAutoReview(update);
+    if (extractedAutoReview) state.autoReview = extractedAutoReview;
+    const isSubagentLaunch = ANTIGRAVITY_SUBAGENT_TOOLS.has(state.toolName);
+    const isWorkflowLaunch = ANTIGRAVITY_WORKFLOW_TOOLS.has(state.toolName);
+    if ((isSubagentLaunch || isWorkflowLaunch) && !children.has(id) && update._meta?.is_mcp_tool_call !== true) {
       const launch = update.rawInput ?? update.args ?? {};
-      const role = pickField(launch, ['role']) || 'Antigravity subagent';
-      const childPrompt = pickField(launch, ['prompt']) || '';
+      const role = isWorkflowLaunch
+        ? pickField(launch, ['description', 'role']) || 'Antigravity workflow'
+        : pickField(launch, ['role']) || 'Antigravity subagent';
+      const childPrompt = pickField(launch, ['prompt', 'description']) || '';
       children.set(id, {
         id,
         role,
         prompt: childPrompt,
+        isWorkflow: isWorkflowLaunch,
         childId: null,
         done: false,
         launchedAt: now,
         unresolvedSince: null,
         unresolvedPaused: false,
       });
-      state.subagentRole = role;
-      callbacks.onSubagentSpawn?.({ id, role, prompt: childPrompt, parentSessionId: activeSessionId });
+      if (isSubagentLaunch) {
+        state.subagentRole = role;
+      } else if (!state.summary && role && role !== 'Antigravity workflow') {
+        state.summary = role;
+      }
+      callbacks.onSubagentSpawn?.({
+        id,
+        role,
+        prompt: childPrompt,
+        parentSessionId: activeSessionId,
+        ...(isWorkflowLaunch ? { isWorkflow: true } : {}),
+      });
       ensureChildWatch();
     }
 
@@ -654,6 +699,7 @@ export const createAntigravityAcpDriver = ({
           deletions: computed.deletions,
           ...(computed.patch ? { patch: computed.patch } : {}),
         };
+        state.diffSnippetOnly = Boolean(computed.snippetOnly);
       }
     }
 
@@ -661,16 +707,7 @@ export const createAntigravityAcpDriver = ({
     if (Array.isArray(update.content)) {
       const textChunks = [];
       for (const entry of update.content) {
-        if (entry?.type === 'diff' && typeof entry.path === 'string') {
-          state.filePath = state.filePath ?? entry.path;
-          const existingPatch = state.diff?.patch;
-          state.diff = {
-            path: entry.path,
-            additions: countDiffLines(entry.newText),
-            deletions: countDiffLines(entry.oldText),
-            ...(existingPatch ? { patch: existingPatch } : {}),
-          };
-        } else if (entry?.type === 'content' && typeof entry.content?.text === 'string' && entry.content.text) {
+        if (entry?.type === 'content' && typeof entry.content?.text === 'string' && entry.content.text) {
           textChunks.push(entry.content.text);
         } else if (
           entry?.type === 'content' &&
@@ -681,6 +718,34 @@ export const createAntigravityAcpDriver = ({
           textChunks.push(entry.content.resource.text);
         } else if (entry?.type === 'text' && typeof entry.text === 'string' && entry.text) {
           textChunks.push(entry.text);
+        }
+      }
+      const contentDiff = extractAntigravityContentDiff(update.content, {
+        defaultPath: state.filePath,
+        readPreEditFile:
+          update.status === 'pending' || created
+            ? (targetPath) => readAntigravityPreEditFile(targetPath, cwd)
+            : null,
+      });
+      if (contentDiff) {
+        if (!state.filePath && contentDiff.path && contentDiff.path !== 'file') {
+          state.filePath = contentDiff.path;
+        }
+        const keepExistingPlacedPatch =
+          Boolean(state.diff?.patch) &&
+          state.diff.path === contentDiff.path &&
+          (!contentDiff.patch || (!state.diffSnippetOnly && contentDiff.snippetOnly));
+        const patch = keepExistingPlacedPatch
+          ? state.diff.patch
+          : contentDiff.patch || state.diff?.patch;
+        state.diff = {
+          path: contentDiff.path,
+          additions: contentDiff.additions,
+          deletions: contentDiff.deletions,
+          ...(patch ? { patch } : {}),
+        };
+        if (!keepExistingPlacedPatch && contentDiff.patch) {
+          state.diffSnippetOnly = Boolean(contentDiff.snippetOnly);
         }
       }
       if (textChunks.length > 0) {
@@ -725,6 +790,19 @@ export const createAntigravityAcpDriver = ({
     if (state.status === 'error' && children.has(id) && !children.get(id).done) {
       markChildDone(children.get(id), { status: 'error' });
     }
+    // A workflow call may finish cleanly without creating a 1:1
+    // subagents/<child>.json entry matching its toolCallId.
+    if (state.status === 'done' && children.has(id)) {
+      const child = children.get(id);
+      if (child.isWorkflow && !child.done && !child.childId) {
+        markChildDone(child, {
+          status: 'done',
+          ...(typeof state.output === 'string' && state.output
+            ? { summary: state.output.slice(0, 4000) }
+            : {}),
+        });
+      }
+    }
 
     const previousMcpApp = state.mcpApp;
     const nextMcpApp = extractMcpAppFromAntigravityUpdate(update, {
@@ -736,7 +814,13 @@ export const createAntigravityAcpDriver = ({
 
     refreshToolPresentation(state);
     syncRunningToolTracking(state);
-    emitToolActivity(state, created || state.status !== previousStatus || Boolean(nextMcpApp && !previousMcpApp));
+    emitToolActivity(
+      state,
+      created ||
+        state.status !== previousStatus ||
+        Boolean(nextMcpApp && !previousMcpApp) ||
+        Boolean(extractedAutoReview && !previousAutoReview)
+    );
     if (turnActive && !settling && !ended && !cancelling) armStaleCommandTimer();
   };
 
@@ -1228,19 +1312,52 @@ export const createAntigravityAcpDriver = ({
     return targets;
   };
 
-  const buildAntigravityApprovalView = (toolCall, known, { reason, warning, allowForThread }) => {
+  const buildAntigravityApprovalView = (
+    toolCall,
+    known,
+    { reason, warning, allowForThread, autoReview }
+  ) => {
     const rawInput = toolCall.rawInput ?? toolCall.args ?? known?.rawInput ?? {};
     const toolName =
       (typeof toolCall.name === 'string' && toolCall.name) || known?.toolName || 'tool';
     const command = pickField(rawInput, COMMAND_FIELDS) || known?.command;
     const filePath = pickField(rawInput, PATH_FIELDS) || known?.filePath;
     const url = pickField(rawInput, ['url']);
+    const contentDiff = Array.isArray(toolCall.content)
+      ? extractAntigravityContentDiff(toolCall.content, {
+          defaultPath: filePath,
+          readPreEditFile: (targetPath) => readAntigravityPreEditFile(targetPath, cwd),
+        })
+      : null;
+    const resolvedFilePath =
+      filePath || (contentDiff?.path && contentDiff.path !== 'file' ? contentDiff.path : undefined);
+    let diffPatch = null;
+    if (
+      known?.diff?.patch &&
+      !known.diffSnippetOnly &&
+      (!contentDiff?.patch || contentDiff.snippetOnly)
+    ) {
+      diffPatch = known.diff.patch;
+    } else if (contentDiff?.patch) {
+      diffPatch = contentDiff.patch;
+    } else if (known?.diff?.patch) {
+      diffPatch = known.diff.patch;
+    } else if (rawInput && typeof rawInput === 'object') {
+      diffPatch =
+        antigravityEditDiff({
+          path: resolvedFilePath,
+          rawInput,
+          locations: toolCall.locations,
+          readPreEditFile: (targetPath) => readAntigravityPreEditFile(targetPath, cwd),
+        })?.patch ?? null;
+    }
+    const boundedDiff = diffPatch ? boundCommandText(diffPatch, TOOL_TEXT_LIMIT) : undefined;
     const title =
       (typeof toolCall.title === 'string' && toolCall.title.trim()) ||
       (command
         ? 'Antigravity wants to run a command'
-        : filePath
-          ? `Antigravity wants to edit ${path.basename(filePath)}`
+        : resolvedFilePath
+          ? `Antigravity wants to edit ${path.basename(resolvedFilePath)}`
           : `Antigravity wants to use ${antigravityToolLabel(toolName)}`);
     const sanitized = sanitizeAntigravityToolPayload(rawInput);
     const inputText =
@@ -1252,11 +1369,13 @@ export const createAntigravityAcpDriver = ({
       title,
       ...(reason ? { reason } : {}),
       ...(warning ? { warning } : {}),
+      ...(autoReview ? { autoReview } : {}),
       ...(allowForThread ? { allowForThread: true } : {}),
       ...(command ? { command: boundCommandLine(command) } : {}),
-      ...(filePath ? { path: filePath } : {}),
+      ...(resolvedFilePath ? { path: resolvedFilePath } : {}),
+      ...(boundedDiff ? { diff: boundedDiff } : {}),
       ...(url ? { url } : {}),
-      ...(!command && !filePath && !url && inputText ? { input: inputText } : {}),
+      ...(!command && !resolvedFilePath && !url && !boundedDiff && inputText ? { input: inputText } : {}),
     };
   };
 
@@ -1267,6 +1386,10 @@ export const createAntigravityAcpDriver = ({
       return answerQuestion(message);
     }
     const known = typeof toolCall.toolCallId === 'string' ? toolCalls.get(toolCall.toolCallId) : null;
+    const autoReview = extractAntigravityAutoReview(params) ?? known?.autoReview ?? null;
+    if (autoReview && known && !known.autoReview) {
+      known.autoReview = autoReview;
+    }
     const toolName =
       (typeof toolCall.name === 'string' && toolCall.name) || known?.toolName || '';
     const kind = toolCall.kind ?? known?.kind;
@@ -1330,14 +1453,17 @@ export const createAntigravityAcpDriver = ({
 
     if (decision === 'ask' && callbacks.onUserInput && !ended && allowOnce) {
       const warning = allowAlways ? antigravitySecurityWarning(allowAlways) : undefined;
+      const formattedAutoReview = formatAntigravityAutoReviewReason(autoReview);
       const reason =
-        effectiveAutoReview
+        formattedAutoReview?.reason ||
+        (effectiveAutoReview
           ? 'Antigravity Auto review flagged this call for your approval.'
-          : `Workspace write ${denialDetail}`;
+          : `Workspace write ${denialDetail}`);
       const approval = buildAntigravityApprovalView(toolCall, known, {
         reason,
         warning,
         allowForThread: Boolean(allowAlways),
+        autoReview: serializeAutoReview(autoReview),
       });
       if (known) {
         known.status = 'waiting';
@@ -1759,12 +1885,55 @@ export const createAntigravityAcpDriver = ({
     let sessionId = null;
     let sessionSetupResult = null;
     let appliedSystemPromptNatively = false;
+    const applySessionSetupResult = (setupResult) => {
+      if (!setupResult) return;
+      const modes = extractAvailableModes(setupResult);
+      if (modes.length) availableModes = modes;
+      if (sessionState) sessionState.availableModes = availableModes;
+      if (Array.isArray(setupResult.configOptions)) {
+        callbacks.onConfigOptions?.(setupResult.configOptions);
+      }
+      const planTier = extractAntigravityPlanTier(setupResult);
+      if (planTier) {
+        setCachedAntigravityPlanTier(planTier, { expectedGeneration: authGeneration });
+        callbacks.onPlanTier?.(planTier);
+      }
+    };
+    const createFreshSession = async () => {
+      const created = await request(
+        'session/new',
+        {
+          cwd,
+          mcpServers: activeMcpServers,
+          ...acpAdditionalDirsParam,
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        },
+        handshake
+      );
+      if (created.error || typeof created.result?.sessionId !== 'string' || !created.result.sessionId) {
+        return { ok: false, error: created.error };
+      }
+      sessionId = created.result.sessionId;
+      sessionSetupResult = created.result;
+      if (sessionMeta) {
+        appliedSystemPromptNatively = true;
+        if (sessionState) sessionState.systemPromptAppendApplied = trimmedSystemPromptAppend;
+      }
+      applySessionSetupResult(sessionSetupResult);
+      activeSessionId = sessionId;
+      if (sessionState) sessionState.sessionId = sessionId;
+      callbacks.onSessionId(sessionId);
+      return { ok: true };
+    };
+
     const reuseWarmSession = Boolean(
-      reusedProcess &&
+      !forkSession &&
+        reusedProcess &&
         resumeSessionId &&
         sessionState?.sessionId &&
         sessionState.sessionId === resumeSessionId
     );
+    warmSessionReused = reuseWarmSession;
     if (reuseWarmSession) {
       sessionId = sessionState.sessionId;
       const previouslyApplied = sessionState?.systemPromptAppendApplied;
@@ -1775,6 +1944,47 @@ export const createAntigravityAcpDriver = ({
           previouslyApplied.startsWith(`${trimmedSystemPromptAppend}\n\n`))
       ) {
         appliedSystemPromptNatively = true;
+      }
+    } else if (forkSession && resumeSessionId) {
+      const strictForkCodes = isAntigravityVersionAtLeast(agentVersion, '1.5.15');
+      if (supportsSessionFork(agentCapabilities)) {
+        const forked = await request(
+          'session/fork',
+          {
+            sessionId: resumeSessionId,
+            cwd,
+            mcpServers: activeMcpServers,
+            ...acpAdditionalDirsParam,
+            ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          },
+          handshake
+        );
+        if (!forked.error && typeof forked.result?.sessionId === 'string' && forked.result.sessionId) {
+          if (forked.result.sessionId === resumeSessionId) {
+            return fail('Antigravity session/fork returned the parent session id instead of a new fork.');
+          }
+          sessionId = forked.result.sessionId;
+          sessionSetupResult = forked.result;
+          if (sessionMeta) {
+            appliedSystemPromptNatively = true;
+            if (sessionState) sessionState.systemPromptAppendApplied = trimmedSystemPromptAppend;
+          }
+        } else if (forked.error && isAuthError(forked.error)) {
+          return fail(forked.error);
+        } else if (
+          forked.error &&
+          (isStrictMethodNotFoundError(forked.error) || isStrictSessionNotFoundError(forked.error))
+        ) {
+          callbacks.onResumeFallback?.();
+        } else if (strictForkCodes && forked.error) {
+          return fail(forked.error, 'Antigravity could not fork this session.');
+        } else if (!forked.error) {
+          return fail(undefined, 'Antigravity did not return a forked session id.');
+        } else {
+          callbacks.onResumeFallback?.();
+        }
+      } else {
+        callbacks.onResumeFallback?.();
       }
     } else if (resumeSessionId) {
       const strictResumeCodes = isAntigravityVersionAtLeast(agentVersion, '1.5.15');
@@ -1821,123 +2031,172 @@ export const createAntigravityAcpDriver = ({
       }
     }
     if (!sessionId) {
-      const created = await request(
-        'session/new',
-        {
-          cwd,
-          mcpServers: activeMcpServers,
-          ...acpAdditionalDirsParam,
-          ...(sessionMeta ? { _meta: sessionMeta } : {}),
-        },
-        handshake
-      );
-      if (created.error || typeof created.result?.sessionId !== 'string') {
+      const created = await createFreshSession();
+      if (!created.ok) {
         return fail(created.error, 'Antigravity did not return a session id.');
       }
-      sessionId = created.result.sessionId;
-      sessionSetupResult = created.result;
-      if (sessionMeta) {
-        appliedSystemPromptNatively = true;
-        if (sessionState) sessionState.systemPromptAppendApplied = trimmedSystemPromptAppend;
-      }
+    } else {
+      applySessionSetupResult(sessionSetupResult);
+      // Capture activeSessionId as soon as the session is established so Stop
+      // or a model/mode setup failure can still send bounded `session/close`.
+      activeSessionId = sessionId;
+      if (sessionState) sessionState.sessionId = sessionId;
+      callbacks.onSessionId(sessionId);
     }
-    if (sessionSetupResult) {
-      const modes = extractAvailableModes(sessionSetupResult);
-      if (modes.length) availableModes = modes;
-      if (sessionState) sessionState.availableModes = availableModes;
-      if (Array.isArray(sessionSetupResult.configOptions)) {
-        callbacks.onConfigOptions?.(sessionSetupResult.configOptions);
-      }
-      const planTier = extractAntigravityPlanTier(sessionSetupResult);
-      if (planTier) {
-        setCachedAntigravityPlanTier(planTier, { expectedGeneration: authGeneration });
-        callbacks.onPlanTier?.(planTier);
-      }
-    }
-    // Capture activeSessionId as soon as the session is established so Stop
-    // or a model/mode setup failure can still send bounded `session/close`.
-    activeSessionId = sessionId;
-    if (sessionState) sessionState.sessionId = sessionId;
-    callbacks.onSessionId(sessionId);
 
-    // Pin the thread's model and thinking level (skip if unchanged on a warm session).
     const effectiveEffort = antigravityReasoningEffortForModel(model, reasoningEffort);
     const wireModelId = antigravityWireModelId(model, effectiveEffort);
     const modelKey = `${wireModelId}:${effectiveEffort ?? ''}`;
-    if (!reuseWarmSession || sessionState?.currentModelKey !== modelKey) {
-      const setModel = await request('session/set_model', { sessionId, modelId: wireModelId }, handshake);
-      if (setModel.error) {
-        const setOption = await request(
-          'session/set_config_option',
-          { sessionId, configId: 'model', value: model.slug },
-          handshake
-        );
-        if (setOption.error) {
-          return fail(setModel.error, `Antigravity rejected model "${wireModelId}".`);
-        }
-        if (Array.isArray(setOption.result?.configOptions)) {
-          callbacks.onConfigOptions?.(setOption.result.configOptions);
-        }
-        if (effectiveEffort) {
-          const wireEffort = model.antigravityThoughtLevelValues?.[effectiveEffort] ?? effectiveEffort;
-          const setEffort = await request(
-            'session/set_config_option',
-            { sessionId, configId: 'thought_level', value: wireEffort },
-            handshake
-          );
-          if (setEffort.error) {
-            return fail(setEffort.error, `Antigravity rejected thinking level "${wireEffort}".`);
-          }
-        }
-      }
-      if (sessionState) {
-        if (sessionState.currentModelKey !== modelKey) {
-          sessionState.contextWindow = null;
-          contextWindow = null;
-        }
-        sessionState.currentModelKey = modelKey;
-      }
-    }
-
-    // Use agy's native permission modes when advertised:
-    // - `auto` for Auto review mode
-    // - `accept-edits` for Workspace write (auto-approves edits, prompts for commands)
-    //   ONLY when no `--add-dir` / extra workspace roots outside Durango's canonical
-    //   `cwd` are configured (otherwise stay on `default` so Durango's canonical
-    //   `isInsideWorkspace` boundary enforces every edit).
-    // - `plan` for Read only / Plan mode
-    // Fall back to `default` so every action goes through answerPermission.
     const hasOutsideExtraDirs =
       effectiveAdditionalDirs.some((dir) => typeof dir === 'string' && dir.trim() && !isInsideWorkspace(dir));
-    const desiredModeId =
-      accessMode === 'auto' && availableModes.includes('auto')
-        ? 'auto'
-        : accessMode === 'workspace-write' &&
-            availableModes.includes('accept-edits') &&
-            !hasOutsideExtraDirs
-          ? 'accept-edits'
-          : (accessMode === 'read-only' || accessMode === 'plan') && availableModes.includes('plan')
-            ? 'plan'
-            : 'default';
-    if (!reuseWarmSession || sessionState?.currentModeId !== desiredModeId) {
-      const setMode = await request('session/set_mode', { sessionId, modeId: desiredModeId }, handshake);
-      if (setMode.error) {
-        if (desiredModeId !== 'default') {
-          const fallbackMode = await request('session/set_mode', { sessionId, modeId: 'default' }, handshake);
-          if (fallbackMode.error) {
-            return fail(fallbackMode.error, 'Antigravity could not enter its ask-first permission mode.');
+
+    const applyModelAndMode = async ({ isWarmReuse }) => {
+      const canRecover = () => warmSessionReused && !warmSessionRecovered;
+      // Pin the thread's model and thinking level (skip if unchanged on a warm session).
+      if (!isWarmReuse || sessionState?.currentModelKey !== modelKey) {
+        const setModel = await request('session/set_model', { sessionId, modelId: wireModelId }, handshake);
+        if (setModel.error) {
+          if (canRecover() && isStrictSessionNotFoundError(setModel.error)) {
+            return { sessionNotFound: true };
           }
-          nativeAutoModeActive = false;
-          if (sessionState) sessionState.currentModeId = 'default';
+          const setOption = await request(
+            'session/set_config_option',
+            { sessionId, configId: 'model', value: model.slug },
+            handshake
+          );
+          if (setOption.error) {
+            if (canRecover() && isStrictSessionNotFoundError(setOption.error)) {
+              return { sessionNotFound: true };
+            }
+            return { error: setModel.error, fallback: `Antigravity rejected model "${wireModelId}".` };
+          }
+          if (Array.isArray(setOption.result?.configOptions)) {
+            callbacks.onConfigOptions?.(setOption.result.configOptions);
+          }
+          if (effectiveEffort) {
+            const wireEffort = model.antigravityThoughtLevelValues?.[effectiveEffort] ?? effectiveEffort;
+            const setEffort = await request(
+              'session/set_config_option',
+              { sessionId, configId: 'thought_level', value: wireEffort },
+              handshake
+            );
+            if (setEffort.error) {
+              if (canRecover() && isStrictSessionNotFoundError(setEffort.error)) {
+                return { sessionNotFound: true };
+              }
+              return { error: setEffort.error, fallback: `Antigravity rejected thinking level "${wireEffort}".` };
+            }
+          }
+        }
+        if (sessionState) {
+          if (sessionState.currentModelKey !== modelKey) {
+            sessionState.contextWindow = null;
+            contextWindow = null;
+          }
+          sessionState.currentModelKey = modelKey;
+        }
+      }
+
+      // Use agy's native permission modes when advertised:
+      // - `auto` for Auto review mode
+      // - `accept-edits` for Workspace write (auto-approves edits, prompts for commands)
+      //   ONLY when no `--add-dir` / extra workspace roots outside Durango's canonical
+      //   `cwd` are configured (otherwise stay on `default` so Durango's canonical
+      //   `isInsideWorkspace` boundary enforces every edit).
+      // - `plan` for Read only / Plan mode
+      // Fall back to `default` so every action goes through answerPermission.
+      const desiredModeId =
+        accessMode === 'auto' && availableModes.includes('auto')
+          ? 'auto'
+          : accessMode === 'workspace-write' &&
+              availableModes.includes('accept-edits') &&
+              !hasOutsideExtraDirs
+            ? 'accept-edits'
+            : (accessMode === 'read-only' || accessMode === 'plan') && availableModes.includes('plan')
+              ? 'plan'
+              : 'default';
+      if (!isWarmReuse || sessionState?.currentModeId !== desiredModeId) {
+        const setMode = await request('session/set_mode', { sessionId, modeId: desiredModeId }, handshake);
+        if (setMode.error) {
+          if (canRecover() && isStrictSessionNotFoundError(setMode.error)) {
+            return { sessionNotFound: true };
+          }
+          if (desiredModeId !== 'default') {
+            const fallbackMode = await request('session/set_mode', { sessionId, modeId: 'default' }, handshake);
+            if (fallbackMode.error) {
+              if (canRecover() && isStrictSessionNotFoundError(fallbackMode.error)) {
+                return { sessionNotFound: true };
+              }
+              return {
+                error: fallbackMode.error,
+                fallback: 'Antigravity could not enter its ask-first permission mode.',
+              };
+            }
+            nativeAutoModeActive = false;
+            if (sessionState) sessionState.currentModeId = 'default';
+          } else {
+            return {
+              error: setMode.error,
+              fallback: 'Antigravity could not enter its ask-first permission mode.',
+            };
+          }
         } else {
-          return fail(setMode.error, 'Antigravity could not enter its ask-first permission mode.');
+          nativeAutoModeActive = desiredModeId === 'auto';
+          if (sessionState) sessionState.currentModeId = desiredModeId;
         }
       } else {
         nativeAutoModeActive = desiredModeId === 'auto';
-        if (sessionState) sessionState.currentModeId = desiredModeId;
       }
-    } else {
-      nativeAutoModeActive = desiredModeId === 'auto';
+      return { ok: true };
+    };
+
+    const recoverWarmSession = async () => {
+      if (!warmSessionReused || warmSessionRecovered || ended) return false;
+      warmSessionRecovered = true;
+      if (sessionState) {
+        sessionState.sessionId = null;
+        sessionState.currentModelKey = null;
+        sessionState.currentModeId = null;
+        sessionState.systemPromptAppendApplied = null;
+        sessionState.contextWindow = null;
+      }
+      activeSessionId = null;
+      sessionId = null;
+      sessionSetupResult = null;
+      appliedSystemPromptNatively = false;
+      contextTokens = null;
+      contextWindow = null;
+      runStepCursor = null;
+      callbacks.onResumeFallback?.();
+      const created = await createFreshSession();
+      if (!created.ok) {
+        fail(created.error, 'Antigravity did not return a session id.');
+        return true;
+      }
+      const setupOutcome = await applyModelAndMode({ isWarmReuse: false });
+      if (setupOutcome.error) {
+        fail(setupOutcome.error, setupOutcome.fallback);
+        return true;
+      }
+      activeSessionId = sessionId;
+      steeringSupported = antigravityVersionError(agentVersion, '1.5.0') === null;
+      const recoveredPromptText = appliedSystemPromptNatively
+        ? promptText
+        : mergeFallbackSystemPrompt(promptText, systemPromptAppend);
+      await sendPrompt(
+        await buildAcpPromptBlocks(recoveredPromptText, attachments, resolvePromptCapabilities())
+      );
+      return true;
+    };
+    recoverWarmSessionFn = recoverWarmSession;
+
+    const setupOutcome = await applyModelAndMode({ isWarmReuse: reuseWarmSession });
+    if (setupOutcome.sessionNotFound) {
+      await recoverWarmSession();
+      return;
+    }
+    if (setupOutcome.error) {
+      return fail(setupOutcome.error, setupOutcome.fallback);
     }
 
     activeSessionId = sessionId;
@@ -2007,7 +2266,21 @@ export const createAntigravityAcpDriver = ({
     clearStaleCommandTimer();
     stopChildWatch();
     flushToolEmits();
-    if (response.error) return fail(response.error);
+    if (response.error) {
+      if (
+        isStrictSessionNotFoundError(response.error) &&
+        warmSessionReused &&
+        !warmSessionRecovered &&
+        !textSeen &&
+        toolCalls.size === 0 &&
+        sequence === 1 &&
+        typeof recoverWarmSessionFn === 'function'
+      ) {
+        await recoverWarmSessionFn();
+        return;
+      }
+      return fail(response.error);
+    }
     const stopReason = response.result?.stopReason;
     if (stopReason === 'cancelled' && cancelResolve) {
       turnActive = false;
@@ -2068,6 +2341,16 @@ export const createAntigravityAcpDriver = ({
       return fail(failure.message, undefined, {
         retryable: Boolean(failure.retryable),
         ...(failure.retryable ? { resumeWith: shouldContinue ? 'continue' : 'retry' } : {}),
+        ...(failure.code !== undefined && failure.code !== null && failure.code !== ''
+          ? { code: failure.code }
+          : {}),
+        ...(failure.suggestModelSwitch ? { suggestModelSwitch: true } : {}),
+        ...(typeof failure.actionUrl === 'string' && failure.actionUrl
+          ? { actionUrl: failure.actionUrl }
+          : {}),
+        ...(typeof failure.actionLabel === 'string' && failure.actionLabel
+          ? { actionLabel: failure.actionLabel }
+          : {}),
       });
     }
     if (stopReason && stopReason !== 'end_turn') {
@@ -2172,6 +2455,15 @@ export const createAntigravityAcpDriver = ({
       if (ended) return;
       if (!child.childId) {
         const launchState = toolCalls.get(child.id);
+        if (child.isWorkflow && launchState?.status === 'done') {
+          markChildDone(child, {
+            status: 'done',
+            ...(typeof launchState.output === 'string' && launchState.output
+              ? { summary: launchState.output.slice(0, 4000) }
+              : {}),
+          });
+          continue;
+        }
         const launchPending =
           pendingUserInputs.size > 0 || launchState?.status === 'running' || launchState?.status === 'waiting';
         if (launchPending) {

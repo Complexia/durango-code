@@ -59,6 +59,14 @@ type AntigravityProviderPanelProps = {
 const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+const AUTO_COMPACT_PERCENT_PATTERN = /^(\d+(?:\.\d+)?|\.\d+)%$/;
+const AUTO_COMPACT_SHORTHAND_PATTERN = /^(\d+(?:\.\d+)?|\.\d+)([kKmM])$/;
+
+const formatAutoCompactValue = (value: number | string | null | undefined): string => {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  return '';
+};
 
 const isSafeHttpsUrl = (value: string | null | undefined): value is string => {
   if (typeof value !== 'string' || !value.trim()) return false;
@@ -69,16 +77,43 @@ const isSafeHttpsUrl = (value: string | null | undefined): value is string => {
   }
 };
 
-const validateAutoCompactInput = (
+export const validateAutoCompactInput = (
   raw: string
-): { ok: true; value: number | null } | { ok: false; error: string } => {
+): { ok: true; value: number | string | null } | { ok: false; error: string } => {
   if (CONTROL_CHAR_PATTERN.test(raw)) {
     return { ok: false, error: 'Threshold cannot contain control characters.' };
   }
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
+
+  const percentMatch = AUTO_COMPACT_PERCENT_PATTERN.exec(trimmed);
+  if (percentMatch) {
+    const pct = Number(percentMatch[1]);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      return { ok: false, error: 'Enter a percentage greater than 0% and at most 100%.' };
+    }
+    return { ok: true, value: `${pct}%` };
+  }
+
+  const shorthandMatch = AUTO_COMPACT_SHORTHAND_PATTERN.exec(trimmed);
+  if (shorthandMatch) {
+    const num = Number(shorthandMatch[1]);
+    const unit = shorthandMatch[2].toUpperCase();
+    const resolved = num * (unit === 'K' ? 1_000 : 1_000_000);
+    if (!Number.isFinite(resolved) || resolved <= 0 || resolved > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+      return {
+        ok: false,
+        error: `Enter a token count greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+      };
+    }
+    return { ok: true, value: `${num}${unit}` };
+  }
+
   if (!POSITIVE_DECIMAL_PATTERN.test(trimmed)) {
-    return { ok: false, error: 'Enter a positive number (e.g. 0.8 or 120000).' };
+    return {
+      ok: false,
+      error: 'Enter a percentage (e.g. 80%), token shorthand (e.g. 800K, 0.5M), or number (e.g. 0.8 or 700000).',
+    };
   }
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
@@ -144,10 +179,8 @@ export const AntigravityProviderPanel = ({
   const [dirDraft, setDirDraft] = useState('');
   const [dirError, setDirError] = useState<string | null>(null);
 
-  const [autoCompactDraft, setAutoCompactDraft] = useState<string>(
-    typeof options.antigravityAutoCompactOverride === 'number' && Number.isFinite(options.antigravityAutoCompactOverride)
-      ? String(options.antigravityAutoCompactOverride)
-      : ''
+  const [autoCompactDraft, setAutoCompactDraft] = useState<string>(() =>
+    formatAutoCompactValue(options.antigravityAutoCompactOverride)
   );
   const [autoCompactError, setAutoCompactError] = useState<string | null>(null);
 
@@ -186,12 +219,12 @@ export const AntigravityProviderPanel = ({
   }, [options.antigravityAgent]);
 
   useEffect(() => {
-    const persisted =
-      typeof options.antigravityAutoCompactOverride === 'number' &&
-      Number.isFinite(options.antigravityAutoCompactOverride)
-        ? String(options.antigravityAutoCompactOverride)
-        : '';
-    setAutoCompactDraft((current) => (validateAutoCompactInput(current).ok ? persisted : current));
+    const persisted = formatAutoCompactValue(options.antigravityAutoCompactOverride);
+    setAutoCompactDraft((current) => {
+      const checked = validateAutoCompactInput(current);
+      if (!checked.ok) return current;
+      return formatAutoCompactValue(checked.value) === persisted ? current : persisted;
+    });
   }, [options.antigravityAutoCompactOverride]);
 
   useEffect(() => {
@@ -1162,14 +1195,14 @@ export const AntigravityProviderPanel = ({
         <span className="provider-option-text">
           <span className="provider-option-label">Auto-compact threshold</span>
           <span className="provider-option-description">
-            Optional numeric override for `AGY_CLI_AUTO_COMPACT_OVERRIDE`. Leave blank to use Antigravity&apos;s default.
+            Optional override for `AGY_CLI_AUTO_COMPACT_OVERRIDE` (e.g. 80%, 800K, 0.5M, or 700000). Leave blank to use
+            Antigravity&apos;s default.
           </span>
         </span>
         <input
           type="text"
-          inputMode="decimal"
           className="provider-option-input"
-          placeholder="Default"
+          placeholder="Default (e.g. 80%, 800K, 0.5M, or 700000)"
           aria-invalid={autoCompactError ? true : undefined}
           value={autoCompactDraft}
           onChange={(event) => handleAutoCompactChange(event.target.value)}

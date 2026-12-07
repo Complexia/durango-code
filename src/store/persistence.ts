@@ -594,6 +594,7 @@ const PERSISTED_SOURCE_KEYS = [
   'durangoSettings',
   'durangoWorkspaceSettings',
   'expandedProjects',
+  'hideAccountDetails',
   'instructionsSettings',
   'noProject',
   'notificationSettings',
@@ -691,6 +692,7 @@ const buildPersistedSettings = (state: OrionState) => ({
   },
   onboardingCompleted: state.onboardingCompleted,
   defaultModelId: state.defaultModelId,
+  hideAccountDetails: state.hideAccountDetails === true,
 });
 
 export const persistedSettingsOf = (state: OrionState) => {
@@ -834,6 +836,7 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
       : upgradeModelId(merged.textGenerationSettings.modelId);
   }
   merged.onboardingCompleted = resolveOnboardingCompletedOnMerge(persisted);
+  merged.hideAccountDetails = merged.hideAccountDetails === true;
   const rawDefaultModelId = (persisted as Partial<OrionState> | undefined)?.defaultModelId;
   if (typeof rawDefaultModelId === 'string' && rawDefaultModelId.trim()) {
     const upgradedDefault = upgradeModelId(rawDefaultModelId.trim());

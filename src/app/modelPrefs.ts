@@ -76,31 +76,35 @@ export const resolveActiveRunSteerSupport = (options: {
 };
 
 /**
- * Verify that `/btw` forks a Claude session matching the thread's active turn
- * (or latest turn when idle) rather than an unrelated older Claude session
- * left over before a non-Claude turn.
+ * Verify that `/btw` forks a session matching the thread's active turn
+ * (or latest turn when idle) rather than an unrelated older session
+ * left over before another provider's turn.
  */
 export const validateBtwSessionContext = (options: {
+  providerId?: 'claude' | 'antigravity';
   activeRunModelId?: string | null;
   hasActiveRun: boolean;
   latestRunModelId?: string | null;
   findModel: (modelId: string) => Pick<AgentModel, 'providerId'> | undefined;
 }): { ok: true } | { ok: false; error: string } => {
+  const providerId = options.providerId ?? 'claude';
+  const providerLabel = providerId === 'antigravity' ? 'Antigravity' : 'Claude';
+  const article = providerId === 'antigravity' ? 'an' : 'a';
   if (options.hasActiveRun && options.activeRunModelId) {
     const activeModel = options.findModel(options.activeRunModelId);
-    if (activeModel && activeModel.providerId !== 'claude') {
+    if (activeModel && activeModel.providerId !== providerId) {
       return {
         ok: false,
-        error: '/btw cannot fork a Claude session while another provider’s turn is running.',
+        error: `/btw cannot fork ${article} ${providerLabel} session while another provider’s turn is running.`,
       };
     }
   }
   if (options.latestRunModelId) {
     const latestModel = options.findModel(options.latestRunModelId);
-    if (latestModel && latestModel.providerId !== 'claude') {
+    if (latestModel && latestModel.providerId !== providerId) {
       return {
         ok: false,
-        error: 'Start a Claude turn first — the saved Claude session predates this thread’s latest non-Claude turn.',
+        error: `Start ${article} ${providerLabel} turn first — the saved ${providerLabel} session predates this thread’s latest non-${providerLabel} turn.`,
       };
     }
   }

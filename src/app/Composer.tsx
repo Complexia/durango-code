@@ -1280,8 +1280,8 @@ export const Composer = React.memo(function Composer({
           <Sparkles size={12} />
           <span>
             {btwAvailable
-              ? 'Aside question — answered by a read-only fork of this thread’s Claude session. It won’t interrupt the agent or join the thread.'
-              : '/btw is only available on Claude agents for now.'}
+              ? `Aside question — answered by a read-only fork of this thread’s ${providerId === 'antigravity' ? 'Antigravity' : providerId === 'claude' ? 'Claude' : 'Claude or Antigravity'} session. It won’t interrupt the agent or join the thread.`
+              : '/btw is only available on Claude and Antigravity agents for now.'}
           </span>
         </div>
       )}

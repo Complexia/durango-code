@@ -347,6 +347,14 @@ export type McpAppDescriptor = {
   mimeType?: string;
 };
 
+export type AgentActivityAutoReview = {
+  decision: 'auto_approved' | 'escalated';
+  mode?: string;
+  triggerType?: string;
+  triggerDetail?: string;
+  label?: string;
+};
+
 export type AgentActivity = {
   id: string;
   key?: string;
@@ -376,6 +384,8 @@ export type AgentActivity = {
   plan?: AgentPlanEntry[];
   /** 'waiting' = blocked on a permission decision. */
   status?: 'running' | 'done' | 'error' | 'waiting';
+  /** Auto-review decision attached to tool calls in auto/accept-edits modes (Antigravity). */
+  autoReview?: AgentActivityAutoReview;
   /** An inline HTML page from show_html, rendered as its own block (HtmlVisual). */
   visual?: AgentVisual;
   /** An interactive SEP-1865 MCP App attached to a tool call (McpAppVisual). */
@@ -458,10 +468,18 @@ export type Message = {
   startedAt?: string;
   completedAt?: string;
   error?: string;
+  /** Optional machine-readable error code reported by the provider. */
+  errorCode?: string;
   /** Set when a turn ended with a transient/retryable error so the transcript offers a one-click Continue/Retry button. */
   retryable?: boolean;
   /** Preferred recovery action for a retryable turn error ('continue' resumes the session, 'retry' resends the prompt). */
   resumeWith?: 'continue' | 'retry';
+  /** Set when switching models is recommended to resolve the turn error (renders a model picker button). */
+  suggestModelSwitch?: boolean;
+  /** Optional safe https:// URL for an actionable resolution link on a turn error. */
+  actionUrl?: string;
+  /** Optional button label for `actionUrl` (defaults to "Learn more"). */
+  actionLabel?: string;
   /**
    * Set when the turn's error text reads as a logged-out provider CLI: the
    * transcript offers an Authenticate button for this provider instead of a
@@ -1056,8 +1074,8 @@ export type ProviderRuntimeOptions = {
   antigravityAgent?: string;
   /** antigravity: extra directories passed via repeatable `--add-dir <dir>` */
   antigravityAdditionalDirectories?: string[];
-  /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` */
-  antigravityAutoCompactOverride?: number | null;
+  /** antigravity: optional threshold passed via `AGY_CLI_AUTO_COMPACT_OVERRIDE` (number, percentage like '80%', or token shorthand like '800K' / '0.5M') */
+  antigravityAutoCompactOverride?: number | string | null;
   /** antigravity: opt-in sync delete of local Antigravity conversation when deleting a Durango thread (default false) */
   antigravitySyncDeleteOnThreadDelete?: boolean;
   /** antigravity: optional disk-usage warning threshold in bytes (null/0 = disabled) */
@@ -1192,6 +1210,8 @@ export interface OrionState {
   textGenerationSettings: TextGenerationSettings;
   onboardingCompleted: boolean;
   defaultModelId: string | null;
+  /** Mask display name, email address, and profile photo across Settings for screen-sharing or streaming. */
+  hideAccountDetails: boolean;
 
   // Actions
   setActiveTab: (tab: 'agents' | 'code') => void;
@@ -1205,6 +1225,7 @@ export interface OrionState {
   setTextGenerationSettings: (updates: Partial<TextGenerationSettings>) => void;
   setOnboardingCompleted: (completed: boolean) => void;
   setDefaultModelId: (modelId: string | null) => void;
+  setHideAccountDetails: (value: boolean) => void;
   setThreadAgentSession: (threadId: string, providerId: ProviderId, sessionId: string) => void;
 
   addProject: (project: Omit<Project, 'id'>) => string; // returns new project id

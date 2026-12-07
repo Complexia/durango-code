@@ -30,6 +30,7 @@
     "test:antigravity-driver": "node scripts/run-electron-test.mjs scripts/test-antigravity-driver.mjs",
     "test:antigravity-session-files": "node --no-warnings scripts/test-antigravity-session-files.mjs",
     "test:antigravity-skills-and-limits": "node --no-warnings scripts/test-antigravity-skills-and-limits.mjs",
+    "test:antigravity-turn-outcome": "node --no-warnings scripts/test-antigravity-turn-outcome.mjs",
     "test:acp-prompt-blocks": "node --no-warnings scripts/test-acp-prompt-blocks.mjs",
     "test:image-validation": "node --no-warnings scripts/test-image-validation.mjs",
     "test:mcp-http-bridge": "node scripts/run-electron-test.mjs scripts/test-mcp-http-bridge.mjs",

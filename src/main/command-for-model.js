@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { app } from 'electron';
 import { chromeDevtoolsMcpPackage, claudeEffortForCli, claudeModelArgForContextWindow, codexReasoningEffortForModel, defaultClaudeContextWindow, defaultClaudeReasoningEffort, defaultCodexServiceTier, defaultMuseReasoningEffort, parseExtraArgs } from './models.js';
 import { codexBrowserEnvironmentNote, codexBrowserMcpConfig, codexConfigArgs, codexModelConfig, codexPersonalizationConfig, splitCodexConfigContextArgs } from './codex-config.js';
 import { grokPermissionModeForAccessMode } from './grok-access-mode.js';
@@ -12,6 +11,9 @@ export const ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES = 64;
 export const ANTIGRAVITY_MAX_DIR_LENGTH = 4096;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+const AUTO_COMPACT_PERCENT_PATTERN = /^(\d+(?:\.\d+)?|\.\d+)%$/;
+const AUTO_COMPACT_SHORTHAND_PATTERN = /^(\d+(?:\.\d+)?|\.\d+)([kKmM])$/;
+const AUTO_COMPACT_FORMAT_HINT = 'e.g. 80%, 800K, 0.5M, or 700000';
 
 const normalizeDirPath = (raw, cwd = null) => {
   const base =
@@ -219,17 +221,50 @@ export const validateAntigravityAutoCompactOverride = (value) => {
     }
     const trimmed = value.trim();
     if (!trimmed) return { ok: true, value: null };
+
+    const percentMatch = AUTO_COMPACT_PERCENT_PATTERN.exec(trimmed);
+    if (percentMatch) {
+      const pct = Number(percentMatch[1]);
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+        return {
+          ok: false,
+          error: `Auto-compact percentage must be greater than 0% and at most 100% (${AUTO_COMPACT_FORMAT_HINT}).`,
+        };
+      }
+      return { ok: true, value: `${pct}%` };
+    }
+
+    const shorthandMatch = AUTO_COMPACT_SHORTHAND_PATTERN.exec(trimmed);
+    if (shorthandMatch) {
+      const num = Number(shorthandMatch[1]);
+      const unit = shorthandMatch[2].toUpperCase();
+      const resolved = num * (unit === 'M' ? 1_000_000 : 1_000);
+      if (!Number.isFinite(resolved) || resolved <= 0 || resolved > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+        return {
+          ok: false,
+          error: `Auto-compact threshold must be greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} tokens (${AUTO_COMPACT_FORMAT_HINT}).`,
+        };
+      }
+      return { ok: true, value: `${num}${unit}` };
+    }
+
     if (!POSITIVE_DECIMAL_PATTERN.test(trimmed)) {
-      return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+      return {
+        ok: false,
+        error: `Auto-compact threshold must be a positive number, percentage, or K/M token count (${AUTO_COMPACT_FORMAT_HINT}).`,
+      };
     }
     parsed = Number(trimmed);
   } else {
-    return { ok: false, error: 'Auto-compact threshold must be a positive number.' };
+    return {
+      ok: false,
+      error: `Auto-compact threshold must be a positive number, percentage, or K/M token count (${AUTO_COMPACT_FORMAT_HINT}).`,
+    };
   }
   if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
     return {
       ok: false,
-      error: `Auto-compact threshold must be a finite number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+      error: `Auto-compact threshold must be a finite number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} (${AUTO_COMPACT_FORMAT_HINT}).`,
     };
   }
   return { ok: true, value: parsed };

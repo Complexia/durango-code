@@ -19,6 +19,10 @@ import {
   parseAntigravitySkillFrontmatter,
 } from '../src/main/antigravity-skills.js';
 import { createAntigravitySessionManager } from '../src/main/antigravity-session-manager.js';
+import {
+  antigravityEnvForOptions,
+  validateAntigravityAutoCompactOverride,
+} from '../src/main/command-for-model.js';
 
 const check = async (name, fn) => {
   try {
@@ -725,6 +729,242 @@ await check('main.js guards Antigravity slash-command pushes with monotonic skil
   assert.match(mainSource, /if \(generation !== antigravitySkillsGeneration\) return;/);
   assert.match(mainSource, /antigravityLease\.entry\.skillsGeneration = turnSkillsGeneration;/);
   assert.match(mainSource, /if \(sessionGeneration !== antigravitySkillsGeneration\) return;/);
+});
+
+await check('discoverAntigravitySkills resolves versioned skill dirs (stable priority, SemVer 2.0.0, fallback dirName, summary)', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-skills-versioned-'));
+  try {
+    const homeDir = path.join(root, 'home');
+    const skillsRoot = path.join(homeDir, '.gemini', 'config', 'skills');
+
+    // 1. `stable` always wins over higher SemVer versions (including case-insensitive `Stable`).
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-stable', '3.0.0'),
+      '---\nname: pkg-stable\ndescription: Newer semver\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-stable', 'Stable'),
+      '---\nname: pkg-stable\ndescription: Stable release wins\n---\n'
+    );
+
+    // 2. Highest SemVer wins: release > prerelease, numeric minor/patch (1.10.0 > 1.2.3), v-prefix supported.
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-semver', '1.2.3'),
+      '---\ndescription: Old 1.2.3\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-semver', '1.10.0'),
+      '---\ndescription: Middle 1.10.0\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-semver', '2.0.0-rc.1'),
+      '---\ndescription: Prerelease 2.0.0-rc.1\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-semver', 'v2.0.0'),
+      '---\nsummary: Summary fallback for v2.0.0\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-semver', 'latest'),
+      '---\ndescription: Non-semver latest must be ignored\n---\n'
+    );
+
+    // 3. Prerelease comparison per SemVer 2.0.0: beta.10 > beta.2, alphanumeric > numeric.
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-pre', '2.0.0-beta.2'),
+      '---\nname: pkg-pre\ndescription: beta 2\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-pre', '2.0.0-beta.10'),
+      '---\nname: pkg-pre\ndescription: beta 10 wins\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-pre', '2.0.0-100'),
+      '---\nname: pkg-pre\ndescription: numeric pre loses to alphanumeric\n---\n'
+    );
+
+    // 4. Non-semver subdirectories alone are ignored (no skill loaded).
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-ignored', 'canary'),
+      '---\nname: pkg-ignored\ndescription: Not semver\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-ignored', '01.2.3'),
+      '---\nname: pkg-ignored-leading-zero\ndescription: Leading zero invalid\n---\n'
+    );
+
+    // 5. Symlinked `stable -> 1.2.0` works cleanly; self-referential symlink is skipped.
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-symlink', '1.2.0'),
+      '---\ndescription: Linked stable version\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'pkg-symlink', '2.0.0'),
+      '---\ndescription: Higher unlinked version\n---\n'
+    );
+    await fs.symlink(
+      path.join(skillsRoot, 'pkg-symlink', '1.2.0'),
+      path.join(skillsRoot, 'pkg-symlink', 'stable')
+    );
+    await fs.mkdir(path.join(skillsRoot, 'pkg-loop'), { recursive: true });
+    await fs.symlink(
+      path.join(skillsRoot, 'pkg-loop'),
+      path.join(skillsRoot, 'pkg-loop', '1.0.0')
+    );
+
+    // 6. Frontmatter description wins over summary when both are present.
+    await writeSkill(
+      path.join(skillsRoot, 'desc-and-summary'),
+      '---\nname: desc-and-summary\ndescription: Primary description\nsummary: Secondary summary\n---\n'
+    );
+    await writeSkill(
+      path.join(skillsRoot, 'summary-only'),
+      '---\nname: summary-only\nsummary: Summary used when description missing\n---\n'
+    );
+
+    const skills = await discoverAntigravitySkills({ homeDir });
+    const byName = Object.fromEntries(skills.map((s) => [s.name, s]));
+
+    assert.equal(byName['pkg-stable']?.description, 'Stable release wins');
+    assert.match(byName['pkg-stable']?.path, /pkg-stable[/\\]Stable[/\\]SKILL\.md$/);
+
+    // Fallback dirName must be package name (`pkg-semver`), not `v2.0.0`, and summary fallback applies.
+    assert.equal(byName['pkg-semver']?.description, 'Summary fallback for v2.0.0');
+    assert.match(byName['pkg-semver']?.path, /pkg-semver[/\\]v2\.0\.0[/\\]SKILL\.md$/);
+    assert.equal(byName['v2.0.0'], undefined);
+
+    assert.equal(byName['pkg-pre']?.description, 'beta 10 wins');
+    assert.equal(byName['pkg-ignored'], undefined);
+    assert.equal(byName['pkg-ignored-leading-zero'], undefined);
+    assert.equal(byName['pkg-symlink']?.description, 'Linked stable version');
+    assert.equal(byName['pkg-loop'], undefined);
+    assert.equal(byName['desc-and-summary']?.description, 'Primary description');
+    assert.equal(byName['summary-only']?.description, 'Summary used when description missing');
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+await check('discoverAntigravitySkills supports Agent Plugins 1.1.0 plugin.json skills paths and rejects escapes', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-skills-plugins-110-'));
+  try {
+    const homeDir = path.join(root, 'home');
+    const geminiHome = path.join(root, 'gemini');
+    const pluginsRoot = path.join(geminiHome, 'config', 'plugins');
+
+    // Outside directory that traversal / escaping symlinks try to reach.
+    const outsideSkills = path.join(root, 'outside-skills');
+    await writeSkill(
+      path.join(outsideSkills, 'secret-skill'),
+      '---\nname: secret-skill\ndescription: Must never be loaded\n---\n'
+    );
+
+    // Plugin A: string `skills` path + default `skills/` dir.
+    const plugA = path.join(pluginsRoot, 'plug-string');
+    await writeSkill(
+      path.join(plugA, 'custom-skills', 'from-string'),
+      '---\nname: from-string\nsummary: From string skills path\n---\n'
+    );
+    await writeSkill(
+      path.join(plugA, 'skills', 'from-default'),
+      '---\nname: from-default\ndescription: From default skills dir\n---\n'
+    );
+    await fs.writeFile(path.join(plugA, 'plugin.json'), JSON.stringify({ skills: 'custom-skills' }));
+
+    // Plugin B: array of strings and `{ path }` objects, plus traversal, absolute, and symlink escapes.
+    const plugB = path.join(pluginsRoot, 'plug-array');
+    await writeSkill(
+      path.join(plugB, 'pack-a', 'alpha'),
+      '---\nname: pack-alpha\ndescription: Pack A\n---\n'
+    );
+    await writeSkill(
+      path.join(plugB, 'pack-b', 'beta'),
+      '---\nname: pack-beta\ndescription: Pack B\n---\n'
+    );
+    await fs.symlink(outsideSkills, path.join(plugB, 'symlink-escape'));
+    await fs.mkdir(path.join(plugB, 'pack-a'), { recursive: true });
+    await fs.symlink(
+      path.join(outsideSkills, 'secret-skill'),
+      path.join(plugB, 'pack-a', 'nested-escape')
+    );
+    await fs.writeFile(
+      path.join(plugB, 'plugin.json'),
+      JSON.stringify({
+        skills: [
+          'pack-a',
+          { path: './pack-b' },
+          './pack-a', // duplicate canonical path
+          '../../../outside-skills',
+          outsideSkills,
+          'symlink-escape',
+        ],
+      })
+    );
+
+    const skills = await discoverAntigravitySkills({ homeDir, geminiHome });
+    assert.deepEqual(
+      skills.map((s) => [s.name, s.scope]),
+      [
+        ['from-default', 'plugin'],
+        ['from-string', 'plugin'],
+        ['pack-alpha', 'plugin'],
+        ['pack-beta', 'plugin'],
+      ]
+    );
+    assert.equal(skills.find((s) => s.name === 'from-string')?.description, 'From string skills path');
+    assert.equal(skills.some((s) => s.name === 'secret-skill'), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+await check('validateAntigravityAutoCompactOverride supports percentages, K/M shorthands, numbers, and rejects invalid inputs', () => {
+  assert.deepEqual(validateAntigravityAutoCompactOverride(undefined), { ok: true, value: null });
+  assert.deepEqual(validateAntigravityAutoCompactOverride(null), { ok: true, value: null });
+  assert.deepEqual(validateAntigravityAutoCompactOverride(''), { ok: true, value: null });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('   '), { ok: true, value: null });
+
+  // Plain numbers & decimal strings preserve numeric return type.
+  assert.deepEqual(validateAntigravityAutoCompactOverride(0.8), { ok: true, value: 0.8 });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('0.8'), { ok: true, value: 0.8 });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('700000'), { ok: true, value: 700000 });
+
+  // Percentages.
+  assert.deepEqual(validateAntigravityAutoCompactOverride('80%'), { ok: true, value: '80%' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride(' 85.5% '), { ok: true, value: '85.5%' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('100%'), { ok: true, value: '100%' });
+
+  // K / M token shorthands normalize unit to uppercase.
+  assert.deepEqual(validateAntigravityAutoCompactOverride('800K'), { ok: true, value: '800K' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('500k'), { ok: true, value: '500K' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('0.5M'), { ok: true, value: '0.5M' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('1.2m'), { ok: true, value: '1.2M' });
+  assert.deepEqual(validateAntigravityAutoCompactOverride('10M'), { ok: true, value: '10M' });
+
+  // Env helper passes validated values cleanly.
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: '80%' }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%',
+  });
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: '800k' }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '800K',
+  });
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: '0.5m' }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '0.5M',
+  });
+  assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: 700000 }), {
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '700000',
+  });
+
+  // Invalid inputs rejected with helpful format message.
+  for (const bad of ['0%', '100.1%', '-10%', '0K', '10.1M', '10001K', '50G', '80 %', 'abc', -5, 0, 10_000_001, [100], {}]) {
+    const res = validateAntigravityAutoCompactOverride(bad);
+    assert.equal(res.ok, false, `expected invalid for ${JSON.stringify(bad)}`);
+    assert.match(res.error, /80%.*800K.*0\.5M.*700000/);
+    assert.deepEqual(antigravityEnvForOptions({ antigravityAutoCompactOverride: bad }), {});
+  }
+  const ctrl = validateAntigravityAutoCompactOverride('80%\n');
+  assert.equal(ctrl.ok, false);
+  assert.match(ctrl.error, /control characters/i);
 });
 
 console.log('antigravity skills and limits: ok');

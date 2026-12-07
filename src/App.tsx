@@ -4559,13 +4559,28 @@ const App: React.FC = () => {
           threadModelId: errorThread?.modelId,
         });
         const authProviderId = looksLoggedOut ? (event.providerId ?? activeRunModelId?.split(':')[0]) : undefined;
+        const safeActionUrl = (() => {
+          if (typeof event.actionUrl !== 'string' || !event.actionUrl.trim()) return undefined;
+          try {
+            return new URL(event.actionUrl).protocol === 'https:' ? event.actionUrl.trim() : undefined;
+          } catch {
+            return undefined;
+          }
+        })();
         updateThreadMessage(tracked.threadId, tracked.messageId, {
           status: 'error',
           completedAt: new Date().toISOString(),
           statusText: authProviderId ? 'The agent is logged out.' : 'The agent stopped with an error.',
           error: event.error,
+          errorCode: typeof event.errorCode === 'string' && event.errorCode ? event.errorCode : undefined,
           retryable: !authProviderId && event.retryable ? true : undefined,
           resumeWith: !authProviderId && event.retryable ? (event.resumeWith ?? 'continue') : undefined,
+          suggestModelSwitch: !authProviderId && event.suggestModelSwitch ? true : undefined,
+          actionUrl: !authProviderId ? safeActionUrl : undefined,
+          actionLabel:
+            !authProviderId && safeActionUrl && typeof event.actionLabel === 'string' && event.actionLabel.trim()
+              ? event.actionLabel.trim()
+              : undefined,
           authProviderId,
           changedFiles: event.changedFiles ?? [],
         });
@@ -6409,12 +6424,25 @@ const App: React.FC = () => {
     }
   }, [threads, updateThread]);
 
+  const handleSelectAnotherModel = useCallback(
+    (threadId: string) => {
+      const state = useOrionStore.getState();
+      if (state.selectedThreadId !== threadId) {
+        selectThread(threadId);
+      }
+      const targetThread = findThread(state.threads, threadId);
+      const targetProviderId = findAgentModel(agentModels, targetThread?.modelId ?? defaultAgentModelId)?.providerId;
+      if (targetProviderId) setActiveProviderTab(targetProviderId);
+      setModelPickerOpen(true);
+    },
+    [agentModels, selectThread]
+  );
+
   // `/btw` — ask the agent a side question without interrupting the thread
-  // (Claude Code's /btw). The question runs against a read-only FORK of the
-  // thread's Claude session (--resume <id> --fork-session), so it sees the
-  // full conversation context but the main session, transcript, thread
-  // status, and queued-message dispatch are all untouched. Works mid-run: the
-  // fork reads whatever the session file holds so far.
+  // (Claude Code and Antigravity). The question runs against a read-only FORK of
+  // the thread's session, so it sees the full conversation context while leaving
+  // the main session, transcript, thread status, and queued-message dispatch
+  // untouched. Works mid-run: the fork reads whatever the session holds so far.
   const askBtwQuestion = useCallback(
     (threadId: string, question: string): { ok: boolean; error?: string } => {
       const state = useOrionStore.getState();
@@ -6427,15 +6455,15 @@ const App: React.FC = () => {
       }
       const workingDir = threadWorkingDir(thread, project);
       const model = findAgentModel(agentModels, thread.modelId ?? defaultAgentModelId);
-      const dispatchModelId = thread.modelId ?? defaultAgentModelId;
       if (!model) return { ok: false, error: 'Select an agent model first' };
-      if (model.providerId !== 'claude') {
+      if (model.providerId !== 'claude' && model.providerId !== 'antigravity') {
         return {
           ok: false,
-          error: '/btw is only available on Claude agents for now',
+          error: '/btw is only available on Claude and Antigravity agents for now',
         };
       }
-      if (normalizedProviderSettings.claude?.enabled === false) {
+      const btwProviderId = model.providerId;
+      if (normalizedProviderSettings[btwProviderId]?.enabled === false) {
         return { ok: false, error: `${model.providerLabel} is disabled` };
       }
       if (model.available === false) {
@@ -6448,11 +6476,11 @@ const App: React.FC = () => {
         return { ok: false, error: 'Agent runtime is unavailable' };
       }
 
-      const sessionId = thread.agentSessionIds?.claude;
+      const sessionId = thread.agentSessionIds?.[btwProviderId];
       if (!sessionId) {
         return {
           ok: false,
-          error: 'Wait for Claude to start this thread before using /btw.',
+          error: `Wait for ${model.providerLabel} to start this thread before using /btw.`,
         };
       }
       const activeRunId = activeRunsByThreadRef.current[threadId];
@@ -6463,6 +6491,7 @@ const App: React.FC = () => {
             .find((message) => message.role === 'agent' && message.kind === 'agent-run')
         : undefined;
       const sessionCheck = validateBtwSessionContext({
+        providerId: btwProviderId,
         hasActiveRun: Boolean(activeRunId),
         activeRunModelId: activeRunId
           ? resolveActiveRunModelId({
@@ -6492,6 +6521,11 @@ const App: React.FC = () => {
       btwRuns.current.set(runId, { threadId, exchangeId });
       pinThreadToBottom(threadId);
 
+      const antigravityReasoningEffort =
+        btwProviderId === 'antigravity'
+          ? getEffectiveAntigravityReasoningEffort(model, legacyAntigravityEffortForThread(thread, model))
+          : undefined;
+
       void window.orion
         .runAgentTurn({
           runId,
@@ -6505,15 +6539,26 @@ const App: React.FC = () => {
           accessMode: 'read-only',
           resumeSessionId: sessionId,
           forkSession: Boolean(sessionId),
-          // Asides run one-shot on a forked CLI; they must never reuse (or
-          // replace) the thread's persistent claude session.
+          // Asides run one-shot on a forked session; they must never reuse (or
+          // replace) the thread's persistent provider session.
           aside: true,
-          providerOptions: normalizedProviderSettings.claude?.options,
-          claudeReasoningEffort: getEffectiveClaudeReasoningEffort(model, thread.claudeReasoningEffort),
-          claudeContextWindow: getEffectiveClaudeContextWindow(
-            model,
-            thread.claudeContextWindow ?? defaultClaudeContextWindow
-          ),
+          providerOptions: normalizedProviderSettings[btwProviderId]?.options,
+          ...(btwProviderId === 'claude'
+            ? {
+                claudeReasoningEffort: getEffectiveClaudeReasoningEffort(model, thread.claudeReasoningEffort),
+                claudeContextWindow: getEffectiveClaudeContextWindow(
+                  model,
+                  thread.claudeContextWindow ?? defaultClaudeContextWindow
+                ),
+              }
+            : {}),
+          ...(btwProviderId === 'antigravity'
+            ? {
+                ...(antigravityReasoningEffort ? { antigravityReasoningEffort } : {}),
+                ...(project.antigravityOverrides ? { antigravityProjectOverrides: project.antigravityOverrides } : {}),
+                ...(thread.antigravityOverrides ? { antigravityThreadOverrides: thread.antigravityOverrides } : {}),
+              }
+            : {}),
         })
         .then((result) => {
           if (result.ok && result.runId) {
@@ -8023,7 +8068,7 @@ const App: React.FC = () => {
     const btwMatch = !isTerminalThread ? promptText.match(/^\/btw(?:\s+([\s\S]+))?$/i) : null;
     if (btwMatch) {
       if (selectedThread.remote) {
-        toast.error('/btw is only available on local Claude threads for now.');
+        toast.error('/btw is only available on local Claude and Antigravity threads for now.');
         return;
       }
       const question = btwMatch[1]?.trim();
@@ -11559,8 +11604,10 @@ const App: React.FC = () => {
     () => (gitState?.branches ?? []).filter((branch) => !branch.current).map((branch) => branch.name),
     [gitState?.branches]
   );
-  // Whether /btw can run: local Claude sessions.
-  const btwAvailable = !selectedThread?.remote && selectedAgentModel?.providerId === 'claude';
+  // Whether /btw can run: local Claude and Antigravity sessions.
+  const btwAvailable =
+    !selectedThread?.remote &&
+    (selectedAgentModel?.providerId === 'claude' || selectedAgentModel?.providerId === 'antigravity');
 
   const agentsThreadPanelVisible =
     !settingsOpen && activeTab === 'agents' && (!botsTabOpen || sidebarV3View === 'thread');
@@ -12240,6 +12287,7 @@ const App: React.FC = () => {
                           onDismissBtwExchange={dismissBtwExchange}
                           onAuthenticateProvider={handleAuthenticateProvider}
                           onContinueRetryableError={handleContinueRetryableError}
+                          onSelectAnotherModel={handleSelectAnotherModel}
                           onDiscardClaudeBackgroundTasks={discardClaudeBackgroundTasks}
                           onSteerQueuedMessage={steerQueuedMessage}
                           onEditQueuedMessage={editQueuedMessage}

@@ -16,7 +16,13 @@ import {
   createAntigravityAcpDriver,
   isAntigravityVersionAtLeast,
 } from '../src/main/antigravity-driver.js';
-import { closeAntigravitySession } from '../src/main/antigravity-protocol.js';
+import {
+  antigravityEditDiff,
+  closeAntigravitySession,
+  extractAntigravityAutoReview,
+  extractAntigravityContentDiff,
+  formatAntigravityAutoReviewReason,
+} from '../src/main/antigravity-protocol.js';
 import { createAntigravitySessionManager } from '../src/main/antigravity-session-manager.js';
 import { EventEmitter } from 'node:events';
 import {
@@ -49,6 +55,7 @@ import { createProviderSignInWatch } from '../src/main/provider-sign-in-watch.js
 import { antigravityVersionError } from '../src/main/antigravity-driver.js';
 import { antigravityFailureFromErrorText } from '../src/main/antigravity-turn-outcome.js';
 import {
+  ANTIGRAVITY_WORKFLOW_TOOLS,
   antigravityChildReports,
   createAntigravityChildReportCache,
   handleAntigravitySubagentLine,
@@ -373,6 +380,7 @@ const fakeAgent = ({
   systemPromptAppend = '',
   attachments = [],
   resumeSessionId = null,
+  forkSession = false,
   extraWorkspaceDirs = [],
   mcpServers = [],
   httpMcpServers = [],
@@ -407,6 +415,7 @@ const fakeAgent = ({
     slashCommands: [],
     sessionTitles: [],
     resumeFallbacks: 0,
+    sessionIds: [],
     activities: new Map(),
   };
   let driver;
@@ -435,6 +444,7 @@ const fakeAgent = ({
     systemPromptAppend,
     attachments,
     resumeSessionId,
+    forkSession,
     accessMode,
     extraWorkspaceDirs,
     mcpServers,
@@ -456,7 +466,9 @@ const fakeAgent = ({
     ...(transientRetryDelayMs !== undefined ? { transientRetryDelayMs } : {}),
     threadId: 'thread-1',
     callbacks: {
-      onSessionId: () => {},
+      onSessionId: (id) => {
+        events.sessionIds.push(id);
+      },
       onReasoning: () => {},
       onText: (text) => {
         events.text += text;
@@ -680,8 +692,10 @@ const withAgyHome = async (fn) => {
     database.exec('CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, step_payload blob)');
     databases.push(database);
     return {
-      step: (idx, status, type = 132) =>
-        database.prepare('INSERT OR REPLACE INTO steps (idx, step_type, status) VALUES (?, ?, ?)').run(idx, type, status),
+      step: (idx, status, type = 132, payload = null) =>
+        database
+          .prepare('INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)')
+          .run(idx, type, status, payload !== null ? Buffer.from(String(payload), 'utf8') : null),
     };
   };
   process.env.HOME = home;
@@ -3633,6 +3647,603 @@ await check('fake: antigravityChildReports caches scanned inbox files, bounds co
     const other = await antigravityChildReports(sid2, cache);
     assert.equal(other.size, 0);
     assert.equal(cache.seenFiles.size, 0);
+  });
+});
+
+await check('fake: multi-hunk edit_file Edits array, multi-diff content aggregation, and approval.diff preview', async () => {
+  const targetFile = path.join(fakeWorkspace, 'multi-hunk.js');
+  const originalLines = [
+    'const alpha = 1;',
+    'const keep1 = 10;',
+    'const keep2 = 20;',
+    'const keep3 = 30;',
+    'const keep4 = 40;',
+    'const keep5 = 50;',
+    'const keep6 = 60;',
+    'const keep7 = 70;',
+    'const beta = 2;',
+    'const keep8 = 80;',
+  ];
+  fs.writeFileSync(targetFile, `${originalLines.join('\n')}\n`, 'utf8');
+
+  // 1. Pre-edit diff placement directly from rawInput.Edits array
+  const preEdit = antigravityEditDiff({
+    path: targetFile,
+    rawInput: {
+      Path: targetFile,
+      Edits: [
+        { Target: 'const alpha = 1;', Replacement: 'const alpha = 100;\nconst alphaExtra = 101;' },
+        { Target: 'const beta = 2;', Replacement: 'const beta = 200;' },
+      ],
+    },
+  });
+  assert.ok(preEdit, 'computes placed diff for Edits array');
+  assert.equal(preEdit.snippetOnly, false);
+  assert.equal(preEdit.additions, 3);
+  assert.equal(preEdit.deletions, 2);
+  assert.match(preEdit.patch, /@@ -1,4 \+1,5 @@/);
+  assert.match(preEdit.patch, /@@ -6,5 \+7,5 @@/);
+
+  // 2. extractAntigravityContentDiff aggregates all diff entries in content
+  const multiContent = [
+    { type: 'diff', path: targetFile, oldText: 'const alpha = 1;', newText: 'const alpha = 100;\nconst alphaExtra = 101;' },
+    { type: 'diff', path: targetFile, oldText: 'const beta = 2;', newText: 'const beta = 200;' },
+  ];
+  const aggregatedUnplaced = extractAntigravityContentDiff(multiContent);
+  assert.ok(aggregatedUnplaced);
+  assert.equal(aggregatedUnplaced.path, targetFile);
+  assert.equal(aggregatedUnplaced.additions, 3);
+  assert.equal(aggregatedUnplaced.deletions, 2);
+  assert.match(aggregatedUnplaced.patch, /\+const alphaExtra = 101;/);
+  assert.match(aggregatedUnplaced.patch, /\+const beta = 200;/);
+
+  // 3. Driver upsertToolCall preserves placed pre-edit patch across completed multi-diff update,
+  //    and aggregates multi-diff content even when no pre-edit rawInput existed.
+  const prompt = deferred();
+  const capturedApprovals = [];
+  const agent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.25' }, agentCapabilities: {} };
+      if (method === 'session/new') {
+        return { sessionId: 'sess-multidiff', modes: { availableModes: [{ id: 'default' }, { id: 'auto' }] } };
+      }
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return prompt.promise;
+      return {};
+    },
+    accessMode: 'auto',
+    onUserInput: (driver) => {
+      const inputs = driver.getUserInputs();
+      if (inputs.length) {
+        capturedApprovals.push(inputs[0].approval);
+        driver.answerUserInput(inputs[0].requestId, { permission: ['Allow once'] });
+      }
+    },
+  });
+  void agent.driver.start();
+  await tick(20);
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'edit-1',
+    name: 'edit_file',
+    kind: 'edit',
+    status: 'pending',
+    rawInput: {
+      Path: targetFile,
+      Edits: [
+        { Target: 'const alpha = 1;', Replacement: 'const alpha = 100;\nconst alphaExtra = 101;' },
+        { Target: 'const beta = 2;', Replacement: 'const beta = 200;' },
+      ],
+    },
+  });
+
+  // Request permission for an edit with multi-diff content: approval.diff should carry the unified diff.
+  agent.ask('perm-edit-1', 'session/request_permission', {
+    toolCall: {
+      toolCallId: 'edit-1',
+      name: 'edit_file',
+      kind: 'edit',
+      content: multiContent,
+    },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  await tick(20);
+  assert.equal(capturedApprovals.length, 1);
+  assert.ok(capturedApprovals[0].diff, 'approval includes unified diff preview');
+  assert.match(capturedApprovals[0].diff, /@@ -1,4 \+1,5 @@/);
+  assert.match(capturedApprovals[0].diff, /\+const beta = 200;/);
+
+  // Completed update with multiple diff entries preserves total counts and placed patch.
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'edit-1',
+    name: 'edit_file',
+    kind: 'edit',
+    status: 'completed',
+    content: multiContent,
+  });
+  const editActivity = agent.events.activities.get('edit-1');
+  assert.equal(editActivity?.diff?.additions, 3);
+  assert.equal(editActivity?.diff?.deletions, 2);
+  assert.match(editActivity?.diff?.patch ?? '', /@@ -1,4 \+1,5 @@/, 'keeps placed pre-edit line numbers');
+
+  // Second edit arriving only via tool_call_update.content still aggregates all hunks and synthesizes patch.
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'edit-2',
+    name: 'edit_file',
+    kind: 'edit',
+    status: 'completed',
+    content: multiContent,
+  });
+  const edit2Activity = agent.events.activities.get('edit-2');
+  assert.equal(edit2Activity?.diff?.additions, 3);
+  assert.equal(edit2Activity?.diff?.deletions, 2);
+  assert.match(edit2Activity?.diff?.patch ?? '', /\+const alphaExtra = 101;/);
+  assert.match(edit2Activity?.diff?.patch ?? '', /\+const beta = 200;/);
+
+  // Third permission with rawInput.Edits and no prior tool_call computes approval.diff from rawInput.
+  agent.ask('perm-edit-3', 'session/request_permission', {
+    toolCall: {
+      toolCallId: 'edit-3',
+      name: 'edit_file',
+      kind: 'edit',
+      rawInput: {
+        Path: targetFile,
+        Edits: [{ Target: 'const beta = 2;', Replacement: 'const beta = 300;' }],
+      },
+    },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  await tick(20);
+  assert.equal(capturedApprovals.length, 2);
+  assert.match(capturedApprovals[1].diff ?? '', /\+const beta = 300;/);
+
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(40);
+  fs.rmSync(targetFile, { force: true });
+});
+
+await check('fake: ACP autoReview extraction, formatting, tool activity persistence, and approval card reason', async () => {
+  assert.equal(extractAntigravityAutoReview({}), null);
+  const autoApproved = extractAntigravityAutoReview({
+    _meta: {
+      antigravity: {
+        autoReview: { decision: 'allow', mode: 'auto', trigger: { type: 'allow_rule', detail: 'read_file' } },
+      },
+    },
+  });
+  assert.deepEqual(autoApproved, {
+    decision: 'auto_approved',
+    mode: 'auto',
+    triggerType: 'allow_rule',
+    triggerDetail: 'read_file',
+  });
+  assert.equal(formatAntigravityAutoReviewReason(autoApproved)?.label, 'Auto-approved');
+
+  const escalated = extractAntigravityAutoReview({
+    toolCall: {
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: 'escalated',
+            mode: 'auto',
+            trigger: { type: 'default_grant', detail: 'write_file(/)' },
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(escalated, {
+    decision: 'escalated',
+    mode: 'auto',
+    triggerType: 'default_grant',
+    triggerDetail: 'write_file(/)',
+  });
+  const formattedEscalated = formatAntigravityAutoReviewReason(escalated);
+  assert.match(formattedEscalated?.reason ?? '', /default grant: write_file\(\/\)/);
+  assert.equal(formattedEscalated?.label, 'Escalated · write_file(/)');
+
+  assert.match(
+    formatAntigravityAutoReviewReason({ decision: 'escalated', triggerType: 'ask_rule', triggerDetail: 'rm -rf' })?.reason ?? '',
+    /Ask rule \(rm -rf\)/
+  );
+  assert.equal(
+    formatAntigravityAutoReviewReason({ decision: 'escalated', reason: 'Explicit upstream reason.' })?.reason,
+    'Explicit upstream reason.'
+  );
+
+  // Driver integration: tool_call carries autoReview, completed update omits _meta -> preserved!
+  const prompt = deferred();
+  const capturedApprovals = [];
+  const agent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') {
+        return {
+          agentInfo: { version: '1.5.25' },
+          agentCapabilities: { _meta: { antigravity: { autoReview: true } } },
+        };
+      }
+      if (method === 'session/new') {
+        return { sessionId: 'sess-autoreview', modes: { availableModes: [{ id: 'default' }, { id: 'auto' }] } };
+      }
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return prompt.promise;
+      return {};
+    },
+    accessMode: 'auto',
+    onUserInput: (driver) => {
+      const inputs = driver.getUserInputs();
+      if (inputs.length) {
+        capturedApprovals.push(inputs[0].approval);
+        driver.answerUserInput(inputs[0].requestId, { permission: ['Allow once'] });
+      }
+    },
+  });
+  void agent.driver.start();
+  await tick(20);
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ar-1',
+    name: 'read_file',
+    kind: 'read',
+    status: 'in_progress',
+    _meta: {
+      antigravity: {
+        autoReview: { decision: 'auto_approved', mode: 'auto' },
+      },
+    },
+  });
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'ar-1',
+    name: 'read_file',
+    status: 'completed',
+  });
+  assert.deepEqual(agent.events.activities.get('ar-1')?.autoReview, {
+    decision: 'auto_approved',
+    mode: 'auto',
+    label: 'Auto-approved',
+  });
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ar-2',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'pending',
+    rawInput: { CommandLine: 'curl https://example.com' },
+  });
+  agent.ask('perm-ar-2', 'session/request_permission', {
+    _meta: {
+      antigravity: {
+        autoReview: {
+          decision: 'escalated',
+          mode: 'auto',
+          trigger: { type: 'command_review', detail: 'network command' },
+        },
+      },
+    },
+    toolCall: {
+      toolCallId: 'ar-2',
+      name: 'run_command',
+      kind: 'execute',
+      rawInput: { CommandLine: 'curl https://example.com' },
+    },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  await tick(20);
+  assert.equal(capturedApprovals.length, 1);
+  assert.match(capturedApprovals[0].reason ?? '', /Command review escalated this call \(network command\)/);
+  assert.deepEqual(capturedApprovals[0].autoReview, {
+    decision: 'escalated',
+    mode: 'auto',
+    triggerType: 'command_review',
+    triggerDetail: 'network command',
+    label: 'Escalated · network command',
+  });
+  assert.equal(agent.events.activities.get('ar-2')?.autoReview?.decision, 'escalated');
+
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(40);
+});
+
+await check('fake: native ACP session/fork happy path and fallbacks never touch parent session', async () => {
+  // 1. Happy path with sessionCapabilities.fork and warm sessionState that must NOT be reused in place
+  const pHappy = deferred();
+  const warmState = {
+    initialized: {
+      agentVersion: '1.5.25',
+      agentCapabilities: {
+        sessionCapabilities: { fork: {}, resume: {} },
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    },
+    sessionId: 'parent-sess-1',
+    currentModelKey: 'gemini-3.8-flash-low:',
+    currentModeId: 'default',
+    availableModes: ['default'],
+  };
+  const happy = fakeAgent({
+    resumeSessionId: 'parent-sess-1',
+    forkSession: true,
+    sessionState: warmState,
+    systemPromptAppend: 'Follow workspace rules.',
+    respond: (method) => {
+      if (method === 'session/fork') {
+        return { sessionId: 'forked-sess-2', modes: { availableModes: [{ id: 'default' }, { id: 'auto' }] } };
+      }
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return pHappy.promise;
+      return {};
+    },
+  });
+  void happy.driver.start();
+  await tick(25);
+  const forkReq = happy.sent.find((m) => m.method === 'session/fork');
+  assert.ok(forkReq, 'sends session/fork');
+  assert.equal(forkReq.params.sessionId, 'parent-sess-1');
+  assert.equal(forkReq.params._meta?.antigravity?.systemPrompt?.append, 'Follow workspace rules.');
+  assert.equal(happy.sent.some((m) => m.method === 'session/resume' || m.method === 'session/load' || m.method === 'session/new'), false);
+  assert.equal(warmState.sessionId, 'forked-sess-2');
+  assert.deepEqual(happy.events.sessionIds, ['forked-sess-2']);
+  const happyPromptReq = happy.sent.find((m) => m.method === 'session/prompt');
+  assert.equal(happyPromptReq?.params?.sessionId, 'forked-sess-2');
+  pHappy.resolve({ stopReason: 'end_turn' });
+  await tick(30);
+  assert.equal(happy.events.turnEnds.length, 1);
+
+  // 2. Missing fork capability -> fallback to session/new without ever calling session/resume or session/load
+  const noCap = fakeAgent({
+    resumeSessionId: 'parent-sess-2',
+    forkSession: true,
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.22' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/new') return { sessionId: 'fresh-sess-nocap' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      return {};
+    },
+  });
+  await noCap.driver.start();
+  assert.equal(noCap.events.resumeFallbacks, 1);
+  assert.equal(noCap.sent.some((m) => m.method === 'session/fork' || m.method === 'session/resume' || m.method === 'session/load'), false);
+  assert.equal(noCap.sent.some((m) => m.method === 'session/new'), true);
+  assert.deepEqual(noCap.events.sessionIds, ['fresh-sess-nocap']);
+
+  // 3. -32601 (method not found) and -32002 (session not found) fall back to session/new
+  for (const code of [-32601, -32002]) {
+    const fb = fakeAgent({
+      resumeSessionId: `parent-${code}`,
+      forkSession: true,
+      respond: (method) => {
+        if (method === 'initialize') {
+          return { agentInfo: { version: '1.5.25' }, agentCapabilities: { sessionCapabilities: { fork: {}, resume: {} } } };
+        }
+        if (method === 'session/fork') return { error: { code, message: `err ${code}` } };
+        if (method === 'session/new') return { sessionId: `fresh-${code}` };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        return {};
+      },
+    });
+    await fb.driver.start();
+    assert.equal(fb.events.resumeFallbacks, 1, `fallback called for ${code}`);
+    assert.equal(fb.sent.some((m) => m.method === 'session/resume' || m.method === 'session/load'), false);
+    assert.equal(fb.sent.some((m) => m.method === 'session/new'), true);
+    assert.deepEqual(fb.events.sessionIds, [`fresh-${code}`]);
+    assert.equal(fb.events.fatal, null);
+  }
+});
+
+await check('fake: strict -32002 warm-session recovery on set_model and initial prompt (at most once)', async () => {
+  // 1. Recovery when session/set_model returns -32002 on a warm reused session
+  const warmForModel = {
+    initialized: { agentVersion: '1.5.25', agentCapabilities: {} },
+    sessionId: 'stale-warm-1',
+    currentModelKey: 'older-model:',
+    currentModeId: 'default',
+    availableModes: ['default'],
+    systemPromptAppendApplied: 'old',
+  };
+  let setModelCalls = 0;
+  const recoverModel = fakeAgent({
+    resumeSessionId: 'stale-warm-1',
+    sessionState: warmForModel,
+    respond: (method, params) => {
+      if (method === 'session/set_model') {
+        setModelCalls += 1;
+        if (params.sessionId === 'stale-warm-1') {
+          return { error: { code: -32002, message: 'Session not found' } };
+        }
+        return {};
+      }
+      if (method === 'session/new') return { sessionId: 'recovered-sess-1' };
+      if (method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return { stopReason: 'end_turn' };
+      return {};
+    },
+  });
+  await recoverModel.driver.start();
+  assert.equal(recoverModel.events.fatal, null);
+  assert.equal(recoverModel.events.resumeFallbacks, 1);
+  assert.equal(setModelCalls, 2);
+  assert.equal(warmForModel.sessionId, 'recovered-sess-1');
+  assert.equal(recoverModel.events.sessionIds.at(-1), 'recovered-sess-1');
+  assert.equal(recoverModel.events.turnEnds.length, 1);
+
+  // 2. Recovery when initial session/prompt returns -32002 on a warm reused session
+  const warmForPrompt = {
+    initialized: { agentVersion: '1.5.25', agentCapabilities: {} },
+    sessionId: 'stale-warm-2',
+    currentModelKey: 'gemini-3.8-flash-low:',
+    currentModeId: 'default',
+    availableModes: ['default'],
+  };
+  let promptAttempts = 0;
+  const recoverPrompt = fakeAgent({
+    resumeSessionId: 'stale-warm-2',
+    sessionState: warmForPrompt,
+    respond: (method, params) => {
+      if (method === 'session/new') return { sessionId: 'recovered-sess-2' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        promptAttempts += 1;
+        if (params.sessionId === 'stale-warm-2') {
+          return { error: { code: -32002, message: 'Session not found' } };
+        }
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  });
+  await recoverPrompt.driver.start();
+  assert.equal(recoverPrompt.events.fatal, null);
+  assert.equal(recoverPrompt.events.resumeFallbacks, 1);
+  assert.equal(promptAttempts, 2);
+  assert.equal(warmForPrompt.sessionId, 'recovered-sess-2');
+  assert.equal(recoverPrompt.events.sessionIds.at(-1), 'recovered-sess-2');
+  assert.equal(recoverPrompt.events.turnEnds.length, 1);
+
+  // 3. Recovery runs at most once: repeated -32002 on recovered session fails cleanly
+  const warmLoop = {
+    initialized: { agentVersion: '1.5.25', agentCapabilities: {} },
+    sessionId: 'stale-warm-3',
+    currentModelKey: 'gemini-3.8-flash-low:',
+    currentModeId: 'default',
+    availableModes: ['default'],
+  };
+  let loopPrompts = 0;
+  const noLoop = fakeAgent({
+    resumeSessionId: 'stale-warm-3',
+    sessionState: warmLoop,
+    respond: (method) => {
+      if (method === 'session/new') return { sessionId: 'recovered-sess-3' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        loopPrompts += 1;
+        return { error: { code: -32002, message: 'Session not found' } };
+      }
+      return {};
+    },
+  });
+  await noLoop.driver.start();
+  assert.equal(noLoop.events.resumeFallbacks, 1);
+  assert.equal(loopPrompts, 2);
+  assert.match(noLoop.events.fatal ?? '', /Session not found/);
+});
+
+await check('fake: run_workflow child completes cleanly without 1:1 subagent dir', async () => {
+  assert.equal(ANTIGRAVITY_WORKFLOW_TOOLS.has('run_workflow'), true);
+  const prompt = deferred();
+  const agent = fakeAgent({
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { version: '1.5.25' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-workflow' };
+      if (method === 'session/set_model' || method === 'session/set_mode') return {};
+      if (method === 'session/prompt') return prompt.promise;
+      return {};
+    },
+    childWatchPollMs: 50,
+  });
+  void agent.driver.start();
+  await tick(20);
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'wf-1',
+    name: 'run_workflow',
+    kind: 'other',
+    status: 'in_progress',
+    rawInput: { Description: 'Audit 12 modules in parallel' },
+  });
+  assert.equal(agent.events.spawned.length, 1);
+  assert.equal(agent.events.spawned[0].role, 'Audit 12 modules in parallel');
+  assert.equal(agent.events.spawned[0].isWorkflow, true);
+  assert.equal(agent.events.activities.get('wf-1')?.title, 'Workflow - Audit 12 modules in parallel');
+
+  // Workflow finishes cleanly without creating a subagents/<child>.json directory.
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'wf-1',
+    name: 'run_workflow',
+    status: 'completed',
+    rawOutput: { output: 'All 12 modules audited.' },
+  });
+  assert.deepEqual(agent.events.done, [['wf-1', { status: 'done', summary: 'All 12 modules audited.' }]]);
+
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(40);
+  assert.equal(agent.events.turnEnds.length, 1);
+});
+
+await check('fake: finishPrompt forwards richer turn failure metadata (code, suggestModelSwitch, actionUrl, actionLabel)', async () => {
+  await withAgyHome(async ({ conversation }) => {
+    // 1. Rolling 5-hour limit -> code + suggestModelSwitch
+    const sid5h = '61111111-2222-4333-8444-555555555555';
+    const conv5h = conversation(sid5h);
+    const p5h = deferred();
+    const a5h = fakeAgent({
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.25' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sid5h };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return p5h.promise;
+        return {};
+      },
+    });
+    void a5h.driver.start();
+    await tick(20);
+    conv5h.step(
+      1,
+      3,
+      17,
+      'RESOURCE_EXHAUSTED (code 429): You have reached your 5-hour usage limit for this model reason:QUOTA_EXHAUSTED'
+    );
+    p5h.resolve({ stopReason: 'refusal' });
+    await tick(40);
+    assert.equal(a5h.events.fatalMeta?.code, 'rolling-5h-limit');
+    assert.equal(a5h.events.fatalMeta?.suggestModelSwitch, true);
+
+    // 2. HTTP 403 account notice -> code + actionUrl + actionLabel
+    const sid403 = '71111111-2222-4333-8444-555555555555';
+    const conv403 = conversation(sid403);
+    const p403 = deferred();
+    const a403 = fakeAgent({
+      respond: (method) => {
+        if (method === 'initialize') return { agentInfo: { version: '1.5.25' }, agentCapabilities: {} };
+        if (method === 'session/new') return { sessionId: sid403 };
+        if (method === 'session/set_model' || method === 'session/set_mode') return {};
+        if (method === 'session/prompt') return p403.promise;
+        return {};
+      },
+    });
+    void a403.driver.start();
+    await tick(20);
+    conv403.step(
+      1,
+      3,
+      17,
+      'Error 403, Message: Your account is temporarily restricted. Submit an appeal at https://support.google.com/antigravity/appeal, Status: PERMISSION_DENIED'
+    );
+    p403.resolve({ stopReason: 'end_turn' });
+    await tick(40);
+    assert.equal(a403.events.fatalMeta?.code, 'http-403');
+    assert.equal(a403.events.fatalMeta?.actionUrl, 'https://support.google.com/antigravity/appeal');
+    assert.equal(a403.events.fatalMeta?.actionLabel, 'Review & appeal');
   });
 });
 

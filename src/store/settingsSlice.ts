@@ -44,6 +44,7 @@ export type SettingsSlice = Pick<
   | 'textGenerationSettings'
   | 'onboardingCompleted'
   | 'defaultModelId'
+  | 'hideAccountDetails'
   | 'setProviderEnabled'
   | 'setProviderOptions'
   | 'setGeneralInstructions'
@@ -53,6 +54,7 @@ export type SettingsSlice = Pick<
   | 'setTextGenerationSettings'
   | 'setOnboardingCompleted'
   | 'setDefaultModelId'
+  | 'setHideAccountDetails'
   | 'setBrowserSettings'
   | 'setSplitViewSettings'
   | 'setDurangoWorkspaceSettings'
@@ -88,6 +90,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   textGenerationSettings: defaultTextGenerationSettings,
   onboardingCompleted: false,
   defaultModelId: null,
+  hideAccountDetails: false,
 
   setProviderEnabled: (id, enabled) =>
     set((state) => ({
@@ -183,6 +186,8 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   setOnboardingCompleted: (completed) => set({ onboardingCompleted: completed }),
 
   setDefaultModelId: (modelId) => set({ defaultModelId: modelId }),
+
+  setHideAccountDetails: (value) => set({ hideAccountDetails: value }),
 
   setBrowserSettings: (updates) =>
     set((state) => ({

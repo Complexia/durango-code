@@ -270,7 +270,7 @@ const SETTINGS_NAV_SECTIONS: SettingsNavSection[] = [
         id: 'account',
         label: 'Account',
         Icon: UserRound,
-        keywords: ['sign in', 'sign out', 'profile', 'email', 'session', 'login'],
+        keywords: ['sign in', 'sign out', 'profile', 'email', 'session', 'login', 'privacy', 'screen share', 'mask', 'hide'],
       },
       {
         id: 'cloud-sync',
@@ -556,6 +556,8 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     () => agentModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
     [agentModelGroups]
   );
+  const hideAccountDetails = useOrionStore((state) => state.hideAccountDetails);
+  const setHideAccountDetails = useOrionStore((state) => state.setHideAccountDetails);
   const [computerUseSubtab, setComputerUseSubtab] = React.useState<
     'permissions' | 'browser-use' | 'desktop-control' | 'snapshot'
   >(
@@ -920,31 +922,48 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
             <>
               <div className="account-row">
                 <div className="account-card-main">
-                  {accountState.user?.imageUrl ? (
+                  {!hideAccountDetails && accountState.user?.imageUrl ? (
                     <img className="account-avatar" src={accountState.user.imageUrl} alt="" aria-hidden />
                   ) : (
-                    <div className="account-avatar account-avatar-fallback">{accountInitials || 'D'}</div>
+                    <div className="account-avatar account-avatar-fallback" aria-hidden>
+                      {hideAccountDetails ? <UserRound size={16} /> : accountInitials || 'D'}
+                    </div>
                   )}
                   <div className="account-card-text">
-                    <div className="account-card-title">{accountName}</div>
+                    <div className="account-card-title">
+                      {hideAccountDetails
+                        ? accountState.authenticated
+                          ? 'Account hidden'
+                          : 'Not signed in'
+                        : accountName}
+                    </div>
                     <div className="account-card-subtitle">
                       {accountLoading ? (
                         'Checking Durango account...'
                       ) : accountState.authenticated ? (
                         accountEmail ? (
-                          <button
-                            type="button"
-                            className={`account-email-toggle${accountEmailRevealed ? ' revealed' : ''}`}
-                            onClick={() =>
-                              setRevealedAccountIdentity((current) =>
-                                current === accountIdentity ? null : accountIdentity
-                              )
-                            }
-                            title={accountEmailRevealed ? 'Click to hide email' : 'Click to reveal email'}
-                            aria-label={accountEmailRevealed ? 'Hide email address' : 'Reveal email address'}
-                          >
-                            {accountEmail}
-                          </button>
+                          hideAccountDetails ? (
+                            <span
+                              className="account-email-masked"
+                              title="Hidden while “Hide name and email” is on"
+                            >
+                              ••••@••••
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className={`account-email-toggle${accountEmailRevealed ? ' revealed' : ''}`}
+                              onClick={() =>
+                                setRevealedAccountIdentity((current) =>
+                                  current === accountIdentity ? null : accountIdentity
+                                )
+                              }
+                              title={accountEmailRevealed ? 'Click to hide email' : 'Click to reveal email'}
+                              aria-label={accountEmailRevealed ? 'Hide email address' : 'Reveal email address'}
+                            >
+                              {accountEmail}
+                            </button>
+                          )
                         ) : (
                           'Signed in to your Durango account'
                         )
@@ -957,6 +976,34 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                 <span className={`account-status-chip ${accountState.authenticated ? 'signed-in' : ''}`}>
                   {accountLoading ? 'Checking' : accountState.authenticated ? 'Signed in' : 'Signed out'}
                 </span>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-label">
+                  <div className="setting-label-title">Hide name and email</div>
+                  <div className="setting-label-desc">
+                    Mask your display name, email address, and profile photo across Settings for
+                    screen-sharing or streaming.
+                  </div>
+                </div>
+                <label
+                  className="provider-toggle"
+                  title="Mask your display name, email address, and profile photo across Settings"
+                >
+                  <input
+                    type="checkbox"
+                    checked={hideAccountDetails}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setHideAccountDetails(next);
+                      if (next) {
+                        setRevealedAccountIdentity(null);
+                        setRevealedProviderEmails({});
+                      }
+                    }}
+                  />
+                  <span />
+                </label>
               </div>
 
               {accountState.authenticated && (
@@ -1495,10 +1542,15 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                     subtitle = status?.auth?.label || 'Unknown';
                   }
 
-                  const revealed = !!revealedProviderEmails[provider.id];
+                  const revealed = !hideAccountDetails && !!revealedProviderEmails[provider.id];
                   const displaySubtitle = subtitle.replace(
                     /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g,
-                    (email) => (revealed ? email : email.replace(/^(.{1,2}).*?(@.*)$/, '$1••••$2'))
+                    (email) =>
+                      hideAccountDetails
+                        ? '••••@••••'
+                        : revealed
+                          ? email
+                          : email.replace(/^(.{1,2}).*?(@.*)$/, '$1••••$2')
                   );
                   const hasEmailInSubtitle = /\S+@\S+/.test(subtitle);
 
@@ -1535,7 +1587,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                 </span>
                               )}
                             </div>
-                            {hasEmailInSubtitle ? (
+                            {hasEmailInSubtitle && !hideAccountDetails ? (
                               <button
                                 type="button"
                                 className="provider-subtitle provider-subtitle-btn"
@@ -1555,7 +1607,16 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                                 {displaySubtitle}
                               </button>
                             ) : (
-                              <div className="provider-subtitle">{displaySubtitle}</div>
+                              <div
+                                className="provider-subtitle"
+                                title={
+                                  hasEmailInSubtitle && hideAccountDetails
+                                    ? 'Hidden while “Hide name and email” is on'
+                                    : undefined
+                                }
+                              >
+                                {displaySubtitle}
+                              </div>
                             )}
                           </div>
                         </div>

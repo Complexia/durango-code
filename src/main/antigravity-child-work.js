@@ -19,6 +19,7 @@ import { antigravityToolLabel } from './antigravity-tool-labels.js';
 //     report (sender = child id) marks it finished
 
 export const ANTIGRAVITY_SUBAGENT_TOOLS = new Set(['invoke_subagent', 'start_subagent']);
+export const ANTIGRAVITY_WORKFLOW_TOOLS = new Set(['run_workflow']);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHILD_REPORT_MAX_CHARS = 4_000;

@@ -988,6 +988,22 @@ const AgentActivityRow: React.FC<{
             <span className="diff-delete">−{activity.diff.deletions}</span>
           </span>
         )}
+        {activity.autoReview && (
+          <span
+            className={`agent-tool-chip auto-review ${
+              activity.autoReview.decision === 'escalated'
+                ? 'escalated text-[var(--warning)] border-[rgb(244_162_97_/_40%)]'
+                : 'auto-approved text-[var(--success)] border-[rgb(74_222_128_/_30%)]'
+            }`}
+            title={
+              activity.autoReview.label ||
+              activity.autoReview.triggerDetail ||
+              (activity.autoReview.decision === 'escalated' ? 'Escalated for manual review' : 'Auto-approved')
+            }
+          >
+            {activity.autoReview.decision === 'escalated' ? 'Escalated' : 'Auto-approved'}
+          </span>
+        )}
         {typeof activity.exitCode === 'number' && activity.exitCode !== 0 && (
           <span className="agent-tool-chip exit">exit {activity.exitCode}</span>
         )}

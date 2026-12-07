@@ -19,7 +19,16 @@ export type ToolApproval = {
   blockedPath?: string;
   command?: string;
   path?: string;
+  /** Optional unified diff preview for file edits waiting on approval. */
+  diff?: string;
   url?: string;
+  /** Auto-review decision metadata when escalated from auto / accept-edits mode. */
+  autoReview?: {
+    decision: 'auto_approved' | 'escalated';
+    mode?: string;
+    triggerType?: string;
+    triggerDetail?: string;
+  };
   /** The rest of the tool input, as JSON. */
   input?: string;
 };

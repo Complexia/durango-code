@@ -336,6 +336,15 @@ export const ProviderAuthPrompt: React.FC<{
   );
 };
 
+const isSafeActionHttpsUrl = (value: string | null | undefined): value is string => {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 /** Inline recovery action shown when a turn stopped due to a transient error. */
 export const RetryableErrorPrompt: React.FC<{
   error: string;
@@ -453,6 +462,7 @@ type AgentRunPartProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSelectAnotherModel?: () => void;
   onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   /**
    * The run's header, on its first part. Plain values rather than an element,
@@ -481,6 +491,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
   authenticatingProviderId,
   onContinueRetryableError,
   retryBusy,
+  onSelectAnotherModel,
   onSendMcpAppMessage,
   header,
   headerRunning = false,
@@ -608,22 +619,66 @@ const AgentRunPart = React.memo(function AgentRunPart({
       )}
       {thinking && !lastSegment && <ThinkingRow />}
       {message.error &&
-        (message.authProviderId && onAuthenticateProvider ? (
-          <ProviderAuthPrompt
-            providerId={message.authProviderId}
-            onAuthenticate={onAuthenticateProvider}
-            busy={authenticatingProviderId === message.authProviderId}
-          />
-        ) : message.retryable && onContinueRetryableError ? (
-          <RetryableErrorPrompt
-            error={message.error}
-            resumeWith={message.resumeWith}
-            busy={retryBusy}
-            onContinue={() => onContinueRetryableError(message.id, message.resumeWith ?? 'continue')}
-          />
-        ) : (
-          <div className="agent-error">{message.error}</div>
-        ))}
+        (() => {
+          if (message.authProviderId && onAuthenticateProvider) {
+            return (
+              <ProviderAuthPrompt
+                providerId={message.authProviderId}
+                onAuthenticate={onAuthenticateProvider}
+                busy={authenticatingProviderId === message.authProviderId}
+              />
+            );
+          }
+          const safeActionUrl = isSafeActionHttpsUrl(message.actionUrl) ? message.actionUrl.trim() : null;
+          const showRetry = Boolean(message.retryable && onContinueRetryableError);
+          const showModelSwitch = Boolean(message.suggestModelSwitch && onSelectAnotherModel);
+          if (showRetry && !showModelSwitch && !safeActionUrl) {
+            return (
+              <RetryableErrorPrompt
+                error={message.error}
+                resumeWith={message.resumeWith}
+                busy={retryBusy}
+                onContinue={() => onContinueRetryableError!(message.id, message.resumeWith ?? 'continue')}
+              />
+            );
+          }
+          if (showRetry || showModelSwitch || safeActionUrl) {
+            return (
+              <div className="agent-error agent-auth-error">
+                <span>{message.error}</span>
+                {showRetry && (
+                  <button
+                    type="button"
+                    className="provider-auth-button compact"
+                    onClick={() => onContinueRetryableError!(message.id, message.resumeWith ?? 'continue')}
+                    disabled={retryBusy}
+                  >
+                    {retryBusy ? 'Continuing…' : message.resumeWith === 'retry' ? 'Retry' : 'Continue'}
+                  </button>
+                )}
+                {showModelSwitch && (
+                  <button
+                    type="button"
+                    className="provider-auth-button compact"
+                    onClick={onSelectAnotherModel}
+                  >
+                    Select another model
+                  </button>
+                )}
+                {safeActionUrl && (
+                  <button
+                    type="button"
+                    className="provider-auth-button compact"
+                    onClick={() => void window.orion?.openExternalUrl?.(safeActionUrl)}
+                  >
+                    {message.actionLabel?.trim() || 'Learn more'}
+                  </button>
+                )}
+              </div>
+            );
+          }
+          return <div className="agent-error">{message.error}</div>;
+        })()}
       {copyable && fold !== 'visuals' && hasContent && !isRunning && <CopyMessageButton text={message.content} />}
     </div>
   );
@@ -677,6 +732,7 @@ export type ChatMessageProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSelectAnotherModel?: () => void;
   onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
   onDiscardClaudeBackgroundTasks?: (messageId: string, runId: string) => void;
   /** Set on the user's own messages while the thread is idle: edit it and continue from there. */
@@ -693,6 +749,7 @@ export const ChatMessage = React.memo(function ChatMessage({
   authenticatingProviderId,
   onContinueRetryableError,
   retryBusy,
+  onSelectAnotherModel,
   onSendMcpAppMessage,
   onDiscardClaudeBackgroundTasks,
   onEdit,
@@ -743,6 +800,7 @@ export const ChatMessage = React.memo(function ChatMessage({
         authenticatingProviderId={authenticatingProviderId}
         onContinueRetryableError={onContinueRetryableError}
         retryBusy={retryBusy}
+        onSelectAnotherModel={onSelectAnotherModel}
         onSendMcpAppMessage={onSendMcpAppMessage}
       />
     );
@@ -825,6 +883,7 @@ export type AgentRunGroupProps = {
   authenticatingProviderId?: string | null;
   onContinueRetryableError?: (messageId: string, mode: 'continue' | 'retry') => void;
   retryBusy?: boolean;
+  onSelectAnotherModel?: () => void;
   onSendMcpAppMessage?: (text: string) => Promise<McpAppSendMessageResult>;
 };
 
@@ -857,6 +916,7 @@ export const AgentRunGroup = React.memo(
     authenticatingProviderId,
     onContinueRetryableError,
     retryBusy,
+    onSelectAnotherModel,
     onSendMcpAppMessage,
   }: AgentRunGroupProps) {
     const [stepsOpen, setStepsOpen] = useState(false);
@@ -893,6 +953,7 @@ export const AgentRunGroup = React.memo(
                 authenticatingProviderId={part.authProviderId ? authenticatingProviderId : undefined}
                 onContinueRetryableError={part.retryable ? onContinueRetryableError : undefined}
                 retryBusy={part.retryable ? retryBusy : undefined}
+                onSelectAnotherModel={part.suggestModelSwitch ? onSelectAnotherModel : undefined}
                 onSendMcpAppMessage={onSendMcpAppMessage}
                 {...(first && header
                   ? {
@@ -1049,6 +1110,7 @@ export type ChatTranscriptProps = {
   onDismissBtwExchange: (threadId: string, exchangeId: string) => void;
   onAuthenticateProvider: (providerId: string) => void;
   onContinueRetryableError?: (threadId: string, messageId: string, mode: 'continue' | 'retry') => void;
+  onSelectAnotherModel?: (threadId: string) => void;
   onDiscardClaudeBackgroundTasks: (threadId: string, messageId: string, runId: string) => void;
   onSteerQueuedMessage: (threadId: string, queuedId: string) => void;
   /** Restore a queued message back into the composer for editing and remove it from the queue. */
@@ -1169,6 +1231,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   onDismissBtwExchange,
   onAuthenticateProvider,
   onContinueRetryableError,
+  onSelectAnotherModel,
   onDiscardClaudeBackgroundTasks,
   onSteerQueuedMessage,
   onEditQueuedMessage,
@@ -1884,6 +1947,10 @@ export const ChatTranscript = React.memo(function ChatTranscript({
       onContinueRetryableError?.(threadId, messageId, mode),
     [onContinueRetryableError, threadId]
   );
+  const handleSelectAnotherModel = useCallback(
+    () => onSelectAnotherModel?.(threadId),
+    [onSelectAnotherModel, threadId]
+  );
   const handleMoveTasksCard = useCallback(
     (position: { x: number; y: number }) => onMoveTasksCard(threadId, position),
     [onMoveTasksCard, threadId]
@@ -2177,6 +2244,11 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                     retryBusy={
                       parts.some((part) => part.retryable)
                         ? isSending || Boolean(pendingTurn) || thread.status === 'running'
+                        : undefined
+                    }
+                    onSelectAnotherModel={
+                      onSelectAnotherModel && parts.some((part) => part.suggestModelSwitch)
+                        ? handleSelectAnotherModel
                         : undefined
                     }
                     onSendMcpAppMessage={

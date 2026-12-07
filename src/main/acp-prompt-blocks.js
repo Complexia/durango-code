@@ -205,6 +205,17 @@ const decodeTextBuffer = (data) => {
   return decoded;
 };
 
+const buildResourceLinkBlock = (attachment, filePath, mimeType, size) => ({
+  type: 'resource_link',
+  uri: pathToFileURL(filePath).href,
+  name:
+    typeof attachment?.name === 'string' && attachment.name.trim()
+      ? attachment.name
+      : path.basename(filePath),
+  mimeType: mimeType && !mimeType.endsWith('/*') ? mimeType : 'application/octet-stream',
+  size,
+});
+
 export const buildAcpPromptBlocks = async (
   promptText,
   attachments = [],
@@ -292,20 +303,8 @@ export const buildAcpPromptBlocks = async (
       if (caps.embeddedContext !== true) continue;
       try {
         const stat = await fs.stat(filePath);
-        if (!stat.isFile() || stat.size > ACP_MAX_TOTAL_BYTES || totalBytes + stat.size > ACP_MAX_TOTAL_BYTES) {
-          continue;
-        }
-        totalBytes += stat.size;
-        blocks.push({
-          type: 'resource_link',
-          uri: pathToFileURL(filePath).href,
-          name:
-            typeof attachment?.name === 'string' && attachment.name.trim()
-              ? attachment.name
-              : path.basename(filePath),
-          mimeType: 'application/pdf',
-          size: stat.size,
-        });
+        if (!stat.isFile()) continue;
+        blocks.push(buildResourceLinkBlock(attachment, filePath, 'application/pdf', stat.size));
       } catch {
         // Keep the local path in the prompt so the agent can still inspect it.
       }
@@ -316,11 +315,15 @@ export const buildAcpPromptBlocks = async (
       if (caps.embeddedContext !== true) continue;
       try {
         const stat = await fs.stat(filePath);
-        if (!stat.isFile() || stat.size > ACP_MAX_TEXT_BYTES || totalBytes + stat.size > ACP_MAX_TOTAL_BYTES) {
+        if (!stat.isFile()) continue;
+        const effectiveMimeType = mimeType && !mimeType.endsWith('/*') ? mimeType : 'text/plain';
+        if (stat.size > ACP_MAX_TEXT_BYTES || totalBytes + stat.size > ACP_MAX_TOTAL_BYTES) {
+          blocks.push(buildResourceLinkBlock(attachment, filePath, effectiveMimeType, stat.size));
           continue;
         }
         const data = await fs.readFile(filePath);
         if (data.length > ACP_MAX_TEXT_BYTES || totalBytes + data.length > ACP_MAX_TOTAL_BYTES) {
+          blocks.push(buildResourceLinkBlock(attachment, filePath, effectiveMimeType, data.length));
           continue;
         }
         const decoded = decodeTextBuffer(data);
@@ -330,10 +333,23 @@ export const buildAcpPromptBlocks = async (
           type: 'resource',
           resource: {
             uri: pathToFileURL(filePath).href,
-            mimeType: mimeType && !mimeType.endsWith('/*') ? mimeType : 'text/plain',
+            mimeType: effectiveMimeType,
             text: decoded,
           },
         });
+      } catch {
+        // Keep the local path in the prompt so the agent can still inspect it.
+      }
+      continue;
+    }
+
+    // Other regular local non-media files (office docs, archives, binaries, etc.):
+    // emit a lightweight resource_link pointer instead of silently skipping.
+    if (caps.embeddedContext === true) {
+      try {
+        const stat = await fs.stat(filePath);
+        if (!stat.isFile()) continue;
+        blocks.push(buildResourceLinkBlock(attachment, filePath, mimeType, stat.size));
       } catch {
         // Keep the local path in the prompt so the agent can still inspect it.
       }

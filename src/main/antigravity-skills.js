@@ -13,6 +13,56 @@ export const MAX_SKILL_BYTES = 1_000_000;
 const FRONTMATTER_READ_BYTES = 64 * 1024;
 const MAX_INHERIT_DEPTH = 10;
 const SKILL_FILE_NAME = 'SKILL.md';
+const SEMVER_DIR_RE =
+  /^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+const isPathInsideRoot = (candidatePath, rootPath) => {
+  const rel = path.relative(rootPath, candidatePath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+const parseSemverDirName = (dirName) => {
+  if (typeof dirName !== 'string') return null;
+  const match = SEMVER_DIR_RE.exec(dirName);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  const pre = match[4] ? match[4].split('.') : [];
+  return { major, minor, patch, pre };
+};
+
+const compareSemver = (a, b) => {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  const aHasPre = a.pre.length > 0;
+  const bHasPre = b.pre.length > 0;
+  if (!aHasPre && !bHasPre) return 0;
+  if (!aHasPre) return 1;
+  if (!bHasPre) return -1;
+  const len = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const idA = a.pre[i];
+    const idB = b.pre[i];
+    if (idA === idB) continue;
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) {
+      const diff = BigInt(idA) - BigInt(idB);
+      if (diff !== 0n) return diff > 0n ? 1 : -1;
+    } else if (numA !== numB) {
+      // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+      return numA ? -1 : 1;
+    } else {
+      return idA < idB ? -1 : 1;
+    }
+  }
+  return a.pre.length - b.pre.length;
+};
 
 const unquoteYamlScalar = (value) => {
   const trimmed = String(value ?? '').trim();
@@ -513,9 +563,18 @@ const resolveManifestTarget = async (rawPath, manifestPath, { cwd, homeDir }) =>
   return candidates[0] || null;
 };
 
-const loadSkillFromDir = async (skillDir, dirName, scope, filterLayers, state) => {
+const loadSkillFromDir = async (skillDir, dirName, scope, filterLayers, state, { containWithinRoot = null } = {}) => {
   if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
   const skillMdPath = path.join(skillDir, SKILL_FILE_NAME);
+  if (containWithinRoot) {
+    let realSkillMd;
+    try {
+      realSkillMd = await fs.realpath(skillMdPath);
+    } catch {
+      return;
+    }
+    if (!isPathInsideRoot(realSkillMd, containWithinRoot)) return;
+  }
   const stat = await safeStat(skillMdPath);
   if (!stat || !stat.isFile()) return;
   if (stat.size > MAX_SKILL_BYTES) return;
@@ -539,7 +598,10 @@ const loadSkillFromDir = async (skillDir, dirName, scope, filterLayers, state) =
   if (filterLayers.length && !matchesFilterLayers([dirName, name], filterLayers)) return;
   if (state.seen.has(name)) return;
 
-  const description = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : '';
+  const description =
+    (typeof frontmatter.description === 'string' && frontmatter.description.trim()) ||
+    (typeof frontmatter.summary === 'string' && frontmatter.summary.trim()) ||
+    '';
   state.seen.add(name);
   state.skills.push({
     name,
@@ -550,7 +612,88 @@ const loadSkillFromDir = async (skillDir, dirName, scope, filterLayers, state) =
   });
 };
 
-const scanSkillsDirectory = async (rootDir, scope, filterLayers, state) => {
+const loadVersionedSkillFromDir = async (
+  packageDir,
+  packageDirName,
+  scope,
+  filterLayers,
+  state,
+  { containWithinRoot = null } = {}
+) => {
+  if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
+  let children;
+  try {
+    children = await fs.readdir(packageDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  children.sort((a, b) => a.name.localeCompare(b.name));
+
+  const packageCanonical = await canonicalPath(packageDir);
+  let stableCandidate = null;
+  let bestSemverCandidate = null;
+
+  for (const child of children) {
+    if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
+    state.budget.entries += 1;
+
+    const isStable = child.name.toLowerCase() === 'stable';
+    const semver = isStable ? null : parseSemverDirName(child.name);
+    if (!isStable && !semver) continue;
+
+    const childPath = path.join(packageDir, child.name);
+    let isDir = child.isDirectory();
+    if (!isDir && child.isSymbolicLink()) {
+      const targetStat = await safeStat(childPath);
+      isDir = Boolean(targetStat?.isDirectory());
+    }
+    if (!isDir) continue;
+
+    let childCanonical;
+    try {
+      childCanonical = await fs.realpath(childPath);
+    } catch {
+      continue;
+    }
+    if (childCanonical === packageCanonical) continue;
+    if (containWithinRoot && !isPathInsideRoot(childCanonical, containWithinRoot)) continue;
+
+    const skillMdPath = path.join(childPath, SKILL_FILE_NAME);
+    const skillStat = await safeStat(skillMdPath);
+    if (!skillStat || !skillStat.isFile()) continue;
+    if (containWithinRoot) {
+      let realSkillMd;
+      try {
+        realSkillMd = await fs.realpath(skillMdPath);
+      } catch {
+        continue;
+      }
+      if (!isPathInsideRoot(realSkillMd, containWithinRoot)) continue;
+    }
+
+    if (isStable) {
+      if (!stableCandidate) {
+        stableCandidate = { path: childPath, name: child.name };
+      }
+      continue;
+    }
+
+    if (
+      !bestSemverCandidate ||
+      compareSemver(semver, bestSemverCandidate.semver) > 0 ||
+      (compareSemver(semver, bestSemverCandidate.semver) === 0 &&
+        child.name.localeCompare(bestSemverCandidate.name) > 0)
+    ) {
+      bestSemverCandidate = { path: childPath, name: child.name, semver };
+    }
+  }
+
+  const chosen = stableCandidate ?? bestSemverCandidate;
+  if (!chosen) return;
+  await loadSkillFromDir(chosen.path, packageDirName, scope, filterLayers, state, { containWithinRoot });
+};
+
+const scanSkillsDirectory = async (rootDir, scope, filterLayers, state, { containWithinRoot = null } = {}) => {
   if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
   const rootStat = await safeStat(rootDir);
   if (!rootStat || !rootStat.isDirectory()) return;
@@ -575,15 +718,29 @@ const scanSkillsDirectory = async (rootDir, scope, filterLayers, state) => {
       isDir = Boolean(targetStat?.isDirectory());
     }
     if (!isDir) continue;
+    if (containWithinRoot) {
+      let realEntryDir;
+      try {
+        realEntryDir = await fs.realpath(fullPath);
+      } catch {
+        continue;
+      }
+      if (!isPathInsideRoot(realEntryDir, containWithinRoot)) continue;
+    }
 
     const beforeCount = state.skills.length;
-    await loadSkillFromDir(fullPath, entry.name, scope, filterLayers, state);
+    const directSkillStat = await safeStat(path.join(fullPath, SKILL_FILE_NAME));
+    if (directSkillStat && directSkillStat.isFile()) {
+      await loadSkillFromDir(fullPath, entry.name, scope, filterLayers, state, { containWithinRoot });
+    } else {
+      await loadVersionedSkillFromDir(fullPath, entry.name, scope, filterLayers, state, { containWithinRoot });
+    }
     if (state.skills.length > beforeCount) foundSubdirSkill = true;
   }
 
   // Also support an entry pointing directly at a single skill folder.
   if (!foundSubdirSkill && entries.some((entry) => entry.name === SKILL_FILE_NAME)) {
-    await loadSkillFromDir(rootDir, path.basename(rootDir), scope, filterLayers, state);
+    await loadSkillFromDir(rootDir, path.basename(rootDir), scope, filterLayers, state, { containWithinRoot });
   }
 };
 
@@ -628,6 +785,39 @@ const scanSkillsManifest = async (manifestPath, scope, inheritedLayers, ancestor
   }
 };
 
+const extractPluginDeclaredSkillPaths = (pluginJson) => {
+  const raw = pluginJson?.skills;
+  if (typeof raw === 'string') return [raw];
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      out.push(item);
+    } else if (item && typeof item === 'object' && typeof item.path === 'string') {
+      out.push(item.path);
+    }
+  }
+  return out;
+};
+
+const resolveSafePluginSkillDir = async (rawRelPath, pluginDir, resolvedPluginDir, realPluginDir) => {
+  if (typeof rawRelPath !== 'string') return null;
+  const trimmed = rawRelPath.trim();
+  if (!trimmed || trimmed.startsWith('~') || path.isAbsolute(trimmed)) return null;
+  const resolved = path.resolve(pluginDir, trimmed);
+  if (!isPathInsideRoot(resolved, resolvedPluginDir)) return null;
+  const stat = await safeStat(resolved);
+  if (!stat || !stat.isDirectory()) return null;
+  let realTarget;
+  try {
+    realTarget = await fs.realpath(resolved);
+  } catch {
+    return null;
+  }
+  if (!isPathInsideRoot(realTarget, realPluginDir)) return null;
+  return { dir: resolved, canonical: realTarget };
+};
+
 const scanPluginSkills = async (geminiRoot, state) => {
   if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
   const configDir = path.join(geminiRoot, 'config');
@@ -661,12 +851,28 @@ const scanPluginSkills = async (geminiRoot, state) => {
     const configured = pluginsConfig[entry.name];
     if (configured && typeof configured === 'object' && configured.enabled === false) continue;
 
+    const pluginJson = await readJsonFile(path.join(pluginDir, 'plugin.json'), state.budget);
     if (!(configured && typeof configured === 'object' && configured.enabled === true)) {
-      const pluginJson = await readJsonFile(path.join(pluginDir, 'plugin.json'), state.budget);
       if (pluginJson?.disabled === true) continue;
     }
 
-    await scanSkillsDirectory(path.join(pluginDir, 'skills'), 'plugin', [], state);
+    const resolvedPluginDir = path.resolve(pluginDir);
+    let realPluginDir;
+    try {
+      realPluginDir = await fs.realpath(pluginDir);
+    } catch {
+      continue;
+    }
+
+    const scannedPluginDirs = new Set();
+    const candidateRelPaths = [...extractPluginDeclaredSkillPaths(pluginJson), 'skills'];
+    for (const relPath of candidateRelPaths) {
+      if (state.budget.entries >= MAX_SCAN_ENTRIES || state.budget.bytes >= MAX_SCAN_BYTES) return;
+      const safeDir = await resolveSafePluginSkillDir(relPath, pluginDir, resolvedPluginDir, realPluginDir);
+      if (!safeDir || scannedPluginDirs.has(safeDir.canonical)) continue;
+      scannedPluginDirs.add(safeDir.canonical);
+      await scanSkillsDirectory(safeDir.dir, 'plugin', [], state, { containWithinRoot: realPluginDir });
+    }
   }
 };
 

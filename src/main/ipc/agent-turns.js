@@ -29,7 +29,7 @@ import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveA
 import { ANTIGRAVITY_BACKGROUND_COMMAND_TIPS, antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
 import { antigravitySessionManager } from '../antigravity-session-manager.js';
 import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-helpers.js';
-import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations } from '../antigravity-session-files.js';
+import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations, removeAntigravitySessionFiles } from '../antigravity-session-files.js';
 import { discoverAntigravitySkills, mergeAntigravitySlashCommands } from '../antigravity-skills.js';
 import { listSkills } from '../skills.js';
 import { extractSkillNameFromActivity, normalizeSkillUsageKey, recordSkillUsage } from '../skills-usage.js';
@@ -496,16 +496,20 @@ export function registerAgentTurnIpc({
       const REASONING_EMIT_INTERVAL_MS = 150;
 
       // A branched thread's first turn must not resume the parent's session in
-      // place. claude forks natively via --fork-session; codex/cursor/grok
-      // sessions are copied on disk here and the copy is resumed instead. If
-      // the copy fails, start fresh — never touch the parent's session.
+      // place. claude/opencode fork natively via CLI flags and antigravity forks
+      // natively over ACP `session/fork`; codex/cursor/grok sessions are copied
+      // on disk here and the copy is resumed instead. If the copy fails, start
+      // fresh — never touch the parent's session.
       let initialResumeId =
         typeof input.resumeSessionId === 'string' && input.resumeSessionId
           ? input.resumeSessionId
           : null;
       const forkRequested = Boolean(input.forkSession) && Boolean(initialResumeId);
       const forkWithNativeFlag =
-        forkRequested && (model.providerId === 'claude' || model.providerId === 'opencode');
+        forkRequested &&
+        (model.providerId === 'claude' ||
+          model.providerId === 'opencode' ||
+          model.providerId === 'antigravity');
       if (forkRequested && !forkWithNativeFlag) {
         initialResumeId = await forkSessionOnDisk(model.providerId, initialResumeId);
         if (!initialResumeId) {
@@ -651,7 +655,7 @@ export function registerAgentTurnIpc({
             commandArgs: commandForModel(model, {
               ...runtimeInput,
               acp: true,
-              resumeSessionId: input.resumeSessionId,
+              resumeSessionId: forkRequested ? null : input.resumeSessionId,
             }),
             env: withClaudeEnv({
               ...process.env,
@@ -674,7 +678,7 @@ export function registerAgentTurnIpc({
               interactive: !input.spawnedSubagent,
               remoteHopBucket: Number(input.hopDepth) >= 1 ? 1 : 0,
             }),
-            resumeSessionId: input.resumeSessionId || null,
+            resumeSessionId: forkRequested ? null : (input.resumeSessionId || null),
             createMcp: createRunOrionMcp,
             rebindMcp: (mcp) =>
               mcp.rebindTurn?.({
@@ -1043,6 +1047,8 @@ export function registerAgentTurnIpc({
         }
       }
       let sessionIdReported = false;
+      let reportedSessionId = null;
+      let antigravityAsideSessionId = null;
       let finalized = false;
       let exitFallbackTimer = null;
       let terminalEventTimer = null;
@@ -1103,8 +1109,23 @@ export function registerAgentTurnIpc({
           // The run owns its CLI process; whatever path finalized the run, the
           // process must not outlive it (ACP servers idle forever on their own).
           // No-op when the process already exited.
-          killAgentChild(child, input.threadId);
+          const killPromise = killAgentChild(child, input.threadId);
           orionMcp?.release();
+          if (
+            input.aside &&
+            model.providerId === 'antigravity' &&
+            antigravityAsideSessionId &&
+            antigravityAsideSessionId !== input.resumeSessionId &&
+            antigravityAsideSessionId !== resumeSessionId
+          ) {
+            const cleanupSessionId = antigravityAsideSessionId;
+            antigravityAsideSessionId = null;
+            await killPromise;
+            await removeAntigravitySessionFiles({
+              sessionId: cleanupSessionId,
+              cwd: input.projectPath,
+            }).catch(() => {});
+          }
         }
         activeAgentRuns.delete(runId);
         stoppedAgentRuns.delete(runId);
@@ -1154,6 +1175,16 @@ export function registerAgentTurnIpc({
                 providerId: model.providerId,
                 ...(fatalMeta?.retryable ? { retryable: true } : {}),
                 ...(fatalMeta?.resumeWith ? { resumeWith: fatalMeta.resumeWith } : {}),
+                ...(fatalMeta?.code !== undefined && fatalMeta?.code !== null && fatalMeta?.code !== ''
+                  ? { errorCode: fatalMeta.code }
+                  : {}),
+                ...(fatalMeta?.suggestModelSwitch ? { suggestModelSwitch: true } : {}),
+                ...(typeof fatalMeta?.actionUrl === 'string' && fatalMeta.actionUrl
+                  ? { actionUrl: fatalMeta.actionUrl }
+                  : {}),
+                ...(typeof fatalMeta?.actionLabel === 'string' && fatalMeta.actionLabel
+                  ? { actionLabel: fatalMeta.actionLabel }
+                  : {}),
               }),
         });
       };
@@ -1318,7 +1349,19 @@ export function registerAgentTurnIpc({
         onSessionId: (sessionId) => {
           acceptedCodexSessionId = sessionId;
           ensureCodexSpawnWatcher(sessionId);
-          if (sessionIdReported) return;
+          if (input.aside && model.providerId === 'antigravity') {
+            if (
+              typeof sessionId === 'string' &&
+              sessionId &&
+              sessionId !== input.resumeSessionId &&
+              sessionId !== resumeSessionId
+            ) {
+              antigravityAsideSessionId = sessionId;
+            }
+            return;
+          }
+          if (reportedSessionId === sessionId) return;
+          reportedSessionId = sessionId;
           sessionIdReported = true;
           emitAgentEvent(event.sender, {
             runId,
@@ -1457,6 +1500,7 @@ export function registerAgentTurnIpc({
                 .join('\n\n') || undefined,
               attachments: input.attachments,
               resumeSessionId,
+              forkSession: forkWithNativeFlag && Boolean(resumeSessionId),
               accessMode: input.accessMode || 'full-access',
               extraWorkspaceDirs: antigravityExtraDirsFromArgs(args),
               additionalDirectories: runtimeInput.providerOptions?.antigravityAdditionalDirectories ?? [],
@@ -1469,10 +1513,15 @@ export function registerAgentTurnIpc({
                 ...sharedDriverCallbacks,
                 // Each invoke_subagent child shows as a live subagent thread
                 // fed by its own transcript (antigravity-child-work.js).
-                onSubagentSpawn: ({ id, role, prompt, parentSessionId }) => {
+                onSubagentSpawn: ({ id, role, prompt, parentSessionId, isWorkflow }) => {
                   let childId = null;
                   subagentTracker.start(
-                    { id, title: role, kind: 'antigravity agent', ...(prompt ? { prompt } : {}) },
+                    {
+                      id,
+                      title: role,
+                      kind: isWorkflow ? 'antigravity workflow' : 'antigravity agent',
+                      ...(prompt ? { prompt } : {}),
+                    },
                     {
                       resolveFile: async () => {
                         childId ??= await resolveAntigravityChild(parentSessionId, id);

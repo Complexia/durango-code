@@ -293,7 +293,8 @@ try {
   assert.match(snapshotBlocks[2].text, /^<snapshot_app_text app="Safari"/);
   assert.match(snapshotBlocks[2].text, /- button "Merge" \[10,20,80,30\]/);
 
-  // 7. Size caps: 1 MiB text cap, 10 MiB image cap, 50 MiB total cap.
+  // 7. Size caps: inline text cap falls back to lightweight resource_link, 10 MiB image cap drops oversized images,
+  // and resource_link pointers for large PDFs do not consume the 50 MiB inline byte budget.
   const exactTextPath = path.join(dir, 'exact-1m.txt');
   await fs.writeFile(exactTextPath, Buffer.alloc(ACP_MAX_TEXT_BYTES, 0x61));
   const oversizeTextPath = path.join(dir, 'over-1m.txt');
@@ -304,9 +305,11 @@ try {
     [{ path: exactTextPath }, { path: oversizeTextPath }],
     { embeddedContext: true }
   );
-  assert.equal(textCapBlocks.length, 2);
+  assert.equal(textCapBlocks.length, 3);
   assert.equal(textCapBlocks[1].type, 'resource');
   assert.equal(textCapBlocks[1].resource.text.length, ACP_MAX_TEXT_BYTES);
+  assert.equal(textCapBlocks[2].type, 'resource_link');
+  assert.equal(textCapBlocks[2].size, ACP_MAX_TEXT_BYTES + 1);
 
   const oversizeImagePath = path.join(dir, 'over-10m.png');
   const overImgHandle = await fs.open(oversizeImagePath, 'w');
@@ -318,8 +321,8 @@ try {
   });
   assert.deepEqual(imageCapBlocks, [{ type: 'text', text: 'Image cap' }]);
 
-  // 50 MiB total cap: a 45 MiB PDF resource_link fits, then a 6 MiB PDF exceeds 50 MiB and is skipped,
-  // while a small image (8 bytes) after it still fits inside the remaining 5 MiB budget.
+  // Lightweight PDF resource_links stay path-referenced without consuming inline totalBytes,
+  // so both PDFs and the subsequent small PNG are preserved.
   const bigPdfPath = path.join(dir, 'big-45m.pdf');
   const bigPdfHandle = await fs.open(bigPdfPath, 'w');
   await bigPdfHandle.truncate(45 * 1024 * 1024);
@@ -341,9 +344,10 @@ try {
   );
   assert.deepEqual(
     totalCapBlocks.map((block) => block.type),
-    ['text', 'resource_link', 'image']
+    ['text', 'resource_link', 'resource_link', 'image']
   );
   assert.equal(totalCapBlocks[1].size, 45 * 1024 * 1024);
+  assert.equal(totalCapBlocks[2].size, 6 * 1024 * 1024);
 
   const overTotalPdfPath = path.join(dir, 'over-50m.pdf');
   const overTotalHandle = await fs.open(overTotalPdfPath, 'w');
@@ -352,7 +356,10 @@ try {
   const overTotalBlocks = await buildAcpPromptBlocks('Over 50M', [{ path: overTotalPdfPath }], {
     embeddedContext: true,
   });
-  assert.deepEqual(overTotalBlocks, [{ type: 'text', text: 'Over 50M' }]);
+  assert.equal(overTotalBlocks.length, 2);
+  assert.equal(overTotalBlocks[0].text, 'Over 50M');
+  assert.equal(overTotalBlocks[1].type, 'resource_link');
+  assert.equal(overTotalBlocks[1].size, ACP_MAX_TOTAL_BYTES + 1);
 
   console.log('ok  ACP prompt blocks & cross-provider MIME normalization tests passed');
 } finally {

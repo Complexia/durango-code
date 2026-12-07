@@ -190,6 +190,166 @@ export const antigravitySecurityWarning = (option) => {
   return null;
 };
 
+const AUTO_REVIEW_TRIGGER_LABELS = {
+  default_grant: 'default grant',
+  ask_rule: 'Ask rule',
+  deny_rule: 'Deny rule',
+  allow_rule: 'Allow rule',
+  protected_path: 'protected path',
+  sensitive_path: 'sensitive path',
+  outside_workspace: 'outside workspace',
+  force_ask_hook: 'approval hook',
+  command_review: 'command review',
+  unsandboxed_command: 'unsandboxed command',
+  classifier: 'auto review',
+  model_review: 'auto review',
+  policy_review: 'policy review',
+};
+
+const humanizeTriggerType = (triggerType) => {
+  if (!triggerType) return '';
+  const key = triggerType.trim().toLowerCase().replace(/-/g, '_');
+  return AUTO_REVIEW_TRIGGER_LABELS[key] || triggerType.replace(/[_-]+/g, ' ').trim();
+};
+
+/**
+ * Extracts and normalizes `_meta.antigravity.autoReview` from an ACP
+ * `tool_call`, `tool_call_update`, or `session/request_permission` payload.
+ */
+export const extractAntigravityAutoReview = (payload) => {
+  const raw =
+    payload?._meta?.antigravity?.autoReview ??
+    payload?.toolCall?._meta?.antigravity?.autoReview ??
+    null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rawDecision = typeof raw.decision === 'string' ? raw.decision.trim().toLowerCase() : '';
+  let decision;
+  if (
+    rawDecision === 'auto_approved' ||
+    rawDecision === 'auto-approved' ||
+    rawDecision === 'approved' ||
+    rawDecision === 'allow' ||
+    rawDecision === 'allowed'
+  ) {
+    decision = 'auto_approved';
+  } else if (
+    rawDecision === 'escalated' ||
+    rawDecision === 'ask' ||
+    rawDecision === 'prompt' ||
+    rawDecision === 'require_approval' ||
+    rawDecision === 'require-approval'
+  ) {
+    decision = 'escalated';
+  } else if (rawDecision) {
+    decision = boundQuestionText(rawDecision, 64);
+  }
+
+  const mode =
+    typeof raw.mode === 'string' && raw.mode.trim()
+      ? boundQuestionText(raw.mode.trim(), 64)
+      : undefined;
+  const trigger = raw.trigger && typeof raw.trigger === 'object' ? raw.trigger : null;
+  const rawTriggerType =
+    (typeof trigger?.type === 'string' && trigger.type.trim()) ||
+    (typeof raw.triggerType === 'string' && raw.triggerType.trim()) ||
+    '';
+  const triggerType = rawTriggerType ? boundQuestionText(rawTriggerType, 128) : undefined;
+  const rawTriggerDetail =
+    (typeof trigger?.detail === 'string' && trigger.detail.trim()) ||
+    (typeof raw.triggerDetail === 'string' && raw.triggerDetail.trim()) ||
+    '';
+  const triggerDetail = rawTriggerDetail
+    ? boundQuestionText(rawTriggerDetail, QUESTION_LABEL_LIMIT)
+    : undefined;
+  const rawReason = typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : '';
+  const reason = rawReason ? boundQuestionText(rawReason, QUESTION_LABEL_LIMIT) : undefined;
+
+  if (!decision && !mode && !triggerType && !triggerDetail && !reason) return null;
+  return {
+    ...(decision ? { decision } : {}),
+    ...(mode ? { mode } : {}),
+    ...(triggerType ? { triggerType } : {}),
+    ...(triggerDetail ? { triggerDetail } : {}),
+    ...(reason ? { reason } : {}),
+  };
+};
+
+/**
+ * Formats an extracted `autoReview` object into `{ reason, label }` for
+ * `ApprovalCard` and tool activity badges.
+ */
+export const formatAntigravityAutoReviewReason = (autoReview) => {
+  if (!autoReview || typeof autoReview !== 'object') return null;
+  const { decision, mode, triggerType, triggerDetail, reason: explicitReason } = autoReview;
+  if (!decision && !mode && !triggerType && !triggerDetail && !explicitReason) return null;
+
+  const normalizedTrigger = typeof triggerType === 'string'
+    ? triggerType.trim().toLowerCase().replace(/-/g, '_')
+    : '';
+  const detailSuffix = triggerDetail ? ` (${triggerDetail})` : '';
+  const colonDetail = triggerDetail ? `: ${triggerDetail}` : '';
+
+  let label;
+  if (decision === 'auto_approved') {
+    label = 'Auto-approved';
+  } else if (decision === 'escalated') {
+    if (triggerDetail) {
+      label = `Escalated · ${boundQuestionText(triggerDetail, 48)}`;
+    } else if (triggerType) {
+      label = `Escalated · ${humanizeTriggerType(triggerType)}`;
+    } else {
+      label = 'Escalated';
+    }
+  } else if (decision) {
+    const titled = decision.replace(/[_-]+/g, ' ').replace(/^\w/, (ch) => ch.toUpperCase());
+    label = triggerDetail ? `${titled} · ${boundQuestionText(triggerDetail, 48)}` : titled;
+  } else if (triggerType) {
+    label = humanizeTriggerType(triggerType);
+  }
+
+  let reason = explicitReason;
+  if (!reason) {
+    const modePrefix = mode === 'accept-edits' ? 'Accept edits mode' : 'Auto review';
+    if (decision === 'auto_approved') {
+      if (normalizedTrigger === 'allow_rule') {
+        reason = `Auto-approved by an Allow rule${detailSuffix}.`;
+      } else if (normalizedTrigger) {
+        reason = `${modePrefix} approved this call (${humanizeTriggerType(triggerType)}${colonDetail}).`;
+      } else {
+        reason = `${modePrefix} approved this call.`;
+      }
+    } else if (normalizedTrigger === 'ask_rule') {
+      reason = `Blocked by an Ask rule${detailSuffix}.`;
+    } else if (normalizedTrigger === 'deny_rule') {
+      reason = `Blocked by a Deny rule${detailSuffix}.`;
+    } else if (normalizedTrigger === 'protected_path') {
+      reason = `Targets a protected path${detailSuffix}.`;
+    } else if (normalizedTrigger === 'sensitive_path') {
+      reason = `Targets a sensitive path${detailSuffix}.`;
+    } else if (normalizedTrigger === 'outside_workspace') {
+      reason = `Targets a path outside the workspace${detailSuffix}.`;
+    } else if (normalizedTrigger === 'force_ask_hook') {
+      reason = `Escalated by an approval hook${detailSuffix}.`;
+    } else if (normalizedTrigger === 'command_review') {
+      reason = `Command review escalated this call${detailSuffix}.`;
+    } else if (normalizedTrigger === 'unsandboxed_command') {
+      reason = `Requires running outside the sandbox${detailSuffix}.`;
+    } else if (normalizedTrigger) {
+      reason = `${modePrefix} escalated this call (${humanizeTriggerType(triggerType)}${colonDetail}).`;
+    } else if (triggerDetail) {
+      reason = `${modePrefix} escalated this call${detailSuffix}.`;
+    } else {
+      reason = `${modePrefix} escalated this call for your approval.`;
+    }
+  }
+
+  return {
+    reason: boundQuestionText(reason, QUESTION_LABEL_LIMIT),
+    ...(label ? { label: boundQuestionText(label, 96) } : {}),
+  };
+};
+
 const isTerminalToolStatus = (status) =>
   status === 'done' || status === 'completed' || status === 'error' || status === 'failed' || status === 'cancelled';
 
@@ -315,7 +475,12 @@ const splitLines = (text) => {
 
 const extractEditChunks = (rawInput) => {
   if (!rawInput || typeof rawInput !== 'object') return null;
-  const rawChunks = rawInput.ReplacementChunks ?? rawInput.replacement_chunks ?? rawInput.replacementChunks;
+  const rawChunks =
+    rawInput.ReplacementChunks ??
+    rawInput.replacement_chunks ??
+    rawInput.replacementChunks ??
+    rawInput.Edits ??
+    rawInput.edits;
   if (Array.isArray(rawChunks)) {
     if (!rawChunks.length) return null;
     const chunks = [];
@@ -688,6 +853,168 @@ export const antigravityEditDiff = ({
 
 /** Returns the unified diff patch string for an Antigravity edit tool call, or null. */
 export const antigravityEditPatch = (options) => antigravityEditDiff(options)?.patch ?? null;
+
+/**
+ * Aggregates all `type === 'diff'` entries in an ACP `content` array (from
+ * `tool_call_update` or `session/request_permission`), summing additions and
+ * deletions across every hunk and synthesizing a unified diff patch.
+ */
+export const extractAntigravityContentDiff = (
+  content,
+  { defaultPath = null, readPreEditFile = null } = {}
+) => {
+  if (!Array.isArray(content) || !content.length) return null;
+  const diffEntries = content.filter((entry) => entry && typeof entry === 'object' && entry.type === 'diff');
+  if (!diffEntries.length) return null;
+
+  const fallbackPath = (typeof defaultPath === 'string' && defaultPath) || null;
+  const groups = [];
+  const groupByPath = new Map();
+  for (const entry of diffEntries) {
+    const entryPath =
+      (typeof entry.path === 'string' && entry.path) || fallbackPath || 'file';
+    let group = groupByPath.get(entryPath);
+    if (!group) {
+      group = {
+        path: entryPath,
+        explicitPath: (typeof entry.path === 'string' && entry.path) || fallbackPath,
+        entries: [],
+      };
+      groupByPath.set(entryPath, group);
+      groups.push(group);
+    }
+    group.entries.push({
+      oldText: typeof entry.oldText === 'string' ? entry.oldText : '',
+      newText: typeof entry.newText === 'string' ? entry.newText : '',
+    });
+  }
+
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  let totalTextBytes = 0;
+  let remainingChangeBudget = DIFF_MAX_CHANGED_LINES;
+  let patchAvailable = true;
+  let anySnippetOnly = false;
+  const filePatches = [];
+
+  for (const group of groups) {
+    const prepared = [];
+    for (const item of group.entries) {
+      totalTextBytes +=
+        Buffer.byteLength(item.oldText, 'utf8') + Buffer.byteLength(item.newText, 'utf8');
+      prepared.push({
+        oldLines: splitLines(item.oldText),
+        newLines: splitLines(item.newText),
+        matchStart: -1,
+      });
+    }
+
+    if (totalTextBytes > DIFF_MAX_TEXT_BYTES) {
+      patchAvailable = false;
+      for (const item of prepared) {
+        totalAdditions += item.newLines.length;
+        totalDeletions += item.oldLines.length;
+      }
+      continue;
+    }
+
+    const preEditText =
+      typeof readPreEditFile === 'function' &&
+      (group.explicitPath || readPreEditFile !== readAntigravityPreEditFile)
+        ? readPreEditFile(group.explicitPath ?? '')
+        : null;
+    const fileLines = typeof preEditText === 'string' ? splitLines(preEditText) : null;
+
+    let allPlaced = false;
+    if (fileLines && prepared.every((item) => item.oldLines.length > 0 || fileLines.length === 0)) {
+      let placedCount = 0;
+      for (const item of prepared) {
+        item.matchStart = findUniqueWholeLineMatch(fileLines, item.oldLines);
+        if (item.matchStart !== -1) placedCount += 1;
+      }
+      if (placedCount === prepared.length) {
+        const ordered = [...prepared].sort((a, b) => a.matchStart - b.matchStart);
+        let overlapping = false;
+        for (let i = 1; i < ordered.length; i += 1) {
+          const prevEnd = ordered[i - 1].matchStart + ordered[i - 1].oldLines.length;
+          if (ordered[i].matchStart < prevEnd) {
+            overlapping = true;
+            break;
+          }
+        }
+        if (!overlapping) {
+          const allRuns = [];
+          let budgetExceeded = false;
+          let budgetCopy = remainingChangeBudget;
+          for (const item of ordered) {
+            const diff = myersLineDiff(item.oldLines, item.newLines, budgetCopy);
+            if (!diff) {
+              budgetExceeded = true;
+              break;
+            }
+            budgetCopy -= diff.changes;
+            for (const run of opsToEditRuns(diff.ops, item.matchStart)) allRuns.push(run);
+          }
+          if (!budgetExceeded) {
+            remainingChangeBudget = budgetCopy;
+            allPlaced = true;
+            if (allRuns.length) {
+              const { hunks, additions, deletions } = formatHunks(fileLines, allRuns, {
+                snippetOnly: false,
+              });
+              totalAdditions += additions;
+              totalDeletions += deletions;
+              if (hunks.length) {
+                filePatches.push(`--- ${group.path}\n+++ ${group.path}\n${hunks.join('\n')}`);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (allPlaced) continue;
+
+    const groupHunks = [];
+    let groupPatchOk = true;
+    for (const item of prepared) {
+      const diff =
+        groupPatchOk && remainingChangeBudget > 0
+          ? myersLineDiff(item.oldLines, item.newLines, remainingChangeBudget)
+          : null;
+      if (!diff) {
+        groupPatchOk = false;
+        patchAvailable = false;
+        totalAdditions += item.newLines.length;
+        totalDeletions += item.oldLines.length;
+        continue;
+      }
+      remainingChangeBudget -= diff.changes;
+      const runs = opsToEditRuns(diff.ops, 0);
+      if (!runs.length) continue;
+      const isPureSingleFileCreateOrDelete =
+        prepared.length === 1 && (item.oldLines.length === 0 || item.newLines.length === 0);
+      const snippetOnly = !isPureSingleFileCreateOrDelete;
+      if (snippetOnly) anySnippetOnly = true;
+      const { hunks, additions, deletions } = formatHunks(item.oldLines, runs, { snippetOnly });
+      for (const hunk of hunks) groupHunks.push(hunk);
+      totalAdditions += additions;
+      totalDeletions += deletions;
+    }
+    if (groupPatchOk && groupHunks.length) {
+      filePatches.push(`--- ${group.path}\n+++ ${group.path}\n${groupHunks.join('\n')}`);
+    }
+  }
+
+  const patch = patchAvailable && filePatches.length > 0 ? filePatches.join('\n') : null;
+  return {
+    path: groups[0].path,
+    additions: totalAdditions,
+    deletions: totalDeletions,
+    patch,
+    snippetOnly: anySnippetOnly,
+  };
+};
 
 /**
  * Best-effort ACP `session/close` before terminating an `agy acp` process.
