@@ -1,6 +1,7 @@
-// Guards that Durango Code never reads Antigravity's plan limits from Google
-// (provider-usage-limits.js), plus unit tests for native Antigravity skills
-// discovery (antigravity-skills.js).
+// Guards that Durango Code reads Antigravity's plan limits strictly through
+// the official `agy usage --json` CLI probe (never Google's internal Cloud
+// Code API or agy's OAuth token/keyring), plus unit tests for Antigravity
+// usage parsing and native Antigravity skills discovery (antigravity-skills.js).
 //   node --no-warnings scripts/test-antigravity-skills-and-limits.mjs
 
 import assert from 'node:assert/strict';
@@ -34,20 +35,210 @@ const writeSkill = async (dir, content) => {
   await fs.writeFile(path.join(dir, 'SKILL.md'), content, 'utf8');
 };
 
-// --- Part 1: no Antigravity limits from Google --------------------------------
+// --- Part 1: Antigravity limits strictly via `agy usage --json` ---------------
 //
-// Google exposes Antigravity's quota only through internal Cloud Code
-// endpoints, and its terms call using Antigravity's OAuth from other software a
-// breach. Durango must not read agy's sign-in or call those endpoints.
+// Antigravity exposes an official CLI probe (`agy usage --json`). Durango must
+// only invoke `agy` and must never read agy's OAuth token/keyring or call
+// Google's internal Cloud Code endpoints directly.
 
 const srcDir = fileURLToPath(new URL('../src/', import.meta.url));
 
-await check('provider-usage-limits exports no Antigravity reader', () => {
-  const names = Object.keys(providerUsageLimits).filter((name) => /antigravity|keyring/i.test(name));
-  assert.deepEqual(names, []);
+await check('provider-usage-limits exports Antigravity CLI reader and no keyring reader', () => {
+  assert.equal(typeof providerUsageLimits.antigravityLimitsFromCliUsage, 'function');
+  assert.equal(typeof providerUsageLimits.readAntigravityLimits, 'function');
+  const keyringNames = Object.keys(providerUsageLimits).filter((name) => /keyring/i.test(name));
+  assert.deepEqual(keyringNames, []);
 });
 
-await check('readProviderUsageLimits skips Antigravity without touching the network', async () => {
+await check('antigravityLimitsFromCliUsage parses multi-group buckets, orders 5h before weekly, and drops zero reset times', () => {
+  const report = providerUsageLimits.antigravityLimitsFromCliUsage({
+    conversation_id: '',
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'Within each group, models share a weekly limit and a 5-hour limit.',
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0.975,
+                reset_time: '2026-12-13T02:39:38Z',
+              },
+              {
+                id: 'gemini-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                remaining_fraction: 0.8,
+                reset_time: '2026-12-07T04:09:13Z',
+              },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+            buckets: [
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 1,
+                reset_time: '1970-01-01T00:00:00Z',
+              },
+              {
+                id: '3p-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                remaining_fraction: 0,
+                reset_time: '0001-01-01T00:00:00Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  assert.equal(report.status, 'ok');
+  assert.deepEqual(
+    report.windows.map((w) => [w.id, w.label, Math.round(w.usedPercent * 100) / 100, w.windowMinutes, w.resetsAt]),
+    [
+      ['gemini-5h', 'Gemini Models · 5-hour', 20, 300, Date.parse('2026-12-07T04:09:13Z')],
+      ['gemini-weekly', 'Gemini Models · Weekly', 2.5, 10080, Date.parse('2026-12-13T02:39:38Z')],
+      ['3p-5h', 'Claude and GPT models · 5-hour', 100, 300, null],
+      ['3p-weekly', 'Claude and GPT models · Weekly', 0, 10080, null],
+    ]
+  );
+  assert.equal(report.windows[0].detail, 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon');
+});
+
+await check('readAntigravityLimits handles CLI states cleanly without calling fetch', async () => {
+  const realFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    throw new Error('network disabled in this test');
+  };
+  try {
+    // 1. Missing binary.
+    const missing = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => null,
+    });
+    assert.equal(missing.status, 'unavailable');
+    assert.match(missing.detail, /Install the Antigravity CLI/);
+
+    // 2. Success via `agy usage --json`.
+    let invokedArgs = null;
+    const ok = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async (_bin, args) => {
+        invokedArgs = args;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [
+                      { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: '2026-12-07T04:09:13Z' },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+    assert.deepEqual(invokedArgs, ['usage', '--json']);
+    assert.equal(ok.status, 'ok');
+    assert.equal(ok.windows.length, 1);
+    assert.equal(Math.round(ok.windows[0].usedPercent), 10);
+
+    // 3. Signed out.
+    const signedOut = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({
+        ok: false,
+        stdout: '',
+        stderr: 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.',
+        timedOut: false,
+      }),
+    });
+    assert.equal(signedOut.status, 'signed-out');
+    assert.match(signedOut.detail, /Settings → Providers/);
+
+    // 4. Signed out with GEMINI_API_KEY set.
+    const apiKeyOnly = await providerUsageLimits.readAntigravityLimits({
+      env: { GEMINI_API_KEY: 'test-key' },
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({
+        ok: false,
+        stdout: '',
+        stderr: 'Error: Please sign in to view account usage.',
+        timedOut: false,
+      }),
+    });
+    assert.equal(apiKeyOnly.status, 'unavailable');
+    assert.match(apiKeyOnly.detail, /API keys have no plan limits/);
+
+    // 5. Older `agy` without `usage` subcommand.
+    const olderCli = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({
+        ok: false,
+        stdout: '',
+        stderr: 'Error: unexpected argument "usage".\nPrompts are read only from -p/--print.',
+        timedOut: false,
+      }),
+    });
+    assert.equal(olderCli.status, 'unavailable');
+    assert.match(olderCli.detail, /Update the Antigravity CLI/);
+
+    // 6. Expired session.
+    const expired = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({
+        ok: false,
+        stdout: '',
+        stderr: 'Error: OAuth token expired. Please re-authenticate.',
+        timedOut: false,
+      }),
+    });
+    assert.equal(expired.status, 'expired');
+
+    // 7. Timeout.
+    const timedOut = await providerUsageLimits.readAntigravityLimits({
+      env: {},
+      resolveAgyBin: async () => '/usr/local/bin/agy',
+      runCli: async () => ({ ok: false, stdout: '', stderr: '', timedOut: true }),
+    });
+    assert.equal(timedOut.status, 'error');
+    assert.match(timedOut.detail, /Timed out/);
+
+    assert.deepEqual(urls, []);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+await check('readProviderUsageLimits reads Antigravity without calling globalThis.fetch', async () => {
   const realFetch = globalThis.fetch;
   const urls = [];
   globalThis.fetch = async (url) => {
@@ -56,7 +247,8 @@ await check('readProviderUsageLimits skips Antigravity without touching the netw
   };
   try {
     const only = await providerUsageLimits.readProviderUsageLimits({ force: true, providers: ['antigravity'] });
-    assert.deepEqual(only, {});
+    assert.ok(only.antigravity && typeof only.antigravity.status === 'string');
+    assert.equal(typeof only.antigravity.at, 'number');
     assert.deepEqual(urls, []);
   } finally {
     globalThis.fetch = realFetch;

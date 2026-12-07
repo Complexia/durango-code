@@ -6,12 +6,10 @@
 // unified Cursor logins and automatic token refresh) and falls back to x.ai's
 // billing endpoint on older/shell-route installs.
 //
-// Antigravity is deliberately absent. Google exposes no quota API to other
-// apps (agy's ACP server has no usage method), its only quota endpoints are
-// internal Cloud Code ones, and its terms call using Antigravity's OAuth from
-// third-party software a breach. So Durango never reads agy's sign-in or calls
-// Google for Antigravity: Settings → Usage says the limits aren't shared, and
-// token history still comes from agy's local session files (usage-stats.js).
+// Antigravity queries its official CLI probe (`agy usage --json`). Durango
+// never reads agy's OAuth token/keyring or calls Google's internal Cloud Code
+// endpoints directly; `agy` itself handles authentication and quota retrieval,
+// while token history comes from agy's local session files (usage-stats.js).
 
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -20,6 +18,7 @@ import { execFileAsync, resolveCommandPath } from './shell-env.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const GROK_CLI_TIMEOUT_MS = 20_000;
+const ANTIGRAVITY_CLI_TIMEOUT_MS = 20_000;
 const CACHE_MS = 60_000;
 
 const execCommand = async (command, args, timeoutMs = 8000) => {
@@ -687,6 +686,203 @@ export const readCodexWhamLimits = async () => {
   }
 };
 
+// --- Antigravity -------------------------------------------------------------
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+const cleanAntigravityCliError = (text) =>
+  String(text || '')
+    .replace(ANSI_ESCAPE_RE, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean)
+    ?.replace(/^Error:\s*/i, '') ?? '';
+
+const antigravityWindowMeta = (bucket) => {
+  const rawWindow = String(bucket?.window || '').trim().toLowerCase();
+  if (rawWindow === '5h' || rawWindow === 'five_hour' || rawWindow === '5-hour') {
+    return { label: '5-hour', windowMinutes: 300 };
+  }
+  if (rawWindow === 'weekly' || rawWindow === '7d' || rawWindow === '1w' || rawWindow === 'seven_day') {
+    return { label: 'Weekly', windowMinutes: 10080 };
+  }
+  if (rawWindow === 'daily' || rawWindow === '24h' || rawWindow === '1d') {
+    return { label: 'Daily', windowMinutes: 1440 };
+  }
+  const hoursMatch = rawWindow.match(/^(\d+)h$/);
+  if (hoursMatch) {
+    const hours = Number(hoursMatch[1]);
+    if (hours > 0) return { label: `${hours}-hour`, windowMinutes: hours * 60 };
+  }
+  const daysMatch = rawWindow.match(/^(\d+)d$/);
+  if (daysMatch) {
+    const days = Number(daysMatch[1]);
+    if (days > 0) return { label: `${days}-day`, windowMinutes: days * 1440 };
+  }
+  const minsMatch = rawWindow.match(/^(\d+)m$/);
+  if (minsMatch) {
+    const mins = Number(minsMatch[1]);
+    if (mins > 0) return { label: `${mins}-minute`, windowMinutes: mins };
+  }
+  const rawName = typeof bucket?.name === 'string' ? bucket.name.trim() : '';
+  const cleanedName = rawName
+    .replace(/\s+limit\s+remaining$/i, '')
+    .replace(/\s+remaining$/i, '')
+    .trim();
+  if (/^five\s+hour$/i.test(cleanedName)) return { label: '5-hour', windowMinutes: 300 };
+  if (/^weekly$/i.test(cleanedName)) return { label: 'Weekly', windowMinutes: 10080 };
+  if (/^daily$/i.test(cleanedName)) return { label: 'Daily', windowMinutes: 1440 };
+  return { label: cleanedName || rawWindow || 'Usage window', windowMinutes: null };
+};
+
+// `agy usage --json` emits epoch zero ("1970-01-01T00:00:00Z") or Go zero time
+// for untouched buckets that have no active reset window yet.
+const antigravityResetTime = (value) => {
+  const parsed = isoTime(value);
+  return parsed !== null && parsed > 0 ? parsed : null;
+};
+
+/** `agy usage --json` → normalized live limits report (official CLI probe). */
+export const antigravityLimitsFromCliUsage = (body) => {
+  if (!body || typeof body !== 'object') return null;
+  const data = body.command?.data ?? body.data ?? body;
+  if (!Array.isArray(data?.groups)) {
+    const status = typeof body.status === 'string' ? body.status.trim().toUpperCase() : '';
+    if (status && status !== 'SUCCESS' && status !== 'OK') {
+      const message =
+        (typeof body.error === 'string' && body.error) ||
+        (typeof body.error?.message === 'string' && body.error.message) ||
+        (typeof body.message === 'string' && body.message) ||
+        (typeof body.response === 'string' && body.response) ||
+        '';
+      return {
+        status: 'error',
+        detail: cleanAntigravityCliError(message) || 'Failed to read Antigravity limits.',
+      };
+    }
+    return null;
+  }
+
+  const windows = [];
+  const seenIds = new Set();
+  for (let groupIndex = 0; groupIndex < data.groups.length; groupIndex += 1) {
+    const group = data.groups[groupIndex];
+    if (!group || typeof group !== 'object') continue;
+    const groupName = typeof group.name === 'string' ? group.name.trim() : '';
+    const groupDetail =
+      typeof group.description === 'string' && group.description.trim() ? group.description.trim() : undefined;
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+    const groupWindows = [];
+    for (let bucketIndex = 0; bucketIndex < rawBuckets.length; bucketIndex += 1) {
+      const bucket = rawBuckets[bucketIndex];
+      if (!bucket || typeof bucket !== 'object') continue;
+      const remaining = bucket.remaining_fraction;
+      if (typeof remaining !== 'number' || !Number.isFinite(remaining)) continue;
+      const usedPercent = remaining >= 1 ? 0 : remaining <= 0 ? 100 : clampPercent((1 - remaining) * 100);
+      const { label: windowLabel, windowMinutes } = antigravityWindowMeta(bucket);
+      const baseId =
+        typeof bucket.id === 'string' && bucket.id.trim()
+          ? bucket.id.trim()
+          : `${groupName || `group_${groupIndex}`}_${windowLabel}_${bucketIndex}`
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '_');
+      let id = baseId;
+      let suffix = 2;
+      while (seenIds.has(id)) {
+        id = `${baseId}_${suffix}`;
+        suffix += 1;
+      }
+      seenIds.add(id);
+      groupWindows.push({
+        id,
+        label: groupName ? `${groupName} · ${windowLabel}` : windowLabel,
+        usedPercent,
+        resetsAt: antigravityResetTime(bucket.reset_time),
+        windowMinutes,
+        ...(groupDetail ? { detail: groupDetail } : {}),
+        _order: bucketIndex,
+      });
+    }
+    groupWindows.sort((a, b) => {
+      const aMins = a.windowMinutes ?? Number.POSITIVE_INFINITY;
+      const bMins = b.windowMinutes ?? Number.POSITIVE_INFINITY;
+      return aMins !== bMins ? aMins - bMins : a._order - b._order;
+    });
+    for (const { _order, ...window } of groupWindows) windows.push(window);
+  }
+  return { status: 'ok', windows };
+};
+
+const classifyAntigravityCliFailure = (output, env) => {
+  const unsupportedCli =
+    /unexpected argument ["']?usage["']?|unknown (?:sub)?command|unrecognized (?:sub)?command|unknown option|unknown flag/i.test(
+      output
+    );
+  if (unsupportedCli) {
+    return {
+      status: 'unavailable',
+      detail: 'Update the Antigravity CLI (agy) to read live plan limits.',
+    };
+  }
+  const authExpired = /token.*expired|session.*expired|sign-?in.*expired|re-?authenticate/i.test(output);
+  if (authExpired) {
+    return {
+      status: 'expired',
+      detail: "Antigravity's sign-in has expired. Re-authenticate Antigravity in Settings → Providers, then refresh.",
+    };
+  }
+  const signedOut =
+    /please sign in|not signed in|unauthenticated|login required|sign in required|log in to view|launch the cli without arguments to sign in/i.test(
+      output
+    );
+  if (signedOut) {
+    if (env.GEMINI_API_KEY) {
+      return {
+        status: 'unavailable',
+        detail: 'Sign in to Antigravity with a Google account to see plan limits (API keys have no plan limits).',
+      };
+    }
+    return {
+      status: 'signed-out',
+      detail: 'Sign in to Antigravity in Settings → Providers to see live plan limits.',
+    };
+  }
+  return null;
+};
+
+export const readAntigravityLimits = async ({
+  env = process.env,
+  resolveAgyBin = () => resolveCommandPath('agy'),
+  runCli = execCommand,
+} = {}) => {
+  const agyBin = await resolveAgyBin();
+  if (!agyBin) {
+    return { status: 'unavailable', detail: 'Install the Antigravity CLI (agy) to see live plan limits.' };
+  }
+  const cli = await runCli(agyBin, ['usage', '--json'], ANTIGRAVITY_CLI_TIMEOUT_MS);
+  if (cli?.stdout) {
+    try {
+      const report = antigravityLimitsFromCliUsage(JSON.parse(cli.stdout));
+      if (report) {
+        if (report.status === 'error') {
+          return classifyAntigravityCliFailure(report.detail, env) ?? report;
+        }
+        return report;
+      }
+    } catch {}
+  }
+  const output = [cli?.stderr, cli?.stdout].filter(Boolean).join('\n').trim();
+  const classified = classifyAntigravityCliFailure(output, env);
+  if (classified) return classified;
+  if (cli?.timedOut) {
+    return { status: 'error', detail: 'Timed out reading Antigravity limits. Try refreshing again.' };
+  }
+  return {
+    status: 'error',
+    detail: cleanAntigravityCliError(output) || cli?.error?.message || 'Failed to read Antigravity limits.',
+  };
+};
+
 // --- cache -------------------------------------------------------------------
 
 const cache = new Map();
@@ -695,6 +891,7 @@ let codexReader = async () => null;
 const readers = {
   claude: readClaudeLimits,
   codex: async () => (await codexReader()) ?? (await readCodexWhamLimits()),
+  antigravity: readAntigravityLimits,
   grok: readGrokLimits,
 };
 
@@ -723,7 +920,7 @@ export const clearProviderUsageLimitsCache = (providerIds = Object.keys(readers)
   for (const providerId of providerIds) cache.delete(providerId);
 };
 
-/** `{ claude, codex, grok }` reports (`at` = when read); cached for a minute unless forced. */
+/** `{ claude, codex, antigravity, grok }` reports (`at` = when read); cached for a minute unless forced. */
 export const readProviderUsageLimits = async ({ force = false, providers } = {}) =>
   Object.fromEntries(
     await Promise.all(

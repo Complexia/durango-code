@@ -29,10 +29,10 @@ const PROVIDERS: Record<string, { label: string; Icon: typeof ClaudeBrandIcon; c
 };
 const PROVIDER_ORDER = ['claude', 'codex', 'antigravity', 'grok'];
 // Providers whose plan limits are read live (provider-usage-limits.js).
-// Antigravity isn't one: Google shares its limits with no other app.
-const LIVE_LIMIT_PROVIDERS = PROVIDER_ORDER.filter((id) => id !== 'antigravity');
-const liveLimitTargets = (provider: string) =>
-  provider === 'all' ? LIVE_LIMIT_PROVIDERS : LIVE_LIMIT_PROVIDERS.filter((id) => id === provider);
+const LIVE_LIMIT_PROVIDERS = PROVIDER_ORDER;
+const NON_ANTIGRAVITY_LIVE_PROVIDERS = LIVE_LIMIT_PROVIDERS.filter((id) => id !== 'antigravity');
+const liveLimitTargets = (provider: string, enabledProviders: string[] = LIVE_LIMIT_PROVIDERS) =>
+  provider === 'all' ? enabledProviders : enabledProviders.filter((id) => id === provider);
 
 const RANGES: Array<{ id: UsageRange; label: string }> = [
   { id: '24h', label: 'Past 24h' },
@@ -472,12 +472,26 @@ const formatUsedPercent = (used: number | null, status?: string | null) => {
   return `${Math.round(used)}% used`;
 };
 
-const LimitMeter = ({ name, used, detail, status }: { name: string; used: number | null; detail: string | null; status?: string | null }) => {
+const LimitMeter = ({
+  name,
+  nameTitle,
+  used,
+  detail,
+  status,
+}: {
+  name: string;
+  nameTitle?: string;
+  used: number | null;
+  detail: string | null;
+  status?: string | null;
+}) => {
   const level = used === null ? 'unknown' : used >= 90 ? 'critical' : used >= 70 ? 'warning' : 'ok';
   return (
     <div className="usage-limit-row">
       <div className="usage-limit-head">
-        <span className="usage-limit-name">{name}</span>
+        <span className="usage-limit-name" title={nameTitle || undefined}>
+          {name}
+        </span>
         <span className="usage-num">{formatUsedPercent(used, status)}</span>
       </div>
       <div className={`usage-limit-track ${level}`}>
@@ -500,6 +514,7 @@ const LiveLimitsBody = ({ limits, loading, empty }: { limits: LiveProviderLimits
         <LimitMeter
           key={window.id}
           name={window.label}
+          nameTitle={window.detail}
           used={window.usedPercent}
           detail={resetLabel(window.resetsAt)}
         />
@@ -525,6 +540,7 @@ const isSafeHttpsUpgradeUri = (value: string | null | undefined): value is strin
 const PlanLimitsSection = ({
   report,
   live,
+  antigravityEnabled,
   antigravityTier,
   liveLoading,
   providerFilter,
@@ -533,6 +549,7 @@ const PlanLimitsSection = ({
 }: {
   report: UsageReport | null;
   live: LiveUsageLimits | null;
+  antigravityEnabled: boolean;
   antigravityTier: AntigravityPlanTier | null;
   liveLoading: Record<string, boolean>;
   providerFilter: string;
@@ -718,13 +735,40 @@ const PlanLimitsSection = ({
               <span>Antigravity</span>
               {antigravityTier?.name && <span className="usage-pill">{antigravityTier.name}</span>}
               <InfoTip align="end">
-                Google has no way for other apps to read Antigravity&apos;s plan limits: its quota service is internal to Antigravity, and Google&apos;s terms don&apos;t allow other software to use Antigravity&apos;s sign-in. So Durango Code doesn&apos;t read them.
+                Read live through Antigravity&apos;s official CLI probe (`agy usage --json`): 5-hour and weekly quotas per model group.
               </InfoTip>
+              <span className="usage-card-meta">
+                {!antigravityEnabled
+                  ? 'Disabled'
+                  : liveLoading.antigravity
+                    ? 'Checking…'
+                    : live?.antigravity?.at
+                      ? `${live.antigravity.status === 'ok' ? 'Live · ' : 'Checked '}${relativeTime(live.antigravity.at)}`
+                      : ''}
+              </span>
+              {antigravityEnabled && (
+                <button
+                  type="button"
+                  className="usage-icon-button h-6 w-6"
+                  onClick={() => onRefreshProvider('antigravity')}
+                  disabled={liveLoading.antigravity === true}
+                  title="Refresh Antigravity limits"
+                  aria-label="Refresh Antigravity limits"
+                >
+                  <RefreshCw size={12} className={liveLoading.antigravity === true ? 'animate-spin' : ''} />
+                </button>
+              )}
             </div>
             <div className="usage-card-body">
-              <p className="usage-empty-note">
-                Antigravity doesn&apos;t share its plan limits with other apps. Check them in Antigravity itself. Token use from Antigravity runs is still counted below.
-              </p>
+              {!antigravityEnabled ? (
+                <p className="usage-empty-note">Antigravity is disabled in Settings → Providers.</p>
+              ) : (
+                <LiveLimitsBody
+                  limits={live?.antigravity}
+                  loading={liveLoading.antigravity === true}
+                  empty="Antigravity reported no active plan limits."
+                />
+              )}
               {isSafeHttpsUpgradeUri(antigravityTier?.upgradeUri) && (
                 <div className="usage-limit-extra">
                   <button
@@ -848,10 +892,15 @@ const UsageSettings = React.memo(function UsageSettings({
     [antigravityEnabled]
   );
 
+  const activeLiveLimitProviders = React.useMemo(
+    () => (antigravityEnabled ? LIVE_LIMIT_PROVIDERS : NON_ANTIGRAVITY_LIVE_PROVIDERS),
+    [antigravityEnabled]
+  );
+
   React.useEffect(() => {
-    void loadLive(false);
+    void loadLive(false, NON_ANTIGRAVITY_LIVE_PROVIDERS);
     const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
-      if (LIVE_LIMIT_PROVIDERS.includes(event.providerId)) {
+      if (NON_ANTIGRAVITY_LIVE_PROVIDERS.includes(event.providerId)) {
         void loadLive(true, [event.providerId]);
       }
     });
@@ -863,16 +912,21 @@ const UsageSettings = React.memo(function UsageSettings({
   React.useEffect(() => {
     if (!antigravityEnabled) {
       setAntigravityTier(null);
+      setLive((current) => (current?.antigravity ? { ...current, antigravity: undefined } : current));
       return undefined;
     }
+    void loadLive(false, ['antigravity']);
     void loadAntigravityTier(false);
     const unsubscribe = window.orion?.onProviderAuthenticated?.((event) => {
-      if (event.providerId === 'antigravity') void loadAntigravityTier(true);
+      if (event.providerId === 'antigravity') {
+        void loadLive(true, ['antigravity']);
+        void loadAntigravityTier(true);
+      }
     });
     return () => {
       unsubscribe?.();
     };
-  }, [antigravityEnabled, loadAntigravityTier]);
+  }, [antigravityEnabled, loadAntigravityTier, loadLive]);
 
   const load = React.useCallback(
     async (refresh = false) => {
@@ -939,7 +993,7 @@ const UsageSettings = React.memo(function UsageSettings({
             aria-label="Refresh usage logs and plan limits"
             onClick={() => {
               void load(true);
-              void loadLive(true, liveLimitTargets(provider));
+              void loadLive(true, liveLimitTargets(provider, activeLiveLimitProviders));
               if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
                 void loadAntigravityTier(true);
               }
@@ -956,12 +1010,18 @@ const UsageSettings = React.memo(function UsageSettings({
       <PlanLimitsSection
         report={report}
         live={live}
+        antigravityEnabled={antigravityEnabled}
         antigravityTier={antigravityEnabled ? antigravityTier : null}
         liveLoading={liveLoading}
         providerFilter={provider}
-        onRefreshProvider={(providerId) => void loadLive(true, [providerId])}
+        onRefreshProvider={(providerId) => {
+          void loadLive(true, [providerId]);
+          if (providerId === 'antigravity' && antigravityEnabled) {
+            void loadAntigravityTier(true);
+          }
+        }}
         onRefreshAll={() => {
-          void loadLive(true, liveLimitTargets(provider));
+          void loadLive(true, liveLimitTargets(provider, activeLiveLimitProviders));
           if (antigravityEnabled && (provider === 'all' || provider === 'antigravity')) {
             void loadAntigravityTier(true);
           }

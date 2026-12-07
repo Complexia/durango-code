@@ -3494,6 +3494,7 @@ ipcMain.handle('providers:submitAuthCode', async (event, input) => {
     clearDiscoveredProviderModels('antigravity');
     void antigravitySessionManager.disposeAll();
     invalidateAgentModelsCache();
+    clearProviderUsageLimitsCache(['antigravity']);
     getAgentModels({ fresh: true }).catch(() => {});
     sendToAllWindows('providers:authenticated', { providerId: 'antigravity' });
   }
@@ -3914,9 +3915,8 @@ ipcMain.handle('usage:report', async (_event, input) => {
   }
 });
 
-// Limits read live from Claude Code's, Codex's and Grok's own quota endpoints
-// (provider-usage-limits.js). Antigravity's are never read: Google shares them
-// with no other app.
+// Limits read live from Claude Code's, Codex's, Antigravity's (`agy usage --json`),
+// and Grok's own quota endpoints or CLIs (provider-usage-limits.js).
 ipcMain.handle('usage:liveLimits', async (_event, input) => {
   try {
     configureCodexLiveLimits(codexAppServerManager, app.getVersion?.() ?? '0.0.0');
