@@ -46,6 +46,10 @@ import { configureFxProvider, installFx, readFxConnections } from './main/fx-pro
 import { configureBrowserMotorCortex } from './main/browser/motor-cortex.js';
 import { deletePlaybook, listPlaybooks } from './main/browser/playbooks.js';
 import {
+  configureBrowserCopilotEmitter,
+  getBrowserCopilotHub,
+} from './main/browser/copilot.js';
+import {
   addGhostDomain,
   listGhostDomains,
   removeGhostDomain,
@@ -797,6 +801,7 @@ configureBrowserMotorCortex({
   playbooksPath: path.join(app.getPath('userData'), 'browser-playbooks.json'),
 });
 setGhostDomainStorePath(path.join(app.getPath('userData'), 'browser-ghost-domains.json'));
+configureBrowserCopilotEmitter((channel, payload) => sendToAllWindows(channel, payload));
 const durangoProfileMemory = createProfileMemoryCache({ getClient: () => durangoClient });
 // MCP servers from the Durango account (durango.sh Settings → Connectors),
 // added to runs next to Durango Code's own MCP servers while signed in.
@@ -1537,6 +1542,39 @@ ipcMain.handle('browser:setGhostDomain', async (_event, input = {}) => {
     return result;
   } catch (error) {
     return { ok: false, domains: [], error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:listHandoffs', async () => {
+  try {
+    return { ok: true, handoffs: getBrowserCopilotHub().listActiveHandoffs() };
+  } catch (error) {
+    return { ok: false, handoffs: [], error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:resolveHandoff', async (_event, input = {}) => {
+  try {
+    const handoffId = typeof input?.handoffId === 'string' ? input.handoffId : '';
+    const action = typeof input?.action === 'string' ? input.action : 'cancel';
+    return getBrowserCopilotHub().resolveHandoff(handoffId, action);
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:listRunTimelines', async (_event, opts = {}) => {
+  try {
+    const runs = getBrowserCopilotHub().listRuns(opts && typeof opts === 'object' ? opts : {});
+    return { ok: true, runs };
+  } catch (error) {
+    return { ok: false, runs: [], error: error?.message ?? String(error) };
+  }
+});
+ipcMain.handle('browser:promoteRunToPlaybook', async (_event, input = {}) => {
+  try {
+    const runId = typeof input?.runId === 'string' ? input.runId : '';
+    const name = typeof input?.name === 'string' ? input.name : undefined;
+    return await getBrowserCopilotHub().promoteRunToPlaybook(runId, { name });
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error) };
   }
 });
 

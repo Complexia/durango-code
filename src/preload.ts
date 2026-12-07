@@ -328,11 +328,17 @@ const orionApi: OrionBridgeApi = {
     deletePlaybook: (id) => ipcRenderer.invoke(IPC_CHANNELS.browser.deletePlaybook, id),
     listGhostDomains: () => ipcRenderer.invoke(IPC_CHANNELS.browser.listGhostDomains),
     setGhostDomain: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.setGhostDomain, input),
+    listHandoffs: () => ipcRenderer.invoke(IPC_CHANNELS.browser.listHandoffs),
+    resolveHandoff: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.resolveHandoff, input),
+    listRunTimelines: (opts) => ipcRenderer.invoke(IPC_CHANNELS.browser.listRunTimelines, opts),
+    promoteRunToPlaybook: (input) => ipcRenderer.invoke(IPC_CHANNELS.browser.promoteRunToPlaybook, input),
   },
   onBrowserState: (callback) => subscribe(IPC_CHANNELS.browser.state, callback),
   onBrowserChromeState: (callback) => subscribe(IPC_CHANNELS.browser.chromeState, callback),
   onBrowserPlaybooksChanged: (callback) => subscribe(IPC_CHANNELS.browser.playbooksChanged, callback),
   onBrowserGhostDomainsChanged: (callback) => subscribe(IPC_CHANNELS.browser.ghostDomainsChanged, callback),
+  onBrowserHandoffState: (callback) => subscribe(IPC_CHANNELS.browser.handoffState, callback),
+  onBrowserTimelinesChanged: (callback) => subscribe(IPC_CHANNELS.browser.timelinesChanged, callback),
   // request_user_action / resolve_user_action from any agent run.
   onUserAction: (callback) => subscribe(IPC_CHANNELS.agent.userAction, callback),
   // Tells an agent a user action is done without interrupting it.

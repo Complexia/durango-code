@@ -79,6 +79,7 @@ import {
   runParallelGhostBatch,
 } from './browser/ghost-workers.js';
 import { isGhostDomainAllowed } from './browser/ghost-domains.js';
+import { getBrowserCopilotHub, summarizeMutationBlastRadius } from './browser/copilot.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -609,6 +610,20 @@ export const BROWSER_TOOLS = [
           maximum: CORTEX_MAX_MAX_TURNS,
           description: `Maximum Motor Cortex turns (default ${CORTEX_DEFAULT_MAX_TURNS}, max ${CORTEX_MAX_MAX_TURNS}).`,
         },
+        auto_resume: {
+          type: 'boolean',
+          description: 'When hitting a login wall, 2FA, or CAPTCHA, pop a Co-Pilot handoff card and auto-resume the moment the barrier clears (default false).',
+        },
+        auto_resume_timeout_ms: {
+          type: 'integer',
+          minimum: 5000,
+          maximum: 300000,
+          description: 'How long to wait for human handoff clearance when `auto_resume` is true (default 120000).',
+        },
+        preview_mutations: {
+          type: 'boolean',
+          description: 'Show a Blast-Radius Preview approval card before executing high-impact mutations (billing, DNS, credentials, destructive actions, API writes).',
+        },
       },
       required: ['goal'],
       additionalProperties: false,
@@ -759,6 +774,7 @@ export const BROWSER_TOOLS = [
         body: { description: 'Optional JSON object/array or string request body for POST/PUT/PATCH/DELETE.' },
         auto_csrf: { type: 'boolean', description: 'Automatically attach same-origin CSRF meta/cookie header inside the page for mutating calls (default true; token never leaves browser).' },
         dry_run: { type: 'boolean', description: 'Preview the exact redacted same-origin API call (blast-radius summary) without executing it.' },
+        preview_mutations: { type: 'boolean', description: 'Show an interactive Blast-Radius Preview approval card before executing mutating POST/PUT/PATCH/DELETE calls.' },
         read_only: { type: 'boolean', description: 'Restrict to non-mutating GET/HEAD calls (blocks POST/PUT/PATCH/DELETE).' },
         tool_name: { type: 'string', description: 'For "webmcp_call": name of the discovered navigator.modelContext tool to invoke.' },
         arguments: { type: 'object', description: 'For "webmcp_call": argument object passed to the WebMCP tool.' },
@@ -1975,6 +1991,7 @@ const runBrowserToolUnscrubbed = async (
           signedInBrowser,
           signal,
         };
+        const batchStartedAt = Date.now();
         const batchResult = await runSpeculativeBatch({
           actions: args.actions,
           initialTab: typeof args.tab === 'string' && args.tab.trim() ? args.tab.trim() : null,
@@ -1986,6 +2003,48 @@ const runBrowserToolUnscrubbed = async (
           captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
         });
+        try {
+          const finalTabId = batchResult.tabId || args.tab || lastTabByCaller.get(ownerKeyFor(caller))?.tabId || null;
+          let origin = '';
+          let startUrl = '';
+          for (const step of args.actions) {
+            if (typeof step?.url === 'string' && /^https?:\/\//i.test(step.url)) {
+              startUrl = step.url;
+              try {
+                origin = new URL(step.url).origin;
+              } catch {}
+              break;
+            }
+          }
+          if (!origin && finalTabId) {
+            const tabState = await inspectTabState({ tabId: finalTabId, caller, resolveOpts }).catch(() => null);
+            if (tabState?.url) {
+              startUrl = tabState.url;
+              try {
+                origin = new URL(tabState.url).origin;
+              } catch {}
+            }
+          }
+          getBrowserCopilotHub().recordRun({
+            threadId,
+            kind: 'batch',
+            goal: `Batch (${args.actions.length} steps)`,
+            origin,
+            startUrl,
+            status: batchResult.ok ? 'done' : 'failed',
+            durationMs: Date.now() - batchStartedAt,
+            llmCalls: 0,
+            steps: (batchResult.stepResults || []).map((s, idx) => ({
+              index: idx + 1,
+              action: s.action || 'step',
+              target: s.target || '',
+              status: s.status || (s.ok ? 'ok' : 'failed'),
+              durationMs: s.durationMs ?? 0,
+              error: s.error || undefined,
+            })),
+            rawSteps: batchResult.ok ? args.actions : [],
+          });
+        } catch {}
         return {
           ok: batchResult.ok,
           text: batchResult.text,
@@ -2027,6 +2086,7 @@ const runBrowserToolUnscrubbed = async (
           }
           return res;
         };
+        const copilotHub = getBrowserCopilotHub();
         const goalRes = await runBrowserGoal({
           goal: args.goal,
           url: typeof args.url === 'string' && args.url.trim() ? args.url.trim() : null,
@@ -2039,8 +2099,34 @@ const runBrowserToolUnscrubbed = async (
           readOnly: effectiveReadOnly,
           model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : null,
           maxTurns: args.max_turns,
+          autoResume: args.auto_resume === true,
+          autoResumeTimeoutMs: Number.isFinite(Number(args.auto_resume_timeout_ms))
+            ? Number(args.auto_resume_timeout_ms)
+            : 120_000,
+          previewMutations: args.preview_mutations === true,
+          threadId,
+          backend: target,
           signal,
           runStep,
+          runRepl: effectiveReadOnly
+            ? null
+            : ({ code, tab: replTab, timeout_ms }) =>
+                getBrowserReplManager().run(
+                  { code, tab: replTab, timeout_ms },
+                  {
+                    threadId,
+                    agentId,
+                    projectPath,
+                    accessMode,
+                    browserMode,
+                    allowChrome,
+                    signedInBrowser,
+                  },
+                  { signal }
+                ),
+          waitForHumanHandoff: (handoffOpts) => copilotHub.watchForBarrierClearance(handoffOpts),
+          requestApproval: (approvalOpts) => copilotHub.requestMutationApproval(approvalOpts),
+          recordTimeline: (entry) => copilotHub.recordRun(entry),
           inspectState: ({ tabId }) => inspectTabState({ tabId, caller, resolveOpts }),
           captureRecoverySnapshot: (tabId) => captureRecoverySnapshotForTab(tabId, caller, resolveOpts),
           resolveActiveTabAfterOpen: () => lastTabByCaller.get(ownerKeyFor(caller))?.tabId ?? null,
@@ -2250,6 +2336,29 @@ const runBrowserToolUnscrubbed = async (
               } catch {}
               const observedCsrfHeaders =
                 typeof tab.getCsrfHints === 'function' && origin ? await tab.getCsrfHints(origin) : [];
+              if (isMutating && args.preview_mutations === true) {
+                const preview = summarizeMutationBlastRadius({
+                  kind: 'api_call',
+                  origin,
+                  url: args.url,
+                  method,
+                  body: args.body,
+                });
+                const approval = await getBrowserCopilotHub().requestMutationApproval({
+                  threadId,
+                  tabId: tab.id,
+                  backend: tab.backend || 'builtin',
+                  preview,
+                  signal,
+                });
+                if (!approval.approved) {
+                  return {
+                    ok: false,
+                    text: `Same-origin API ${method} ${preview.url} cancelled by user (${approval.reason}).`,
+                    data: { ok: false, cancelled: true, reason: approval.reason, preview },
+                  };
+                }
+              }
               const res = await executeSameOriginApiCall(tab, {
                 url: args.url,
                 method,

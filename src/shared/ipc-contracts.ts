@@ -288,6 +288,12 @@ export const IPC_CHANNELS = {
     listGhostDomains: 'browser:listGhostDomains',
     setGhostDomain: 'browser:setGhostDomain',
     ghostDomainsChanged: 'browser:ghostDomainsChanged',
+    listHandoffs: 'browser:listHandoffs',
+    resolveHandoff: 'browser:resolveHandoff',
+    handoffState: 'browser:handoffState',
+    listRunTimelines: 'browser:listRunTimelines',
+    promoteRunToPlaybook: 'browser:promoteRunToPlaybook',
+    timelinesChanged: 'browser:timelinesChanged',
   },
   devices: {
     setSettings: 'devices:setSettings',

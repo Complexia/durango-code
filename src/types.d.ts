@@ -1759,6 +1759,72 @@ type OrionCodexBrowserIntegrationStatus = {
     domains?: OrionBrowserGhostDomainEntry[];
   };
 
+  type OrionBrowserMutationPreview = {
+    category: string;
+    riskLevel: 'high' | 'medium' | 'low';
+    headline: string;
+    origin?: string;
+    url?: string;
+    method?: string;
+    target?: string;
+    itemCount?: number;
+    bodyKeys?: string[];
+    details?: string;
+  };
+
+  type OrionBrowserHandoffItem = {
+    id: string;
+    kind: 'human_handoff' | 'mutation_approval';
+    threadId?: string | null;
+    tabId?: string | null;
+    backend?: string;
+    reason: string;
+    message: string;
+    url?: string;
+    preview?: OrionBrowserMutationPreview | null;
+    startedAt: number;
+    status: string;
+  };
+
+  type OrionBrowserHandoffStateEvent = {
+    handoffs: OrionBrowserHandoffItem[];
+  };
+
+  type OrionBrowserRunTimelineStep = {
+    index: number;
+    action: string;
+    target?: string;
+    status: string;
+    durationMs?: number;
+    url?: string;
+    error?: string;
+  };
+
+  type OrionBrowserRunTimeline = {
+    runId: string;
+    threadId?: string | null;
+    kind: string;
+    goal: string;
+    origin: string;
+    startUrl?: string;
+    status: string;
+    durationMs: number;
+    llmCalls: number;
+    autoResumed?: number;
+    synthesizedScripts?: number;
+    steps: OrionBrowserRunTimelineStep[];
+    startedAt: number;
+    finishedAt: number;
+    compilable: boolean;
+    compiledPlaybookId?: string | null;
+    error?: string | null;
+  };
+
+  type OrionBrowserTimelinesChangedEvent = {
+    runId?: string;
+    action?: string;
+  };
+
   type OrionBrowserResult = { ok: boolean; error?: string };
 
   type OrionBrowserApi = {
@@ -1800,6 +1866,16 @@ type OrionCodexBrowserIntegrationStatus = {
         domains: OrionBrowserGhostDomainEntry[];
       }
     >;
+    listHandoffs: () => Promise<{ ok: boolean; handoffs: OrionBrowserHandoffItem[] }>;
+    resolveHandoff: (input: {
+      handoffId: string;
+      action: 'resume' | 'approve' | 'cancel';
+    }) => Promise<{ ok: boolean; handoffId?: string; action?: string }>;
+    listRunTimelines: (opts?: { threadId?: string; limit?: number }) => Promise<{ ok: boolean; runs: OrionBrowserRunTimeline[] }>;
+    promoteRunToPlaybook: (input: {
+      runId: string;
+      name?: string;
+    }) => Promise<{ ok: boolean; id?: string; name?: string; stepCount?: number; error?: string }>;
   };
 
   interface Window {
@@ -3136,6 +3212,8 @@ type OrionCodexBrowserIntegrationStatus = {
       onBrowserChromeState: (callback: (state: OrionChromeBridgeState) => void) => () => void;
       onBrowserPlaybooksChanged: (callback: (event: OrionBrowserPlaybooksChangedEvent) => void) => () => void;
       onBrowserGhostDomainsChanged: (callback: (event: OrionBrowserGhostDomainsChangedEvent) => void) => () => void;
+      onBrowserHandoffState: (callback: (payload: OrionBrowserHandoffStateEvent) => void) => () => void;
+      onBrowserTimelinesChanged: (callback: (payload: OrionBrowserTimelinesChangedEvent) => void) => () => void;
       onUserAction: (
         callback: (
           request:

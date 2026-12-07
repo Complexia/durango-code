@@ -351,6 +351,9 @@ const CodeWorkspace = React.lazy(() =>
   import('./app/CodeWorkspace').then((module) => ({ default: module.CodeWorkspace }))
 );
 const BrowserPanel = React.lazy(() => import('./app/BrowserPanel'));
+const BrowserHandoffOverlay = React.lazy(() =>
+  import('./app/BrowserPanel').then((module) => ({ default: module.BrowserHandoffOverlay }))
+);
 const ProjectPickerModal = React.lazy(() => import('./app/ProjectPickerModal'));
 // The sidebar's Bots tab: loaded the first time it opens (or when the pointer
 // reaches its tab), so the Threads tab costs nothing extra.
@@ -13118,6 +13121,11 @@ const App: React.FC = () => {
                 onMinimizedChange={setBrowserMinimized}
                 onClose={closeBrowser}
               />
+            </React.Suspense>
+          )}
+          {!(activeTab === 'agents' && browserVisible) && (
+            <React.Suspense fallback={null}>
+              <BrowserHandoffOverlay />
             </React.Suspense>
           )}
 

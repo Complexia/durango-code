@@ -3,14 +3,17 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Check,
   ChevronUp,
   Globe,
   Hand,
   Maximize2,
   Minimize2,
   Minus,
+  Play,
   Plus,
   RotateCw,
+  ShieldAlert,
   Square,
   User,
   X,
@@ -68,6 +71,290 @@ const hostOf = (url: string) => {
   }
 };
 
+const optionalHostOf = (url?: string | null) => {
+  if (!url || !url.trim()) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'about:') return null;
+    return parsed.host || parsed.href;
+  } catch {
+    return url.replace(/^https?:\/\//, '').split('/')[0] || url;
+  }
+};
+
+const formatHandoffReason = (reason: string) => {
+  const normalized = (reason || '').trim().toLowerCase();
+  if (!normalized) return 'Action required';
+  if (normalized === '2fa' || normalized === 'mfa' || normalized === 'otp' || normalized === 'two_factor') return '2FA';
+  if (normalized === 'captcha') return 'CAPTCHA';
+  if (normalized === 'sign_in' || normalized === 'signin' || normalized === 'login' || normalized === 'auth' || normalized === 'sso') {
+    return 'Sign-in';
+  }
+  if (normalized === 'payment' || normalized === 'checkout' || normalized === 'billing') return 'Payment';
+  return normalized
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+};
+
+const useBrowserHandoffs = () => {
+  const [handoffs, setHandoffs] = useState<OrionBrowserHandoffItem[]>([]);
+  const [resolvingById, setResolvingById] = useState<Record<string, 'resume' | 'approve' | 'cancel'>>({});
+
+  useEffect(() => {
+    let active = true;
+    const loadInitial = async () => {
+      try {
+        const res = await window.orion?.browser?.listHandoffs?.();
+        if (active && res?.ok && Array.isArray(res.handoffs)) {
+          setHandoffs(res.handoffs);
+        }
+      } catch {}
+    };
+    void loadInitial();
+    const unsubscribe = window.orion?.onBrowserHandoffState?.((payload) => {
+      if (Array.isArray(payload?.handoffs)) {
+        setHandoffs(payload.handoffs);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  const resolveHandoff = useCallback(async (handoffId: string, action: 'resume' | 'approve' | 'cancel') => {
+    setResolvingById((prev) => ({ ...prev, [handoffId]: action }));
+    try {
+      const res = await window.orion?.browser?.resolveHandoff?.({ handoffId, action });
+      if (res?.ok) {
+        setHandoffs((prev) => prev.filter((item) => item.id !== handoffId));
+      }
+    } catch {} finally {
+      setResolvingById((prev) => {
+        if (!(handoffId in prev)) return prev;
+        const next = { ...prev };
+        delete next[handoffId];
+        return next;
+      });
+    }
+  }, []);
+
+  return { handoffs, resolvingById, resolveHandoff };
+};
+
+type BrowserHandoffCardProps = {
+  handoff: OrionBrowserHandoffItem;
+  pendingAction?: 'resume' | 'approve' | 'cancel';
+  onResolve: (handoffId: string, action: 'resume' | 'approve' | 'cancel') => void;
+  variant: 'floating' | 'inline';
+};
+
+const BrowserHandoffCard = ({ handoff, pendingAction, onResolve, variant }: BrowserHandoffCardProps) => {
+  const isBusy = Boolean(pendingAction);
+  const isMutation = handoff.kind === 'mutation_approval';
+  const preview = handoff.preview ?? null;
+  const riskLevel = preview?.riskLevel ?? 'medium';
+  const host = optionalHostOf(preview?.origin || preview?.url || handoff.url);
+
+  if (isMutation) {
+    const isHigh = riskLevel === 'high';
+    const isMedium = riskLevel === 'medium';
+    const cardTone =
+      variant === 'floating'
+        ? isHigh
+          ? 'border-red-500/35 bg-[#141416]/95'
+          : isMedium
+            ? 'border-amber-400/30 bg-[#141416]/95'
+            : 'border-white/[0.12] bg-[#141416]/95'
+        : isHigh
+          ? 'border-b border-white/[0.055] bg-red-500/[0.08]'
+          : isMedium
+            ? 'border-b border-white/[0.055] bg-amber-500/[0.08]'
+            : 'border-b border-white/[0.055] bg-blue-500/[0.07]';
+    const badgeTone = isHigh
+      ? 'border-red-500/35 bg-red-500/15 text-red-200'
+      : isMedium
+        ? 'border-amber-400/30 bg-amber-500/15 text-amber-200'
+        : 'border-blue-400/25 bg-blue-500/15 text-blue-200';
+    const iconTone = isHigh ? 'text-red-400' : isMedium ? 'text-amber-400' : 'text-blue-400';
+    const categoryLabel = preview?.category ? formatHandoffReason(preview.category) : formatHandoffReason(handoff.reason);
+    const headline = preview?.headline || handoff.message;
+    const bodyKeys = Array.isArray(preview?.bodyKeys) ? preview.bodyKeys.filter(Boolean) : [];
+
+    return (
+      <div
+        className={
+          variant === 'floating'
+            ? `overflow-hidden rounded-xl border p-3 text-[#ececef] shadow-[0_16px_48px_rgba(0,0,0,0.58)] backdrop-blur-md ${cardTone}`
+            : `shrink-0 px-3 py-2.5 text-[#ececef] ${cardTone}`
+        }
+        role="region"
+        aria-label="Blast-Radius Preview"
+      >
+        <div className="flex items-center gap-2">
+          <ShieldAlert size={14} className={`shrink-0 ${iconTone}`} />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[#ececef]">Blast-Radius Preview</span>
+          <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium ${badgeTone}`}>
+            {categoryLabel}
+          </span>
+        </div>
+
+        <div className="mt-1.5 text-[12px] font-medium leading-snug text-[#ececef] break-words">{headline}</div>
+
+        {preview?.details && (
+          <div className="mt-1.5 max-h-24 overflow-y-auto rounded-md border border-white/[0.06] bg-[#101012] px-2 py-1.5 text-[11px] leading-relaxed text-[#a0a0a8] break-words">
+            {preview.details}
+          </div>
+        )}
+
+        {(host || preview?.method || typeof preview?.itemCount === 'number' || preview?.target || bodyKeys.length > 0) && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+            {host && (
+              <span className="inline-flex max-w-[180px] items-center gap-1 rounded bg-white/[0.06] px-1.5 py-0.5 text-[#d4d4d8]">
+                <Globe size={10} className="shrink-0 text-[#8b8b95]" />
+                <span className="truncate">{host}</span>
+              </span>
+            )}
+            {preview?.method && (
+              <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 font-mono uppercase text-[#d4d4d8]">
+                {preview.method}
+              </span>
+            )}
+            {typeof preview?.itemCount === 'number' && (
+              <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 tabular-nums text-[#d4d4d8]">
+                {preview.itemCount} {preview.itemCount === 1 ? 'item' : 'items'}
+              </span>
+            )}
+            {preview?.target && (
+              <span className="max-w-[160px] truncate rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[#a0a0a8]" title={preview.target}>
+                {preview.target}
+              </span>
+            )}
+            {bodyKeys.slice(0, 4).map((key) => (
+              <span key={key} className="rounded border border-white/[0.07] bg-[#101012] px-1.5 py-0.5 font-mono text-[10px] text-[#8b8b95]">
+                {key}
+              </span>
+            ))}
+            {bodyKeys.length > 4 && (
+              <span className="text-[10px] text-[#6b6b74]">+{bodyKeys.length - 4}</span>
+            )}
+          </div>
+        )}
+
+        <div className="mt-2.5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            className="rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[11.5px] font-medium text-[#d4d4d8] transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-50"
+            onClick={() => onResolve(handoff.id, 'cancel')}
+          >
+            {pendingAction === 'cancel' ? 'Cancelling…' : 'Cancel'}
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/90 px-2.5 py-1 text-[11.5px] font-medium text-[#07160f] transition-colors hover:bg-emerald-400 disabled:pointer-events-none disabled:opacity-50"
+            onClick={() => onResolve(handoff.id, 'approve')}
+          >
+            <Check size={12} />
+            {pendingAction === 'approve' ? 'Approving…' : 'Approve'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const reasonLabel = formatHandoffReason(handoff.reason);
+  const backendLabel = handoff.backend === 'chrome' ? 'Chrome' : handoff.backend === 'builtin' ? 'Built-in' : null;
+
+  return (
+    <div
+      className={
+        variant === 'floating'
+          ? 'overflow-hidden rounded-xl border border-amber-400/25 bg-[#141416]/95 p-3 text-[#ececef] shadow-[0_16px_48px_rgba(0,0,0,0.58)] backdrop-blur-md'
+          : 'shrink-0 border-b border-white/[0.055] bg-amber-500/[0.08] px-3 py-2.5 text-[#ececef]'
+      }
+      role="region"
+      aria-label="Browser Handoff"
+    >
+      <div className="flex items-center gap-2">
+        <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400/75" />
+          <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-400" />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[#ececef]">
+          Browser Handoff · Auto-Resuming
+        </span>
+        <span className="shrink-0 rounded border border-amber-400/25 bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-200">
+          {reasonLabel}
+        </span>
+      </div>
+
+      <div className="mt-1.5 text-[12px] leading-snug text-[#d4d4d8] break-words">{handoff.message}</div>
+
+      {(host || backendLabel) && (
+        <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#8b8b95]">
+          {host && (
+            <span className="inline-flex min-w-0 items-center gap-1 truncate" title={handoff.url || host}>
+              <Globe size={11} className="shrink-0 text-[#6b6b74]" />
+              <span className="truncate">{host}</span>
+            </span>
+          )}
+          {backendLabel && (
+            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-[#a0a0a8]">
+              {backendLabel}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="mt-2.5 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={isBusy}
+          className="rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[11.5px] font-medium text-[#d4d4d8] transition-colors hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-50"
+          onClick={() => onResolve(handoff.id, 'cancel')}
+        >
+          {pendingAction === 'cancel' ? 'Cancelling…' : 'Cancel'}
+        </button>
+        <button
+          type="button"
+          disabled={isBusy}
+          className="inline-flex items-center gap-1 rounded-md bg-amber-400 px-2.5 py-1 text-[11.5px] font-medium text-[#171207] transition-colors hover:bg-amber-300 disabled:pointer-events-none disabled:opacity-50"
+          onClick={() => onResolve(handoff.id, 'resume')}
+        >
+          <Play size={11} />
+          {pendingAction === 'resume' ? 'Resuming…' : 'Resume Now'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/** Standalone floating overlay for Chrome/built-in browser handoffs & mutation approvals. */
+export const BrowserHandoffOverlay = () => {
+  const { handoffs, resolvingById, resolveHandoff } = useBrowserHandoffs();
+  if (handoffs.length === 0) return null;
+  return (
+    <div
+      className="browser-handoff-overlay fixed right-4 top-[52px] z-[1120] flex w-[360px] max-w-[calc(100vw-32px)] flex-col gap-2"
+      style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+    >
+      {handoffs.map((handoff) => (
+        <BrowserHandoffCard
+          key={handoff.id}
+          handoff={handoff}
+          pendingAction={resolvingById[handoff.id]}
+          onResolve={(id, action) => {
+            void resolveHandoff(id, action);
+          }}
+          variant="floating"
+        />
+      ))}
+    </div>
+  );
+};
+
 type BrowserPanelProps = {
   tabs: BrowserTab[];
   selectedTabId: string | null;
@@ -110,6 +397,7 @@ export const BrowserPanel = ({
   const [editingUrl, setEditingUrl] = useState(false);
   const [promptText, setPromptText] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const { handoffs, resolvingById, resolveHandoff } = useBrowserHandoffs();
   const tab = useMemo(() => tabs.find((candidate) => candidate.id === selectedTabId) ?? null, [tabs, selectedTabId]);
 
   // Keep the URL field on the page's URL unless the person is typing.
@@ -309,15 +597,37 @@ export const BrowserPanel = ({
       ? `Wants to download ${tab.pendingDownload.filename}`
       : null;
 
+  const floatingHandoffs =
+    handoffs.length > 0 ? (
+      <div
+        className="browser-handoff-overlay fixed right-4 top-[52px] z-[1120] flex w-[360px] max-w-[calc(100vw-32px)] flex-col gap-2"
+        style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+      >
+        {handoffs.map((handoff) => (
+          <BrowserHandoffCard
+            key={handoff.id}
+            handoff={handoff}
+            pendingAction={resolvingById[handoff.id]}
+            onResolve={(id, action) => {
+              void resolveHandoff(id, action);
+            }}
+            variant="floating"
+          />
+        ))}
+      </div>
+    ) : null;
+
   if (!expanded) {
     const thumbSrc = thumb && thumb.tabId === tab?.id ? thumb.src : null;
     return (
-      <div
-        ref={panelRef}
-        className="browser-mini fixed z-[90] overflow-hidden rounded-xl border border-white/[0.09] bg-[#141416] shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
-        style={{ right: MINI_MARGIN, bottom: miniBottom, width: minimized ? MINIMIZED_WIDTH : MINI_WIDTH }}
-        aria-label="Browser preview"
-      >
+      <>
+        {floatingHandoffs}
+        <div
+          ref={panelRef}
+          className="browser-mini fixed z-[90] overflow-hidden rounded-xl border border-white/[0.09] bg-[#141416] shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
+          style={{ right: MINI_MARGIN, bottom: miniBottom, width: minimized ? MINIMIZED_WIDTH : MINI_WIDTH }}
+          aria-label="Browser preview"
+        >
         <div
           className={`flex h-8 items-center gap-1.5 pl-2.5 pr-1 text-[12px] ${minimized ? 'cursor-pointer' : 'border-b border-white/[0.055]'}`}
           onClick={minimized ? () => onMinimizedChange(false) : undefined}
@@ -414,6 +724,7 @@ export const BrowserPanel = ({
           </button>
         )}
       </div>
+      </>
     );
   }
 
@@ -605,6 +916,19 @@ export const BrowserPanel = ({
           </button>
         </div>
       )}
+
+      {/* Active Co-Pilot handoffs & blast-radius previews */}
+      {handoffs.map((handoff) => (
+        <BrowserHandoffCard
+          key={handoff.id}
+          handoff={handoff}
+          pendingAction={resolvingById[handoff.id]}
+          onResolve={(id, action) => {
+            void resolveHandoff(id, action);
+          }}
+          variant="inline"
+        />
+      ))}
 
       {/* JavaScript dialog */}
       {tab?.dialog && (
