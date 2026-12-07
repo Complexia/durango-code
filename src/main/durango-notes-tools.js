@@ -89,12 +89,16 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'create_note',
     description:
-      'Create a new Durango Notes page or nested subpage (at /notes) with Markdown content and optional parentId/parentTitle, icon, coverAccent, projectName, tags, properties, and isFavorite. Use this directly instead of opening /notes in a browser.',
+      'Create a new Durango Notes page or nested subpage (at /notes) with Markdown content and optional parentId/parentTitle, icon, coverAccent, projectName, tags, properties, and isFavorite. Format notes with regular headings, prose, and bulleted/numbered lists — avoid `- [ ]` checklists unless the user explicitly asks for a checklist. Use this directly instead of opening /notes in a browser.',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Page title.' },
-        markdown: { type: 'string', description: 'Full Markdown body.' },
+        markdown: {
+          type: 'string',
+          description:
+            'Full Markdown body. Use regular headings, prose, and bulleted/numbered lists; avoid `- [ ]` checklists unless explicitly requested.',
+        },
         parentId: { type: ['string', 'null'], description: 'Parent page id for nesting (null for root).' },
         parentTitle: { type: 'string', description: 'Exact title of an existing parent page to nest under.' },
         ...METADATA_PROPERTIES,
@@ -113,7 +117,8 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
         title: { type: 'string', description: 'New title.' },
         markdown: {
           type: 'string',
-          description: 'Full replacement Markdown (cannot be combined with sectionContent).',
+          description:
+            'Full replacement Markdown (cannot be combined with sectionContent). Use regular headings, prose, and bulleted/numbered lists; avoid `- [ ]` checklists unless explicitly requested.',
         },
         sectionHeading: {
           type: 'string',
@@ -242,7 +247,7 @@ export const notesMcpToolDefinitions = (accessMode) =>
 /** System-prompt hint for Claude runs (claude-driver.js). */
 export const NOTES_PROMPT_HINT = [
   '# Durango Notes (/notes)',
-  'You have direct access to the user\'s Durango Notes knowledge base (/notes and /notes/daily) through `mcp__orion__list_notes`, `mcp__orion__read_note`, `mcp__orion__create_note`, `mcp__orion__update_note`, `mcp__orion__append_daily_note`, `mcp__orion__move_note`, `mcp__orion__archive_note`, `mcp__orion__restore_note`, and `mcp__orion__import_notes`. Always use these tools to read, create, update, organize, or log to `/notes` instead of opening `/notes` in a browser.',
+  'You have direct access to the user\'s Durango Notes knowledge base (/notes and /notes/daily) through `mcp__orion__list_notes`, `mcp__orion__read_note`, `mcp__orion__create_note`, `mcp__orion__update_note`, `mcp__orion__append_daily_note`, `mcp__orion__move_note`, `mcp__orion__archive_note`, `mcp__orion__restore_note`, and `mcp__orion__import_notes`. Always use these tools to read, create, update, organize, or log to `/notes` instead of opening `/notes` in a browser. Format notes with regular headings, prose, and bulleted or numbered lists—do not write pages as `- [ ]` checklists unless the user explicitly asks for a checklist.',
 ].join('\n');
 
 const MAX_RESULT_CHARS = 80_000;
