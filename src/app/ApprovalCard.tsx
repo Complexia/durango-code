@@ -264,16 +264,7 @@ export const ApprovalCard = ({
                 )}
               </section>
             )}
-            {approval.reason && (
-              <div className="approval-reason">
-                <ShieldAlert size={14} aria-hidden="true" />
-                <div>
-                  <strong>Why you're being asked</strong>
-                  <span>{approval.reason}</span>
-                </div>
-              </div>
-            )}
-            {approval.autoReview?.decision === 'escalated' && (
+            {approval.autoReview?.decision === 'escalated' ? (
               <div className="approval-reason approval-auto-review">
                 <ShieldAlert size={14} aria-hidden="true" />
                 <div>
@@ -282,13 +273,25 @@ export const ApprovalCard = ({
                     {approval.autoReview.mode ? ` (${approval.autoReview.mode})` : ''}
                   </strong>
                   <span>
-                    {approval.autoReview.triggerDetail ||
-                      (approval.autoReview.triggerType
-                        ? `Trigger: ${approval.autoReview.triggerType}`
+                    {approval.reason?.trim() ||
+                      approval.autoReview.label?.trim() ||
+                      approval.autoReview.triggerDetail?.trim() ||
+                      (approval.autoReview.triggerType?.trim()
+                        ? approval.autoReview.triggerType.trim().replace(/_/g, ' ')
                         : 'Requires manual confirmation.')}
                   </span>
                 </div>
               </div>
+            ) : (
+              approval.reason && (
+                <div className="approval-reason">
+                  <ShieldAlert size={14} aria-hidden="true" />
+                  <div>
+                    <strong>Why you're being asked</strong>
+                    <span>{approval.reason}</span>
+                  </div>
+                </div>
+              )
             )}
             {approval.warning && (
               <div className="approval-reason">

@@ -918,6 +918,85 @@ await check('discoverAntigravitySkills supports Agent Plugins 1.1.0 plugin.json 
   }
 });
 
+await check('discoverAntigravitySkills handles direct versioned package dirs, ..foo names, and escaping plugin.json symlinks', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-skills-direct-ver-'));
+  try {
+    const homeDir = path.join(root, 'home');
+    const geminiHome = path.join(root, 'gemini');
+    const pluginsRoot = path.join(geminiHome, 'config', 'plugins');
+
+    // 1. plugin.json `skills` pointing directly at a versioned package directory with `stable`, `1.0.0`, `2.0.0`.
+    const plugStable = path.join(pluginsRoot, 'plug-direct-stable');
+    await writeSkill(
+      path.join(plugStable, 'pkg-alpha', '1.0.0'),
+      '---\ndescription: Alpha v1\n---\n'
+    );
+    await writeSkill(
+      path.join(plugStable, 'pkg-alpha', '2.0.0'),
+      '---\ndescription: Alpha v2\n---\n'
+    );
+    await writeSkill(
+      path.join(plugStable, 'pkg-alpha', 'stable'),
+      '---\ndescription: Alpha stable\n---\n'
+    );
+    await fs.writeFile(path.join(plugStable, 'plugin.json'), JSON.stringify({ skills: 'pkg-alpha' }));
+
+    // 2. plugin.json `skills` pointing directly at a versioned package directory without `stable` -> picks highest SemVer (`2.0.0`) with package dir name fallback.
+    const plugSemver = path.join(pluginsRoot, 'plug-direct-semver');
+    await writeSkill(
+      path.join(plugSemver, 'pkg-beta', '1.0.0'),
+      '---\ndescription: Beta v1\n---\n'
+    );
+    await writeSkill(
+      path.join(plugSemver, 'pkg-beta', '2.0.0'),
+      '---\ndescription: Beta v2 wins\n---\n'
+    );
+    await fs.writeFile(path.join(plugSemver, 'plugin.json'), JSON.stringify({ skills: 'pkg-beta' }));
+
+    // 3. `..foo` directory name inside a plugin must NOT be false-rejected by isPathInsideRoot.
+    const plugDotDot = path.join(pluginsRoot, 'plug-dotdot');
+    await writeSkill(
+      path.join(plugDotDot, '..foo', 'dotdot-skill'),
+      '---\nname: dotdot-skill\ndescription: Valid ..foo dir inside plugin\n---\n'
+    );
+    await fs.writeFile(path.join(plugDotDot, 'plugin.json'), JSON.stringify({ skills: '..foo' }));
+
+    // 4. Symlinked plugin.json escaping pluginDir must be rejected (never read external manifest).
+    const outsidePluginJson = path.join(root, 'outside-plugin.json');
+    await fs.writeFile(outsidePluginJson, JSON.stringify({ skills: 'hidden-skills' }));
+    const plugEscapedJson = path.join(pluginsRoot, 'plug-escaped-json');
+    await writeSkill(
+      path.join(plugEscapedJson, 'hidden-skills', 'from-escaped-json'),
+      '---\nname: from-escaped-json\ndescription: Declared by escaped plugin.json\n---\n'
+    );
+    await writeSkill(
+      path.join(plugEscapedJson, 'skills', 'default-in-escaped-plugin'),
+      '---\nname: default-in-escaped-plugin\ndescription: Default in escaped plugin\n---\n'
+    );
+    await fs.symlink(outsidePluginJson, path.join(plugEscapedJson, 'plugin.json'));
+
+    const skills = await discoverAntigravitySkills({ homeDir, geminiHome });
+    const byName = Object.fromEntries(skills.map((s) => [s.name, s]));
+
+    assert.deepEqual(
+      skills.map((s) => s.name),
+      ['dotdot-skill', 'pkg-alpha', 'pkg-beta']
+    );
+    assert.equal(byName['pkg-alpha']?.description, 'Alpha stable');
+    assert.match(byName['pkg-alpha']?.path, /pkg-alpha[/\\]stable[/\\]SKILL\.md$/);
+    assert.equal(byName['pkg-beta']?.description, 'Beta v2 wins');
+    assert.match(byName['pkg-beta']?.path, /pkg-beta[/\\]2\.0\.0[/\\]SKILL\.md$/);
+    assert.equal(byName['1.0.0'], undefined);
+    assert.equal(byName['2.0.0'], undefined);
+    assert.equal(byName['stable'], undefined);
+    assert.equal(byName['dotdot-skill']?.description, 'Valid ..foo dir inside plugin');
+    assert.equal(byName['from-escaped-json'], undefined);
+    assert.equal(byName['default-in-escaped-plugin'], undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 await check('validateAntigravityAutoCompactOverride supports percentages, K/M shorthands, numbers, and rejects invalid inputs', () => {
   assert.deepEqual(validateAntigravityAutoCompactOverride(undefined), { ok: true, value: null });
   assert.deepEqual(validateAntigravityAutoCompactOverride(null), { ok: true, value: null });
@@ -955,8 +1034,43 @@ await check('validateAntigravityAutoCompactOverride supports percentages, K/M sh
     AGY_CLI_AUTO_COMPACT_OVERRIDE: '700000',
   });
 
-  // Invalid inputs rejected with helpful format message.
-  for (const bad of ['0%', '100.1%', '-10%', '0K', '10.1M', '10001K', '50G', '80 %', 'abc', -5, 0, 10_000_001, [100], {}]) {
+  // Valid values always survive round-trip validation (including stringified values) without scientific notation.
+  for (const valid of ['0.01%', '80%', '85.5%', '100%', '0.001K', '800k', '0.0001M', '0.5m', '10M', '0.0001', 0.8, '700000']) {
+    const first = validateAntigravityAutoCompactOverride(valid);
+    assert.equal(first.ok, true, `expected valid for ${JSON.stringify(valid)}`);
+    assert.doesNotMatch(String(first.value), /[eE]/, `normalized value must not use scientific notation for ${JSON.stringify(valid)}`);
+    const roundTrip = validateAntigravityAutoCompactOverride(first.value);
+    assert.deepEqual(roundTrip, first, `expected round-trip stability for ${JSON.stringify(valid)}`);
+    const stringRoundTrip = validateAntigravityAutoCompactOverride(String(first.value));
+    assert.deepEqual(stringRoundTrip, first, `expected string round-trip stability for ${JSON.stringify(valid)}`);
+  }
+
+  // Invalid inputs rejected with helpful format message (including tiny values that would stringify to 1e-7).
+  for (const bad of [
+    '0%',
+    '0.0000001%',
+    '0.001%',
+    '1e-7%',
+    '100.1%',
+    '-10%',
+    '0K',
+    '0.0001K',
+    '0.0000001M',
+    '1e-7M',
+    '10.1M',
+    '10001K',
+    '50G',
+    '80 %',
+    '0.0000001',
+    1e-7,
+    '1e-7',
+    'abc',
+    -5,
+    0,
+    10_000_001,
+    [100],
+    {},
+  ]) {
     const res = validateAntigravityAutoCompactOverride(bad);
     assert.equal(res.ok, false, `expected invalid for ${JSON.stringify(bad)}`);
     assert.match(res.error, /80%.*800K.*0\.5M.*700000/);

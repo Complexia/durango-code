@@ -988,22 +988,36 @@ const AgentActivityRow: React.FC<{
             <span className="diff-delete">−{activity.diff.deletions}</span>
           </span>
         )}
-        {activity.autoReview && (
-          <span
-            className={`agent-tool-chip auto-review ${
-              activity.autoReview.decision === 'escalated'
-                ? 'escalated text-[var(--warning)] border-[rgb(244_162_97_/_40%)]'
-                : 'auto-approved text-[var(--success)] border-[rgb(74_222_128_/_30%)]'
-            }`}
-            title={
-              activity.autoReview.label ||
-              activity.autoReview.triggerDetail ||
-              (activity.autoReview.decision === 'escalated' ? 'Escalated for manual review' : 'Auto-approved')
+        {activity.autoReview &&
+          (() => {
+            const review = activity.autoReview;
+            const customLabel = typeof review.label === 'string' ? review.label.trim() : '';
+            let badgeText: string | null = null;
+            let badgeTone = '';
+            let defaultTitle = '';
+            if (review.decision === 'escalated') {
+              badgeText = 'Escalated';
+              badgeTone = 'escalated text-[var(--warning)] border-[rgb(244_162_97_/_40%)]';
+              defaultTitle = 'Escalated for manual review';
+            } else if (review.decision === 'auto_approved') {
+              badgeText = 'Auto-approved';
+              badgeTone = 'auto-approved text-[var(--success)] border-[rgb(74_222_128_/_30%)]';
+              defaultTitle = 'Auto-approved';
+            } else if (customLabel) {
+              badgeText = customLabel;
+              badgeTone = 'neutral text-[var(--text-secondary)] border-[var(--border-subtle)]';
+              defaultTitle = customLabel;
             }
-          >
-            {activity.autoReview.decision === 'escalated' ? 'Escalated' : 'Auto-approved'}
-          </span>
-        )}
+            if (!badgeText) return null;
+            return (
+              <span
+                className={`agent-tool-chip auto-review ${badgeTone}`}
+                title={customLabel || review.triggerDetail || defaultTitle}
+              >
+                {badgeText}
+              </span>
+            );
+          })()}
         {typeof activity.exitCode === 'number' && activity.exitCode !== 0 && (
           <span className="agent-tool-chip exit">exit {activity.exitCode}</span>
         )}

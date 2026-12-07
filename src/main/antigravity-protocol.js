@@ -339,6 +339,9 @@ export const formatAntigravityAutoReviewReason = (autoReview) => {
       reason = `${modePrefix} escalated this call (${humanizeTriggerType(triggerType)}${colonDetail}).`;
     } else if (triggerDetail) {
       reason = `${modePrefix} escalated this call${detailSuffix}.`;
+    } else if (decision && decision !== 'escalated') {
+      const titled = decision.replace(/[_-]+/g, ' ').replace(/^\w/, (ch) => ch.toUpperCase());
+      reason = `${modePrefix}: ${titled}.`;
     } else {
       reason = `${modePrefix} escalated this call for your approval.`;
     }
@@ -1009,6 +1012,7 @@ export const extractAntigravityContentDiff = (
   const patch = patchAvailable && filePatches.length > 0 ? filePatches.join('\n') : null;
   return {
     path: groups[0].path,
+    fileCount: groups.length,
     additions: totalAdditions,
     deletions: totalDeletions,
     patch,

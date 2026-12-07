@@ -265,8 +265,12 @@ const supportsSessionFork = (agentCapabilities) =>
 const serializeAutoReview = (autoReview) => {
   if (!autoReview || typeof autoReview !== 'object') return undefined;
   const formatted = formatAntigravityAutoReviewReason(autoReview);
+  const decision =
+    autoReview.decision === 'auto_approved' || autoReview.decision === 'escalated'
+      ? autoReview.decision
+      : undefined;
   const serialized = {
-    ...(autoReview.decision ? { decision: autoReview.decision } : {}),
+    ...(decision ? { decision } : {}),
     ...(autoReview.mode ? { mode: autoReview.mode } : {}),
     ...(autoReview.triggerType ? { triggerType: autoReview.triggerType } : {}),
     ...(autoReview.triggerDetail ? { triggerDetail: autoReview.triggerDetail } : {}),
@@ -342,7 +346,7 @@ export const antigravityRunDrivers = new Map();
 
 export const steerAntigravityRun = (runId, text, attachments) => {
   const driver = antigravityRunDrivers.get(runId);
-  return driver ? driver.steer(text, attachments) : false;
+  return driver && !driver.aside ? driver.steer(text, attachments) : false;
 };
 
 export const cancelAntigravityRun = async (runId) => {
@@ -361,6 +365,7 @@ export const createAntigravityAcpDriver = ({
   attachments = [],
   resumeSessionId,
   forkSession = false,
+  requireFork = false,
   accessMode,
   extraWorkspaceDirs = [],
   additionalDirectories = [],
@@ -733,11 +738,12 @@ export const createAntigravityAcpDriver = ({
         }
         const keepExistingPlacedPatch =
           Boolean(state.diff?.patch) &&
+          contentDiff.fileCount === 1 &&
           state.diff.path === contentDiff.path &&
           (!contentDiff.patch || (!state.diffSnippetOnly && contentDiff.snippetOnly));
         const patch = keepExistingPlacedPatch
           ? state.diff.patch
-          : contentDiff.patch || state.diff?.patch;
+          : contentDiff.patch || (contentDiff.fileCount === 1 ? state.diff?.patch : undefined);
         state.diff = {
           path: contentDiff.path,
           additions: contentDiff.additions,
@@ -1335,12 +1341,15 @@ export const createAntigravityAcpDriver = ({
     if (
       known?.diff?.patch &&
       !known.diffSnippetOnly &&
-      (!contentDiff?.patch || contentDiff.snippetOnly)
+      (!contentDiff ||
+        (contentDiff.fileCount === 1 &&
+          known.diff.path === contentDiff.path &&
+          (!contentDiff.patch || contentDiff.snippetOnly)))
     ) {
       diffPatch = known.diff.patch;
     } else if (contentDiff?.patch) {
       diffPatch = contentDiff.patch;
-    } else if (known?.diff?.patch) {
+    } else if (known?.diff?.patch && (!contentDiff || contentDiff.fileCount === 1)) {
       diffPatch = known.diff.patch;
     } else if (rawInput && typeof rawInput === 'object') {
       diffPatch =
@@ -1971,19 +1980,34 @@ export const createAntigravityAcpDriver = ({
           }
         } else if (forked.error && isAuthError(forked.error)) {
           return fail(forked.error);
-        } else if (
-          forked.error &&
-          (isStrictMethodNotFoundError(forked.error) || isStrictSessionNotFoundError(forked.error))
-        ) {
+        } else if (forked.error && isStrictMethodNotFoundError(forked.error)) {
+          if (requireFork) {
+            return fail(
+              'Antigravity CLI 1.5.23 or newer is required for /btw. Update it in Settings → Providers, or run `agy update`.'
+            );
+          }
+          callbacks.onResumeFallback?.();
+        } else if (forked.error && isStrictSessionNotFoundError(forked.error)) {
+          if (requireFork) {
+            return fail(forked.error, 'Antigravity could not fork this session.');
+          }
           callbacks.onResumeFallback?.();
         } else if (strictForkCodes && forked.error) {
           return fail(forked.error, 'Antigravity could not fork this session.');
         } else if (!forked.error) {
           return fail(undefined, 'Antigravity did not return a forked session id.');
         } else {
+          if (requireFork) {
+            return fail(forked.error, 'Antigravity could not fork this session.');
+          }
           callbacks.onResumeFallback?.();
         }
       } else {
+        if (requireFork) {
+          return fail(
+            'Antigravity CLI 1.5.23 or newer is required for /btw. Update it in Settings → Providers, or run `agy update`.'
+          );
+        }
         callbacks.onResumeFallback?.();
       }
     } else if (resumeSessionId) {
@@ -2153,8 +2177,10 @@ export const createAntigravityAcpDriver = ({
     const recoverWarmSession = async () => {
       if (!warmSessionReused || warmSessionRecovered || ended) return false;
       warmSessionRecovered = true;
+      turnActive = false;
       if (sessionState) {
         sessionState.sessionId = null;
+        sessionState.pendingResumeSessionId = null;
         sessionState.currentModelKey = null;
         sessionState.currentModeId = null;
         sessionState.systemPromptAppendApplied = null;

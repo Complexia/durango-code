@@ -348,7 +348,7 @@ export type McpAppDescriptor = {
 };
 
 export type AgentActivityAutoReview = {
-  decision: 'auto_approved' | 'escalated';
+  decision?: string;
   mode?: string;
   triggerType?: string;
   triggerDetail?: string;

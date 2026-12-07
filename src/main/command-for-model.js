@@ -6,6 +6,9 @@ import { CLAUDE_CHROME_BROWSER_TIPS } from './claude-chrome.js';
 import { browserModeFor, isChromeBridgeConnected } from './browser-tools.js';
 
 export const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+export const ANTIGRAVITY_AUTO_COMPACT_MIN = 0.0001;
+export const ANTIGRAVITY_AUTO_COMPACT_PERCENT_MIN = 0.01;
+export const ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_MIN_NUM = 0.0001;
 export const ANTIGRAVITY_MAX_AGENT_LENGTH = 256;
 export const ANTIGRAVITY_MAX_ADDITIONAL_DIRECTORIES = 64;
 export const ANTIGRAVITY_MAX_DIR_LENGTH = 4096;
@@ -225,10 +228,10 @@ export const validateAntigravityAutoCompactOverride = (value) => {
     const percentMatch = AUTO_COMPACT_PERCENT_PATTERN.exec(trimmed);
     if (percentMatch) {
       const pct = Number(percentMatch[1]);
-      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      if (!Number.isFinite(pct) || pct < ANTIGRAVITY_AUTO_COMPACT_PERCENT_MIN || pct > 100) {
         return {
           ok: false,
-          error: `Auto-compact percentage must be greater than 0% and at most 100% (${AUTO_COMPACT_FORMAT_HINT}).`,
+          error: `Auto-compact percentage must be between ${ANTIGRAVITY_AUTO_COMPACT_PERCENT_MIN}% and 100% (${AUTO_COMPACT_FORMAT_HINT}).`,
         };
       }
       return { ok: true, value: `${pct}%` };
@@ -239,10 +242,16 @@ export const validateAntigravityAutoCompactOverride = (value) => {
       const num = Number(shorthandMatch[1]);
       const unit = shorthandMatch[2].toUpperCase();
       const resolved = num * (unit === 'M' ? 1_000_000 : 1_000);
-      if (!Number.isFinite(resolved) || resolved <= 0 || resolved > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+      if (
+        !Number.isFinite(num) ||
+        !Number.isFinite(resolved) ||
+        num < ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_MIN_NUM ||
+        resolved < 1 ||
+        resolved > ANTIGRAVITY_AUTO_COMPACT_MAX
+      ) {
         return {
           ok: false,
-          error: `Auto-compact threshold must be greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} tokens (${AUTO_COMPACT_FORMAT_HINT}).`,
+          error: `Auto-compact threshold must be at least 1 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} tokens (${AUTO_COMPACT_FORMAT_HINT}).`,
         };
       }
       return { ok: true, value: `${num}${unit}` };
@@ -261,10 +270,10 @@ export const validateAntigravityAutoCompactOverride = (value) => {
       error: `Auto-compact threshold must be a positive number, percentage, or K/M token count (${AUTO_COMPACT_FORMAT_HINT}).`,
     };
   }
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+  if (!Number.isFinite(parsed) || parsed < ANTIGRAVITY_AUTO_COMPACT_MIN || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
     return {
       ok: false,
-      error: `Auto-compact threshold must be a finite number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} (${AUTO_COMPACT_FORMAT_HINT}).`,
+      error: `Auto-compact threshold must be a finite number between ${ANTIGRAVITY_AUTO_COMPACT_MIN} and ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')} (${AUTO_COMPACT_FORMAT_HINT}).`,
     };
   }
   return { ok: true, value: parsed };

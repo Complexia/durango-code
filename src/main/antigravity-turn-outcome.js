@@ -20,8 +20,9 @@ const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
 const PREPAID_WALLET_EMPTY =
   /\breason:(?:(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED)_PREPAID(?:_[A-Z_]+)?|PREPAID_(?:[A-Z_]+_)?(?:INSUFFICIENT|EMPTY|DEPLETED|EXHAUSTED))\b|prepaid\s+(?:balance\s+(?:is\s+)?insufficient|wallet\s+(?:is\s+)?empty|credits?\s+(?:are\s+)?(?:depleted|exhausted|insufficient))|insufficient\s+prepaid\s+(?:balance|credits?)|empty\s+prepaid\s+wallet/i;
 const ROLLING_5H_LIMIT =
-  /\b(?:reason:[A-Z0-9_]*?(?:FIVE_HOUR|ROLLING_5H|5H_(?:USAGE|QUOTA|LIMIT))[A-Z0-9_]*|(?:FIVE_HOUR|ROLLING_5H)(?:_[A-Z0-9_]+)?|rolling[- ]+(?:5|five)[- ]?h(?:our)?(?:\s+(?:usage|quota|limit|window))?|(?:5|five)[- ]?hour\s+(?:usage\s+)?(?:limit|quota|cap|window)|5h\s+(?:usage\s+)?(?:limit|quota|cap|window))\b/i;
-const FIVE_HOUR_MENTION = /\b(?:(?:5|five)[- ]?hour|5h\s+usage|rolling[- _]?5h|FIVE_HOUR|ROLLING_5H)\b/i;
+  /\b(?:reason:[A-Z0-9_]*?(?:FIVE_HOUR|ROLLING_5H|5H)_(?:(?:USAGE|WINDOW)_)?(?:LIMIT|QUOTA|CAP)[A-Z0-9_]*|(?:FIVE_HOUR|ROLLING_5H|5H)_(?:(?:USAGE|WINDOW)_)?(?:LIMIT|QUOTA|CAP)(?:_[A-Z0-9_]+)?|rolling[- ]+(?:5|five)[- ]?h(?:our)?\s+(?:(?:usage|window)\s+)?(?:limit|quota|cap)|(?:5|five)[- ]?hour\s+(?:(?:usage|window)\s+)?(?:limit|quota|cap)|5h\s+(?:(?:usage|window)\s+)?(?:limit|quota|cap))\b/i;
+const FIVE_HOUR_MENTION =
+  /\b(?:(?:5|five)[- ]?hour|5h\s+(?:usage|window|limit|quota|cap)|rolling[- _]?(?:5|five)[- _]?h(?:our)?|FIVE_HOUR|ROLLING_5H)\b/i;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const HTTP_403_MARKER = /\b(?:HTTP\s+403|403\s+Forbidden|code[:\s]+403|status[:\s]+403)\b/i;
 const PERMISSION_DENIED_403 = /\bPERMISSION_DENIED\b[\s\S]*\b403\b|\b403\b[\s\S]*\bPERMISSION_DENIED\b/;
@@ -262,7 +263,7 @@ const extractSafeHttpsUrl = (text) => {
     const candidate = stripTrailingUrlPunctuation(match[0]);
     try {
       const parsed = new URL(candidate);
-      if (parsed.protocol === 'https:' && parsed.hostname) {
+      if (parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password) {
         return parsed.href;
       }
     } catch {
@@ -322,13 +323,39 @@ const tryExtractJsonMessage = (source) => {
   return null;
 };
 
+const stripPrefixedBracketBlocks = (text, prefixes) => {
+  const source = String(text ?? '');
+  let result = '';
+  let index = 0;
+  while (index < source.length) {
+    if (source[index] === '[') {
+      const rest = source.slice(index + 1);
+      if (prefixes.some((prefix) => rest.startsWith(prefix))) {
+        let depth = 1;
+        let cursor = index + 1;
+        while (cursor < source.length && depth > 0) {
+          if (source[cursor] === '[') depth += 1;
+          else if (source[cursor] === ']') depth -= 1;
+          cursor += 1;
+        }
+        result += ' ';
+        index = cursor;
+        continue;
+      }
+    }
+    result += source[index];
+    index += 1;
+  }
+  return result;
+};
+
 const stripNoiseFromErrorText = (raw) => {
   let cleaned = String(raw ?? '');
   cleaned = cleaned.replace(
     /(?:\r?\n|\s+)(?:goroutine\s+\d+\b[\s\S]*|Traceback\s+\(most recent call last\)[\s\S]*|at\s+\S+\s+\([^)]+:\d+:\d+\)[\s\S]*)$/i,
     ''
   );
-  cleaned = cleaned.replace(/\[(?:type\.googleapis\.com\/|google\.rpc\.)[\s\S]*?\]/g, ' ');
+  cleaned = stripPrefixedBracketBlocks(cleaned, ['type.googleapis.com/', 'google.rpc.']);
   cleaned = cleaned.replace(/\b(?:reason|domain|metadata):[^\s,\]]+/g, ' ');
   cleaned = cleaned.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\uFFFD]+/g, ' ');
   cleaned = cleaned.replace(/\s+/g, ' ').trim();

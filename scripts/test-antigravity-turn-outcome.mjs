@@ -77,6 +77,31 @@ await check('rolling 5-hour usage limit formats reset suffix when reset delay or
   assert.match(withStamp.message, /Select another model to keep working\.$/);
 });
 
+await check('unrelated 5xx errors mentioning 5-hour window or rolling 5h remain retryable', () => {
+  const transientWindow = antigravityFailureFromErrorText(
+    'Error 503, Message: Upstream telemetry lag in 5-hour window, Status: UNAVAILABLE'
+  );
+  assert.equal(transientWindow.code, undefined);
+  assert.equal(transientWindow.retryable, true);
+  assert.equal(transientWindow.suggestModelSwitch, undefined);
+
+  const transientRolling = antigravityFailureFromErrorText(
+    'Error 503, Message: Temporary failure computing rolling 5h metrics, Status: UNAVAILABLE'
+  );
+  assert.equal(transientRolling.code, undefined);
+  assert.equal(transientRolling.retryable, true);
+
+  const explicitLimit = antigravityFailureFromErrorText('5-hour usage limit reached');
+  assert.equal(explicitLimit.code, 'rolling-5h-limit');
+  assert.equal(explicitLimit.retryable, false);
+
+  const rateLimitedWindow = antigravityFailureFromErrorText(
+    'Error 429, Message: Exceeded 5-hour window, Status: RESOURCE_EXHAUSTED'
+  );
+  assert.equal(rateLimitedWindow.code, 'rolling-5h-limit');
+  assert.equal(rateLimitedWindow.retryable, false);
+});
+
 // --- Part 2: HTTP 403 / appeal / billing notices ----------------------------
 
 await check('HTTP 403 strips embedded JSON noise and extracts safe https appeal URL', () => {
@@ -124,6 +149,32 @@ await check('HTTP 403 generic permission error uses Learn more label and strips 
   assert.equal(outcome.actionUrl, 'https://antigravity.google/docs/access');
   assert.equal(outcome.actionLabel, 'Learn more');
   assert.doesNotMatch(outcome.message, /at callUpstream|type\.googleapis\.com/);
+});
+
+await check('HTTP 403 strips nested protobuf bracket blocks completely without stray ] or metadata noise', () => {
+  const outcome = antigravityFailureFromErrorText(
+    'Error 403, Message: Access denied for this workspace. [type.googleapis.com/google.rpc.ErrorInfo reason:PERMISSION_DENIED metadata:map[k:v]] Please contact support., Status: PERMISSION_DENIED'
+  );
+  assert.equal(outcome.code, 'http-403');
+  assert.equal(outcome.retryable, false);
+  assert.equal(outcome.message, 'Access denied for this workspace. Please contact support.');
+  assert.doesNotMatch(outcome.message, /[\[\]]|metadata|PERMISSION_DENIED|type\.googleapis\.com/);
+});
+
+await check('HTTP 403 rejects userinfo-spoofed https URLs and returns canonical parsed.href', () => {
+  const spoofedOnly = antigravityFailureFromErrorText(
+    'Error 403, Message: Account suspended. Appeal at https://accounts.google.com@evil.example/appeal, Status: PERMISSION_DENIED'
+  );
+  assert.equal(spoofedOnly.code, 'http-403');
+  assert.equal('actionUrl' in spoofedOnly, false);
+  assert.equal('actionLabel' in spoofedOnly, false);
+
+  const spoofedWithPass = antigravityFailureFromErrorText(
+    'Error 403, Message: Account suspended. Appeal at https://accounts.google.com:secret@evil.example/appeal then https://SUPPORT.GOOGLE.COM/antigravity/appeal, Status: PERMISSION_DENIED'
+  );
+  assert.equal(spoofedWithPass.code, 'http-403');
+  assert.equal(spoofedWithPass.actionUrl, 'https://support.google.com/antigravity/appeal');
+  assert.equal(spoofedWithPass.actionLabel, 'Review & appeal');
 });
 
 await check('HTTP 403 rejects javascript:/http: URLs and skips to first safe https:// URL', () => {

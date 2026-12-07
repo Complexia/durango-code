@@ -1,5 +1,6 @@
 import React from 'react';
-import { Download, LogIn, RefreshCw, Settings, TriangleAlert } from 'lucide-react';
+import { Download, LogIn, RefreshCw, Settings, TriangleAlert, UserRound } from 'lucide-react';
+import { useOrionStore } from '../store';
 import type { AppUpdateState, OrionAccountState } from './appTypes';
 import { AppUpdateHoverCard } from './AppUpdateUi';
 import ThemeSlot from './themes/ThemeSlot';
@@ -16,6 +17,7 @@ export type SidebarFooterProps = {
   accountInitials: string;
   accountLoading: boolean;
   accountBusy: boolean;
+  hideAccountDetails?: boolean;
   onAppUpdateClick: () => void;
   onOpenAccount: () => void;
   onStartAccountAuth: () => void;
@@ -34,11 +36,14 @@ export const SidebarFooter = React.memo(function SidebarFooter({
   accountInitials,
   accountLoading,
   accountBusy,
+  hideAccountDetails: hideAccountDetailsProp,
   onAppUpdateClick,
   onOpenAccount,
   onStartAccountAuth,
   onOpenSettings,
 }: SidebarFooterProps) {
+  const storeHideAccountDetails = useOrionStore((state) => state.hideAccountDetails);
+  const hideAccountDetails = hideAccountDetailsProp ?? storeHideAccountDetails;
   return (
     <div className="sidebar-footer">
       {appUpdateVisible && appUpdateState && (
@@ -80,14 +85,30 @@ export const SidebarFooter = React.memo(function SidebarFooter({
         type="button"
         className={`sidebar-account-button ${accountState.authenticated ? 'signed-in' : ''}`}
         onClick={accountState.authenticated ? onOpenAccount : onStartAccountAuth}
-        title={accountState.authenticated ? accountName : 'Sign in to your Durango account'}
-        aria-label={accountState.authenticated ? `Account: ${accountName}` : 'Sign in to your Durango account'}
+        title={
+          accountState.authenticated
+            ? hideAccountDetails
+              ? 'Account hidden'
+              : accountName
+            : 'Sign in to your Durango account'
+        }
+        aria-label={
+          accountState.authenticated
+            ? hideAccountDetails
+              ? 'Account hidden'
+              : `Account: ${accountName}`
+            : 'Sign in to your Durango account'
+        }
         disabled={accountLoading || accountBusy}
       >
-        {accountState.authenticated && accountState.user?.imageUrl ? (
-          <img src={accountState.user.imageUrl} alt="" />
-        ) : accountState.authenticated ? (
-          <span>{accountInitials || 'D'}</span>
+        {accountState.authenticated ? (
+          hideAccountDetails ? (
+            <UserRound size={16} aria-hidden="true" />
+          ) : accountState.user?.imageUrl ? (
+            <img src={accountState.user.imageUrl} alt="" />
+          ) : (
+            <span>{accountInitials || 'D'}</span>
+          )
         ) : (
           <LogIn size={16} aria-hidden="true" />
         )}

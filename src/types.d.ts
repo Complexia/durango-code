@@ -3071,7 +3071,7 @@ type OrionCodexBrowserIntegrationStatus = {
           plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed' }>;
           status?: 'running' | 'done' | 'error' | 'waiting';
           autoReview?: {
-            decision: 'auto_approved' | 'escalated';
+            decision?: string;
             mode?: string;
             triggerType?: string;
             triggerDetail?: string;

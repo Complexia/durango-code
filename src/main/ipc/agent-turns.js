@@ -42,7 +42,7 @@ import { titleFromResponseText, utilityReplyFromOutput } from '../utility-reply.
 import { readThreadsIndex } from '../thread-storage.js';
 import { clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
 import { getNoProjectDirectoryPath } from '../paths.js';
-import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, waitForAgentThreadShutdowns } from '../run-registry.js';
+import { activeAgentRuns, finalizingAgentRuns, killAgentChild, startingAgentRuns, stoppedAgentRuns, trackAgentShutdown, waitForAgentThreadShutdowns } from '../run-registry.js';
 import { checkCommandAvailable, spawnInShell, spawnSpecForArgv } from '../shell-env.js';
 import { extractSessionIdFromJsonEvent, isTerminalJsonEvent, jsonAdapterForProvider, sendsJsonEvents, stringifySummary } from '../stream-adapters.js';
 import { readMcpRuntimeConfig } from '../mcps.js';
@@ -1100,6 +1100,7 @@ export function registerAgentTurnIpc({
         await acpDriver?.dispose?.();
         // Persistent Antigravity sessions stay warm across clean turns and own
         // their MCP bridge lease; error/stop/broken turns tear the process down.
+        let pendingAsideCleanup = null;
         if (persistentAntigravity && antigravityLease) {
           const keepWarm = finalExitCode === 0 && !wasStopped && !antigravitySessionBroken;
           if (keepWarm) orionMcp?.abortTurn?.();
@@ -1118,75 +1119,91 @@ export function registerAgentTurnIpc({
             antigravityAsideSessionId !== input.resumeSessionId &&
             antigravityAsideSessionId !== resumeSessionId
           ) {
-            const cleanupSessionId = antigravityAsideSessionId;
+            const forkedAsideSessionId = antigravityAsideSessionId;
             antigravityAsideSessionId = null;
-            await killPromise;
-            await removeAntigravitySessionFiles({
-              sessionId: cleanupSessionId,
-              cwd: input.projectPath,
-            }).catch(() => {});
+            pendingAsideCleanup = { forkedAsideSessionId, killPromise };
           }
         }
-        activeAgentRuns.delete(runId);
-        stoppedAgentRuns.delete(runId);
-        codexGoalRunDrivers.delete(runId);
-        codexSteerableRunDrivers.delete(runId);
-        fxSteerableRunDrivers.delete(runId);
-        antigravityRunDrivers.delete(runId);
-        codexAppServerLease?.release();
-        codexAppServerLease = null;
-        codexSpawnWatcher?.stop();
-        kimiSpawnWatcher?.stop();
-        subagentTracker.dispose(
-          wasStopped ? 'stopped' : finalExitCode === 0 ? 'done' : 'error'
-        );
-        if (jsonMode && jsonBuffer.trim()) {
-          try {
-            const parsed = JSON.parse(jsonBuffer.trim());
-            if (acpDriver) acpDriver.handleMessage(parsed);
-            else emitParsedJsonEvent(parsed);
-          } catch {}
-          jsonBuffer = '';
-        }
-        finishReasoningActivity();
+        try {
+          activeAgentRuns.delete(runId);
+          stoppedAgentRuns.delete(runId);
+          codexGoalRunDrivers.delete(runId);
+          codexSteerableRunDrivers.delete(runId);
+          fxSteerableRunDrivers.delete(runId);
+          antigravityRunDrivers.delete(runId);
+          codexAppServerLease?.release();
+          codexAppServerLease = null;
+          codexSpawnWatcher?.stop();
+          kimiSpawnWatcher?.stop();
+          subagentTracker.dispose(
+            wasStopped ? 'stopped' : finalExitCode === 0 ? 'done' : 'error'
+          );
+          if (jsonMode && jsonBuffer.trim()) {
+            try {
+              const parsed = JSON.parse(jsonBuffer.trim());
+              if (acpDriver) acpDriver.handleMessage(parsed);
+              else emitParsedJsonEvent(parsed);
+            } catch {}
+            jsonBuffer = '';
+          }
+          finishReasoningActivity();
 
-        if (finalExitCode !== 0 && stderr.trim()) {
+          if (finalExitCode !== 0 && stderr.trim()) {
+            emitAgentEvent(event.sender, {
+              runId,
+              threadId: input.threadId,
+              type: 'chunk',
+              chunk: `${stdoutSeen ? '\n\n' : ''}${stderr.trim()}\n`,
+            });
+          }
+
           emitAgentEvent(event.sender, {
             runId,
             threadId: input.threadId,
-            type: 'chunk',
-            chunk: `${stdoutSeen ? '\n\n' : ''}${stderr.trim()}\n`,
+            type: finalExitCode === 0 ? 'done' : 'error',
+            exitCode: finalExitCode,
+            changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+            ...(runStats ? { stats: runStats } : {}),
+            ...(finalExitCode === 0
+              ? {}
+              : {
+                  error: fatalError || `${model.label} exited with code ${finalExitCode}.`,
+                  // Lets the renderer offer the right provider's Authenticate
+                  // button when the failure text reads as a logged-out CLI.
+                  providerId: model.providerId,
+                  ...(fatalMeta?.retryable ? { retryable: true } : {}),
+                  ...(fatalMeta?.resumeWith ? { resumeWith: fatalMeta.resumeWith } : {}),
+                  ...(fatalMeta?.code !== undefined && fatalMeta?.code !== null && fatalMeta?.code !== ''
+                    ? { errorCode: fatalMeta.code }
+                    : {}),
+                  ...(fatalMeta?.suggestModelSwitch ? { suggestModelSwitch: true } : {}),
+                  ...(typeof fatalMeta?.actionUrl === 'string' && fatalMeta.actionUrl
+                    ? { actionUrl: fatalMeta.actionUrl }
+                    : {}),
+                  ...(typeof fatalMeta?.actionLabel === 'string' && fatalMeta.actionLabel
+                    ? { actionLabel: fatalMeta.actionLabel }
+                    : {}),
+                }),
           });
+        } finally {
+          if (
+            pendingAsideCleanup &&
+            pendingAsideCleanup.forkedAsideSessionId &&
+            pendingAsideCleanup.forkedAsideSessionId !== input.resumeSessionId &&
+            pendingAsideCleanup.forkedAsideSessionId !== resumeSessionId
+          ) {
+            const { forkedAsideSessionId, killPromise } = pendingAsideCleanup;
+            const cleanupPromise = Promise.resolve(killPromise)
+              .catch(() => {})
+              .then(() =>
+                removeAntigravitySessionFiles({
+                  sessionId: forkedAsideSessionId,
+                  cwd: input.projectPath,
+                }).catch(() => {})
+              );
+            trackAgentShutdown(cleanupPromise);
+          }
         }
-
-        emitAgentEvent(event.sender, {
-          runId,
-          threadId: input.threadId,
-          type: finalExitCode === 0 ? 'done' : 'error',
-          exitCode: finalExitCode,
-          changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
-          ...(runStats ? { stats: runStats } : {}),
-          ...(finalExitCode === 0
-            ? {}
-            : {
-                error: fatalError || `${model.label} exited with code ${finalExitCode}.`,
-                // Lets the renderer offer the right provider's Authenticate
-                // button when the failure text reads as a logged-out CLI.
-                providerId: model.providerId,
-                ...(fatalMeta?.retryable ? { retryable: true } : {}),
-                ...(fatalMeta?.resumeWith ? { resumeWith: fatalMeta.resumeWith } : {}),
-                ...(fatalMeta?.code !== undefined && fatalMeta?.code !== null && fatalMeta?.code !== ''
-                  ? { errorCode: fatalMeta.code }
-                  : {}),
-                ...(fatalMeta?.suggestModelSwitch ? { suggestModelSwitch: true } : {}),
-                ...(typeof fatalMeta?.actionUrl === 'string' && fatalMeta.actionUrl
-                  ? { actionUrl: fatalMeta.actionUrl }
-                  : {}),
-                ...(typeof fatalMeta?.actionLabel === 'string' && fatalMeta.actionLabel
-                  ? { actionLabel: fatalMeta.actionLabel }
-                  : {}),
-              }),
-        });
       };
 
       const maybeEmitSessionId = (parsed) => {
@@ -1501,6 +1518,7 @@ export function registerAgentTurnIpc({
               attachments: input.attachments,
               resumeSessionId,
               forkSession: forkWithNativeFlag && Boolean(resumeSessionId),
+              requireFork: Boolean(input.aside && forkWithNativeFlag),
               accessMode: input.accessMode || 'full-access',
               extraWorkspaceDirs: antigravityExtraDirsFromArgs(args),
               additionalDirectories: runtimeInput.providerOptions?.antigravityAdditionalDirectories ?? [],
@@ -1514,6 +1532,7 @@ export function registerAgentTurnIpc({
                 // Each invoke_subagent child shows as a live subagent thread
                 // fed by its own transcript (antigravity-child-work.js).
                 onSubagentSpawn: ({ id, role, prompt, parentSessionId, isWorkflow }) => {
+                  if (input.aside) return;
                   let childId = null;
                   subagentTracker.start(
                     {
@@ -1532,8 +1551,12 @@ export function registerAgentTurnIpc({
                     }
                   );
                 },
-                onSubagentDone: (id, info) => subagentTracker.finish(id, info),
+                onSubagentDone: (id, info) => {
+                  if (input.aside) return;
+                  subagentTracker.finish(id, info);
+                },
                 onSessionBroken: () => {
+                  if (input.aside) return;
                   antigravitySessionBroken = true;
                   emitAgentEvent(event.sender, {
                     runId,
@@ -1543,6 +1566,7 @@ export function registerAgentTurnIpc({
                   });
                 },
                 onSessionTitle: (title) => {
+                  if (input.aside) return;
                   const cleaned = titleFromResponseText(title);
                   if (!cleaned) return;
                   // Cancel any redundant title-generation subprocess for this thread.
@@ -1577,10 +1601,11 @@ export function registerAgentTurnIpc({
                       });
                     });
                 },
-                // A spawn_subagent child asks whoever spawned it: its question
-                // stays in its reply text (agy prints the choices) instead of a
-                // card the user would answer for someone else.
-                ...(input.spawnedSubagent
+                // A spawn_subagent child asks whoever spawned it, and a `/btw`
+                // aside runs detached from the main thread's prompt cards: omit
+                // `onUserInput` so `initialize` never advertises `elicitation`
+                // and `interaction_*` questions auto-cancel instead of deadlocking.
+                ...(input.spawnedSubagent || input.aside
                   ? {}
                   : { onUserInput: emitDriverUserInput }),
                 onTurnEnd: finishDriverWithStats(antigravityStatsFromPromptResult),
@@ -1700,7 +1725,10 @@ export function registerAgentTurnIpc({
           : null;
       if (useCodexGoal && acpDriver) codexGoalRunDrivers.set(runId, acpDriver);
       if (model.providerId === 'fx' && acpDriver) fxSteerableRunDrivers.set(runId, acpDriver);
-      if (model.providerId === 'antigravity' && acpDriver) antigravityRunDrivers.set(runId, acpDriver);
+      if (model.providerId === 'antigravity' && acpDriver) {
+        acpDriver.aside = Boolean(input.aside);
+        antigravityRunDrivers.set(runId, acpDriver);
+      }
       if (useCodexAppServer && !useCodexGoal && !useCodexReview && acpDriver) {
         codexSteerableRunDrivers.set(runId, acpDriver);
       }
@@ -2066,11 +2094,12 @@ export function registerAgentTurnIpc({
 
   const listCodexQuestions = (threadId) => {
     const drivers = new Map([...codexSteerableRunDrivers, ...codexGoalRunDrivers, ...antigravityRunDrivers]);
-    return [...completedCodexQuestions.list(threadId), ...[...drivers].flatMap(([runId, driver]) =>
-      (driver.getUserInputs?.() ?? [])
+    return [...completedCodexQuestions.list(threadId), ...[...drivers].flatMap(([runId, driver]) => {
+      if (driver?.aside) return [];
+      return (driver.getUserInputs?.() ?? [])
         .filter((request) => request.threadId === threadId)
-        .map((request) => ({ ...request, runId }))
-    )];
+        .map((request) => ({ ...request, runId }));
+    })];
   };
   const listClaudeQuestions = (threadId) => claudeSdkSessions.get(threadId)?.userInputs?.list() ?? [];
   // Every question or approval a thread's agent waits on (paired controllers

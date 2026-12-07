@@ -57,6 +57,9 @@ type AntigravityProviderPanelProps = {
 };
 
 const ANTIGRAVITY_AUTO_COMPACT_MAX = 10_000_000;
+const ANTIGRAVITY_AUTO_COMPACT_MIN_PERCENT = 0.01;
+const ANTIGRAVITY_AUTO_COMPACT_MIN_NUMERIC = 0.0001;
+const ANTIGRAVITY_AUTO_COMPACT_MIN_TOKENS = 1;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const POSITIVE_DECIMAL_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const AUTO_COMPACT_PERCENT_PATTERN = /^(\d+(?:\.\d+)?|\.\d+)%$/;
@@ -89,8 +92,8 @@ export const validateAutoCompactInput = (
   const percentMatch = AUTO_COMPACT_PERCENT_PATTERN.exec(trimmed);
   if (percentMatch) {
     const pct = Number(percentMatch[1]);
-    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
-      return { ok: false, error: 'Enter a percentage greater than 0% and at most 100%.' };
+    if (!Number.isFinite(pct) || pct < ANTIGRAVITY_AUTO_COMPACT_MIN_PERCENT || pct > 100) {
+      return { ok: false, error: 'Enter a percentage between 0.01% and 100%.' };
     }
     return { ok: true, value: `${pct}%` };
   }
@@ -100,10 +103,16 @@ export const validateAutoCompactInput = (
     const num = Number(shorthandMatch[1]);
     const unit = shorthandMatch[2].toUpperCase();
     const resolved = num * (unit === 'K' ? 1_000 : 1_000_000);
-    if (!Number.isFinite(resolved) || resolved <= 0 || resolved > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+    if (
+      !Number.isFinite(num) ||
+      num < ANTIGRAVITY_AUTO_COMPACT_MIN_NUMERIC ||
+      !Number.isFinite(resolved) ||
+      resolved < ANTIGRAVITY_AUTO_COMPACT_MIN_TOKENS ||
+      resolved > ANTIGRAVITY_AUTO_COMPACT_MAX
+    ) {
       return {
         ok: false,
-        error: `Enter a token count greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+        error: `Enter a token count between ${ANTIGRAVITY_AUTO_COMPACT_MIN_TOKENS} and ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
       };
     }
     return { ok: true, value: `${num}${unit}` };
@@ -116,10 +125,10 @@ export const validateAutoCompactInput = (
     };
   }
   const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
+  if (!Number.isFinite(parsed) || parsed < ANTIGRAVITY_AUTO_COMPACT_MIN_NUMERIC || parsed > ANTIGRAVITY_AUTO_COMPACT_MAX) {
     return {
       ok: false,
-      error: `Enter a number greater than 0 and at most ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
+      error: `Enter a number between ${ANTIGRAVITY_AUTO_COMPACT_MIN_NUMERIC} and ${ANTIGRAVITY_AUTO_COMPACT_MAX.toLocaleString('en-US')}.`,
     };
   }
   return { ok: true, value: parsed };

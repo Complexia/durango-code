@@ -1543,16 +1543,21 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                   }
 
                   const revealed = !hideAccountDetails && !!revealedProviderEmails[provider.id];
-                  const displaySubtitle = subtitle.replace(
-                    /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g,
-                    (email) =>
-                      hideAccountDetails
-                        ? '••••@••••'
-                        : revealed
-                          ? email
-                          : email.replace(/^(.{1,2}).*?(@.*)$/, '$1••••$2')
-                  );
+                  const emailPattern = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+                  const displaySubtitle =
+                    hideAccountDetails && authenticated
+                      ? subtitle
+                          .replace(/\b(?:authenticated|signed in)\s+as\s+.+$/i, 'Authenticated (hidden)')
+                          .replace(emailPattern, '••••@••••')
+                      : subtitle.replace(emailPattern, (email) =>
+                          hideAccountDetails
+                            ? '••••@••••'
+                            : revealed
+                              ? email
+                              : email.replace(/^(.{1,2}).*?(@.*)$/, '$1••••$2')
+                        );
                   const hasEmailInSubtitle = /\S+@\S+/.test(subtitle);
+                  const subtitleHiddenByPrivacy = hideAccountDetails && displaySubtitle !== subtitle;
 
                   const statusColor = !providerEnabled ? 'yellow' : status?.installed === false ? 'red' : 'green';
 
@@ -1610,7 +1615,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               <div
                                 className="provider-subtitle"
                                 title={
-                                  hasEmailInSubtitle && hideAccountDetails
+                                  subtitleHiddenByPrivacy
                                     ? 'Hidden while “Hide name and email” is on'
                                     : undefined
                                 }

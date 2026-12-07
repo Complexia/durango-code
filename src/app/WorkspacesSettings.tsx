@@ -110,6 +110,7 @@ type Props = {
 const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread }: Props) {
   const settings = useOrionStore((state) => state.durangoWorkspaceSettings ?? defaultDurangoWorkspaceSettings);
   const setSettings = useOrionStore((state) => state.setDurangoWorkspaceSettings);
+  const hideAccountDetails = useOrionStore((state) => state.hideAccountDetails);
   const threads = useOrionStore((state) => state.threads);
   const [cli, setCli] = React.useState<DurangoCliStatus | null>(null);
   const [signingIn, setSigningIn] = React.useState(false);
@@ -803,7 +804,7 @@ const WorkspacesSettings = React.memo(function WorkspacesSettings({ onOpenThread
               {cli?.signedIn
                 ? cli.credentialSource === 'environment'
                   ? 'The CLI uses the DURANGO_CODE_TOKEN from your environment.'
-                  : `The CLI is signed in${cliUser ? ` as ${cliUser}` : ''}. Sign it out with durango-code logout.`
+                  : `The CLI is signed in${!hideAccountDetails && cliUser ? ` as ${cliUser}` : ''}. Sign it out with durango-code logout.`
                 : 'Agents need a signed-in CLI to open and land changes. Sign it in with your Durango Code account — the same as running durango-code login.'}
               {signInError && <span className="block text-[var(--danger)]">{signInError}</span>}
             </div>

@@ -336,12 +336,14 @@ export const ProviderAuthPrompt: React.FC<{
   );
 };
 
-const isSafeActionHttpsUrl = (value: string | null | undefined): value is string => {
-  if (typeof value !== 'string' || !value.trim()) return false;
+const parseSafeActionHttpsUrl = (value: string | null | undefined): string | null => {
+  if (typeof value !== 'string' || !value.trim()) return null;
   try {
-    return new URL(value).protocol === 'https:';
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return parsed.href;
   } catch {
-    return false;
+    return null;
   }
 };
 
@@ -629,7 +631,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
               />
             );
           }
-          const safeActionUrl = isSafeActionHttpsUrl(message.actionUrl) ? message.actionUrl.trim() : null;
+          const safeActionUrl = parseSafeActionHttpsUrl(message.actionUrl);
           const showRetry = Boolean(message.retryable && onContinueRetryableError);
           const showModelSwitch = Boolean(message.suggestModelSwitch && onSelectAnotherModel);
           if (showRetry && !showModelSwitch && !safeActionUrl) {
@@ -669,6 +671,7 @@ const AgentRunPart = React.memo(function AgentRunPart({
                   <button
                     type="button"
                     className="provider-auth-button compact"
+                    title={safeActionUrl}
                     onClick={() => void window.orion?.openExternalUrl?.(safeActionUrl)}
                   >
                     {message.actionLabel?.trim() || 'Learn more'}

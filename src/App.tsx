@@ -4562,7 +4562,9 @@ const App: React.FC = () => {
         const safeActionUrl = (() => {
           if (typeof event.actionUrl !== 'string' || !event.actionUrl.trim()) return undefined;
           try {
-            return new URL(event.actionUrl).protocol === 'https:' ? event.actionUrl.trim() : undefined;
+            const parsed = new URL(event.actionUrl.trim());
+            if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
+            return parsed.href;
           } catch {
             return undefined;
           }

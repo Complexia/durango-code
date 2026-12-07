@@ -24,10 +24,11 @@ export type ToolApproval = {
   url?: string;
   /** Auto-review decision metadata when escalated from auto / accept-edits mode. */
   autoReview?: {
-    decision: 'auto_approved' | 'escalated';
+    decision?: string;
     mode?: string;
     triggerType?: string;
     triggerDetail?: string;
+    label?: string;
   };
   /** The rest of the tool input, as JSON. */
   input?: string;

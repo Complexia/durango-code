@@ -11,10 +11,13 @@ import { spawn } from 'node:child_process';
 import { app } from 'electron';
 import {
   antigravityExtraDirsFromArgs,
+  antigravityRunDrivers,
   antigravityStatsFromPromptResult,
   antigravityToolLabel,
+  cancelAntigravityRun,
   createAntigravityAcpDriver,
   isAntigravityVersionAtLeast,
+  steerAntigravityRun,
 } from '../src/main/antigravity-driver.js';
 import {
   antigravityEditDiff,
@@ -381,6 +384,7 @@ const fakeAgent = ({
   attachments = [],
   resumeSessionId = null,
   forkSession = false,
+  requireFork = false,
   extraWorkspaceDirs = [],
   mcpServers = [],
   httpMcpServers = [],
@@ -445,6 +449,7 @@ const fakeAgent = ({
     attachments,
     resumeSessionId,
     forkSession,
+    requireFork,
     accessMode,
     extraWorkspaceDirs,
     mcpServers,
@@ -4245,6 +4250,283 @@ await check('fake: finishPrompt forwards richer turn failure metadata (code, sug
     assert.equal(a403.events.fatalMeta?.actionUrl, 'https://support.google.com/antigravity/appeal');
     assert.equal(a403.events.fatalMeta?.actionLabel, 'Review & appeal');
   });
+});
+
+await check('fake: requireFork fails cleanly with 1.5.23+ upgrade message (never falls back to empty session/new)', async () => {
+  const expectedMsg =
+    'Antigravity CLI 1.5.23 or newer is required for /btw. Update it in Settings → Providers, or run `agy update`.';
+
+  // 1. Missing sessionCapabilities.fork
+  const noCap = fakeAgent({
+    resumeSessionId: 'parent-btw-1',
+    forkSession: true,
+    requireFork: true,
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.22' }, agentCapabilities: { sessionCapabilities: { resume: {} } } };
+      }
+      if (method === 'session/new') return { sessionId: 'should-not-create' };
+      return {};
+    },
+  });
+  await noCap.driver.start();
+  assert.equal(noCap.events.fatal, expectedMsg);
+  assert.equal(noCap.events.resumeFallbacks, 0, 'never triggers resume fallback');
+  assert.equal(noCap.sent.some((m) => m.method === 'session/new' || m.method === 'session/prompt'), false);
+
+  // 2. Advertises fork capability, but session/fork returns -32601 (Method not found)
+  const methodNotFound = fakeAgent({
+    resumeSessionId: 'parent-btw-2',
+    forkSession: true,
+    requireFork: true,
+    respond: (method) => {
+      if (method === 'initialize') {
+        return { agentInfo: { version: '1.5.22' }, agentCapabilities: { sessionCapabilities: { fork: {} } } };
+      }
+      if (method === 'session/fork') return { error: { code: -32601, message: 'Method not found' } };
+      if (method === 'session/new') return { sessionId: 'should-not-create' };
+      return {};
+    },
+  });
+  await methodNotFound.driver.start();
+  assert.equal(methodNotFound.events.fatal, expectedMsg);
+  assert.equal(methodNotFound.events.resumeFallbacks, 0);
+  assert.equal(methodNotFound.sent.some((m) => m.method === 'session/new' || m.method === 'session/prompt'), false);
+});
+
+await check('fake: warm-session -32002 recovery blocks concurrent steer until resent prompt is active and clears pendingResumeSessionId', async () => {
+  const setModelGate = deferred();
+  const recoveredPrompt = deferred();
+  const steerPrompt = deferred();
+  const warmState = {
+    initialized: { agentVersion: '1.5.25', agentCapabilities: {} },
+    sessionId: 'stale-warm-race',
+    pendingResumeSessionId: 'stale-warm-race',
+    currentModelKey: 'gemini-3.8-flash-low:',
+    currentModeId: 'default',
+    availableModes: ['default'],
+  };
+  let promptIndex = 0;
+  let pendingResumeDuringCreate = 'unset';
+  const agent = fakeAgent({
+    resumeSessionId: 'stale-warm-race',
+    sessionState: warmState,
+    steerAcceptWaitMs: 30,
+    respond: (method, params) => {
+      if (method === 'session/new') {
+        pendingResumeDuringCreate = warmState.pendingResumeSessionId;
+        return { sessionId: 'fresh-race-sess' };
+      }
+      if (method === 'session/set_model') return setModelGate.promise;
+      if (method === 'session/set_mode') return {};
+      if (method === 'session/prompt') {
+        promptIndex += 1;
+        if (promptIndex === 1) {
+          assert.equal(params.sessionId, 'stale-warm-race');
+          return { error: { code: -32002, message: 'Session not found' } };
+        }
+        if (promptIndex === 2) {
+          assert.equal(params.sessionId, 'fresh-race-sess');
+          return recoveredPrompt.promise;
+        }
+        return steerPrompt.promise;
+      }
+      return {};
+    },
+  });
+  void agent.driver.start();
+  await tick(30);
+  assert.equal(pendingResumeDuringCreate, null, 'pendingResumeSessionId cleared before session/new');
+  assert.equal(warmState.pendingResumeSessionId, null);
+  assert.equal(warmState.sessionId, 'fresh-race-sess', 'session/new completed while set_model is still pending');
+
+  // While set_model is still in flight during recovery, steer() must be rejected (turnActive === false).
+  const midRecoverySteer = await agent.driver.steer('should not race');
+  assert.equal(midRecoverySteer, false, 'steer is rejected while warm-session recovery has not resent prompt');
+  assert.equal(promptIndex, 1, 'no prompt was sent during mid-recovery steer');
+
+  // Finish recovery setup; once resent prompt is active, steer() succeeds normally.
+  setModelGate.resolve({});
+  await tick(30);
+  assert.equal(promptIndex, 2, 'recovered initial prompt sent');
+  const postRecoverySteer = agent.driver.steer('now safe to steer');
+  await tick(20);
+  recoveredPrompt.resolve({ stopReason: 'end_turn' });
+  assert.equal(await postRecoverySteer, true, 'steer succeeds once resent prompt is active');
+  steerPrompt.resolve({ stopReason: 'end_turn' });
+  await tick(30);
+  assert.equal(agent.events.fatal, null);
+  assert.equal(agent.events.turnEnds.length, 1);
+});
+
+await check('fake: multi-file update.content diff sets fileCount > 1 and is not clobbered by single-file state.diff', async () => {
+  const fileA = path.join(fakeWorkspace, 'multi-a.js');
+  const fileB = path.join(fakeWorkspace, 'multi-b.js');
+  fs.writeFileSync(fileA, 'const a = 1;\nconst keep = 2;\n');
+  fs.writeFileSync(fileB, 'const b = 1;\n');
+  try {
+    const multiFileContent = [
+      { type: 'diff', path: fileA, oldText: 'const a = 1;', newText: 'const a = 10;' },
+      { type: 'diff', path: fileB, oldText: 'const b = 1;', newText: 'const b = 20;' },
+    ];
+    const extracted = extractAntigravityContentDiff(multiFileContent);
+    assert.ok(extracted);
+    assert.equal(extracted.fileCount, 2, 'returns fileCount = 2 for two distinct files');
+    assert.equal(extracted.additions, 2);
+    assert.equal(extracted.deletions, 2);
+    assert.match(extracted.patch ?? '', /multi-a\.js/);
+    assert.match(extracted.patch ?? '', /multi-b\.js/);
+
+    const prompt = deferred();
+    const agent = fakeAgent({ respond: baseRespond([prompt]) });
+    void agent.driver.start();
+    await tick(20);
+
+    // Earlier pending tool_call sets a placed single-file state.diff for fileA.
+    agent.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'multi-edit-1',
+      name: 'edit_file',
+      kind: 'edit',
+      status: 'pending',
+      rawInput: { Path: fileA, Target: 'const a = 1;', Replacement: 'const a = 10;' },
+    });
+    const before = agent.events.activities.get('multi-edit-1');
+    assert.match(before?.diff?.patch ?? '', /multi-a\.js/);
+    assert.doesNotMatch(before?.diff?.patch ?? '', /multi-b\.js/);
+
+    // Completed update delivers a multi-file content diff (fileA + fileB): must NOT be clobbered by single-file state.diff!
+    agent.notify({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'multi-edit-1',
+      name: 'edit_file',
+      kind: 'edit',
+      status: 'completed',
+      content: multiFileContent,
+    });
+    const after = agent.events.activities.get('multi-edit-1');
+    assert.equal(after?.diff?.additions, 2);
+    assert.equal(after?.diff?.deletions, 2);
+    assert.match(after?.diff?.patch ?? '', /multi-a\.js/);
+    assert.match(after?.diff?.patch ?? '', /multi-b\.js/);
+    assert.match(after?.diff?.patch ?? '', /\+const b = 20;/);
+
+    prompt.resolve({ stopReason: 'end_turn' });
+    await tick(20);
+  } finally {
+    fs.rmSync(fileA, { force: true });
+    fs.rmSync(fileB, { force: true });
+  }
+});
+
+await check('fake: unrecognized or missing autoReview.decision never serializes as auto_approved', async () => {
+  const denied = extractAntigravityAutoReview({
+    _meta: {
+      antigravity: {
+        autoReview: { decision: 'denied', mode: 'auto', trigger: { type: 'deny_rule', detail: 'rm -rf' } },
+      },
+    },
+  });
+  assert.equal(denied?.decision, 'denied');
+  const formattedDenied = formatAntigravityAutoReviewReason(denied);
+  assert.equal(formattedDenied?.label, 'Denied · rm -rf');
+  assert.doesNotMatch(formattedDenied?.label ?? '', /Auto-approved/i);
+
+  const deniedNoTrigger = formatAntigravityAutoReviewReason({ decision: 'denied', mode: 'auto' });
+  assert.equal(deniedNoTrigger?.label, 'Denied');
+
+  const prompt = deferred();
+  const agent = fakeAgent({ respond: baseRespond([prompt]) });
+  void agent.driver.start();
+  await tick(20);
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ar-denied',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'failed',
+    _meta: {
+      antigravity: {
+        autoReview: { decision: 'denied', mode: 'auto', trigger: { type: 'deny_rule', detail: 'rm -rf' } },
+      },
+    },
+  });
+  const deniedActivity = agent.events.activities.get('ar-denied');
+  assert.ok(deniedActivity?.autoReview);
+  assert.equal(deniedActivity.autoReview.decision, undefined, 'unrecognized decision is omitted rather than serialized as auto_approved');
+  assert.notEqual(deniedActivity.autoReview.decision, 'auto_approved');
+  assert.equal(deniedActivity.autoReview.label, 'Denied · rm -rf');
+
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'ar-missing-decision',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'completed',
+    _meta: {
+      antigravity: {
+        autoReview: { mode: 'auto', trigger: { type: 'ask_rule', detail: 'git push' } },
+      },
+    },
+  });
+  const missingActivity = agent.events.activities.get('ar-missing-decision');
+  assert.ok(missingActivity?.autoReview);
+  assert.equal(missingActivity.autoReview.decision, undefined);
+  assert.equal(missingActivity.autoReview.label, 'Ask rule');
+
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+});
+
+await check('fake: /btw aside isolation (steer blocked, cancel allowed, agent-turns.js guards & async trackAgentShutdown cleanup)', async () => {
+  // 1. Aside driver in antigravityRunDrivers refuses steerAntigravityRun but still allows cancelAntigravityRun.
+  const prompt = deferred();
+  const aside = fakeAgent({ respond: baseRespond([prompt]) });
+  aside.driver.aside = true;
+  antigravityRunDrivers.set('run-aside-test', aside.driver);
+  try {
+    void aside.driver.start();
+    await tick(20);
+    // Without onUserInput, initialize must NOT advertise elicitation, and interaction_* auto-cancels.
+    const initReq = aside.sent.find((m) => m.method === 'initialize');
+    assert.equal(initReq?.params?.clientCapabilities?.elicitation, undefined, 'aside initialize omits elicitation');
+    aside.ask('q-aside', 'session/request_permission', {
+      toolCall: { toolCallId: 'interaction_aside', title: 'Pick one' },
+      options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+    });
+    await tick(10);
+    assert.deepEqual(aside.answers.find((a) => a.id === 'q-aside')?.result, {
+      outcome: { outcome: 'cancelled' },
+    });
+    assert.equal(aside.driver.getUserInputs().length, 0);
+
+    assert.equal(await steerAntigravityRun('run-aside-test', 'hi'), false, 'steerAntigravityRun skips aside driver');
+    const cancelPromise = cancelAntigravityRun('run-aside-test');
+    await tick(20);
+    assert.ok(aside.sent.some((m) => m.method === 'session/cancel'), 'cancelAntigravityRun cancels aside driver');
+    prompt.resolve({ stopReason: 'cancelled' });
+    assert.equal(await cancelPromise, true);
+  } finally {
+    antigravityRunDrivers.delete('run-aside-test');
+  }
+
+  // 2. Static verification of agent-turns.js /btw isolation, requireFork, and non-blocking cleanup.
+  const agentTurnsSrc = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/main/ipc/agent-turns.js'),
+    'utf8'
+  );
+  assert.match(agentTurnsSrc, /requireFork:\s*Boolean\(input\.aside\s*&&\s*forkWithNativeFlag\)/);
+  assert.match(agentTurnsSrc, /\.\.\.\(input\.spawnedSubagent\s*\|\|\s*input\.aside\s*\?\s*\{\}\s*:\s*\{\s*onUserInput:\s*emitDriverUserInput\s*\}\)/);
+  assert.match(agentTurnsSrc, /onSubagentSpawn:\s*\([^)]*\)\s*=>\s*\{\s*if\s*\(input\.aside\)\s*return;/);
+  assert.match(agentTurnsSrc, /onSubagentDone:\s*\([^)]*\)\s*=>\s*\{\s*if\s*\(input\.aside\)\s*return;/);
+  assert.match(agentTurnsSrc, /onSessionBroken:\s*\(\)\s*=>\s*\{\s*if\s*\(input\.aside\)\s*return;/);
+  assert.match(agentTurnsSrc, /onSessionTitle:\s*\([^)]*\)\s*=>\s*\{\s*if\s*\(input\.aside\)\s*return;/);
+  assert.match(agentTurnsSrc, /acpDriver\.aside\s*=\s*Boolean\(input\.aside\)/);
+  assert.match(agentTurnsSrc, /if\s*\(driver\?\.aside\)\s*return\s*\[\]/);
+  assert.match(agentTurnsSrc, /trackAgentShutdown\(cleanupPromise\)/);
+  assert.match(agentTurnsSrc, /forkedAsideSessionId\s*!==\s*input\.resumeSessionId/);
+  assert.doesNotMatch(agentTurnsSrc, /await\s+killPromise;\s*await\s+removeAntigravitySessionFiles/);
 });
 
 if (process.env.AGY_LIVE === '1') {
