@@ -86,6 +86,7 @@ const FORWARDED_CDP_EVENTS = new Set([
   'Page.domContentEventFired',
   'Page.javascriptDialogOpening',
   'Page.javascriptDialogClosed',
+  'Page.screencastFrame',
   'Target.attachedToTarget',
   'Target.detachedFromTarget',
 ]);
@@ -2372,6 +2373,14 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Runtime.bindingCalled') {
     if (params?.name === RECORDER_BINDING_NAME) {
       handleRecordedBindingEvent(source.tabId, params?.payload);
+    } else if (params?.name === '__durangoShadowNotify') {
+      postNative({
+        event: 'cdp_event',
+        tabId: source.tabId,
+        sessionId: source.sessionId || null,
+        method,
+        params: params || {},
+      });
     }
     return;
   }

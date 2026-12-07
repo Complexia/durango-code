@@ -80,6 +80,7 @@ import {
 } from './browser/ghost-workers.js';
 import { isGhostDomainAllowed } from './browser/ghost-domains.js';
 import { getBrowserCopilotHub, summarizeMutationBlastRadius } from './browser/copilot.js';
+import { startCompositorStream, stopCompositorStream } from './browser/compositor-stream.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
 export {
@@ -298,6 +299,10 @@ export const BROWSER_TOOLS = [
           maximum: 500,
           description: 'Optional maximum number of non-empty lines to return in `mode: "text"` (ideal for compact top-N excerpts).',
         },
+        live_stream: {
+          type: 'boolean',
+          description: 'Start (true) or stop (false) the 2–5fps in-RAM live compositor frame buffer on this tab so subsequent visual captures have 0ms wait.',
+        },
       },
       additionalProperties: false,
     },
@@ -320,6 +325,10 @@ export const BROWSER_TOOLS = [
           type: 'array',
           items: { type: 'string', enum: ['Alt', 'Control', 'Meta', 'Shift'] },
           description: 'Modifier keys held during the click.',
+        },
+        spatial_fallback: {
+          type: 'boolean',
+          description: 'Use fast multimodal spatial GUI grounding if semantic DOM targeting finds no match (ideal for <canvas>, WebGL, maps, or unlabelled icons; auto-enabled on canvas pages unless false).',
         },
         snapshot: snapshotDefaultTrueProperty,
       },
@@ -1786,6 +1795,11 @@ const runBrowserToolUnscrubbed = async (
               };
             }
             const notes = [];
+            if (args.live_stream === true) {
+              await startCompositorStream(tab).catch(() => {});
+            } else if (args.live_stream === false) {
+              await stopCompositorStream(tab).catch(() => {});
+            }
             if (tab.controller === 'user' && tab.ownerKey !== USER_OWNER) notes.push('(The user is controlling this tab; you can read it but not act on it.)');
             if (tab.backend === 'chrome' && tab.openedBy === 'user' && !tab.sharedByUser) {
               notes.push('(This is a user Chrome tab: read-only until they click "Let agent use this tab" in the Durango Chrome extension popup.)');

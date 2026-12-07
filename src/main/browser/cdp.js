@@ -31,6 +31,8 @@ export const createCdp = (
     onNetworkFailed,
     onTargetAttached,
     onTargetDetached,
+    onScreencastFrame,
+    onShadowDirty,
     onDetach,
     onAutoAttachChange,
     hasOpenDialog,
@@ -85,6 +87,12 @@ export const createCdp = (
       onTargetAttached?.(params, sessionId || null);
     } else if (method === 'Target.detachedFromTarget') {
       onTargetDetached?.(params);
+    } else if (method === 'Page.screencastFrame') {
+      onScreencastFrame?.(params);
+    } else if (method === 'Runtime.bindingCalled') {
+      if (params?.name === '__durangoShadowNotify') {
+        onShadowDirty?.(params);
+      }
     }
   };
 
@@ -98,6 +106,28 @@ export const createCdp = (
     if (attachPromise) return attachPromise;
     attachPromise = (async () => {
       if (webContents.isDestroyed()) throw new Error('The tab is closed.');
+      // A brand-new WebContentsView that has never navigated has no renderer process
+      // yet (OS PID 0) and will not answer CDP domain enables. Give it an initial
+      // blank document first, without interrupting adopted popups or target="_blank"
+      // windows (which already have a renderer or pending navigation).
+      const hasNoRenderer =
+        typeof webContents.getOSProcessId === 'function' && webContents.getOSProcessId() === 0;
+      const hasPendingNav =
+        typeof webContents.navigationHistory?.getPendingIndex === 'function' &&
+        webContents.navigationHistory.getPendingIndex() >= 0;
+      if (
+        hasNoRenderer &&
+        !hasPendingNav &&
+        !webContents.opener &&
+        typeof webContents.getURL === 'function' &&
+        !webContents.getURL() &&
+        typeof webContents.isLoading === 'function' &&
+        !webContents.isLoading() &&
+        typeof webContents.loadURL === 'function'
+      ) {
+        await webContents.loadURL('about:blank').catch(() => {});
+        if (webContents.isDestroyed()) throw new Error('The tab is closed.');
+      }
       if (!dbg.isAttached()) {
         try {
           dbg.attach('1.3');
@@ -120,25 +150,32 @@ export const createCdp = (
         )
       );
       // Enable again on the next command once the page has a renderer.
-      if (!complete) queueMicrotask(() => { attachPromise = null; });
-      if (!hasOpenDialog?.()) {
-        try {
-          await withTimeout(
-            dbg.sendCommand('Target.setAutoAttach', {
-              autoAttach: true,
-              waitForDebuggerOnStart: false,
-              flatten: true,
-            }),
-            ATTACH_STEP_TIMEOUT_MS,
-            'Target.setAutoAttach'
-          );
-          onAutoAttachChange?.(true);
-        } catch {}
+      if (!complete) {
+        queueMicrotask(() => { attachPromise = null; });
+        return;
       }
-      try {
-        const tree = await withTimeout(dbg.sendCommand('Page.getFrameTree', {}), ATTACH_STEP_TIMEOUT_MS, 'Page.getFrameTree');
-        mainFrameId = tree?.frameTree?.frame?.id ?? null;
-      } catch {}
+      await Promise.all([
+        !hasOpenDialog?.()
+          ? withTimeout(
+              dbg.sendCommand('Target.setAutoAttach', {
+                autoAttach: true,
+                waitForDebuggerOnStart: false,
+                flatten: true,
+              }),
+              ATTACH_STEP_TIMEOUT_MS,
+              'Target.setAutoAttach'
+            )
+              .then(() => {
+                onAutoAttachChange?.(true);
+              })
+              .catch(() => {})
+          : Promise.resolve(),
+        withTimeout(dbg.sendCommand('Page.getFrameTree', {}), ATTACH_STEP_TIMEOUT_MS, 'Page.getFrameTree')
+          .then((tree) => {
+            mainFrameId = tree?.frameTree?.frame?.id ?? null;
+          })
+          .catch(() => {}),
+      ]);
     })();
     attachPromise.catch(() => {
       attachPromise = null;
@@ -168,5 +205,14 @@ export const createCdp = (
     onDetach?.('detached');
   };
 
-  return { attach, send, sendToSession, detach, get mainFrameId() { return mainFrameId; } };
+  const hasShadowDirtyListener = typeof onShadowDirty === 'function';
+
+  return {
+    attach,
+    send,
+    sendToSession,
+    detach,
+    hasShadowDirtyListener,
+    get mainFrameId() { return mainFrameId; },
+  };
 };

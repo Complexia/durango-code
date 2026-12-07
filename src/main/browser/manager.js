@@ -45,7 +45,8 @@ import {
   setBrowserDownloadHandlers,
 } from './security.js';
 import { answerTabDialog, computeCdpScreenshotClip, createTabTelemetry, describeNavigation, navigationTimeout, settlePendingPress, snapshotTab, waitForNavigation } from './actions.js';
-import { invalidateShadowEngine } from './shadow-engine.js';
+import { invalidateShadowEngine, markShadowEngineDirty } from './shadow-engine.js';
+import { handleScreencastFrame, stopCompositorStream } from './compositor-stream.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
 const WARM_POOL_DEFAULT_SIZE = 1;
@@ -379,6 +380,8 @@ export const createBrowserManager = ({
       onNetworkFailed: (params) => hooks.current?.onNetworkFailed?.(params),
       onTargetAttached: (params, parentSessionId) => hooks.current?.onTargetAttached?.(params, parentSessionId),
       onTargetDetached: (params) => hooks.current?.onTargetDetached?.(params),
+      onScreencastFrame: (params) => hooks.current?.onScreencastFrame?.(params),
+      onShadowDirty: (params) => hooks.current?.onShadowDirty?.(params),
     });
     wc.loadURL('about:blank').catch(() => {});
     void entry.cdp.attach().catch(() => {});
@@ -629,6 +632,7 @@ export const createBrowserManager = ({
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
         if (!tab.guestDialogs?.installed) tab.dialog = null;
+        void stopCompositorStream(tab).catch(() => {});
         invalidateRefs(tab.refs, 'detached');
       },
       onDialog: (dialog) => {
@@ -747,6 +751,12 @@ export const createBrowserManager = ({
           tab.oopifOwnerNodes.delete(params.sessionId);
           tab.enabledOopifSessions.delete(params.sessionId);
         }
+      },
+      onScreencastFrame: (params) => {
+        handleScreencastFrame(tab, params);
+      },
+      onShadowDirty: () => {
+        markShadowEngineDirty(tab);
       },
     };
     if (warmEntry) {

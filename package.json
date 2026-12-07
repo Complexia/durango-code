@@ -55,6 +55,8 @@
     "test:browser-api": "node --no-warnings scripts/test-browser-api.mjs",
     "test:browser-turbo-ghost": "node --no-warnings scripts/test-browser-turbo-ghost.mjs",
     "test:browser-copilot": "node --no-warnings scripts/test-browser-copilot.mjs",
+    "test:browser-vision-stream": "node --no-warnings scripts/test-browser-vision-stream.mjs",
+    "test:browser-benchmarks": "node scripts/run-electron-test.mjs scripts/test-browser-benchmarks.mjs",
     "test:browser-playbooks": "node --no-warnings scripts/test-browser-playbooks.mjs",
     "test:browser-motor-cortex": "node --no-warnings scripts/test-browser-motor-cortex.mjs",
     "test:chrome-bridge": "node --no-warnings scripts/test-chrome-bridge.mjs",

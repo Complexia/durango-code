@@ -8,6 +8,9 @@
 //   to DOM elements (uses WeakMap/WeakRef), ZERO bridge back to page JavaScript.
 
 export const SHADOW_WORLD_NAME = 'durango_shadow_v1';
+export const SHADOW_NOTIFY_BINDING = '__durangoShadowNotify';
+
+const SHADOW_PUSH_CACHE_TTL_MS = 2_500;
 
 const SHADOW_CONTEXT_ERROR_RE =
   /execution context was destroyed|cannot find context|inspected target navigated|frame was detached|no frame for given id|unique context id not found|context with specified id/i;
@@ -17,11 +20,16 @@ export const isShadowContextError = (err) =>
 
 // Self-contained isolated-world runtime installed as `globalThis.__durangoShadow`.
 export const SHADOW_RUNTIME_SOURCE = `(() => {
-  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 4) {
+  if (globalThis.__durangoShadow && globalThis.__durangoShadow.version === 5) {
     if (typeof globalThis.__durangoShadow.onReuse === 'function') {
       globalThis.__durangoShadow.onReuse();
     }
-    return { ok: true, version: 4, reused: true };
+    return {
+      ok: true,
+      version: 5,
+      reused: true,
+      pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
+    };
   }
 
   const PLAIN_TEXT_MAX = 8000;
@@ -208,10 +216,63 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   const isOurOverlayNode = (node) =>
     Boolean(node && node.nodeType === 1 && typeof node.id === 'string' && node.id.startsWith('__durango_'));
 
+  const nextFrame = (cb) => {
+    let fired = false;
+    let rafId = null;
+    const finish = () => {
+      if (fired) return;
+      fired = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(rafId); } catch {}
+      }
+      clearTimeout(timerId);
+      cb();
+    };
+    const timerId = setTimeout(finish, 16);
+    if (typeof requestAnimationFrame === 'function') {
+      try { rafId = requestAnimationFrame(finish); } catch {}
+    }
+    return () => {
+      fired = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(rafId); } catch {}
+      }
+      clearTimeout(timerId);
+    };
+  };
+
+  let cancelPushNotify = null;
+  const cancelPendingPushNotify = () => {
+    if (cancelPushNotify) {
+      cancelPushNotify();
+      cancelPushNotify = null;
+    }
+  };
+
+  const schedulePushNotify = () => {
+    if (cancelPushNotify) return;
+    if (typeof globalThis.__durangoShadowNotify !== 'function') return;
+    cancelPushNotify = nextFrame(() => {
+      cancelPushNotify = null;
+      if (!dirty) return;
+      try {
+        if (typeof globalThis.__durangoShadowNotify === 'function') {
+          globalThis.__durangoShadowNotify(String(snapshotVersion));
+        }
+      } catch {}
+    });
+  };
+
+  const markDirtyInternal = () => {
+    const wasClean = !dirty;
+    dirty = true;
+    if (wasClean) schedulePushNotify();
+  };
+
   const notifyMutation = () => {
     mutationSeq += 1;
     lastMutationAt = Date.now();
-    dirty = true;
+    markDirtyInternal();
     for (const fn of settleListeners) {
       try { fn('mutation'); } catch {}
     }
@@ -264,20 +325,24 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   ensureObserver();
 
   try {
-    const markInteractiveChange = () => { dirty = true; mutationSeq += 1; lastMutationAt = Date.now(); };
+    const markInteractiveChange = () => { mutationSeq += 1; lastMutationAt = Date.now(); markDirtyInternal(); };
     document.addEventListener('input', markInteractiveChange, { capture: true, passive: true });
     document.addEventListener('change', markInteractiveChange, { capture: true, passive: true });
-    document.addEventListener('focusin', () => { dirty = true; }, { capture: true, passive: true });
-    document.addEventListener('focusout', () => { dirty = true; }, { capture: true, passive: true });
+    document.addEventListener('focusin', markDirtyInternal, { capture: true, passive: true });
+    document.addEventListener('focusout', markDirtyInternal, { capture: true, passive: true });
+    document.addEventListener('scroll', markDirtyInternal, { capture: true, passive: true });
+    window.addEventListener('scroll', markDirtyInternal, { capture: true, passive: true });
+    window.addEventListener('resize', markDirtyInternal, { passive: true });
     window.addEventListener('pagehide', () => {
       pageHidden = true;
+      markDirtyInternal();
       for (const fn of settleListeners) {
         try { fn('pagehide'); } catch {}
       }
     }, { capture: true });
     window.addEventListener('pageshow', () => {
       pageHidden = false;
-      dirty = true;
+      markDirtyInternal();
     }, { capture: true });
   } catch {}
 
@@ -937,6 +1002,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
 
     snapshotVersion += 1;
     dirty = false;
+    cancelPendingPushNotify();
     lastActiveEl = activeEl;
     trackedFormControls = nextTrackedFormControls;
     formFingerprintOverflow = nextFormOverflow;
@@ -995,31 +1061,6 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       }
     } catch {}
     return false;
-  };
-
-  const nextFrame = (cb) => {
-    let fired = false;
-    let rafId = null;
-    const finish = () => {
-      if (fired) return;
-      fired = true;
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        try { cancelAnimationFrame(rafId); } catch {}
-      }
-      clearTimeout(timerId);
-      cb();
-    };
-    const timerId = setTimeout(finish, 16);
-    if (typeof requestAnimationFrame === 'function') {
-      try { rafId = requestAnimationFrame(finish); } catch {}
-    }
-    return () => {
-      fired = true;
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        try { cancelAnimationFrame(rafId); } catch {}
-      }
-      clearTimeout(timerId);
-    };
   };
 
   const settle = (opts = {}) => new Promise((resolve) => {
@@ -1229,7 +1270,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     }
     if (opts.isSecret) {
       taintedSids.add(Number(sid));
-      dirty = true;
+      markDirtyInternal();
     }
     const isPassword = el.tagName === 'INPUT' && type === 'password';
     return { ok: true, isPassword, isContentEditable: Boolean(el.isContentEditable), mutationSeq };
@@ -1299,7 +1340,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     }
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    dirty = true;
+    markDirtyInternal();
     mutationSeq += 1;
     return {
       ok: true,
@@ -1365,7 +1406,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         else el.value = nextVal;
         dispatchInputChange(el);
         if (op.isSecret) taintedSids.add(Number(op.sid));
-        dirty = true;
+        markDirtyInternal();
         mutationSeq += 1;
         lastMutationAt = Date.now();
         results.push({ ref: op.ref, ok: true, isPassword: tag === 'INPUT' && type === 'password' });
@@ -1408,7 +1449,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
             try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
           }
           el.click();
-          dirty = true;
+          markDirtyInternal();
           mutationSeq += 1;
           lastMutationAt = Date.now();
         }
@@ -1602,18 +1643,18 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     const id = Number(sid);
     if (!Number.isFinite(id)) return false;
     taintedSids.add(id);
-    dirty = true;
+    markDirtyInternal();
     return true;
   };
 
   const markDirty = () => {
-    dirty = true;
+    markDirtyInternal();
     return true;
   };
 
   const onReuse = () => {
     pageHidden = false;
-    dirty = true;
+    markDirtyInternal();
     ensureObserver();
   };
 
@@ -1949,7 +1990,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
   };
 
   globalThis.__durangoShadow = {
-    version: 4,
+    version: 5,
     getElement,
     snapshot,
     extractText,
@@ -1967,12 +2008,47 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     getMutationSeq: () => mutationSeq,
   };
 
-  return { ok: true, version: 4, reused: false };
+  return {
+    ok: true,
+    version: 5,
+    reused: false,
+    pushSupported: typeof globalThis.__durangoShadowNotify === 'function',
+  };
 })()`;
 
 // Deduplicates concurrent isolated-world creation per tab.
 const pendingInits = new WeakMap();
 let nextShadowWorldEpoch = 1;
+
+const currentTabUrl = (tab) => {
+  if (typeof tab?.getUrl === 'function') return tab.getUrl() || '';
+  if (typeof tab?.url === 'string') return tab.url;
+  try {
+    return tab?.view?.webContents?.getURL?.() || '';
+  } catch {
+    return '';
+  }
+};
+
+const currentTabTitle = (tab) => {
+  if (typeof tab?.getTitle === 'function') return tab.getTitle() || '';
+  if (typeof tab?.title === 'string') return tab.title;
+  try {
+    return tab?.view?.webContents?.getTitle?.() || '';
+  } catch {
+    return '';
+  }
+};
+
+const isCurrentTabLoading = (tab) => {
+  if (typeof tab?.loading === 'boolean') return tab.loading;
+  if (typeof tab?.isLoading === 'function') return Boolean(tab.isLoading());
+  try {
+    return Boolean(tab?.view?.webContents?.isLoading?.());
+  } catch {
+    return false;
+  }
+};
 
 export const isShadowEngineAttached = (tab) => {
   const sw = tab?.shadowWorld;
@@ -1982,10 +2058,20 @@ export const isShadowEngineAttached = (tab) => {
   return true;
 };
 
+export const markShadowEngineDirty = (tab) => {
+  if (!tab) return;
+  tab.shadowDirty = true;
+};
+
 export const invalidateShadowEngine = (tab) => {
   if (!tab) return;
   tab.shadowWorld = null;
   tab.shadowLastTree = null;
+  tab.shadowDirty = true;
+  tab.shadowPushEnabled = false;
+  tab.shadowLastTreeAt = 0;
+  tab.shadowLastTreeUrl = '';
+  tab.shadowLastTaintedKey = '';
 };
 
 /**
@@ -2030,6 +2116,19 @@ export const ensureShadowEngine = async (tab, { timeoutMs = 2_000 } = {}) => {
       if (typeof contextId !== 'number') return null;
       if (tab.dialog || (tab.navEpoch ?? 0) !== targetEpoch) return null;
 
+      let addBindingOk = false;
+      try {
+        await tab.cdp.send(
+          'Runtime.addBinding',
+          {
+            name: SHADOW_NOTIFY_BINDING,
+            executionContextName: SHADOW_WORLD_NAME,
+          },
+          Math.min(1_500, timeoutMs)
+        );
+        addBindingOk = true;
+      } catch {}
+
       const install = await tab.cdp
         .send(
           'Runtime.evaluate',
@@ -2050,6 +2149,15 @@ export const ensureShadowEngine = async (tab, { timeoutMs = 2_000 } = {}) => {
       const shadowWorld = { contextId, navEpoch: targetEpoch, mainFrameId: frameId, epoch };
       tab.shadowWorld = shadowWorld;
       tab.shadowLastTree = null;
+      tab.shadowLastTreeAt = 0;
+      tab.shadowLastTreeUrl = '';
+      tab.shadowLastTaintedKey = '';
+      tab.shadowDirty = true;
+      tab.shadowPushEnabled = Boolean(
+        addBindingOk &&
+          install.result.value.pushSupported === true &&
+          tab.cdp?.hasShadowDirtyListener !== false
+      );
       return shadowWorld;
     } catch {
       return null;
@@ -2127,14 +2235,59 @@ export const evalInShadowWorld = async (
 
 export const shadowSnapshot = async (
   tab,
-  { knownVersion = 0, secretTaintedSids = [], force = false, timeoutMs = 3_000 } = {}
+  { knownVersion = 0, secretTaintedSids = [], force = false, forceFresh = false, timeoutMs = 3_000 } = {}
 ) => {
+  const taintedList = Array.isArray(secretTaintedSids) ? secretTaintedSids : [];
+  const taintedKey =
+    taintedList.length > 0
+      ? taintedList
+          .map(Number)
+          .filter(Number.isFinite)
+          .sort((a, b) => a - b)
+          .join(',')
+      : '';
+  const tabUrl = currentTabUrl(tab);
+  const loading = isCurrentTabLoading(tab);
+  const curEpoch = tab?.navEpoch ?? 0;
+
+  if (
+    forceFresh !== true &&
+    force !== true &&
+    tab?.shadowPushEnabled === true &&
+    tab.shadowDirty === false &&
+    tab.shadowLastTree &&
+    !loading &&
+    !tab.dialog &&
+    tab.shadowLastTreeUrl === tabUrl &&
+    (tab.shadowLastTaintedKey ?? '') === taintedKey &&
+    Date.now() - (tab.shadowLastTreeAt || 0) < SHADOW_PUSH_CACHE_TTL_MS
+  ) {
+    const cached = tab.shadowLastTree;
+    const isWrapped = Boolean(cached && !Array.isArray(cached) && Array.isArray(cached.tree));
+    const epochMatches = !isWrapped || cached.navEpoch === undefined || cached.navEpoch === curEpoch;
+    if (epochMatches) {
+      const tree = isWrapped ? cached.tree : cached;
+      const version =
+        isWrapped && typeof cached.version === 'number' ? cached.version : Number(knownVersion) || 0;
+      return {
+        unchanged: Boolean(knownVersion && version && Number(knownVersion) === version),
+        version,
+        url: (isWrapped && cached.url) || tabUrl,
+        title: isWrapped && cached.title !== undefined ? cached.title : currentTabTitle(tab),
+        iframeCount: 0,
+        tree,
+        cached: true,
+        zeroRpc: true,
+      };
+    }
+  }
+
   const world = await ensureShadowEngine(tab, { timeoutMs: Math.min(2_000, timeoutMs) });
   if (!world) return null;
   const payload = JSON.stringify({
     knownVersion: Number(knownVersion) || 0,
-    secretTaintedSids: Array.isArray(secretTaintedSids) ? secretTaintedSids : [],
-    force: Boolean(force),
+    secretTaintedSids: taintedList,
+    force: Boolean(force || forceFresh),
   });
   const res = await evalInShadowWorld(
     tab,
@@ -2142,6 +2295,24 @@ export const shadowSnapshot = async (
     { returnByValue: true, timeoutMs, retryOnce: true, autoAttach: true }
   );
   if (!res.ok || !res.value || typeof res.value !== 'object') return null;
+  if (res.value.iframeCount === 0) {
+    const postEpoch = tab.navEpoch ?? 0;
+    if (Array.isArray(res.value.tree)) {
+      tab.shadowLastTree = {
+        version: res.value.version,
+        navEpoch: postEpoch,
+        tree: res.value.tree,
+        url: res.value.url,
+        title: res.value.title,
+      };
+    }
+    if (Array.isArray(res.value.tree) || (res.value.unchanged && tab.shadowLastTree)) {
+      tab.shadowLastTreeAt = Date.now();
+      tab.shadowLastTreeUrl = currentTabUrl(tab);
+      tab.shadowLastTaintedKey = taintedKey;
+      tab.shadowDirty = false;
+    }
+  }
   return res.value;
 };
 

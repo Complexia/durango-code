@@ -20,6 +20,8 @@ import {
   sanitizeCapturedUrl,
 } from './network-capture.js';
 import { createApiEndpointIndex } from './api-shortcut.js';
+import { getLiveCompositorFrame } from './compositor-stream.js';
+import { groundSpatialTarget, isVisualOrCanvasPage } from './spatial-grounding.js';
 import {
   isShadowEngineAttached,
   resolveShadowBackendNodeId,
@@ -2113,19 +2115,58 @@ export const clickAction = async (tab, args) => {
     args.ref === undefined &&
     !hasSemanticTarget(args);
   await tab.ensureAwake?.();
-  const resolved = hasPoint ? null : await resolveRefOrSemantic(tab, args, { kind: 'click' });
-  if (!hasPoint && !resolved) {
+  let resolved = null;
+  let spatialMatch = null;
+  if (!hasPoint) {
+    try {
+      resolved = await resolveRefOrSemantic(tab, args, { kind: 'click' });
+    } catch (semanticErr) {
+      const targetQuery = String(args.query || args.name || '').trim();
+      const canSpatial =
+        Boolean(targetQuery) &&
+        args.ref === undefined &&
+        args.spatial_fallback !== false &&
+        (args.spatial_fallback === true ||
+          isVisualOrCanvasPage({
+            outlineText: tab.lastSnapshotText || '',
+            interactiveCount: tab.refs?.map?.size ?? 0,
+          }));
+      if (!canSpatial) throw semanticErr;
+      const grounded = await groundSpatialTarget({
+        tab,
+        target: targetQuery,
+        captureFrame: async (t) => {
+          const shot = await captureScreenshot(t, { annotate: false });
+          return {
+            data: shot.data,
+            mimeType: shot.mimeType || 'image/jpeg',
+            viewportWidth: shot.viewportWidth || shot.width || 1280,
+            viewportHeight: shot.viewportHeight || shot.height || 800,
+          };
+        },
+      }).catch(() => null);
+      if (!grounded?.ok || !grounded.found) throw semanticErr;
+      spatialMatch = grounded;
+    }
+  }
+  if (!hasPoint && !resolved && !spatialMatch) {
     throw new Error('browser_click needs a `ref` from browser_snapshot, a semantic target (`query`/`role`/`name`), or `x` and `y`.');
   }
   const target = hasPoint
     ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
-    : await elementPointForRef(tab, resolved.ref, { checkOcclusion: true });
+    : spatialMatch
+      ? { x: spatialMatch.x, y: spatialMatch.y }
+      : await elementPointForRef(tab, resolved.ref, { checkOcclusion: true });
   const before = captureNavState(tab, {
     beforeMutationSeq: typeof target.mutationSeq === 'number' ? target.mutationSeq : null,
   });
   await dispatchClick(tab, { ...target, button: args.button, double: args.double === true, modifiers: args.modifiers });
   await settleAfterAction(tab, 5_000, before);
-  const what = hasPoint ? `(${target.x}, ${target.y})` : resolved.matchedLabel || resolved.ref;
+  const what = hasPoint
+    ? `(${target.x}, ${target.y})`
+    : spatialMatch
+      ? `${spatialMatch.label || args.query || args.name} via spatial grounding (${target.x}, ${target.y})`
+      : resolved.matchedLabel || resolved.ref;
   return `${args.double ? 'Double-clicked' : 'Clicked'} ${what} in tab ${tab.id}. Now at ${pageLine(tab)}.${tab.dialog ? ` A ${tab.dialog.type} dialog is open: ${JSON.stringify(tab.dialog.message)}. Answer it with browser_dialog.` : ''}`;
 };
 
@@ -4645,6 +4686,37 @@ export const captureScreenshot = async (tab, { directory, annotate = false, regi
     throw new Error(
       'Screenshot refused: a secret (dsr_…) was passed to browser_evaluate on this page and cannot be safely masked before persisting screenshot pixels. Navigate to another page first.'
     );
+  }
+
+  // 0ms Live Compositor Frame Buffer fast path when streaming is warm and no overlays/crops/masks apply.
+  if (!annotate && !region && (!tab.secretTaintedNodes || tab.secretTaintedNodes.size === 0)) {
+    const live = getLiveCompositorFrame(tab);
+    if (live?.data) {
+      const jpeg = Buffer.from(live.data, 'base64');
+      let filePath = '';
+      if (directory) {
+        await fs.mkdir(directory, { recursive: true });
+        filePath = path.join(directory, `${tab.id}-${Date.now()}.jpg`);
+        await fs.writeFile(filePath, jpeg);
+      }
+      const dims = jpegDimensions(jpeg) || {
+        width: live.viewportWidth || tab.viewport?.width || 1280,
+        height: live.viewportHeight || tab.viewport?.height || 800,
+      };
+      return {
+        filePath,
+        data: live.data,
+        mimeType: live.mimeType || 'image/jpeg',
+        width: dims.width,
+        height: dims.height,
+        ...(live.viewportWidth && live.viewportHeight
+          ? { viewportWidth: live.viewportWidth, viewportHeight: live.viewportHeight }
+          : {}),
+        maskedSecret: false,
+        fromLiveBuffer: true,
+        frameAgeMs: live.ageMs,
+      };
+    }
   }
 
   let shadowOverlayId = null;

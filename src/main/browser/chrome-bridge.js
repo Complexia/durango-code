@@ -34,7 +34,8 @@ import {
   redactJsonSecrets,
   sanitizeCapturedUrl,
 } from './network-capture.js';
-import { invalidateShadowEngine } from './shadow-engine.js';
+import { SHADOW_NOTIFY_BINDING, invalidateShadowEngine, markShadowEngineDirty } from './shadow-engine.js';
+import { handleScreencastFrame, stopCompositorStream } from './compositor-stream.js';
 import { compileTrajectoryToPlaybook, savePlaybook } from './playbooks.js';
 import { disableTurboMode, enableTurboMode, waitForTurboLandmark } from './turbo.js';
 
@@ -1718,6 +1719,7 @@ export const createChromeBridge = ({
         tab.oopifOwnerNodes.clear();
         tab.dialog = null;
         invalidateShadowEngine(tab);
+        void stopCompositorStream(tab).catch(() => {});
         tab.inFlightNetwork?.clear();
         invalidateRefs(tab.refs, 'detached');
         if (message.reason === 'canceled_by_user') {
@@ -1733,6 +1735,14 @@ export const createChromeBridge = ({
       const tab = id ? tabs.get(id) : null;
       if (!tab) return;
       const { method, params = {}, sessionId = null } = message;
+      if (method === 'Page.screencastFrame' && !sessionId) {
+        handleScreencastFrame(tab, params);
+        return;
+      }
+      if (method === 'Runtime.bindingCalled' && !sessionId && params?.name === SHADOW_NOTIFY_BINDING) {
+        markShadowEngineDirty(tab);
+        return;
+      }
       if (method === 'Page.frameRequestedNavigation' && !sessionId) {
         if (!tab.mainFrameId || !params.frameId || params.frameId === tab.mainFrameId) {
           tab.navEpoch = (tab.navEpoch ?? 0) + 1;
