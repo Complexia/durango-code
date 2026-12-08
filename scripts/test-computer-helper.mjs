@@ -157,6 +157,42 @@ if (hasSwiftc) {
     });
     assert.equal(enter.ok, true);
     assert.equal(enter.keyCode, 36);
+
+    const plusAlias = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'press',
+      key: 'Cmd+Plus',
+    });
+    assert.equal(plusAlias.ok, true);
+    assert.equal(plusAlias.keyCode, 24);
+    assert.ok(plusAlias.modifiers > 0);
+
+    const plusRaw = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'press',
+      key: 'Cmd++',
+    });
+    assert.equal(plusRaw.ok, true);
+    assert.equal(plusRaw.keyCode, 24);
+
+    const minusAlias = runJson(['input', '--stdin-json', '--dry-run'], {
+      op: 'press',
+      key: 'Cmd+Minus',
+    });
+    assert.equal(minusAlias.ok, true);
+    assert.equal(minusAlias.keyCode, 27);
+
+    // select-file dry-run validation (tilde expansion + relative path rejection)
+    const sfDry = runJson(['select-file', '--stdin-json', '--dry-run'], {
+      paths: ['~/Desktop/example.png'],
+    });
+    assert.equal(sfDry.ok, true);
+    assert.equal(sfDry.dryRun, true);
+    assert.ok(sfDry.selected.startsWith('/'), 'tilde path should expand to absolute path');
+
+    const sfRel = runJson(['select-file', '--stdin-json', '--dry-run'], {
+      paths: ['relative/file.png'],
+    });
+    assert.equal(sfRel.ok, false);
+    assert.match(String(sfRel.error || ''), /absolute path/i);
   }
 
   // --- input-batch dry-run & validation -------------------------------------

@@ -245,7 +245,11 @@ export const COMPUTER_TOOLS = [
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Local file paths for action="select_file" in an active macOS Open/Save dialog.',
+          description: 'Local file path(s) for action="select_file" in an active macOS Open/Save dialog.',
+        },
+        path: {
+          type: 'string',
+          description: 'Single local file path alias for action="select_file" (equivalent to `paths: [path]`).',
         },
         description: {
           type: 'string',
@@ -1027,11 +1031,14 @@ export const createComputerManager = ({
       }
       case 'select_file': {
         const paths = args.paths ?? (args.path ? [args.path] : []);
+        const fileAppName = args.name ?? args.app;
         const res = await ctx.dispatch('selectFile', [
           paths,
           {
             ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
             ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+            ...(args.bundle_id ?? args.bundleId ? { bundleId: args.bundle_id ?? args.bundleId } : {}),
+            ...(fileAppName ? { name: fileAppName } : {}),
           },
         ]);
         return { ok: true, value: res, text: JSON.stringify(res) };
@@ -1305,14 +1312,22 @@ export const createComputerManager = ({
         return `return await computer.menu(${JSON.stringify(args.menu_path)}, ${JSON.stringify(opts)});`;
       }
       case 'select_file': {
-        if (!Array.isArray(args.paths) || args.paths.length === 0) {
-          throw new Error('action="select_file" requires a non-empty `paths` array.');
+        const filePaths =
+          Array.isArray(args.paths) && args.paths.length > 0
+            ? args.paths
+            : typeof args.path === 'string' && args.path.trim()
+              ? [args.path.trim()]
+              : [];
+        if (filePaths.length === 0) {
+          throw new Error('action="select_file" requires a non-empty `paths` array (or `path`).');
         }
         const opts = {
           ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
           ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+          ...(args.bundle_id ? { bundleId: args.bundle_id } : {}),
+          ...(args.name ? { name: args.name } : {}),
         };
-        return `return await computer.selectFile(${JSON.stringify(args.paths)}, ${JSON.stringify(opts)});`;
+        return `return await computer.selectFile(${JSON.stringify(filePaths)}, ${JSON.stringify(opts)});`;
       }
       case 'ocr': {
         const opts = {

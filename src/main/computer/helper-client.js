@@ -927,7 +927,7 @@ export const createHelperClient = ({
     });
   };
 
-  const selectFile = ({ paths, pid, windowId, allowedApps, timeoutMs, signal } = {}) => {
+  const selectFile = ({ paths, pid, windowId, bundleId, name, app: appName, allowedApps, timeoutMs, signal } = {}) => {
     const list = Array.isArray(paths) ? paths.filter(Boolean).map(String) : [];
     if (list.length === 0) {
       return Promise.reject(new Error('selectFile requires at least one file path.'));
@@ -935,12 +935,20 @@ export const createHelperClient = ({
     const payload = { paths: list };
     if (Number.isInteger(pid) && pid > 0) payload.pid = pid;
     if (Number.isInteger(windowId) && windowId > 0) payload.windowId = windowId;
+    if (typeof bundleId === 'string' && bundleId.trim()) payload.bundleId = bundleId.trim();
+    const resolvedName =
+      typeof name === 'string' && name.trim()
+        ? name.trim()
+        : typeof appName === 'string' && appName.trim()
+          ? appName.trim()
+          : '';
+    if (resolvedName) payload.name = resolvedName;
     if (Array.isArray(allowedApps) && allowedApps.length > 0) payload.allowedApps = allowedApps;
     return runCommand(['select-file', '--stdin-json'], {
       stdinJson: payload,
       daemonCmd: 'select-file',
       daemonPayload: payload,
-      timeoutMs: timeoutMs ?? Math.max(defaultTimeoutMs, 15_000),
+      timeoutMs: timeoutMs ?? Math.max(defaultTimeoutMs, 20_000),
       signal,
       mutating: true,
       terminateOnAbort: true,

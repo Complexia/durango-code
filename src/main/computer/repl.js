@@ -155,6 +155,22 @@ const KEY_ALIASES = {
   end: 'End',
   pageup: 'PageUp',
   pagedown: 'PageDown',
+  plus: '+',
+  minus: '-',
+  equal: '=',
+  equals: '=',
+  slash: '/',
+  backslash: '\\',
+  comma: ',',
+  period: '.',
+  semicolon: ';',
+  quote: "'",
+  apostrophe: "'",
+  backtick: '`',
+  backquote: '`',
+  grave: '`',
+  bracketleft: '[',
+  bracketright: ']',
 };
 
 /**
@@ -768,7 +784,11 @@ export const createComputerReplManager = ({
       throw new Error('Target must be a snapshot ref ("e12"), semantic query ({ query, role, name }), or { x, y } coordinates.');
     };
 
-    const resolveTargetWithSemantics = async (call, target, { allowNull = false, windowId, app } = {}) => {
+    const resolveTargetWithSemantics = async (
+      call,
+      target,
+      { allowNull = false, windowId, app, forceFresh = false } = {}
+    ) => {
       if (target === undefined || target === null) {
         if (allowNull) return null;
         throw new Error('Provide an element ref (e.g. "e12"), semantic query, or coordinates { x, y }.');
@@ -819,12 +839,31 @@ export const createComputerReplManager = ({
               ...(Number.isInteger(target.nth) ? { nth: target.nth } : {}),
             };
 
-      let snap = session.refStore.getLatestSnapshot();
-      let hits = snap ? resolveSemanticTarget(snap, semanticQuery) : [];
-      if (hits.length === 0) {
+      const explicitWindowId = windowId ?? target?.windowId;
+      const explicitApp = app ?? target?.app;
+      const hasExplicitWindow = explicitWindowId !== undefined && explicitWindowId !== null;
+      const hasExplicitApp = typeof explicitApp === 'string' && explicitApp.trim().length > 0;
+
+      let snap = forceFresh ? null : session.refStore.getLatestSnapshot();
+      const snapMatchesExplicit =
+        Boolean(snap) &&
+        (!hasExplicitWindow || snap.window?.windowId === explicitWindowId) &&
+        (!hasExplicitApp ||
+          normalizeAppToken(snap.window?.app) === normalizeAppToken(explicitApp) ||
+          (snap.window?.bundleId && snap.window.bundleId.toLowerCase() === explicitApp.trim().toLowerCase()));
+
+      let fromCache = false;
+      let hits = snapMatchesExplicit ? resolveSemanticTarget(snap, semanticQuery) : [];
+      if (hits.length > 0) {
+        fromCache = true;
+      } else {
         await doSnapshot(call, {
-          windowId: windowId ?? target?.windowId ?? session.lastWindow?.windowId,
-          app: app ?? target?.app,
+          ...(hasExplicitWindow
+            ? { windowId: explicitWindowId }
+            : !hasExplicitApp && session.lastWindow?.windowId
+              ? { preferWindowId: session.lastWindow.windowId, preferApp: session.lastWindow.app }
+              : {}),
+          ...(hasExplicitApp ? { app: explicitApp } : {}),
           ax: true,
           screenshot: false,
           includePopups: true,
@@ -838,7 +877,7 @@ export const createComputerReplManager = ({
         err.code = 'TARGET_NOT_FOUND';
         throw err;
       }
-      return { kind: 'ref', entry: hits[0] };
+      return { kind: 'ref', entry: hits[0], semantic: true, fromCache };
     };
 
     const ensureRefScrolledIntoView = async (entry, call, settings, { throwOnError = false } = {}) => {
@@ -1011,7 +1050,19 @@ export const createComputerReplManager = ({
     };
 
     const ensureTargetAppFocused = async (entry, call) => {
-      if (!entry || entry.pid === null || entry.pid === undefined || typeof driver.app !== 'function') {
+      if (!entry || typeof driver.app !== 'function') {
+        return false;
+      }
+      if (Number.isInteger(entry.windowId) && entry.windowId > 0 && entry.popup !== true) {
+        try {
+          await driver.app({ action: 'focus-window', windowId: entry.windowId }, { signal: call.signal });
+          assertActive(call);
+          return true;
+        } catch (err) {
+          if (call.signal?.aborted) throw err;
+        }
+      }
+      if (entry.pid === null || entry.pid === undefined) {
         return false;
       }
       try {
@@ -1024,11 +1075,12 @@ export const createComputerReplManager = ({
       }
     };
 
-    const doClick = async (call, target, opts = {}) => {
+    const doClick = async (call, target, opts = {}, { _retriedSemantic = false } = {}) => {
       const settings = assertMutating(call);
       const resolved = await resolveTargetWithSemantics(call, target, {
         windowId: opts?.windowId ?? target?.windowId,
         app: opts?.app ?? target?.app,
+        forceFresh: _retriedSemantic,
       });
       // Accept single-object calls like `computer.click({ ref: "e12", physical: true, double: true })`
       // while letting explicit 2nd-arg `opts` take precedence.
@@ -1091,6 +1143,9 @@ export const createComputerReplManager = ({
             return { ok: true, method: 'ax-action', ref: entry.ref, label: entry.label };
           }
           if (axRes?.stale === true) {
+            if (resolved.semantic === true && resolved.fromCache === true && !_retriedSemantic) {
+              return doClick(call, target, opts, { _retriedSemantic: true });
+            }
             const err = new Error(
               `Stale element ${entry.ref}: ${axRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
             );
@@ -1210,13 +1265,34 @@ export const createComputerReplManager = ({
         }
       } else {
         const { activePid, windows } = await fetchLiveWindows(call);
-        targetWindow = pickTargetWindow(windows, activePid);
+        if (opts?.preferWindowId !== undefined && opts?.preferWindowId !== null) {
+          targetWindow =
+            pickTargetWindow(windows, activePid, { windowId: opts.preferWindowId }) ??
+            (typeof opts.preferApp === 'string' && opts.preferApp.trim()
+              ? pickTargetWindow(windows, activePid, { app: opts.preferApp })
+              : null) ??
+            pickTargetWindow(windows, activePid);
+        } else {
+          targetWindow = pickTargetWindow(windows, activePid);
+        }
       }
 
       if (opts?.ephemeral !== true && targetWindow) {
         session.lastWindow = targetWindow;
-        if (!wantScreenshot && session.captureMeta && session.captureMeta.windowId !== targetWindow.windowId) {
-          session.captureMeta = null;
+        if (!wantScreenshot && session.captureMeta) {
+          const lb = session.captureMeta.logicalBounds;
+          const wb = targetWindow.bounds;
+          const boundsDrifted = Boolean(
+            lb &&
+              wb &&
+              (Math.abs(lb.x - wb.x) > 2 ||
+                Math.abs(lb.y - wb.y) > 2 ||
+                Math.abs(lb.width - wb.width) > 2 ||
+                Math.abs(lb.height - wb.height) > 2)
+          );
+          if (session.captureMeta.windowId !== targetWindow.windowId || boundsDrifted) {
+            session.captureMeta = null;
+          }
         }
       }
 
@@ -1686,24 +1762,31 @@ export const createComputerReplManager = ({
         case 'type': {
           const textOrSecretRef = args[0];
           const opts = args[1] ?? {};
+          const _retriedSemantic = opts?._retriedSemantic === true;
           const settings = assertMutating(call);
           const { text: resolvedText, usedSecret } = resolveSecretInput(call, textOrSecretRef);
           let entry = null;
+          let resolvedSemanticFromCache = false;
           if (opts?.ref) {
             entry = session.refStore.resolve(opts.ref);
             await verifyLiveRefScope(entry, settings, call);
           } else if (opts?.query !== undefined || opts?.name !== undefined || opts?.role !== undefined || opts?.title !== undefined) {
-            const resolved = await resolveTargetWithSemantics(call, {
-              query: opts.query,
-              name: opts.name,
-              title: opts.title,
-              role: opts.role,
-              editable: opts.editable,
-              nth: opts.nth,
-              windowId: opts.windowId,
-              app: opts.app,
-            });
+            const resolved = await resolveTargetWithSemantics(
+              call,
+              {
+                query: opts.query,
+                name: opts.name,
+                title: opts.title,
+                role: opts.role,
+                editable: opts.editable,
+                nth: opts.nth,
+                windowId: opts.windowId,
+                app: opts.app,
+              },
+              { forceFresh: _retriedSemantic }
+            );
             entry = resolved.entry;
+            resolvedSemanticFromCache = resolved.semantic === true && resolved.fromCache === true;
             await verifyLiveRefScope(entry, settings, call);
           } else {
             await verifyLiveActiveAppScope(settings, call);
@@ -1770,6 +1853,9 @@ export const createComputerReplManager = ({
                 );
                 assertActive(call);
                 if (valRes?.stale === true) {
+                  if (resolvedSemanticFromCache && !_retriedSemantic) {
+                    return dispatchRpc(call, 'type', [textOrSecretRef, { ...opts, _retriedSemantic: true }]);
+                  }
                   const err = new Error(
                     `Stale element ${entry.ref}: ${valRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
                   );
@@ -1873,6 +1959,9 @@ export const createComputerReplManager = ({
                 };
               }
               if (axRes?.stale === true) {
+                if (resolvedSemanticFromCache && !_retriedSemantic) {
+                  return dispatchRpc(call, 'type', [textOrSecretRef, { ...opts, _retriedSemantic: true }]);
+                }
                 const err = new Error(
                   `Stale element ${entry.ref}: ${axRes.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
                 );
@@ -1911,7 +2000,10 @@ export const createComputerReplManager = ({
             !usedSecret
           ) {
             const batchSteps = [];
-            if (entry?.pid) {
+            if (Number.isInteger(entry?.windowId) && entry.windowId > 0 && entry.popup !== true) {
+              batchSteps.push({ op: 'focus-window', windowId: entry.windowId });
+              batchSteps.push({ op: 'sleep', ms: 30 });
+            } else if (entry?.pid) {
               batchSteps.push({ op: 'focus', pid: entry.pid });
               batchSteps.push({ op: 'sleep', ms: 30 });
             }
@@ -1921,7 +2013,9 @@ export const createComputerReplManager = ({
             }
             if (opts?.clear === true) {
               batchSteps.push({ op: 'press', key: 'a', modifiers: ['cmd'] });
+              batchSteps.push({ op: 'sleep', ms: 15 });
               batchSteps.push({ op: 'press', key: 'Backspace', modifiers: [] });
+              batchSteps.push({ op: 'sleep', ms: 15 });
             }
             if (shouldUsePaste) {
               batchSteps.push({ op: 'paste', text: resolvedText });
@@ -2022,7 +2116,7 @@ export const createComputerReplManager = ({
                 await driver.input(withAllowedApps({ op: 'press', key: 'v', modifiers: ['cmd'] }, settings), {
                   signal: call.signal,
                 });
-                await abortableSleep(80, call.signal);
+                await abortableSleep(180, call.signal);
               } finally {
                 if (previousClipboard !== null) {
                   await driver.clipboardSet(previousClipboard, { expectedChangeCount }).catch(() => {});
@@ -2159,7 +2253,11 @@ export const createComputerReplManager = ({
           });
           await abortableSleep(Number.isFinite(opts?.delayMs) ? opts.delayMs : 150, call.signal);
           await doSnapshot(call, {
-            windowId: opts?.windowId ?? session.lastWindow?.windowId,
+            ...(opts?.windowId !== undefined && opts?.windowId !== null
+              ? { windowId: opts.windowId }
+              : !opts?.app && session.lastWindow?.windowId
+                ? { preferWindowId: session.lastWindow.windowId, preferApp: session.lastWindow.app }
+                : {}),
             app: opts?.app,
             ax: true,
             screenshot: false,
@@ -2167,7 +2265,11 @@ export const createComputerReplManager = ({
           });
           const latest = session.refStore.getLatestSnapshot();
           const popupHits = resolveSemanticTarget(latest, { query: optionText, popup: true });
-          const hits = popupHits.length > 0 ? popupHits : resolveSemanticTarget(latest, { query: optionText });
+          const menuRoleHits =
+            popupHits.length > 0
+              ? popupHits
+              : resolveSemanticTarget(latest, { query: optionText, role: 'menu-item|list-item|row|cell' });
+          const hits = menuRoleHits.length > 0 ? menuRoleHits : resolveSemanticTarget(latest, { query: optionText });
           if (hits.length === 0) {
             // Fallback: type the option prefix + Enter (works on native macOS PopUpButton & HTML select)
             await dispatchRpc(call, 'type', [optionText, { physical: true, submit: true }]);
@@ -2280,21 +2382,57 @@ export const createComputerReplManager = ({
           }
           const pid = Number.isInteger(opts?.pid) ? opts.pid : undefined;
           const windowId = Number.isInteger(opts?.windowId) ? opts.windowId : undefined;
+          const bundleId =
+            typeof opts?.bundleId === 'string' && opts.bundleId.trim() ? opts.bundleId.trim() : undefined;
+          const rawOptName = typeof opts?.name === 'string' && opts.name.trim() ? opts.name.trim() : undefined;
+          const rawOptApp = typeof opts?.app === 'string' && opts.app.trim() ? opts.app.trim() : undefined;
+          if (rawOptName && rawOptApp && normalizeAppToken(rawOptName) !== normalizeAppToken(rawOptApp)) {
+            throw new Error(
+              `Ambiguous computer.selectFile target: name "${rawOptName}" conflicts with app "${rawOptApp}".`
+            );
+          }
+          const name = rawOptName ?? rawOptApp;
           if (settings.scopeMode === 'allowed-apps') {
-            if (pid !== undefined || windowId !== undefined) {
+            if (name) assertAllowedDescriptor({ app: name }, settings);
+            if (bundleId) assertAllowedDescriptor({ bundleId }, settings);
+            if (pid !== undefined || windowId !== undefined || name !== undefined || bundleId !== undefined) {
               const { windows } = await fetchLiveWindows(call);
-              const match = windows.find((w) => (windowId !== undefined ? w.windowId === windowId : w.pid === pid));
-              if (!match) {
-                throwScopeDenied(
-                  `Cannot verify target ${windowId !== undefined ? `window #${windowId}` : `pid ${pid}`} for computer.selectFile in Allowed apps mode (not found).`
+              if (pid !== undefined || windowId !== undefined) {
+                const match = windows.find((w) => (windowId !== undefined ? w.windowId === windowId : w.pid === pid));
+                if (!match) {
+                  throwScopeDenied(
+                    `Cannot verify target ${windowId !== undefined ? `window #${windowId}` : `pid ${pid}`} for computer.selectFile in Allowed apps mode (not found).`
+                  );
+                }
+                if (windowId !== undefined && pid !== undefined && match.pid !== pid) {
+                  throwScopeDenied(
+                    `Ambiguous computer.selectFile target: window #${windowId} belongs to pid ${match.pid}, not ${pid}.`
+                  );
+                }
+                if (name && normalizeAppToken(match.app) !== normalizeAppToken(name)) {
+                  throwScopeDenied(
+                    `Ambiguous computer.selectFile target: name "${name}" does not match ${windowId !== undefined ? `window #${windowId}` : `pid ${pid}`} (${match.app}).`
+                  );
+                }
+                if (bundleId && match.bundleId && match.bundleId.toLowerCase() !== bundleId.toLowerCase()) {
+                  throwScopeDenied(
+                    `Ambiguous computer.selectFile target: bundleId "${bundleId}" does not match ${windowId !== undefined ? `window #${windowId}` : `pid ${pid}`} (${match.bundleId}).`
+                  );
+                }
+                assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
+              } else {
+                const liveMatch = windows.find(
+                  (w) =>
+                    (bundleId && w.bundleId && w.bundleId.toLowerCase() === bundleId.toLowerCase()) ||
+                    (name && normalizeAppToken(w.app) === normalizeAppToken(name))
                 );
+                if (!liveMatch) {
+                  throwScopeDenied(
+                    `Cannot verify target app "${name || bundleId}" for computer.selectFile in Allowed apps mode (not running).`
+                  );
+                }
+                assertAllowedDescriptor({ app: liveMatch.app, bundleId: liveMatch.bundleId }, settings);
               }
-              if (windowId !== undefined && pid !== undefined && match.pid !== pid) {
-                throwScopeDenied(
-                  `Ambiguous computer.selectFile target: window #${windowId} belongs to pid ${match.pid}, not ${pid}.`
-                );
-              }
-              assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
             } else {
               await verifyLiveActiveAppScope(settings, call);
             }
@@ -2306,6 +2444,8 @@ export const createComputerReplManager = ({
                 paths,
                 ...(pid !== undefined ? { pid } : {}),
                 ...(windowId !== undefined ? { windowId } : {}),
+                ...(bundleId !== undefined ? { bundleId } : {}),
+                ...(name !== undefined ? { name } : {}),
               },
               settings
             ),
@@ -2568,8 +2708,14 @@ export const createComputerReplManager = ({
               if (matched) return matched;
             } else {
               // Poll ephemerally so failed waitFor checks don't wipe out refs held by the script.
+              const waitSnapTarget =
+                opts?.windowId !== undefined && opts?.windowId !== null
+                  ? { windowId: opts.windowId }
+                  : !waitApp && session.lastWindow?.windowId
+                    ? { preferWindowId: session.lastWindow.windowId, preferApp: session.lastWindow.app }
+                    : {};
               const polled = await doSnapshot(call, {
-                windowId: opts?.windowId ?? (waitApp ? undefined : session.lastWindow?.windowId),
+                ...waitSnapTarget,
                 app: waitApp,
                 ax: true,
                 screenshot: false,
@@ -2584,7 +2730,7 @@ export const createComputerReplManager = ({
               if (hits.length > 0) {
                 // Commit fresh refs into refStore only once the match is found.
                 await doSnapshot(call, {
-                  windowId: opts?.windowId ?? (waitApp ? undefined : session.lastWindow?.windowId),
+                  ...waitSnapTarget,
                   app: waitApp,
                   ax: true,
                   screenshot: false,
@@ -3170,7 +3316,11 @@ export const createComputerReplManager = ({
             return latest;
           }
           await session.doSnapshot(call, {
-            windowId: opts.windowId ?? (hasAppOpt ? undefined : session.lastWindow?.windowId),
+            ...(opts.windowId !== undefined && opts.windowId !== null
+              ? { windowId: opts.windowId }
+              : !hasAppOpt && session.lastWindow?.windowId
+                ? { preferWindowId: session.lastWindow.windowId, preferApp: session.lastWindow.app }
+                : {}),
             app: opts.app,
             ax: true,
             screenshot: opts.screenshot === true,

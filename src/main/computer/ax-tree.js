@@ -508,6 +508,7 @@ export const buildAxSnapshot = ({
   }
 
   const emittedLines = [];
+  const emittedIsPopup = [];
   const refs = [];
   const allItems = [];
   const ancestors = [];
@@ -679,11 +680,13 @@ export const buildAxSnapshot = ({
     if (entry) entry.line = formattedLine;
     else allItems[allItems.length - 1].line = formattedLine;
     emittedLines.push(formattedLine);
+    emittedIsPopup.push(isPopup);
     ancestors.push({ depth, label: shortRole === 'StaticText' ? '' : text || displayValue });
   }
 
   if (emittedLines.length === 0) {
     emittedLines.push('- (the window exposed no readable accessibility elements)');
+    emittedIsPopup.push(false);
   }
 
   const budget = clampAxMaxChars(maxChars);
@@ -694,8 +697,39 @@ export const buildAxSnapshot = ({
     used += 1 + line.length;
     kept += 1;
   }
-  const truncatedLines = emittedLines.length - kept;
-  const output = [...headerLines, ...emittedLines.slice(0, kept)];
+
+  let selectedLines;
+  let truncatedLines = emittedLines.length - kept;
+  const hasTruncatedPopup =
+    truncatedLines > 0 && emittedIsPopup.slice(kept).some(Boolean);
+
+  if (hasTruncatedPopup) {
+    // Prioritize active popup/sheet/menu/dialog lines so foreground OS dialogs
+    // are never silently truncated off the bottom of a large background window.
+    const popupLines = [];
+    const mainLines = [];
+    for (let i = 0; i < emittedLines.length; i += 1) {
+      if (emittedIsPopup[i]) popupLines.push(emittedLines[i]);
+      else mainLines.push(emittedLines[i]);
+    }
+    selectedLines = [];
+    let remUsed = headerLines.join('\n').length;
+    for (const line of popupLines) {
+      if (remUsed + 1 + line.length > budget) break;
+      remUsed += 1 + line.length;
+      selectedLines.push(line);
+    }
+    for (const line of mainLines) {
+      if (remUsed + 1 + line.length > budget) break;
+      remUsed += 1 + line.length;
+      selectedLines.push(line);
+    }
+    truncatedLines = emittedLines.length - selectedLines.length;
+  } else {
+    selectedLines = emittedLines.slice(0, kept);
+  }
+
+  const output = [...headerLines, ...selectedLines];
   if (truncatedLines > 0) {
     output.push(
       `… ${truncatedLines} more lines (pass a larger maxChars, up to ${AX_SNAPSHOT_MAX_MAX_CHARS}, or interactiveOnly: true)`

@@ -3095,6 +3095,391 @@ setInterval(() => {}, 1000);
     assert.equal(killCalled, true, 'stopped-during-startup daemon must be killed');
     assert.equal(raceClient.isDaemonRunning(), false, 'killed daemon must NEVER be installed as daemonState');
   }
+
+  // (8) Popup-preserving truncation in buildAxSnapshot (large window + active dialog/sheet at tail)
+  {
+    const manyMainNodes = Array.from({ length: 120 }, (_, i) => ({
+      depth: 1,
+      role: 'AXButton',
+      title: `Background Chrome Dashboard Item Number ${i} With Extra Description Text`,
+      actions: ['AXPress'],
+      frame: [100, 100 + i * 24, 320, 22],
+      path: [0, i],
+    }));
+    const popupSheetNodes = [
+      {
+        depth: 0,
+        role: 'AXSheet',
+        title: 'Open',
+        popup: true,
+        frame: [220, 140, 640, 420],
+        path: [],
+      },
+      {
+        depth: 1,
+        role: 'AXTextField',
+        title: 'Go to the folder:',
+        editable: true,
+        focused: true,
+        popup: true,
+        frame: [260, 220, 480, 28],
+        path: [0],
+      },
+      {
+        depth: 1,
+        role: 'AXButton',
+        title: 'Upload',
+        actions: ['AXPress'],
+        popup: true,
+        frame: [740, 510, 90, 28],
+        path: [1],
+      },
+    ];
+    const snap = buildAxSnapshot({
+      app: 'Google Chrome',
+      pid: 901,
+      windowId: 9010,
+      title: 'Chrome Web Store Developer Dashboard',
+      windowBounds: { x: 0, y: 0, width: 1200, height: 800 },
+      nodes: [...manyMainNodes, ...popupSheetNodes],
+      maxChars: 2_000,
+    });
+    assert.equal(snap.truncated, true);
+    assert.match(snap.text, /Go to the folder:.*\[popup\]/, 'active popup field must survive maxChars truncation');
+    assert.match(snap.text, /button "Upload".*\[popup\]/, 'active popup confirm button must survive maxChars truncation');
+  }
+
+  // (9) Punctuation key chord aliases in parseKeyChord
+  {
+    assert.deepEqual(parseKeyChord('Cmd+Plus'), { key: '+', modifiers: ['cmd'] });
+    assert.deepEqual(parseKeyChord('Cmd++'), { key: '+', modifiers: ['cmd'] });
+    assert.deepEqual(parseKeyChord('Cmd+Minus'), { key: '-', modifiers: ['cmd'] });
+    assert.deepEqual(parseKeyChord('Cmd+Equal'), { key: '=', modifiers: ['cmd'] });
+    assert.deepEqual(parseKeyChord('Cmd+Slash'), { key: '/', modifiers: ['cmd'] });
+    assert.deepEqual(parseKeyChord('Cmd+BracketLeft'), { key: '[', modifiers: ['cmd'] });
+  }
+
+  // (10) select_file singular `path`, app/name forwarding, allowed-apps check, and error surfacing
+  {
+    const selectCalls = [];
+    let shouldFailSelect = false;
+    const sfDriver = {
+      platform: 'darwin',
+      supported: true,
+      isDaemonRunning: () => true,
+      displays: async () => ({
+        ok: true,
+        displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      windows: async () => ({
+        ok: true,
+        activePid: 400,
+        windows: [
+          {
+            windowId: 4001,
+            pid: 400,
+            app: 'Google Chrome',
+            bundleId: 'com.google.Chrome',
+            title: 'Chrome Web Store',
+            layer: 0,
+            onScreen: true,
+            focused: true,
+            displayId: 1,
+            bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          },
+          {
+            windowId: 4002,
+            pid: 401,
+            app: 'Notes',
+            bundleId: 'com.apple.Notes',
+            title: 'Scratch',
+            layer: 0,
+            onScreen: true,
+            focused: false,
+            displayId: 1,
+            bounds: { x: 100, y: 100, width: 600, height: 500 },
+          },
+        ],
+      }),
+      selectFile: async (params) => {
+        selectCalls.push(params);
+        if (shouldFailSelect) {
+          throw new Error('select-file: Go to Folder did not accept path "/tmp/missing.png"');
+        }
+        return { ok: true, paths: params.paths, selected: params.paths[0], method: 'clipboard', verified: true };
+      },
+      startTakeoverWatcher: async () => ({ expect() {}, suppressEsc() {}, stop() {}, isRunning: () => true }),
+      stopTakeoverWatcher: () => {},
+      dispose: () => {},
+    };
+    const sfMgr = createComputerManager({
+      driver: sfDriver,
+      settings: { enabled: true, scopeMode: 'allowed-apps', allowedApps: ['Google Chrome'], showHud: false, pauseOnTakeover: false },
+    });
+    setComputerManager(sfMgr);
+    try {
+      const okRes = await runComputerTool(
+        'computer_action',
+        { action: 'select_file', path: '/tmp/store-icon.png', name: 'Google Chrome' },
+        { threadId: 'sf-thread', accessMode: 'full-access' }
+      );
+      assert.equal(okRes.ok, true, okRes.text);
+      assert.equal(selectCalls.length, 1);
+      assert.deepEqual(selectCalls[0].paths, ['/tmp/store-icon.png']);
+      assert.equal(selectCalls[0].name, 'Google Chrome');
+
+      const deniedRes = await runComputerTool(
+        'computer_action',
+        { action: 'select_file', path: '/tmp/store-icon.png', name: 'Notes' },
+        { threadId: 'sf-thread', accessMode: 'full-access' }
+      );
+      assert.equal(deniedRes.ok, false);
+      assert.match(deniedRes.text, /Allowed apps only/i);
+      assert.equal(selectCalls.length, 1, 'disallowed app must not reach driver.selectFile');
+
+      shouldFailSelect = true;
+      const errRes = await runComputerTool(
+        'computer_action',
+        { action: 'select_file', paths: ['/tmp/missing.png'], name: 'Google Chrome' },
+        { threadId: 'sf-thread', accessMode: 'full-access' }
+      );
+      assert.equal(errRes.ok, false);
+      assert.match(errRes.text, /Go to Folder did not accept path/);
+    } finally {
+      sfMgr.dispose();
+      setComputerManager(null);
+    }
+  }
+
+  // (11) Semantic targeting: app switch refresh, 1-shot STALE_REF recovery (semantic only), and closed-window fallback
+  {
+    let dialogOpen = true;
+    let firstUploadAxStale = true;
+    const axClicks = [];
+    const semDriver = {
+      platform: 'darwin',
+      supported: true,
+      isDaemonRunning: () => true,
+      displays: async () => ({
+        ok: true,
+        displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      windows: async () => ({
+        ok: true,
+        activePid: dialogOpen ? 501 : 500,
+        windows: [
+          ...(dialogOpen
+            ? [
+                {
+                  windowId: 5010,
+                  pid: 501,
+                  app: 'Finder',
+                  bundleId: 'com.apple.finder',
+                  title: 'Picker',
+                  layer: 0,
+                  onScreen: true,
+                  focused: true,
+                  displayId: 1,
+                  bounds: { x: 200, y: 150, width: 600, height: 400 },
+                },
+              ]
+            : []),
+          {
+            windowId: 5001,
+            pid: 500,
+            app: 'Google Chrome',
+            bundleId: 'com.google.Chrome',
+            title: 'Store Listing',
+            layer: 0,
+            onScreen: true,
+            focused: !dialogOpen,
+            displayId: 1,
+            bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          },
+        ],
+      }),
+      ax: async ({ windowId }) => {
+        if (windowId === 5010) {
+          return {
+            ok: true,
+            pid: 501,
+            app: 'Finder',
+            title: 'Picker',
+            windowBounds: { x: 200, y: 150, width: 600, height: 400 },
+            nodes: [
+              {
+                depth: 1,
+                role: 'AXButton',
+                title: 'Save',
+                actions: ['AXPress'],
+                handleId: 10,
+                frame: [680, 500, 80, 28],
+                path: [0],
+              },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          pid: 500,
+          app: 'Google Chrome',
+          title: 'Store Listing',
+          windowBounds: { x: 0, y: 0, width: 1200, height: 800 },
+          nodes: [
+            {
+              depth: 1,
+              role: 'AXButton',
+              title: 'Save',
+              actions: ['AXPress'],
+              handleId: 20,
+              frame: [1050, 720, 90, 28],
+              path: [0],
+            },
+            {
+              depth: 1,
+              role: 'AXButton',
+              title: 'Upload',
+              actions: ['AXPress'],
+              handleId: firstUploadAxStale ? 21 : 22,
+              frame: [400, 300, 90, 28],
+              path: [1],
+            },
+          ],
+        };
+      },
+      axAction: async (params) => {
+        axClicks.push({ pid: params.pid, windowId: params.windowId, handleId: params.handleId, title: params.expectedTitle });
+        if (params.windowId === 5010 && !dialogOpen) {
+          return { ok: false, stale: true, error: 'stale-element: window 5010 no longer exists' };
+        }
+        if (params.expectedTitle === 'Upload' && firstUploadAxStale) {
+          firstUploadAxStale = false;
+          return { ok: false, stale: true, error: 'stale-element: handle expired' };
+        }
+        return { ok: true, performed: params.action };
+      },
+      startTakeoverWatcher: async () => ({ expect() {}, suppressEsc() {}, stop() {}, isRunning: () => true }),
+      stopTakeoverWatcher: () => {},
+      dispose: () => {},
+    };
+    const semMgr = createComputerManager({
+      driver: semDriver,
+      settings: { enabled: true, scopeMode: 'all', showHud: false, pauseOnTakeover: false },
+    });
+    setComputerManager(semMgr);
+    try {
+      // Snapshot Finder (5010), then click { query: 'Save', app: 'Google Chrome' } -> must snapshot Chrome, NOT click Finder!
+      const crossAppRes = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            await computer.snapshot({ windowId: 5010, screenshot: false });
+            return await computer.click({ query: 'Save', app: 'Google Chrome' });
+          `,
+        },
+        { threadId: 'sem-thread', accessMode: 'full-access' }
+      );
+      assert.equal(crossAppRes.ok, true, crossAppRes.text);
+      assert.equal(axClicks[0].windowId, 5001, 'semantic click with explicit app must not hit stale Finder snapshot');
+
+      // Cached semantic click on Upload hits STALE_REF once -> auto-refreshes and succeeds on retry
+      const staleRetryRes = await runComputerTool(
+        'computer_repl',
+        {
+          code: `return await computer.click({ query: 'Upload' });`,
+        },
+        { threadId: 'sem-thread', accessMode: 'full-access' }
+      );
+      assert.equal(staleRetryRes.ok, true, staleRetryRes.text);
+      const uploadClicks = axClicks.filter((c) => c.title === 'Upload');
+      assert.equal(uploadClicks.length, 2, 'semantic stale target should auto-refresh and retry once');
+      assert.equal(uploadClicks[0].handleId, 21);
+      assert.equal(uploadClicks[1].handleId, 22);
+
+      // Snapshot window 5010, then close 5010 -> subsequent batch / semantic click must fall back cleanly instead of throwing Window #5010 not found
+      await runComputerTool(
+        'computer_snapshot',
+        { window_id: 5010, screenshot: false },
+        { threadId: 'sem-thread', accessMode: 'full-access' }
+      );
+      dialogOpen = false;
+      const afterCloseRes = await runComputerTool(
+        'computer_batch',
+        { actions: [{ action: 'click', query: 'Save' }] },
+        { threadId: 'sem-thread', accessMode: 'full-access' }
+      );
+      assert.equal(afterCloseRes.ok, true, afterCloseRes.text);
+      assert.equal(axClicks[axClicks.length - 1].windowId, 5001, 'closed lastWindow must fall back to active window');
+    } finally {
+      semMgr.dispose();
+      setComputerManager(null);
+    }
+  }
+
+  // (12) Desktop Motor Cortex: Turn 2+ retains full current window state alongside diff, and ping-pong failure escalates
+  {
+    const turnPrompts = [];
+    let snapCall = 0;
+    const makeSnap = (checked) => ({
+      text: `Window #70 · Settings\n- checkbox "Dark Mode" [ref=e1]${checked ? ' [checked]' : ''}\n- button "Apply" [ref=e2]`,
+      header: 'Window #70 · Settings',
+      window: { windowId: 70, pid: 700, app: 'Settings', title: 'Settings' },
+      refs: [
+        { ref: 'e1', role: 'checkbox', label: 'Dark Mode', checked, offscreen: false },
+        { ref: 'e2', role: 'button', label: 'Apply', offscreen: false },
+      ],
+      items: [
+        { ref: 'e1', role: 'checkbox', label: 'Dark Mode', checked, line: `- checkbox "Dark Mode" [ref=e1]${checked ? ' [checked]' : ''}` },
+        { ref: 'e2', role: 'button', label: 'Apply', line: '- button "Apply" [ref=e2]' },
+      ],
+      refCount: 2,
+    });
+    const mcRes = await runDesktopMotorCortex({
+      goal: 'Enable Dark Mode and Apply',
+      usePlaybook: false,
+      maxTurns: 4,
+      getSnapshot: async () => {
+        snapCall += 1;
+        return makeSnap(snapCall >= 2);
+      },
+      executeStep: async () => ({ ok: true, text: 'clicked' }),
+      complete: async ({ messages }) => {
+        const userMsg = messages[messages.length - 1]?.content || '';
+        turnPrompts.push(userMsg);
+        if (turnPrompts.length === 1) {
+          return JSON.stringify({ steps: [{ action: 'click', query: 'Dark Mode' }] });
+        }
+        return JSON.stringify({ done: true, summary: 'Applied Dark Mode' });
+      },
+    });
+    assert.equal(mcRes.ok, true, mcRes.summary);
+    assert.equal(turnPrompts.length, 2);
+    assert.match(
+      turnPrompts[1],
+      /button "Apply"/,
+      'Turn 2 prompt must still show unchanged controls (Apply) alongside the diff'
+    );
+    assert.match(turnPrompts[1], /diff vs previous snapshot/, 'Turn 2 prompt should include compact diff context');
+
+    // Ping-pong failing batches (A -> B -> A) must escalate immediately instead of burning all maxTurns
+    let pingTurn = 0;
+    const pingRes = await runDesktopMotorCortex({
+      goal: 'Upload file to dialog',
+      usePlaybook: false,
+      maxTurns: 8,
+      getSnapshot: async () => makeSnap(false),
+      executeStep: async () => ({ ok: false, error: 'select-file: Go to Folder stuck' }),
+      complete: async () => {
+        pingTurn += 1;
+        const pathArg = pingTurn % 2 === 1 ? '/tmp/a.png' : '/tmp/b.png';
+        return JSON.stringify({ steps: [{ action: 'select_file', path: pathArg }] });
+      },
+    });
+    assert.equal(pingRes.ok, false);
+    assert.equal(pingRes.escalated, true);
+    assert.equal(pingRes.escalationReason, 'blocked');
+    assert.equal(pingRes.turns, 3, 'A -> B -> A repeated failing batch must stop on turn 3, not burn all 8 turns');
+  }
 }
 
 console.log('computer-use tests passed');

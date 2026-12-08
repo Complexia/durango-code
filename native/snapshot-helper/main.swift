@@ -1570,9 +1570,12 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
     if budget.arm(candidate) {
       let role = (axCopy(candidate, kAXRoleAttribute) as? String) ?? ""
       let subrole = (axCopy(candidate, kAXSubroleAttribute) as? String) ?? ""
+      let ident = ((axCopy(candidate, "AXIdentifier") as? String) ?? "").lowercased()
       if role == "AXSheet" || role == "AXPopover" || role == "AXMenu"
         || popupWindowSubroles.contains(role)
-        || popupWindowSubroles.contains(subrole) {
+        || popupWindowSubroles.contains(subrole)
+        || (axCopy(candidate, "AXModal") as? Bool) == true
+        || ident.contains("open-panel") || ident.contains("save-panel") {
         return true
       }
     }
@@ -1615,6 +1618,36 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
       if seen.contains(where: { CFEqual($0, candidate) }) { continue }
       if isPopupCandidate(candidate) {
         addUniqueRoot(candidate, seen: &seen, popups: &popups)
+      }
+    }
+  }
+
+  // 3b. Window/sheet owning the focused UI element (catches Go to Folder popovers
+  // and XPC sheets not listed in kAXWindowsAttribute).
+  if budget.remaining > 0.05,
+     budget.arm(app),
+     let focusedUI = axCopy(app, "AXFocusedUIElement"),
+     CFGetTypeID(focusedUI) == AXUIElementGetTypeID() {
+    let focusedEl = focusedUI as! AXUIElement
+    if budget.arm(focusedEl),
+       let ownerWinObj = axCopy(focusedEl, "AXWindow"),
+       CFGetTypeID(ownerWinObj) == AXUIElementGetTypeID() {
+      let ownerWin = ownerWinObj as! AXUIElement
+      if !seen.contains(where: { CFEqual($0, ownerWin) }), isPopupCandidate(ownerWin) {
+        addUniqueRoot(ownerWin, seen: &seen, popups: &popups)
+      }
+    }
+  }
+
+  // 3c. Nested AXSheets attached to any discovered popup/sheet (e.g., Go to Folder
+  // sheet attached to an NSOpenPanel sheet).
+  var nestedIdx = 0
+  while nestedIdx < popups.count && popups.count < 16 && budget.remaining > 0.05 {
+    let candidate = popups[nestedIdx]
+    nestedIdx += 1
+    if budget.arm(candidate), let nestedSheets = axCopy(candidate, "AXSheets") as? [AXUIElement] {
+      for nested in nestedSheets {
+        addUniqueRoot(nested, seen: &seen, popups: &popups)
       }
     }
   }
@@ -1775,14 +1808,19 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
       let isPopup: Bool
     }
 
-    var visibleQueue: [QueueEntry] = [
-      QueueEntry(element: window, depth: 0, path: [], rootIndex: 0, isPopup: false)
-    ]
+    // Traverse active popups/sheets/menus FIRST (rootIndex 0..<popupRoots.count) so
+    // foreground dialogs and menus are never starved by a huge background window
+    // (e.g., Chrome pages) and never truncated off the bottom by maxChars.
+    var popupQueue: [QueueEntry] = []
     for (idx, popup) in popupRoots.enumerated() {
-      visibleQueue.append(
-        QueueEntry(element: popup, depth: 0, path: [], rootIndex: idx + 1, isPopup: true)
+      popupQueue.append(
+        QueueEntry(element: popup, depth: 0, path: [], rootIndex: idx, isPopup: true)
       )
     }
+    var popupHead = 0
+    var visibleQueue: [QueueEntry] = [
+      QueueEntry(element: window, depth: 0, path: [], rootIndex: popupRoots.count, isPopup: false)
+    ]
     var visibleHead = 0
     var deferredOffscreen: [DeferredOffscreen] = []
     var offscreenQueue: [QueueEntry] = []
@@ -1910,7 +1948,19 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
         state.append(collected)
       }
       if !children.isEmpty {
-        if deferIfOffscreen {
+        if item.isPopup {
+          for (idx, child) in children.enumerated() {
+            popupQueue.append(
+              QueueEntry(
+                element: child,
+                depth: item.depth + 1,
+                path: item.path + [idx],
+                rootIndex: item.rootIndex,
+                isPopup: true
+              )
+            )
+          }
+        } else if deferIfOffscreen {
           for (idx, child) in children.enumerated() {
             visibleQueue.append(
               QueueEntry(
@@ -1918,7 +1968,7 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
                 depth: item.depth + 1,
                 path: item.path + [idx],
                 rootIndex: item.rootIndex,
-                isPopup: item.isPopup
+                isPopup: false
               )
             )
           }
@@ -1930,7 +1980,7 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
                 depth: item.depth + 1,
                 path: item.path + [idx],
                 rootIndex: item.rootIndex,
-                isPopup: item.isPopup
+                isPopup: false
               )
             )
           }
@@ -1939,7 +1989,19 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
       return true
     }
 
-    // Phase A: BFS over visible (and popup) nodes first.
+    // Phase A0: BFS over active popups/sheets/menus first.
+    while popupHead < popupQueue.count {
+      let entry = popupQueue[popupHead]
+      popupHead += 1
+      if !processEntry(entry, deferIfOffscreen: false) {
+        break
+      }
+    }
+    if popupHead < popupQueue.count {
+      state.markTruncated()
+    }
+
+    // Phase A1: BFS over visible main-window nodes.
     while visibleHead < visibleQueue.count {
       let entry = visibleQueue[visibleHead]
       visibleHead += 1
@@ -2387,10 +2449,15 @@ func handleAXScrollIntoView(payload: [String: Any]) throws -> [String: Any] {
 let virtualKeyCodes: [String: CGKeyCode] = [
   "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
   "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
-  "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
-  "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
-  "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
-  "m": 46, ".": 47, "tab": 48, "space": 49, " ": 49, "`": 50, "backspace": 51, "delete": 51,
+  "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "equal": 24, "equals": 24,
+  "9": 25, "7": 26, "-": 27, "minus": 27, "8": 28,
+  "0": 29, "]": 30, "bracketright": 30, "o": 31, "u": 32, "[": 33, "bracketleft": 33,
+  "i": 34, "p": 35, "return": 36, "enter": 36,
+  "l": 37, "j": 38, "'": 39, "quote": 39, "apostrophe": 39, "k": 40,
+  ";": 41, "semicolon": 41, "\\": 42, "backslash": 42, ",": 43, "comma": 43,
+  "/": 44, "slash": 44, "n": 45,
+  "m": 46, ".": 47, "period": 47, "tab": 48, "space": 49, "spacebar": 49, " ": 49,
+  "`": 50, "backtick": 50, "backquote": 50, "grave": 50, "backspace": 51, "delete": 51,
   "escape": 53, "esc": 53,
   "f17": 64, "f18": 79, "f19": 80, "f20": 90,
   "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103, "f13": 105,
@@ -2399,6 +2466,12 @@ let virtualKeyCodes: [String: CGKeyCode] = [
   "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "page_down": 121, "f1": 122,
   "arrowleft": 123, "left": 123, "arrowright": 124, "right": 124,
   "arrowdown": 125, "down": 125, "arrowup": 126, "up": 126,
+]
+
+let shiftedSymbolKeyCodes: [String: CGKeyCode] = [
+  "+": 24, "plus": 24, "_": 27, "?": 44, "!": 18, "@": 19, "#": 20, "$": 21,
+  "%": 23, "^": 22, "&": 26, "*": 28, "(": 25, ")": 29, "{": 33, "}": 30,
+  "|": 42, ":": 41, "\"": 39, "<": 43, ">": 47, "~": 50,
 ]
 
 func modifierFlags(from names: [String]?) -> CGEventFlags {
@@ -2436,10 +2509,10 @@ func postEvent(_ event: CGEvent) {
 func postKeyPress(source: CGEventSource?, keyCode: CGKeyCode, flags: CGEventFlags) {
   if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
      let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-    if !flags.isEmpty {
-      down.flags = flags
-      up.flags = flags
-    }
+    // Always set flags explicitly (including empty []) so stray HID modifier state
+    // (e.g., Caps Lock or a just-released Cmd/Shift chord) never corrupts plain keys.
+    down.flags = flags
+    up.flags = flags
     postEvent(down)
     usleep(18_000)
     postEvent(up)
@@ -2564,6 +2637,8 @@ func executeTypePlan(_ plan: [TypeStep], delayMs: Int, source: CGEventSource?) {
     case .text(var slice):
       if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
          let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+        down.flags = []
+        up.flags = []
         down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
         up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
         postEvent(down)
@@ -2572,6 +2647,8 @@ func executeTypePlan(_ plan: [TypeStep], delayMs: Int, source: CGEventSource?) {
     case .special(let keyCode):
       if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
          let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+        down.flags = []
+        up.flags = []
         postEvent(down)
         postEvent(up)
       }
@@ -2585,7 +2662,7 @@ let pasteboardLock = NSLock()
 // Atomically pastes `text` while preserving any previous text-only clipboard.
 // Falls back to direct Unicode typing when the clipboard holds non-text data
 // (images, files, PDFs) so user clipboard contents are never clobbered.
-func performSafePaste(text: String, restoreDelayMs: Int = 100, source: CGEventSource?) -> String {
+func performSafePaste(text: String, restoreDelayMs: Int = 180, source: CGEventSource?) -> String {
   var prevText: String? = nil
   var hadPrev = false
   var expectedChangeCount = 0
@@ -2880,7 +2957,7 @@ func handleInput(
       return ["ok": true, "dryRun": true, "op": op, "length": text.count]
     }
     try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "paste")
-    let restoreDelayMs = max(0, min(500, intValue(payload["restoreDelayMs"]) ?? 100))
+    let restoreDelayMs = max(0, min(500, intValue(payload["restoreDelayMs"]) ?? 180))
     let method = performSafePaste(text: text, restoreDelayMs: restoreDelayMs, source: source)
     return ["ok": true, "op": op, "method": method, "length": text.count]
 
@@ -2888,20 +2965,36 @@ func handleInput(
     guard let keyRaw = payload["key"] as? String, !keyRaw.isEmpty else {
       throw HelperError("press requires a `key` string", exitCode: 2)
     }
-    let parts = keyRaw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
     var modsList = (payload["modifiers"] as? [String]) ?? []
     let keyToken: String
-    if parts.count > 1 {
-      modsList.append(contentsOf: parts.dropLast())
-      keyToken = parts.last!
+    if keyRaw == "+" {
+      keyToken = "+"
+    } else if keyRaw.hasSuffix("++") {
+      let prefix = String(keyRaw.dropLast(2))
+      if !prefix.isEmpty {
+        modsList.append(contentsOf: prefix.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) })
+      }
+      keyToken = "+"
     } else {
-      keyToken = keyRaw
+      let parts = keyRaw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+      if parts.count > 1 {
+        modsList.append(contentsOf: parts.dropLast())
+        keyToken = parts.last!
+      } else {
+        keyToken = keyRaw
+      }
     }
     let normalizedKey = keyToken.lowercased()
-    guard let keyCode = virtualKeyCodes[normalizedKey] else {
+    var mods = modifierFlags(from: modsList)
+    let keyCode: CGKeyCode
+    if let direct = virtualKeyCodes[normalizedKey] {
+      keyCode = direct
+    } else if let shifted = shiftedSymbolKeyCodes[normalizedKey] {
+      keyCode = shifted
+      mods.insert(.maskShift)
+    } else {
       throw HelperError("unknown key: \(keyToken)", exitCode: 2)
     }
-    var mods = modifierFlags(from: modsList)
     if keyToken.count == 1, let first = keyToken.first, first.isUppercase, !mods.contains(.maskShift) {
       mods.insert(.maskShift)
     }
@@ -3338,9 +3431,649 @@ func handleMenu(payload: [String: Any]) throws -> [String: Any] {
   throw HelperError("menu path traversal failed")
 }
 
-func handleSelectFile(payload: [String: Any]) throws -> [String: Any] {
-  guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
+let fileDialogConfirmTitles: Set<String> = [
+  "open", "upload", "choose", "select", "save", "export", "import", "attach", "insert",
+]
 
+let fileDialogSaveTitles: Set<String> = [
+  "save", "export",
+]
+
+func axStringAttr(_ element: AXUIElement, _ attr: String) -> String {
+  AXUIElementSetMessagingTimeout(element, 0.35)
+  return describeValue(axCopy(element, attr)) ?? ""
+}
+
+func axElementAlive(_ element: AXUIElement) -> Bool {
+  AXUIElementSetMessagingTimeout(element, 0.25)
+  var role: AnyObject?
+  return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
+}
+
+func axFocusedElement(app: AXUIElement) -> AXUIElement? {
+  AXUIElementSetMessagingTimeout(app, 0.3)
+  if let focused = axCopy(app, "AXFocusedUIElement"),
+     CFGetTypeID(focused) == AXUIElementGetTypeID() {
+    return (focused as! AXUIElement)
+  }
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 0.3)
+  if let focused = axCopy(sys, "AXFocusedUIElement"),
+     CFGetTypeID(focused) == AXUIElementGetTypeID() {
+    return (focused as! AXUIElement)
+  }
+  return nil
+}
+
+func collectShallowAXNodes(
+  root: AXUIElement,
+  maxNodes: Int = 140,
+  maxDepth: Int = 8,
+  includeSheets: Bool = false
+) -> [AXUIElement] {
+  var result: [AXUIElement] = []
+  var queue: [(AXUIElement, Int)] = [(root, 0)]
+  var head = 0
+  while head < queue.count && result.count < maxNodes {
+    let (el, depth) = queue[head]
+    head += 1
+    result.append(el)
+    if depth >= maxDepth { continue }
+    AXUIElementSetMessagingTimeout(el, 0.25)
+    if includeSheets, let sheets = axCopy(el, "AXSheets") as? [AXUIElement] {
+      for s in sheets {
+        queue.append((s, depth + 1))
+      }
+    }
+    if let children = axCopy(el, kAXChildrenAttribute) as? [AXUIElement] {
+      for child in children {
+        queue.append((child, depth + 1))
+      }
+    }
+  }
+  return result
+}
+
+func appendUniqueAX(_ element: AXUIElement, to list: inout [AXUIElement]) {
+  if !list.contains(where: { CFEqual($0, element) }) {
+    list.append(element)
+  }
+}
+
+func isSaveAsField(_ element: AXUIElement) -> Bool {
+  let role = axStringAttr(element, kAXRoleAttribute)
+  if role != "AXTextField" && role != "AXComboBox" { return false }
+  let subrole = axStringAttr(element, kAXSubroleAttribute)
+  if subrole == "AXSearchField" { return false }
+  let combined = [
+    axStringAttr(element, "AXIdentifier"),
+    axStringAttr(element, kAXTitleAttribute),
+    axStringAttr(element, kAXDescriptionAttribute),
+    axStringAttr(element, "AXPlaceholderValue"),
+  ].joined(separator: " ").lowercased()
+  return combined.contains("save as") || combined.contains("saveas") || combined.contains("save_as")
+    || combined.contains("filename") || combined.contains("file name")
+}
+
+func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel: Bool) {
+  let ident = axStringAttr(element, "AXIdentifier").lowercased()
+  if ident.contains("save-panel") || ident.contains("savepanel") {
+    return (true, true)
+  }
+  if ident.contains("open-panel") || ident.contains("openpanel") {
+    return (true, false)
+  }
+
+  let role = axStringAttr(element, kAXRoleAttribute)
+  let subrole = axStringAttr(element, kAXSubroleAttribute)
+  let isModal = (axCopy(element, "AXModal") as? Bool) == true
+  let hasDefaultBtn = axCopy(element, "AXDefaultButton") != nil
+  let isDialogLike = role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog"
+    || subrole == "AXSystemDialog" || isModal || hasDefaultBtn
+  if !isDialogLike {
+    return (false, false)
+  }
+
+  let nodes = collectShallowAXNodes(root: element, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  var hasOpenSaveIdent = false
+  var isSaveIdent = false
+  var hasSaveAsField = false
+  var hasCancelBtn = axCopy(element, "AXCancelButton") != nil
+  var hasConfirmBtn = hasDefaultBtn
+  var confirmIsSave = false
+  var hasFileBrowser = false
+
+  if let defObj = axCopy(element, "AXDefaultButton"),
+     CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+    let defTitle = normalizeMenuSegment(axStringAttr(defObj as! AXUIElement, kAXTitleAttribute))
+    if fileDialogSaveTitles.contains(defTitle) { confirmIsSave = true }
+  }
+
+  for node in nodes {
+    let nodeRole = axStringAttr(node, kAXRoleAttribute)
+    let nodeIdent = axStringAttr(node, "AXIdentifier").lowercased()
+    if nodeIdent.contains("open-panel") || nodeIdent.contains("openpanel")
+      || nodeIdent.contains("nsopenpanel") {
+      hasOpenSaveIdent = true
+    }
+    if nodeIdent.contains("save-panel") || nodeIdent.contains("savepanel")
+      || nodeIdent.contains("nssavepanel") {
+      hasOpenSaveIdent = true
+      isSaveIdent = true
+    }
+    if nodeRole == "AXBrowser" || nodeRole == "AXOutline" || nodeRole == "AXSplitGroup"
+      || nodeRole == "AXColumn" || nodeRole == "AXTable" {
+      hasFileBrowser = true
+    }
+    if nodeRole == "AXTextField" || nodeRole == "AXComboBox" {
+      if isSaveAsField(node) { hasSaveAsField = true }
+    }
+    if nodeRole == "AXButton" {
+      let title = normalizeMenuSegment(axStringAttr(node, kAXTitleAttribute))
+      if title == "cancel" { hasCancelBtn = true }
+      if fileDialogConfirmTitles.contains(title) {
+        hasConfirmBtn = true
+        if fileDialogSaveTitles.contains(title) { confirmIsSave = true }
+      }
+    }
+  }
+
+  if hasOpenSaveIdent {
+    return (true, isSaveIdent || hasSaveAsField || confirmIsSave)
+  }
+  if hasCancelBtn && hasConfirmBtn && (hasFileBrowser || hasSaveAsField) {
+    return (true, hasSaveAsField || confirmIsSave)
+  }
+  return (false, false)
+}
+
+func findActiveFileDialog(app: AXUIElement) -> (panel: AXUIElement, isSavePanel: Bool)? {
+  AXUIElementSetMessagingTimeout(app, 0.35)
+  var candidates: [AXUIElement] = []
+
+  func collectSheetsAndDirect(_ win: AXUIElement) {
+    AXUIElementSetMessagingTimeout(win, 0.3)
+    if let sheets = axCopy(win, "AXSheets") as? [AXUIElement] {
+      for s in sheets { appendUniqueAX(s, to: &candidates) }
+    }
+    if let children = axCopy(win, kAXChildrenAttribute) as? [AXUIElement] {
+      for ch in children {
+        let r = axStringAttr(ch, kAXRoleAttribute)
+        if r == "AXSheet" { appendUniqueAX(ch, to: &candidates) }
+      }
+    }
+  }
+
+  if let focusedWin = axCopy(app, kAXFocusedWindowAttribute),
+     CFGetTypeID(focusedWin) == AXUIElementGetTypeID() {
+    let win = focusedWin as! AXUIElement
+    collectSheetsAndDirect(win)
+    appendUniqueAX(win, to: &candidates)
+  }
+
+  if let mainWin = axCopy(app, "AXMainWindow"),
+     CFGetTypeID(mainWin) == AXUIElementGetTypeID() {
+    let win = mainWin as! AXUIElement
+    collectSheetsAndDirect(win)
+    appendUniqueAX(win, to: &candidates)
+  }
+
+  if let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement] {
+    for win in allWindows {
+      collectSheetsAndDirect(win)
+      appendUniqueAX(win, to: &candidates)
+    }
+  }
+
+  if let focusedEl = axFocusedElement(app: app),
+     let ownerWin = axCopy(focusedEl, "AXWindow"),
+     CFGetTypeID(ownerWin) == AXUIElementGetTypeID() {
+    let win = ownerWin as! AXUIElement
+    collectSheetsAndDirect(win)
+    appendUniqueAX(win, to: &candidates)
+  }
+
+  for candidate in candidates {
+    let check = isFileDialogElement(candidate)
+    if check.matched {
+      return (candidate, check.isSavePanel)
+    }
+  }
+  return nil
+}
+
+func isLikelyGoToFolderField(_ el: AXUIElement) -> Bool {
+  let role = axStringAttr(el, kAXRoleAttribute)
+  guard role == "AXTextField" || role == "AXComboBox" else { return false }
+  let subrole = axStringAttr(el, kAXSubroleAttribute)
+  if subrole == "AXSearchField" { return false }
+  if isSaveAsField(el) { return false }
+  if !axValueEditable(el) { return false }
+  let combined = [
+    axStringAttr(el, "AXIdentifier"),
+    axStringAttr(el, kAXTitleAttribute),
+    axStringAttr(el, kAXDescriptionAttribute),
+    axStringAttr(el, "AXPlaceholderValue"),
+  ].joined(separator: " ").lowercased()
+  if combined.contains("go to") || combined.contains("goto") || combined.contains("folder")
+    || combined.contains("path") || combined.contains("location") {
+    return true
+  }
+  return false
+}
+
+func findEditablePathField(in container: AXUIElement) -> AXUIElement? {
+  let nodes = collectShallowAXNodes(root: container, maxNodes: 80, maxDepth: 6, includeSheets: false)
+  for node in nodes {
+    let role = axStringAttr(node, kAXRoleAttribute)
+    guard role == "AXTextField" || role == "AXComboBox" else { continue }
+    let subrole = axStringAttr(node, kAXSubroleAttribute)
+    if subrole == "AXSearchField" { continue }
+    if isSaveAsField(node) { continue }
+    if axValueEditable(node) {
+      return node
+    }
+  }
+  return nil
+}
+
+func findGoToFolderInput(panel: AXUIElement, app: AXUIElement) -> (field: AXUIElement, container: AXUIElement?)? {
+  // 1. Nested AXSheets or AXPopovers attached directly to the Open/Save panel.
+  var nestedContainers: [AXUIElement] = []
+  AXUIElementSetMessagingTimeout(panel, 0.3)
+  if let sheets = axCopy(panel, "AXSheets") as? [AXUIElement] {
+    for s in sheets { appendUniqueAX(s, to: &nestedContainers) }
+  }
+  if let children = axCopy(panel, kAXChildrenAttribute) as? [AXUIElement] {
+    for ch in children {
+      let r = axStringAttr(ch, kAXRoleAttribute)
+      if r == "AXSheet" || r == "AXPopover" || r == "AXWindow" {
+        appendUniqueAX(ch, to: &nestedContainers)
+      }
+    }
+  }
+  for container in nestedContainers {
+    if let field = findEditablePathField(in: container) {
+      return (field, container)
+    }
+  }
+
+  // 2. Separate popup/floating/dialog window of the app (macOS 12–15 Go to Folder floating panel).
+  var otherWindows: [AXUIElement] = []
+  if let focusedWin = axCopy(app, kAXFocusedWindowAttribute),
+     CFGetTypeID(focusedWin) == AXUIElementGetTypeID() {
+    appendUniqueAX(focusedWin as! AXUIElement, to: &otherWindows)
+  }
+  if let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement] {
+    for w in allWindows { appendUniqueAX(w, to: &otherWindows) }
+  }
+  for win in otherWindows {
+    if CFEqual(win, panel) { continue }
+    let role = axStringAttr(win, kAXRoleAttribute)
+    let subrole = axStringAttr(win, kAXSubroleAttribute)
+    let title = axStringAttr(win, kAXTitleAttribute).lowercased()
+    let ident = axStringAttr(win, "AXIdentifier").lowercased()
+    let isGoCandidate = title.contains("go to") || ident.contains("goto") || ident.contains("go-to")
+      || role == "AXSheet" || role == "AXPopover"
+      || subrole == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog"
+      || subrole == "AXFloatingWindow" || subrole == "AXPopover" || subrole == "AXUnknown"
+    if !isGoCandidate { continue }
+    if let field = findEditablePathField(in: win) {
+      if title.contains("go to") || ident.contains("goto") || ident.contains("go-to")
+        || isLikelyGoToFolderField(field) {
+        return (field, win)
+      }
+      if let size = axSize(axCopy(win, kAXSizeAttribute)), size.height > 20, size.height < 460 {
+        return (field, win)
+      }
+    }
+  }
+
+  // 3. Focused UI element matching Go to Folder heuristics.
+  if let focused = axFocusedElement(app: app), isLikelyGoToFolderField(focused) {
+    var ownerContainer: AXUIElement? = nil
+    if let winObj = axCopy(focused, "AXWindow"),
+       CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+      let w = winObj as! AXUIElement
+      if !CFEqual(w, panel) { ownerContainer = w }
+    }
+    return (focused, ownerContainer)
+  }
+
+  return nil
+}
+
+func isGoToFolderStillOpen(
+  goField: AXUIElement,
+  goContainer: AXUIElement?,
+  panel: AXUIElement,
+  app: AXUIElement
+) -> Bool {
+  if let container = goContainer {
+    if !axElementAlive(container) { return false }
+    if let focusedWin = axCopy(app, kAXFocusedWindowAttribute),
+       CFGetTypeID(focusedWin) == AXUIElementGetTypeID(),
+       CFEqual(focusedWin as! AXUIElement, container) {
+      return true
+    }
+    if let sheets = axCopy(panel, "AXSheets") as? [AXUIElement],
+       sheets.contains(where: { CFEqual($0, container) }) {
+      return true
+    }
+    if let children = axCopy(panel, kAXChildrenAttribute) as? [AXUIElement],
+       children.contains(where: { CFEqual($0, container) }) {
+      return true
+    }
+    if let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement],
+       allWindows.contains(where: { CFEqual($0, container) }) {
+      return true
+    }
+    return false
+  }
+  if findGoToFolderInput(panel: panel, app: app) != nil {
+    return true
+  }
+  if axElementAlive(goField), (axCopy(goField, kAXFocusedAttribute) as? Bool) == true {
+    return true
+  }
+  return false
+}
+
+func findGoButton(in container: AXUIElement?) -> AXUIElement? {
+  guard let container else { return nil }
+  if let defObj = axCopy(container, "AXDefaultButton"),
+     CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+    let btn = defObj as! AXUIElement
+    if (axCopy(btn, kAXEnabledAttribute) as? Bool) != false {
+      return btn
+    }
+  }
+  let nodes = collectShallowAXNodes(root: container, maxNodes: 60, maxDepth: 5, includeSheets: false)
+  for node in nodes {
+    guard axStringAttr(node, kAXRoleAttribute) == "AXButton" else { continue }
+    let title = normalizeMenuSegment(axStringAttr(node, kAXTitleAttribute))
+    if title == "go", (axCopy(node, kAXEnabledAttribute) as? Bool) != false {
+      return node
+    }
+  }
+  return nil
+}
+
+func findSaveAsTextField(in panel: AXUIElement) -> AXUIElement? {
+  let nodes = collectShallowAXNodes(root: panel, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  for node in nodes {
+    if isSaveAsField(node) && axValueEditable(node) {
+      return node
+    }
+  }
+  return nil
+}
+
+func findConfirmButton(in panel: AXUIElement) -> (button: AXUIElement, title: String, enabled: Bool)? {
+  AXUIElementSetMessagingTimeout(panel, 0.3)
+  if let defObj = axCopy(panel, "AXDefaultButton"),
+     CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+    let btn = defObj as! AXUIElement
+    let title = axStringAttr(btn, kAXTitleAttribute)
+    let enabled = (axCopy(btn, kAXEnabledAttribute) as? Bool) != false
+    return (btn, title.isEmpty ? "Open" : title, enabled)
+  }
+  let nodes = collectShallowAXNodes(root: panel, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  for node in nodes {
+    guard axStringAttr(node, kAXRoleAttribute) == "AXButton" else { continue }
+    let rawTitle = axStringAttr(node, kAXTitleAttribute)
+    let norm = normalizeMenuSegment(rawTitle)
+    if fileDialogConfirmTitles.contains(norm) {
+      let enabled = (axCopy(node, kAXEnabledAttribute) as? Bool) != false
+      return (node, rawTitle, enabled)
+    }
+  }
+  return nil
+}
+
+func findNestedAlertSheet(on panel: AXUIElement) -> String? {
+  AXUIElementSetMessagingTimeout(panel, 0.3)
+  guard let sheets = axCopy(panel, "AXSheets") as? [AXUIElement], !sheets.isEmpty else { return nil }
+  for sheet in sheets {
+    if findEditablePathField(in: sheet) != nil { continue }
+    let nodes = collectShallowAXNodes(root: sheet, maxNodes: 40, maxDepth: 4, includeSheets: false)
+    var texts: [String] = []
+    for node in nodes {
+      let role = axStringAttr(node, kAXRoleAttribute)
+      if role == "AXStaticText" {
+        let t = axStringAttr(node, kAXValueAttribute)
+        if !t.isEmpty { texts.append(t) }
+      }
+    }
+    return texts.isEmpty ? "confirmation sheet" : texts.prefix(2).joined(separator: " — ")
+  }
+  return nil
+}
+
+func isFileDialogStillOpen(panel: AXUIElement, app: AXUIElement) -> Bool {
+  if !axElementAlive(panel) { return false }
+  if let found = findActiveFileDialog(app: app) {
+    return CFEqual(found.panel, panel)
+  }
+  return false
+}
+
+func pathFieldMatches(actual: String, target: String) -> Bool {
+  let trimmed = actual.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty { return false }
+  if trimmed == target || trimmed == target + "/" { return true }
+  let expandedActual = (trimmed as NSString).expandingTildeInPath
+  return expandedActual == target || expandedActual == target + "/"
+}
+
+func checkSelectFileTakeover(_ watcher: DaemonTakeoverWatcher?, since seq: UInt64) throws {
+  if let watcher, watcher.hasTriggered(since: seq) {
+    throw HelperError("user-takeover: select-file aborted", extra: ["takeover": true])
+  }
+}
+
+func enterTextIntoFieldVerified(
+  _ field: AXUIElement,
+  text: String,
+  matchPath: Bool,
+  source: CGEventSource?,
+  watcher: DaemonTakeoverWatcher?,
+  startSeq: UInt64
+) throws -> String {
+  AXUIElementSetMessagingTimeout(field, 0.35)
+  _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+  usleep(25_000)
+
+  // Always select all and clear first so leftover text from a prior attempt never concatenates.
+  postKeyPress(source: source, keyCode: 0, flags: .maskCommand) // Cmd+A
+  usleep(20_000)
+  postKeyPress(source: source, keyCode: 51, flags: []) // Backspace
+  usleep(25_000)
+
+  func matchesFieldValue(_ actual: String) -> Bool {
+    if matchPath {
+      return pathFieldMatches(actual: actual, target: text)
+    }
+    return actual.trimmingCharacters(in: .whitespacesAndNewlines) == text
+  }
+
+  var prevText: String? = nil
+  var hadPrev = false
+  var expectedChangeCount = 0
+  var canUseClipboard = false
+
+  pasteboardLock.lock()
+  do {
+    defer { pasteboardLock.unlock() }
+    let pb = NSPasteboard.general
+    if !pasteboardHasNonText(pb) {
+      prevText = pb.string(forType: .string)
+      hadPrev = (prevText != nil)
+      pb.clearContents()
+      if pb.setString(text, forType: .string) {
+        expectedChangeCount = pb.changeCount
+        canUseClipboard = true
+      }
+    }
+  }
+
+  var method = "clipboard"
+  if canUseClipboard {
+    defer {
+      pasteboardLock.lock()
+      defer { pasteboardLock.unlock() }
+      let pb = NSPasteboard.general
+      if pb.changeCount == expectedChangeCount {
+        pb.clearContents()
+        if hadPrev, let prev = prevText {
+          _ = pb.setString(prev, forType: .string)
+        }
+      }
+    }
+    postKeyPress(source: source, keyCode: 9, flags: .maskCommand) // Cmd+V
+    var landed = false
+    for _ in 0..<10 {
+      try checkSelectFileTakeover(watcher, since: startSeq)
+      usleep(40_000)
+      if matchesFieldValue(axStringAttr(field, kAXValueAttribute)) {
+        landed = true
+        break
+      }
+    }
+    if !landed {
+      usleep(80_000)
+    }
+  } else {
+    method = "ax-set-value"
+    let setStatus = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString)
+    usleep(35_000)
+    if setStatus != .success || !matchesFieldValue(axStringAttr(field, kAXValueAttribute)) {
+      method = "type-fallback"
+      executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
+      usleep(60_000)
+    }
+  }
+
+  // If readable AX value still does not match, try AXSetValue as fallback.
+  let currentRaw = axCopy(field, kAXValueAttribute)
+  if let currentStr = describeValue(currentRaw), !matchesFieldValue(currentStr) {
+    if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success {
+      method = "ax-set-value"
+      usleep(40_000)
+    }
+  }
+
+  return method
+}
+
+func navigateGoToFolderVerified(
+  panel: AXUIElement,
+  app: AXUIElement,
+  targetPath: String,
+  appName: String,
+  source: CGEventSource?,
+  watcher: DaemonTakeoverWatcher?,
+  startSeq: UInt64
+) throws -> String {
+  // 1. Reuse Go to Folder if already open, otherwise press Cmd+Shift+G and poll until it opens.
+  var goTarget = findGoToFolderInput(panel: panel, app: app)
+  if goTarget == nil {
+    let prevFocused = axFocusedElement(app: app)
+    for openAttempt in 0..<2 {
+      try checkSelectFileTakeover(watcher, since: startSeq)
+      postKeyPress(source: source, keyCode: 5, flags: [.maskCommand, .maskShift]) // Cmd+Shift+G
+      let pollSteps = openAttempt == 0 ? 30 : 20
+      for _ in 0..<pollSteps {
+        try checkSelectFileTakeover(watcher, since: startSeq)
+        usleep(45_000)
+        if let found = findGoToFolderInput(panel: panel, app: app) {
+          goTarget = found
+          break
+        }
+        if let focused = axFocusedElement(app: app) {
+          let changed = prevFocused.map { !CFEqual($0, focused) } ?? true
+          let role = axStringAttr(focused, kAXRoleAttribute)
+          let subrole = axStringAttr(focused, kAXSubroleAttribute)
+          if changed && (role == "AXTextField" || role == "AXComboBox")
+            && subrole != "AXSearchField" && !isSaveAsField(focused) && axValueEditable(focused) {
+            var ownerContainer: AXUIElement? = nil
+            if let winObj = axCopy(focused, "AXWindow"),
+               CFGetTypeID(winObj) == AXUIElementGetTypeID() {
+              let w = winObj as! AXUIElement
+              if !CFEqual(w, panel) { ownerContainer = w }
+            }
+            goTarget = (focused, ownerContainer)
+            break
+          }
+        }
+      }
+      if goTarget != nil { break }
+    }
+  }
+
+  guard let go = goTarget else {
+    throw HelperError(
+      "select-file: Go to Folder input did not open in \"\(appName)\" file dialog",
+      extra: ["stage": "go-to-folder-open-failed", "path": targetPath, "dialogStillOpen": true]
+    )
+  }
+
+  // 2. Clear and enter the target path, waiting for AX confirmation before restoring clipboard.
+  let method = try enterTextIntoFieldVerified(
+    go.field,
+    text: targetPath,
+    matchPath: true,
+    source: source,
+    watcher: watcher,
+    startSeq: startSeq
+  )
+
+  // Allow macOS Go to Folder path resolution/autocomplete to settle before confirming.
+  usleep(160_000)
+  try checkSelectFileTakeover(watcher, since: startSeq)
+
+  // 3. Press Return to navigate Go to Folder, polling until the Go to Folder sheet/popover closes.
+  postKeyPress(source: source, keyCode: 36, flags: []) // Return
+  var goClosed = false
+  var sentSecondConfirm = false
+  for step in 0..<32 {
+    try checkSelectFileTakeover(watcher, since: startSeq)
+    usleep(50_000)
+    if !isGoToFolderStillOpen(goField: go.field, goContainer: go.container, panel: panel, app: app) {
+      goClosed = true
+      break
+    }
+    // If Go to Folder is still open after ~450ms (e.g., first Return only accepted autocomplete),
+    // press its "Go" button or send Return a second time.
+    if step == 9 && !sentSecondConfirm {
+      sentSecondConfirm = true
+      if let goBtn = findGoButton(in: go.container),
+         AXUIElementPerformAction(goBtn, kAXPressAction as CFString) == .success {
+        continue
+      }
+      postKeyPress(source: source, keyCode: 36, flags: [])
+    }
+  }
+
+  if !goClosed {
+    // Dismiss the stuck Go to Folder popover cleanly so subsequent attempts don't collide with it.
+    watcher?.suppressEsc(untilMs: Date().timeIntervalSince1970 * 1000 + 600)
+    postKeyPress(source: source, keyCode: 53, flags: []) // Escape
+    usleep(140_000)
+    throw HelperError(
+      "select-file: Go to Folder did not accept path \"\(targetPath)\" (dismissed Go to Folder popover; verify the path exists and is accessible)",
+      extra: ["stage": "go-to-folder-stuck", "path": targetPath, "dialogStillOpen": true]
+    )
+  }
+
+  return method
+}
+
+func handleSelectFile(
+  payload: [String: Any],
+  dryRun: Bool = false,
+  watcher: DaemonTakeoverWatcher? = nil
+) throws -> [String: Any] {
   var paths: [String] = []
   if let arr = payload["paths"] as? [String] {
     paths = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -3354,7 +4087,24 @@ func handleSelectFile(payload: [String: Any]) throws -> [String: Any] {
   if paths.count > 1 {
     throw HelperError("select-file supports one file path at a time (received \(paths.count)); pass a single path", exitCode: 2)
   }
+  let expandedPath = (firstPath as NSString).expandingTildeInPath
+  guard expandedPath.hasPrefix("/") else {
+    throw HelperError("select-file requires an absolute path (or ~/...): got \"\(firstPath)\"", exitCode: 2)
+  }
 
+  if dryRun {
+    return [
+      "ok": true,
+      "dryRun": true,
+      "paths": paths,
+      "selected": expandedPath,
+      "exists": FileManager.default.fileExists(atPath: expandedPath),
+    ]
+  }
+
+  guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
+
+  let startTakeoverSeq = watcher?.currentTakeoverSequence() ?? 0
   let allowedApps = payload["allowedApps"] as? [String]
   let windowId = try parseOptionalWindowId(payload["windowId"])
   let pidParam = try parseOptionalPid(payload["pid"]).map { Int($0) }
@@ -3384,6 +4134,7 @@ func handleSelectFile(payload: [String: Any]) throws -> [String: Any] {
   if let targetPid = expectedPid {
     var activated = false
     for step in 0...10 {
+      try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
       if liveFrontmostApp()?.processIdentifier == targetPid {
         activated = true
         break
@@ -3401,24 +4152,172 @@ func handleSelectFile(payload: [String: Any]) throws -> [String: Any] {
 
   try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "select-file")
 
+  guard let frontApp = liveFrontmostApp() else {
+    throw HelperError("select-file: no frontmost application found", extra: ["stage": "no-app"])
+  }
+  let targetPid = expectedPid ?? frontApp.processIdentifier
+  let frontAppName = NSRunningApplication(processIdentifier: targetPid)?.localizedName ?? frontApp.localizedName ?? "application"
+  let axApp = AXUIElementCreateApplication(targetPid)
+  AXUIElementSetMessagingTimeout(axApp, 0.4)
+
+  // 1. Wait up to 1.2s for an active Open/Save file dialog (never blindly send Cmd+Shift+G without one).
+  var dialogMatch: (panel: AXUIElement, isSavePanel: Bool)? = nil
+  for step in 0...24 {
+    try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
+    if let found = findActiveFileDialog(app: axApp) {
+      dialogMatch = found
+      break
+    }
+    if step < 24 {
+      usleep(50_000)
+    }
+  }
+  guard let dialog = dialogMatch else {
+    throw HelperError(
+      "select-file: no open or save file dialog is currently visible in \"\(frontAppName)\". Trigger the upload/open/save button before calling select_file.",
+      extra: ["stage": "no-dialog", "app": frontAppName]
+    )
+  }
+
+  let panel = dialog.panel
+  let isSavePanel = dialog.isSavePanel
+
+  // 2. Validate path on disk before opening Go to Folder.
+  var isDir: ObjCBool = false
+  let exists = FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir)
+  var goToPath = expandedPath
+  var saveFileName: String? = nil
+
+  if isSavePanel {
+    if !exists || !isDir.boolValue {
+      let parentDir = (expandedPath as NSString).deletingLastPathComponent
+      let fileName = (expandedPath as NSString).lastPathComponent
+      var parentIsDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: parentDir, isDirectory: &parentIsDir), parentIsDir.boolValue else {
+        throw HelperError(
+          "select-file: target directory does not exist: \"\(parentDir)\"",
+          extra: ["stage": "dir-not-found", "path": expandedPath, "dialogStillOpen": true]
+        )
+      }
+      goToPath = parentDir
+      if !fileName.isEmpty { saveFileName = fileName }
+    }
+  } else if !exists {
+    throw HelperError(
+      "select-file: file does not exist at path \"\(expandedPath)\"",
+      extra: ["stage": "file-not-found", "path": expandedPath, "dialogStillOpen": true]
+    )
+  }
+
   let source = makeEventSource()
-  // Open Go To Folder sheet in NSOpenPanel / NSSavePanel via Cmd+Shift+G.
-  postKeyPress(source: source, keyCode: 5, flags: [.maskCommand, .maskShift])
-  usleep(180_000)
 
-  let pasteMethod = performSafePaste(text: firstPath, restoreDelayMs: 100, source: source)
-  usleep(60_000)
+  // 3. Navigate Go to Folder and verify it closed cleanly.
+  let pasteMethod = try navigateGoToFolderVerified(
+    panel: panel,
+    app: axApp,
+    targetPath: goToPath,
+    appName: frontAppName,
+    source: source,
+    watcher: watcher,
+    startSeq: startTakeoverSeq
+  )
 
-  // Press Return to navigate Go To Folder to the path, wait 180ms, then press Return to confirm.
-  postKeyPress(source: source, keyCode: 36, flags: [])
-  usleep(180_000)
-  postKeyPress(source: source, keyCode: 36, flags: [])
+  // If Save panel with a filename, populate the "Save As:" field after navigating to the directory.
+  if let fileName = saveFileName, let saveField = findSaveAsTextField(in: panel) {
+    usleep(100_000)
+    _ = try enterTextIntoFieldVerified(
+      saveField,
+      text: fileName,
+      matchPath: false,
+      source: source,
+      watcher: watcher,
+      startSeq: startTakeoverSeq
+    )
+  }
+
+  // 4. Wait for the panel's confirm button (Open/Upload/Choose/Save) to become enabled.
+  usleep(120_000)
+  var confirmInfo: (button: AXUIElement, title: String, enabled: Bool)? = nil
+  for step in 0..<30 {
+    try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
+    if !isFileDialogStillOpen(panel: panel, app: axApp) {
+      return [
+        "ok": true,
+        "paths": paths,
+        "selected": expandedPath,
+        "method": pasteMethod,
+        "verified": true,
+      ]
+    }
+    confirmInfo = findConfirmButton(in: panel)
+    if let info = confirmInfo, info.enabled {
+      break
+    }
+    if step < 29 {
+      usleep(50_000)
+    }
+  }
+
+  if let info = confirmInfo, !info.enabled {
+    throw HelperError(
+      "select-file: navigated to \"\(expandedPath)\", but the \"\(info.title)\" button remained disabled (check that the file type is accepted by this dialog)",
+      extra: ["stage": "confirm-disabled", "path": expandedPath, "dialogStillOpen": true]
+    )
+  }
+
+  // 5. Confirm the file dialog via AXPress on the default button (fallback to Return)
+  // and poll until the dialog actually closes.
+  var pressedConfirm = false
+  if let info = confirmInfo {
+    AXUIElementSetMessagingTimeout(info.button, 0.5)
+    if AXUIElementPerformAction(info.button, kAXPressAction as CFString) == .success {
+      pressedConfirm = true
+    }
+  }
+  if !pressedConfirm {
+    postKeyPress(source: source, keyCode: 36, flags: []) // Return
+  }
+
+  var dialogClosed = false
+  var sentFallbackReturn = false
+  for step in 0..<42 {
+    try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
+    usleep(60_000)
+    if !isFileDialogStillOpen(panel: panel, app: axApp) {
+      dialogClosed = true
+      break
+    }
+    if let alertMsg = findNestedAlertSheet(on: panel) {
+      throw HelperError(
+        "select-file: a confirmation alert appeared over the file dialog (\(alertMsg)); handle or confirm it explicitly",
+        extra: ["stage": "confirmation-alert", "path": expandedPath, "dialogStillOpen": true]
+      )
+    }
+    if step == 15 && !sentFallbackReturn {
+      sentFallbackReturn = true
+      if let refreshed = findConfirmButton(in: panel), !refreshed.enabled {
+        throw HelperError(
+          "select-file: \"\(refreshed.title)\" button is disabled for \"\(expandedPath)\" (file may not match allowed types)",
+          extra: ["stage": "confirm-disabled", "path": expandedPath, "dialogStillOpen": true]
+        )
+      }
+      postKeyPress(source: source, keyCode: 36, flags: []) // Fallback Return
+    }
+  }
+
+  if !dialogClosed {
+    throw HelperError(
+      "select-file: file dialog remained open after attempting to confirm \"\(expandedPath)\"",
+      extra: ["stage": "dialog-still-open", "path": expandedPath, "dialogStillOpen": true]
+    )
+  }
 
   return [
     "ok": true,
     "paths": paths,
-    "selected": firstPath,
+    "selected": expandedPath,
     "method": pasteMethod,
+    "verified": true,
   ]
 }
 
@@ -3859,8 +4758,9 @@ func dispatchDaemonCommand(
     defer { captureFrameCache.invalidateAll() }
     return try handleMenu(payload: payload)
   case "select-file":
-    defer { captureFrameCache.invalidateAll() }
-    return try handleSelectFile(payload: payload)
+    let dryRun = boolValue(payload["dryRun"]) ?? false
+    defer { if !dryRun { captureFrameCache.invalidateAll() } }
+    return try handleSelectFile(payload: payload, dryRun: dryRun, watcher: watcher)
   case "clipboard-get":
     return handleClipboardGet()
   case "clipboard-set":
@@ -4157,7 +5057,7 @@ case "app":
 case "menu":
   runCLI { try handleMenu(payload: readStdinJson()) }
 case "select-file":
-  runCLI { try handleSelectFile(payload: readStdinJson()) }
+  runCLI { try handleSelectFile(payload: readStdinJson(), dryRun: args.has("dry-run"), watcher: nil) }
 case "clipboard-get":
   runCLI { handleClipboardGet() }
 case "clipboard-set":

@@ -936,18 +936,36 @@ export const runDesktopMotorCortex = async ({
   let consecutiveInvalid = 0;
   let lastBatchFp = '';
   let duplicateBatchCount = 0;
+  let consecutiveFailedTurns = 0;
+  const failedBatchCounts = new Map();
   let turnsCompleted = 0;
 
-  const safeGetSnapshot = async () => {
+  const resilientGetSnapshot = async (opts = {}) => {
     if (typeof getSnapshot !== 'function') return null;
     try {
-      const snap = await getSnapshot({ app, windowId, signal });
+      const snap = await getSnapshot({ app, windowId, ...opts });
       if (snap) recordSnapshotRefs(snap);
       return snap;
     } catch {
+      if (windowId !== null && windowId !== undefined) {
+        try {
+          const snap = await getSnapshot({ app, ...opts, windowId: undefined });
+          if (snap) recordSnapshotRefs(snap);
+          return snap;
+        } catch {}
+      }
+      if (app) {
+        try {
+          const snap = await getSnapshot({ ...opts, app: undefined, windowId: undefined });
+          if (snap) recordSnapshotRefs(snap);
+          return snap;
+        } catch {}
+      }
       return null;
     }
   };
+
+  const safeGetSnapshot = () => resilientGetSnapshot({ signal });
 
   for (let turn = 1; turn <= clampedTurns; turn += 1) {
     const stop = await checkStop();
@@ -994,17 +1012,23 @@ export const runDesktopMotorCortex = async ({
 
     let observationText = '';
     if (latestSnapshot) {
+      const fullSnapText = scrubForInference(String(latestSnapshot.text || ''));
       if (prevSnapshot && prevSnapshot !== latestSnapshot && turn > 1) {
-        observationText = scrubForInference(
-          diffAxSnapshots(prevSnapshot, latestSnapshot, {
-            maxChars: CORTEX_MAX_SNAPSHOT_CHARS * 2,
-          }).text
-        ).slice(0, CORTEX_MAX_SNAPSHOT_CHARS);
+        // Because Motor Cortex prompts are stateless per turn, always include the
+        // current full snapshot alongside a compact diff summary so unchanged UI
+        // controls never disappear on Turn 2+.
+        const diff = diffAxSnapshots(prevSnapshot, latestSnapshot, {
+          maxChars: 900,
+        });
+        if (diff.isDiff && diff.text) {
+          const compactDiff = scrubForInference(diff.text).slice(0, 900);
+          const remainingBudget = Math.max(1_200, CORTEX_MAX_SNAPSHOT_CHARS - compactDiff.length - 48);
+          observationText = `${compactDiff}\n\nCurrent full window state:\n${fullSnapText.slice(0, remainingBudget)}`;
+        } else {
+          observationText = fullSnapText.slice(0, CORTEX_MAX_SNAPSHOT_CHARS);
+        }
       } else {
-        observationText = scrubForInference(String(latestSnapshot.text || '')).slice(
-          0,
-          CORTEX_MAX_SNAPSHOT_CHARS
-        );
+        observationText = fullSnapText.slice(0, CORTEX_MAX_SNAPSHOT_CHARS);
       }
     } else {
       observationText = '(no active desktop snapshot yet)';
@@ -1224,10 +1248,7 @@ export const runDesktopMotorCortex = async ({
       batchRes = await runDesktopBatch({
         actions: decision.steps,
         executeStep,
-        getSnapshot:
-          typeof getSnapshot === 'function'
-            ? (opts) => getSnapshot({ app, windowId, ...(opts || {}) })
-            : null,
+        getSnapshot: typeof getSnapshot === 'function' ? (opts) => resilientGetSnapshot(opts) : null,
         getWindows,
         readOnly,
         signal: batchBound.signal,
@@ -1276,6 +1297,28 @@ export const runDesktopMotorCortex = async ({
         turns: turn,
         actionsExecuted,
       });
+    }
+
+    if (!batchRes.ok && (batchRes.completed || 0) === 0) {
+      consecutiveFailedTurns += 1;
+      const failCount = (failedBatchCounts.get(fp) || 0) + 1;
+      failedBatchCounts.set(fp, failCount);
+      if (failCount >= 2 || consecutiveFailedTurns >= 3) {
+        return makeResult({
+          ok: false,
+          done: false,
+          escalated: true,
+          escalationReason: 'blocked',
+          summary:
+            failCount >= 2
+              ? `Desktop Motor Cortex repeated a failing batch without progress (${batchRes.reason || 'step failed'}).`
+              : `Desktop Motor Cortex stalled after ${consecutiveFailedTurns} consecutive failed turns without progress (${batchRes.reason || 'step failed'}).`,
+          turns: turn,
+          actionsExecuted,
+        });
+      }
+    } else {
+      consecutiveFailedTurns = 0;
     }
 
     // Update sliding snapshot state
