@@ -34,6 +34,22 @@ if (hasSwiftc) {
     return JSON.parse(String(out).trim());
   };
 
+  const runJsonAllowExit = (args, stdinObj = null) => {
+    try {
+      const out = execFileSync(helper, args, {
+        encoding: 'utf8',
+        ...(stdinObj !== null ? { input: JSON.stringify(stdinObj) } : {}),
+      });
+      return { status: 0, json: JSON.parse(String(out).trim()) };
+    } catch (err) {
+      const stdout = String(err?.stdout ?? '').trim();
+      return {
+        status: typeof err?.status === 'number' ? err.status : 1,
+        json: stdout ? JSON.parse(stdout) : null,
+      };
+    }
+  };
+
   // --- version & capabilities -----------------------------------------------
   {
     const v = runJson(['version']);
@@ -164,7 +180,8 @@ if (hasSwiftc) {
     });
     assert.equal(plusAlias.ok, true);
     assert.equal(plusAlias.keyCode, 24);
-    assert.ok(plusAlias.modifiers > 0);
+    // CGEventFlags: .maskShift = 0x20000 (131072), .maskCommand = 0x100000 (1048576)
+    assert.equal((plusAlias.modifiers & 0x120000), 0x120000, 'Cmd+Plus must set both Command and Shift flags');
 
     const plusRaw = runJson(['input', '--stdin-json', '--dry-run'], {
       op: 'press',
@@ -172,6 +189,7 @@ if (hasSwiftc) {
     });
     assert.equal(plusRaw.ok, true);
     assert.equal(plusRaw.keyCode, 24);
+    assert.equal((plusRaw.modifiers & 0x120000), 0x120000, 'Cmd++ must set both Command and Shift flags');
 
     const minusAlias = runJson(['input', '--stdin-json', '--dry-run'], {
       op: 'press',
@@ -179,20 +197,23 @@ if (hasSwiftc) {
     });
     assert.equal(minusAlias.ok, true);
     assert.equal(minusAlias.keyCode, 27);
+    assert.equal((minusAlias.modifiers & 0x100000), 0x100000, 'Cmd+Minus must set Command flag');
 
-    // select-file dry-run validation (tilde expansion + relative path rejection)
+    // select-file dry-run validation (tilde expansion, trailing slash normalization, relative path exit 2)
     const sfDry = runJson(['select-file', '--stdin-json', '--dry-run'], {
-      paths: ['~/Desktop/example.png'],
+      paths: ['~/Desktop/example.png/'],
     });
     assert.equal(sfDry.ok, true);
     assert.equal(sfDry.dryRun, true);
     assert.ok(sfDry.selected.startsWith('/'), 'tilde path should expand to absolute path');
+    assert.ok(!sfDry.selected.endsWith('/'), 'trailing slash should be normalized');
 
-    const sfRel = runJson(['select-file', '--stdin-json', '--dry-run'], {
+    const sfRel = runJsonAllowExit(['select-file', '--stdin-json', '--dry-run'], {
       paths: ['relative/file.png'],
     });
-    assert.equal(sfRel.ok, false);
-    assert.match(String(sfRel.error || ''), /absolute path/i);
+    assert.equal(sfRel.status, 2);
+    assert.equal(sfRel.json?.ok, false);
+    assert.match(String(sfRel.json?.error || ''), /absolute path/i);
   }
 
   // --- input-batch dry-run & validation -------------------------------------

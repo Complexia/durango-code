@@ -43,6 +43,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -502,7 +503,10 @@ func liveFrontmostApp() -> NSRunningApplication? {
       if AXUIElementGetPid(focused as! AXUIElement, &pid) == .success,
          pid > 0,
          let app = NSRunningApplication(processIdentifier: pid) {
-        return app
+        let bid = app.bundleIdentifier?.lowercased() ?? ""
+        if app.activationPolicy != .prohibited && bid != "com.apple.appkit.xpc.openandsavepanelservice" {
+          return app
+        }
       }
     }
   }
@@ -1624,6 +1628,7 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
 
   // 3b. Window/sheet owning the focused UI element (catches Go to Folder popovers
   // and XPC sheets not listed in kAXWindowsAttribute).
+  var focusedPopups: [AXUIElement] = []
   if budget.remaining > 0.05,
      budget.arm(app),
      let focusedUI = axCopy(app, "AXFocusedUIElement"),
@@ -1635,19 +1640,27 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
       let ownerWin = ownerWinObj as! AXUIElement
       if !seen.contains(where: { CFEqual($0, ownerWin) }), isPopupCandidate(ownerWin) {
         addUniqueRoot(ownerWin, seen: &seen, popups: &popups)
+        focusedPopups.append(ownerWin)
+      } else if popups.contains(where: { CFEqual($0, ownerWin) }) {
+        focusedPopups.append(ownerWin)
       }
     }
   }
 
   // 3c. Nested AXSheets attached to any discovered popup/sheet (e.g., Go to Folder
-  // sheet attached to an NSOpenPanel sheet).
+  // sheet attached to an NSOpenPanel sheet). Collect deepest nested sheets first so
+  // they sort ahead of their parent sheet in the snapshot.
+  var nestedPopups: [AXUIElement] = []
   var nestedIdx = 0
   while nestedIdx < popups.count && popups.count < 16 && budget.remaining > 0.05 {
     let candidate = popups[nestedIdx]
     nestedIdx += 1
     if budget.arm(candidate), let nestedSheets = axCopy(candidate, "AXSheets") as? [AXUIElement] {
       for nested in nestedSheets {
-        addUniqueRoot(nested, seen: &seen, popups: &popups)
+        if !seen.contains(where: { CFEqual($0, nested) }) {
+          addUniqueRoot(nested, seen: &seen, popups: &popups)
+          nestedPopups.append(nested)
+        }
       }
     }
   }
@@ -1672,6 +1685,23 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
         }
       }
     }
+  }
+
+  // Order deepest nested sheets & currently focused popups first (rootIndex 0)
+  // so foreground sub-sheets (like Go to Folder over NSOpenPanel) are never
+  // truncated behind a 500-row parent file list.
+  if !nestedPopups.isEmpty || !focusedPopups.isEmpty {
+    var ordered: [AXUIElement] = []
+    for el in nestedPopups.reversed() {
+      if !ordered.contains(where: { CFEqual($0, el) }) { ordered.append(el) }
+    }
+    for el in focusedPopups {
+      if !ordered.contains(where: { CFEqual($0, el) }) { ordered.append(el) }
+    }
+    for el in popups {
+      if !ordered.contains(where: { CFEqual($0, el) }) { ordered.append(el) }
+    }
+    return ordered
   }
 
   return popups
@@ -1990,7 +2020,23 @@ func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] 
     }
 
     // Phase A0: BFS over active popups/sheets/menus first.
+    // For non-modal floating windows (e.g., inspector palettes), reserve at least 25% of
+    // maxNodes for the requested mainWindow so floating palettes cannot starve it.
+    let popupHasModal: Bool = popupRoots.contains { popup in
+      guard budget.arm(popup) else { return false }
+      let role = (axCopy(popup, kAXRoleAttribute) as? String) ?? ""
+      let subrole = (axCopy(popup, kAXSubroleAttribute) as? String) ?? ""
+      let ident = ((axCopy(popup, "AXIdentifier") as? String) ?? "").lowercased()
+      return role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog"
+        || subrole == "AXSystemDialog" || (axCopy(popup, "AXModal") as? Bool) == true
+        || ident.contains("open-panel") || ident.contains("save-panel")
+    }
+    let popupNodeCap = popupHasModal ? maxNodes : max(64, (maxNodes * 3) / 4)
     while popupHead < popupQueue.count {
+      if state.count >= popupNodeCap {
+        state.markTruncated()
+        break
+      }
       let entry = popupQueue[popupHead]
       popupHead += 1
       if !processEntry(entry, deferIfOffscreen: false) {
@@ -3439,6 +3485,15 @@ let fileDialogSaveTitles: Set<String> = [
   "save", "export",
 ]
 
+func axRawStringValue(_ element: AXUIElement) -> String? {
+  AXUIElementSetMessagingTimeout(element, 0.35)
+  guard let raw = axCopy(element, kAXValueAttribute), !isAXError(raw) else { return nil }
+  if let s = raw as? String { return s }
+  if let attr = raw as? NSAttributedString { return attr.string }
+  if let n = raw as? NSNumber { return n.stringValue }
+  return nil
+}
+
 func axStringAttr(_ element: AXUIElement, _ attr: String) -> String {
   AXUIElementSetMessagingTimeout(element, 0.35)
   return describeValue(axCopy(element, attr)) ?? ""
@@ -3450,17 +3505,31 @@ func axElementAlive(_ element: AXUIElement) -> Bool {
   return AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success
 }
 
-func axFocusedElement(app: AXUIElement) -> AXUIElement? {
+func axFocusedElement(app: AXUIElement, targetPid: pid_t) -> AXUIElement? {
   AXUIElementSetMessagingTimeout(app, 0.3)
   if let focused = axCopy(app, "AXFocusedUIElement"),
      CFGetTypeID(focused) == AXUIElementGetTypeID() {
     return (focused as! AXUIElement)
   }
+  // Only fall back to system-wide focused element if it belongs to targetPid or
+  // macOS's out-of-process Open/Save panel XPC service while targetPid is frontmost.
   let sys = AXUIElementCreateSystemWide()
   AXUIElementSetMessagingTimeout(sys, 0.3)
   if let focused = axCopy(sys, "AXFocusedUIElement"),
      CFGetTypeID(focused) == AXUIElementGetTypeID() {
-    return (focused as! AXUIElement)
+    let el = focused as! AXUIElement
+    var elPid: pid_t = 0
+    if AXUIElementGetPid(el, &elPid) == .success && elPid > 0 {
+      if elPid == targetPid {
+        return el
+      }
+      if liveFrontmostApp()?.processIdentifier == targetPid {
+        let elBid = NSRunningApplication(processIdentifier: elPid)?.bundleIdentifier?.lowercased() ?? ""
+        if elBid == "com.apple.appkit.xpc.openandsavepanelservice" {
+          return el
+        }
+      }
+    }
   }
   return nil
 }
@@ -3469,7 +3538,8 @@ func collectShallowAXNodes(
   root: AXUIElement,
   maxNodes: Int = 140,
   maxDepth: Int = 8,
-  includeSheets: Bool = false
+  includeSheets: Bool = false,
+  skipListContents: Bool = false
 ) -> [AXUIElement] {
   var result: [AXUIElement] = []
   var queue: [(AXUIElement, Int)] = [(root, 0)]
@@ -3480,6 +3550,12 @@ func collectShallowAXNodes(
     result.append(el)
     if depth >= maxDepth { continue }
     AXUIElementSetMessagingTimeout(el, 0.25)
+    if skipListContents && depth > 0 {
+      let role = axStringAttr(el, kAXRoleAttribute)
+      if role == "AXTable" || role == "AXOutline" || role == "AXBrowser" || role == "AXList" {
+        continue
+      }
+    }
     if includeSheets, let sheets = axCopy(el, "AXSheets") as? [AXUIElement] {
       for s in sheets {
         queue.append((s, depth + 1))
@@ -3505,14 +3581,37 @@ func isSaveAsField(_ element: AXUIElement) -> Bool {
   if role != "AXTextField" && role != "AXComboBox" { return false }
   let subrole = axStringAttr(element, kAXSubroleAttribute)
   if subrole == "AXSearchField" { return false }
+  var titleUiText = ""
+  if let titleElObj = axCopy(element, "AXTitleUIElement"),
+     CFGetTypeID(titleElObj) == AXUIElementGetTypeID() {
+    let titleEl = titleElObj as! AXUIElement
+    titleUiText = axStringAttr(titleEl, kAXValueAttribute) + " " + axStringAttr(titleEl, kAXTitleAttribute)
+  }
   let combined = [
     axStringAttr(element, "AXIdentifier"),
     axStringAttr(element, kAXTitleAttribute),
     axStringAttr(element, kAXDescriptionAttribute),
     axStringAttr(element, "AXPlaceholderValue"),
+    titleUiText,
   ].joined(separator: " ").lowercased()
   return combined.contains("save as") || combined.contains("saveas") || combined.contains("save_as")
-    || combined.contains("filename") || combined.contains("file name")
+    || combined.contains("filename") || combined.contains("file name") || combined.contains("export as")
+}
+
+func isGoToFolderContainer(_ element: AXUIElement) -> Bool {
+  let title = axStringAttr(element, kAXTitleAttribute).lowercased()
+  let ident = axStringAttr(element, "AXIdentifier").lowercased()
+  if title.contains("go to") || ident.contains("goto") || ident.contains("go-to") {
+    return true
+  }
+  if let defObj = axCopy(element, "AXDefaultButton"),
+     CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+    let defTitle = normalizeMenuSegment(axStringAttr(defObj as! AXUIElement, kAXTitleAttribute))
+    if defTitle == "go" {
+      return true
+    }
+  }
+  return false
 }
 
 func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel: Bool) {
@@ -3523,31 +3622,44 @@ func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel:
   if ident.contains("open-panel") || ident.contains("openpanel") {
     return (true, false)
   }
+  // Never mistake an already-open Go to Folder sheet/panel for the parent file dialog.
+  if isGoToFolderContainer(element) {
+    return (false, false)
+  }
 
   let role = axStringAttr(element, kAXRoleAttribute)
   let subrole = axStringAttr(element, kAXSubroleAttribute)
   let isModal = (axCopy(element, "AXModal") as? Bool) == true
-  let hasDefaultBtn = axCopy(element, "AXDefaultButton") != nil
+  let defObj = axCopy(element, "AXDefaultButton")
+  var defaultBtnIsConfirm = false
+  var confirmIsSave = false
+  if let defObj, CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+    let defTitle = normalizeMenuSegment(axStringAttr(defObj as! AXUIElement, kAXTitleAttribute))
+    if fileDialogConfirmTitles.contains(defTitle) {
+      defaultBtnIsConfirm = true
+      if fileDialogSaveTitles.contains(defTitle) { confirmIsSave = true }
+    }
+  }
   let isDialogLike = role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog"
-    || subrole == "AXSystemDialog" || isModal || hasDefaultBtn
+    || subrole == "AXSystemDialog" || isModal || defaultBtnIsConfirm
   if !isDialogLike {
     return (false, false)
   }
 
-  let nodes = collectShallowAXNodes(root: element, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  let nodes = collectShallowAXNodes(
+    root: element,
+    maxNodes: 140,
+    maxDepth: 8,
+    includeSheets: false,
+    skipListContents: true
+  )
   var hasOpenSaveIdent = false
+  var hasOpenIdent = false
   var isSaveIdent = false
   var hasSaveAsField = false
   var hasCancelBtn = axCopy(element, "AXCancelButton") != nil
-  var hasConfirmBtn = hasDefaultBtn
-  var confirmIsSave = false
+  var hasConfirmBtn = defaultBtnIsConfirm
   var hasFileBrowser = false
-
-  if let defObj = axCopy(element, "AXDefaultButton"),
-     CFGetTypeID(defObj) == AXUIElementGetTypeID() {
-    let defTitle = normalizeMenuSegment(axStringAttr(defObj as! AXUIElement, kAXTitleAttribute))
-    if fileDialogSaveTitles.contains(defTitle) { confirmIsSave = true }
-  }
 
   for node in nodes {
     let nodeRole = axStringAttr(node, kAXRoleAttribute)
@@ -3555,6 +3667,7 @@ func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel:
     if nodeIdent.contains("open-panel") || nodeIdent.contains("openpanel")
       || nodeIdent.contains("nsopenpanel") {
       hasOpenSaveIdent = true
+      hasOpenIdent = true
     }
     if nodeIdent.contains("save-panel") || nodeIdent.contains("savepanel")
       || nodeIdent.contains("nssavepanel") {
@@ -3579,7 +3692,8 @@ func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel:
   }
 
   if hasOpenSaveIdent {
-    return (true, isSaveIdent || hasSaveAsField || confirmIsSave)
+    // NSOpenPanel subclasses NSSavePanel, so internal subviews can carry save-panel identifiers.
+    return (true, hasSaveAsField || confirmIsSave || (isSaveIdent && !hasOpenIdent))
   }
   if hasCancelBtn && hasConfirmBtn && (hasFileBrowser || hasSaveAsField) {
     return (true, hasSaveAsField || confirmIsSave)
@@ -3587,7 +3701,7 @@ func isFileDialogElement(_ element: AXUIElement) -> (matched: Bool, isSavePanel:
   return (false, false)
 }
 
-func findActiveFileDialog(app: AXUIElement) -> (panel: AXUIElement, isSavePanel: Bool)? {
+func findActiveFileDialog(app: AXUIElement, targetPid: pid_t) -> (panel: AXUIElement, isSavePanel: Bool)? {
   AXUIElementSetMessagingTimeout(app, 0.35)
   var candidates: [AXUIElement] = []
 
@@ -3625,7 +3739,7 @@ func findActiveFileDialog(app: AXUIElement) -> (panel: AXUIElement, isSavePanel:
     }
   }
 
-  if let focusedEl = axFocusedElement(app: app),
+  if let focusedEl = axFocusedElement(app: app, targetPid: targetPid),
      let ownerWin = axCopy(focusedEl, "AXWindow"),
      CFGetTypeID(ownerWin) == AXUIElementGetTypeID() {
     let win = ownerWin as! AXUIElement
@@ -3663,7 +3777,13 @@ func isLikelyGoToFolderField(_ el: AXUIElement) -> Bool {
 }
 
 func findEditablePathField(in container: AXUIElement) -> AXUIElement? {
-  let nodes = collectShallowAXNodes(root: container, maxNodes: 80, maxDepth: 6, includeSheets: false)
+  let nodes = collectShallowAXNodes(
+    root: container,
+    maxNodes: 80,
+    maxDepth: 6,
+    includeSheets: false,
+    skipListContents: true
+  )
   for node in nodes {
     let role = axStringAttr(node, kAXRoleAttribute)
     guard role == "AXTextField" || role == "AXComboBox" else { continue }
@@ -3677,7 +3797,12 @@ func findEditablePathField(in container: AXUIElement) -> AXUIElement? {
   return nil
 }
 
-func findGoToFolderInput(panel: AXUIElement, app: AXUIElement) -> (field: AXUIElement, container: AXUIElement?)? {
+func findGoToFolderInput(
+  panel: AXUIElement,
+  app: AXUIElement,
+  targetPid: pid_t,
+  allowHeuristicFallback: Bool
+) -> (field: AXUIElement, container: AXUIElement?)? {
   // 1. Nested AXSheets or AXPopovers attached directly to the Open/Save panel.
   var nestedContainers: [AXUIElement] = []
   AXUIElementSetMessagingTimeout(panel, 0.3)
@@ -3700,9 +3825,12 @@ func findGoToFolderInput(panel: AXUIElement, app: AXUIElement) -> (field: AXUIEl
 
   // 2. Separate popup/floating/dialog window of the app (macOS 12–15 Go to Folder floating panel).
   var otherWindows: [AXUIElement] = []
+  var focusedWinEl: AXUIElement? = nil
   if let focusedWin = axCopy(app, kAXFocusedWindowAttribute),
      CFGetTypeID(focusedWin) == AXUIElementGetTypeID() {
-    appendUniqueAX(focusedWin as! AXUIElement, to: &otherWindows)
+    let fw = focusedWin as! AXUIElement
+    focusedWinEl = fw
+    appendUniqueAX(fw, to: &otherWindows)
   }
   if let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement] {
     for w in allWindows { appendUniqueAX(w, to: &otherWindows) }
@@ -3711,26 +3839,28 @@ func findGoToFolderInput(panel: AXUIElement, app: AXUIElement) -> (field: AXUIEl
     if CFEqual(win, panel) { continue }
     let role = axStringAttr(win, kAXRoleAttribute)
     let subrole = axStringAttr(win, kAXSubroleAttribute)
-    let title = axStringAttr(win, kAXTitleAttribute).lowercased()
-    let ident = axStringAttr(win, "AXIdentifier").lowercased()
-    let isGoCandidate = title.contains("go to") || ident.contains("goto") || ident.contains("go-to")
+    let isGoNamed = isGoToFolderContainer(win)
+    let isGoCandidate = isGoNamed
       || role == "AXSheet" || role == "AXPopover"
       || subrole == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog"
       || subrole == "AXFloatingWindow" || subrole == "AXPopover" || subrole == "AXUnknown"
     if !isGoCandidate { continue }
     if let field = findEditablePathField(in: win) {
-      if title.contains("go to") || ident.contains("goto") || ident.contains("go-to")
-        || isLikelyGoToFolderField(field) {
+      if isGoNamed || isLikelyGoToFolderField(field) {
         return (field, win)
       }
-      if let size = axSize(axCopy(win, kAXSizeAttribute)), size.height > 20, size.height < 460 {
+      // Only allow size-only fallback AFTER Cmd+Shift+G was sent and focus is on this popup.
+      if allowHeuristicFallback,
+         let fw = focusedWinEl, CFEqual(fw, win),
+         let size = axSize(axCopy(win, kAXSizeAttribute)),
+         size.height > 20, size.height < 460 {
         return (field, win)
       }
     }
   }
 
   // 3. Focused UI element matching Go to Folder heuristics.
-  if let focused = axFocusedElement(app: app), isLikelyGoToFolderField(focused) {
+  if let focused = axFocusedElement(app: app, targetPid: targetPid), isLikelyGoToFolderField(focused) {
     var ownerContainer: AXUIElement? = nil
     if let winObj = axCopy(focused, "AXWindow"),
        CFGetTypeID(winObj) == AXUIElementGetTypeID() {
@@ -3743,19 +3873,51 @@ func findGoToFolderInput(panel: AXUIElement, app: AXUIElement) -> (field: AXUIEl
   return nil
 }
 
+func axAppContainsWindow(_ ownerApp: AXUIElement, target: AXUIElement) -> Bool {
+  AXUIElementSetMessagingTimeout(ownerApp, 0.3)
+
+  func windowOrSheetsMatch(_ win: AXUIElement) -> Bool {
+    if CFEqual(win, target) { return true }
+    AXUIElementSetMessagingTimeout(win, 0.25)
+    if let sheets = axCopy(win, "AXSheets") as? [AXUIElement],
+       sheets.contains(where: { CFEqual($0, target) }) {
+      return true
+    }
+    if let children = axCopy(win, kAXChildrenAttribute) as? [AXUIElement] {
+      for ch in children {
+        if CFEqual(ch, target) { return true }
+      }
+    }
+    return false
+  }
+
+  if let focusedWin = axCopy(ownerApp, kAXFocusedWindowAttribute),
+     CFGetTypeID(focusedWin) == AXUIElementGetTypeID(),
+     windowOrSheetsMatch(focusedWin as! AXUIElement) {
+    return true
+  }
+  if let mainWin = axCopy(ownerApp, "AXMainWindow"),
+     CFGetTypeID(mainWin) == AXUIElementGetTypeID(),
+     windowOrSheetsMatch(mainWin as! AXUIElement) {
+    return true
+  }
+  if let allWindows = axCopy(ownerApp, kAXWindowsAttribute) as? [AXUIElement] {
+    for win in allWindows {
+      if windowOrSheetsMatch(win) { return true }
+    }
+  }
+  return false
+}
+
 func isGoToFolderStillOpen(
   goField: AXUIElement,
   goContainer: AXUIElement?,
   panel: AXUIElement,
-  app: AXUIElement
+  app: AXUIElement,
+  targetPid: pid_t
 ) -> Bool {
   if let container = goContainer {
     if !axElementAlive(container) { return false }
-    if let focusedWin = axCopy(app, kAXFocusedWindowAttribute),
-       CFGetTypeID(focusedWin) == AXUIElementGetTypeID(),
-       CFEqual(focusedWin as! AXUIElement, container) {
-      return true
-    }
     if let sheets = axCopy(panel, "AXSheets") as? [AXUIElement],
        sheets.contains(where: { CFEqual($0, container) }) {
       return true
@@ -3764,13 +3926,25 @@ func isGoToFolderStillOpen(
        children.contains(where: { CFEqual($0, container) }) {
       return true
     }
-    if let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement],
-       allWindows.contains(where: { CFEqual($0, container) }) {
+    if axAppContainsWindow(app, target: container) {
+      return true
+    }
+    // Out-of-process XPC openAndSavePanelService containers belong to a different PID than `app`.
+    var containerPid: pid_t = 0
+    if AXUIElementGetPid(container, &containerPid) == .success && containerPid > 0 && containerPid != targetPid {
+      if axAppContainsWindow(AXUIElementCreateApplication(containerPid), target: container) {
+        return true
+      }
+    }
+    if let focused = axFocusedElement(app: app, targetPid: targetPid),
+       let ownerWin = axCopy(focused, "AXWindow"),
+       CFGetTypeID(ownerWin) == AXUIElementGetTypeID(),
+       CFEqual(ownerWin as! AXUIElement, container) {
       return true
     }
     return false
   }
-  if findGoToFolderInput(panel: panel, app: app) != nil {
+  if findGoToFolderInput(panel: panel, app: app, targetPid: targetPid, allowHeuristicFallback: false) != nil {
     return true
   }
   if axElementAlive(goField), (axCopy(goField, kAXFocusedAttribute) as? Bool) == true {
@@ -3788,7 +3962,13 @@ func findGoButton(in container: AXUIElement?) -> AXUIElement? {
       return btn
     }
   }
-  let nodes = collectShallowAXNodes(root: container, maxNodes: 60, maxDepth: 5, includeSheets: false)
+  let nodes = collectShallowAXNodes(
+    root: container,
+    maxNodes: 60,
+    maxDepth: 5,
+    includeSheets: false,
+    skipListContents: true
+  )
   for node in nodes {
     guard axStringAttr(node, kAXRoleAttribute) == "AXButton" else { continue }
     let title = normalizeMenuSegment(axStringAttr(node, kAXTitleAttribute))
@@ -3800,7 +3980,13 @@ func findGoButton(in container: AXUIElement?) -> AXUIElement? {
 }
 
 func findSaveAsTextField(in panel: AXUIElement) -> AXUIElement? {
-  let nodes = collectShallowAXNodes(root: panel, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  let nodes = collectShallowAXNodes(
+    root: panel,
+    maxNodes: 140,
+    maxDepth: 8,
+    includeSheets: false,
+    skipListContents: true
+  )
   for node in nodes {
     if isSaveAsField(node) && axValueEditable(node) {
       return node
@@ -3818,7 +4004,13 @@ func findConfirmButton(in panel: AXUIElement) -> (button: AXUIElement, title: St
     let enabled = (axCopy(btn, kAXEnabledAttribute) as? Bool) != false
     return (btn, title.isEmpty ? "Open" : title, enabled)
   }
-  let nodes = collectShallowAXNodes(root: panel, maxNodes: 140, maxDepth: 8, includeSheets: false)
+  let nodes = collectShallowAXNodes(
+    root: panel,
+    maxNodes: 140,
+    maxDepth: 8,
+    includeSheets: false,
+    skipListContents: true
+  )
   for node in nodes {
     guard axStringAttr(node, kAXRoleAttribute) == "AXButton" else { continue }
     let rawTitle = axStringAttr(node, kAXTitleAttribute)
@@ -3850,20 +4042,53 @@ func findNestedAlertSheet(on panel: AXUIElement) -> String? {
   return nil
 }
 
-func isFileDialogStillOpen(panel: AXUIElement, app: AXUIElement) -> Bool {
+// O(1) check that `panel` is still alive and attached/present in `app` (or its XPC panel host) without re-running BFS.
+func isFileDialogStillOpen(panel: AXUIElement, app: AXUIElement, targetPid: pid_t) -> Bool {
   if !axElementAlive(panel) { return false }
-  if let found = findActiveFileDialog(app: app) {
-    return CFEqual(found.panel, panel)
+  if axAppContainsWindow(app, target: panel) {
+    return true
+  }
+  var panelPid: pid_t = 0
+  if AXUIElementGetPid(panel, &panelPid) == .success && panelPid > 0 && panelPid != targetPid {
+    if axAppContainsWindow(AXUIElementCreateApplication(panelPid), target: panel) {
+      return true
+    }
+  }
+  if let focused = axFocusedElement(app: app, targetPid: targetPid),
+     let ownerWin = axCopy(focused, "AXWindow"),
+     CFGetTypeID(ownerWin) == AXUIElementGetTypeID(),
+     CFEqual(ownerWin as! AXUIElement, panel) {
+    return true
   }
   return false
+}
+
+func normalizeComparablePath(_ raw: String) -> String {
+  var s = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+  while s.count > 1 && s.hasSuffix("/") {
+    s.removeLast()
+  }
+  return s
 }
 
 func pathFieldMatches(actual: String, target: String) -> Bool {
   let trimmed = actual.trimmingCharacters(in: .whitespacesAndNewlines)
   if trimmed.isEmpty { return false }
-  if trimmed == target || trimmed == target + "/" { return true }
-  let expandedActual = (trimmed as NSString).expandingTildeInPath
-  return expandedActual == target || expandedActual == target + "/"
+  return normalizeComparablePath(trimmed) == normalizeComparablePath(target)
+}
+
+func probePathStat(_ path: String) -> (exists: Bool, isDir: Bool, definiteNotFound: Bool) {
+  var st = Darwin.stat()
+  if Darwin.stat(path, &st) == 0 {
+    let isDirectory = (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR)
+    return (true, isDirectory, false)
+  }
+  let err = errno
+  if err == ENOENT || err == ENOTDIR {
+    return (false, false, true)
+  }
+  // EACCES / EPERM (e.g., TCC-restricted folder that target app's powerbox can still open)
+  return (false, false, false)
 }
 
 func checkSelectFileTakeover(_ watcher: DaemonTakeoverWatcher?, since seq: UInt64) throws {
@@ -3872,30 +4097,49 @@ func checkSelectFileTakeover(_ watcher: DaemonTakeoverWatcher?, since seq: UInt6
   }
 }
 
+func assertSelectFileTargetFrontmost(targetPid: pid_t, allowedApps: [String]?, context: String) throws {
+  try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: context)
+  guard let front = liveFrontmostApp(), front.processIdentifier == targetPid else {
+    let actualName = liveFrontmostApp()?.localizedName ?? "unknown"
+    throw HelperError(
+      "select-file aborted: focus changed away from target application during \(context) (frontmost: \"\(actualName)\")",
+      extra: ["stage": "focus-lost"]
+    )
+  }
+}
+
 func enterTextIntoFieldVerified(
   _ field: AXUIElement,
   text: String,
   matchPath: Bool,
+  targetPid: pid_t,
+  allowedApps: [String]?,
   source: CGEventSource?,
   watcher: DaemonTakeoverWatcher?,
   startSeq: UInt64
 ) throws -> String {
+  try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "field entry")
   AXUIElementSetMessagingTimeout(field, 0.35)
   _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
   usleep(25_000)
 
-  // Always select all and clear first so leftover text from a prior attempt never concatenates.
-  postKeyPress(source: source, keyCode: 0, flags: .maskCommand) // Cmd+A
-  usleep(20_000)
-  postKeyPress(source: source, keyCode: 51, flags: []) // Backspace
-  usleep(25_000)
+  func clearField() throws {
+    try checkSelectFileTakeover(watcher, since: startSeq)
+    try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "field clear")
+    postKeyPress(source: source, keyCode: 0, flags: .maskCommand) // Cmd+A
+    usleep(20_000)
+    postKeyPress(source: source, keyCode: 51, flags: []) // Backspace
+    usleep(25_000)
+  }
 
   func matchesFieldValue(_ actual: String) -> Bool {
     if matchPath {
       return pathFieldMatches(actual: actual, target: text)
     }
-    return actual.trimmingCharacters(in: .whitespacesAndNewlines) == text
+    return actual.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines)
   }
+
+  try clearField()
 
   var prevText: String? = nil
   var hadPrev = false
@@ -3930,12 +4174,14 @@ func enterTextIntoFieldVerified(
         }
       }
     }
+    try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "paste")
     postKeyPress(source: source, keyCode: 9, flags: .maskCommand) // Cmd+V
     var landed = false
-    for _ in 0..<10 {
+    let pasteDeadline = Date().addingTimeInterval(0.45)
+    while Date() < pasteDeadline {
       try checkSelectFileTakeover(watcher, since: startSeq)
       usleep(40_000)
-      if matchesFieldValue(axStringAttr(field, kAXValueAttribute)) {
+      if let val = axRawStringValue(field), matchesFieldValue(val) {
         landed = true
         break
       }
@@ -3943,54 +4189,125 @@ func enterTextIntoFieldVerified(
     if !landed {
       usleep(80_000)
     }
+  } else if matchPath {
+    // For Go to Folder with non-text clipboard, direct typing fires AppKit's controlTextDidChange
+    // path resolver reliably (unlike AXSetValue alone).
+    method = "type-fallback"
+    try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "type")
+    executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
+    usleep(80_000)
   } else {
     method = "ax-set-value"
     let setStatus = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString)
-    usleep(35_000)
-    if setStatus != .success || !matchesFieldValue(axStringAttr(field, kAXValueAttribute)) {
+    usleep(40_000)
+    if setStatus != .success || (axRawStringValue(field).map { !matchesFieldValue($0) } ?? false) {
+      try clearField()
       method = "type-fallback"
+      try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "type")
       executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
       usleep(60_000)
     }
   }
 
-  // If readable AX value still does not match, try AXSetValue as fallback.
-  let currentRaw = axCopy(field, kAXValueAttribute)
-  if let currentStr = describeValue(currentRaw), !matchesFieldValue(currentStr) {
-    if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success {
+  // Verify raw AX value (preserving empty string ""); if mismatched or empty, re-focus, clear, and retry.
+  if let currentStr = axRawStringValue(field), !matchesFieldValue(currentStr) {
+    _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    usleep(20_000)
+    try clearField()
+    if !matchPath && method != "ax-set-value" {
+      if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success {
+        method = "ax-set-value"
+        usleep(40_000)
+      }
+    } else if method != "type-fallback" {
+      method = "type-fallback"
+      try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "type retry")
+      executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
+      usleep(80_000)
+    } else if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success {
       method = "ax-set-value"
       usleep(40_000)
+    }
+    if let afterRetry = axRawStringValue(field), !matchesFieldValue(afterRetry) {
+      throw HelperError(
+        "select-file: failed to enter text into dialog field (got \"\(afterRetry)\")",
+        extra: ["stage": "path-entry-failed", "dialogStillOpen": true]
+      )
     }
   }
 
   return method
 }
 
+func dismissGoToFolder(
+  goContainer: AXUIElement?,
+  goField: AXUIElement,
+  panel: AXUIElement,
+  app: AXUIElement,
+  targetPid: pid_t,
+  allowedApps: [String]?,
+  source: CGEventSource?,
+  watcher: DaemonTakeoverWatcher?,
+  startSeq: UInt64
+) {
+  // Never post synthetic dismissal events after user takeover or if Go to Folder already closed.
+  if let watcher, watcher.hasTriggered(since: startSeq) {
+    return
+  }
+  guard isGoToFolderStillOpen(goField: goField, goContainer: goContainer, panel: panel, app: app, targetPid: targetPid) else {
+    return
+  }
+  // Prefer background AXCancel on the Go to Folder sheet/popover so we avoid pressing
+  // global Escape (which could trigger a standalone non-daemon takeover watcher).
+  if let container = goContainer {
+    AXUIElementSetMessagingTimeout(container, 0.3)
+    if AXUIElementPerformAction(container, kAXCancelAction as CFString) == .success {
+      usleep(120_000)
+      if !isGoToFolderStillOpen(goField: goField, goContainer: goContainer, panel: panel, app: app, targetPid: targetPid) {
+        return
+      }
+    }
+  }
+  if let watcher, watcher.hasTriggered(since: startSeq) {
+    return
+  }
+  if (try? assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "dismiss Go to Folder")) != nil {
+    watcher?.suppressEsc(untilMs: Date().timeIntervalSince1970 * 1000 + 600)
+    postKeyPress(source: source, keyCode: 53, flags: []) // Escape
+    usleep(140_000)
+  }
+}
+
 func navigateGoToFolderVerified(
   panel: AXUIElement,
   app: AXUIElement,
+  targetPid: pid_t,
+  allowedApps: [String]?,
   targetPath: String,
   appName: String,
   source: CGEventSource?,
   watcher: DaemonTakeoverWatcher?,
   startSeq: UInt64
 ) throws -> String {
-  // 1. Reuse Go to Folder if already open, otherwise press Cmd+Shift+G and poll until it opens.
-  var goTarget = findGoToFolderInput(panel: panel, app: app)
+  // 1. Reuse Go to Folder ONLY if strict Go-to-Folder heuristics match; otherwise open with Cmd+Shift+G.
+  var goTarget = findGoToFolderInput(panel: panel, app: app, targetPid: targetPid, allowHeuristicFallback: false)
   if goTarget == nil {
-    let prevFocused = axFocusedElement(app: app)
+    let prevFocused = axFocusedElement(app: app, targetPid: targetPid)
+    let openDeadline = Date().addingTimeInterval(2.4)
     for openAttempt in 0..<2 {
+      if Date() >= openDeadline { break }
       try checkSelectFileTakeover(watcher, since: startSeq)
+      try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "open Go to Folder")
       postKeyPress(source: source, keyCode: 5, flags: [.maskCommand, .maskShift]) // Cmd+Shift+G
-      let pollSteps = openAttempt == 0 ? 30 : 20
-      for _ in 0..<pollSteps {
+      let attemptDeadline = min(openDeadline, Date().addingTimeInterval(openAttempt == 0 ? 1.3 : 1.0))
+      while Date() < attemptDeadline {
         try checkSelectFileTakeover(watcher, since: startSeq)
         usleep(45_000)
-        if let found = findGoToFolderInput(panel: panel, app: app) {
+        if let found = findGoToFolderInput(panel: panel, app: app, targetPid: targetPid, allowHeuristicFallback: true) {
           goTarget = found
           break
         }
-        if let focused = axFocusedElement(app: app) {
+        if let focused = axFocusedElement(app: app, targetPid: targetPid) {
           let changed = prevFocused.map { !CFEqual($0, focused) } ?? true
           let role = axStringAttr(focused, kAXRoleAttribute)
           let subrole = axStringAttr(focused, kAXSubroleAttribute)
@@ -4019,47 +4336,78 @@ func navigateGoToFolderVerified(
   }
 
   // 2. Clear and enter the target path, waiting for AX confirmation before restoring clipboard.
-  let method = try enterTextIntoFieldVerified(
-    go.field,
-    text: targetPath,
-    matchPath: true,
-    source: source,
-    watcher: watcher,
-    startSeq: startSeq
-  )
+  let method: String
+  do {
+    method = try enterTextIntoFieldVerified(
+      go.field,
+      text: targetPath,
+      matchPath: true,
+      targetPid: targetPid,
+      allowedApps: allowedApps,
+      source: source,
+      watcher: watcher,
+      startSeq: startSeq
+    )
+  } catch {
+    dismissGoToFolder(
+      goContainer: go.container,
+      goField: go.field,
+      panel: panel,
+      app: app,
+      targetPid: targetPid,
+      allowedApps: allowedApps,
+      source: source,
+      watcher: watcher,
+      startSeq: startSeq
+    )
+    throw error
+  }
 
   // Allow macOS Go to Folder path resolution/autocomplete to settle before confirming.
   usleep(160_000)
   try checkSelectFileTakeover(watcher, since: startSeq)
+  try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "confirm Go to Folder")
 
   // 3. Press Return to navigate Go to Folder, polling until the Go to Folder sheet/popover closes.
   postKeyPress(source: source, keyCode: 36, flags: []) // Return
   var goClosed = false
   var sentSecondConfirm = false
-  for step in 0..<32 {
+  let confirmStart = Date()
+  let confirmDeadline = confirmStart.addingTimeInterval(1.8)
+  while Date() < confirmDeadline {
     try checkSelectFileTakeover(watcher, since: startSeq)
     usleep(50_000)
-    if !isGoToFolderStillOpen(goField: go.field, goContainer: go.container, panel: panel, app: app) {
+    if !isGoToFolderStillOpen(goField: go.field, goContainer: go.container, panel: panel, app: app, targetPid: targetPid) {
       goClosed = true
       break
     }
-    // If Go to Folder is still open after ~450ms (e.g., first Return only accepted autocomplete),
-    // press its "Go" button or send Return a second time.
-    if step == 9 && !sentSecondConfirm {
+    // If Go to Folder is still open after ~650ms and its field is still alive/active
+    // (e.g., first Return only accepted autocomplete), click "Go" or send Return once more.
+    if !sentSecondConfirm && Date().timeIntervalSince(confirmStart) >= 0.65 && axElementAlive(go.field) {
       sentSecondConfirm = true
       if let goBtn = findGoButton(in: go.container),
          AXUIElementPerformAction(goBtn, kAXPressAction as CFString) == .success {
         continue
       }
-      postKeyPress(source: source, keyCode: 36, flags: [])
+      if isGoToFolderStillOpen(goField: go.field, goContainer: go.container, panel: panel, app: app, targetPid: targetPid) {
+        try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "retry Go to Folder")
+        postKeyPress(source: source, keyCode: 36, flags: [])
+      }
     }
   }
 
   if !goClosed {
-    // Dismiss the stuck Go to Folder popover cleanly so subsequent attempts don't collide with it.
-    watcher?.suppressEsc(untilMs: Date().timeIntervalSince1970 * 1000 + 600)
-    postKeyPress(source: source, keyCode: 53, flags: []) // Escape
-    usleep(140_000)
+    dismissGoToFolder(
+      goContainer: go.container,
+      goField: go.field,
+      panel: panel,
+      app: app,
+      targetPid: targetPid,
+      allowedApps: allowedApps,
+      source: source,
+      watcher: watcher,
+      startSeq: startSeq
+    )
     throw HelperError(
       "select-file: Go to Folder did not accept path \"\(targetPath)\" (dismissed Go to Folder popover; verify the path exists and is accessible)",
       extra: ["stage": "go-to-folder-stuck", "path": targetPath, "dialogStillOpen": true]
@@ -4087,18 +4435,19 @@ func handleSelectFile(
   if paths.count > 1 {
     throw HelperError("select-file supports one file path at a time (received \(paths.count)); pass a single path", exitCode: 2)
   }
-  let expandedPath = (firstPath as NSString).expandingTildeInPath
+  let expandedPath = normalizeComparablePath(firstPath)
   guard expandedPath.hasPrefix("/") else {
     throw HelperError("select-file requires an absolute path (or ~/...): got \"\(firstPath)\"", exitCode: 2)
   }
 
   if dryRun {
+    let probed = probePathStat(expandedPath)
     return [
       "ok": true,
       "dryRun": true,
       "paths": paths,
       "selected": expandedPath,
-      "exists": FileManager.default.fileExists(atPath: expandedPath),
+      "exists": probed.exists,
     ]
   }
 
@@ -4133,15 +4482,14 @@ func handleSelectFile(
 
   if let targetPid = expectedPid {
     var activated = false
-    for step in 0...10 {
+    let focusDeadline = Date().addingTimeInterval(0.6)
+    while Date() < focusDeadline {
       try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
       if liveFrontmostApp()?.processIdentifier == targetPid {
         activated = true
         break
       }
-      if step < 10 {
-        usleep(40_000)
-      }
+      usleep(40_000)
     }
     if !activated {
       let actualName = liveFrontmostApp()?.localizedName ?? "unknown"
@@ -4160,17 +4508,17 @@ func handleSelectFile(
   let axApp = AXUIElementCreateApplication(targetPid)
   AXUIElementSetMessagingTimeout(axApp, 0.4)
 
-  // 1. Wait up to 1.2s for an active Open/Save file dialog (never blindly send Cmd+Shift+G without one).
+  // 1. Wait up to 1.4s wall-clock for an active Open/Save file dialog (never blindly send Cmd+Shift+G without one).
   var dialogMatch: (panel: AXUIElement, isSavePanel: Bool)? = nil
-  for step in 0...24 {
+  let dialogDeadline = Date().addingTimeInterval(1.4)
+  while true {
     try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
-    if let found = findActiveFileDialog(app: axApp) {
+    if let found = findActiveFileDialog(app: axApp, targetPid: targetPid) {
       dialogMatch = found
       break
     }
-    if step < 24 {
-      usleep(50_000)
-    }
+    if Date() >= dialogDeadline { break }
+    usleep(50_000)
   }
   guard let dialog = dialogMatch else {
     throw HelperError(
@@ -4182,18 +4530,18 @@ func handleSelectFile(
   let panel = dialog.panel
   let isSavePanel = dialog.isSavePanel
 
-  // 2. Validate path on disk before opening Go to Folder.
-  var isDir: ObjCBool = false
-  let exists = FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir)
+  // 2. Validate path with POSIX stat (only fail early on definite ENOENT/ENOTDIR so TCC EACCES/EPERM
+  //    on ~/Desktop or ~/Documents never triggers a blocking consent alert or false failure).
+  let probed = probePathStat(expandedPath)
   var goToPath = expandedPath
   var saveFileName: String? = nil
 
   if isSavePanel {
-    if !exists || !isDir.boolValue {
+    if !probed.exists || !probed.isDir {
       let parentDir = (expandedPath as NSString).deletingLastPathComponent
       let fileName = (expandedPath as NSString).lastPathComponent
-      var parentIsDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: parentDir, isDirectory: &parentIsDir), parentIsDir.boolValue else {
+      let parentProbe = probePathStat(parentDir)
+      if parentProbe.definiteNotFound || (parentProbe.exists && !parentProbe.isDir) {
         throw HelperError(
           "select-file: target directory does not exist: \"\(parentDir)\"",
           extra: ["stage": "dir-not-found", "path": expandedPath, "dialogStillOpen": true]
@@ -4202,7 +4550,7 @@ func handleSelectFile(
       goToPath = parentDir
       if !fileName.isEmpty { saveFileName = fileName }
     }
-  } else if !exists {
+  } else if probed.definiteNotFound {
     throw HelperError(
       "select-file: file does not exist at path \"\(expandedPath)\"",
       extra: ["stage": "file-not-found", "path": expandedPath, "dialogStillOpen": true]
@@ -4215,6 +4563,8 @@ func handleSelectFile(
   let pasteMethod = try navigateGoToFolderVerified(
     panel: panel,
     app: axApp,
+    targetPid: targetPid,
+    allowedApps: allowedApps,
     targetPath: goToPath,
     appName: frontAppName,
     source: source,
@@ -4223,39 +4573,44 @@ func handleSelectFile(
   )
 
   // If Save panel with a filename, populate the "Save As:" field after navigating to the directory.
-  if let fileName = saveFileName, let saveField = findSaveAsTextField(in: panel) {
+  if let fileName = saveFileName {
     usleep(100_000)
+    guard let saveField = findSaveAsTextField(in: panel) else {
+      throw HelperError(
+        "select-file: navigated to \"\(goToPath)\", but could not find the Save As filename field in the Save dialog (refusing to save under a default filename)",
+        extra: ["stage": "save-as-field-not-found", "path": expandedPath, "dialogStillOpen": true]
+      )
+    }
     _ = try enterTextIntoFieldVerified(
       saveField,
       text: fileName,
       matchPath: false,
+      targetPid: targetPid,
+      allowedApps: allowedApps,
       source: source,
       watcher: watcher,
       startSeq: startTakeoverSeq
     )
   }
 
-  // 4. Wait for the panel's confirm button (Open/Upload/Choose/Save) to become enabled.
+  // 4. Wait up to 1.8s wall-clock for the panel's confirm button (Open/Upload/Choose/Save) to become enabled.
   usleep(120_000)
   var confirmInfo: (button: AXUIElement, title: String, enabled: Bool)? = nil
-  for step in 0..<30 {
+  let enableDeadline = Date().addingTimeInterval(1.8)
+  while true {
     try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
-    if !isFileDialogStillOpen(panel: panel, app: axApp) {
-      return [
-        "ok": true,
-        "paths": paths,
-        "selected": expandedPath,
-        "method": pasteMethod,
-        "verified": true,
-      ]
+    if !isFileDialogStillOpen(panel: panel, app: axApp, targetPid: targetPid) {
+      throw HelperError(
+        "select-file: file dialog closed unexpectedly before confirming \"\(expandedPath)\"",
+        extra: ["stage": "dialog-closed-unexpectedly", "path": expandedPath]
+      )
     }
     confirmInfo = findConfirmButton(in: panel)
     if let info = confirmInfo, info.enabled {
       break
     }
-    if step < 29 {
-      usleep(50_000)
-    }
+    if Date() >= enableDeadline { break }
+    usleep(50_000)
   }
 
   if let info = confirmInfo, !info.enabled {
@@ -4266,7 +4621,7 @@ func handleSelectFile(
   }
 
   // 5. Confirm the file dialog via AXPress on the default button (fallback to Return)
-  // and poll until the dialog actually closes.
+  // and poll up to 2.6s wall-clock until the dialog actually closes.
   var pressedConfirm = false
   if let info = confirmInfo {
     AXUIElementSetMessagingTimeout(info.button, 0.5)
@@ -4275,15 +4630,18 @@ func handleSelectFile(
     }
   }
   if !pressedConfirm {
+    try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "confirm file dialog")
     postKeyPress(source: source, keyCode: 36, flags: []) // Return
   }
 
   var dialogClosed = false
   var sentFallbackReturn = false
-  for step in 0..<42 {
+  let closeStart = Date()
+  let closeDeadline = closeStart.addingTimeInterval(2.6)
+  while Date() < closeDeadline {
     try checkSelectFileTakeover(watcher, since: startTakeoverSeq)
     usleep(60_000)
-    if !isFileDialogStillOpen(panel: panel, app: axApp) {
+    if !isFileDialogStillOpen(panel: panel, app: axApp, targetPid: targetPid) {
       dialogClosed = true
       break
     }
@@ -4293,14 +4651,29 @@ func handleSelectFile(
         extra: ["stage": "confirmation-alert", "path": expandedPath, "dialogStillOpen": true]
       )
     }
-    if step == 15 && !sentFallbackReturn {
+    if !sentFallbackReturn && Date().timeIntervalSince(closeStart) >= 0.9 {
       sentFallbackReturn = true
+      // If a standalone modal/alert dialog (e.g., Replace existing file) took focus over `panel`,
+      // never press Return blindly — report the confirmation alert instead.
+      if let focusedWinObj = axCopy(axApp, kAXFocusedWindowAttribute),
+         CFGetTypeID(focusedWinObj) == AXUIElementGetTypeID() {
+        let focusedWin = focusedWinObj as! AXUIElement
+        if !CFEqual(focusedWin, panel) {
+          let focusedTitle = axStringAttr(focusedWin, kAXTitleAttribute)
+          let label = focusedTitle.isEmpty ? "modal alert dialog" : focusedTitle
+          throw HelperError(
+            "select-file: another dialog took focus over the file dialog (\(label)); handle or confirm it explicitly",
+            extra: ["stage": "confirmation-alert", "path": expandedPath, "dialogStillOpen": true]
+          )
+        }
+      }
       if let refreshed = findConfirmButton(in: panel), !refreshed.enabled {
         throw HelperError(
           "select-file: \"\(refreshed.title)\" button is disabled for \"\(expandedPath)\" (file may not match allowed types)",
           extra: ["stage": "confirm-disabled", "path": expandedPath, "dialogStillOpen": true]
         )
       }
+      try assertSelectFileTargetFrontmost(targetPid: targetPid, allowedApps: allowedApps, context: "fallback confirm file dialog")
       postKeyPress(source: source, keyCode: 36, flags: []) // Fallback Return
     }
   }

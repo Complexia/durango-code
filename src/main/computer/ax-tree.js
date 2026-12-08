@@ -714,15 +714,21 @@ export const buildAxSnapshot = ({
     }
     selectedLines = [];
     let remUsed = headerLines.join('\n').length;
+    let allPopupsFit = true;
     for (const line of popupLines) {
-      if (remUsed + 1 + line.length > budget) break;
+      if (remUsed + 1 + line.length > budget) {
+        allPopupsFit = false;
+        break;
+      }
       remUsed += 1 + line.length;
       selectedLines.push(line);
     }
-    for (const line of mainLines) {
-      if (remUsed + 1 + line.length > budget) break;
-      remUsed += 1 + line.length;
-      selectedLines.push(line);
+    if (allPopupsFit) {
+      for (const line of mainLines) {
+        if (remUsed + 1 + line.length > budget) break;
+        remUsed += 1 + line.length;
+        selectedLines.push(line);
+      }
     }
     truncatedLines = emittedLines.length - selectedLines.length;
   } else {

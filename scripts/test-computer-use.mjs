@@ -3479,6 +3479,294 @@ setInterval(() => {}, 1000);
     assert.equal(pingRes.escalated, true);
     assert.equal(pingRes.escalationReason, 'blocked');
     assert.equal(pingRes.turns, 3, 'A -> B -> A repeated failing batch must stop on turn 3, not burn all 8 turns');
+
+    // Leading-sleep failing ping-pong ([sleep, select_file(a)] -> [sleep, select_file(b)] -> [sleep, select_file(a)])
+    // must STILL escalate even though step 1 (sleep) completed!
+    let sleepPingTurn = 0;
+    const sleepPingRes = await runDesktopMotorCortex({
+      goal: 'Upload with leading sleep',
+      usePlaybook: false,
+      maxTurns: 8,
+      getSnapshot: async () => makeSnap(false),
+      executeStep: async (step) => {
+        if (step.action === 'sleep') return { ok: true, text: 'slept' };
+        return { ok: false, error: 'select-file: dialog stuck' };
+      },
+      complete: async () => {
+        sleepPingTurn += 1;
+        const p = sleepPingTurn % 2 === 1 ? '/tmp/a.png' : '/tmp/b.png';
+        return JSON.stringify({
+          steps: [
+            { action: 'sleep', ms: 10 },
+            { action: 'select_file', path: p },
+          ],
+        });
+      },
+    });
+    assert.equal(sleepPingRes.ok, false);
+    assert.equal(sleepPingRes.escalated, true);
+    assert.equal(sleepPingRes.escalationReason, 'blocked');
+    assert.equal(sleepPingRes.turns, 3, 'leading sleep must not defeat repeated-failure loop detection');
+
+    // Intervening successful turn must reset failedBatchCounts so retrying the same action later does not false-escalate
+    let recoveryTurn = 0;
+    const recoveryRes = await runDesktopMotorCortex({
+      goal: 'Retry Save after enabling checkbox',
+      usePlaybook: false,
+      maxTurns: 5,
+      getSnapshot: async () => makeSnap(recoveryTurn >= 2),
+      executeStep: async (step) => {
+        if (step.action === 'click' && step.args?.query === 'Save' && recoveryTurn === 1) {
+          return { ok: false, error: 'Save disabled before checkbox' };
+        }
+        if (step.action === 'click' && step.args?.query === 'Save' && recoveryTurn === 3) {
+          return { ok: false, error: 'transient failure after checkbox' };
+        }
+        return { ok: true, text: 'ok' };
+      },
+      complete: async () => {
+        recoveryTurn += 1;
+        if (recoveryTurn === 1) return JSON.stringify({ steps: [{ action: 'click', query: 'Save' }] });
+        if (recoveryTurn === 2) return JSON.stringify({ steps: [{ action: 'click', query: 'Dark Mode' }] });
+        if (recoveryTurn === 3) return JSON.stringify({ steps: [{ action: 'click', query: 'Save' }] });
+        return JSON.stringify({ done: true, summary: 'Recovered cleanly' });
+      },
+    });
+    assert.equal(recoveryRes.ok, true, `expected recovery after intervening success, got: ${recoveryRes.summary}`);
+    assert.equal(recoveryRes.turns, 4);
+
+    // resilientGetSnapshot must NEVER drop explicit `app` targeting or swallow APP_SCOPE_DENIED
+    const snapshotCalls = [];
+    const scopeErrRes = await runDesktopMotorCortex({
+      goal: 'Check Chrome window',
+      app: 'Google Chrome',
+      windowId: 999,
+      usePlaybook: false,
+      maxTurns: 2,
+      getSnapshot: async (opts) => {
+        snapshotCalls.push({ app: opts.app, windowId: opts.windowId });
+        if (opts.windowId === 999) throw new Error('Window #999 not found.');
+        // Return null or fail without dropping `app`
+        throw new Error('No visible window found for app "Google Chrome".');
+      },
+      executeStep: async () => ({ ok: true }),
+      complete: async () => JSON.stringify({ done: true, summary: 'done' }),
+    });
+    assert.equal(scopeErrRes.ok, true);
+    assert.equal(snapshotCalls.length, 2, 'should only retry stale windowId -> same app, never drop explicit app');
+    assert.equal(snapshotCalls[0].app, 'Google Chrome');
+    assert.equal(snapshotCalls[1].app, 'Google Chrome');
+    assert.equal(snapshotCalls[1].windowId, undefined);
+
+    // Empty-AX (OCR-only) window must STILL trip the repeat-failure breaker instead of treating `!delta.isDiff` as progress
+    let emptyTurn = 0;
+    const makeEmptySnap = () => ({
+      text: 'Window #80 · CanvasApp\n- (the window exposed no readable accessibility elements)',
+      header: 'Window #80 · CanvasApp',
+      window: { windowId: 80, pid: 800, app: 'CanvasApp', title: 'CanvasApp' },
+      refs: [],
+      items: [],
+      refCount: 0,
+    });
+    const emptyLoopRes = await runDesktopMotorCortex({
+      goal: 'Click canvas button',
+      usePlaybook: false,
+      maxTurns: 8,
+      getSnapshot: async () => makeEmptySnap(),
+      executeStep: async () => ({ ok: false, error: 'not found' }),
+      complete: async () => {
+        emptyTurn += 1;
+        return JSON.stringify({ steps: [{ action: 'click', query: emptyTurn % 2 === 1 ? 'A' : 'B' }] });
+      },
+    });
+    assert.equal(emptyLoopRes.ok, false);
+    assert.equal(emptyLoopRes.escalated, true);
+    assert.equal(emptyLoopRes.escalationReason, 'blocked');
+    assert.equal(emptyLoopRes.turns, 3, 'empty-AX ping-pong failure must stop on turn 3');
+
+    // TAKEOVER_PAUSED thrown during initial snapshot must return an escalated takeover result (not reject)
+    const takeoverSnapRes = await runDesktopMotorCortex({
+      goal: 'Observe window',
+      usePlaybook: false,
+      maxTurns: 2,
+      getSnapshot: async () => {
+        const err = new Error('Paused because you pressed Escape.');
+        err.code = 'TAKEOVER_PAUSED';
+        throw err;
+      },
+      executeStep: async () => ({ ok: true }),
+      complete: async () => JSON.stringify({ done: true, summary: 'done' }),
+    });
+    assert.equal(takeoverSnapRes.ok, false);
+    assert.equal(takeoverSnapRes.escalated, true);
+    assert.equal(takeoverSnapRes.escalationReason, 'takeover');
+  }
+
+  // (13) computer.type 1-shot semantic STALE_REF retry vs explicit ref STALE_REF,
+  //      captureMeta bounds-drift invalidation, and selectFile conflicting name+bundleId
+  {
+    let firstTypeStale = true;
+    let winBounds = { x: 0, y: 0, width: 1000, height: 700 };
+    const setValueCalls = [];
+    const clickCoords = [];
+    const t13Driver = {
+      platform: 'darwin',
+      supported: true,
+      isDaemonRunning: () => true,
+      displays: async () => ({
+        ok: true,
+        displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      windows: async () => ({
+        ok: true,
+        activePid: 600,
+        windows: [
+          {
+            windowId: 6001,
+            pid: 600,
+            app: 'Google Chrome',
+            bundleId: 'com.google.Chrome',
+            title: 'Form',
+            layer: 0,
+            onScreen: true,
+            focused: true,
+            displayId: 1,
+            bounds: { ...winBounds },
+          },
+          {
+            windowId: 6002,
+            pid: 601,
+            app: 'Notes',
+            bundleId: 'com.apple.Notes',
+            title: 'Note',
+            layer: 0,
+            onScreen: true,
+            focused: false,
+            displayId: 1,
+            bounds: { x: 50, y: 50, width: 500, height: 400 },
+          },
+        ],
+      }),
+      capture: async () => ({
+        ok: true,
+        mimeType: 'image/jpeg',
+        data: Buffer.from('fake-img').toString('base64'),
+        imageWidth: 500,
+        imageHeight: 350,
+        logicalBounds: { ...winBounds },
+        scale: 2,
+        windowId: 6001,
+      }),
+      ax: async () => ({
+        ok: true,
+        pid: 600,
+        app: 'Google Chrome',
+        title: 'Form',
+        windowBounds: { ...winBounds },
+        nodes: [
+          {
+            depth: 1,
+            role: 'AXTextField',
+            title: 'Summary',
+            editable: true,
+            handleId: firstTypeStale ? 70 : 71,
+            frame: [100, 100, 300, 30],
+            path: [0],
+          },
+        ],
+      }),
+      axSetValue: async (params) => {
+        setValueCalls.push(params.handleId);
+        if (firstTypeStale) {
+          firstTypeStale = false;
+          return { ok: false, stale: true, error: 'stale-element: handle 70 expired' };
+        }
+        return { ok: true };
+      },
+      input: async (params) => {
+        if (params.op === 'click') clickCoords.push({ x: params.x, y: params.y });
+        return { ok: true };
+      },
+      selectFile: async () => ({ ok: true, verified: true }),
+      startTakeoverWatcher: async () => ({ expect() {}, suppressEsc() {}, stop() {}, isRunning: () => true }),
+      stopTakeoverWatcher: () => {},
+      dispose: () => {},
+    };
+    const t13Mgr = createComputerManager({
+      driver: t13Driver,
+      settings: {
+        enabled: true,
+        scopeMode: 'allowed-apps',
+        allowedApps: ['Google Chrome', 'Notes', 'com.apple.Notes'],
+        showHud: false,
+        pauseOnTakeover: false,
+      },
+    });
+    setComputerManager(t13Mgr);
+    try {
+      // Semantic type hits stale once -> auto-refreshes and succeeds
+      const semType = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            await computer.snapshot({ windowId: 6001, screenshot: true });
+            return await computer.type('hello world', { query: 'Summary' });
+          `,
+        },
+        { threadId: 't13-thread', accessMode: 'full-access' }
+      );
+      assert.equal(semType.ok, true, semType.text);
+      assert.deepEqual(setValueCalls, [70, 71]);
+
+      // Explicit ref hitting stale MUST still fail with STALE_REF (no silent retry!)
+      firstTypeStale = true;
+      const explicitStale = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            const snap = await computer.snapshot({ windowId: 6001, screenshot: false });
+            const field = snap.refs.find((r) => r.label === 'Summary');
+            return await computer.type('again', { ref: field.ref });
+          `,
+        },
+        { threadId: 't13-thread', accessMode: 'full-access' }
+      );
+      assert.equal(explicitStale.ok, false, 'explicit ref must not auto-retry on STALE_REF');
+      assert.match(explicitStale.text, /Stale element/i);
+
+      // Moving/resizing window invalidates old captureMeta so subsequent coordinate clicks don't scale with stale image meta
+      await runComputerTool(
+        'computer_snapshot',
+        { window_id: 6001, screenshot: true },
+        { threadId: 't13-drift', accessMode: 'full-access' }
+      );
+      winBounds = { x: 200, y: 150, width: 1000, height: 700 };
+      await runComputerTool(
+        'computer_snapshot',
+        { window_id: 6001, screenshot: false },
+        { threadId: 't13-drift', accessMode: 'full-access' }
+      );
+      const clickAfterDrift = await runComputerTool(
+        'computer_action',
+        { action: 'click', x: 300, y: 250 },
+        { threadId: 't13-drift', accessMode: 'full-access' }
+      );
+      assert.equal(clickAfterDrift.ok, true, clickAfterDrift.text);
+      // Since captureMeta was invalidated by bounds drift, (300, 250) stays logical (300, 250) instead of being scaled 2x to (600, 500)
+      assert.deepEqual(clickCoords[clickCoords.length - 1], { x: 300, y: 250 });
+
+      // selectFile with conflicting name + bundleId in allowed-apps mode must be rejected
+      const conflictRes = await runComputerTool(
+        'computer_action',
+        { action: 'select_file', path: '/tmp/a.png', name: 'Google Chrome', bundle_id: 'com.apple.Notes' },
+        { threadId: 't13-thread', accessMode: 'full-access' }
+      );
+      assert.equal(conflictRes.ok, false);
+      assert.match(conflictRes.text, /Ambiguous computer\.selectFile target/i);
+    } finally {
+      t13Mgr.dispose();
+      setComputerManager(null);
+    }
   }
 }
 

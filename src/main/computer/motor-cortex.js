@@ -940,26 +940,39 @@ export const runDesktopMotorCortex = async ({
   const failedBatchCounts = new Map();
   let turnsCompleted = 0;
 
+  const HARD_SNAPSHOT_ERROR_CODES = new Set([
+    'ABORTED',
+    'TAKEOVER_PAUSED',
+    'APP_SCOPE_DENIED',
+    'POLICY_DENIED',
+    'REPL_TIMEOUT',
+    'TIMEOUT',
+    'REVOKED',
+  ]);
+
   const resilientGetSnapshot = async (opts = {}) => {
     if (typeof getSnapshot !== 'function') return null;
+    const effectiveApp = opts.app !== undefined ? opts.app : app;
+    const effectiveWindowId = opts.windowId !== undefined ? opts.windowId : windowId;
+    const effectiveSignal = opts.signal ?? signal;
+    const isHardError = (err) =>
+      Boolean(effectiveSignal?.aborted || (err?.code && HARD_SNAPSHOT_ERROR_CODES.has(err.code)));
+
     try {
-      const snap = await getSnapshot({ app, windowId, ...opts });
+      const snap = await getSnapshot({ ...opts, app: effectiveApp, windowId: effectiveWindowId, signal: effectiveSignal });
       if (snap) recordSnapshotRefs(snap);
       return snap;
-    } catch {
-      if (windowId !== null && windowId !== undefined) {
+    } catch (err) {
+      if (isHardError(err)) throw err;
+      if (effectiveWindowId !== null && effectiveWindowId !== undefined) {
         try {
-          const snap = await getSnapshot({ app, ...opts, windowId: undefined });
+          // Stale windowId closed: fall back to the same app (or frontmost if no explicit app was requested).
+          const snap = await getSnapshot({ ...opts, app: effectiveApp, windowId: undefined, signal: effectiveSignal });
           if (snap) recordSnapshotRefs(snap);
           return snap;
-        } catch {}
-      }
-      if (app) {
-        try {
-          const snap = await getSnapshot({ ...opts, app: undefined, windowId: undefined });
-          if (snap) recordSnapshotRefs(snap);
-          return snap;
-        } catch {}
+        } catch (fallbackErr) {
+          if (isHardError(fallbackErr)) throw fallbackErr;
+        }
       }
       return null;
     }
@@ -985,7 +998,31 @@ export const runDesktopMotorCortex = async ({
 
     // 1. Observe current desktop state
     if (!latestSnapshot) {
-      latestSnapshot = await safeGetSnapshot();
+      try {
+        latestSnapshot = await safeGetSnapshot();
+      } catch (snapErr) {
+        const stopOnSnap = await checkStop();
+        if (stopOnSnap.stopped) {
+          return makeStopResult(stopOnSnap, turn);
+        }
+        if (snapErr?.code === 'TAKEOVER_PAUSED') {
+          return makeResult({
+            escalated: true,
+            escalationReason: 'takeover',
+            summary: snapErr?.message || 'Paused because the user took over desktop control.',
+            turns: turn,
+            actionsExecuted,
+          });
+        }
+        if (snapErr?.code === 'ABORTED' || snapErr?.code === 'TIMEOUT' || snapErr?.code === 'REPL_TIMEOUT') {
+          return makeResult({
+            summary: snapErr?.message || 'Desktop run stopped.',
+            turns: turn,
+            actionsExecuted,
+          });
+        }
+        throw snapErr;
+      }
     } else {
       recordSnapshotRefs(latestSnapshot);
     }
@@ -1299,31 +1336,55 @@ export const runDesktopMotorCortex = async ({
       });
     }
 
-    if (!batchRes.ok && (batchRes.completed || 0) === 0) {
-      consecutiveFailedTurns += 1;
-      const failCount = (failedBatchCounts.get(fp) || 0) + 1;
-      failedBatchCounts.set(fp, failCount);
-      if (failCount >= 2 || consecutiveFailedTurns >= 3) {
-        return makeResult({
-          ok: false,
-          done: false,
-          escalated: true,
-          escalationReason: 'blocked',
-          summary:
-            failCount >= 2
-              ? `Desktop Motor Cortex repeated a failing batch without progress (${batchRes.reason || 'step failed'}).`
-              : `Desktop Motor Cortex stalled after ${consecutiveFailedTurns} consecutive failed turns without progress (${batchRes.reason || 'step failed'}).`,
-          turns: turn,
-          actionsExecuted,
-        });
-      }
-    } else {
+    const nextSnapshot = batchRes.snapshot || batchRes.recoverySnapshot || null;
+
+    if (batchRes.ok) {
       consecutiveFailedTurns = 0;
+      failedBatchCounts.clear();
+    } else {
+      let madeUiProgress = false;
+      if (latestSnapshot && nextSnapshot && latestSnapshot !== nextSnapshot) {
+        const sameWindow =
+          latestSnapshot.window?.windowId === nextSnapshot.window?.windowId &&
+          latestSnapshot.window?.pid === nextSnapshot.window?.pid;
+        const hasItems =
+          (Array.isArray(latestSnapshot.items) && latestSnapshot.items.length > 0) ||
+          (Array.isArray(nextSnapshot.items) && nextSnapshot.items.length > 0);
+        const delta = diffAxSnapshots(latestSnapshot, nextSnapshot);
+        madeUiProgress =
+          !sameWindow ||
+          delta.added > 0 ||
+          delta.removed > 0 ||
+          delta.changed > 0 ||
+          (!delta.isDiff && hasItems && latestSnapshot.text !== nextSnapshot.text);
+      }
+      if (!madeUiProgress) {
+        consecutiveFailedTurns += 1;
+        const failCount = (failedBatchCounts.get(fp) || 0) + 1;
+        failedBatchCounts.set(fp, failCount);
+        if (failCount >= 2 || consecutiveFailedTurns >= 3) {
+          return makeResult({
+            ok: false,
+            done: false,
+            escalated: true,
+            escalationReason: 'blocked',
+            summary:
+              failCount >= 2
+                ? `Desktop Motor Cortex repeated a failing batch without progress (${batchRes.reason || 'step failed'}).`
+                : `Desktop Motor Cortex stalled after ${consecutiveFailedTurns} consecutive failed turns without progress (${batchRes.reason || 'step failed'}).`,
+            turns: turn,
+            actionsExecuted,
+          });
+        }
+      } else {
+        consecutiveFailedTurns = 0;
+        failedBatchCounts.clear();
+      }
     }
 
     // Update sliding snapshot state
     prevSnapshot = latestSnapshot;
-    latestSnapshot = batchRes.snapshot || batchRes.recoverySnapshot || null;
+    latestSnapshot = nextSnapshot;
   }
 
   return makeResult({

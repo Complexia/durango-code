@@ -1266,12 +1266,22 @@ export const createComputerReplManager = ({
       } else {
         const { activePid, windows } = await fetchLiveWindows(call);
         if (opts?.preferWindowId !== undefined && opts?.preferWindowId !== null) {
-          targetWindow =
-            pickTargetWindow(windows, activePid, { windowId: opts.preferWindowId }) ??
-            (typeof opts.preferApp === 'string' && opts.preferApp.trim()
-              ? pickTargetWindow(windows, activePid, { app: opts.preferApp })
-              : null) ??
-            pickTargetWindow(windows, activePid);
+          const byId = pickTargetWindow(windows, activePid, { windowId: opts.preferWindowId });
+          if (byId) {
+            targetWindow = byId;
+          } else {
+            // Preferred window closed: follow the currently active app first so closing a
+            // modal/picker doesn't jump to an unrelated background window of preferApp.
+            const activeWin = pickTargetWindow(windows, activePid);
+            const preferAppWin =
+              typeof opts.preferApp === 'string' && opts.preferApp.trim()
+                ? pickTargetWindow(windows, activePid, { app: opts.preferApp })
+                : null;
+            targetWindow =
+              (preferAppWin && activePid !== null && preferAppWin.pid === activePid ? preferAppWin : null) ??
+              activeWin ??
+              preferAppWin;
+          }
         } else {
           targetWindow = pickTargetWindow(windows, activePid);
         }
@@ -2432,6 +2442,25 @@ export const createComputerReplManager = ({
                   );
                 }
                 assertAllowedDescriptor({ app: liveMatch.app, bundleId: liveMatch.bundleId }, settings);
+                if (name && bundleId) {
+                  const nameMatchesLive = normalizeAppToken(liveMatch.app) === normalizeAppToken(name);
+                  const bundleMatchesLive =
+                    !liveMatch.bundleId || liveMatch.bundleId.toLowerCase() === bundleId.toLowerCase();
+                  if (!nameMatchesLive || !bundleMatchesLive) {
+                    throwScopeDenied(
+                      `Ambiguous computer.selectFile target: name "${name}" and bundleId "${bundleId}" do not refer to the same app (${liveMatch.app}${liveMatch.bundleId ? ` / ${liveMatch.bundleId}` : ''}).`
+                    );
+                  }
+                  const byName = windows.find((w) => normalizeAppToken(w.app) === normalizeAppToken(name));
+                  const byBundle = windows.find(
+                    (w) => w.bundleId && w.bundleId.toLowerCase() === bundleId.toLowerCase()
+                  );
+                  if (byName && byBundle && !sameAppIdentity(byName, byBundle)) {
+                    throwScopeDenied(
+                      `Ambiguous computer.selectFile target: name "${name}" and bundleId "${bundleId}" refer to different apps.`
+                    );
+                  }
+                }
               }
             } else {
               await verifyLiveActiveAppScope(settings, call);

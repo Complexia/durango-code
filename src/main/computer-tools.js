@@ -269,10 +269,10 @@ export const COMPUTER_TOOLS = [
           enum: ['launch', 'focus', 'activate', 'hide', 'focus-window'],
           description: 'App lifecycle operation (for action="app"; "activate" is an alias for "focus").',
         },
-        name: { type: 'string', description: 'App name (for action="app") or accessible name (for semantic lookup).' },
-        bundle_id: { type: 'string', description: 'App bundle ID (for action="app").' },
-        pid: { type: 'integer', description: 'Process ID (for action="app" or "menu").' },
-        window_id: { type: 'integer', description: 'Window ID (for action="app", "ocr", "locate", or coordinate actions).' },
+        name: { type: 'string', description: 'App name (for action="app", "menu", or "select_file") or accessible name (for semantic lookup).' },
+        bundle_id: { type: 'string', description: 'App bundle ID (for action="app", "menu", or "select_file").' },
+        pid: { type: 'integer', description: 'Process ID (for action="app", "menu", or "select_file").' },
+        window_id: { type: 'integer', description: 'Window ID (for action="app", "select_file", "ocr", "locate", or coordinate actions).' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -1030,7 +1030,12 @@ export const createComputerManager = ({
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'select_file': {
-        const paths = args.paths ?? (args.path ? [args.path] : []);
+        const paths =
+          Array.isArray(args.paths) && args.paths.length > 0
+            ? args.paths
+            : typeof args.path === 'string' && args.path.trim()
+              ? [args.path.trim()]
+              : [];
         const fileAppName = args.name ?? args.app;
         const res = await ctx.dispatch('selectFile', [
           paths,
@@ -1321,11 +1326,12 @@ export const createComputerManager = ({
         if (filePaths.length === 0) {
           throw new Error('action="select_file" requires a non-empty `paths` array (or `path`).');
         }
+        const fileAppName = args.name ?? args.app;
         const opts = {
           ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
           ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
           ...(args.bundle_id ? { bundleId: args.bundle_id } : {}),
-          ...(args.name ? { name: args.name } : {}),
+          ...(fileAppName ? { name: fileAppName } : {}),
         };
         return `return await computer.selectFile(${JSON.stringify(filePaths)}, ${JSON.stringify(opts)});`;
       }
