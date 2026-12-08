@@ -6,6 +6,7 @@ import {
   defaultDurangoDeployWatcherSettings,
   defaultDurangoDispatchSettings,
   defaultDurangoSettings,
+  mergeDurangoBotsSettings,
   type Project,
   type WorkspaceSyncSettings,
 } from '../../store';
@@ -431,11 +432,17 @@ export function useAppLifecycleAndAuth({
     if (!storeHydrated || !window.orion?.durangoConfigure) return;
     const state = useOrionStore.getState();
     const settings = { ...defaultDurangoSettings, ...state.durangoSettings };
+    const botsSettings = mergeDurangoBotsSettings(settings.bots);
     void window.orion
       .durangoConfigure({
         dispatch: { ...defaultDurangoDispatchSettings, ...settings.dispatch },
         deployWatcher: { ...defaultDurangoDeployWatcherSettings, ...settings.deployWatcher },
-        bots: { ...defaultDurangoBotsSettings, ...settings.bots },
+        bots: {
+          enabled: botsSettings.enabled,
+          accessMode: botsSettings.accessMode,
+          allowedBotProviders: botsSettings.allowedBotProviders,
+          unattendedLocalTriggers: botsSettings.unattendedLocalTriggers === true,
+        },
         projects: dispatchProjectsPayload(state.projects),
       })
       .catch(() => {});

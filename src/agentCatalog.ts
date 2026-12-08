@@ -38,6 +38,8 @@ export type AgentModel = {
   defaultReasoningEffort?: string;
   available?: boolean;
   unavailableReason?: string;
+  /** False for harnesses excluded from hidden utility one-shot completions (e.g. Antigravity, OpenCode). */
+  supportsUtilityOneShot?: boolean;
 };
 
 export type AgentProvider = {

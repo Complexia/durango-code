@@ -167,6 +167,7 @@ export const BotModelMenu = ({
   catalog,
   local,
   claudeAvailable = true,
+  localHarnessAvailable,
   machineReplies = true,
   onPick,
 }: {
@@ -179,11 +180,14 @@ export const BotModelMenu = ({
   local: boolean;
   /** Whether Claude Code is available on this machine to run local Claude replies. */
   claudeAvailable?: boolean;
+  /** Whether any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available here. */
+  localHarnessAvailable?: boolean;
   /** Whether Settings → Durango "Answer your bots on this computer" is enabled. */
   machineReplies?: boolean;
   /** → an error to show, or null when it was saved. */
   onPick: (update: { model?: string; reasoningEffort?: string | null }) => Promise<string | null>;
 }) => {
+  const hasLocalHarness = local ? claudeAvailable : (localHarnessAvailable ?? claudeAvailable);
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<BotModelPickerTab>('recommended');
   const [query, setQuery] = useState('');
@@ -493,9 +497,9 @@ export const BotModelMenu = ({
               <span>
                 {!machineReplies
                   ? 'Machine replies are off in Settings → Durango — these will reply from Durango’s cloud until turned on.'
-                  : claudeAvailable
-                    ? 'Runs locally on this machine with its own Claude Code, Codex, Antigravity, Grok or Muse (falls back to the cloud if it can’t).'
-                    : 'Codex, Antigravity, Grok or Muse here can run these, but Claude Code isn’t installed: a bot replies here only if its routine model (Claude Haiku by default) runs here too; otherwise it replies from Durango’s cloud.'}
+                  : hasLocalHarness
+                    ? 'Runs locally on this machine with your enabled harnesses (Claude Code, Codex, Antigravity, Grok, or Muse) — falls back to the cloud if unavailable.'
+                    : 'No enabled local harness is available on this machine right now — replies will run in Durango’s cloud.'}
               </span>
             </div>
           )}
@@ -539,7 +543,7 @@ export const BotModelMenu = ({
                 // routine model (Claude Haiku by default): without Claude Code here,
                 // a bot on another harness's model still replies from the cloud
                 // unless its routine model runs here too, so the pill isn't shown as active.
-                const choiceActive = local || (machineReplies && claudeAvailable);
+                const choiceActive = local || (machineReplies && hasLocalHarness);
                 const via = choice.localVia || (choice.claude ? 'Claude Code' : 'its harness');
                 const provider = providerLabelOf(choice);
                 const groupLabel = groupLabelOf(choice);

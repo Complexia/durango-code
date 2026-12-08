@@ -17,8 +17,13 @@ import {
 import type {
   AntigravityScopeOverrides,
   AppearanceSettings,
+  BotNotificationPrefs,
   BrowserSettings,
   DeploymentSettings,
+  DesktopControlScopeMode,
+  DesktopControlSettings,
+  DesktopControlToolLoading,
+  DurangoBotAllowedProvidersSetting,
   DurangoBotsSettings,
   DurangoDeployWatcherSettings,
   DurangoDispatchSettings,
@@ -38,9 +43,6 @@ import type {
   SidebarTab,
   SidebarV2Settings,
   SidebarV3Settings,
-  DesktopControlScopeMode,
-  DesktopControlSettings,
-  DesktopControlToolLoading,
   SnapShotSettings,
   SplitViewSettings,
   TextGenerationSettings,
@@ -155,10 +157,82 @@ export const defaultWorkspaceSyncSettings: WorkspaceSyncSettings = {
   ...defaultWorkspaceSyncConsentSettings,
 };
 
+export const defaultDurangoBotAllowedProviders: DurangoBotAllowedProvidersSetting = {
+  claude: true,
+  codex: true,
+  antigravity: true,
+  grok: true,
+  muse: true,
+};
+
+const resolvedLocalTimeZone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+};
+
+export const defaultBotNotificationPrefs: BotNotificationPrefs = {
+  quietHoursEnabled: false,
+  quietStart: '22:00',
+  quietEnd: '08:00',
+  timeZone: resolvedLocalTimeZone(),
+  dndEnabled: false,
+  dndUntil: null,
+  digestEnabled: false,
+  digestIntervalMinutes: 60,
+  urgentBreakthrough: true,
+};
+
 export const defaultDurangoBotsSettings: DurangoBotsSettings = {
   enabled: true,
-  // Always Full access (src/main/bot-replies.js normalizeBotSettings).
   accessMode: 'full-access',
+  allowedBotProviders: { ...defaultDurangoBotAllowedProviders },
+  unattendedLocalTriggers: false,
+  notificationPrefs: { ...defaultBotNotificationPrefs },
+};
+
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export const mergeBotNotificationPrefs = (value: unknown): BotNotificationPrefs => {
+  const input = (value && typeof value === 'object' ? value : {}) as Partial<BotNotificationPrefs>;
+  const interval = Number(input.digestIntervalMinutes);
+  const dndUntil = typeof input.dndUntil === 'number' && Number.isFinite(input.dndUntil) ? input.dndUntil : null;
+  return {
+    quietHoursEnabled: input.quietHoursEnabled === true,
+    quietStart: typeof input.quietStart === 'string' && HHMM_RE.test(input.quietStart) ? input.quietStart : defaultBotNotificationPrefs.quietStart,
+    quietEnd: typeof input.quietEnd === 'string' && HHMM_RE.test(input.quietEnd) ? input.quietEnd : defaultBotNotificationPrefs.quietEnd,
+    timeZone: typeof input.timeZone === 'string' && input.timeZone.trim() ? input.timeZone.trim().slice(0, 64) : resolvedLocalTimeZone(),
+    dndEnabled: input.dndEnabled === true,
+    dndUntil,
+    digestEnabled: input.digestEnabled === true,
+    digestIntervalMinutes: Number.isFinite(interval) && interval >= 5 && interval <= 1440 ? Math.round(interval) : defaultBotNotificationPrefs.digestIntervalMinutes,
+    urgentBreakthrough: input.urgentBreakthrough !== false,
+  };
+};
+
+export const mergeDurangoBotsSettings = (value: unknown): DurangoBotsSettings => {
+  const input = (value && typeof value === 'object' ? value : {}) as Partial<DurangoBotsSettings>;
+  const rawProviders = (input.allowedBotProviders && typeof input.allowedBotProviders === 'object'
+    ? input.allowedBotProviders
+    : {}) as Partial<DurangoBotAllowedProvidersSetting>;
+  return {
+    enabled: input.enabled !== false,
+    accessMode:
+      input.accessMode === 'read-only' || input.accessMode === 'workspace-write' || input.accessMode === 'full-access'
+        ? input.accessMode
+        : defaultDurangoBotsSettings.accessMode,
+    allowedBotProviders: {
+      claude: rawProviders.claude !== false,
+      codex: rawProviders.codex !== false,
+      antigravity: rawProviders.antigravity !== false,
+      grok: rawProviders.grok !== false,
+      muse: rawProviders.muse !== false,
+    },
+    unattendedLocalTriggers: input.unattendedLocalTriggers === true,
+    notificationPrefs: mergeBotNotificationPrefs(input.notificationPrefs),
+  };
 };
 
 export const defaultDurangoDeployWatcherSettings: DurangoDeployWatcherSettings = {

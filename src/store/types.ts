@@ -174,14 +174,48 @@ export type WorkspaceSyncSettings = {
   consentNoticeSeen: boolean;
 };
 
+export type BotTrustTier = 'supervised' | 'workspace-write' | 'full-access';
+
+export type BotNotificationPrefs = {
+  quietHoursEnabled: boolean;
+  /** 24h local time "HH:MM", e.g. "22:00". */
+  quietStart: string;
+  /** 24h local time "HH:MM", e.g. "08:00". */
+  quietEnd: string;
+  timeZone: string;
+  dndEnabled: boolean;
+  /** Epoch ms when DND ends automatically, or null for indefinite while dndEnabled is true. */
+  dndUntil: number | null;
+  digestEnabled: boolean;
+  /** Minutes between routine/non-urgent notification digest batches. */
+  digestIntervalMinutes: number;
+  /** Let "Needs you" approvals and questions break through Quiet Hours / DND. */
+  urgentBreakthrough: boolean;
+};
+
+export type DurangoBotAllowedProvidersSetting = {
+  claude: boolean;
+  codex: boolean;
+  antigravity: boolean;
+  grok: boolean;
+  muse: boolean;
+};
+
 export type DurangoBotsSettings = {
   /**
-   * Answer the person's Durango bots on this computer's Claude Code. On by
-   * default: replies run here unless a bot's own order says otherwise.
+   * Answer the person's Durango bots on this computer's enabled local harnesses
+   * (Claude Code, Codex, Antigravity, Grok, Muse). On by default: replies run
+   * here unless a bot's own order says otherwise.
    */
   enabled: boolean;
   /** What a bot reply (and a thread it starts) may do here. */
   accessMode: 'read-only' | 'workspace-write' | 'full-access';
+  /** Per-provider opt-in for local bot replies on this machine. */
+  allowedBotProviders?: DurangoBotAllowedProvidersSetting;
+  /** Explicit opt-in to run unattended triggers (routines, webhooks, bot-to-bot wakes) on local subscriptions. Default off. */
+  unattendedLocalTriggers?: boolean;
+  /** Quiet Hours, Do Not Disturb, and digest batching preferences for bot notifications. */
+  notificationPrefs?: BotNotificationPrefs;
 };
 
 export type DurangoDeployWatcherSettings = {

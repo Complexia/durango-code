@@ -5,6 +5,7 @@ import type {
   BotProjectTarget,
   DesktopBot,
   DesktopBotThread,
+  DurangoBotProviderId,
 } from '../bots';
 import type { BotReplyTarget } from '../botReplyQuote';
 import { botResolvedRequests, botSentAnswers } from '../botThreadRequests';
@@ -85,6 +86,10 @@ export type BotListCache = {
   modelCatalog: BotModelChoice[] | null;
   /** Whether Claude Code is available to answer bot replies on this machine. */
   claudeAvailable: boolean;
+  /** Whether any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available here. */
+  localHarnessAvailable?: boolean;
+  /** Local harnesses currently installed and available on this machine. */
+  availableProviders?: DurangoBotProviderId[];
 };
 
 export const botCacheState: { list: BotListCache | null; generation: number } = {

@@ -66,6 +66,7 @@ import { createFocusCooldown } from './focusCooldown';
 import { DurangoDispatchSettings } from './DurangoDispatchSettings';
 import { DurangoDeployWatcherSetting } from './DurangoDeployWatcherSetting';
 import { DurangoBotsSetting } from './DurangoBotsSetting';
+import { filterUtilityOneShotModels, filterUtilityOneShotProviders } from './utilityModels';
 import SkillsSettings from './SkillsSettings';
 import McpsSettings from './McpsSettings';
 import DeploymentsSettings from './DeploymentsSettings';
@@ -556,6 +557,23 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     () => agentModelGroups.find((group) => group.provider.id === 'antigravity')?.models ?? [],
     [agentModelGroups]
   );
+  const textGenerationModels = React.useMemo(
+    () => filterUtilityOneShotModels(utilityCandidateModels),
+    [utilityCandidateModels]
+  );
+  const textGenerationProviders = React.useMemo(
+    () => filterUtilityOneShotProviders(utilityProviders, textGenerationModels),
+    [textGenerationModels, utilityProviders]
+  );
+  const resolvedTextGenModel = React.useMemo(
+    () =>
+      resolvedUtilityModel && textGenerationModels.some((m) => m.id === resolvedUtilityModel.id)
+        ? resolvedUtilityModel
+        : null,
+    [resolvedUtilityModel, textGenerationModels]
+  );
+  const resolvedTextGenModelId = resolvedTextGenModel?.id ?? null;
+  const textGenProviderId = resolvedTextGenModel?.providerId ?? null;
   const hideAccountDetails = useOrionStore((state) => state.hideAccountDetails);
   const setHideAccountDetails = useOrionStore((state) => state.setHideAccountDetails);
   const [computerUseSubtab, setComputerUseSubtab] = React.useState<
@@ -1268,20 +1286,20 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               setUtilityModelSearch('');
                               // Open on the resolved model's provider, or the
                               // first one with rows if nothing resolved.
-                              setUtilityModelTab(utilityModelProviderId ?? utilityProviders[0]?.id ?? 'codex');
+                              setUtilityModelTab(textGenProviderId ?? textGenerationProviders[0]?.id ?? 'codex');
                             }
                             return !open;
                           });
                         }}
                       >
-                        {resolvedUtilityModel &&
+                        {resolvedTextGenModel &&
                           (() => {
                             const ProviderIcon =
-                              agentProviders.find((provider) => provider.id === resolvedUtilityModel.providerId)
+                              agentProviders.find((provider) => provider.id === resolvedTextGenModel.providerId)
                                 ?.icon ?? Play;
                             return <ProviderIcon size={15} />;
                           })()}
-                        <span>{resolvedUtilityModel?.label ?? 'Choose a model'}</span>
+                        <span>{resolvedTextGenModel?.label ?? 'Choose a model'}</span>
                         <ChevronDown
                           size={14}
                           className={`model-trigger-chevron ${utilityModelPickerOpen ? 'open' : ''}`}
@@ -1292,13 +1310,13 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                         <ModelPickerPopover
                           placement="below"
                           className="compact"
-                          providers={utilityProviders}
-                          models={utilityCandidateModels}
+                          providers={textGenerationProviders}
+                          models={textGenerationModels}
                           activeProviderId={utilityModelTab}
                           onActiveProviderChange={setUtilityModelTab}
                           search={utilityModelSearch}
                           onSearchChange={setUtilityModelSearch}
-                          selectedModelId={resolvedUtilityModelId}
+                          selectedModelId={resolvedTextGenModelId}
                           onSelect={(model) => {
                             setTextGenerationSettings({ modelId: model.id });
                             setUtilityModelPickerOpen(false);

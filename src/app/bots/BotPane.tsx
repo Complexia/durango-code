@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Bot,
+  Brain,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -25,9 +27,12 @@ import {
   Mail,
   Paperclip,
   Pause,
+  Play,
   Radar,
   Reply,
   RotateCw,
+  Shield,
+  Square,
   SquarePen,
   Trash2,
   X,
@@ -129,11 +134,26 @@ import {
   type Outgoing,
 } from './botCaches';
 import { BotAvatar } from './BotSidebarItems';
+import { BotContextModal } from './BotContextModal';
+import { BotExecutionTracePill, BotLiveTracePill, resolveMessageTrace } from './BotExecutionTrace';
+import { BotRoutinesModal } from './BotRoutinesModal';
+import { stopBotReply } from './botApiClient';
+import {
+  clearBotLiveLane,
+  formatBotProviderLabel,
+  formatCooldownRemaining,
+  getActiveCooldowns,
+  mergeLiveRepliesWithIpc,
+  summarizeQuotaAlerts,
+  useBotLiveSnapshot,
+  useBotLiveUpdates,
+  useBotWorkerState,
+} from './botLiveStore';
 
 type BotPaneProps = {
   botId: string;
   /** Latest profile fields from the sidebar list so edits show in the header at once. */
-  botHint?: Pick<DesktopBot, 'name' | 'emoji' | 'job' | 'projectPrimary'> | null;
+  botHint?: Pick<DesktopBot, 'name' | 'emoji' | 'job' | 'projectPrimary' | 'paused' | 'trustTier'> | null;
   allBots: DesktopBot[];
   allEnrichedItems: EnrichedThread[];
   fleet: FleetOverview;
@@ -152,9 +172,12 @@ type BotPaneProps = {
   local: boolean;
   /** Whether Claude Code is available on this machine. */
   claudeAvailable: boolean;
+  /** Whether any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available here. */
+  localHarnessAvailable?: boolean;
   /** Whether this machine is configured to answer bots locally. */
   machineReplies: boolean;
   onChanged: () => void;
+  onTogglePause?: (bot: DesktopBot) => Promise<void> | void;
   onAskedChange: (botId: string, asked: boolean) => void;
   onOpenProject: (bot: DesktopBot) => void;
   onOpenProjectById: (projectId: string) => void;
@@ -184,8 +207,10 @@ export const BotPane = React.memo(function BotPane({
   modelCatalog,
   local,
   claudeAvailable,
+  localHarnessAvailable,
   machineReplies,
   onChanged,
+  onTogglePause,
   onAskedChange,
   onOpenProject,
   onOpenProjectById,
@@ -204,9 +229,17 @@ export const BotPane = React.memo(function BotPane({
   const [error, setError] = useState<string | null>(null);
   const [outgoing, setOutgoing] = useState<Outgoing[]>([]);
   const [uploadStatuses, setUploadStatuses] = useState<ReadonlyMap<string, BotAttachmentUploadStatus>>(() => new Map());
+  const [routinesOpen, setRoutinesOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [stoppingKey, setStoppingKey] = useState<string | null>(null);
+  const [pausing, setPausing] = useState(false);
+  const ipcLiveUpdates = useBotLiveUpdates(botId);
+  const workerState = useBotWorkerState();
+  const completedTraces = useBotLiveSnapshot().completedTraces;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const working = thread ? botIsWorking(thread.bot) : false;
+  const hasIpcLive = ipcLiveUpdates.some((item) => item.status === 'running');
+  const working = (thread ? botIsWorking(thread.bot) : false) || hasIpcLive;
   const hasUploadingAttachment = useMemo(() => {
     for (const item of uploadStatuses.values()) if (item.status === 'uploading') return true;
     return Boolean(thread?.messages.some((message) => message.files?.some((file) => file.status === 'uploading')));
@@ -254,6 +287,8 @@ export const BotPane = React.memo(function BotPane({
   const botHintEmoji = botHint?.emoji;
   const botHintJob = botHint?.job;
   const botHintProjectPrimary = botHint?.projectPrimary;
+  const botHintPaused = botHint?.paused;
+  const botHintTrustTier = botHint?.trustTier;
   useEffect(() => {
     if (!botHintName) return;
     setThread((current) => {
@@ -261,17 +296,32 @@ export const BotPane = React.memo(function BotPane({
       const nextEmoji = botHintEmoji ?? null;
       const nextJob = botHintJob ?? current.bot.job;
       const nextProjectPrimary = botHintProjectPrimary !== undefined ? botHintProjectPrimary : current.bot.projectPrimary;
+      const nextPaused = botHintPaused !== undefined ? botHintPaused : current.bot.paused;
+      const nextTrustTier = botHintTrustTier !== undefined ? botHintTrustTier : current.bot.trustTier;
       if (
         current.bot.name === botHintName &&
         current.bot.emoji === nextEmoji &&
         current.bot.job === nextJob &&
-        current.bot.projectPrimary === nextProjectPrimary
+        current.bot.projectPrimary === nextProjectPrimary &&
+        current.bot.paused === nextPaused &&
+        current.bot.trustTier === nextTrustTier
       ) {
         return current;
       }
-      return { ...current, bot: { ...current.bot, name: botHintName, emoji: nextEmoji, job: nextJob, projectPrimary: nextProjectPrimary } };
+      return {
+        ...current,
+        bot: {
+          ...current.bot,
+          name: botHintName,
+          emoji: nextEmoji,
+          job: nextJob,
+          projectPrimary: nextProjectPrimary,
+          paused: nextPaused,
+          trustTier: nextTrustTier,
+        },
+      };
     });
-  }, [botHintName, botHintEmoji, botHintJob, botHintProjectPrimary, setThread]);
+  }, [botHintName, botHintEmoji, botHintJob, botHintProjectPrimary, botHintPaused, botHintTrustTier, setThread]);
 
   /** The newest page, replacing what was loaded (opening the thread, or catching up after a long gap). */
   const loadNewest = useCallback(async () => {
@@ -719,7 +769,37 @@ export const BotPane = React.memo(function BotPane({
     [botId, onChanged, setThread]
   );
 
-  const liveKey = thread?.live.map((reply) => `${reply.messageId}:${reply.content.length}`).join() ?? '';
+  const handleStopReply = useCallback(
+    async (laneId?: string, key = 'all') => {
+      setStoppingKey(key);
+      const res = await stopBotReply({ botId, ...(laneId ? { laneId } : {}) });
+      clearBotLiveLane(botId, laneId);
+      setStoppingKey(null);
+      if (res.ok) {
+        toast.success('Stopped reply');
+        void poll();
+        onChanged();
+      } else {
+        toast.error(res.error ?? 'Couldn’t stop the reply.');
+      }
+    },
+    [botId, onChanged, poll]
+  );
+
+  const handleTogglePause = useCallback(async () => {
+    const currentBot = threadRef.current?.bot;
+    if (!currentBot || !onTogglePause || pausing) return;
+    setPausing(true);
+    try {
+      await onTogglePause(currentBot);
+      void poll();
+    } finally {
+      setPausing(false);
+    }
+  }, [onTogglePause, pausing, poll]);
+
+  const ipcLiveKey = ipcLiveUpdates.map((u) => `${u.laneId}:${u.text.length}:${u.activeTool ?? ''}:${u.toolTimeline.length}`).join();
+  const liveKey = `${thread?.live.map((reply) => `${reply.messageId}:${reply.content.length}`).join() ?? ''}|${ipcLiveKey}`;
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element && stick.current && range.following) element.scrollTop = element.scrollHeight;
@@ -768,7 +848,10 @@ export const BotPane = React.memo(function BotPane({
     (max, message) => (message.role === 'assistant' && message.createdAt > max ? message.createdAt : max),
     0
   );
-  const live = thread.live.filter((reply) => !stored.has(reply.messageId));
+  const live = mergeLiveRepliesWithIpc(thread.live, ipcLiveUpdates, stored);
+  const activeCooldowns = getActiveCooldowns(workerState?.harnessCooldowns);
+  const quotaAlerts = summarizeQuotaAlerts(workerState?.quotaHealth);
+  const localActiveLanes = (workerState?.running ?? []).filter((lane) => lane.botId === bot.id);
   // A reply that has shown text has its place: messages sent after that go below it, here and once stored.
   const placed = live.filter((reply): reply is DesktopBotLive & { seq: number } => typeof reply.seq === 'number');
   const unplaced = live.filter((reply) => typeof reply.seq !== 'number');
@@ -782,20 +865,39 @@ export const BotPane = React.memo(function BotPane({
   ].sort((a, b) => a.seq - b.seq);
   const olderAbove = range.start > 0 || thread.hasMore;
   const starting = !bot.paused && live.length === 0 && (working || pending.some((message) => message.sent));
-  const liveRow = (reply: DesktopBotLive) => (
-    <AssistantRow key={`live-${reply.messageId}`} bot={bot} projectPath={projectPath}>
-      {reply.content ? <StreamingMarkdownContent content={reply.content} refLinks /> : null}
-      <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-neutral-500">
-        <Loader2 size={11} className="animate-spin" />
-        {reply.activeTool ? `Using ${reply.activeTool}` : reply.content ? 'Writing…' : 'Thinking…'}
-        {reply.place === LOCAL_BOT_PLACE ? (
-          <span className="text-neutral-600">· on {THIS_DEVICE}</span>
-        ) : reply.place !== 'cloud' ? (
-          <span className="text-neutral-600">· on your machine</span>
-        ) : null}
-      </div>
-    </AssistantRow>
-  );
+  const liveRow = (reply: DesktopBotLive) => {
+    const rowStopKey = reply.laneId ?? reply.messageId;
+    const isStopping = stoppingKey === rowStopKey || stoppingKey === 'all';
+    return (
+      <AssistantRow key={`live-${reply.messageId}`} bot={bot} projectPath={projectPath}>
+        {reply.content ? <StreamingMarkdownContent content={reply.content} refLinks /> : null}
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-neutral-500">
+          <span className="inline-flex items-center gap-1.5">
+            <Loader2 size={11} className="animate-spin" />
+            {reply.activeTool ? `Using ${reply.activeTool}` : reply.content ? 'Writing…' : 'Thinking…'}
+            {reply.place === LOCAL_BOT_PLACE ? (
+              <span className="text-neutral-600">· on {THIS_DEVICE}</span>
+            ) : reply.place !== 'cloud' ? (
+              <span className="text-neutral-600">· on your machine</span>
+            ) : (
+              <span className="text-neutral-600">· in Cloud</span>
+            )}
+          </span>
+          <button
+            type="button"
+            disabled={isStopping}
+            onClick={() => void handleStopReply(reply.laneId, rowStopKey)}
+            title="Stop this bot reply"
+            className="inline-flex h-5 items-center gap-1 rounded-full bg-red-500/12 px-2 text-[10.5px] font-medium text-red-300 ring-1 ring-red-400/25 transition-colors hover:bg-red-500/22 disabled:opacity-45"
+          >
+            {isStopping ? <Loader2 size={9} className="animate-spin" /> : <Square size={8} className="fill-current" />}
+            {isStopping ? 'Stopping…' : 'Stop'}
+          </button>
+        </div>
+        <BotLiveTracePill reply={reply} />
+      </AssistantRow>
+    );
+  };
   const radarCount = radarSummary
     ? radarSummary.needsCount +
       radarSummary.readyCount +
@@ -820,12 +922,79 @@ export const BotPane = React.memo(function BotPane({
               Primary
             </span>
           )}
+          {bot.trustTier && bot.trustTier !== 'full-access' && (
+            <span
+              title={`Trust tier: ${bot.trustTier}`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-400/12 px-1.5 text-[10px] font-medium leading-[17px] text-sky-300 ring-1 ring-sky-400/20"
+            >
+              <Shield size={9} />
+              {bot.trustTier === 'supervised' ? 'Supervised' : 'Workspace Write'}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
           {bot.paused ? <Pause size={11} /> : working ? <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" /> : null}
-          {bot.paused ? 'Paused' : working ? (live.length > 1 ? `Working on ${live.length} replies…` : 'Working…') : bot.needsYou ? 'Waiting on you' : modelChoices?.length ? null : botModelLabel(bot.model, modelChoices)}
+          {bot.paused
+            ? 'Paused'
+            : working
+              ? live.length > 1
+                ? `Working on ${live.length} replies…`
+                : localActiveLanes.length > 0 && localActiveLanes[0].harness
+                  ? `Working via ${formatBotProviderLabel(localActiveLanes[0].harness)}…`
+                  : 'Working…'
+              : bot.needsYou
+                ? 'Waiting on you'
+                : modelChoices?.length
+                  ? null
+                  : botModelLabel(bot.model, modelChoices)}
         </div>
       </div>
+      {(working || live.length > 0) && !bot.paused && (
+        <button
+          type="button"
+          disabled={stoppingKey !== null}
+          onClick={() => void handleStopReply(live[0]?.laneId, 'all')}
+          title="Stop active bot reply"
+          className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-red-500/15 px-2 text-[11.5px] font-medium text-red-300 ring-1 ring-red-400/25 transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-red-500/25 disabled:opacity-45"
+        >
+          {stoppingKey !== null ? <Loader2 size={11} className="animate-spin" /> : <Square size={10} className="fill-current" />}
+          <span>Stop</span>
+        </button>
+      )}
+      {onTogglePause && (
+        <button
+          type="button"
+          disabled={pausing}
+          onClick={() => void handleTogglePause()}
+          title={bot.paused ? `Resume ${bot.name}` : `Pause ${bot.name}`}
+          className={`flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] transition-colors duration-75 [-webkit-app-region:no-drag] disabled:opacity-45 ${
+            bot.paused
+              ? 'bg-emerald-500/15 font-medium text-emerald-300 ring-1 ring-emerald-400/25 hover:bg-emerald-500/25'
+              : 'text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {pausing ? <Loader2 size={12} className="animate-spin" /> : bot.paused ? <Play size={12} /> : <Pause size={12} />}
+          <span>{bot.paused ? 'Resume' : 'Pause'}</span>
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => setRoutinesOpen(true)}
+        title={`Routines & run history for ${bot.name}`}
+        className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
+      >
+        <CalendarClock size={13} />
+        <span className="hidden xl:inline">Routines</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setContextOpen(true)}
+        title={`Inspect context, memory & token budget for ${bot.name}`}
+        className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
+      >
+        <Brain size={13} />
+        <span className="hidden xl:inline">Context</span>
+      </button>
       {bot.project && (
         <button
           type="button"
@@ -871,6 +1040,7 @@ export const BotPane = React.memo(function BotPane({
           catalog={modelCatalog}
           local={local}
           claudeAvailable={claudeAvailable}
+          localHarnessAvailable={localHarnessAvailable}
           machineReplies={machineReplies}
           onPick={pickModel}
         />
@@ -886,6 +1056,29 @@ export const BotPane = React.memo(function BotPane({
       )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {(activeCooldowns.length > 0 || quotaAlerts.length > 0) && (
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-amber-400/15 bg-amber-500/[0.06] px-4 py-1.5 text-[11.5px] text-amber-200">
+              <AlertTriangle size={12} className="shrink-0 text-amber-300" />
+              {activeCooldowns.map((cd) => (
+                <span key={cd.provider}>
+                  <strong>{formatBotProviderLabel(cd.provider)}</strong> cooling down ({cd.reason},{' '}
+                  {formatCooldownRemaining(cd.remainingMs)} left) → cloud fallback
+                </span>
+              ))}
+              {quotaAlerts.map((alert) => (
+                <span
+                  key={alert.provider}
+                  className={`rounded-full px-1.5 py-px text-[10.5px] font-medium ${
+                    alert.level === 'exhausted'
+                      ? 'bg-red-500/20 text-red-200 ring-1 ring-red-400/30'
+                      : 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/30'
+                  }`}
+                >
+                  {formatBotProviderLabel(alert.provider)} quota {alert.level}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="relative min-h-0 flex-1">
           <div
             ref={scrollRef}
@@ -925,6 +1118,7 @@ export const BotPane = React.memo(function BotPane({
                       bot={rowBot}
                       projectPath={projectPath}
                       message={row.message}
+                      capturedTrace={completedTraces.get(row.message.id) ?? null}
                       handlers={handlers}
                       answeredQuestions={answeredQuestions}
                       waitingRequest={waitingRequest}
@@ -972,8 +1166,20 @@ export const BotPane = React.memo(function BotPane({
               {range.following && unplaced.map(liveRow)}
               {range.following && starting && (
                 <AssistantRow bot={bot} projectPath={projectPath}>
-                  <div className="flex items-center gap-1.5 text-[11.5px] text-neutral-500">
-                    <Loader2 size={11} className="animate-spin" /> Starting…
+                  <div className="flex items-center gap-2 text-[11.5px] text-neutral-500">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 size={11} className="animate-spin" /> Starting…
+                    </span>
+                    <button
+                      type="button"
+                      disabled={stoppingKey !== null}
+                      onClick={() => void handleStopReply(undefined, 'all')}
+                      title="Cancel starting reply"
+                      className="inline-flex h-5 items-center gap-1 rounded-full bg-red-500/12 px-2 text-[10.5px] font-medium text-red-300 ring-1 ring-red-400/25 transition-colors hover:bg-red-500/22 disabled:opacity-45"
+                    >
+                      <Square size={8} className="fill-current" />
+                      Stop
+                    </button>
                   </div>
                 </AssistantRow>
               )}
@@ -1005,6 +1211,7 @@ export const BotPane = React.memo(function BotPane({
             draftKey={botDraftKey(bot.id)}
             botName={bot.name}
             paused={bot.paused}
+            onResume={onTogglePause ? () => void handleTogglePause() : undefined}
             replyTo={replyTarget}
             onClearReply={() => setReplyTarget(null)}
             onJumpTo={jumpToMessage}
@@ -1030,9 +1237,31 @@ export const BotPane = React.memo(function BotPane({
             onOpenSweep={onOpenSweep}
             onRefreshWorkspaces={onRefreshWorkspaces}
             onClose={onToggleRadar}
+            recentMessages={thread.messages}
+            onOpenRoutines={() => setRoutinesOpen(true)}
+            onOpenContext={() => setContextOpen(true)}
+            onBotsChanged={onChanged}
           />
         )}
       </div>
+      {routinesOpen && (
+        <BotRoutinesModal
+          botId={bot.id}
+          botName={bot.name}
+          onClose={() => setRoutinesOpen(false)}
+          onTriggered={() => {
+            void poll();
+            onChanged();
+          }}
+        />
+      )}
+      {contextOpen && (
+        <BotContextModal
+          botId={bot.id}
+          botName={bot.name}
+          onClose={() => setContextOpen(false)}
+        />
+      )}
     </div>
   );
 });
@@ -1237,6 +1466,7 @@ const BotMessage: React.FC<{
   bot: DesktopBot;
   projectPath?: string | null;
   message: DesktopBotMessage;
+  capturedTrace?: import('../bots').BotReplyTrace | null;
   handlers: BotActionHandlers;
   answeredQuestions: ReadonlyMap<string, string>;
   waitingRequest?: boolean;
@@ -1247,12 +1477,13 @@ const BotMessage: React.FC<{
   onReplyTo?: (message: DesktopBotMessage) => void;
   /** A reply quote was clicked: show the message it answers. */
   onJumpTo?: (seq: number) => void;
-}> = React.memo(({ bot, projectPath, message, handlers, answeredQuestions, waitingRequest, resolvedOverride, uploadStatuses, onRetryAttachment, onReplyTo, onJumpTo }) => {
+}> = React.memo(({ bot, projectPath, message, capturedTrace, handlers, answeredQuestions, waitingRequest, resolvedOverride, uploadStatuses, onRetryAttachment, onReplyTo, onJumpTo }) => {
   const [expanded, setExpanded] = useState(false);
   const files = useMessageFiles(message.files);
   const replyTo = onReplyTo ? () => onReplyTo(message) : undefined;
   if (message.role === 'assistant') {
     const via = message.authorLabel?.startsWith('via ') ? message.authorLabel : null;
+    const trace = resolveMessageTrace(message, capturedTrace);
     // Files it attached show under the text (a path it names would show twice).
     const showsFiles = files.length > 0 || Boolean(message.cards?.some((card) => card.component === 'asset-gallery'));
     return (
@@ -1260,7 +1491,7 @@ const BotMessage: React.FC<{
         <MarkdownContent content={message.content} pathPreviews={!showsFiles} refLinks />
         <BotFileGallery files={files} />
         {message.cards?.length ? <BotCards cards={message.cards} handlers={handlers} answeredQuestions={answeredQuestions} messageId={message.id} /> : null}
-        {via && <div className="mt-1 text-[11px] text-neutral-600">{via}</div>}
+        {trace ? <BotExecutionTracePill trace={trace} viaLabel={via} /> : via ? <div className="mt-1 text-[11px] text-neutral-600">{via}</div> : null}
       </AssistantRow>
     );
   }
@@ -1441,12 +1672,13 @@ const BotComposer: React.FC<{
   draftKey: string;
   botName: string;
   paused: boolean;
+  onResume?: () => void;
   /** The message this one replies to: quoted above the box until sent or dismissed. */
   replyTo?: BotReplyTarget | null;
   onClearReply?: () => void;
   onJumpTo?: (seq: number) => void;
   onSend: (text: string, files: BotAttachmentFile[]) => void;
-}> = ({ draftKey, botName, paused, replyTo = null, onClearReply, onJumpTo, onSend }) => {
+}> = ({ draftKey, botName, paused, onResume, replyTo = null, onClearReply, onJumpTo, onSend }) => {
   // The unsent draft (text and files) comes back after switching bots, tabs or threads, and after a restart.
   const [initialDraft] = useState(() => loadBotDraft(draftKey));
   const [text, setText] = useState(initialDraft.text);
@@ -1599,7 +1831,20 @@ const BotComposer: React.FC<{
   return (
     <div className="shrink-0 px-4 pb-4 pt-2">
       <div className="mx-auto w-full max-w-[760px]">
-        {paused && <div className="mb-1.5 text-center text-[11.5px] text-[var(--text-muted)]">{botName} is paused: messages wait until you resume it.</div>}
+        {paused && (
+          <div className="mb-1.5 flex items-center justify-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+            <span>{botName} is paused: messages wait until you resume it.</span>
+            {onResume && (
+              <button
+                type="button"
+                onClick={onResume}
+                className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-400/25 hover:bg-emerald-500/25"
+              >
+                Resume
+              </button>
+            )}
+          </div>
+        )}
         <div
           className={`composer-shell bot-composer${dragging ? ' is-dragging' : ''}`}
           onDragOver={(event) => {

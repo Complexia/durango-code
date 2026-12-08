@@ -13,6 +13,7 @@ import {
   MessageCircleQuestion,
   Pause,
   Pin,
+  Play,
   SquarePen,
   Trash2,
 } from 'lucide-react';
@@ -307,6 +308,7 @@ export const BotRow = React.memo(function BotRow({
   onReorderKeyDown,
   onClick,
   onEdit,
+  onTogglePause,
   onMakePrimary,
   onClear,
   onDelete,
@@ -343,6 +345,7 @@ export const BotRow = React.memo(function BotRow({
   ) => void;
   onClick: (botId: string) => void;
   onEdit: (bot: DesktopBot, projectPath: string | null, isSoleProjectBot: boolean) => void;
+  onTogglePause?: (bot: DesktopBot) => void;
   onMakePrimary?: (bot: DesktopBot) => void;
   onClear: (bot: DesktopBot) => void;
   onDelete?: (bot: DesktopBot) => void;
@@ -361,6 +364,16 @@ export const BotRow = React.memo(function BotRow({
           icon: <SquarePen size={13} />,
           run: () => onEdit(bot, editProjectPath !== undefined ? editProjectPath : (projectPath ?? null), isSoleProjectBot),
         },
+        ...(onTogglePause
+          ? [
+              {
+                key: 'pause',
+                label: bot.paused ? 'Resume' : 'Pause',
+                icon: bot.paused ? <Play size={13} /> : <Pause size={13} />,
+                run: () => void onTogglePause(bot),
+              },
+            ]
+          : []),
         ...(onMakePrimary
           ? [{ key: 'make-primary', label: 'Make primary', icon: <Crown size={13} />, run: () => void onMakePrimary(bot) }]
           : []),

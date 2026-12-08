@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { createFocusCooldown } from './focusCooldown';
 import {
   AlertCircle,
+  AlertTriangle,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -32,11 +33,21 @@ import { AGENTS_SIDEBAR_STORAGE_KEY, SidebarModeHeader } from './SidebarModeHead
 import { noteBotList } from './botsTabBadge';
 import {
   botIsWorking,
+  hasAvailableLocalHarness,
+  isBotsCloudOnly,
   resolveThreadStarter,
   type BotModelChoice,
   type DesktopBot,
   type ThreadStarter,
 } from './bots';
+import { patchBotSettings } from './bots/botApiClient';
+import {
+  formatBotProviderLabel,
+  formatCooldownRemaining,
+  getActiveCooldowns,
+  summarizeQuotaAlerts,
+  useBotWorkerState,
+} from './bots/botLiveStore';
 import { applyOptimisticBotOrder, reorderList, sortProjectBots, sortProjectGroups } from './botOrder';
 import {
   computeDropIndicatorOffset,
@@ -188,6 +199,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
   const [modelChoices, setModelChoices] = useState<BotModelChoice[] | null>(() => botCacheState.list?.modelChoices ?? null);
   const [modelCatalog, setModelCatalog] = useState<BotModelChoice[] | null>(() => botCacheState.list?.modelCatalog ?? null);
   const [claudeAvailable, setClaudeAvailable] = useState<boolean>(() => botCacheState.list?.claudeAvailable ?? true);
+  const [localHarnessAvailable, setLocalHarnessAvailable] = useState<boolean>(
+    () => botCacheState.list?.localHarnessAvailable ?? botCacheState.list?.claudeAvailable ?? true
+  );
+  const workerState = useBotWorkerState();
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [reorderAnnouncement, setReorderAnnouncement] = useState('');
@@ -257,14 +272,18 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     const requestEpoch = listEpochRef.current;
     const [result, modeResult] = await Promise.all([window.orion?.listBots?.(), window.orion?.getBotsMode?.().catch(() => null)]);
     const nextMode = modeResult ? modeResult.mode : botCacheState.list?.mode ?? null;
+    const nextLocalHarnessAvailable = modeResult
+      ? hasAvailableLocalHarness(modeResult)
+      : botCacheState.list?.localHarnessAvailable ?? botCacheState.list?.claudeAvailable ?? true;
     const nextCloudOnly = modeResult
-      ? modeResult.mode === 'durango' && modeResult.claudeAvailable && modeResult.machineReplies === false
+      ? isBotsCloudOnly(modeResult)
       : botCacheState.list?.cloudOnly ?? false;
     const nextClaudeAvailable = modeResult ? modeResult.claudeAvailable : botCacheState.list?.claudeAvailable ?? true;
     if (modeResult) {
       setMode(nextMode);
       setCloudOnly(nextCloudOnly);
       setClaudeAvailable(nextClaudeAvailable);
+      setLocalHarnessAvailable(nextLocalHarnessAvailable);
     }
     if (!result) return;
     if (!result.ok) {
@@ -309,6 +328,8 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
       mode: nextMode,
       cloudOnly: nextCloudOnly,
       claudeAvailable: nextClaudeAvailable,
+      localHarnessAvailable: nextLocalHarnessAvailable,
+      availableProviders: modeResult?.availableProviders ?? botCacheState.list?.availableProviders,
       modelChoices: result.modelChoices ?? null,
       modelCatalog: result.modelCatalog ?? result.modelChoices ?? null,
     };
@@ -780,6 +801,39 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
     [loadBots]
   );
 
+  const handleTogglePauseBot = useCallback(
+    async (bot: DesktopBot) => {
+      const nextPaused = !bot.paused;
+      setActionError(null);
+      const current = botsRef.current;
+      if (current) {
+        const next = current.map((item) => (item.id === bot.id ? { ...item, paused: nextPaused } : item));
+        if (botCacheState.list) botCacheState.list = { ...botCacheState.list, bots: next };
+        noteBotList(next);
+        setBots(next);
+      }
+      const cached = botThreadCache.get(bot.id);
+      if (cached) botThreadCache.set(bot.id, { ...cached, bot: { ...cached.bot, paused: nextPaused } });
+      const res = await patchBotSettings(bot.id, { paused: nextPaused });
+      if (!res.ok) {
+        if (res.unavailable) {
+          toast.message(
+            nextPaused
+              ? `${bot.name} paused locally — syncs once Durango server supports pause.`
+              : `${bot.name} resumed locally — syncs once Durango server supports resume.`
+          );
+          return;
+        }
+        setActionError(res.error);
+        void loadBots();
+        return;
+      }
+      toast.success(nextPaused ? `Paused ${bot.name}` : `Resumed ${bot.name}`);
+      void loadBots();
+    },
+    [loadBots]
+  );
+
   const handleMakePrimaryBot = useCallback(
     async (bot: DesktopBot) => {
       const projectKey = bot.project?.key;
@@ -1057,9 +1111,52 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
             >
               Answer on {THIS_DEVICE}
             </button>
-            <span className="mt-1 block text-[10.5px] text-neutral-500">Uses your Claude Code and projects here (Settings → Durango).</span>
+            <span className="mt-1 block text-[10.5px] text-neutral-500">
+              Uses your enabled local harnesses (Claude Code, Codex, Antigravity, Grok, Muse) and projects here
+              (Settings → Durango).
+            </span>
           </div>
         )}
+        {(() => {
+          const sidebarCooldowns = getActiveCooldowns(workerState?.harnessCooldowns);
+          const sidebarQuotaAlerts = summarizeQuotaAlerts(workerState?.quotaHealth);
+          const runningLanes = workerState?.running?.length ?? 0;
+          if (runningLanes === 0 && sidebarCooldowns.length === 0 && sidebarQuotaAlerts.length === 0) return null;
+          return (
+            <div className="mx-2.5 mb-2 space-y-1 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-[11px] ring-1 ring-white/[0.06]">
+              {runningLanes > 0 && (
+                <div className="flex items-center gap-1.5 text-sky-300">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                  <span>
+                    {runningLanes} active local {runningLanes === 1 ? 'lane' : 'lanes'}
+                  </span>
+                </div>
+              )}
+              {sidebarCooldowns.map((cd) => (
+                <div key={cd.provider} className="flex items-center gap-1.5 text-amber-300">
+                  <AlertTriangle size={10} className="shrink-0" />
+                  <span className="truncate">
+                    {formatBotProviderLabel(cd.provider)} cooldown ({formatCooldownRemaining(cd.remainingMs)})
+                  </span>
+                </div>
+              ))}
+              {sidebarQuotaAlerts.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {sidebarQuotaAlerts.map((alert) => (
+                    <span
+                      key={alert.provider}
+                      className={`rounded-full px-1.5 py-px text-[9.5px] font-medium ${
+                        alert.level === 'exhausted' ? 'bg-red-500/20 text-red-300' : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      {formatBotProviderLabel(alert.provider)}: {alert.level}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         <div className="sidebar-content agents-sidebar-content !pt-0" ref={sidebarScrollRef}>
           <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
             {reorderAnnouncement}
@@ -1146,6 +1243,7 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                         active={view === 'bot' && selectedBotId === bot.id}
                         onClick={openBot}
                         onEdit={handleEditBot}
+                        onTogglePause={handleTogglePauseBot}
                         onClear={handleClearBot}
                       />
                     </li>
@@ -1165,6 +1263,7 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                         active={view === 'bot' && selectedBotId === bot.id}
                         onClick={openBot}
                         onEdit={handleEditBot}
+                        onTogglePause={handleTogglePauseBot}
                         onClear={handleClearBot}
                         onDelete={handleDeleteBot}
                       />
@@ -1372,6 +1471,7 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
                                     onReorderKeyDown={botCanReorder ? handleReorderBotKeyDown : undefined}
                                     onClick={handleBotRowClick}
                                     onEdit={handleEditBot}
+                                    onTogglePause={handleTogglePauseBot}
                                     onMakePrimary={!bot.projectPrimary ? handleMakePrimaryBot : undefined}
                                     onClear={handleClearBot}
                                     onDelete={handleDeleteBot}
@@ -1499,8 +1599,10 @@ export const BotsWorkspace = React.memo(function BotsWorkspace({
               modelCatalog={modelCatalog}
               local={mode === 'local'}
               claudeAvailable={claudeAvailable}
+              localHarnessAvailable={localHarnessAvailable}
               machineReplies={!cloudOnly}
               onChanged={loadBots}
+              onTogglePause={handleTogglePauseBot}
               onAskedChange={updateBotAsked}
               onOpenProject={openProjectOfBot}
               onOpenProjectById={openProject}

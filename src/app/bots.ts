@@ -3,8 +3,32 @@
 // helpers. A bot is an always-on assistant with one thread; messages to it
 // are never blocked, and its replies may run on this machine's Claude Code.
 
+import type { BotTrustTier } from '../store/types';
+import type { DurangoBotLiveToolStep, DurangoBotProviderId } from '../types';
 import { sortProjectBots } from './botOrder';
 import type { BotThreadRequest } from './botThreadRequests';
+
+export type { BotTrustTier, DurangoBotLiveToolStep, DurangoBotProviderId };
+
+export type BotReplyTraceTool = {
+  id?: string;
+  name: string;
+  label?: string;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  status?: 'running' | 'done' | 'error';
+};
+
+export type BotReplyTrace = {
+  place?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  durationMs?: number | null;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  toolCalls?: BotReplyTraceTool[];
+};
 
 export type DesktopBot = {
   id: string;
@@ -23,8 +47,10 @@ export type DesktopBot = {
   threadId?: string;
   status: 'idle' | 'waking' | 'running';
   paused: boolean;
+  /** Execution trust tier for this bot's local actions and delegated coding threads. */
+  trustTier?: BotTrustTier;
   /** Replies being written right now, and where each runs ("cloud" or "machine:<id>"). */
-  replies: { messageId: string; place: string }[];
+  replies: { messageId: string; place: string; laneId?: string }[];
   lastActivityAt: number;
   lastPreview: string | null;
   unread: number;
@@ -99,6 +125,8 @@ export type DesktopBotMessage = {
   files?: BotMessageFile[];
   /** A reply's cards: files it attached, HTML pages, buttons, questions (Durango Chat's ui parts). */
   cards?: BotCard[];
+  /** Optional execution trace metadata (place, harness, model, tool calls, duration). */
+  trace?: BotReplyTrace | null;
 };
 
 export type BotMessageFile = {
@@ -230,9 +258,15 @@ export type BotAttachmentFile = {
 
 export type DesktopBotLive = {
   messageId: string;
+  laneId?: string;
   place: string;
   content: string;
   activeTool: string | null;
+  harness?: DurangoBotProviderId | string | null;
+  modelId?: string | null;
+  toolTimeline?: DurangoBotLiveToolStep[];
+  startedAt?: number;
+  updatedAt?: number;
   /** Its place in the thread, taken when it first shows text (null before): later messages go below it. */
   seq?: number | null;
   /** Its first sent message's place (a reply is several messages): polls read its messages again from there, as cards are added to them. */
@@ -308,6 +342,8 @@ export type UpdateBotInput = {
   job?: string;
   /** `null` clears the bot's emoji back to its automatic icon. */
   emoji?: string | null;
+  paused?: boolean;
+  trustTier?: BotTrustTier;
 };
 export type UpdateBotResult = { ok: boolean; name?: string; bot?: DesktopBot; error?: string; code?: string };
 export type SetBotProjectPrimaryResult = { ok: boolean; bot?: DesktopBot; error?: string; code?: string };
@@ -481,8 +517,31 @@ export const formatFileSize = (bytes: number) =>
 export type BotsModeResult = {
   mode: 'local' | 'durango';
   claudeAvailable: boolean;
+  /** Signed in: true when any enabled local harness (Claude Code, Codex, Antigravity, Grok, Muse) is available. */
+  localHarnessAvailable?: boolean;
+  /** Signed in: list of available local harnesses on this machine. */
+  availableProviders?: DurangoBotProviderId[];
   /** Signed in: this machine answers bots (Settings → Durango, "Answer your bots on this computer"). */
   machineReplies?: boolean;
+};
+
+/** Effective local-harness availability for signed-in vs local bots mode. */
+export const hasAvailableLocalHarness = (
+  modeResult: Pick<BotsModeResult, 'mode' | 'claudeAvailable' | 'localHarnessAvailable' | 'availableProviders'> | null | undefined
+): boolean => {
+  if (!modeResult) return false;
+  if (modeResult.mode === 'local') return modeResult.claudeAvailable === true;
+  if (typeof modeResult.localHarnessAvailable === 'boolean') return modeResult.localHarnessAvailable;
+  if (Array.isArray(modeResult.availableProviders)) return modeResult.availableProviders.length > 0;
+  return modeResult.claudeAvailable === true;
+};
+
+/** Whether signed-in desktop bots are currently forced to cloud only because local replies are disabled. */
+export const isBotsCloudOnly = (
+  modeResult: Pick<BotsModeResult, 'mode' | 'claudeAvailable' | 'localHarnessAvailable' | 'availableProviders' | 'machineReplies'> | null | undefined
+): boolean => {
+  if (!modeResult) return false;
+  return modeResult.mode === 'durango' && hasAvailableLocalHarness(modeResult) && modeResult.machineReplies === false;
 };
 
 /** The place of a reply running on this device for a local bot. */
@@ -663,6 +722,7 @@ export const sameDesktopBot = (a: DesktopBot, b: DesktopBot): boolean => {
     a.threadId !== b.threadId ||
     a.status !== b.status ||
     a.paused !== b.paused ||
+    a.trustTier !== b.trustTier ||
     a.lastActivityAt !== b.lastActivityAt ||
     a.lastPreview !== b.lastPreview ||
     a.unread !== b.unread ||
@@ -707,9 +767,13 @@ export const sameDesktopBotLiveList = (
     if (x === y) continue;
     if (
       x.messageId !== y.messageId ||
+      x.laneId !== y.laneId ||
       x.place !== y.place ||
       x.content !== y.content ||
       x.activeTool !== y.activeTool ||
+      x.harness !== y.harness ||
+      x.modelId !== y.modelId ||
+      (x.toolTimeline?.length ?? 0) !== (y.toolTimeline?.length ?? 0) ||
       x.seq !== y.seq ||
       x.firstSeq !== y.firstSeq
     ) {

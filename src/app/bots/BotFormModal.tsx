@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
-import { Bot, Check, ChevronDown, Folder, Loader2, Plus, X } from 'lucide-react';
+import { Bot, Check, ChevronDown, Folder, Loader2, Plus, Shield, X } from 'lucide-react';
+import type { BotTrustTier } from '../../store';
 import { botFaceDataUrl, botFaceSeed } from '../botFace';
 import { ProjectBadge, ProjectMonogram } from '../ProjectBadge';
 import type { DesktopBot } from '../bots';
+import { patchBotSettings } from './botApiClient';
 import {
   BOT_ICON_OPTIONS,
   projectOptionId,
@@ -13,6 +15,28 @@ import {
   type NewBotProjectOption,
 } from './botCaches';
 import { BotIcon } from './BotSidebarItems';
+
+const TRUST_TIER_OPTIONS: ReadonlyArray<{
+  value: BotTrustTier;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'supervised',
+    label: 'Supervised',
+    desc: 'Asks before destructive commands or delegated coding changes.',
+  },
+  {
+    value: 'workspace-write',
+    label: 'Workspace Write',
+    desc: 'Can edit files inside allowed projects; escalates high-risk actions.',
+  },
+  {
+    value: 'full-access',
+    label: 'Full Access',
+    desc: 'Runs commands and delegated threads without asking.',
+  },
+];
 
 export const BotFormModal: React.FC<{
   state: BotModalState;
@@ -61,6 +85,8 @@ export const BotFormModal: React.FC<{
   const [emoji, setEmoji] = useState<string | null>(() => editingBot?.emoji ?? null);
   const [name, setName] = useState(() => editingBot?.name ?? '');
   const [job, setJob] = useState(() => editingBot?.job ?? '');
+  const initialTrustTier: BotTrustTier = editingBot?.trustTier ?? 'full-access';
+  const [trustTier, setTrustTier] = useState<BotTrustTier>(() => initialTrustTier);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -96,9 +122,11 @@ export const BotFormModal: React.FC<{
 
   const trimmedName = name.trim().slice(0, 40);
   const trimmedJob = job.trim().slice(0, 8_000);
-  const dirty = editingBot
+  const profileDirty = editingBot
     ? trimmedName !== editingBot.name || emoji !== (editingBot.emoji ?? null) || trimmedJob !== (editingBot.job ?? '').trim()
     : true;
+  const trustTierDirty = editingBot ? trustTier !== initialTrustTier : trustTier !== 'full-access';
+  const dirty = editingBot ? profileDirty || trustTierDirty : true;
   const canSubmit = !busy && (isEditing ? trimmedName.length > 0 && dirty : Boolean(selectedProject) || trimmedName.length > 0);
   const previewName = trimmedName || (editingBot ? editingBot.name : selectedProject ? suggestedName : 'New bot');
   const previewSeed = editingBot
@@ -146,18 +174,38 @@ export const BotFormModal: React.FC<{
       }
       setBusy(true);
       setError(null);
-      const result = await window.orion?.updateBot?.({
-        botId: editingBot.id,
-        name: trimmedName,
-        job: trimmedJob,
-        emoji,
-      });
-      setBusy(false);
-      if (!result?.ok) {
-        setError(result?.error ?? 'Couldn’t save changes.');
-        return;
+      let savedBot: DesktopBot = { ...editingBot };
+      if (profileDirty) {
+        const result = await window.orion?.updateBot?.({
+          botId: editingBot.id,
+          name: trimmedName,
+          job: trimmedJob,
+          emoji,
+        });
+        if (!result?.ok) {
+          setBusy(false);
+          setError(result?.error ?? 'Couldn’t save changes.');
+          return;
+        }
+        savedBot = result.bot ?? { ...savedBot, name: result.name ?? trimmedName, job: trimmedJob, emoji };
       }
-      onSaved(result.bot ?? { ...editingBot, name: result.name ?? trimmedName, job: trimmedJob, emoji });
+      if (trustTierDirty) {
+        const tierResult = await patchBotSettings(editingBot.id, { trustTier });
+        if (!tierResult.ok) {
+          if (tierResult.unavailable) {
+            toast.message('Trust tier saved locally — syncs once Durango server supports trust tiers.');
+            savedBot = { ...savedBot, trustTier };
+          } else {
+            setBusy(false);
+            setError(tierResult.error ?? 'Couldn’t update trust tier.');
+            return;
+          }
+        } else {
+          savedBot = tierResult.bot ?? { ...savedBot, trustTier };
+        }
+      }
+      setBusy(false);
+      onSaved(savedBot);
       return;
     }
     if (!canSubmit) {
@@ -181,12 +229,19 @@ export const BotFormModal: React.FC<{
           ...(trimmedJob ? { job: trimmedJob } : {}),
           ...(emoji ? { emoji } : {}),
         });
-    setBusy(false);
     if (!result?.ok || !result.bot) {
+      setBusy(false);
       setError(result?.error ?? 'Couldn’t create this bot.');
       return;
     }
-    onSaved(result.bot);
+    let createdBot = result.bot;
+    if (trustTier !== 'full-access') {
+      const tierResult = await patchBotSettings(createdBot.id, { trustTier });
+      if (tierResult.ok && tierResult.bot) createdBot = tierResult.bot;
+      else createdBot = { ...createdBot, trustTier };
+    }
+    setBusy(false);
+    onSaved(createdBot);
   };
 
   return createPortal(
@@ -429,6 +484,37 @@ export const BotFormModal: React.FC<{
               </div>
             )
           )}
+
+          {/* Trust tier */}
+          <div>
+            <span className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-neutral-400">
+              <Shield size={12} className="text-neutral-400" />
+              Trust tier
+            </span>
+            <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Bot trust tier">
+              {TRUST_TIER_OPTIONS.map((option) => {
+                const active = trustTier === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={busy}
+                    onClick={() => setTrustTier(option.value)}
+                    className={`rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      active
+                        ? 'bg-white/[0.11] text-neutral-100 ring-1 ring-white/30'
+                        : 'bg-white/[0.03] text-neutral-300 ring-1 ring-white/[0.08] hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <div className="text-[12px] font-medium">{option.label}</div>
+                    <div className="mt-0.5 text-[10.5px] leading-snug text-neutral-400">{option.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Description / system prompt */}
           <div>

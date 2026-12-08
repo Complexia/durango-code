@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ChevronDown, Sparkles } from 'lucide-react';
 import type { AgentModel, AgentProvider, AgentProviderId } from '../agentCatalog';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import { filterUtilityOneShotModels, filterUtilityOneShotProviders } from './utilityModels';
 
 // Asked once per launch when neither default text-generation model (GPT-6
 // Luna, Claude Haiku 5.5) is usable and the user has not picked one in
@@ -13,9 +14,14 @@ export const TextGenerationModelPrompt: React.FC<{
   onSelect: (model: AgentModel) => void;
   onDismiss: () => void;
 }> = ({ providers, models, onSelect, onDismiss }) => {
+  const eligibleModels = useMemo(() => filterUtilityOneShotModels(models), [models]);
+  const eligibleProviders = useMemo(
+    () => filterUtilityOneShotProviders(providers, eligibleModels),
+    [eligibleModels, providers]
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState('');
-  const [activeProviderId, setActiveProviderId] = useState<AgentProviderId>(providers[0]?.id ?? 'codex');
+  const [activeProviderId, setActiveProviderId] = useState<AgentProviderId>(eligibleProviders[0]?.id ?? 'codex');
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={onDismiss}>
@@ -52,8 +58,8 @@ export const TextGenerationModelPrompt: React.FC<{
             <ModelPickerPopover
               placement="below"
               className="compact"
-              providers={providers}
-              models={models}
+              providers={eligibleProviders}
+              models={eligibleModels}
               activeProviderId={activeProviderId}
               onActiveProviderChange={setActiveProviderId}
               search={search}

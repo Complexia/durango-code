@@ -18,9 +18,11 @@ import { createRemoteMirrorsSlice } from './store/remoteMirrorsSlice';
 export * from './store/types';
 export {
   defaultAppearanceSettings,
+  defaultBotNotificationPrefs,
   defaultBrowserSettings,
   defaultDeploymentSettings,
   defaultDesktopControlSettings,
+  defaultDurangoBotAllowedProviders,
   defaultDurangoBotsSettings,
   defaultDurangoDeployWatcherSettings,
   defaultDurangoDispatchSettings,
@@ -41,7 +43,9 @@ export {
   isAgentsPanelVisible,
   isNoProjectId,
   MAX_THREAD_PANES,
+  mergeBotNotificationPrefs,
   mergeDesktopControlSettings,
+  mergeDurangoBotsSettings,
   mergeSnapShotSettings,
   NO_PROJECT_ID,
   NO_PROJECT_NAME,
