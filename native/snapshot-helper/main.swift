@@ -1591,7 +1591,7 @@ func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, b
   }
 
   // 1. Attached sheets on the matched window.
-  if budget.arm(mainWindow), let sheets = axCopy(mainWindow, kAXSheetsAttribute) as? [AXUIElement] {
+  if budget.arm(mainWindow), let sheets = axCopy(mainWindow, "AXSheets") as? [AXUIElement] {
     for sheet in sheets {
       addUniqueRoot(sheet, seen: &seen, popups: &popups)
     }
