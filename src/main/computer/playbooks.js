@@ -12,12 +12,347 @@ import os from 'node:os';
 import path from 'node:path';
 import { writeFileAtomic } from '../atomic-write.js';
 import { detectSecretMaterial } from '../browser/playbooks.js';
-import { normalizeDesktopStep, runDesktopBatch } from './speculative.js';
+import {
+  DESKTOP_SPECULATIVE_MAX_ACTIONS,
+  normalizeDesktopStep,
+  runDesktopBatch,
+} from './speculative.js';
 
 export const DESKTOP_PLAYBOOK_STORE_VERSION = 1;
 
 const PARAM_TOKEN_RE = /\{\{\s*([a-zA-Z_][a-zA-Z0-9_.-]*)\s*\}\}/g;
+const PURE_TEMPLATE_RE = /^\{\{\s*[a-zA-Z_][a-zA-Z0-9_.-]*\s*\}\}$/;
 const EPHEMERAL_REF_RE = /^e\d+$/i;
+
+const SENSITIVE_KEY_TOKENS = new Set([
+  'password',
+  'passwd',
+  'passcode',
+  'pwd',
+  'secret',
+  'token',
+  'bearer',
+  'cookie',
+  'otp',
+  'mfa',
+  '2fa',
+  'pin',
+  'cvv',
+  'cvc',
+  'apikey',
+  'accesskey',
+  'privatekey',
+  'sessionid',
+  'auth',
+  'authorization',
+]);
+
+const SENSITIVE_KEY_COMPOUNDS = new Set([
+  'api_key',
+  'access_key',
+  'private_key',
+  'session_id',
+  'auth_token',
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'client_secret',
+]);
+
+const isSensitiveObjectKey = (key) => {
+  const tokens = String(key ?? '')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  for (const tok of tokens) {
+    if (SENSITIVE_KEY_TOKENS.has(tok)) return true;
+  }
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (SENSITIVE_KEY_COMPOUNDS.has(`${tokens[i]}_${tokens[i + 1]}`)) return true;
+  }
+  return false;
+};
+
+const FOCUS_PRESERVING_ACTIONS = new Set(['sleep', 'wait_for', 'snapshot', '']);
+const FOCUS_PRESERVING_KEYS = new Set([
+  'backspace',
+  'delete',
+  'forwarddelete',
+  'del',
+  'arrowleft',
+  'arrowright',
+  'arrowup',
+  'arrowdown',
+  'left',
+  'right',
+  'up',
+  'down',
+  'home',
+  'end',
+]);
+
+const getStepPressSpec = (step) => {
+  if (!step || typeof step !== 'object') return { key: '', modifiers: new Set() };
+  const container = step.args && typeof step.args === 'object' && !Array.isArray(step.args) ? step.args : step;
+  const rawKey = String(
+    container.key ?? container.keys ?? container.chord ?? step.key ?? step.keys ?? step.chord ?? ''
+  ).trim();
+  const rawMods = Array.isArray(container.modifiers)
+    ? container.modifiers
+    : Array.isArray(step.modifiers)
+      ? step.modifiers
+      : [];
+  const parts = rawKey
+    ? rawKey
+        .split('+')
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean)
+    : [];
+  const key = parts.length > 0 ? parts[parts.length - 1] : '';
+  const modifiers = new Set([
+    ...parts.slice(0, -1),
+    ...rawMods.map((m) => String(m ?? '').trim().toLowerCase()).filter(Boolean),
+  ]);
+  return { key, modifiers };
+};
+
+const hasPrimaryShortcutModifier = (modifiers) =>
+  modifiers.has('cmd') ||
+  modifiers.has('command') ||
+  modifiers.has('meta') ||
+  modifiers.has('super') ||
+  modifiers.has('cmdorctrl') ||
+  modifiers.has('commandorcontrol') ||
+  modifiers.has('ctrl') ||
+  modifiers.has('control');
+
+const isFocusPreservingPress = (step) => {
+  const { key, modifiers } = getStepPressSpec(step);
+  if (!key) return false;
+  if (FOCUS_PRESERVING_KEYS.has(key)) return true;
+  if (key === 'a' && hasPrimaryShortcutModifier(modifiers)) return true;
+  return false;
+};
+
+const isPastePress = (step) => {
+  const { key, modifiers } = getStepPressSpec(step);
+  return key === 'v' && hasPrimaryShortcutModifier(modifiers);
+};
+
+const DESKTOP_SENSITIVE_TARGET_RE =
+  /\b(?:password|passwd|passcode|secret|token|api[\s_-]?key|access[\s_-]?key|private[\s_-]?key|bearer|auth[\s_-]?token|cookie|one[- ]time|otp|2fa|mfa|verification code|security code|cvv|cvc|credit card|pin)\b/i;
+
+const TYPED_PAYLOAD_KEYS = new Set(['text', 'value', 'prompt_text', 'expression', 'content']);
+
+const isPureTemplateString = (val) => typeof val === 'string' && PURE_TEMPLATE_RE.test(val.trim());
+
+const isNonEmptyLiteralPayload = (val) => {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return Boolean(trimmed) && !PURE_TEMPLATE_RE.test(trimmed);
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) return true;
+  return false;
+};
+
+const isPasswordRoleObject = (obj) => {
+  if (!obj || typeof obj !== 'object') return false;
+  const role = typeof obj.role === 'string' ? obj.role.trim().toLowerCase() : '';
+  const rawRole = typeof obj.rawRole === 'string' ? obj.rawRole.trim() : '';
+  const subrole = typeof obj.subrole === 'string' ? obj.subrole.trim() : '';
+  return (
+    role === 'password-field' ||
+    role === 'axsecuretextfield' ||
+    role === 'securetextfield' ||
+    rawRole === 'AXSecureTextField' ||
+    subrole === 'AXSecureTextField' ||
+    obj.isPassword === true
+  );
+};
+
+const getObjectTargetDescriptor = (obj) => {
+  if (!obj || typeof obj !== 'object') return '';
+  return [
+    typeof obj.title === 'string' ? obj.title : '',
+    typeof obj.query === 'string' ? obj.query : '',
+    typeof obj.name === 'string' ? obj.name : '',
+    typeof obj.label === 'string' ? obj.label : '',
+    typeof obj.description === 'string' ? obj.description : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+};
+
+const isSensitiveTargetObject = (obj) => {
+  if (!obj || typeof obj !== 'object') return false;
+  if (isPasswordRoleObject(obj)) return true;
+  const descriptor = getObjectTargetDescriptor(obj);
+  if (descriptor && DESKTOP_SENSITIVE_TARGET_RE.test(descriptor)) return true;
+  if (obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) {
+    if (isPasswordRoleObject(obj.args)) return true;
+    const argsDesc = getObjectTargetDescriptor(obj.args);
+    if (argsDesc && DESKTOP_SENSITIVE_TARGET_RE.test(argsDesc)) return true;
+  }
+  return false;
+};
+
+const getStepActionName = (step) =>
+  String(step?.action ?? step?.tool ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^computer_/, '');
+
+const getStepTypedPayload = (step) => {
+  if (!step || typeof step !== 'object') return undefined;
+  const container = step.args && typeof step.args === 'object' && !Array.isArray(step.args) ? step.args : step;
+  if (container.text !== undefined) return container.text;
+  if (container.value !== undefined) return container.value;
+  if (container.content !== undefined) return container.content;
+  if (step.text !== undefined) return step.text;
+  if (step.value !== undefined) return step.value;
+  if (step.content !== undefined) return step.content;
+  return undefined;
+};
+
+const stepHasExplicitTarget = (step) => {
+  if (!step || typeof step !== 'object') return false;
+  const container = step.args && typeof step.args === 'object' && !Array.isArray(step.args) ? step.args : step;
+  return Boolean(
+    container.ref ||
+      container.query ||
+      container.name ||
+      container.title ||
+      container.role ||
+      container.rawRole ||
+      step.ref ||
+      step.query ||
+      step.name ||
+      step.title ||
+      step.role ||
+      step.rawRole
+  );
+};
+
+const walkDesktopSecretCheck = (
+  value,
+  { sensitiveParent = false, sensitiveKeyParent = '', _depth = 0 } = {}
+) => {
+  if (value === null || value === undefined || _depth > 12) return { secret: false };
+
+  if (typeof value === 'string' || typeof value === 'number') {
+    if (sensitiveKeyParent && isNonEmptyLiteralPayload(value)) {
+      return { secret: true, reason: `sensitive_key:${sensitiveKeyParent}` };
+    }
+    return { secret: false };
+  }
+
+  if (Array.isArray(value)) {
+    let prevClickedSensitive = false;
+    let lastClipboardLiteral = false;
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      const itemCheck = walkDesktopSecretCheck(item, {
+        sensitiveParent: false,
+        sensitiveKeyParent,
+        _depth: _depth + 1,
+      });
+      if (itemCheck.secret) return itemCheck;
+
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const act = getStepActionName(item);
+        if (act === 'click' || act === 'double_click') {
+          prevClickedSensitive = isSensitiveTargetObject(item);
+        } else if (act === 'type') {
+          const payload = getStepTypedPayload(item);
+          if (
+            prevClickedSensitive &&
+            (!stepHasExplicitTarget(item) || isSensitiveTargetObject(item)) &&
+            isNonEmptyLiteralPayload(payload)
+          ) {
+            return { secret: true, reason: 'two_step_sensitive_type' };
+          }
+          prevClickedSensitive = isSensitiveTargetObject(item);
+        } else if (act === 'clipboard_set') {
+          const payload = getStepTypedPayload(item);
+          const isLiteral = isNonEmptyLiteralPayload(payload);
+          if (prevClickedSensitive && isLiteral) {
+            return { secret: true, reason: 'two_step_sensitive_clipboard' };
+          }
+          lastClipboardLiteral = isLiteral;
+          // clipboard_set does not change keyboard focus; keep prevClickedSensitive as-is
+        } else if (act === 'press') {
+          if (prevClickedSensitive && lastClipboardLiteral && isPastePress(item)) {
+            return { secret: true, reason: 'two_step_sensitive_paste' };
+          }
+          if (!isFocusPreservingPress(item)) {
+            prevClickedSensitive = false;
+          }
+        } else if (!FOCUS_PRESERVING_ACTIONS.has(act)) {
+          prevClickedSensitive = false;
+        }
+      }
+    }
+    return { secret: false };
+  }
+
+  if (typeof value === 'object') {
+    const localPasswordRole = isPasswordRoleObject(value);
+    const localDescriptor = getObjectTargetDescriptor(value);
+    const localSensitiveTarget =
+      sensitiveParent || localPasswordRole || Boolean(localDescriptor && DESKTOP_SENSITIVE_TARGET_RE.test(localDescriptor));
+
+    for (const [k, v] of Object.entries(value)) {
+      if (TYPED_PAYLOAD_KEYS.has(k) && localSensitiveTarget && isNonEmptyLiteralPayload(v)) {
+        return {
+          secret: true,
+          reason: localPasswordRole ? 'password_field_value' : 'sensitive_field_value',
+        };
+      }
+
+      if (isSensitiveObjectKey(k) && !isPureTemplateString(v)) {
+        if (isNonEmptyLiteralPayload(v)) {
+          return { secret: true, reason: `sensitive_key:${k}` };
+        }
+        if (v && typeof v === 'object') {
+          const nested = walkDesktopSecretCheck(v, {
+            sensitiveParent: true,
+            sensitiveKeyParent: k,
+            _depth: _depth + 1,
+          });
+          if (nested.secret) return nested;
+          continue;
+        }
+      }
+
+      if (v && typeof v === 'object') {
+        const propagateTarget = k === 'args' || k === 'input';
+        const nested = walkDesktopSecretCheck(v, {
+          sensitiveParent: propagateTarget ? localSensitiveTarget : false,
+          sensitiveKeyParent,
+          _depth: _depth + 1,
+        });
+        if (nested.secret) return nested;
+      }
+    }
+  }
+
+  return { secret: false };
+};
+
+/**
+ * Extended desktop secret detector wrapping `detectSecretMaterial`.
+ * Also catches password-field / AXSecureTextField roles, title/query/name
+ * sensitive targets, camelCase sensitive object keys (excluding pure `{{param}}`
+ * templates), and two-step click-sensitive-target → type-literal sequences.
+ */
+export const detectDesktopSecretMaterial = (value, opts = {}) => {
+  const base = detectSecretMaterial(value, opts);
+  if (base.secret) return base;
+  return walkDesktopSecretCheck(value);
+};
 
 const ACTIONS_REQUIRING_DURABLE_TARGET = new Set([
   'click',
@@ -28,7 +363,7 @@ const ACTIONS_REQUIRING_DURABLE_TARGET = new Set([
 ]);
 
 const HARD_ACCESS_ERROR_RE =
-  /take over|takeover|paused by user|read-only|read only mode|not allowed in read-only|requires full access|desktop control is off|app is not allowed|cancelled|aborted/i;
+  /take over|takeover|paused by user|read-only|read only mode|not allowed in read-only|requires full access|desktop control is off|app is not allowed|allowed apps only|is not allowed|scope-violation|cancelled|aborted/i;
 
 let configuredStorePath = null;
 
@@ -74,8 +409,8 @@ export const BUILTIN_DESKTOP_RECIPES = Object.freeze([
     steps: Object.freeze([
       Object.freeze({
         action: 'app',
-        app: 'System Settings',
-        subaction: 'activate',
+        name: 'System Settings',
+        app_action: 'launch',
         expect: Object.freeze({ window_title: 'System Settings', timeout_ms: 4_000 }),
       }),
       Object.freeze({ action: 'press', key: 'Command+f' }),
@@ -93,7 +428,7 @@ export const BUILTIN_DESKTOP_RECIPES = Object.freeze([
     builtin: true,
     params: Object.freeze(['path']),
     steps: Object.freeze([
-      Object.freeze({ action: 'app', app: 'Finder', subaction: 'activate' }),
+      Object.freeze({ action: 'app', name: 'Finder', app_action: 'launch' }),
       Object.freeze({ action: 'press', key: 'Command+Shift+g' }),
       Object.freeze({ action: 'sleep', ms: 200 }),
       Object.freeze({ action: 'type', text: '{{path}}' }),
@@ -137,7 +472,7 @@ export const extractDesktopPlaybookParams = (value, out = new Set()) => {
 const substituteValue = (value, params, missing) => {
   if (typeof value === 'string') {
     return value.replace(PARAM_TOKEN_RE, (_full, name) => {
-      const replacement = params?.[name];
+      const replacement = params && Object.hasOwn(params, name) ? params[name] : undefined;
       if (replacement === undefined || replacement === null || replacement === '') {
         missing.add(name);
         return `{{${name}}}`;
@@ -210,8 +545,17 @@ const upgradeOrStripEphemeralRef = (targetObj, refMetaMap) => {
   return hasDurableSemanticTarget(targetObj);
 };
 
+const stripEphemeralIds = (obj) => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const copy = { ...obj };
+  delete copy.windowId;
+  delete copy.window_id;
+  delete copy.pid;
+  return copy;
+};
+
 const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 } = {}) => {
-  const secretCheck = detectSecretMaterial(rawStep);
+  const secretCheck = detectDesktopSecretMaterial(rawStep);
   if (secretCheck.secret) {
     return { ok: false, reason: 'secret_tainted', detail: secretCheck.reason };
   }
@@ -224,11 +568,7 @@ const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 
   }
 
   const { action, args, guards, optional, expect } = normalized;
-  const cleanArgs = { ...args };
-  // Strip session-ephemeral identifiers
-  delete cleanArgs.windowId;
-  delete cleanArgs.window_id;
-  delete cleanArgs.pid;
+  const cleanArgs = stripEphemeralIds(args);
 
   if (action === 'fill') {
     if (!Array.isArray(cleanArgs.fields) || cleanArgs.fields.length === 0) {
@@ -236,11 +576,11 @@ const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 
     }
     const cleanFields = [];
     for (const rawField of cleanArgs.fields) {
-      const fieldSecret = detectSecretMaterial(rawField);
+      const fieldSecret = detectDesktopSecretMaterial(rawField);
       if (fieldSecret.secret) {
         return { ok: false, reason: 'secret_tainted', detail: fieldSecret.reason };
       }
-      const field = { ...rawField };
+      const field = stripEphemeralIds(rawField);
       const hadEphemeralRef = typeof field.ref === 'string' && EPHEMERAL_REF_RE.test(field.ref.trim());
       if (typeof field.ref === 'string') {
         upgradeOrStripEphemeralRef(field, refMetaMap);
@@ -264,20 +604,28 @@ const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 
     cleanArgs.fields = cleanFields;
     if (typeof cleanArgs.submit_ref === 'string') {
       const rawSubmitRef = cleanArgs.submit_ref.trim();
+      const hadEphemeralSubmitRef = EPHEMERAL_REF_RE.test(rawSubmitRef);
       const meta = lookupRefMeta(rawSubmitRef, refMetaMap);
       if (meta && !cleanArgs.submit_query) {
         const label = meta.label || meta.name || meta.titleText || '';
         if (label) cleanArgs.submit_query = String(label).trim();
       }
-      if (EPHEMERAL_REF_RE.test(rawSubmitRef)) {
+      if (hadEphemeralSubmitRef) {
         delete cleanArgs.submit_ref;
+        if (!cleanArgs.submit_query) {
+          return {
+            ok: false,
+            reason: 'ephemeral_ref_only',
+            detail: `fill submit_ref "${rawSubmitRef}" had no durable semantic replacement`,
+          };
+        }
       }
     }
   } else if (action === 'drag') {
     const cleanDragSide = (prefix, nestedKey) => {
       const nested = cleanArgs[nestedKey];
       if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        const copy = { ...nested };
+        const copy = stripEphemeralIds(nested);
         const hadRef = typeof copy.ref === 'string' && EPHEMERAL_REF_RE.test(copy.ref.trim());
         if (typeof copy.ref === 'string') upgradeOrStripEphemeralRef(copy, refMetaMap);
         cleanArgs[nestedKey] = copy;
@@ -341,19 +689,29 @@ const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 
     }
   }
 
-  const out = { action, ...cleanArgs };
+  delete cleanArgs.action;
+  const out = { ...cleanArgs, action };
   if (guards) {
     if (guards.if_present !== undefined) out.if_present = guards.if_present;
     if (guards.if_absent !== undefined) out.if_absent = guards.if_absent;
     if (guards.if_text !== undefined) out.if_text = guards.if_text;
     if (guards.if_not_text !== undefined) out.if_not_text = guards.if_not_text;
-    if (guards.if_window !== undefined) out.if_window = guards.if_window;
+    if (guards.if_window !== undefined) {
+      if (guards.if_window && typeof guards.if_window === 'object') {
+        const cleanIfWindow = stripEphemeralIds(guards.if_window);
+        if (Object.keys(cleanIfWindow).length > 0) {
+          out.if_window = cleanIfWindow;
+        }
+      } else {
+        out.if_window = guards.if_window;
+      }
+    }
   }
   if (optional) out.optional = true;
   if (expect) out.expect = expect;
 
   // Final recursive secret check on assembled step
-  const finalSecret = detectSecretMaterial(out);
+  const finalSecret = detectDesktopSecretMaterial(out);
   if (finalSecret.secret) {
     return { ok: false, reason: 'secret_tainted', detail: finalSecret.reason };
   }
@@ -363,7 +721,7 @@ const sanitizeDesktopStepForPlaybook = (rawStep, { refMetaMap = null, index = 0 
 
 /**
  * Compiles a desktop execution trajectory into a durable, secret-free playbook.
- * Rejects any step containing secrets (`detectSecretMaterial`) or ephemeral `eN` refs
+ * Rejects any step containing secrets (`detectDesktopSecretMaterial`) or ephemeral `eN` refs
  * lacking a durable semantic target.
  */
 export const compileDesktopTrajectoryToPlaybook = ({
@@ -375,13 +733,18 @@ export const compileDesktopTrajectoryToPlaybook = ({
   params = [],
   refMetaMap = null,
 } = {}) => {
-  const metaSecret = detectSecretMaterial({ name, goal, app, bundleId, params });
+  const metaSecret = detectDesktopSecretMaterial({ name, goal, app, bundleId, params });
   if (metaSecret.secret) {
     return { ok: false, reason: 'secret_tainted', detail: metaSecret.reason };
   }
 
   if (!Array.isArray(steps) || steps.length === 0) {
     return { ok: false, reason: 'no_steps', detail: 'Cannot compile a desktop playbook with zero steps.' };
+  }
+
+  const rawStepsSecret = detectDesktopSecretMaterial(steps);
+  if (rawStepsSecret.secret) {
+    return { ok: false, reason: 'secret_tainted', detail: rawStepsSecret.reason };
   }
 
   const cleanSteps = [];
@@ -391,6 +754,11 @@ export const compileDesktopTrajectoryToPlaybook = ({
       return { ok: false, reason: check.reason, detail: check.detail, stepIndex: i };
     }
     cleanSteps.push(check.step);
+  }
+
+  const cleanStepsSecret = detectDesktopSecretMaterial(cleanSteps);
+  if (cleanStepsSecret.secret) {
+    return { ok: false, reason: 'secret_tainted', detail: cleanStepsSecret.reason };
   }
 
   const cleanName = String(name || goal || 'Desktop Playbook').trim().slice(0, 120);
@@ -437,10 +805,11 @@ export const compileDesktopTrajectoryToPlaybook = ({
 const storeWriteLocks = new Map();
 
 const serializeStoreWrite = (targetPath, fn) => {
-  const prev = storeWriteLocks.get(targetPath) || Promise.resolve();
+  const key = path.resolve(targetPath);
+  const prev = storeWriteLocks.get(key) || Promise.resolve();
   const next = prev.then(fn, fn);
   storeWriteLocks.set(
-    targetPath,
+    key,
     next.catch(() => {})
   );
   return next;
@@ -452,20 +821,31 @@ const emptyStoreData = () => ({
 });
 
 const readStoreFile = async (targetPath) => {
+  let raw;
   try {
-    const raw = await fs.readFile(targetPath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.playbooks && typeof parsed.playbooks === 'object') {
-      return {
-        version: DESKTOP_PLAYBOOK_STORE_VERSION,
-        playbooks: { ...parsed.playbooks },
-      };
-    }
-    return emptyStoreData();
+    raw = await fs.readFile(targetPath, 'utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') return emptyStoreData();
-    return emptyStoreData();
+    throw error;
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      await fs.rename(targetPath, `${targetPath}.corrupt-${Date.now()}`).catch(() => {});
+      return emptyStoreData();
+    }
+    throw error;
+  }
+  if (parsed && typeof parsed === 'object' && parsed.playbooks && typeof parsed.playbooks === 'object') {
+    return {
+      version: DESKTOP_PLAYBOOK_STORE_VERSION,
+      playbooks: { ...parsed.playbooks },
+    };
+  }
+  await fs.rename(targetPath, `${targetPath}.corrupt-${Date.now()}`).catch(() => {});
+  return emptyStoreData();
 };
 
 const writeStoreFile = async (targetPath, data) => {
@@ -488,6 +868,12 @@ const matchesAppFilter = (rec, app, bundleId) => {
   const recBundle = normalizeAppKey(rec.bundleId);
   if (wantBundle && recBundle && recBundle === wantBundle) return true;
   if (wantApp && recApp && (recApp === wantApp || recApp.includes(wantApp) || wantApp.includes(recApp))) {
+    return true;
+  }
+  if (wantApp && recBundle && (recBundle === wantApp || recBundle.includes(wantApp))) {
+    return true;
+  }
+  if (wantBundle && recApp && recApp === wantBundle) {
     return true;
   }
   return false;
@@ -566,21 +952,26 @@ export const createDesktopPlaybookStore = ({ filePath = null } = {}) => {
 
     const lower = needle.toLowerCase();
     const slug = slugify(needle, '');
+    const hasFilter = Boolean(app || bundleId);
+    const matchesFilterForGet = (rec) => {
+      if (!hasFilter) return true;
+      if (!rec.app && !rec.bundleId) return true;
+      return matchesAppFilter(rec, app, bundleId);
+    };
 
-    // 1. Exact ID / slug / name match
+    // 1. Exact ID / slug / name match (respecting explicit app/bundleId filter)
     const exact = pool.find(
       (rec) =>
-        rec.id.toLowerCase() === lower ||
-        rec.slug === slug ||
-        rec.name.toLowerCase() === lower
+        matchesFilterForGet(rec) &&
+        (rec.id.toLowerCase() === lower || rec.slug === slug || rec.name.toLowerCase() === lower)
     );
     if (exact) return exact;
 
-    // 2. Fuzzy match by query (+ optional app/bundleId)
+    // 2. Fuzzy match by query (+ optional app/bundleId, including bundleId-only records)
     let best = null;
     let bestScore = 0;
     for (const rec of pool) {
-      if ((app || bundleId) && rec.app && !matchesAppFilter(rec, app, bundleId)) continue;
+      if (!matchesFilterForGet(rec)) continue;
       const score = scorePlaybookQuery(rec, needle, app, bundleId);
       const minThreshold = rec.builtin ? 65 : 45;
       if (score >= minThreshold && score > bestScore) {
@@ -592,13 +983,26 @@ export const createDesktopPlaybookStore = ({ filePath = null } = {}) => {
   };
 
   const save = async (playbook) => {
-    if (!playbook || typeof playbook !== 'object' || !Array.isArray(playbook.steps)) {
-      throw new Error('save requires a valid desktop playbook object with a `steps` array.');
+    if (!playbook || typeof playbook !== 'object' || !Array.isArray(playbook.steps) || playbook.steps.length === 0) {
+      throw new Error('save requires a valid desktop playbook object with a non-empty `steps` array.');
     }
     // Strict never-persist-secrets invariant on direct saves too
-    const secretCheck = detectSecretMaterial(playbook);
+    const secretCheck = detectDesktopSecretMaterial(playbook);
     if (secretCheck.secret) {
       throw new Error(`Refused to persist secret-tainted desktop playbook (${secretCheck.reason}).`);
+    }
+
+    const cleanSteps = [];
+    for (let i = 0; i < playbook.steps.length; i += 1) {
+      const check = sanitizeDesktopStepForPlaybook(playbook.steps[i], { index: i });
+      if (!check.ok) {
+        throw new Error(`Refused to persist desktop playbook (${check.reason}: ${check.detail || 'invalid step'}).`);
+      }
+      cleanSteps.push(check.step);
+    }
+    const cleanSecretCheck = detectDesktopSecretMaterial(cleanSteps);
+    if (cleanSecretCheck.secret) {
+      throw new Error(`Refused to persist secret-tainted desktop playbook (${cleanSecretCheck.reason}).`);
     }
 
     const targetPath = resolvePath();
@@ -621,10 +1025,10 @@ export const createDesktopPlaybookStore = ({ filePath = null } = {}) => {
         params: [
           ...new Set([
             ...(Array.isArray(playbook.params) ? playbook.params : []),
-            ...extractDesktopPlaybookParams(playbook.steps),
+            ...extractDesktopPlaybookParams(cleanSteps),
           ]),
         ],
-        steps: playbook.steps,
+        steps: cleanSteps,
         createdAt: existing?.createdAt || playbook.createdAt || now,
         updatedAt: now,
         runCount: playbook.runCount ?? existing?.runCount ?? 0,
@@ -704,8 +1108,23 @@ export const createDesktopPlaybookStore = ({ filePath = null } = {}) => {
 const isHardReplayBlock = (batchRes) => {
   if (!batchRes) return false;
   if (batchRes.cancelled || batchRes.readOnlyBlocked) return true;
-  if (batchRes.code === 'TAKEOVER_PAUSED' || batchRes.code === 'ABORTED') return true;
+  if (
+    batchRes.code === 'TAKEOVER_PAUSED' ||
+    batchRes.code === 'ABORTED' ||
+    batchRes.code === 'APP_SCOPE_DENIED' ||
+    batchRes.code === 'POLICY_DENIED'
+  ) {
+    return true;
+  }
   return HARD_ACCESS_ERROR_RE.test(String(batchRes.reason || ''));
+};
+
+const classifyReplayFailureStatus = (batchRes, signal, fallback = 'failed') => {
+  if (batchRes?.code === 'TAKEOVER_PAUSED' || signal?.reason?.code === 'TAKEOVER_PAUSED') return 'blocked';
+  if (batchRes?.cancelled || signal?.aborted) return 'cancelled';
+  if (batchRes?.readOnlyBlocked) return 'read_only_blocked';
+  if (isHardReplayBlock(batchRes)) return 'blocked';
+  return fallback;
 };
 
 /**
@@ -764,6 +1183,7 @@ export const replayDesktopPlaybook = async ({
     getWindows,
     readOnly,
     signal,
+    maxActions: Math.max(DESKTOP_SPECULATIVE_MAX_ACTIONS, resolvedSteps.length),
     pollIntervalMs,
   });
 
@@ -793,13 +1213,8 @@ export const replayDesktopPlaybook = async ({
   ) {
     return {
       ok: false,
-      status: firstPass.cancelled
-        ? 'cancelled'
-        : firstPass.readOnlyBlocked
-          ? 'read_only_blocked'
-          : isHardReplayBlock(firstPass)
-            ? 'blocked'
-            : 'failed',
+      status: classifyReplayFailureStatus(firstPass, signal, 'failed'),
+      ...(firstPass.code ? { code: firstPass.code } : {}),
       failedIndex,
       mismatch: firstPass.mismatch,
       reason: firstPass.reason || firstPass.mismatch?.reason || 'Playbook replay failed.',
@@ -830,7 +1245,12 @@ export const replayDesktopPlaybook = async ({
   } catch (error) {
     return {
       ok: false,
-      status: 'heal_failed',
+      status: signal?.reason?.code === 'TAKEOVER_PAUSED'
+        ? 'blocked'
+        : signal?.aborted
+          ? 'cancelled'
+          : 'heal_failed',
+      ...(signal?.reason?.code ? { code: signal.reason.code } : {}),
       failedIndex,
       reason: `Healing step ${failedIndex + 1} threw: ${error?.message ?? String(error)}`,
       completed: firstPass.completed,
@@ -869,8 +1289,28 @@ export const replayDesktopPlaybook = async ({
     };
   }
 
+  let resolvedReplacements;
+  try {
+    resolvedReplacements = substituteDesktopParams(replacementSteps, params);
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'heal_failed',
+      failedIndex,
+      reason: error?.message ?? String(error),
+      completed: firstPass.completed,
+      skipped: firstPass.skipped,
+      healed: false,
+      healedSteps: [{ stepIndex: failedIndex, replacementSteps }],
+      results: firstPass.results,
+      recoverySnapshot: firstPass.recoverySnapshot,
+      text: firstPass.text,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
   const remainingSteps = resolvedSteps.slice(failedIndex + 1);
-  const resumeActions = [...replacementSteps, ...remainingSteps];
+  const resumeActions = [...resolvedReplacements, ...remainingSteps];
 
   const resumePass = await runDesktopBatch({
     actions: resumeActions,
@@ -879,6 +1319,7 @@ export const replayDesktopPlaybook = async ({
     getWindows,
     readOnly,
     signal,
+    maxActions: Math.max(DESKTOP_SPECULATIVE_MAX_ACTIONS, resumeActions.length),
     pollIntervalMs,
   });
 
@@ -893,7 +1334,8 @@ export const replayDesktopPlaybook = async ({
   if (!resumePass.ok) {
     return {
       ok: false,
-      status: 'heal_failed',
+      status: classifyReplayFailureStatus(resumePass, signal, 'heal_failed'),
+      ...(resumePass.code ? { code: resumePass.code } : {}),
       failedIndex: failedIndex + (Number.isInteger(resumePass.failedIndex) ? resumePass.failedIndex : 0),
       mismatch: resumePass.mismatch,
       reason: resumePass.reason || resumePass.mismatch?.reason || 'Resumed playback failed after healing.',
@@ -911,22 +1353,27 @@ export const replayDesktopPlaybook = async ({
 
   // Produce sanitized patched template steps if replacement steps are clean & secret-free
   let updatedSteps = null;
-  const sanitizedReplacements = [];
-  let canPatchTemplate = true;
-  for (let idx = 0; idx < replacementSteps.length; idx += 1) {
-    const check = sanitizeDesktopStepForPlaybook(replacementSteps[idx], { index: idx });
-    if (!check.ok) {
-      canPatchTemplate = false;
-      break;
+  if (!detectDesktopSecretMaterial(replacementSteps).secret) {
+    const sanitizedReplacements = [];
+    let canPatchTemplate = true;
+    for (let idx = 0; idx < replacementSteps.length; idx += 1) {
+      const check = sanitizeDesktopStepForPlaybook(replacementSteps[idx], { index: idx });
+      if (!check.ok) {
+        canPatchTemplate = false;
+        break;
+      }
+      sanitizedReplacements.push(check.step);
     }
-    sanitizedReplacements.push(check.step);
-  }
-  if (canPatchTemplate) {
-    updatedSteps = [
-      ...playbook.steps.slice(0, failedIndex),
-      ...sanitizedReplacements,
-      ...playbook.steps.slice(failedIndex + 1),
-    ];
+    if (canPatchTemplate) {
+      const candidateSteps = [
+        ...playbook.steps.slice(0, failedIndex),
+        ...sanitizedReplacements,
+        ...playbook.steps.slice(failedIndex + 1),
+      ];
+      if (!detectDesktopSecretMaterial(candidateSteps).secret) {
+        updatedSteps = candidateSteps;
+      }
+    }
   }
 
   return {

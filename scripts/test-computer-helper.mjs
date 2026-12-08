@@ -4,7 +4,7 @@
 // when permissions are granted.
 //   node scripts/test-computer-helper.mjs
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -159,6 +159,204 @@ if (hasSwiftc) {
     assert.equal(enter.keyCode, 36);
   }
 
+  // --- input-batch dry-run & validation -------------------------------------
+  {
+    const batchOk = runJson(['input-batch', '--stdin-json', '--dry-run'], {
+      steps: [
+        { op: 'focus', name: 'Finder' },
+        { op: 'click', x: 100, y: 120, button: 'left', count: 1 },
+        { op: 'sleep', ms: 25 },
+        { op: 'type', text: 'hello' },
+        { op: 'press', key: 'Enter' },
+      ],
+    });
+    assert.equal(batchOk.ok, true);
+    assert.equal(batchOk.completed, 5);
+    assert.ok(Array.isArray(batchOk.results) && batchOk.results.length === 5);
+    for (const stepRes of batchOk.results) {
+      assert.equal(stepRes.ok, true);
+      assert.equal(stepRes.dryRun, true);
+    }
+
+    const batchMissingOp = runJson(['input-batch', '--stdin-json', '--dry-run'], {
+      steps: [{ op: 'sleep', ms: 10 }, { x: 10, y: 20 }],
+    });
+    assert.equal(batchMissingOp.ok, false);
+    assert.equal(batchMissingOp.completed, 1);
+    assert.match(String(batchMissingOp.error || ''), /missing `op`/i);
+
+    const batchUnknownOp = runJson(['input-batch', '--stdin-json', '--dry-run'], {
+      steps: [{ op: 'nonexistent-op' }],
+    });
+    assert.equal(batchUnknownOp.ok, false);
+    assert.equal(batchUnknownOp.completed, 0);
+    assert.match(String(batchUnknownOp.error || ''), /unknown input-batch op/i);
+  }
+
+  // --- resident daemon (`serve`: ping, displays, windows, shutdown) ---------
+  {
+    const child = spawn(helper, ['serve', '--parent-pid', String(process.pid)], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buffer = '';
+    const lineQueue = [];
+    const waiters = [];
+
+    const pushLine = (line) => {
+      if (waiters.length > 0) {
+        const resolve = waiters.shift();
+        resolve(line);
+      } else {
+        lineQueue.push(line);
+      }
+    };
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (line) pushLine(line);
+      }
+    });
+
+    const nextJsonLine = (timeoutMs = 5_000) =>
+      new Promise((resolve, reject) => {
+        if (lineQueue.length > 0) {
+          try {
+            resolve(JSON.parse(lineQueue.shift()));
+          } catch (err) {
+            reject(err);
+          }
+          return;
+        }
+        const timer = setTimeout(() => {
+          const pos = waiters.indexOf(onLine);
+          if (pos !== -1) waiters.splice(pos, 1);
+          reject(new Error(`Timed out waiting for daemon response after ${timeoutMs}ms`));
+        }, timeoutMs);
+        const onLine = (line) => {
+          clearTimeout(timer);
+          try {
+            resolve(JSON.parse(line));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        waiters.push(onLine);
+      });
+
+    const waitForResponses = async (ids, timeoutMs = 5_000) => {
+      const remaining = new Set(ids);
+      const results = new Map();
+      const deadline = Date.now() + timeoutMs;
+      while (remaining.size > 0) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new Error(`Timed out waiting for daemon response(s): ${[...remaining].join(', ')}`);
+        }
+        const msg = await nextJsonLine(left);
+        if (msg && msg.id !== undefined && remaining.has(msg.id)) {
+          remaining.delete(msg.id);
+          results.set(msg.id, msg);
+        }
+      }
+      return results;
+    };
+
+    const sendCmd = async (id, cmd, payload = {}) => {
+      child.stdin.write(`${JSON.stringify({ id, cmd, payload })}\n`);
+      const res = await waitForResponses([id]);
+      return res.get(id);
+    };
+
+    try {
+      const ready = await nextJsonLine();
+      assert.equal(ready.event, 'ready');
+      assert.ok(ready.version >= 3);
+      assert.ok(Array.isArray(ready.capabilities) && ready.capabilities.includes('daemon'));
+
+      const pong = await sendCmd(1, 'ping');
+      assert.equal(pong.id, 1);
+      assert.equal(pong.ok, true);
+      assert.equal(pong.pong, true);
+
+      const displays = await sendCmd(2, 'displays');
+      assert.equal(displays.id, 2);
+      assert.equal(displays.ok, true);
+      assert.ok(Array.isArray(displays.displays) && displays.displays.length >= 1);
+
+      const windows = await sendCmd(3, 'windows', { limit: 5 });
+      assert.equal(windows.id, 3);
+      assert.equal(windows.ok, true);
+      assert.ok(Array.isArray(windows.windows));
+
+      // Pipelined concurrent read-only requests on the daemon's concurrent readQueue.
+      child.stdin.write(
+        `${JSON.stringify({ id: 4, cmd: 'displays', payload: {} })}\n`
+        + `${JSON.stringify({ id: 5, cmd: 'windows', payload: { limit: 5 } })}\n`,
+      );
+      const pipelined = await waitForResponses([4, 5]);
+      const pDisplays = pipelined.get(4);
+      const pWindows = pipelined.get(5);
+      assert.equal(pDisplays.id, 4);
+      assert.equal(pDisplays.ok, true);
+      assert.ok(Array.isArray(pDisplays.displays) && pDisplays.displays.length >= 1);
+      assert.equal(pWindows.id, 5);
+      assert.equal(pWindows.ok, true);
+      assert.ok(Array.isArray(pWindows.windows));
+
+      // Takeover watcher lifecycle via resident daemon.
+      const tStart = await sendCmd(6, 'takeover-start', { mouseThreshold: 40, intervalMs: 50 });
+      assert.equal(tStart.id, 6);
+      assert.equal(tStart.ok, true);
+      assert.equal(tStart.running, true);
+      assert.equal(tStart.threshold, 40);
+      assert.equal(tStart.intervalMs, 50);
+
+      const tExpect = await sendCmd(7, 'takeover-expect', {
+        x: 100,
+        y: 100,
+        untilMs: Date.now() + 1000,
+      });
+      assert.equal(tExpect.id, 7);
+      assert.equal(tExpect.ok, true);
+
+      const tStop = await sendCmd(8, 'takeover-stop');
+      assert.equal(tStop.id, 8);
+      assert.equal(tStop.ok, true);
+      assert.equal(tStop.running, false);
+
+      const shutdownRes = await sendCmd(9, 'shutdown');
+      assert.equal(shutdownRes.id, 9);
+      assert.equal(shutdownRes.ok, true);
+      assert.equal(shutdownRes.shutdown, true);
+
+      const exitCode = await new Promise((resolve, reject) => {
+        if (child.exitCode !== null) {
+          resolve(child.exitCode);
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error('Daemon did not exit after shutdown')), 3_000);
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0);
+    } finally {
+      if (child.exitCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   // --- takeover-steps (synthetic cursor suppression vs user takeover) -------
   {
     const res = runJson(['takeover-steps', '--stdin-json'], {
@@ -222,6 +420,20 @@ if (hasSwiftc) {
         assert.ok(cap.logicalBounds.width > 0 && cap.logicalBounds.height > 0);
         const stat = await fs.stat(outFile);
         assert.ok(stat.size > 500);
+
+        const inlineCap = runJson(['capture', '--stdin-json'], {
+          maxEdge: 320,
+          format: 'jpeg',
+          quality: 75,
+          inlineBase64: true,
+        });
+        assert.equal(inlineCap.ok, true);
+        assert.equal(inlineCap.mimeType, 'image/jpeg');
+        assert.ok(inlineCap.imageWidth > 0 && inlineCap.imageWidth <= 320);
+        assert.ok(inlineCap.imageHeight > 0 && inlineCap.imageHeight <= 320);
+        assert.ok(typeof inlineCap.data === 'string' && inlineCap.data.length > 100);
+        assert.ok(Buffer.from(inlineCap.data, 'base64').length > 100);
+        assert.equal(inlineCap.path, undefined);
 
         const missingDisplay = runJson(['capture', '--stdin-json'], {
           displayId: 99999999,

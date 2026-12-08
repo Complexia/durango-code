@@ -167,11 +167,116 @@ export const isRegExpLike = (value) => {
   return false;
 };
 
+const MAX_REGEX_SOURCE_LENGTH = 200;
+
+const isUnsafeRegexSource = (source) => {
+  if (typeof source !== 'string' || source.length > MAX_REGEX_SOURCE_LENGTH) return true;
+  let inCharClass = false;
+  let escaped = false;
+  let prevWasQuantifier = false;
+  let prevWasQuantifierLazy = false;
+  const groupStack = [];
+
+  const readQuantifier = (idx) => {
+    const ch = source[idx];
+    if (ch === '+' || ch === '*') return { len: 1, repeating: true };
+    if (ch === '?') return { len: 1, repeating: false };
+    if (ch === '{') {
+      const m = /^\{\d+(?:,(\d*))?\}/.exec(source.slice(idx));
+      if (m) {
+        const repeating = m[0].includes(',') || Number(m[0].slice(1, -1)) > 1;
+        return { len: m[0].length, repeating };
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (escaped) {
+      escaped = false;
+      prevWasQuantifier = false;
+      prevWasQuantifierLazy = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      prevWasQuantifier = false;
+      prevWasQuantifierLazy = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      prevWasQuantifier = false;
+      prevWasQuantifierLazy = false;
+      continue;
+    }
+    if (ch === '(') {
+      groupStack.push({ hasQuantifier: false });
+      prevWasQuantifier = false;
+      prevWasQuantifierLazy = false;
+      continue;
+    }
+    if (ch === ')') {
+      const closed = groupStack.pop();
+      const hadInnerQuantifier = Boolean(closed?.hasQuantifier);
+      const q = readQuantifier(i + 1);
+      if (q) {
+        if (hadInnerQuantifier && q.repeating) return true;
+        if (q.repeating && groupStack.length > 0) {
+          groupStack[groupStack.length - 1].hasQuantifier = true;
+        }
+        i += q.len;
+        prevWasQuantifier = true;
+        prevWasQuantifierLazy = false;
+        if (source[i + 1] === '?') {
+          i += 1;
+          prevWasQuantifierLazy = true;
+        }
+        if (readQuantifier(i + 1)) return true;
+      } else {
+        if (hadInnerQuantifier && groupStack.length > 0) {
+          groupStack[groupStack.length - 1].hasQuantifier = true;
+        }
+        prevWasQuantifier = false;
+        prevWasQuantifierLazy = false;
+      }
+      continue;
+    }
+    const q = readQuantifier(i);
+    if (q) {
+      if (prevWasQuantifier) {
+        if (ch === '?' && !prevWasQuantifierLazy) {
+          prevWasQuantifierLazy = true;
+          continue;
+        }
+        return true;
+      }
+      if (q.repeating && groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+      i += q.len - 1;
+      prevWasQuantifier = true;
+      prevWasQuantifierLazy = false;
+      continue;
+    }
+    prevWasQuantifier = false;
+    prevWasQuantifierLazy = false;
+  }
+  return false;
+};
+
 export const coerceRegExp = (value) => {
   if (!isRegExpLike(value)) return null;
+  const source = String(value.source ?? '');
+  if (isUnsafeRegexSource(source)) return null;
   if (value instanceof RegExp) return value;
   try {
-    return new RegExp(String(value.source ?? ''), typeof value.flags === 'string' ? value.flags : '');
+    return new RegExp(source, typeof value.flags === 'string' ? value.flags : '');
   } catch {
     return null;
   }
@@ -258,6 +363,18 @@ export const createAxRefStore = () => {
     return fullEntry;
   };
 
+  const preserve = (ref, entry) => {
+    if (typeof ref !== 'string' || !REF_PATTERN.test(ref)) {
+      return allocate(entry);
+    }
+    const num = Number(ref.slice(1));
+    if (Number.isInteger(num) && num > seq) seq = num;
+    retiredRefs.delete(ref);
+    const fullEntry = { ...entry, ref, generation };
+    activeRefs.set(ref, fullEntry);
+    return fullEntry;
+  };
+
   const get = (ref) => {
     if (typeof ref !== 'string') {
       return { ok: false, stale: false, error: 'Ref must be a string such as "e12".' };
@@ -309,6 +426,7 @@ export const createAxRefStore = () => {
   return {
     beginGeneration,
     allocate,
+    preserve,
     get,
     resolve,
     setLatestSnapshot,
@@ -343,10 +461,28 @@ export const buildAxSnapshot = ({
   maxChars = AX_SNAPSHOT_DEFAULT_MAX_CHARS,
   refStore = createAxRefStore(),
   ephemeral = false,
+  carryForwardFrom = null,
   notes = [],
 } = {}) => {
   const effectiveRefStore = ephemeral ? createAxRefStore() : refStore;
   const normWindowBounds = normalizeBounds(windowBounds);
+  const canCarryForward =
+    !ephemeral &&
+    Boolean(carryForwardFrom) &&
+    carryForwardFrom.window?.windowId === windowId &&
+    carryForwardFrom.window?.pid === pid &&
+    Array.isArray(carryForwardFrom.refs) &&
+    carryForwardFrom.refs.length > 0;
+  const carryPrevByKey = new Map();
+  const carryConsumed = new Set();
+  if (canCarryForward) {
+    for (const prevRef of carryForwardFrom.refs) {
+      if (!prevRef || typeof prevRef.ref !== 'string') continue;
+      const key = itemDiffKey(prevRef);
+      if (!carryPrevByKey.has(key)) carryPrevByKey.set(key, []);
+      carryPrevByKey.get(key).push(prevRef);
+    }
+  }
   const generation = effectiveRefStore.beginGeneration();
   const effectiveCaptureMeta = captureMeta ?? null;
 
@@ -416,7 +552,7 @@ export const buildAxSnapshot = ({
       CONTAINER_ROLES.has(shortRole) &&
       !shownValue &&
       (!text || text === parentLabel) &&
-      actions.length === 0 &&
+      !hasActiveAction(actions) &&
       !editable &&
       node.focused !== true
     ) {
@@ -483,7 +619,25 @@ export const buildAxSnapshot = ({
     };
 
     if (shouldAllocateRef) {
-      entry = effectiveRefStore.allocate(baseRecord);
+      let preservedRef = null;
+      if (canCarryForward) {
+        const key = itemDiffKey(baseRecord);
+        const bucket = carryPrevByKey.get(key);
+        if (bucket) {
+          for (const candidate of bucket) {
+            if (carryConsumed.has(candidate)) continue;
+            carryConsumed.add(candidate);
+            if (itemDiffSignature(candidate) === itemDiffSignature(baseRecord) && candidate.ref) {
+              preservedRef = candidate.ref;
+            }
+            break;
+          }
+        }
+      }
+      entry =
+        preservedRef && typeof effectiveRefStore.preserve === 'function'
+          ? effectiveRefStore.preserve(preservedRef, baseRecord)
+          : effectiveRefStore.allocate(baseRecord);
       refs.push(entry);
       allItems.push(entry);
     } else {
@@ -615,9 +769,12 @@ export const mergeOcrNodes = (axNodes = [], ocrItems = []) => {
   const existingFramed = existing
     .map((node) => ({
       frame: normalizeBounds(node?.frame),
-      text: `${node?.title ?? ''} ${node?.description ?? ''} ${node?.value ?? ''}`.toLowerCase(),
+      text: `${node?.title ?? ''} ${node?.description ?? ''} ${node?.value ?? ''}`
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase(),
     }))
-    .filter((item) => item.frame && item.frame.width > 0 && item.frame.height > 0);
+    .filter((item) => item.frame && item.frame.width > 0 && item.frame.height > 0 && item.text.length > 0);
 
   for (const item of ocrItems) {
     const text = clean(item?.text ?? '', NAME_MAX);
@@ -627,9 +784,13 @@ export const mergeOcrNodes = (axNodes = [], ocrItems = []) => {
     const needle = text.toLowerCase();
     const duplicated =
       center &&
-      existingFramed.some(
-        (ex) => pointInBounds(center, ex.frame) && (ex.text.includes(needle) || needle.includes(ex.text.trim()))
-      );
+      existingFramed.some((ex) => {
+        if (!pointInBounds(center, ex.frame)) return false;
+        if (ex.frame.width > frame.width * 6 && ex.frame.height > frame.height * 6 && ex.text !== needle) {
+          return false;
+        }
+        return ex.text.includes(needle) || needle.includes(ex.text);
+      });
     if (duplicated) continue;
     existing.push({
       depth: 1,
@@ -875,7 +1036,7 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
   }
   if (pool.length === 0) return [];
 
-  return pool.filter((item) => {
+  const matched = pool.filter((item) => {
     if (query.query !== undefined) {
       const ok =
         matchesMatcher(item.label, query.query) ||
@@ -941,4 +1102,8 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
     }
     return true;
   });
+  if (Number.isInteger(query.nth) && query.nth >= 0) {
+    return matched[query.nth] ? [matched[query.nth]] : [];
+  }
+  return matched;
 };

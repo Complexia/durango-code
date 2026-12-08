@@ -44,10 +44,13 @@ import {
   BUILTIN_DESKTOP_RECIPES,
   compileDesktopTrajectoryToPlaybook,
   createDesktopPlaybookStore,
+  detectDesktopSecretMaterial,
   replayDesktopPlaybook,
+  substituteDesktopParams,
 } from '../src/main/computer/playbooks.js';
 import {
   configureComputerMotorCortex,
+  getComputerMotorCortexConfig,
   runDesktopMotorCortex,
 } from '../src/main/computer/motor-cortex.js';
 import {
@@ -2515,52 +2518,582 @@ setInterval(() => {}, 1000);
 
       // 6. computer_run hits Phase A 0-LLM playbook replay without calling any model!
       let modelCalled = false;
+      const savedCortexConfig = getComputerMotorCortexConfig();
       configureComputerMotorCortex({
         readGatewayApiKey: async () => 'test-gateway-key',
       });
-      const replayGoal = await runDesktopMotorCortex({
-        goal: 'Save current document via menu',
-        app: 'Google Chrome',
-        playbookStore: turboStore,
-        executeStep: async (step) => ({ ok: true, text: `ran ${step.action}` }),
-        getSnapshot: async () => ({ text: 'Window #808', refs: [], items: [] }),
-        getWindows: async () => [],
-        fetchImpl: async () => {
-          modelCalled = true;
-          throw new Error('should not call LLM on 0-LLM playbook hit');
-        },
-      });
-      assert.equal(replayGoal.ok, true);
-      assert.equal(replayGoal.replayUsed, true);
-      assert.equal(replayGoal.turns, 0);
-      assert.equal(modelCalled, false);
+      try {
+        const replayGoal = await runDesktopMotorCortex({
+          goal: 'Save current document via menu',
+          app: 'Google Chrome',
+          playbookStore: turboStore,
+          executeStep: async (step) => ({ ok: true, text: `ran ${step.action}` }),
+          getSnapshot: async () => ({ text: 'Window #808', refs: [], items: [] }),
+          getWindows: async () => [],
+          fetchImpl: async () => {
+            modelCalled = true;
+            throw new Error('should not call LLM on 0-LLM playbook hit');
+          },
+        });
+        assert.equal(replayGoal.ok, true);
+        assert.equal(replayGoal.replayUsed, true);
+        assert.equal(replayGoal.turns, 0);
+        assert.equal(modelCalled, false);
 
-      // 7. computer_run Phase B fast Motor Cortex loop (speculative batch + done)
-      const cortexRes = await runComputerTool(
-        'computer_run',
-        { goal: 'Verify form is submitted', use_playbook: false },
-        { threadId: 'turbo-1', accessMode: 'full-access' }
-      );
-      assert.equal(cortexRes.ok, true, cortexRes.text);
-      assert.match(cortexRes.text, /Form submitted via Motor Cortex/);
+        // 7. computer_run Phase B fast Motor Cortex loop (multi-turn step execution + done)
+        let cortexTurn = 0;
+        const multiTurnMgr = createComputerManager({
+          driver: turboDriver,
+          hud: { show: async () => true, update: () => {}, hide: () => {}, dispose: () => {} },
+          settings: { enabled: true },
+          playbookStore: turboStore,
+          cortexFetch: async () => {
+            cortexTurn += 1;
+            const payload =
+              cortexTurn === 1
+                ? { steps: [{ action: 'menu', menu_path: ['File', 'Save'] }], note: 'Save via menu' }
+                : { done: true, summary: 'Saved via multi-turn Motor Cortex' };
+            const body = JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] });
+            return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+          },
+        });
+        setComputerManager(multiTurnMgr);
+        try {
+          const cortexRes = await runComputerTool(
+            'computer_run',
+            { goal: 'Save current document', use_playbook: false },
+            { threadId: 'turbo-mt', accessMode: 'full-access' }
+          );
+          assert.equal(cortexRes.ok, true, cortexRes.text);
+          assert.equal(cortexTurn, 2);
+          assert.match(cortexRes.text, /Saved via multi-turn Motor Cortex/);
 
-      // 8. Pure speculative helpers check
-      assert.equal(isDesktopStepReadOnly('snapshot'), true);
-      assert.equal(isDesktopStepReadOnly('ocr'), true);
-      assert.equal(isDesktopStepReadOnly('click'), false);
-      const batchReadOnlyFail = await runDesktopBatch({
-        actions: [{ action: 'click', query: 'Submit' }],
-        readOnly: true,
-        executeStep: async () => ({ ok: true }),
-      });
-      assert.equal(batchReadOnlyFail.ok, false);
-      assert.equal(batchReadOnlyFail.readOnlyBlocked, true);
-      assert.equal(evaluateDesktopGuards({ guards: { if_text: 'foo|bar' } }, { text: 'hello bar' }).shouldRun, true);
+          // Access-mode gating refuses computer_batch, computer_run, computer_playbook in workspace-write / read-only
+          for (const gatedTool of ['computer_batch', 'computer_run', 'computer_playbook']) {
+            const denied = await runComputerTool(gatedTool, { action: 'list', goal: 'x', actions: [{ action: 'snapshot' }] }, { threadId: 'turbo-mt', accessMode: 'workspace-write' });
+            assert.equal(denied.ok, false);
+            assert.match(denied.text, /requires Full access/i);
+          }
+
+          // computer_playbook get / run (built-in recipe) / delete
+          const pbGet = await runComputerTool(
+            'computer_playbook',
+            { action: 'get', id: 'macos-open-system-settings-pane' },
+            { threadId: 'turbo-mt', accessMode: 'full-access' }
+          );
+          assert.equal(pbGet.ok, true, pbGet.text);
+          assert.match(pbGet.text, /app_action": "launch"/);
+
+          const pbRun = await runComputerTool(
+            'computer_playbook',
+            { action: 'run', id: goodCompile.playbook.id },
+            { threadId: 'turbo-mt', accessMode: 'full-access' }
+          );
+          assert.equal(pbRun.ok, true, pbRun.text);
+
+          const pbDel = await runComputerTool(
+            'computer_playbook',
+            { action: 'delete', id: goodCompile.playbook.id },
+            { threadId: 'turbo-mt', accessMode: 'full-access' }
+          );
+          assert.equal(pbDel.ok, true, pbDel.text);
+        } finally {
+          multiTurnMgr.dispose();
+          setComputerManager(turboMgr);
+        }
+
+        // 8. Pure speculative, OCR merge, diff ref stability, secret & ReDoS regression checks (Review Cycle 1)
+        assert.equal(isDesktopStepReadOnly('snapshot'), true);
+        assert.equal(isDesktopStepReadOnly('ocr'), true);
+        assert.equal(isDesktopStepReadOnly('click'), false);
+        const batchReadOnlyFail = await runDesktopBatch({
+          actions: [{ action: 'click', query: 'Submit' }],
+          readOnly: true,
+          executeStep: async () => ({ ok: true }),
+        });
+        assert.equal(batchReadOnlyFail.ok, false);
+        assert.equal(batchReadOnlyFail.readOnlyBlocked, true);
+        assert.equal(evaluateDesktopGuards({ guards: { if_text: 'foo|bar' } }, { text: 'hello bar' }).shouldRun, true);
+        // Fail closed on null snapshot for negative guards
+        assert.equal(evaluateDesktopGuards({ guards: { if_absent: 'Modal' } }, null).shouldRun, false);
+        assert.equal(evaluateDesktopGuards({ guards: { if_not_text: 'Error' } }, null).shouldRun, false);
+
+        // mergeOcrNodes must NOT drop OCR items inside untitled AX containers
+        const ocrInsideUntitled = mergeOcrNodes(
+          [{ depth: 0, role: 'AXWindow', title: '', frame: [0, 0, 1200, 800], path: [] }],
+          [{ text: 'Canvas CTA', confidence: 0.95, frame: [200, 300, 100, 30] }]
+        );
+        assert.equal(ocrInsideUntitled.length, 2, 'untitled container must not suppress OCR items');
+        assert.equal(ocrInsideUntitled[1].title, 'Canvas CTA');
+
+        // buildAxSnapshot carryForwardFrom keeps unchanged ref IDs active across diff snapshots
+        const cfStore = createAxRefStore();
+        const cfNodes1 = [
+          { depth: 1, role: 'AXButton', title: 'Keep Me', actions: ['AXPress'], frame: [10, 10, 80, 30], path: [0] },
+        ];
+        const cfSnap1 = buildAxSnapshot({ app: 'Notes', pid: 1, windowId: 9, windowBounds: [0, 0, 400, 300], nodes: cfNodes1, refStore: cfStore });
+        const keepRef = cfSnap1.refs[0].ref;
+        const cfSnap2 = buildAxSnapshot({
+          app: 'Notes',
+          pid: 1,
+          windowId: 9,
+          windowBounds: [0, 0, 400, 300],
+          nodes: [
+            ...cfNodes1,
+            { depth: 1, role: 'AXButton', title: 'Added', actions: ['AXPress'], frame: [100, 10, 80, 30], path: [1] },
+          ],
+          refStore: cfStore,
+          carryForwardFrom: cfSnap1,
+        });
+        assert.equal(cfStore.resolve(keepRef).label, 'Keep Me', 'unchanged ref must stay valid after diff carry-forward');
+        assert.equal(cfSnap2.refs.find((r) => r.label === 'Keep Me').ref, keepRef);
+
+        // ReDoS guard rejects nested-quantifier patterns without hanging
+        assert.equal(findNodes(cfSnap2, { title: { __regex: true, source: '(a+)+$', flags: '' } }).length, 0);
+
+        // Extended secret detection catches camelCase keys and password-field roles
+        const camelSecretKey = ['api', 'Key'].join('');
+        assert.equal(detectDesktopSecretMaterial({ [camelSecretKey]: 'sample-fixture-value' }).secret, true);
+        assert.equal(detectDesktopSecretMaterial({ action: 'type', role: 'password-field', text: 'sample-pw' }).secret, true);
+        assert.equal(detectDesktopSecretMaterial({ [camelSecretKey]: '{{my_param}}' }).secret, false);
+
+        // substituteDesktopParams ignores Object.prototype keys
+        assert.throws(
+          () => substituteDesktopParams([{ action: 'type', text: '{{toString}}' }], {}),
+          /Missing required.*toString/i
+        );
+
+        // Daemon HELPER_TIMEOUT must NOT fall back and re-execute mutating commands
+        let cliMutatingCalls = 0;
+        const timeoutDaemonClient = createHelperClient({
+          platform: 'darwin',
+          resolveHelperPath: async () => '/fake/durango-snapshot',
+          execHelper: async ({ args }) => {
+            if (args[0] === 'version') {
+              return { stdout: JSON.stringify({ ok: true, version: 3, capabilities: ['cua', 'daemon'] }) };
+            }
+            cliMutatingCalls += 1;
+            return { stdout: JSON.stringify({ ok: true }) };
+          },
+          spawnDaemon: () => {
+            const stdin = new PassThrough();
+            const stdout = new PassThrough();
+            const child = Object.assign(new EventEmitter(), {
+              stdin,
+              stdout,
+              stderr: new PassThrough(),
+              exitCode: null,
+              kill() {
+                this.exitCode = 0;
+                this.emit('exit', 0, null);
+              },
+            });
+            setImmediate(() => {
+              stdout.write(`${JSON.stringify({ event: 'ready', version: 3, capabilities: ['cua', 'daemon'] })}\n`);
+            });
+            return child;
+          },
+        });
+        await assert.rejects(
+          () => timeoutDaemonClient.input({ op: 'click', x: 10, y: 10 }, { timeoutMs: 80 }),
+          /timed out/i
+        );
+        assert.equal(cliMutatingCalls, 0, 'mutating daemon timeout must never double-execute via CLI fallback');
+        timeoutDaemonClient.dispose();
+      } finally {
+        configureComputerMotorCortex(savedCortexConfig);
+      }
     } finally {
       turboMgr.dispose();
       setComputerManager(null);
       await fsPromises.rm(tmpDir, { recursive: true, force: true });
     }
+  }
+}
+
+// =============================================================================
+// 12. Review Cycle 2 regressions
+// =============================================================================
+{
+  // 1. waitFor matches unreferenced AXStaticText (e.g. "Submitted successfully")
+  // 2. computer_batch scroll with app / window_id succeeds without target error
+  // 3. locate with explicit app or windowId different from lastWindow does NOT leak Stage 1 cached snapshot
+  // 4. CLI-mode popup ref (popup: true, handleId: null) falls back cleanly to CGEvent without STALE_REF
+  {
+    const c2Log = [];
+    let staticTextVisible = false;
+    let locateSnapshotsSeen = [];
+
+    const c2Driver = {
+      supported: true,
+      platform: 'darwin',
+      isDaemonRunning: () => false,
+      displays: async () => ({
+        ok: true,
+        displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      windows: async ({ app } = {}) => {
+        const all = [
+          {
+            windowId: 808,
+            pid: 800,
+            app: 'Google Chrome',
+            bundleId: 'com.google.Chrome',
+            title: 'Checkout',
+            layer: 0,
+            alpha: 1,
+            onScreen: true,
+            focused: true,
+            displayId: 1,
+            bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          },
+          {
+            windowId: 909,
+            pid: 900,
+            app: 'Notes',
+            bundleId: 'com.apple.Notes',
+            title: 'Scratchpad',
+            layer: 0,
+            alpha: 1,
+            onScreen: true,
+            focused: false,
+            displayId: 1,
+            bounds: { x: 100, y: 100, width: 600, height: 500 },
+          },
+        ];
+        const filtered = app
+          ? all.filter(
+              (w) =>
+                w.app.toLowerCase().includes(app.toLowerCase()) ||
+                w.bundleId.toLowerCase().includes(app.toLowerCase())
+            )
+          : all;
+        return { ok: true, activePid: 800, windows: filtered };
+      },
+      capture: async (params) => ({
+        ok: true,
+        path: params.out,
+        data: Buffer.from('c2-jpeg').toString('base64'),
+        mimeType: 'image/jpeg',
+        imageWidth: 1200,
+        imageHeight: 800,
+        logicalBounds: { x: 0, y: 0, width: 1200, height: 800 },
+        scale: 1,
+        windowId: params.windowId ?? 808,
+      }),
+      ax: async (params) => {
+        if (params.windowId === 909) {
+          return {
+            ok: true,
+            app: 'Notes',
+            pid: 900,
+            title: 'Scratchpad',
+            windowBounds: { x: 100, y: 100, width: 600, height: 500 },
+            truncated: false,
+            nodes: [
+              {
+                depth: 1,
+                role: 'AXButton',
+                title: 'New Note',
+                actions: ['AXPress'],
+                frame: [120, 120, 90, 30],
+                path: [0, 0],
+              },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          app: 'Google Chrome',
+          pid: 800,
+          title: 'Checkout',
+          windowBounds: { x: 0, y: 0, width: 1200, height: 800 },
+          truncated: false,
+          nodes: [
+            {
+              depth: 1,
+              role: 'AXButton',
+              title: 'Submit Order',
+              actions: ['AXPress'],
+              frame: [500, 600, 140, 36],
+              path: [0, 0],
+            },
+            // CLI-mode popup item: popup=true, handleId=null (no daemon handle!)
+            {
+              depth: 1,
+              role: 'AXMenuItem',
+              title: 'Express Shipping',
+              actions: ['AXPress'],
+              popup: true,
+              handleId: null,
+              frame: [520, 650, 160, 28],
+              path: [0, 1],
+            },
+            ...(staticTextVisible
+              ? [
+                  {
+                    depth: 1,
+                    role: 'AXStaticText',
+                    value: 'Submitted successfully',
+                    frame: [100, 200, 260, 24],
+                    path: [0, 2],
+                  },
+                ]
+              : []),
+          ],
+        };
+      },
+      axAction: async (params) => {
+        c2Log.push({ op: 'ax-action', params });
+        // Simulate CLI helper rejecting popup AX action without handleId as stale
+        if (params.popup && !params.handleId) {
+          return { ok: false, stale: true, error: 'popup element requires daemon handleId' };
+        }
+        return { ok: true, performed: params.action };
+      },
+      axSetValue: async (params) => {
+        c2Log.push({ op: 'ax-set-value', params });
+        return { ok: true };
+      },
+      ocr: async (params) => {
+        c2Log.push({ op: 'ocr', params });
+        return { ok: true, items: [] };
+      },
+      input: async (payload) => {
+        c2Log.push({ op: 'input', payload });
+        return { ok: true };
+      },
+      app: async (payload) => {
+        c2Log.push({ op: 'app', payload });
+        return { ok: true, pid: 800, app: payload.name || 'Google Chrome' };
+      },
+      clipboardGet: async () => ({ ok: true, text: '' }),
+      clipboardSet: async () => ({ ok: true }),
+      startTakeoverWatcher: async () => ({ expect: () => true, suppressEsc: () => true, stop: () => {}, isRunning: () => true }),
+      stopTakeoverWatcher: () => {},
+      dispose: () => {},
+    };
+
+    const c2Mgr = createComputerManager({
+      driver: c2Driver,
+      hud: { show: async () => true, update: () => {}, hide: () => {}, dispose: () => {} },
+      settings: { enabled: true },
+      locateTarget: async (opts) => {
+        locateSnapshotsSeen.push(opts.snapshot);
+        return locateDesktopTarget(opts);
+      },
+    });
+    setComputerManager(c2Mgr);
+
+    try {
+      // Seed snapshot of window #808 (Google Chrome)
+      const seedSnap = await runComputerTool(
+        'computer_snapshot',
+        { screenshot: false },
+        { threadId: 'c2-thread', accessMode: 'full-access' }
+      );
+      assert.equal(seedSnap.ok, true, seedSnap.text);
+
+      // (1) waitFor matches unreferenced AXStaticText ("Submitted successfully")
+      setTimeout(() => {
+        staticTextVisible = true;
+      }, 40);
+      const waitStaticRes = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            const hit = await computer.waitFor("Submitted successfully", { timeoutMs: 1500, intervalMs: 50 });
+            return { ref: hit.ref, role: hit.role, rawRole: hit.rawRole, label: hit.label, value: hit.value };
+          `,
+        },
+        { threadId: 'c2-thread', accessMode: 'full-access' }
+      );
+      assert.equal(waitStaticRes.ok, true, waitStaticRes.text);
+      const waitParsed = JSON.parse(waitStaticRes.text);
+      assert.equal(waitParsed.ref, null);
+      assert.equal(waitParsed.role, 'text');
+      assert.equal(waitParsed.rawRole, 'AXStaticText');
+      assert.equal(waitParsed.value, 'Submitted successfully');
+
+      // (2) computer_batch scroll with app or window_id (and no semantic query) succeeds without target error
+      const scrollBatchRes = await runComputerTool(
+        'computer_batch',
+        {
+          actions: [
+            { action: 'scroll', direction: 'down', app: 'Google Chrome' },
+            { action: 'scroll', direction: 'down', window_id: 808 },
+          ],
+        },
+        { threadId: 'c2-thread', accessMode: 'full-access' }
+      );
+      assert.equal(scrollBatchRes.ok, true, scrollBatchRes.text);
+      const scrollInputs = c2Log.filter((e) => e.op === 'input' && e.payload.op === 'scroll');
+      assert.equal(scrollInputs.length, 2, 'both scroll batch steps must execute without target error');
+
+      // (3) locate with explicit app or windowId different from lastWindow (#808) does NOT leak cached snapshot
+      locateSnapshotsSeen = [];
+      const locateOtherApp = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            const byApp = await computer.locate("Submit Order", { app: "Notes" });
+            const byWin = await computer.locate("Submit Order", { windowId: 909 });
+            const sameWin = await computer.locate("Submit Order", { windowId: 808 });
+            return { byApp, byWin, sameWin };
+          `,
+        },
+        { threadId: 'c2-thread', accessMode: 'full-access' }
+      );
+      assert.equal(locateOtherApp.ok, true, locateOtherApp.text);
+      const locateParsed = JSON.parse(locateOtherApp.text);
+      assert.equal(locateSnapshotsSeen[0], null, 'locate(app="Notes") must NOT pass Chrome snapshot to Stage 1');
+      assert.equal(locateSnapshotsSeen[1], null, 'locate(windowId=909) must NOT pass Chrome snapshot to Stage 1');
+      assert.equal(locateSnapshotsSeen[2]?.window?.windowId, 808, 'locate(windowId=808) passes matching Chrome snapshot');
+      assert.equal(locateParsed.byApp.found, false, 'Submit Order from Chrome must not leak into Notes locate');
+      assert.equal(locateParsed.byWin.found, false, 'Submit Order from Chrome must not leak into window 909 locate');
+      assert.equal(locateParsed.sameWin.found, true, 'Submit Order matches when locating on same window 808');
+
+      // (4) CLI-mode popup ref (popup: true, handleId: null) falls back cleanly to CGEvent click without STALE_REF
+      c2Log.length = 0;
+      const popupClickRes = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            const snap = await computer.snapshot({ windowId: 808, screenshot: false });
+            const item = snap.refs.find((r) => r.label === "Express Shipping");
+            const res = await computer.click(item.ref);
+            return { popup: item.popup, res };
+          `,
+        },
+        { threadId: 'c2-thread', accessMode: 'full-access' }
+      );
+      assert.equal(popupClickRes.ok, true, popupClickRes.text);
+      const popupParsed = JSON.parse(popupClickRes.text);
+      assert.equal(popupParsed.popup, true);
+      assert.equal(popupParsed.res.method, 'cgevent', 'CLI-mode popup without handleId must fall back to CGEvent');
+      assert.equal(
+        c2Log.filter((e) => e.op === 'ax-action').length,
+        0,
+        'CLI-mode popup without handleId must not call ax-action and trigger STALE_REF'
+      );
+    } finally {
+      c2Mgr.dispose();
+      setComputerManager(null);
+    }
+  }
+
+  // (5) Playbook secret detection: focus-preserving press + clipboard_set + token-boundary key matching
+  {
+    assert.equal(
+      detectDesktopSecretMaterial([
+        { action: 'click', query: 'Password' },
+        { action: 'press', key: 'Cmd+a' },
+        { action: 'type', text: 'hunter2' },
+      ]).secret,
+      true,
+      'click(Password) -> press(Cmd+a) -> type(literal) must be rejected'
+    );
+    assert.equal(
+      detectDesktopSecretMaterial([
+        { action: 'click', query: 'Password' },
+        { action: 'clipboard_set', text: 'hunter2' },
+      ]).secret,
+      true,
+      'click(Password) -> clipboard_set(literal) must be rejected'
+    );
+    assert.equal(
+      detectDesktopSecretMaterial([
+        { action: 'clipboard_set', text: 'hunter2' },
+        { action: 'click', query: 'Password' },
+        { action: 'press', key: 'Cmd+v' },
+      ]).secret,
+      true,
+      'clipboard_set(literal) -> click(Password) -> press(Cmd+v) must be rejected'
+    );
+    // Benign keys must NOT trigger false positives
+    assert.equal(
+      detectDesktopSecretMaterial({
+        author: 'Ada',
+        shippingAddress: '123 Main',
+        pinned: true,
+        mapping: 'one-to-one',
+        clipping: 'none',
+      }).secret,
+      false,
+      'benign keys (author, shippingAddress, pinned, mapping, clipping) must be allowed'
+    );
+    // True sensitive camelCase / compound keys must still trigger
+    for (const key of ['apiKey', 'userPassword', 'accessToken', 'mfaCode', 'pin', 'cardPin', 'authToken', 'clientSecret']) {
+      assert.equal(
+        detectDesktopSecretMaterial({ [key]: 'literal-value-123' }).secret,
+        true,
+        `sensitive key "${key}" must be rejected`
+      );
+    }
+  }
+
+  // (6) { action: 'app', args: { action: 'launch', name: 'Notes' } } compiles cleanly to { action: 'app', app_action: 'launch', name: 'Notes' }
+  {
+    const compiled = compileDesktopTrajectoryToPlaybook({
+      name: 'Launch Notes',
+      goal: 'Open Notes app',
+      app: 'Notes',
+      steps: [{ action: 'app', args: { action: 'launch', name: 'Notes' } }],
+    });
+    assert.equal(compiled.ok, true, compiled.detail);
+    assert.deepEqual(compiled.playbook.steps[0], {
+      action: 'app',
+      app_action: 'launch',
+      name: 'Notes',
+    });
+  }
+
+  // (7) stopDaemon() (via dispose()) during ensureDaemon() startup never installs a killed daemon as daemonState
+  {
+    let spawnedChild = null;
+    let killCalled = false;
+    let emitReady = null;
+    const raceClient = createHelperClient({
+      platform: 'darwin',
+      resolveHelperPath: async () => '/fake/durango-snapshot',
+      execHelper: async ({ args }) => {
+        if (args[0] === 'version') {
+          return { stdout: JSON.stringify({ ok: true, version: 3, capabilities: ['cua', 'daemon'] }) };
+        }
+        throw new Error('unexpected CLI fallback');
+      },
+      spawnDaemon: () => {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        spawnedChild = Object.assign(new EventEmitter(), {
+          stdin,
+          stdout,
+          stderr: new PassThrough(),
+          exitCode: null,
+          kill() {
+            killCalled = true;
+            // Intentionally do NOT synchronously emit 'exit' so we hit the ready-vs-stop race window!
+          },
+        });
+        emitReady = () => {
+          stdout.write(`${JSON.stringify({ event: 'ready', version: 3, capabilities: ['cua', 'daemon'] })}\n`);
+        };
+        return spawnedChild;
+      },
+    });
+
+    // Warm capability cache so displays() enters ensureDaemon() directly
+    await raceClient.version();
+    const pendingCall = raceClient.displays();
+    // Wait a tick for spawnDaemon to run and await ready
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(spawnedChild, 'daemon child should have been spawned');
+    // Stop daemon mid-startup, then emit 'ready' on stdout right after!
+    raceClient.dispose();
+    emitReady();
+    await assert.rejects(() => pendingCall);
+    assert.equal(killCalled, true, 'stopped-during-startup daemon must be killed');
+    assert.equal(raceClient.isDaemonRunning(), false, 'killed daemon must NEVER be installed as daemonState');
   }
 }
 

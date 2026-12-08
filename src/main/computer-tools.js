@@ -24,7 +24,11 @@ import {
   createComputerReplManager,
 } from './computer/repl.js';
 import { locateDesktopTarget } from './computer/spatial-grounding.js';
-import { DESKTOP_SPECULATIVE_MAX_ACTIONS, runDesktopBatch } from './computer/speculative.js';
+import {
+  DESKTOP_SPECULATIVE_MAX_ACTIONS,
+  evaluateDesktopExpect,
+  runDesktopBatch,
+} from './computer/speculative.js';
 import { redactSecrets } from './secret-requests.js';
 
 const UNTRUSTED_DESKTOP_NOTE =
@@ -797,7 +801,7 @@ export const createComputerManager = ({
     return withMcpContent({ ok: true, text: res.text, images: res.images });
   };
 
-  const extractStepTarget = (args) => {
+  const extractStepTarget = (args, { excludeText = false } = {}) => {
     if (typeof args.ref === 'string' && args.ref.trim()) return args.ref.trim();
     if (Number.isFinite(args.x) && Number.isFinite(args.y)) {
       return {
@@ -812,24 +816,30 @@ export const createComputerManager = ({
     if (args.role !== undefined) sem.role = args.role;
     if (args.name !== undefined) sem.name = args.name;
     if (args.title !== undefined) sem.title = args.title;
-    if (args.text !== undefined && args.action !== 'type' && args.action !== 'clipboard_set') sem.text = args.text;
+    if (args.text !== undefined && !excludeText && args.action !== 'type' && args.action !== 'clipboard_set') {
+      sem.text = args.text;
+    }
     if (Number.isInteger(args.nth)) sem.nth = args.nth;
-    if (Number.isInteger(args.window_id ?? args.windowId)) sem.windowId = args.window_id ?? args.windowId;
-    if (typeof args.app === 'string' && args.app.trim()) sem.app = args.app.trim();
-    if (Object.keys(sem).length > 0) return sem;
+    if (Object.keys(sem).length > 0) {
+      if (Number.isInteger(args.window_id ?? args.windowId)) sem.windowId = args.window_id ?? args.windowId;
+      if (typeof args.app === 'string' && args.app.trim()) sem.app = args.app.trim();
+      return sem;
+    }
     return null;
   };
 
   const dispatchDesktopStep = async (ctx, step) => {
     const action = step.action;
     const args = step.args && typeof step.args === 'object' ? step.args : {};
+    const excludeTargetText = action === 'type' || action === 'clipboard_set' || action === 'select';
     switch (action) {
       case 'app': {
-        const appAction = args.app_action ?? args.appAction ?? args.action ?? 'focus';
+        const appAction = args.app_action ?? args.appAction ?? args.subaction ?? args.action ?? 'focus';
+        const appName = args.name ?? args.app;
         const res = await ctx.dispatch('app', [
           {
             action: appAction,
-            ...(args.name ? { name: args.name } : {}),
+            ...(appName ? { name: appName } : {}),
             ...(args.bundle_id ?? args.bundleId ? { bundleId: args.bundle_id ?? args.bundleId } : {}),
             ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
             ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
@@ -860,7 +870,7 @@ export const createComputerManager = ({
       case 'double_click':
       case 'right_click': {
         const method = action === 'double_click' ? 'doubleClick' : action === 'right_click' ? 'rightClick' : 'click';
-        const target = extractStepTarget(args);
+        const target = extractStepTarget(args, { excludeText: excludeTargetText });
         const opts = {
           ...(args.button ? { button: args.button } : {}),
           ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers } : {}),
@@ -874,27 +884,41 @@ export const createComputerManager = ({
       case 'type': {
         const text = args.text ?? args.value;
         if (typeof text !== 'string') throw new Error('action="type" requires `text`.');
+        const delayMs = args.delay_ms ?? args.delayMs;
         const opts = {
           ...(typeof args.ref === 'string' && args.ref.trim() ? { ref: args.ref.trim() } : {}),
           ...(args.query !== undefined ? { query: args.query } : {}),
           ...(args.role !== undefined ? { role: args.role } : {}),
           ...(args.name !== undefined ? { name: args.name } : {}),
           ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(typeof args.editable === 'boolean' ? { editable: args.editable } : {}),
           ...(Number.isInteger(args.nth) ? { nth: args.nth } : {}),
+          ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          ...(typeof args.app === 'string' && args.app.trim() ? { app: args.app.trim() } : {}),
           ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
           ...(args.submit === true ? { submit: true } : {}),
           ...(typeof args.paste === 'boolean' ? { paste: args.paste } : {}),
           ...(args.physical === true ? { physical: true } : {}),
+          ...(Number.isFinite(delayMs) ? { delayMs } : {}),
         };
         const res = await ctx.dispatch('type', [text, opts]);
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'fill': {
-        const res = await ctx.dispatch('fill', [args.fields, { submit: args.submit === true }]);
+        const submitRef = args.submit_ref ?? args.submitRef;
+        const submitQuery = args.submit_query ?? args.submitQuery;
+        const fillOpts = {
+          submit: args.submit === true,
+          ...(submitRef ? { submitRef } : {}),
+          ...(submitQuery ? { submitQuery } : {}),
+          ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          ...(typeof args.app === 'string' && args.app.trim() ? { app: args.app.trim() } : {}),
+        };
+        const res = await ctx.dispatch('fill', [args.fields, fillOpts]);
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'select': {
-        const target = extractStepTarget(args);
+        const target = extractStepTarget(args, { excludeText: excludeTargetText });
         const val = args.value ?? args.option ?? args.text;
         const res = await ctx.dispatch('select', [
           target,
@@ -914,7 +938,7 @@ export const createComputerManager = ({
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'scroll': {
-        const target = extractStepTarget(args);
+        const target = extractStepTarget(args, { excludeText: excludeTargetText });
         const opts = {
           ...(Number.isFinite(args.dx) ? { dx: args.dx } : {}),
           ...(Number.isFinite(args.dy) ? { dy: args.dy } : {}),
@@ -926,39 +950,77 @@ export const createComputerManager = ({
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'drag': {
-        const from =
-          typeof args.from_ref === 'string' && args.from_ref.trim()
-            ? args.from_ref.trim()
-            : {
-                x: args.from_x ?? args.fromX,
-                y: args.from_y ?? args.fromY,
-                ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
-              };
-        const to =
-          typeof args.to_ref === 'string' && args.to_ref.trim()
-            ? args.to_ref.trim()
-            : {
-                x: args.to_x ?? args.toX,
-                y: args.to_y ?? args.toY,
-                ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
-              };
+        const extractDragEndpoint = (prefix, nestedKey) => {
+          const nested = args[nestedKey];
+          if (typeof nested === 'string' && nested.trim()) return nested.trim();
+          if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+            const out = { ...nested };
+            if (out.coord_space && !out.coordSpace) {
+              out.coordSpace = out.coord_space;
+              delete out.coord_space;
+            }
+            if (Number.isInteger(out.window_id) && !Number.isInteger(out.windowId)) {
+              out.windowId = out.window_id;
+              delete out.window_id;
+            }
+            if (!Number.isInteger(out.windowId) && Number.isInteger(args.window_id ?? args.windowId)) {
+              out.windowId = args.window_id ?? args.windowId;
+            }
+            if (!out.app && typeof args.app === 'string' && args.app.trim()) {
+              out.app = args.app.trim();
+            }
+            return out;
+          }
+          const refVal = args[`${prefix}_ref`] ?? args[`${prefix}Ref`];
+          if (typeof refVal === 'string' && refVal.trim()) return refVal.trim();
+          const xVal = args[`${prefix}_x`] ?? args[`${prefix}X`];
+          const yVal = args[`${prefix}_y`] ?? args[`${prefix}Y`];
+          if (Number.isFinite(xVal) && Number.isFinite(yVal)) {
+            return {
+              x: xVal,
+              y: yVal,
+              ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
+              ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+            };
+          }
+          const sem = {};
+          const q = args[`${prefix}_query`] ?? args[`${prefix}Query`];
+          const r = args[`${prefix}_role`] ?? args[`${prefix}Role`];
+          const n = args[`${prefix}_name`] ?? args[`${prefix}Name`];
+          const t = args[`${prefix}_title`] ?? args[`${prefix}Title`];
+          if (q !== undefined) sem.query = q;
+          if (r !== undefined) sem.role = r;
+          if (n !== undefined) sem.name = n;
+          if (t !== undefined) sem.title = t;
+          if (Object.keys(sem).length > 0) {
+            if (Number.isInteger(args.window_id ?? args.windowId)) sem.windowId = args.window_id ?? args.windowId;
+            if (typeof args.app === 'string' && args.app.trim()) sem.app = args.app.trim();
+            return sem;
+          }
+          return null;
+        };
+        const from = extractDragEndpoint('from', 'from');
+        const to = extractDragEndpoint('to', 'to');
         const opts = {
           ...(Number.isFinite(args.duration_ms ?? args.durationMs)
             ? { durationMs: args.duration_ms ?? args.durationMs }
             : {}),
           ...(args.button ? { button: args.button } : {}),
+          ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          ...(typeof args.app === 'string' && args.app.trim() ? { app: args.app.trim() } : {}),
         };
         const res = await ctx.dispatch('drag', [from, to, opts]);
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'menu': {
         const menuPath = args.menu_path ?? args.path;
+        const menuAppName = args.name ?? args.app;
         const res = await ctx.dispatch('menu', [
           menuPath,
           {
             ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
             ...(args.bundle_id ?? args.bundleId ? { bundleId: args.bundle_id ?? args.bundleId } : {}),
-            ...(args.name ? { name: args.name } : {}),
+            ...(menuAppName ? { name: menuAppName } : {}),
           },
         ]);
         return { ok: true, value: res, text: JSON.stringify(res) };
@@ -998,11 +1060,88 @@ export const createComputerManager = ({
         return { ok: true, value: res, text: JSON.stringify(res) };
       }
       case 'wait_for': {
-        const matcher =
-          args.matcher ??
-          (args.window_title || args.windowTitle
-            ? { windowTitle: args.window_title ?? args.windowTitle, ...(args.app ? { app: args.app } : {}) }
-            : args.query ?? args.text ?? args.title ?? args.name ?? { role: args.role });
+        const textGone = args.text_gone ?? args.textGone;
+        if (typeof textGone === 'string' && textGone.trim()) {
+          const expectSpec = {
+            text_gone: textGone.trim(),
+            ...(typeof args.text === 'string' && args.text.trim() ? { text: args.text.trim() } : {}),
+            ...(args.query !== undefined ||
+            args.name !== undefined ||
+            args.title !== undefined ||
+            args.role !== undefined
+              ? {
+                  present: {
+                    ...(args.query !== undefined ? { query: args.query } : {}),
+                    ...(args.name !== undefined ? { name: args.name } : {}),
+                    ...(args.title !== undefined ? { title: args.title } : {}),
+                    ...(args.role !== undefined ? { role: args.role } : {}),
+                  },
+                }
+              : {}),
+            ...(args.window_title ?? args.windowTitle
+              ? { window_title: args.window_title ?? args.windowTitle }
+              : {}),
+            ...(args.timeout_ms ?? args.timeoutMs ? { timeout_ms: args.timeout_ms ?? args.timeoutMs } : {}),
+          };
+          const expectRes = await evaluateDesktopExpect(expectSpec, {
+            getSnapshot: (opts) =>
+              ctx.getSnapshot({
+                app: args.app,
+                windowId: args.window_id ?? args.windowId,
+                ...(opts || {}),
+              }),
+            getWindows: (opts) => ctx.getWindows(opts),
+            signal: ctx.signal,
+            pollIntervalMs: args.interval_ms ?? args.intervalMs,
+          });
+          if (!expectRes.ok) {
+            const err = new Error(expectRes.reason || `wait_for text_gone ${JSON.stringify(textGone)} timed out.`);
+            if (expectRes.code) err.code = expectRes.code;
+            throw err;
+          }
+          return {
+            ok: true,
+            value: { ok: true, textGone: textGone.trim() },
+            ...(expectRes.snapshot ? { snapshot: expectRes.snapshot } : {}),
+            text: JSON.stringify({ ok: true, textGone: textGone.trim() }),
+          };
+        }
+
+        let matcher = args.matcher;
+        if (matcher === undefined) {
+          const winTitle = args.window_title ?? args.windowTitle;
+          const hasAxFilter =
+            args.role !== undefined ||
+            args.query !== undefined ||
+            args.name !== undefined ||
+            args.title !== undefined ||
+            args.text !== undefined ||
+            args.value !== undefined;
+          if (winTitle) {
+            matcher = { windowTitle: winTitle, ...(args.app ? { app: args.app } : {}) };
+          } else if (hasAxFilter) {
+            if (args.role !== undefined) {
+              const combinedText = args.text ?? args.query ?? args.name;
+              matcher = {
+                role: args.role,
+                ...(args.title !== undefined ? { title: args.title } : {}),
+                ...(args.value !== undefined ? { value: args.value } : {}),
+                ...(combinedText !== undefined ? { text: combinedText } : {}),
+              };
+            } else if (
+              args.title !== undefined &&
+              args.query === undefined &&
+              args.name === undefined &&
+              args.text === undefined
+            ) {
+              matcher = { title: args.title };
+            } else {
+              matcher = args.query ?? args.name ?? args.text ?? args.title ?? { value: args.value };
+            }
+          } else if (args.app) {
+            matcher = { app: args.app };
+          }
+        }
         const res = await ctx.dispatch('waitFor', [
           matcher,
           {
@@ -1044,7 +1183,10 @@ export const createComputerManager = ({
       if (args.role !== undefined) sem.role = args.role;
       if (args.name !== undefined && action !== 'app') sem.name = args.name;
       if (Number.isInteger(args.nth)) sem.nth = args.nth;
-      if (Object.keys(sem).length > 0) return JSON.stringify(sem);
+      if (Object.keys(sem).length > 0) {
+        if (Number.isInteger(args.window_id)) sem.windowId = args.window_id;
+        return JSON.stringify(sem);
+      }
       return 'null';
     };
 
@@ -1069,6 +1211,7 @@ export const createComputerManager = ({
                 x: args.from_x,
                 y: args.from_y,
                 ...(args.coord_space ? { coordSpace: args.coord_space } : {}),
+                ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
               });
         const to =
           typeof args.to_ref === 'string' && args.to_ref.trim()
@@ -1077,10 +1220,12 @@ export const createComputerManager = ({
                 x: args.to_x,
                 y: args.to_y,
                 ...(args.coord_space ? { coordSpace: args.coord_space } : {}),
+                ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
               });
         const opts = {
           ...(Number.isFinite(args.duration_ms) ? { durationMs: args.duration_ms } : {}),
           ...(args.button ? { button: args.button } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
         };
         return `return await computer.drag(${from}, ${to}, ${JSON.stringify(opts)});`;
       }
@@ -1092,6 +1237,7 @@ export const createComputerManager = ({
           ...(args.role !== undefined ? { role: args.role } : {}),
           ...(args.name !== undefined ? { name: args.name } : {}),
           ...(Number.isInteger(args.nth) ? { nth: args.nth } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
           ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
           ...(args.submit === true ? { submit: true } : {}),
           ...(typeof args.paste === 'boolean' ? { paste: args.paste } : {}),
@@ -1103,7 +1249,11 @@ export const createComputerManager = ({
         if (!Array.isArray(args.fields) || args.fields.length === 0) {
           throw new Error('action="fill" requires a non-empty `fields` array.');
         }
-        return `return await computer.fill(${JSON.stringify(args.fields)}, ${JSON.stringify({ submit: args.submit === true })});`;
+        const opts = {
+          submit: args.submit === true,
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+        };
+        return `return await computer.fill(${JSON.stringify(args.fields)}, ${JSON.stringify(opts)});`;
       }
       case 'select': {
         if (typeof args.value !== 'string' || !args.value.trim()) {

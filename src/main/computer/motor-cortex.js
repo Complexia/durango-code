@@ -14,7 +14,6 @@ import {
   resolveCortexProviders,
   scrubForInference,
 } from '../browser/motor-cortex.js';
-import { detectSecretMaterial } from '../browser/playbooks.js';
 import { diffAxSnapshots } from './ax-tree.js';
 import {
   DESKTOP_SPECULATIVE_ALLOWED_ACTIONS,
@@ -24,6 +23,7 @@ import {
 import {
   compileDesktopTrajectoryToPlaybook,
   createDesktopPlaybookStore,
+  detectDesktopSecretMaterial,
   replayDesktopPlaybook,
   setDesktopPlaybookStorePath,
 } from './playbooks.js';
@@ -115,6 +115,8 @@ const resolveEffectiveSources = (overrideSources) => {
       : browserCfg.readGatewayApiKey,
   };
 };
+
+export const resolveComputerCortexSources = resolveEffectiveSources;
 
 // ---- Framing, JSON Parsing & Direct HTTP Client -----------------------------
 
@@ -218,10 +220,51 @@ export const parseDesktopCortexDecision = (rawText) => {
 
 const combineAbortSignals = (parentSignal, timeoutMs) => {
   const controller = new AbortController();
-  const effective = Math.max(1_000, Math.round(Number(timeoutMs) || CORTEX_HTTP_TIMEOUT_MS));
+  const effective = Math.max(1, Math.round(Number(timeoutMs) || CORTEX_HTTP_TIMEOUT_MS));
   const timer = setTimeout(() => {
-    controller.abort(new Error(`Desktop Motor Cortex inference timed out after ${effective}ms.`));
+    const err = new Error(`Desktop Motor Cortex inference timed out after ${effective}ms.`);
+    err.code = 'TIMEOUT';
+    controller.abort(err);
   }, effective);
+  timer.unref?.();
+
+  const onParentAbort = () => {
+    clearTimeout(timer);
+    controller.abort(parentSignal.reason || new Error('Desktop Motor Cortex run cancelled.'));
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener?.('abort', onParentAbort);
+    },
+  };
+};
+
+const createDeadlineSignal = (parentSignal, deadlineMs) => {
+  const controller = new AbortController();
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    const err = new Error('Desktop Motor Cortex timed out.');
+    err.code = 'TIMEOUT';
+    controller.abort(err);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const timer = setTimeout(() => {
+    const err = new Error('Desktop Motor Cortex timed out.');
+    err.code = 'TIMEOUT';
+    controller.abort(err);
+  }, remaining);
+  timer.unref?.();
 
   const onParentAbort = () => {
     clearTimeout(timer);
@@ -254,10 +297,17 @@ const postChatCompletion = async ({
   temperature = 0.1,
   signal,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
+  deadline = null,
   fetchImpl = globalThis.fetch,
 }) => {
   const send = async (useResponseFormat) => {
-    const combined = combineAbortSignals(signal, timeoutMs);
+    const remaining = deadline ? Math.min(timeoutMs, deadline - Date.now()) : timeoutMs;
+    if (remaining <= 0) {
+      const err = new Error(`Desktop Motor Cortex inference timed out (${model}).`);
+      err.code = 'TIMEOUT';
+      throw err;
+    }
+    const combined = combineAbortSignals(signal, remaining);
     try {
       const body = {
         model,
@@ -287,7 +337,7 @@ const postChatCompletion = async ({
     res = await send(false);
   }
   if (!res.ok) {
-    const snippet = res.rawText.slice(0, 200).replace(/\s+/g, ' ').trim();
+    const snippet = scrubForInference(res.rawText).slice(0, 200).replace(/\s+/g, ' ').trim();
     throw new Error(`Desktop inference HTTP ${res.status} (${model}): ${snippet || 'request failed'}`);
   }
 
@@ -316,12 +366,29 @@ const callDesktopCortex = async ({
   complete = null,
   signal,
   timeoutMs = CORTEX_HTTP_TIMEOUT_MS,
+  deadline = null,
   maxTokens = 1_000,
   fetchImpl = globalThis.fetch,
 }) => {
+  const effectiveDeadline =
+    Number.isFinite(Number(deadline)) && Number(deadline) > 0
+      ? Number(deadline)
+      : Date.now() + Math.max(1, Math.round(Number(timeoutMs) || CORTEX_HTTP_TIMEOUT_MS));
+
   if (typeof complete === 'function') {
-    const res = await complete({ messages, model, signal });
-    return { text: typeof res === 'string' ? res : String(res?.text ?? ''), model: model || 'custom' };
+    const remaining = effectiveDeadline - Date.now();
+    if (remaining <= 0) {
+      const err = new Error('Desktop Motor Cortex inference timed out.');
+      err.code = 'TIMEOUT';
+      throw err;
+    }
+    const bounded = createDeadlineSignal(signal, effectiveDeadline);
+    try {
+      const res = await complete({ messages, model, signal: bounded.signal });
+      return { text: typeof res === 'string' ? res : String(res?.text ?? ''), model: model || 'custom' };
+    } finally {
+      bounded.cleanup();
+    }
   }
 
   let lastError = null;
@@ -329,6 +396,12 @@ const callDesktopCortex = async ({
     for (const candidateModel of provider.models) {
       if (signal?.aborted) {
         throw signal.reason || new Error('Desktop Motor Cortex run cancelled.');
+      }
+      const remaining = effectiveDeadline - Date.now();
+      if (remaining <= 0) {
+        const err = new Error('Desktop Motor Cortex inference timed out.');
+        err.code = 'TIMEOUT';
+        throw lastError || err;
       }
       try {
         return await postChatCompletion({
@@ -338,7 +411,8 @@ const callDesktopCortex = async ({
           messages,
           maxTokens,
           signal,
-          timeoutMs,
+          timeoutMs: Math.min(timeoutMs, remaining),
+          deadline: effectiveDeadline,
           fetchImpl,
         });
       } catch (error) {
@@ -393,7 +467,7 @@ const formatOcrForPrompt = (rawOcr) => {
   const lines = [];
   let used = 0;
   for (const item of items) {
-    const text = String(item?.text ?? item?.title ?? '').replace(/\s+/g, ' ').trim();
+    const text = scrubForInference(String(item?.text ?? item?.title ?? '')).replace(/\s+/g, ' ').trim();
     if (!text) continue;
     const frame = item?.frame;
     const coords =
@@ -413,8 +487,8 @@ const formatOcrForPrompt = (rawOcr) => {
 const formatWindowsSummary = (windows) => {
   if (!Array.isArray(windows) || windows.length === 0) return '';
   const lines = windows.slice(0, 8).map((w) => {
-    const app = String(w?.app || w?.appName || w?.ownerName || 'App').trim();
-    const title = String(w?.title || w?.name || '').trim();
+    const app = scrubForInference(String(w?.app || w?.appName || w?.ownerName || 'App')).trim();
+    const title = scrubForInference(String(w?.title || w?.name || '')).trim();
     const focused = w?.focused || w?.frontmost || w?.isFrontmost ? ' [front]' : '';
     return `- ${app}${title ? `: ${JSON.stringify(title)}` : ''}${focused}`;
   });
@@ -455,6 +529,8 @@ const enrichStepWithRefMeta = (rawStep, refMetaMap) => {
   return step;
 };
 
+const READ_OUTPUT_ACTIONS = new Set(['clipboard_get', 'locate', 'ocr']);
+
 const summarizeStepForHistory = (step, result) => {
   const action = step?.action || 'step';
   const target =
@@ -467,14 +543,17 @@ const summarizeStepForHistory = (step, result) => {
     '';
   const safeTarget = target ? ` ${JSON.stringify(scrubForInference(String(target)).slice(0, 50))}` : '';
   const status = result?.status || 'ok';
-  const detail =
-    status === 'ok'
-      ? ''
-      : result?.reason
-        ? ` (${scrubForInference(String(result.reason)).slice(0, 80)})`
-        : result?.mismatch?.reason
-          ? ` (${scrubForInference(String(result.mismatch.reason)).slice(0, 80)})`
-          : '';
+  if (status === 'ok') {
+    if (READ_OUTPUT_ACTIONS.has(action) && typeof result?.text === 'string' && result.text.trim()) {
+      const safeOutput = scrubForInference(result.text).slice(0, 300);
+      return `${action}${safeTarget} -> ok:\n${wrapUntrustedDesktopContent(safeOutput)}`;
+    }
+    return `${action}${safeTarget} -> ${status}`;
+  }
+  const rawErr = result?.reason || result?.mismatch?.reason || '';
+  const detail = rawErr
+    ? ` (${wrapUntrustedDesktopContent(scrubForInference(String(rawErr)).slice(0, 120))})`
+    : '';
   return `${action}${safeTarget} -> ${status}${detail}`;
 };
 
@@ -593,7 +672,7 @@ export const runDesktopMotorCortex = async ({
   const store = playbookStore || createDesktopPlaybookStore();
   const effectiveSources = resolveEffectiveSources(sources);
 
-  let touchedSecrets = hasSecretRef(cleanGoal) || detectSecretMaterial(params).secret;
+  let touchedSecrets = hasSecretRef(cleanGoal) || detectDesktopSecretMaterial(params).secret;
   let actionsExecuted = 0;
   const actionHistory = [];
   const executedTrajectory = [];
@@ -607,11 +686,11 @@ export const runDesktopMotorCortex = async ({
   };
 
   const checkStop = async () => {
-    if (signal?.aborted) {
+    if (signal?.aborted && signal.reason?.code === 'TAKEOVER_PAUSED') {
       return {
         stopped: true,
-        reason: 'cancelled',
-        message: signal.reason?.message || 'Desktop run cancelled.',
+        reason: 'takeover',
+        message: signal.reason?.message || 'Paused because the user took over desktop control.',
       };
     }
     if (typeof checkTakeover === 'function') {
@@ -632,23 +711,35 @@ export const runDesktopMotorCortex = async ({
         };
       }
     }
+    if (signal?.aborted) {
+      return {
+        stopped: true,
+        reason: 'cancelled',
+        message: signal.reason?.message || 'Desktop run cancelled.',
+      };
+    }
     return { stopped: false };
   };
 
+  const makeStopResult = (stop, turns = 0) =>
+    makeResult({
+      escalated: stop.reason === 'takeover',
+      escalationReason: stop.reason === 'takeover' ? 'takeover' : undefined,
+      summary: stop.message,
+      turns,
+      actionsExecuted,
+    });
+
   const initialStop = await checkStop();
   if (initialStop.stopped) {
-    return makeResult({
-      escalated: initialStop.reason === 'takeover',
-      escalationReason: initialStop.reason === 'takeover' ? 'blocked' : undefined,
-      summary: initialStop.message,
-    });
+    return makeStopResult(initialStop, 0);
   }
 
   let cachedProviders = null;
   const ensureProviders = async () => {
     if (cachedProviders !== null) return cachedProviders;
     cachedProviders = await resolveCortexProviders({
-      model: model || DESKTOP_CORTEX_DEFAULT_MODEL,
+      model: model || null,
       env,
       sources: effectiveSources,
     });
@@ -663,35 +754,53 @@ export const runDesktopMotorCortex = async ({
     error,
     recoverySnapshot,
   }) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { replacementSteps: [], reason: 'timeout' };
+    }
     const providers = typeof complete === 'function' ? [] : await ensureProviders();
     if (typeof complete !== 'function' && providers.length === 0) {
       return { replacementSteps: [], reason: 'no_inference_provider' };
     }
-    const snapText = String(recoverySnapshot?.text || '(no snapshot available)').slice(
+    const snapText = scrubForInference(String(recoverySnapshot?.text || '(no snapshot available)')).slice(
       0,
       CORTEX_MAX_SNAPSHOT_CHARS
     );
+    const stepHasSecrets = touchedSecrets || detectDesktopSecretMaterial(failedStep).secret;
+    if (stepHasSecrets) touchedSecrets = true;
+    const templateHasSecrets = originalTemplateStep ? detectDesktopSecretMaterial(originalTemplateStep).secret : false;
+    const safeTemplateJson =
+      originalTemplateStep && !templateHasSecrets
+        ? scrubForInference(JSON.stringify(originalTemplateStep))
+        : '[redacted sensitive step]';
+    const promptLines = [
+      `Playbook: ${scrubForInference(pb?.name || pb?.id || 'desktop')}`,
+      ...(stepHasSecrets
+        ? []
+        : [`Failed step #${stepIndex + 1}: ${scrubForInference(JSON.stringify(failedStep))}`]),
+      `Original template step #${stepIndex + 1}: ${safeTemplateJson}`,
+      `Error: ${wrapUntrustedDesktopContent(scrubForInference(String(error ?? '')).slice(0, 300))}`,
+      `Current desktop state:\n${wrapUntrustedDesktopContent(snapText)}`,
+    ];
     const messages = [
       { role: 'system', content: HEAL_SYSTEM_PROMPT },
       {
         role: 'user',
-        content: [
-          `Playbook: ${scrubForInference(pb?.name || pb?.id || 'desktop')}`,
-          `Failed step #${stepIndex + 1}: ${scrubForInference(JSON.stringify(failedStep))}`,
-          `Original template step: ${scrubForInference(JSON.stringify(originalTemplateStep ?? failedStep))}`,
-          `Error: ${scrubForInference(error)}`,
-          `Current desktop state:\n${wrapUntrustedDesktopContent(snapText)}`,
-        ].join('\n\n'),
+        content: promptLines.join('\n\n'),
       },
     ];
-    const remaining = Math.max(2_000, Math.min(CORTEX_HTTP_TIMEOUT_MS, deadline - Date.now()));
+    const remainingAfterProviders = deadline - Date.now();
+    if (remainingAfterProviders <= 0) {
+      return { replacementSteps: [], reason: 'timeout' };
+    }
     const res = await callDesktopCortex({
       messages,
       model,
       providers,
       complete,
       signal,
-      timeoutMs: remaining,
+      timeoutMs: Math.min(CORTEX_HTTP_TIMEOUT_MS, remainingAfterProviders),
+      deadline,
       maxTokens: 500,
       fetchImpl,
     });
@@ -704,6 +813,9 @@ export const runDesktopMotorCortex = async ({
       : parsed.step && typeof parsed.step === 'object'
         ? [parsed.step]
         : [];
+    if (steps.length > 0 && detectDesktopSecretMaterial(steps).secret) {
+      return { replacementSteps: [], reason: 'secret_tainted_replacement' };
+    }
     return { replacementSteps: steps };
   };
 
@@ -719,36 +831,44 @@ export const runDesktopMotorCortex = async ({
     }
 
     if (matchedPlaybook) {
-      const replayRes = await replayDesktopPlaybook({
-        playbook: matchedPlaybook,
-        params,
-        executeStep,
-        getSnapshot:
-          typeof getSnapshot === 'function'
-            ? (opts) => getSnapshot({ app, windowId, ...(opts || {}) })
-            : null,
-        getWindows,
-        readOnly,
-        signal,
-        onHealStep: readOnly ? null : healDesktopStep,
-      });
+      const replayBound = createDeadlineSignal(signal, deadline);
+      let replayRes;
+      try {
+        replayRes = await replayDesktopPlaybook({
+          playbook: matchedPlaybook,
+          params,
+          executeStep,
+          getSnapshot:
+            typeof getSnapshot === 'function'
+              ? (opts) => getSnapshot({ app, windowId, ...(opts || {}) })
+              : null,
+          getWindows,
+          readOnly,
+          signal: replayBound.signal,
+          onHealStep: readOnly ? null : healDesktopStep,
+        });
+      } finally {
+        replayBound.cleanup();
+      }
 
       actionsExecuted += replayRes.completed || 0;
 
+      let latestRecord = matchedPlaybook;
       if (!matchedPlaybook.builtin && matchedPlaybook.id) {
-        await store
+        const recorded = await store
           .recordOutcome(matchedPlaybook.id, {
             ok: replayRes.ok,
             durationMs: replayRes.durationMs,
             healed: replayRes.healed,
           })
-          .catch(() => {});
+          .catch(() => null);
+        if (recorded) latestRecord = recorded;
       }
 
       if (replayRes.ok) {
         if (replayRes.healed && replayRes.updatedSteps && !matchedPlaybook.builtin && !touchedSecrets) {
           await store
-            .save({ ...matchedPlaybook, steps: replayRes.updatedSteps })
+            .save({ ...latestRecord, steps: replayRes.updatedSteps })
             .catch(() => {});
         }
         return makeResult({
@@ -761,6 +881,19 @@ export const runDesktopMotorCortex = async ({
           replayUsed: true,
           playbookId: matchedPlaybook.id,
           healed: replayRes.healed,
+        });
+      }
+
+      if (replayRes.code === 'TAKEOVER_PAUSED' || signal?.reason?.code === 'TAKEOVER_PAUSED') {
+        return makeResult({
+          ok: false,
+          done: false,
+          escalated: true,
+          escalationReason: 'takeover',
+          summary: replayRes.reason || 'Paused because the user took over desktop control.',
+          turns: 0,
+          actionsExecuted,
+          replayUsed: true,
         });
       }
 
@@ -782,7 +915,7 @@ export const runDesktopMotorCortex = async ({
       }
 
       actionHistory.push(
-        `playbook "${matchedPlaybook.id}" failed (${scrubForInference(replayRes.reason || replayRes.status).slice(0, 80)}); falling back to Motor Cortex`
+        `playbook "${matchedPlaybook.id}" failed (${wrapUntrustedDesktopContent(scrubForInference(String(replayRes.reason || replayRes.status)).slice(0, 120))}); falling back to Motor Cortex`
       );
     }
   }
@@ -819,13 +952,7 @@ export const runDesktopMotorCortex = async ({
   for (let turn = 1; turn <= clampedTurns; turn += 1) {
     const stop = await checkStop();
     if (stop.stopped) {
-      return makeResult({
-        escalated: stop.reason === 'takeover',
-        escalationReason: stop.reason === 'takeover' ? 'blocked' : undefined,
-        summary: stop.message,
-        turns: turnsCompleted,
-        actionsExecuted,
-      });
+      return makeStopResult(stop, turnsCompleted);
     }
 
     if (Date.now() >= deadline) {
@@ -847,8 +974,15 @@ export const runDesktopMotorCortex = async ({
 
     const sensitive =
       typeof isSensitive === 'function'
-        ? Boolean(await Promise.resolve(isSensitive(latestSnapshot)).catch(() => false))
+        ? Boolean(
+            await Promise.resolve()
+              .then(() => isSensitive({ windowId: latestSnapshot?.window?.windowId ?? windowId }))
+              .catch(() => true)
+          )
         : Boolean(isSensitive);
+    if (sensitive) {
+      touchedSecrets = true;
+    }
 
     let windowsSummary = '';
     if (typeof getWindows === 'function') {
@@ -861,11 +995,16 @@ export const runDesktopMotorCortex = async ({
     let observationText = '';
     if (latestSnapshot) {
       if (prevSnapshot && prevSnapshot !== latestSnapshot && turn > 1) {
-        observationText = diffAxSnapshots(prevSnapshot, latestSnapshot, {
-          maxChars: CORTEX_MAX_SNAPSHOT_CHARS,
-        }).text;
+        observationText = scrubForInference(
+          diffAxSnapshots(prevSnapshot, latestSnapshot, {
+            maxChars: CORTEX_MAX_SNAPSHOT_CHARS * 2,
+          }).text
+        ).slice(0, CORTEX_MAX_SNAPSHOT_CHARS);
       } else {
-        observationText = String(latestSnapshot.text || '').slice(0, CORTEX_MAX_SNAPSHOT_CHARS);
+        observationText = scrubForInference(String(latestSnapshot.text || '')).slice(
+          0,
+          CORTEX_MAX_SNAPSHOT_CHARS
+        );
       }
     } else {
       observationText = '(no active desktop snapshot yet)';
@@ -884,17 +1023,18 @@ export const runDesktopMotorCortex = async ({
       } catch {}
     }
 
-    const combinedDesktopState = [
-      windowsSummary,
-      sensitive
-        ? '(sensitive window detected — visual/OCR capture suppressed; only scrubbed structural hints shown)\n' +
-          observationText
-        : observationText,
-      ocrBlock,
-    ]
-      .filter(Boolean)
-      .join('\n\n')
-      .slice(0, CORTEX_MAX_SNAPSHOT_CHARS + CORTEX_MAX_OCR_CHARS);
+    const combinedDesktopState = scrubForInference(
+      [
+        windowsSummary,
+        sensitive
+          ? '(sensitive window detected — visual/OCR capture suppressed; only scrubbed structural hints shown)\n' +
+            observationText
+          : observationText,
+        ocrBlock,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    ).slice(0, CORTEX_MAX_SNAPSHOT_CHARS + CORTEX_MAX_OCR_CHARS);
 
     // Deterministic barrier check (e.g., 2FA / Touch ID prompt)
     const barrier = detectDeterministicBarrier(combinedDesktopState);
@@ -935,23 +1075,36 @@ export const runDesktopMotorCortex = async ({
     ];
 
     // 3. Call fast inference model
+    const remainingBeforeLlm = deadline - Date.now();
+    if (remainingBeforeLlm <= 0) {
+      return makeResult({
+        summary: `Desktop Motor Cortex timed out after ${clampedTimeout}ms.`,
+        turns: turn,
+        actionsExecuted,
+      });
+    }
+
     let llmRes;
     try {
-      const remaining = Math.max(2_000, Math.min(CORTEX_HTTP_TIMEOUT_MS, deadline - Date.now()));
       llmRes = await callDesktopCortex({
         messages,
         model,
         providers,
         complete,
         signal,
-        timeoutMs: remaining,
+        timeoutMs: Math.min(CORTEX_HTTP_TIMEOUT_MS, remainingBeforeLlm),
+        deadline,
         maxTokens: 1_000,
         fetchImpl,
       });
     } catch (error) {
-      if (signal?.aborted) {
+      const stopOnErr = await checkStop();
+      if (stopOnErr.stopped) {
+        return makeStopResult(stopOnErr, turn);
+      }
+      if (error?.code === 'TIMEOUT' || Date.now() >= deadline) {
         return makeResult({
-          summary: 'Desktop Motor Cortex run cancelled.',
+          summary: `Desktop Motor Cortex timed out after ${clampedTimeout}ms.`,
           turns: turn,
           actionsExecuted,
         });
@@ -961,6 +1114,11 @@ export const runDesktopMotorCortex = async ({
         turns: turn,
         actionsExecuted,
       });
+    }
+
+    const stopAfterLlm = await checkStop();
+    if (stopAfterLlm.stopped) {
+      return makeStopResult(stopAfterLlm, turn);
     }
 
     // 4. Parse model decision
@@ -1043,21 +1201,40 @@ export const runDesktopMotorCortex = async ({
       duplicateBatchCount = 0;
     }
 
-    if (!touchedSecrets && detectSecretMaterial(decision.steps).secret) {
+    if (!touchedSecrets && detectDesktopSecretMaterial(decision.steps).secret) {
       touchedSecrets = true;
     }
 
-    const batchRes = await runDesktopBatch({
-      actions: decision.steps,
-      executeStep,
-      getSnapshot:
-        typeof getSnapshot === 'function'
-          ? (opts) => getSnapshot({ app, windowId, ...(opts || {}) })
-          : null,
-      getWindows,
-      readOnly,
-      signal,
-    });
+    const stopBeforeBatch = await checkStop();
+    if (stopBeforeBatch.stopped) {
+      return makeStopResult(stopBeforeBatch, turn);
+    }
+
+    if (Date.now() >= deadline) {
+      return makeResult({
+        summary: `Desktop Motor Cortex timed out after ${clampedTimeout}ms.`,
+        turns: turn,
+        actionsExecuted,
+      });
+    }
+
+    const batchBound = createDeadlineSignal(signal, deadline);
+    let batchRes;
+    try {
+      batchRes = await runDesktopBatch({
+        actions: decision.steps,
+        executeStep,
+        getSnapshot:
+          typeof getSnapshot === 'function'
+            ? (opts) => getSnapshot({ app, windowId, ...(opts || {}) })
+            : null,
+        getWindows,
+        readOnly,
+        signal: batchBound.signal,
+      });
+    } finally {
+      batchBound.cleanup();
+    }
 
     actionsExecuted += batchRes.completed || 0;
 
@@ -1075,10 +1252,26 @@ export const runDesktopMotorCortex = async ({
       }
     }
 
-    if (batchRes.cancelled || batchRes.code === 'TAKEOVER_PAUSED') {
+    if (batchRes.code === 'TAKEOVER_PAUSED' || signal?.reason?.code === 'TAKEOVER_PAUSED') {
       return makeResult({
-        escalated: batchRes.code === 'TAKEOVER_PAUSED',
-        escalationReason: batchRes.code === 'TAKEOVER_PAUSED' ? 'blocked' : undefined,
+        escalated: true,
+        escalationReason: 'takeover',
+        summary: batchRes.reason || 'Paused because the user took over desktop control.',
+        turns: turn,
+        actionsExecuted,
+      });
+    }
+
+    if (batchRes.code === 'TIMEOUT') {
+      return makeResult({
+        summary: `Desktop Motor Cortex timed out after ${clampedTimeout}ms.`,
+        turns: turn,
+        actionsExecuted,
+      });
+    }
+
+    if (batchRes.cancelled) {
+      return makeResult({
         summary: batchRes.reason || 'Desktop run stopped.',
         turns: turn,
         actionsExecuted,

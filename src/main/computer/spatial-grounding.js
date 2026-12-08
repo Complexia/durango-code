@@ -12,6 +12,7 @@ import { resolveSemanticTarget, splitQueryClauses } from './ax-tree.js';
 import { imageToLogicalPoint, isFiniteNumber, normalizeBounds, rectCenter } from './coords.js';
 import { resolveCortexProviders, scrubForInference } from '../browser/motor-cortex.js';
 import { parseSpatialGroundingResponse } from '../browser/spatial-grounding.js';
+import { resolveComputerCortexSources } from './motor-cortex.js';
 
 export const DESKTOP_SPATIAL_MIN_CONFIDENCE = 0.65;
 export const DESKTOP_SPATIAL_DEFAULT_TIMEOUT_MS = 8_000;
@@ -147,6 +148,7 @@ const findBestAxMatch = (snapshot, description) => {
     ref: preferred.ref,
     x: center.x,
     y: center.y,
+    coordSpace: 'logical',
     imageBounds: preferred.imageBounds ?? null,
     confidence: 0.95,
     label: preferred.label || preferred.name || preferred.titleText || preferred.description || '',
@@ -196,6 +198,7 @@ const findBestOcrMatch = (ocrItems, description, minConfidence) => {
         source: 'ocr',
         x: center.x,
         y: center.y,
+        coordSpace: 'logical',
         frame: frame ?? null,
         imageBounds: normalizeBounds(item.imageBounds) ?? null,
         confidence: itemConf,
@@ -246,9 +249,20 @@ export const locateDesktopTarget = async ({
       return { ok: false, found: false, reason: 'empty_description' };
     }
 
-    const threshold = isFiniteNumber(Number(minConfidence))
-      ? Number(minConfidence)
-      : DESKTOP_SPATIAL_MIN_CONFIDENCE;
+    const hasMin =
+      minConfidence !== null &&
+      minConfidence !== undefined &&
+      minConfidence !== '' &&
+      isFiniteNumber(Number(minConfidence));
+    const threshold = hasMin ? Number(minConfidence) : DESKTOP_SPATIAL_MIN_CONFIDENCE;
+
+    const evalSensitive = async (arg) => {
+      try {
+        return typeof isSensitive === 'function' ? Boolean(await isSensitive(arg)) : Boolean(isSensitive);
+      } catch {
+        return true;
+      }
+    };
 
     // Stage 1 (0ms, 0 LLM): Accessibility tree lookup
     if (snapshot) {
@@ -262,8 +276,9 @@ export const locateDesktopTarget = async ({
       return { ok: false, found: false, reason: 'aborted' };
     }
 
-    // Stage 2 (~30–60ms, 0 LLM): Local OCR lookup
-    if (typeof runOcr === 'function') {
+    // Stage 2 (~30–60ms, 0 LLM): Local OCR lookup (suppressed on sensitive windows)
+    const sensitiveBeforeOcr = await evalSensitive(snapshot);
+    if (!sensitiveBeforeOcr && typeof runOcr === 'function') {
       try {
         const rawOcr = await runOcr({ signal });
         const ocrItems = extractOcrItems(rawOcr);
@@ -282,7 +297,7 @@ export const locateDesktopTarget = async ({
 
     // Stage 3 (~300–600ms, fast vision model)
     // Strict security invariant: never send secret-tainted screenshots to an external model.
-    if (isSensitive === true) {
+    if (sensitiveBeforeOcr || (await evalSensitive(snapshot))) {
       return { ok: false, found: false, reason: 'sensitive_window_suppressed' };
     }
 
@@ -299,6 +314,10 @@ export const locateDesktopTarget = async ({
         found: false,
         reason: `capture_failed: ${error?.message ?? String(error)}`,
       };
+    }
+
+    if (frame?.suppressed === true || frame?.isSensitive === true) {
+      return { ok: false, found: false, reason: 'sensitive_window_suppressed' };
     }
 
     const imageBase64 = typeof frame?.data === 'string' ? frame.data : typeof frame?.base64 === 'string' ? frame.base64 : '';
@@ -320,10 +339,11 @@ export const locateDesktopTarget = async ({
       return { ok: false, found: false, reason: 'invalid_capture_frame' };
     }
 
+    const effectiveSources = resolveComputerCortexSources(sources);
     const providers = await resolveCortexProviders({
       model,
       env,
-      ...(sources !== undefined ? { sources } : {}),
+      sources: effectiveSources,
     });
     if (!Array.isArray(providers) || providers.length === 0) {
       return { ok: false, found: false, reason: 'no_vision_provider' };
@@ -446,6 +466,7 @@ export const locateDesktopTarget = async ({
             source: 'vision',
             x: logical.x,
             y: logical.y,
+            coordSpace: 'logical',
             imageX: parsed.x,
             imageY: parsed.y,
             confidence: parsed.confidence,

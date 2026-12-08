@@ -227,7 +227,8 @@ export const unionBounds = (list) => {
  * - `coordSpace: 'window'`: maps from window-relative logical coords using `windowBounds`.
  * - `coordSpace: 'logical'`: uses `(x, y)` directly as global logical points.
  * When `coordSpace` is omitted, uses `'image'` if `defaultCoordSpace === 'image'`
- * and `captureMeta` is available, otherwise `'logical'`.
+ * and `captureMeta` is available, `'window'` if `defaultCoordSpace === 'window'`
+ * and `windowBounds ?? captureMeta?.logicalBounds` is available, otherwise `'logical'`.
  */
 export const resolveTargetPoint = (
   target,
@@ -237,12 +238,15 @@ export const resolveTargetPoint = (
     return null;
   }
   const rawSpace = target.coordSpace === 'screen' ? 'logical' : target.coordSpace;
+  const resolvedWindowBounds = normalizeBounds(windowBounds ?? captureMeta?.logicalBounds);
   const space =
     rawSpace === 'image' || rawSpace === 'logical' || rawSpace === 'window'
       ? rawSpace
       : defaultCoordSpace === 'image' && extractCaptureMeta(captureMeta)
         ? 'image'
-        : 'logical';
+        : defaultCoordSpace === 'window' && resolvedWindowBounds
+          ? 'window'
+          : 'logical';
 
   if (space === 'image') {
     const converted = imageToLogicalPoint(target, captureMeta, { clampToBounds: clampToCapture });
@@ -250,8 +254,7 @@ export const resolveTargetPoint = (
     return { ...converted, coordSpace: 'image' };
   }
   if (space === 'window') {
-    const bounds = windowBounds ?? captureMeta?.logicalBounds;
-    const converted = windowRelativeToLogical(target, bounds);
+    const converted = windowRelativeToLogical(target, resolvedWindowBounds);
     if (!converted) return null;
     return { ...converted, coordSpace: 'window' };
   }

@@ -14,7 +14,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scriptPath = fileURLToPath(import.meta.url);
+const root = path.resolve(path.dirname(scriptPath), '..');
 export const snapshotHelperSource = path.join(root, 'native', 'snapshot-helper', 'main.swift');
 export const snapshotHelperBuildDir = path.join(root, 'native', 'snapshot-helper', 'build');
 export const snapshotHelperBinary = path.join(snapshotHelperBuildDir, 'durango-snapshot');
@@ -22,7 +23,24 @@ const minimumMacOS = '12.0';
 
 const isFresh = () => {
   try {
-    return fs.statSync(snapshotHelperBinary).mtimeMs >= fs.statSync(snapshotHelperSource).mtimeMs;
+    const binMtime = fs.statSync(snapshotHelperBinary).mtimeMs;
+    const latestInputMtime = Math.max(
+      fs.statSync(snapshotHelperSource).mtimeMs,
+      fs.statSync(scriptPath).mtimeMs
+    );
+    return binMtime >= latestInputMtime;
+  } catch {
+    return false;
+  }
+};
+
+const hasScreenCaptureKitFramework = () => {
+  try {
+    const sdkPath = execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
+    if (!sdkPath) return false;
+    return fs.existsSync(
+      path.join(sdkPath, 'System', 'Library', 'Frameworks', 'ScreenCaptureKit.framework')
+    );
   } catch {
     return false;
   }
@@ -32,6 +50,9 @@ export const buildSnapshotHelper = ({ ifNeeded = false, hostOnly = false, log = 
   if (process.platform !== 'darwin') throw new Error('The SnapShot helper only builds on macOS.');
   if (ifNeeded && isFresh()) return snapshotHelperBinary;
   fs.mkdirSync(snapshotHelperBuildDir, { recursive: true });
+  const linkerFlags = hasScreenCaptureKitFramework()
+    ? ['-Xlinker', '-weak_framework', '-Xlinker', 'ScreenCaptureKit']
+    : [];
   const arches = hostOnly ? [process.arch === 'arm64' ? 'arm64' : 'x86_64'] : ['arm64', 'x86_64'];
   const slices = arches.map((arch) => {
     const output = path.join(snapshotHelperBuildDir, `durango-snapshot-${arch}`);
@@ -43,10 +64,7 @@ export const buildSnapshotHelper = ({ ifNeeded = false, hostOnly = false, log = 
         '-O',
         '-target',
         `${arch}-apple-macos${minimumMacOS}`,
-        '-Xlinker',
-        '-weak_framework',
-        '-Xlinker',
-        'ScreenCaptureKit',
+        ...linkerFlags,
         '-o',
         output,
         snapshotHelperSource,
@@ -65,7 +83,7 @@ export const buildSnapshotHelper = ({ ifNeeded = false, hostOnly = false, log = 
   return snapshotHelperBinary;
 };
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
   buildSnapshotHelper({
     ifNeeded: process.argv.includes('--if-needed'),
     hostOnly: process.argv.includes('--host-only'),

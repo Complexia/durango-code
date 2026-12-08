@@ -221,7 +221,13 @@ const normalizeGuards = (raw) => {
 };
 
 const normalizeStepArgs = (action, args) => {
-  if (action === 'sleep') {
+  if (action === 'app') {
+    applyAlias(args, 'name', ['app']);
+    applyAlias(args, 'app_action', ['subaction', 'appAction', 'action']);
+    delete args.action;
+    applyAlias(args, 'bundle_id', ['bundleId']);
+    applyAlias(args, 'window_id', ['windowId']);
+  } else if (action === 'sleep') {
     applyAlias(args, 'ms', ['duration', 'duration_ms', 'durationMs']);
   } else if (action === 'wait_for') {
     applyAlias(args, 'text_gone', ['textGone']);
@@ -402,19 +408,19 @@ const matchesSingleWindow = (win, target) => {
 };
 
 const matchesWindowContext = (target, snapshot, windows) => {
-  const snapWin = snapshot?.window;
-  const hasSnapWin = Boolean(
-    snapWin && (snapWin.app || snapWin.title || snapWin.bundleId || snapWin.windowId)
-  );
-  if (hasSnapWin) {
-    return matchesSingleWindow(snapWin, target);
-  }
   if (Array.isArray(windows) && windows.length > 0) {
     const active = windows.filter(
       (w) => w && (w.focused === true || w.frontmost === true || w.isFrontmost === true || w.active === true)
     );
     const pool = active.length > 0 ? active : windows;
     return pool.some((w) => matchesSingleWindow(w, target));
+  }
+  const snapWin = snapshot?.window;
+  const hasSnapWin = Boolean(
+    snapWin && (snapWin.app || snapWin.title || snapWin.bundleId || snapWin.windowId)
+  );
+  if (hasSnapWin) {
+    return matchesSingleWindow(snapWin, target);
   }
   return false;
 };
@@ -466,7 +472,13 @@ export const evaluateDesktopGuards = (step, snapshot, { windows } = {}) => {
   }
 
   if (guards.if_not_text !== undefined) {
-    if (snapshot && matchesDesktopText(haystack, guards.if_not_text)) {
+    if (!snapshot) {
+      return {
+        shouldRun: false,
+        skipReason: `if_not_text ${JSON.stringify(guards.if_not_text)} could not be verified (no snapshot available)`,
+      };
+    }
+    if (matchesDesktopText(haystack, guards.if_not_text)) {
       return {
         shouldRun: false,
         skipReason: `if_not_text ${JSON.stringify(guards.if_not_text)} was present in snapshot`,
@@ -487,9 +499,13 @@ export const evaluateDesktopGuards = (step, snapshot, { windows } = {}) => {
   }
 
   if (guards.if_absent !== undefined) {
-    const hits = snapshot
-      ? resolveSemanticTarget(snapshot, guards.if_absent, { includeUnreferenced: true })
-      : [];
+    if (!snapshot) {
+      return {
+        shouldRun: false,
+        skipReason: `if_absent ${describeTarget(guards.if_absent)} could not be verified (no snapshot available)`,
+      };
+    }
+    const hits = resolveSemanticTarget(snapshot, guards.if_absent, { includeUnreferenced: true });
     if (hits.length > 0) {
       return {
         shouldRun: false,
@@ -503,14 +519,32 @@ export const evaluateDesktopGuards = (step, snapshot, { windows } = {}) => {
 
 const checkExpectOnce = (expectSpec, snapshot, windows) => {
   if (expectSpec.window_title !== undefined) {
-    const matchesSnapTitle =
-      snapshot?.window &&
-      matchesDesktopText(`${snapshot.window.title || ''} ${snapshot.window.app || ''}`, expectSpec.window_title);
-    const matchesWindowList =
-      Array.isArray(windows) &&
-      windows.some((w) => matchesSingleWindow(w, { title: expectSpec.window_title }) || matchesSingleWindow(w, expectSpec.window_title));
-    if (!matchesSnapTitle && !matchesWindowList) {
-      const actualTitle = snapshot?.window?.title || windows?.[0]?.title || '';
+    const activeWindows = Array.isArray(windows)
+      ? windows.filter(
+          (w) => w && (w.focused === true || w.active === true || w.frontmost === true || w.isFrontmost === true)
+        )
+      : [];
+    let matched = false;
+    if (activeWindows.length > 0) {
+      matched = activeWindows.some(
+        (w) =>
+          matchesSingleWindow(w, { title: expectSpec.window_title }) ||
+          matchesSingleWindow(w, expectSpec.window_title)
+      );
+    } else if (snapshot?.window) {
+      matched = matchesDesktopText(
+        `${snapshot.window.title || ''} ${snapshot.window.app || ''}`,
+        expectSpec.window_title
+      );
+    } else if (Array.isArray(windows) && windows.length > 0) {
+      matched = windows.some(
+        (w) =>
+          matchesSingleWindow(w, { title: expectSpec.window_title }) ||
+          matchesSingleWindow(w, expectSpec.window_title)
+      );
+    }
+    if (!matched) {
+      const actualTitle = activeWindows[0]?.title || snapshot?.window?.title || windows?.[0]?.title || '';
       return {
         ok: false,
         reason: `expected window title to match ${JSON.stringify(expectSpec.window_title)}, got ${JSON.stringify(actualTitle)}`,
@@ -530,7 +564,13 @@ const checkExpectOnce = (expectSpec, snapshot, windows) => {
   }
 
   if (expectSpec.text_gone !== undefined) {
-    if (snapshot && matchesDesktopText(haystack, expectSpec.text_gone)) {
+    if (!snapshot) {
+      return {
+        ok: false,
+        reason: `expected desktop text ${JSON.stringify(expectSpec.text_gone)} to disappear (no snapshot available)`,
+      };
+    }
+    if (matchesDesktopText(haystack, expectSpec.text_gone)) {
       return {
         ok: false,
         reason: `expected desktop text ${JSON.stringify(expectSpec.text_gone)} to disappear`,
@@ -551,9 +591,13 @@ const checkExpectOnce = (expectSpec, snapshot, windows) => {
   }
 
   if (expectSpec.absent !== undefined) {
-    const hits = snapshot
-      ? resolveSemanticTarget(snapshot, expectSpec.absent, { includeUnreferenced: true })
-      : [];
+    if (!snapshot) {
+      return {
+        ok: false,
+        reason: `expected element ${describeTarget(expectSpec.absent)} to be absent (no snapshot available)`,
+      };
+    }
+    const hits = resolveSemanticTarget(snapshot, expectSpec.absent, { includeUnreferenced: true });
     if (hits.length > 0) {
       return {
         ok: false,
@@ -596,16 +640,22 @@ export const evaluateDesktopExpect = async (
     if (signal?.aborted) {
       return {
         ok: false,
-        reason: 'Desktop batch cancelled while checking expect assertion.',
+        cancelled: true,
+        code: signal.reason?.code || 'ABORTED',
+        reason: signal.reason?.message || 'Desktop batch cancelled while checking expect assertion.',
         snapshot: lastSnapshot,
       };
     }
 
     let windows = null;
+    let currentSnap = null;
+    let snapshotFailed = false;
     if (needsSnapshot && typeof getSnapshot === 'function') {
       try {
-        lastSnapshot = await getSnapshot({ signal });
+        currentSnap = await getSnapshot({ signal });
+        if (currentSnap) lastSnapshot = currentSnap;
       } catch (error) {
+        snapshotFailed = true;
         lastReason = `snapshot inspection failed: ${error?.message ?? error}`;
       }
     }
@@ -617,11 +667,13 @@ export const evaluateDesktopExpect = async (
       }
     }
 
-    const check = checkExpectOnce(spec, lastSnapshot, windows);
-    if (check.ok) {
-      return { ok: true, snapshot: lastSnapshot };
+    if (!snapshotFailed) {
+      const check = checkExpectOnce(spec, currentSnap, windows);
+      if (check.ok) {
+        return { ok: true, snapshot: currentSnap || lastSnapshot };
+      }
+      lastReason = check.reason || lastReason;
     }
-    lastReason = check.reason || lastReason;
 
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
@@ -630,7 +682,9 @@ export const evaluateDesktopExpect = async (
     } catch {
       return {
         ok: false,
-        reason: 'Desktop batch cancelled while waiting for expect assertion.',
+        cancelled: true,
+        code: signal?.reason?.code || 'ABORTED',
+        reason: signal?.reason?.message || 'Desktop batch cancelled while waiting for expect assertion.',
         snapshot: lastSnapshot,
       };
     }
@@ -676,7 +730,7 @@ export const runDesktopBatch = async ({
   const startedAt = Date.now();
   const effectiveMax = Math.max(
     1,
-    Math.min(DESKTOP_SPECULATIVE_MAX_ACTIONS, Math.round(Number(maxActions) || DESKTOP_SPECULATIVE_MAX_ACTIONS))
+    Math.min(100, Math.round(Number(maxActions) || DESKTOP_SPECULATIVE_MAX_ACTIONS))
   );
 
   if (!Array.isArray(actions) || actions.length === 0) {
@@ -752,6 +806,7 @@ export const runDesktopBatch = async ({
 
     if (signal?.aborted) {
       const reason = signal.reason?.message || 'Desktop batch cancelled.';
+      const code = signal.reason?.code || 'ABORTED';
       results.push({ index: i, action: step.action, status: 'cancelled', reason });
       stepLines.push(`${i + 1}. ${step.action} CANCELLED: ${reason}`);
       const recoverySnapshot = await fetchSnapshotSafe();
@@ -760,6 +815,7 @@ export const runDesktopBatch = async ({
         failedIndex: i,
         reason,
         cancelled: true,
+        code,
         completed,
         skipped,
         results,
@@ -788,7 +844,7 @@ export const runDesktopBatch = async ({
           windowsForGuard = null;
         }
       }
-      const guardRes = evaluateDesktopGuards(step, snapForGuard, { windows: windowsForGuard });
+      const guardRes = evaluateDesktopGuards(step, snapshotStale ? null : snapForGuard, { windows: windowsForGuard });
       if (!guardRes.shouldRun) {
         skipped += 1;
         results.push({
@@ -836,7 +892,13 @@ export const runDesktopBatch = async ({
         await sleepWithSignal(ms, signal);
         res = { ok: true, text: `waited ${ms}ms` };
       } catch (error) {
-        res = { ok: false, error: error?.message ?? String(error), text: error?.message ?? String(error) };
+        res = {
+          ok: false,
+          cancelled: Boolean(signal?.aborted),
+          code: signal?.reason?.code || error?.code || (signal?.aborted ? 'ABORTED' : undefined),
+          error: error?.message ?? String(error),
+          text: error?.message ?? String(error),
+        };
       }
     } else {
       try {
@@ -844,7 +906,8 @@ export const runDesktopBatch = async ({
       } catch (error) {
         res = {
           ok: false,
-          code: error?.code,
+          cancelled: Boolean(signal?.aborted || error?.code === 'TAKEOVER_PAUSED' || error?.code === 'ABORTED'),
+          code: signal?.reason?.code || error?.code,
           error: error?.message ?? String(error),
           text: error?.message ?? String(error),
         };
@@ -856,8 +919,13 @@ export const runDesktopBatch = async ({
     const stepFailed = res?.ok === false;
     if (stepFailed) {
       const reason = String(res?.error || res?.reason || res?.text || 'Step execution failed.');
-      const isTakeoverOrAbort =
-        signal?.aborted || res?.code === 'TAKEOVER_PAUSED' || res?.code === 'ABORTED';
+      const isTakeoverOrAbort = Boolean(
+        signal?.aborted ||
+          res?.cancelled === true ||
+          res?.code === 'TAKEOVER_PAUSED' ||
+          res?.code === 'ABORTED' ||
+          signal?.reason?.code === 'TAKEOVER_PAUSED'
+      );
       if (step.optional === true && !isTakeoverOrAbort) {
         skipped += 1;
         results.push({
@@ -871,21 +939,23 @@ export const runDesktopBatch = async ({
         continue;
       }
 
-      results.push({ index: i, action: step.action, status: 'failed', reason });
-      stepLines.push(`${i + 1}. ${step.action} FAILED: ${reason}`);
+      const code = signal?.reason?.code || res?.code || (isTakeoverOrAbort ? 'ABORTED' : undefined);
+      results.push({ index: i, action: step.action, status: isTakeoverOrAbort ? 'cancelled' : 'failed', reason });
+      stepLines.push(`${i + 1}. ${step.action} ${isTakeoverOrAbort ? 'CANCELLED' : 'FAILED'}: ${reason}`);
       const recoverySnapshot = res?.snapshot || (hadStateChange ? await fetchSnapshotSafe() : currentSnapshot);
       const recoveryText = recoverySnapshot?.text ? `\n\nCurrent window state:\n${recoverySnapshot.text}` : '';
       return {
         ok: false,
         failedIndex: i,
         reason,
-        code: res?.code,
+        ...(isTakeoverOrAbort ? { cancelled: true } : {}),
+        ...(code ? { code } : {}),
         completed,
         skipped,
         results,
         recoverySnapshot,
         ...(images.length > 0 ? { images } : {}),
-        text: `Batch stopped after ${completed}/${normalizedSteps.length} steps:\n\n${stepLines.join('\n')}${recoveryText}`,
+        text: `Batch ${isTakeoverOrAbort ? 'cancelled' : 'stopped'} after ${completed}/${normalizedSteps.length} steps:\n\n${stepLines.join('\n')}${recoveryText}`,
         durationMs: Date.now() - startedAt,
       };
     }
@@ -921,7 +991,14 @@ export const runDesktopBatch = async ({
         snapshotStale = false;
       }
       if (!expectRes.ok) {
-        if (step.optional === true && !signal?.aborted) {
+        const isExpectAbort = Boolean(
+          expectRes.cancelled ||
+            signal?.aborted ||
+            expectRes.code === 'TAKEOVER_PAUSED' ||
+            expectRes.code === 'ABORTED' ||
+            signal?.reason?.code === 'TAKEOVER_PAUSED'
+        );
+        if (step.optional === true && !isExpectAbort) {
           skipped += 1;
           results.push({
             index: i,
@@ -933,6 +1010,7 @@ export const runDesktopBatch = async ({
           stepLines.push(`${i + 1}. ${step.action} SKIPPED (optional expect): ${expectRes.reason}`);
           continue;
         }
+        const code = signal?.reason?.code || expectRes.code || (isExpectAbort ? 'ABORTED' : undefined);
         const mismatch = {
           stepIndex: i,
           action: step.action,
@@ -943,23 +1021,25 @@ export const runDesktopBatch = async ({
         results.push({
           index: i,
           action: step.action,
-          status: 'expect_failed',
+          status: isExpectAbort ? 'cancelled' : 'expect_failed',
           text: res?.text ?? 'ok',
           mismatch,
         });
-        stepLines.push(`${i + 1}. ${step.action} EXPECT FAILED: ${expectRes.reason}`);
+        stepLines.push(`${i + 1}. ${step.action} ${isExpectAbort ? 'CANCELLED' : 'EXPECT FAILED'}: ${expectRes.reason}`);
         const recoveryText = recoverySnapshot?.text ? `\n\nCurrent window state:\n${recoverySnapshot.text}` : '';
         return {
           ok: false,
           failedIndex: i,
           mismatch,
           reason: expectRes.reason,
+          ...(isExpectAbort ? { cancelled: true } : {}),
+          ...(code ? { code } : {}),
           completed,
           skipped,
           results,
           recoverySnapshot,
           ...(images.length > 0 ? { images } : {}),
-          text: `Batch stopped on expect mismatch at step ${i + 1}/${normalizedSteps.length}:\n\n${stepLines.join('\n')}${recoveryText}`,
+          text: `Batch ${isExpectAbort ? 'cancelled' : 'stopped on expect mismatch'} at step ${i + 1}/${normalizedSteps.length}:\n\n${stepLines.join('\n')}${recoveryText}`,
           durationMs: Date.now() - startedAt,
         };
       }

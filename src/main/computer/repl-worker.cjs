@@ -106,24 +106,60 @@ function runComputerReplWorker(req) {
         }
         if (seen.has(value)) return '[Circular]';
         seen.add(value);
-        if (Array.isArray(value)) {
-          return value.map((item) => encodeForRpc(item, seen));
+        try {
+          if (Array.isArray(value)) {
+            return value.map((item) => encodeForRpc(item, seen));
+          }
+          const out = {};
+          for (const key of Object.keys(value)) {
+            const encoded = encodeForRpc(value[key], seen);
+            if (encoded !== undefined) out[key] = encoded;
+          }
+          return out;
+        } finally {
+          seen.delete(value);
         }
-        const out = {};
-        for (const key of Object.keys(value)) {
-          const encoded = encodeForRpc(value[key], seen);
-          if (encoded !== undefined) out[key] = encoded;
-        }
-        return out;
       };
 
       const serializeResult = (value) => {
         if (value === undefined) return { hasValue: false, valueJson: '' };
         try {
-          const encoded = encodeForRpc(value, new WeakSet());
+          const encoded = encodeForRpc(value, new Set());
           return { hasValue: true, valueJson: JSON.stringify(encoded) };
         } catch {
           return { hasValue: true, valueJson: JSON.stringify(String(value)) };
+        }
+      };
+
+      const sanitizeForFormat = (value, seen) => {
+        if (value === undefined || value === null) return value;
+        const t = typeof value;
+        if (t === 'string' || t === 'number' || t === 'boolean') return value;
+        if (t === 'bigint') return value.toString();
+        if (t !== 'object') return undefined;
+        if (Object.prototype.toString.call(value) === '[object RegExp]') return String(value);
+        if (value instanceof Error) return value.message || String(value);
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        try {
+          if (typeof value.toJSON === 'function') {
+            try {
+              return sanitizeForFormat(value.toJSON(), seen);
+            } catch {
+              // fall through
+            }
+          }
+          if (Array.isArray(value)) {
+            return value.map((item) => sanitizeForFormat(item, seen));
+          }
+          const out = {};
+          for (const key of Object.keys(value)) {
+            const sanitized = sanitizeForFormat(value[key], seen);
+            if (sanitized !== undefined) out[key] = sanitized;
+          }
+          return out;
+        } finally {
+          seen.delete(value);
         }
       };
 
@@ -135,20 +171,7 @@ function runComputerReplWorker(req) {
         if (arg instanceof Error) return arg.message || String(arg);
         if (Object.prototype.toString.call(arg) === '[object RegExp]') return String(arg);
         try {
-          const seen = new WeakSet();
-          return JSON.stringify(
-            arg,
-            (_key, val) => {
-              if (typeof val === 'bigint') return val.toString();
-              if (Object.prototype.toString.call(val) === '[object RegExp]') return String(val);
-              if (val && typeof val === 'object') {
-                if (seen.has(val)) return '[Circular]';
-                seen.add(val);
-              }
-              return val;
-            },
-            2
-          );
+          return JSON.stringify(sanitizeForFormat(arg, new Set()), null, 2);
         } catch {
           return String(arg);
         }
@@ -158,7 +181,7 @@ function runComputerReplWorker(req) {
         new Promise((resolve, reject) => {
           let payloadJson = '[]';
           try {
-            payloadJson = JSON.stringify(encodeForRpc(args, new WeakSet()));
+            payloadJson = JSON.stringify(encodeForRpc(args, new Set()));
           } catch (err) {
             reject(new Error('Could not serialize arguments for computer.' + method + ': ' + String(err && err.message ? err.message : err)));
             return;
@@ -207,60 +230,63 @@ function runComputerReplWorker(req) {
             'find query object has no recognized filter fields. Supported fields: ' + RECOGNIZED_FIND_KEYS.join(', ') + '.'
           );
         }
-        return cachedRefs
-          .filter((item) => {
-            if (query.query !== undefined) {
-              const ok =
-                matchesMatcher(item.label, query.query) ||
-                matchesMatcher(item.titleText, query.query) ||
-                matchesMatcher(item.description, query.query) ||
-                matchesMatcher(item.value, query.query) ||
-                matchesMatcher(item.role, query.query);
-              if (!ok) return false;
-            }
-            if (query.role !== undefined) {
-              if (!matchesMatcher(item.role, query.role) && !matchesMatcher(item.rawRole, query.role)) {
-                return false;
-              }
-            }
-            if (query.name !== undefined) {
-              const ok =
-                matchesMatcher(item.label, query.name) ||
-                matchesMatcher(item.titleText, query.name) ||
-                matchesMatcher(item.description, query.name);
-              if (!ok) return false;
-            }
-            if (query.title !== undefined) {
-              const ok =
-                matchesMatcher(item.label, query.title) ||
-                matchesMatcher(item.titleText, query.title) ||
-                matchesMatcher(item.description, query.title);
-              if (!ok) return false;
-            }
-            if (query.value !== undefined && !matchesMatcher(item.value, query.value)) {
+        const matched = cachedRefs.filter((item) => {
+          if (query.query !== undefined) {
+            const ok =
+              matchesMatcher(item.label, query.query) ||
+              matchesMatcher(item.titleText, query.query) ||
+              matchesMatcher(item.description, query.query) ||
+              matchesMatcher(item.value, query.query) ||
+              matchesMatcher(item.role, query.query);
+            if (!ok) return false;
+          }
+          if (query.role !== undefined) {
+            if (!matchesMatcher(item.role, query.role) && !matchesMatcher(item.rawRole, query.role)) {
               return false;
             }
-            if (query.text !== undefined) {
-              const ok =
-                matchesMatcher(item.label, query.text) ||
-                matchesMatcher(item.titleText, query.text) ||
-                matchesMatcher(item.description, query.text) ||
-                matchesMatcher(item.value, query.text);
-              if (!ok) return false;
-            }
-            if (typeof query.editable === 'boolean' && item.editable !== query.editable) return false;
-            if (typeof query.enabled === 'boolean' && item.enabled !== query.enabled) return false;
-            if (typeof query.focused === 'boolean' && item.focused !== query.focused) return false;
-            if (typeof query.popup === 'boolean' && Boolean(item.popup) !== query.popup) return false;
-            if (typeof query.offscreen === 'boolean' && Boolean(item.offscreen) !== query.offscreen) return false;
-            if (query.source !== undefined && !matchesMatcher(item.source || 'ax', query.source)) return false;
-            if (query.action !== undefined) {
-              const actions = Array.isArray(item.actions) ? item.actions : [];
-              if (!actions.some((action) => matchesMatcher(action, query.action))) return false;
-            }
-            return true;
-          })
-          .map((item) => JSON.parse(JSON.stringify(item)));
+          }
+          if (query.name !== undefined) {
+            const ok =
+              matchesMatcher(item.label, query.name) ||
+              matchesMatcher(item.titleText, query.name) ||
+              matchesMatcher(item.description, query.name);
+            if (!ok) return false;
+          }
+          if (query.title !== undefined) {
+            const ok =
+              matchesMatcher(item.label, query.title) ||
+              matchesMatcher(item.titleText, query.title) ||
+              matchesMatcher(item.description, query.title);
+            if (!ok) return false;
+          }
+          if (query.value !== undefined && !matchesMatcher(item.value, query.value)) {
+            return false;
+          }
+          if (query.text !== undefined) {
+            const ok =
+              matchesMatcher(item.label, query.text) ||
+              matchesMatcher(item.titleText, query.text) ||
+              matchesMatcher(item.description, query.text) ||
+              matchesMatcher(item.value, query.text);
+            if (!ok) return false;
+          }
+          if (typeof query.editable === 'boolean' && item.editable !== query.editable) return false;
+          if (typeof query.enabled === 'boolean' && item.enabled !== query.enabled) return false;
+          if (typeof query.focused === 'boolean' && item.focused !== query.focused) return false;
+          if (typeof query.popup === 'boolean' && Boolean(item.popup) !== query.popup) return false;
+          if (typeof query.offscreen === 'boolean' && Boolean(item.offscreen) !== query.offscreen) return false;
+          if (query.source !== undefined && !matchesMatcher(item.source || 'ax', query.source)) return false;
+          if (query.action !== undefined) {
+            const actions = Array.isArray(item.actions) ? item.actions : [];
+            if (!actions.some((action) => matchesMatcher(action, query.action))) return false;
+          }
+          return true;
+        });
+        const sliced =
+          Number.isInteger(query.nth) && query.nth >= 0
+            ? (matched[query.nth] ? [matched[query.nth]] : [])
+            : matched;
+        return sliced.map((item) => JSON.parse(JSON.stringify(item)));
       };
 
       const assertVmActive = () => {

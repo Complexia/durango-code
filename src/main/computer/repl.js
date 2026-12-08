@@ -100,7 +100,9 @@ const isSemanticQueryTarget = (target) => {
 
 const RECOGNIZED_WAIT_WINDOW_KEYS = Object.freeze(['windowTitle', 'app']);
 const RECOGNIZED_WAIT_AX_KEYS = Object.freeze([
+  'query',
   'role',
+  'name',
   'title',
   'value',
   'text',
@@ -108,6 +110,10 @@ const RECOGNIZED_WAIT_AX_KEYS = Object.freeze([
   'enabled',
   'focused',
   'action',
+  'popup',
+  'source',
+  'offscreen',
+  'nth',
 ]);
 
 const MODIFIER_ALIASES = {
@@ -135,7 +141,8 @@ const KEY_ALIASES = {
   spacebar: 'Space',
   backspace: 'Backspace',
   delete: 'Delete',
-  del: 'Delete',
+  del: 'ForwardDelete',
+  forwarddelete: 'ForwardDelete',
   up: 'ArrowUp',
   arrowup: 'ArrowUp',
   down: 'ArrowDown',
@@ -293,6 +300,7 @@ const normalizeWindowList = (listing) => {
     bundleId: win.bundleId ?? '',
     title: win.title ?? '',
     layer: win.layer ?? 0,
+    alpha: win.alpha ?? 1,
     onScreen: win.onScreen !== false,
     focused: win.focused === true || (activePid !== null && win.pid === activePid),
     active: activePid !== null && win.pid === activePid,
@@ -643,7 +651,14 @@ export const createComputerReplManager = ({
       }
       const { windows } = await fetchLiveWindows(call);
       const covering = windows.find(
-        (w) => w.onScreen !== false && (w.layer ?? 0) === 0 && w.bounds && pointInBounds(point, w.bounds)
+        (w) =>
+          w.onScreen !== false &&
+          (w.layer ?? 0) >= 0 &&
+          (w.layer ?? 0) <= 101 &&
+          (w.alpha ?? 1) > 0.01 &&
+          w.app !== 'Window Server' &&
+          w.bounds &&
+          pointInBounds(point, w.bounds)
       );
       if (!covering) {
         throwScopeDenied(
@@ -670,6 +685,32 @@ export const createComputerReplManager = ({
       }
       assertAllowedDescriptor({ app: activeWin.app, bundleId: activeWin.bundleId }, settings);
       return activeWin;
+    };
+
+    const verifyLiveWindowOrDisplayScope = async ({ windowId, displayId }, settings, call, label = 'operation') => {
+      if (settings.scopeMode !== 'allowed-apps') return null;
+      const { windows } = await fetchLiveWindows(call);
+      if (displayId !== undefined && displayId !== null) {
+        const onDisplay = windows.filter(
+          (w) => w.onScreen !== false && (w.displayId === null || w.displayId === displayId)
+        );
+        if (onDisplay.length === 0) {
+          throwScopeDenied(`No allowed app window found on display #${displayId} for ${label} in Allowed apps mode.`);
+        }
+        for (const w of onDisplay) {
+          assertAllowedDescriptor({ app: w.app, bundleId: w.bundleId }, settings);
+        }
+        return onDisplay[0];
+      }
+      const match =
+        windowId !== undefined && windowId !== null ? windows.find((w) => w.windowId === windowId) : null;
+      if (!match) {
+        throwScopeDenied(
+          `Cannot verify target window for ${label} in Allowed apps mode. Take a fresh computer.snapshot() of an allowed app.`
+        );
+      }
+      assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
+      return match;
     };
 
     const withAllowedApps = (payload, settings) => {
@@ -701,17 +742,21 @@ export const createComputerReplManager = ({
           const requestedWinId =
             target.windowId !== undefined && target.windowId !== null ? target.windowId : null;
           const matchingCaptureMeta =
-            requestedWinId !== null && session.captureMeta && session.captureMeta.windowId !== requestedWinId
-              ? null
+            requestedWinId !== null
+              ? session.captureMeta?.windowId === requestedWinId
+                ? session.captureMeta
+                : null
               : session.captureMeta;
           const matchingWindowBounds =
-            requestedWinId !== null && session.lastWindow && session.lastWindow.windowId !== requestedWinId
-              ? null
+            requestedWinId !== null
+              ? session.lastWindow?.windowId === requestedWinId
+                ? session.lastWindow.bounds ?? null
+                : null
               : session.lastWindow?.bounds ?? null;
           const pt = resolveTargetPoint(target, {
-            captureMeta: matchingCaptureMeta ?? session.captureMeta,
-            windowBounds: matchingWindowBounds ?? session.lastWindow?.bounds ?? null,
-            defaultCoordSpace: target.coordSpace ?? (session.captureMeta ? 'image' : 'logical'),
+            captureMeta: matchingCaptureMeta,
+            windowBounds: matchingWindowBounds,
+            defaultCoordSpace: target.coordSpace ?? (matchingCaptureMeta ? 'image' : 'logical'),
           });
           if (!pt) throw new Error('Could not resolve coordinates to screen points.');
           return { kind: 'point', x: pt.x, y: pt.y, coordSpace: pt.coordSpace };
@@ -796,33 +841,52 @@ export const createComputerReplManager = ({
       return { kind: 'ref', entry: hits[0] };
     };
 
-    const ensureRefScrolledIntoView = async (entry, call) => {
+    const ensureRefScrolledIntoView = async (entry, call, settings, { throwOnError = false } = {}) => {
       if (!entry || !entry.offscreen) return entry;
-      const axPayload = {
-        handleId: entry.handleId,
-        pid: entry.pid,
-        windowId: entry.windowId,
-        windowBounds: entry.windowBounds,
-        title: entry.title || undefined,
-        path: entry.path,
-        expectedRole: entry.rawRole,
-        expectedTitle: entry.titleText || entry.label || undefined,
-      };
+      const axPayload = withAllowedApps(
+        {
+          handleId: entry.handleId,
+          pid: entry.pid,
+          windowId: entry.windowId,
+          windowBounds: entry.windowBounds,
+          title: entry.title || undefined,
+          path: entry.path,
+          expectedRole: entry.rawRole,
+          expectedTitle: entry.titleText || entry.label || undefined,
+          popup: entry.popup === true,
+        },
+        settings ?? normalizeDesktopControlSettings(getSettings())
+      );
       try {
         let res = null;
         if (typeof driver.axScrollIntoView === 'function') {
           res = await driver.axScrollIntoView(axPayload, { signal: call.signal });
         } else if (Array.isArray(entry.actions) && entry.actions.includes('AXScrollToVisible')) {
           res = await driver.axAction({ ...axPayload, action: 'AXScrollToVisible' }, { signal: call.signal });
+        } else if (throwOnError) {
+          throw new Error(`Scroll-into-view is not supported for ${entry.ref}.`);
         }
         assertActive(call);
+        if (res?.stale === true) {
+          if (throwOnError) {
+            const err = new Error(
+              `Stale element ${entry.ref}: ${res.error || 'element changed or moved'}. Take a fresh computer.snapshot() before acting.`
+            );
+            err.code = 'STALE_REF';
+            throw err;
+          }
+          return entry;
+        }
+        if (res && res.ok === false && throwOnError) {
+          throw new Error(`AXScrollToVisible failed for ${entry.ref}: ${res.error || 'unknown error'}.`);
+        }
         const nextFrame = normalizeBounds(res?.frame);
         if (nextFrame && nextFrame.width > 0 && nextFrame.height > 0) {
           const nextCenter = rectCenter(nextFrame);
           return { ...entry, frame: nextFrame, logicalCenter: nextCenter, offscreen: false };
         }
       } catch (err) {
-        if (call.signal?.aborted) throw err;
+        if (call.signal?.aborted || throwOnError) throw err;
       }
       return entry;
     };
@@ -854,11 +918,11 @@ export const createComputerReplManager = ({
       if (session.sensitiveWindows.has('global')) {
         return 'Screenshot suppressed: a secret ref was typed into a non-password or unknown field in this session, so an unmasked screenshot could expose the secret. Use an accessibility snapshot (`screenshot: false`) or reset the REPL after navigating away.';
       }
+      if (displayId !== null && displayId !== undefined) {
+        return 'Full-display screenshot suppressed: a secret ref was recently typed into a non-password field in a window during this session, so an unmasked display capture could expose the secret. Use an accessibility snapshot (`screenshot: false`) or target a different window.';
+      }
       if (windowId !== null && windowId !== undefined && session.sensitiveWindows.has(`window:${windowId}`)) {
         return `Screenshot suppressed for window #${windowId}: a secret ref was recently typed into a non-password field in this window, so an unmasked screenshot could expose the secret. Use an accessibility snapshot (\`screenshot: false\`) or reset the REPL after navigating away.`;
-      }
-      if ((windowId === null || windowId === undefined) && (displayId !== null && displayId !== undefined)) {
-        return 'Full-display screenshot suppressed: a secret ref was recently typed into a non-password field in a window during this session, so an unmasked display capture could expose the secret. Use an accessibility snapshot (`screenshot: false`) or target a different window.';
       }
       if (windowId === null || windowId === undefined) {
         return 'Full-display screenshot suppressed: a secret ref was recently typed into a non-password field during this session, so an unmasked capture could expose the secret.';
@@ -929,8 +993,8 @@ export const createComputerReplManager = ({
         windowId: res.windowId ?? (hasWindowId ? opts.windowId : null),
         displayId: res.displayId ?? (hasDisplayId ? opts.displayId : null),
       };
-      session.captureMeta = captureMeta;
       if (opts.attachToCall !== false) {
+        session.captureMeta = captureMeta;
         call.images.push({ data: image.data, mimeType: image.mimeType });
       }
       return {
@@ -996,7 +1060,9 @@ export const createComputerReplManager = ({
           button === 'left' &&
           count === 1 &&
           modifiers.length === 0 &&
-          ((Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId)) &&
+          (entry.popup === true
+            ? Number.isInteger(entry.handleId)
+            : (Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId)) &&
           Array.isArray(entry.actions) &&
           entry.actions.includes('AXPress');
 
@@ -1013,6 +1079,7 @@ export const createComputerReplManager = ({
                 path: entry.path,
                 expectedRole: entry.rawRole,
                 expectedTitle: entry.titleText || entry.label || undefined,
+                popup: entry.popup === true,
                 action: 'AXPress',
               },
               settings
@@ -1038,7 +1105,7 @@ export const createComputerReplManager = ({
         }
 
         if (entry.offscreen) {
-          entry = await ensureRefScrolledIntoView(entry, call);
+          entry = await ensureRefScrolledIntoView(entry, call, settings);
         }
         if (!entry.logicalCenter) {
           throw new Error(`Element ${entry.ref} has no screen frame for fallback click.`);
@@ -1136,17 +1203,21 @@ export const createComputerReplManager = ({
           }
           throw new Error(`No visible window found for app "${opts.app.trim()}".`);
         }
-        session.lastWindow = targetWindow;
       } else if (hasDisplayId) {
         if (wantAx) {
           const { activePid, windows } = await fetchLiveWindows(call);
           targetWindow = pickTargetWindow(windows, activePid, { displayId: opts.displayId });
-          if (targetWindow) session.lastWindow = targetWindow;
         }
       } else {
         const { activePid, windows } = await fetchLiveWindows(call);
         targetWindow = pickTargetWindow(windows, activePid);
-        if (targetWindow) session.lastWindow = targetWindow;
+      }
+
+      if (opts?.ephemeral !== true && targetWindow) {
+        session.lastWindow = targetWindow;
+        if (!wantScreenshot && session.captureMeta && session.captureMeta.windowId !== targetWindow.windowId) {
+          session.captureMeta = null;
+        }
       }
 
       const prevSnapshot = opts?.diff === true ? session.refStore.getLatestSnapshot() : null;
@@ -1210,6 +1281,7 @@ export const createComputerReplManager = ({
         return {
           text,
           refs: [],
+          ...(opts?.includeItems === true ? { items: [] } : {}),
           window: targetWindow ? { ...targetWindow } : null,
           image:
             shot && !shot.suppressed
@@ -1266,6 +1338,7 @@ export const createComputerReplManager = ({
         maxChars: opts?.maxChars,
         refStore: session.refStore,
         ephemeral: opts?.ephemeral === true,
+        carryForwardFrom: opts?.diff === true && prevSnapshot && opts?.ephemeral !== true ? prevSnapshot : null,
         notes,
       });
 
@@ -1283,6 +1356,7 @@ export const createComputerReplManager = ({
         isDiff,
         ocrUsed,
         refs: snap.refs.map(summarizeRef),
+        ...(opts?.includeItems === true ? { items: snap.items } : {}),
         window: { ...snap.window },
         truncated: snap.truncated,
         image:
@@ -1340,12 +1414,26 @@ export const createComputerReplManager = ({
           const rawAction = String(rawOpts.action).trim().toLowerCase();
           const normalizedAction = rawAction === 'activate' ? 'focus' : rawAction;
           const opts = { ...rawOpts, action: normalizedAction };
+          const rawNameStr = typeof opts.name === 'string' && opts.name.trim().length > 0 ? opts.name.trim() : null;
+          const rawAppStr = typeof opts.app === 'string' && opts.app.trim().length > 0 ? opts.app.trim() : null;
+          if (rawNameStr && rawAppStr && normalizeAppToken(rawNameStr) !== normalizeAppToken(rawAppStr)) {
+            throw new Error(`Ambiguous computer.app target: name "${rawNameStr}" conflicts with app "${rawAppStr}".`);
+          }
+          if (!rawNameStr && rawAppStr) {
+            opts.name = rawAppStr;
+          }
+          delete opts.app;
           if (settings.scopeMode === 'allowed-apps') {
             const hasWindowId = opts.windowId !== undefined && opts.windowId !== null;
             const hasPid = opts.pid !== undefined && opts.pid !== null;
             const hasName = typeof opts.name === 'string' && opts.name.trim().length > 0;
             const hasBundleId = typeof opts.bundleId === 'string' && opts.bundleId.trim().length > 0;
 
+            if (hasWindowId && normalizedAction !== 'focus-window') {
+              throwScopeDenied(
+                `windowId is only supported for action "focus-window" in Allowed apps mode (got "${normalizedAction}").`
+              );
+            }
             if (!hasWindowId && !hasPid && !hasName && !hasBundleId) {
               throwScopeDenied(
                 'computer.app requires an explicit name, bundleId, pid, or windowId in Allowed apps mode.'
@@ -1392,8 +1480,10 @@ export const createComputerReplManager = ({
             'screen',
             `${opts.action} ${opts.name || opts.bundleId || `window #${opts.windowId ?? opts.pid ?? ''}`}`
           );
-          const res = await driver.app(opts, { signal: call.signal });
+          const res = await driver.app(withAllowedApps(opts, settings), { signal: call.signal });
           assertActive(call);
+          session.lastWindow = null;
+          session.captureMeta = null;
           return { ok: true, pid: res.pid ?? null, app: res.app ?? null, bundleId: res.bundleId ?? null };
         }
 
@@ -1471,8 +1561,14 @@ export const createComputerReplManager = ({
           const to = args[1];
           const opts = args[2] ?? {};
           const settings = assertMutating(call);
-          const start = resolveTarget(from);
-          const end = resolveTarget(to);
+          const start = await resolveTargetWithSemantics(call, from, {
+            windowId: opts?.windowId ?? from?.windowId,
+            app: opts?.app ?? from?.app,
+          });
+          const end = await resolveTargetWithSemantics(call, to, {
+            windowId: opts?.windowId ?? to?.windowId,
+            app: opts?.app ?? to?.app,
+          });
           const startPt = start.kind === 'ref' ? start.entry.logicalCenter : { x: start.x, y: start.y };
           const endPt = end.kind === 'ref' ? end.entry.logicalCenter : { x: end.x, y: end.y };
           if (!startPt || !endPt) throw new Error('drag requires valid start and end coordinates or framed refs.');
@@ -1541,7 +1637,9 @@ export const createComputerReplManager = ({
           if (resolved?.kind === 'ref' && options?.intoView === true) {
             await verifyLiveRefScope(resolved.entry, settings, call);
             recordAction(call, 'background', `Scroll into view ${resolved.entry.label || resolved.entry.ref}`);
-            const updated = await ensureRefScrolledIntoView({ ...resolved.entry, offscreen: true }, call);
+            const updated = await ensureRefScrolledIntoView({ ...resolved.entry, offscreen: true }, call, settings, {
+              throwOnError: true,
+            });
             return {
               ok: true,
               method: 'ax-scroll-into-view',
@@ -1619,12 +1717,20 @@ export const createComputerReplManager = ({
                 (entry.subrole && stripAxPrefix(entry.subrole) === 'SecureTextField'))
           );
 
+          let markedSensitive = false;
           const noteSensitiveIfNeeded = () => {
             if (!usedSecret || isPasswordField) return false;
-            markWindowSensitive({
-              windowId: entry?.windowId ?? session.lastWindow?.windowId ?? null,
-              app: entry?.app ?? session.lastWindow?.app ?? '',
-            });
+            if (!markedSensitive) {
+              if (!entry) {
+                markWindowSensitive({ windowId: null, app: '' });
+              } else {
+                markWindowSensitive({
+                  windowId: entry.windowId ?? null,
+                  app: entry.app ?? '',
+                });
+              }
+              markedSensitive = true;
+            }
             return true;
           };
 
@@ -1634,7 +1740,9 @@ export const createComputerReplManager = ({
             entry.editable &&
             opts?.paste !== true &&
             opts?.physical !== true &&
-            ((Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId));
+            (entry.popup === true
+              ? Number.isInteger(entry.handleId)
+              : (Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId));
 
           if (canAxSetValue) {
             let nextValue = resolvedText;
@@ -1654,6 +1762,7 @@ export const createComputerReplManager = ({
                       path: entry.path,
                       expectedRole: entry.rawRole,
                       expectedTitle: entry.titleText || entry.label || undefined,
+                      popup: entry.popup === true,
                     },
                     settings
                   ),
@@ -1678,6 +1787,7 @@ export const createComputerReplManager = ({
             }
 
             if (!skipAxSetValue) {
+              noteSensitiveIfNeeded();
               recordAction(call, 'background', `Set value on ${entry.role} "${entry.label || entry.ref}"`);
               const axRes = await driver.axSetValue(
                 withAllowedApps(
@@ -1690,6 +1800,7 @@ export const createComputerReplManager = ({
                     path: entry.path,
                     expectedRole: entry.rawRole,
                     expectedTitle: entry.titleText || entry.label || undefined,
+                    popup: entry.popup === true,
                     value: nextValue,
                   },
                   settings
@@ -1698,7 +1809,6 @@ export const createComputerReplManager = ({
               );
               assertActive(call);
               if (axRes?.ok) {
-                const markedSensitive = noteSensitiveIfNeeded();
                 let submitMethod = null;
                 if (opts?.submit === true) {
                   const supportsAxConfirm = Array.isArray(entry.actions) && entry.actions.includes('AXConfirm');
@@ -1714,6 +1824,7 @@ export const createComputerReplManager = ({
                             path: entry.path,
                             expectedRole: entry.rawRole,
                             expectedTitle: entry.titleText || entry.label || undefined,
+                            popup: entry.popup === true,
                             action: 'AXConfirm',
                           },
                           settings
@@ -1777,17 +1888,19 @@ export const createComputerReplManager = ({
           }
 
           if (entry?.offscreen) {
-            entry = await ensureRefScrolledIntoView(entry, call);
+            entry = await ensureRefScrolledIntoView(entry, call, settings);
           }
 
           const shouldUsePaste =
             opts?.paste === true ||
-            (opts?.paste !== false &&
+            (!usedSecret &&
+              opts?.paste !== false &&
               opts?.physical !== true &&
               (resolvedText.length >= AUTO_PASTE_MIN_LENGTH || /[\r\n]/.test(resolvedText)) &&
               typeof driver.clipboardGet === 'function' &&
               typeof driver.clipboardSet === 'function');
 
+          noteSensitiveIfNeeded();
           recordAction(call, 'screen', usedSecret ? 'Type [secret]' : `Type ${resolvedText.length} chars`);
 
           // Fast path: execute focus + click + clear + paste/type + submit in ONE native daemon RPC.
@@ -1798,7 +1911,10 @@ export const createComputerReplManager = ({
             !usedSecret
           ) {
             const batchSteps = [];
-            if (entry?.pid) batchSteps.push({ op: 'focus', pid: entry.pid });
+            if (entry?.pid) {
+              batchSteps.push({ op: 'focus', pid: entry.pid });
+              batchSteps.push({ op: 'sleep', ms: 30 });
+            }
             if (entry?.logicalCenter) {
               batchSteps.push({ op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 });
               batchSteps.push({ op: 'sleep', ms: 20 });
@@ -1825,18 +1941,18 @@ export const createComputerReplManager = ({
               { signal: call.signal }
             );
             assertActive(call);
-            if (batchRes?.ok) {
-              const markedSensitive = noteSensitiveIfNeeded();
-              return {
-                ok: true,
-                method: shouldUsePaste ? 'paste' : 'cgevent',
-                batched: true,
-                ...(entry ? { ref: entry.ref } : {}),
-                length: resolvedText.length,
-                secret: usedSecret,
-                ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
-              };
+            if (!batchRes?.ok) {
+              throw new Error(batchRes?.error || 'inputBatch failed.');
             }
+            return {
+              ok: true,
+              method: shouldUsePaste ? 'paste' : 'cgevent',
+              batched: true,
+              ...(entry ? { ref: entry.ref } : {}),
+              length: resolvedText.length,
+              secret: usedSecret,
+              ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
+            };
           }
 
           if (entry) {
@@ -1906,6 +2022,7 @@ export const createComputerReplManager = ({
                 await driver.input(withAllowedApps({ op: 'press', key: 'v', modifiers: ['cmd'] }, settings), {
                   signal: call.signal,
                 });
+                await abortableSleep(80, call.signal);
               } finally {
                 if (previousClipboard !== null) {
                   await driver.clipboardSet(previousClipboard, { expectedChangeCount }).catch(() => {});
@@ -1929,8 +2046,6 @@ export const createComputerReplManager = ({
             );
             assertActive(call);
           }
-
-          const markedSensitive = noteSensitiveIfNeeded();
 
           if (opts?.submit === true) {
             await abortableSleep(25, call.signal);
@@ -1963,6 +2078,18 @@ export const createComputerReplManager = ({
             if (!field || typeof field !== 'object') {
               throw new Error('Each field in computer.fill must be an object.');
             }
+            const hasTarget = Boolean(
+              (typeof field.ref === 'string' && field.ref.trim()) ||
+                field.query !== undefined ||
+                field.name !== undefined ||
+                field.title !== undefined ||
+                field.role !== undefined
+            );
+            if (!hasTarget) {
+              throw new Error(
+                'Each field in computer.fill must specify a target (`ref`, `query`, `name`, `title`, or `role`).'
+              );
+            }
             const value = field.value ?? field.text ?? '';
             const typeOpts = {
               ...(field.ref ? { ref: field.ref } : {}),
@@ -1970,7 +2097,23 @@ export const createComputerReplManager = ({
               ...(field.name !== undefined ? { name: field.name } : {}),
               ...(field.title !== undefined ? { title: field.title } : {}),
               ...(field.role !== undefined ? { role: field.role } : {}),
+              ...(typeof field.editable === 'boolean' ? { editable: field.editable } : {}),
               ...(Number.isInteger(field.nth) ? { nth: field.nth } : {}),
+              ...(field.windowId !== undefined
+                ? { windowId: field.windowId }
+                : opts?.windowId !== undefined
+                  ? { windowId: opts.windowId }
+                  : {}),
+              ...(field.app !== undefined
+                ? { app: field.app }
+                : opts?.app !== undefined
+                  ? { app: opts.app }
+                  : {}),
+              ...(Number.isFinite(field.delayMs)
+                ? { delayMs: field.delayMs }
+                : Number.isFinite(opts?.delayMs)
+                  ? { delayMs: opts.delayMs }
+                  : {}),
               clear: field.clear !== false,
               ...(field.paste !== undefined ? { paste: field.paste } : {}),
               ...(field.physical === true ? { physical: true } : {}),
@@ -1979,10 +2122,26 @@ export const createComputerReplManager = ({
             const res = await dispatchRpc(call, 'type', [String(value), typeOpts]);
             results.push(res);
           }
-          if (opts?.submit === true && !fields[fields.length - 1]?.submit) {
+          let submitResult = null;
+          if (typeof opts?.submitRef === 'string' && opts.submitRef.trim()) {
+            submitResult = await doClick(call, opts.submitRef.trim(), {
+              windowId: opts?.windowId,
+              app: opts?.app,
+            });
+          } else if (opts?.submitQuery !== undefined && opts.submitQuery !== null) {
+            submitResult = await doClick(call, opts.submitQuery, {
+              windowId: opts?.windowId,
+              app: opts?.app,
+            });
+          } else if (opts?.submit === true && !fields[fields.length - 1]?.submit) {
             await dispatchRpc(call, 'press', ['Enter']);
           }
-          return { ok: true, filled: results.length, results };
+          return {
+            ok: true,
+            filled: results.length,
+            results,
+            ...(submitResult ? { submitResult } : {}),
+          };
         }
 
         case 'select': {
@@ -2033,11 +2192,71 @@ export const createComputerReplManager = ({
           if (typeof driver.menu !== 'function') {
             throw new Error('Native menu bar automation is not supported by this helper driver.');
           }
-          const pid = Number.isInteger(opts?.pid) ? opts.pid : session.lastWindow?.pid;
-          const bundleId = opts?.bundleId ?? session.lastWindow?.bundleId;
-          const name = opts?.name ?? session.lastWindow?.app;
+          const explicitPid = Number.isInteger(opts?.pid) ? opts.pid : undefined;
+          const explicitBundleId =
+            typeof opts?.bundleId === 'string' && opts.bundleId.trim() ? opts.bundleId.trim() : undefined;
+          const rawOptName = typeof opts?.name === 'string' && opts.name.trim() ? opts.name.trim() : undefined;
+          const rawOptApp = typeof opts?.app === 'string' && opts.app.trim() ? opts.app.trim() : undefined;
+          if (rawOptName && rawOptApp && normalizeAppToken(rawOptName) !== normalizeAppToken(rawOptApp)) {
+            throw new Error(`Ambiguous computer.menu target: name "${rawOptName}" conflicts with app "${rawOptApp}".`);
+          }
+          const explicitName = rawOptName ?? rawOptApp;
+          const hasExplicitTarget =
+            explicitPid !== undefined || explicitBundleId !== undefined || explicitName !== undefined;
+
+          const pid = hasExplicitTarget ? explicitPid : session.lastWindow?.pid;
+          const bundleId = hasExplicitTarget ? explicitBundleId : session.lastWindow?.bundleId;
+          const name = hasExplicitTarget ? explicitName : session.lastWindow?.app;
+
           if (settings.scopeMode === 'allowed-apps') {
-            assertAllowedDescriptor({ app: name, bundleId }, settings);
+            if (pid === undefined && !bundleId && !name) {
+              throwScopeDenied('computer.menu requires an allowed target app in Allowed apps mode.');
+            }
+            if (name) assertAllowedDescriptor({ app: name }, settings);
+            if (bundleId) assertAllowedDescriptor({ bundleId }, settings);
+            const { windows } = await fetchLiveWindows(call);
+            if (pid !== undefined) {
+              const match = windows.find((w) => w.pid === pid);
+              if (!match) {
+                throwScopeDenied(
+                  `Cannot verify target pid ${pid} for computer.menu in Allowed apps mode (not found).`
+                );
+              }
+              assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
+              if (name && normalizeAppToken(match.app) !== normalizeAppToken(name)) {
+                throwScopeDenied(
+                  `Ambiguous computer.menu target: name "${name}" does not match pid ${pid} (${match.app}).`
+                );
+              }
+              if (bundleId && match.bundleId && match.bundleId.toLowerCase() !== bundleId.toLowerCase()) {
+                throwScopeDenied(
+                  `Ambiguous computer.menu target: bundleId "${bundleId}" does not match pid ${pid} (${match.bundleId}).`
+                );
+              }
+            } else {
+              const liveMatch = windows.find(
+                (w) =>
+                  (bundleId && w.bundleId && w.bundleId.toLowerCase() === bundleId.toLowerCase()) ||
+                  (name && normalizeAppToken(w.app) === normalizeAppToken(name))
+              );
+              if (!liveMatch) {
+                throwScopeDenied(
+                  `Cannot verify target app "${name || bundleId}" for computer.menu in Allowed apps mode (not running).`
+                );
+              }
+              assertAllowedDescriptor({ app: liveMatch.app, bundleId: liveMatch.bundleId }, settings);
+              if (name && bundleId) {
+                const byName = windows.find((w) => normalizeAppToken(w.app) === normalizeAppToken(name));
+                const byBundle = windows.find(
+                  (w) => w.bundleId && w.bundleId.toLowerCase() === bundleId.toLowerCase()
+                );
+                if (byName && byBundle && !sameAppIdentity(byName, byBundle)) {
+                  throwScopeDenied(
+                    `Ambiguous computer.menu target: name "${name}" and bundleId "${bundleId}" refer to different apps.`
+                  );
+                }
+              }
+            }
           }
           recordAction(call, 'background', `Menu ${pathList.join(' → ')}`);
           const res = await driver.menu(
@@ -2059,14 +2278,37 @@ export const createComputerReplManager = ({
           if (typeof driver.selectFile !== 'function') {
             throw new Error('Native file picker automation is not supported by this helper driver.');
           }
-          const pid = Number.isInteger(opts?.pid) ? opts.pid : session.lastWindow?.pid;
-          const windowId = Number.isInteger(opts?.windowId) ? opts.windowId : session.lastWindow?.windowId;
+          const pid = Number.isInteger(opts?.pid) ? opts.pid : undefined;
+          const windowId = Number.isInteger(opts?.windowId) ? opts.windowId : undefined;
           if (settings.scopeMode === 'allowed-apps') {
-            await verifyLiveActiveAppScope(settings, call);
+            if (pid !== undefined || windowId !== undefined) {
+              const { windows } = await fetchLiveWindows(call);
+              const match = windows.find((w) => (windowId !== undefined ? w.windowId === windowId : w.pid === pid));
+              if (!match) {
+                throwScopeDenied(
+                  `Cannot verify target ${windowId !== undefined ? `window #${windowId}` : `pid ${pid}`} for computer.selectFile in Allowed apps mode (not found).`
+                );
+              }
+              if (windowId !== undefined && pid !== undefined && match.pid !== pid) {
+                throwScopeDenied(
+                  `Ambiguous computer.selectFile target: window #${windowId} belongs to pid ${match.pid}, not ${pid}.`
+                );
+              }
+              assertAllowedDescriptor({ app: match.app, bundleId: match.bundleId }, settings);
+            } else {
+              await verifyLiveActiveAppScope(settings, call);
+            }
           }
           recordAction(call, 'screen', `Select file ${path.basename(paths[0])}`);
           const res = await driver.selectFile(
-            withAllowedApps({ paths, pid, windowId }, settings),
+            withAllowedApps(
+              {
+                paths,
+                ...(pid !== undefined ? { pid } : {}),
+                ...(windowId !== undefined ? { windowId } : {}),
+              },
+              settings
+            ),
             { signal: call.signal }
           );
           assertActive(call);
@@ -2079,14 +2321,24 @@ export const createComputerReplManager = ({
           if (typeof driver.ocr !== 'function') {
             throw new Error('Vision OCR is not supported by this helper driver.');
           }
-          const windowId = opts?.windowId ?? session.lastWindow?.windowId;
-          const sensitive = checkSensitiveCapture({ windowId, displayId: opts?.displayId });
+          const hasWindowId = opts?.windowId !== undefined && opts?.windowId !== null;
+          const hasDisplayId = opts?.displayId !== undefined && opts?.displayId !== null;
+          if (hasWindowId && hasDisplayId) {
+            throw new Error('Specify either `windowId` or `displayId` for ocr, not both.');
+          }
+          const windowId = hasDisplayId ? undefined : (hasWindowId ? opts.windowId : session.lastWindow?.windowId);
+          const displayId = hasDisplayId ? opts.displayId : undefined;
+          const settings = normalizeDesktopControlSettings(getSettings());
+          if (settings.scopeMode === 'allowed-apps') {
+            await verifyLiveWindowOrDisplayScope({ windowId, displayId }, settings, call, 'OCR');
+          }
+          const sensitive = checkSensitiveCapture({ windowId, displayId });
           if (sensitive) {
             return { ok: false, suppressed: true, warning: sensitive, items: [] };
           }
           const res = await driver.ocr({
-            windowId: opts?.displayId !== undefined ? undefined : windowId,
-            displayId: opts?.displayId,
+            windowId,
+            displayId,
             region: opts?.region,
             regionSpace: opts?.regionSpace,
             fast: opts?.fast !== false,
@@ -2104,12 +2356,43 @@ export const createComputerReplManager = ({
           assertActive(call);
           const queryText = String(description ?? '').trim();
           if (!queryText) throw new Error('computer.locate requires a non-empty target description.');
+          const hasWindowId = opts?.windowId !== undefined && opts?.windowId !== null;
+          const hasDisplayId = opts?.displayId !== undefined && opts?.displayId !== null;
+          const hasApp = typeof opts?.app === 'string' && opts.app.trim().length > 0;
+          if (hasWindowId && hasDisplayId) {
+            throw new Error('Specify either `windowId` or `displayId` for locate, not both.');
+          }
+          let targetWindowId = hasDisplayId ? undefined : (hasWindowId ? opts.windowId : session.lastWindow?.windowId);
+          const targetDisplayId = hasDisplayId ? opts.displayId : undefined;
+          if (hasApp && !hasWindowId && !hasDisplayId) {
+            const { activePid, windows } = await fetchLiveWindows(call, { app: opts.app });
+            const matchedWin = pickTargetWindow(windows, activePid, { app: opts.app });
+            if (!matchedWin) {
+              throw new Error(`No visible window found for app "${opts.app.trim()}".`);
+            }
+            targetWindowId = matchedWin.windowId;
+          }
+          const settings = normalizeDesktopControlSettings(getSettings());
           if (typeof locateTarget !== 'function') {
+            if (settings.scopeMode === 'allowed-apps') {
+              if (hasWindowId || hasDisplayId || targetWindowId !== undefined) {
+                await verifyLiveWindowOrDisplayScope(
+                  { windowId: targetWindowId, displayId: targetDisplayId },
+                  settings,
+                  call,
+                  'locate'
+                );
+              }
+            }
             // Local AX + OCR fallback when no spatial grounder is injected
             let latest = session.refStore.getLatestSnapshot();
-            if (!latest) {
+            const latestMatchesTarget = Boolean(
+              latest && !hasDisplayId && targetWindowId !== undefined && latest.window?.windowId === targetWindowId
+            );
+            if (!latestMatchesTarget) {
               await doSnapshot(call, {
-                windowId: opts?.windowId ?? session.lastWindow?.windowId,
+                windowId: targetWindowId,
+                displayId: targetDisplayId,
                 app: opts?.app,
                 ax: true,
                 screenshot: false,
@@ -2119,6 +2402,9 @@ export const createComputerReplManager = ({
             }
             const hits = resolveSemanticTarget(latest, queryText);
             if (hits.length > 0 && hits[0].logicalCenter) {
+              if (settings.scopeMode === 'allowed-apps') {
+                await verifyLiveRefScope(hits[0], settings, call);
+              }
               return {
                 ok: true,
                 found: true,
@@ -2126,23 +2412,36 @@ export const createComputerReplManager = ({
                 ref: hits[0].ref,
                 x: hits[0].logicalCenter.x,
                 y: hits[0].logicalCenter.y,
+                coordSpace: 'logical',
                 label: hits[0].label,
                 confidence: 0.95,
               };
             }
             return { ok: true, found: false, reason: 'not_found' };
           }
-          const targetWindowId = opts?.windowId ?? session.lastWindow?.windowId;
-          const isSensitive = Boolean(checkSensitiveCapture({ windowId: targetWindowId, displayId: opts?.displayId }));
-          return locateTarget({
+          if (settings.scopeMode === 'allowed-apps') {
+            await verifyLiveWindowOrDisplayScope(
+              { windowId: targetWindowId, displayId: targetDisplayId },
+              settings,
+              call,
+              'locate'
+            );
+          }
+          const isSensitive = Boolean(checkSensitiveCapture({ windowId: targetWindowId, displayId: targetDisplayId }));
+          const latestSnap = session.refStore.getLatestSnapshot();
+          const matchingSnapshot =
+            !hasDisplayId && targetWindowId !== undefined && latestSnap?.window?.windowId === targetWindowId
+              ? latestSnap
+              : null;
+          const located = await locateTarget({
             description: queryText,
-            snapshot: session.refStore.getLatestSnapshot(),
+            snapshot: matchingSnapshot,
             isSensitive,
             model: opts?.model ?? null,
             signal: call.signal,
             captureFrame: async () => {
               const shot = await doCapture(call, {
-                ...(opts?.displayId !== undefined ? { displayId: opts.displayId } : targetWindowId ? { windowId: targetWindowId } : {}),
+                ...(hasDisplayId ? { displayId: targetDisplayId } : targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
                 maxEdge: opts?.maxEdge ?? 1280,
                 maxAgeMs: 250,
                 attachToCall: false,
@@ -2157,10 +2456,10 @@ export const createComputerReplManager = ({
               };
             },
             runOcr:
-              typeof driver.ocr === 'function'
+              !isSensitive && typeof driver.ocr === 'function'
                 ? async () => {
                     const ocrRes = await driver.ocr({
-                      ...(opts?.displayId !== undefined ? { displayId: opts.displayId } : targetWindowId ? { windowId: targetWindowId } : {}),
+                      ...(hasDisplayId ? { displayId: targetDisplayId } : targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
                       fast: true,
                       maxAgeMs: 250,
                       signal: call.signal,
@@ -2169,6 +2468,16 @@ export const createComputerReplManager = ({
                   }
                 : null,
           });
+          if (
+            located &&
+            typeof located === 'object' &&
+            located.found === true &&
+            isFiniteNumber(located.x) &&
+            isFiniteNumber(located.y)
+          ) {
+            return { ...located, coordSpace: located.coordSpace ?? 'logical' };
+          }
+          return located;
         }
 
         case 'press': {
@@ -2213,6 +2522,20 @@ export const createComputerReplManager = ({
 
           const appRegex = isWindowWait ? coerceRegExp(matchOrFn.app) : null;
           const titleRegex = isWindowWait ? coerceRegExp(matchOrFn.windowTitle) : null;
+          const waitApp =
+            typeof opts?.app === 'string' && opts.app.trim()
+              ? opts.app
+              : isQueryObject && typeof matchOrFn.app === 'string' && matchOrFn.app.trim()
+                ? matchOrFn.app
+                : undefined;
+          const axMatcher =
+            isQueryObject && !isWindowWait
+              ? (() => {
+                  const copy = { ...matchOrFn };
+                  delete copy.app;
+                  return copy;
+                })()
+              : matchOrFn;
 
           while (true) {
             assertActive(call);
@@ -2246,27 +2569,31 @@ export const createComputerReplManager = ({
             } else {
               // Poll ephemerally so failed waitFor checks don't wipe out refs held by the script.
               const polled = await doSnapshot(call, {
-                windowId: opts?.windowId ?? session.lastWindow?.windowId,
-                app: opts?.app,
+                windowId: opts?.windowId ?? (waitApp ? undefined : session.lastWindow?.windowId),
+                app: waitApp,
                 ax: true,
                 screenshot: false,
                 ephemeral: true,
+                includeItems: true,
               });
               const hits = resolveSemanticTarget(
-                { refs: polled.refs, items: polled.refs },
-                matchOrFn
+                { refs: polled.refs, items: polled.items },
+                axMatcher,
+                { includeUnreferenced: true }
               );
               if (hits.length > 0) {
                 // Commit fresh refs into refStore only once the match is found.
                 await doSnapshot(call, {
-                  windowId: opts?.windowId ?? session.lastWindow?.windowId,
-                  app: opts?.app,
+                  windowId: opts?.windowId ?? (waitApp ? undefined : session.lastWindow?.windowId),
+                  app: waitApp,
                   ax: true,
                   screenshot: false,
                 });
                 const latest = session.refStore.getLatestSnapshot();
-                const committedHits = resolveSemanticTarget(latest, matchOrFn);
-                return summarizeRef(committedHits[0] ?? hits[0]);
+                const committedHits = resolveSemanticTarget(latest, axMatcher, { includeUnreferenced: true });
+                if (committedHits.length > 0) {
+                  return summarizeRef(committedHits[0]);
+                }
               }
             }
 
@@ -2349,19 +2676,23 @@ export const createComputerReplManager = ({
           } catch {
             parsedArgs = [];
           }
+          const genBefore = session.refStore.generation;
           void Promise.resolve()
             .then(() => dispatchRpc(call, msg.method, Array.isArray(parsedArgs) ? parsedArgs : []))
             .then(
               (result) => {
                 call.inFlightRpcs = Math.max(0, call.inFlightRpcs - 1);
                 if (!session.activeCalls.has(call.callId) || !worker.isAlive()) return;
-                const includeRefs = msg.method === 'snapshot' || msg.method === 'waitFor';
+                const safeResult =
+                  result === undefined ? undefined : redactSecrets(result, { alsoValues: call.usedSecrets });
+                const includeRefs =
+                  session.refStore.generation !== genBefore || msg.method === 'snapshot' || msg.method === 'waitFor';
                 worker.send({
                   type: 'rpc-result',
                   callId: msg.callId,
                   rpcId: msg.rpcId,
                   ok: true,
-                  valueJson: result === undefined ? '' : JSON.stringify(result),
+                  valueJson: safeResult === undefined ? '' : JSON.stringify(safeResult),
                   ...(includeRefs ? { refsJson: latestRefsJson() } : {}),
                 });
               },
@@ -2765,11 +3096,23 @@ export const createComputerReplManager = ({
     if (sessions.get(threadId) !== session) {
       releaseTurn();
       session = getOrCreateSession(threadId, { reset: false });
-      releaseTurn = await waitForQueueTurn(session, signal);
+      try {
+        releaseTurn = await waitForQueueTurn(session, signal);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err?.message ?? String(err),
+          text: `Error: ${err?.message ?? String(err)}`,
+          images: [],
+          tookOver: false,
+        };
+      }
     }
     const clampedTimeout = clampTimeout(timeoutMs);
     const callId = crypto.randomUUID();
     const abortController = new AbortController();
+    let tookOver = false;
+    let takeoverReason = null;
     const abortWith = (message, codeName) => {
       if (!abortController.signal.aborted) {
         const err = new Error(message);
@@ -2784,6 +3127,8 @@ export const createComputerReplManager = ({
 
     const unsubscribeTakeover = takeover
       ? takeover.onTakeover((reason) => {
+          tookOver = true;
+          takeoverReason = reason;
           abortWith(`Paused: user took over (${reason}).`, 'TAKEOVER_PAUSED');
         })
       : () => {};
@@ -2807,6 +3152,7 @@ export const createComputerReplManager = ({
     };
     session.activeCalls.set(callId, call);
     try {
+      takeover?.assertCanAct({ signal: call.signal });
       const value = await fn({
         session,
         call,
@@ -2814,11 +3160,17 @@ export const createComputerReplManager = ({
         dispatch: (method, args = []) => session.dispatchRpc(call, method, args),
         getSnapshot: async (opts = {}) => {
           const latest = session.refStore.getLatestSnapshot();
-          if (opts.cached === true && latest && (!opts.windowId || latest.window?.windowId === opts.windowId)) {
+          const hasAppOpt = typeof opts?.app === 'string' && opts.app.trim().length > 0;
+          if (
+            opts.cached === true &&
+            latest &&
+            (!opts.windowId || latest.window?.windowId === opts.windowId) &&
+            (!hasAppOpt || normalizeAppToken(latest.window?.app) === normalizeAppToken(opts.app))
+          ) {
             return latest;
           }
           await session.doSnapshot(call, {
-            windowId: opts.windowId ?? session.lastWindow?.windowId,
+            windowId: opts.windowId ?? (hasAppOpt ? undefined : session.lastWindow?.windowId),
             app: opts.app,
             ax: true,
             screenshot: opts.screenshot === true,
@@ -2855,8 +3207,11 @@ export const createComputerReplManager = ({
           const res = await session.dispatchRpc(call, 'ocr', [opts]);
           return Array.isArray(res?.items) ? res.items : [];
         },
-        isSensitive: (opts = {}) =>
-          Boolean(session.checkSensitiveCapture({ windowId: opts.windowId ?? session.lastWindow?.windowId, displayId: opts.displayId })),
+        isSensitive: (opts = {}) => {
+          const o = opts && typeof opts === 'object' ? opts : {};
+          const winId = o.windowId ?? o.window?.windowId ?? session.lastWindow?.windowId;
+          return Boolean(session.checkSensitiveCapture({ windowId: winId, displayId: o.displayId }));
+        },
       });
       return redactSecrets(
         {
@@ -2864,19 +3219,27 @@ export const createComputerReplManager = ({
           value,
           images: call.images,
           actionsPerformed: call.actionsPerformed,
+          tookOver: false,
         },
         { alsoValues: call.usedSecrets }
       );
     } catch (error) {
+      const isTakeover = tookOver || error?.code === 'TAKEOVER_PAUSED' || takeover?.isPaused === true;
       const errMsg = redactSecrets(error?.message ?? String(error), { alsoValues: call.usedSecrets });
-      return {
-        ok: false,
-        error: errMsg,
-        errorCode: error?.code,
-        text: `Error: ${errMsg}`,
-        images: call.images,
-        actionsPerformed: call.actionsPerformed,
-      };
+      return redactSecrets(
+        {
+          ok: false,
+          error: errMsg,
+          errorCode: error?.code,
+          text: isTakeover
+            ? `Stopped (user takeover${takeoverReason ? `: ${takeoverReason}` : ''}): ${errMsg}`
+            : `Error: ${errMsg}`,
+          images: call.images,
+          actionsPerformed: call.actionsPerformed,
+          tookOver: isTakeover,
+        },
+        { alsoValues: call.usedSecrets }
+      );
     } finally {
       clearTimeout(timeoutTimer);
       unsubscribeTakeover();

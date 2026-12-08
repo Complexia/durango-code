@@ -251,8 +251,63 @@ export const createHelperClient = ({
   let helperCapabilities = new Set();
   let daemonState = null;
   let daemonStartPromise = null;
+  let daemonEpoch = 0;
+  let startingDaemonChild = null;
   let daemonTakeoverCallbacks = null;
   let nextDaemonRpcId = 1;
+
+  const raceWithSignal = (promise, signal, abortMessage = 'Helper command aborted.') => {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      const err = new Error(abortMessage);
+      err.code = 'ABORTED';
+      return Promise.reject(err);
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const err = new Error(abortMessage);
+        err.code = 'ABORTED';
+        reject(err);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
+  const killWithEscalation = (child) => {
+    if (!child) return;
+    try {
+      child.stdin?.end?.();
+    } catch {
+      // ignore
+    }
+    try {
+      if (child.exitCode === null || child.exitCode === undefined) {
+        child.kill?.('SIGTERM');
+        const escTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null || child.exitCode === undefined) {
+              child.kill?.('SIGKILL');
+            }
+          } catch {
+            // ignore
+          }
+        }, 150);
+        escTimer.unref?.();
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const assertSupported = () => {
     if (platform !== 'darwin') {
@@ -307,29 +362,30 @@ export const createHelperClient = ({
     return error;
   };
 
-  const stopDaemon = () => {
+  const stopDaemon = ({ intentional = true, reason = 'stopped' } = {}) => {
+    daemonEpoch += 1;
+    daemonStartPromise = null;
+    if (startingDaemonChild) {
+      const starting = startingDaemonChild;
+      startingDaemonChild = null;
+      killWithEscalation(starting);
+    }
     const current = daemonState;
     daemonState = null;
     if (!current) return;
     if (current.idleTimer) clearTimeout(current.idleTimer);
-    current.stoppedIntentionally = true;
+    current.alive = false;
+    current.stoppedIntentionally = intentional;
+    if (!intentional && current.takeoverActive) {
+      current.takeoverActive = false;
+      daemonTakeoverCallbacks?.onLost?.(reason);
+    }
     for (const [, pending] of current.pending) {
-      pending.finish(new Error('durango-snapshot daemon stopped.'));
+      pending.finish(new Error(`durango-snapshot daemon stopped (${reason}).`));
     }
     current.pending.clear();
     current.rl?.close();
-    try {
-      current.child.stdin?.end?.();
-    } catch {
-      // ignore
-    }
-    try {
-      if (current.child.exitCode === null || current.child.exitCode === undefined) {
-        current.child.kill?.('SIGTERM');
-      }
-    } catch {
-      // ignore
-    }
+    killWithEscalation(current.child);
   };
 
   const resetDaemonIdleTimer = (state) => {
@@ -348,141 +404,150 @@ export const createHelperClient = ({
   };
 
   const ensureDaemon = async ({ signal } = {}) => {
+    if (signal?.aborted) {
+      const err = new Error('Daemon startup aborted.');
+      err.code = 'ABORTED';
+      throw err;
+    }
     if (daemonState && daemonState.alive) return daemonState;
-    if (daemonStartPromise) return daemonStartPromise;
-    daemonStartPromise = (async () => {
-      const helperPath = await getHelperPath();
-      const args = ['serve', '--parent-pid', String(process.pid)];
-      const launcher = spawnDaemon ?? defaultSpawnWatcher;
-      const child = launcher({ helperPath, args });
-      const pending = new Map();
-      const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
-      const state = {
-        child,
-        rl,
-        pending,
-        alive: true,
-        ready: false,
-        stoppedIntentionally: false,
-        takeoverActive: false,
-        idleTimer: null,
-      };
-
-      const failAllPending = (err) => {
-        for (const [, entry] of [...pending.entries()]) {
-          entry.finish(err);
+    if (!daemonStartPromise) {
+      const startPromise = (async () => {
+        const myEpoch = daemonEpoch;
+        const helperPath = await getHelperPath();
+        if (myEpoch !== daemonEpoch) {
+          throw new Error('durango-snapshot daemon stopped during startup.');
         }
-        pending.clear();
-      };
+        const args = ['serve', '--parent-pid', String(process.pid)];
+        const launcher = spawnDaemon ?? defaultSpawnWatcher;
+        const child = launcher({ helperPath, args });
+        startingDaemonChild = child;
+        child.stderr?.resume?.();
+        const pending = new Map();
+        const rl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
+        const state = {
+          child,
+          rl,
+          pending,
+          alive: true,
+          ready: false,
+          stoppedIntentionally: false,
+          takeoverActive: false,
+          idleTimer: null,
+        };
 
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const finishReady = (err) => {
-          if (settled) return;
-          settled = true;
-          if (readyTimer) clearTimeout(readyTimer);
-          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-          if (err) {
-            state.alive = false;
-            state.stoppedIntentionally = true;
-            rl?.close();
+        const failAllPending = (message) => {
+          for (const [, entry] of [...pending.entries()]) {
+            entry.finish(new Error(message));
+          }
+          pending.clear();
+        };
+
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const finishReady = (err) => {
+            if (settled) return;
+            settled = true;
+            if (startingDaemonChild === child) startingDaemonChild = null;
+            if (readyTimer) clearTimeout(readyTimer);
+            if (err) {
+              state.alive = false;
+              state.stoppedIntentionally = true;
+              rl?.close();
+              killWithEscalation(child);
+              reject(err);
+            } else {
+              state.ready = true;
+              resolve();
+            }
+          };
+
+          const readyTimer = setTimeout(() => {
+            const err = new Error(`durango-snapshot daemon did not report ready within ${DEFAULT_DAEMON_READY_TIMEOUT_MS}ms.`);
+            err.code = 'DAEMON_START_TIMEOUT';
+            finishReady(err);
+          }, DEFAULT_DAEMON_READY_TIMEOUT_MS);
+          readyTimer.unref?.();
+
+          rl?.on('line', (line) => {
+            let msg;
             try {
-              child.kill?.();
+              msg = JSON.parse(line);
             } catch {
-              // ignore
+              return;
             }
-            reject(err);
-          } else {
-            state.ready = true;
-            resolve();
-          }
-        };
+            if (msg?.event === 'ready') {
+              recordCapabilities(msg);
+              finishReady(null);
+              return;
+            }
+            if (msg?.event === 'takeover') {
+              daemonTakeoverCallbacks?.onTakeover?.(msg.reason || 'user', msg);
+              return;
+            }
+            if (msg && msg.id !== undefined) {
+              const entry = pending.get(msg.id);
+              if (entry) {
+                pending.delete(msg.id);
+                entry.finish(null, msg);
+                resetDaemonIdleTimer(state);
+              }
+            }
+          });
 
-        const onAbort = () => {
-          const err = new Error('Daemon startup aborted.');
-          err.code = 'ABORTED';
-          finishReady(err);
-        };
-        if (signal?.aborted) {
-          onAbort();
-          return;
+          child.stdin?.on?.('error', () => {});
+          child.on?.('error', (error) => {
+            state.alive = false;
+            rl?.close();
+            if (daemonState === state) daemonState = null;
+            const message = `durango-snapshot daemon error: ${error?.message ?? error}`;
+            if (!settled) {
+              finishReady(new Error(message));
+            } else {
+              failAllPending(message);
+              if (state.takeoverActive && !state.stoppedIntentionally) {
+                state.takeoverActive = false;
+                daemonTakeoverCallbacks?.onLost?.(`error: ${error?.message ?? error}`);
+              }
+            }
+          });
+          child.on?.('exit', (code, sig) => {
+            state.alive = false;
+            rl?.close();
+            if (daemonState === state) daemonState = null;
+            const reason = `exit (code=${code ?? 'null'}, signal=${sig ?? 'null'})`;
+            const message = `durango-snapshot daemon exited (${reason}).`;
+            if (!settled) {
+              finishReady(new Error(message));
+            } else {
+              failAllPending(message);
+              if (state.takeoverActive && !state.stoppedIntentionally) {
+                state.takeoverActive = false;
+                daemonTakeoverCallbacks?.onLost?.(reason);
+              }
+            }
+          });
+        });
+
+        if (myEpoch !== daemonEpoch) {
+          state.alive = false;
+          state.stoppedIntentionally = true;
+          rl?.close();
+          killWithEscalation(child);
+          throw new Error('durango-snapshot daemon stopped during startup.');
         }
-        if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-        const readyTimer = setTimeout(() => {
-          const err = new Error(`durango-snapshot daemon did not report ready within ${DEFAULT_DAEMON_READY_TIMEOUT_MS}ms.`);
-          err.code = 'DAEMON_START_TIMEOUT';
-          finishReady(err);
-        }, DEFAULT_DAEMON_READY_TIMEOUT_MS);
-        readyTimer.unref?.();
-
-        rl?.on('line', (line) => {
-          let msg;
-          try {
-            msg = JSON.parse(line);
-          } catch {
-            return;
-          }
-          if (msg?.event === 'ready') {
-            recordCapabilities(msg);
-            finishReady(null);
-            return;
-          }
-          if (msg?.event === 'takeover') {
-            daemonTakeoverCallbacks?.onTakeover?.(msg.reason || 'user', msg);
-            return;
-          }
-          if (msg && msg.id !== undefined) {
-            const entry = pending.get(msg.id);
-            if (entry) {
-              pending.delete(msg.id);
-              entry.finish(null, msg);
-              resetDaemonIdleTimer(state);
-            }
-          }
-        });
-
-        child.stdin?.on?.('error', () => {});
-        child.on?.('error', (error) => {
-          state.alive = false;
-          rl?.close();
-          if (daemonState === state) daemonState = null;
-          const err = new Error(`durango-snapshot daemon error: ${error?.message ?? error}`);
-          if (!settled) {
-            finishReady(err);
-          } else {
-            failAllPending(err);
-            if (state.takeoverActive && !state.stoppedIntentionally) {
-              state.takeoverActive = false;
-              daemonTakeoverCallbacks?.onLost?.(`error: ${error?.message ?? error}`);
-            }
-          }
-        });
-        child.on?.('exit', (code, sig) => {
-          state.alive = false;
-          rl?.close();
-          if (daemonState === state) daemonState = null;
-          const reason = `exit (code=${code ?? 'null'}, signal=${sig ?? 'null'})`;
-          const err = new Error(`durango-snapshot daemon exited (${reason}).`);
-          if (!settled) {
-            finishReady(err);
-          } else {
-            failAllPending(err);
-            if (state.takeoverActive && !state.stoppedIntentionally) {
-              state.takeoverActive = false;
-              daemonTakeoverCallbacks?.onLost?.(reason);
-            }
-          }
-        });
+        daemonState = state;
+        resetDaemonIdleTimer(state);
+        return state;
+      })().finally(() => {
+        if (daemonStartPromise === startPromise) {
+          daemonStartPromise = null;
+        }
       });
-
-      daemonState = state;
-      resetDaemonIdleTimer(state);
-      return state;
-    })().finally(() => {
-      daemonStartPromise = null;
-    });
-    return daemonStartPromise;
+      daemonStartPromise = startPromise;
+      startPromise.catch(() => {});
+    }
+    return raceWithSignal(daemonStartPromise, signal, 'Daemon startup aborted.');
   };
 
   const callDaemon = async (
@@ -503,6 +568,7 @@ export const createHelperClient = ({
     const id = nextDaemonRpcId++;
     const raw = await new Promise((resolve, reject) => {
       let settled = false;
+      let dispatched = false;
       const finish = (err, value) => {
         if (settled) return;
         settled = true;
@@ -510,16 +576,22 @@ export const createHelperClient = ({
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
         state.pending.delete(id);
         resetDaemonIdleTimer(state);
-        if (err) reject(err);
-        else resolve(value);
+        if (err) {
+          if (dispatched && typeof err === 'object') {
+            err.dispatched = true;
+          }
+          reject(err);
+        } else {
+          resolve(value);
+        }
       };
       const onAbort = () => {
         const abortErr = new Error('Helper command aborted.');
         abortErr.code = 'ABORTED';
+        finish(abortErr);
         if (terminateOnAbort) {
           stopDaemon();
         }
-        finish(abortErr);
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
       const timer =
@@ -528,14 +600,21 @@ export const createHelperClient = ({
               const timeoutErr = new Error(`durango-snapshot timed out after ${timeoutMs}ms (${cmd}).`);
               timeoutErr.code = 'HELPER_TIMEOUT';
               finish(timeoutErr);
+              stopDaemon({ intentional: false, reason: 'timeout' });
             }, timeoutMs)
           : null;
       timer?.unref?.();
 
+      if (!state.alive || !state.child.stdin || state.child.stdin.destroyed) {
+        finish(new Error('durango-snapshot daemon is not writable.'));
+        return;
+      }
       state.pending.set(id, { finish });
       try {
+        dispatched = true;
         state.child.stdin.write(`${JSON.stringify({ id, cmd, payload })}\n`);
       } catch (err) {
+        dispatched = false;
         finish(new Error(`Could not write to durango-snapshot daemon: ${err?.message ?? err}`));
       }
     });
@@ -562,11 +641,15 @@ export const createHelperClient = ({
 
   const ensureCuaCapabilities = async ({ signal } = {}) => {
     if (cuaCapabilityVerified) return;
+    if (signal?.aborted) {
+      const err = new Error('Helper command aborted.');
+      err.code = 'ABORTED';
+      throw err;
+    }
     if (!cuaCapabilityPromise) {
       cuaCapabilityPromise = (async () => {
         const res = await runRawCommand(['version'], {
           timeoutMs: Math.min(defaultTimeoutMs, 5_000),
-          signal,
         });
         if (!isCuaCapableVersion(res)) {
           const ver = res?.version ?? 'unknown';
@@ -581,8 +664,9 @@ export const createHelperClient = ({
       })().finally(() => {
         if (!cuaCapabilityVerified) cuaCapabilityPromise = null;
       });
+      cuaCapabilityPromise.catch(() => {});
     }
-    await cuaCapabilityPromise;
+    await raceWithSignal(cuaCapabilityPromise, signal);
   };
 
   const runCommand = async (args, opts = {}) => {
@@ -599,10 +683,16 @@ export const createHelperClient = ({
           terminateOnAbort: opts.terminateOnAbort === true,
         });
       } catch (err) {
-        if (err?.code === 'ABORTED' || err?.code === 'APP_SCOPE_DENIED' || err?.code === 'HELPER_ERROR') {
+        if (
+          err?.code === 'ABORTED' ||
+          err?.code === 'APP_SCOPE_DENIED' ||
+          err?.code === 'HELPER_ERROR' ||
+          err?.code === 'HELPER_TIMEOUT' ||
+          (opts.mutating === true && err?.dispatched === true)
+        ) {
           throw err;
         }
-        // Daemon failed to start or crashed; fall back seamlessly to one-shot CLI spawn.
+        // Daemon failed to start or failed before dispatch (or read-only op); fall back to one-shot CLI spawn.
       }
     }
     return runRawCommand(args, opts);
@@ -734,6 +824,7 @@ export const createHelperClient = ({
     path: axPath,
     expectedRole,
     expectedTitle,
+    popup,
     allowedApps,
   }) => {
     const payload = { pid, path: axPath };
@@ -743,6 +834,7 @@ export const createHelperClient = ({
     if (title) payload.title = title;
     if (expectedRole) payload.expectedRole = expectedRole;
     if (expectedTitle) payload.expectedTitle = expectedTitle;
+    if (popup === true) payload.popup = true;
     if (Array.isArray(allowedApps) && allowedApps.length > 0) payload.allowedApps = allowedApps;
     return payload;
   };
@@ -756,6 +848,7 @@ export const createHelperClient = ({
       timeoutMs,
       signal,
       allowNotOk: true,
+      mutating: true,
     });
   };
 
@@ -768,6 +861,7 @@ export const createHelperClient = ({
       timeoutMs,
       signal,
       allowNotOk: true,
+      mutating: true,
     });
   };
 
@@ -792,6 +886,7 @@ export const createHelperClient = ({
       timeoutMs,
       signal,
       allowNotOk: true,
+      mutating: true,
     });
   };
 
@@ -828,6 +923,7 @@ export const createHelperClient = ({
       daemonPayload: payload,
       timeoutMs,
       signal,
+      mutating: true,
     });
   };
 
@@ -846,8 +942,20 @@ export const createHelperClient = ({
       daemonPayload: payload,
       timeoutMs: timeoutMs ?? Math.max(defaultTimeoutMs, 15_000),
       signal,
+      mutating: true,
+      terminateOnAbort: true,
     });
   };
+
+  const isCoordinateStep = (step) =>
+    Boolean(
+      step &&
+        typeof step === 'object' &&
+        (((step.op === 'click' || step.op === 'move' || step.op === 'scroll') &&
+          Number.isFinite(step.x) &&
+          Number.isFinite(step.y)) ||
+          (step.op === 'drag' && Number.isFinite(step.fromX) && Number.isFinite(step.fromY)))
+    );
 
   const prepareWatcherForInput = (payload) => {
     if (!activeWatcher || !activeWatcher.isRunning()) return;
@@ -857,12 +965,8 @@ export const createHelperClient = ({
         activeWatcher.expect({ x: payload.x, y: payload.y, untilMs: now + CURSOR_EXPECT_PAD_MS });
       }
     } else if (payload.op === 'drag') {
-      const dur = Number.isFinite(payload.durationMs) ? payload.durationMs : 300;
       if (Number.isFinite(payload.fromX) && Number.isFinite(payload.fromY)) {
-        activeWatcher.expect({ x: payload.fromX, y: payload.fromY, untilMs: now + dur + CURSOR_EXPECT_PAD_MS });
-      }
-      if (Number.isFinite(payload.toX) && Number.isFinite(payload.toY)) {
-        activeWatcher.expect({ x: payload.toX, y: payload.toY, untilMs: now + dur + CURSOR_EXPECT_PAD_MS });
+        activeWatcher.expect({ x: payload.fromX, y: payload.fromY, untilMs: now + 350 });
       }
     } else if (isEscapeKeyPress(payload)) {
       activeWatcher.suppressEsc(now + ESC_SUPPRESS_PAD_MS);
@@ -881,7 +985,8 @@ export const createHelperClient = ({
       timeoutMs,
       signal,
       gracefulTerminateMs,
-      terminateOnAbort: payload.op === 'drag',
+      mutating: true,
+      terminateOnAbort: payload.op === 'drag' || payload.op === 'type',
     });
   };
 
@@ -889,9 +994,13 @@ export const createHelperClient = ({
     if (!Array.isArray(steps) || steps.length === 0) {
       return Promise.reject(new Error('inputBatch requires a non-empty `steps` array.'));
     }
-    for (const step of steps) {
-      if (step && typeof step === 'object') {
-        prepareWatcherForInput(step);
+    // The Swift daemon calls `autoExpectTakeoverForInput` per-step right before each step.
+    // In standalone watcher mode, only tag the first coordinate step so we don't overwrite
+    // earlier expectations or prematurely suppress Escape for later steps.
+    if (!canUseDaemon()) {
+      const firstCoordStep = steps.find(isCoordinateStep);
+      if (firstCoordStep) {
+        prepareWatcherForInput(firstCoordStep);
       }
     }
     const payload = {
@@ -904,6 +1013,8 @@ export const createHelperClient = ({
       daemonPayload: payload,
       timeoutMs: timeoutMs ?? Math.max(defaultTimeoutMs, 15_000),
       signal,
+      mutating: true,
+      terminateOnAbort: true,
     });
   };
 
@@ -917,6 +1028,7 @@ export const createHelperClient = ({
       daemonPayload: payload,
       timeoutMs,
       signal,
+      mutating: true,
     });
   };
 
@@ -934,6 +1046,7 @@ export const createHelperClient = ({
       stdinJson,
       daemonCmd: 'clipboard-set',
       daemonPayload: stdinJson,
+      mutating: true,
     });
   };
 
@@ -1017,6 +1130,7 @@ export const createHelperClient = ({
         activeWatcher = handle;
         return handle;
       } catch (err) {
+        daemonTakeoverCallbacks = null;
         if (err?.code === 'ABORTED') throw err;
         // Fall through to standalone watch-takeover process if daemon failed.
       }
@@ -1029,6 +1143,7 @@ export const createHelperClient = ({
     }
     const launcher = spawnWatcher ?? defaultSpawnWatcher;
     const child = launcher({ helperPath, args });
+    child.stderr?.resume?.();
     let running = true;
     let ready = false;
     let stoppedIntentionally = false;
