@@ -436,6 +436,8 @@ const normalizeBotTool = (tool) => {
   };
 };
 
+const BOT_TRUST_TIERS = new Set(['supervised', 'workspace-write', 'full-access']);
+
 export const normalizeBotLane = (lane) => {
   if (!lane || typeof lane !== 'object') return null;
   const laneId = str(lane.laneId).trim();
@@ -449,18 +451,31 @@ export const normalizeBotLane = (lane) => {
     seen.add(normalized.name);
     tools.push(normalized);
   }
+  const rawTrustTier = str(lane.trustTier).trim();
+  const trustTier = BOT_TRUST_TIERS.has(rawTrustTier) ? rawTrustTier : null;
+  const triggerSource = str(lane.triggerSource || lane.source).trim() || null;
+  const takeId = str(lane.takeId).trim() || null;
   return {
     laneId,
     botId,
     botName: str(lane.botName).trim() || 'Bot',
     threadId: str(lane.threadId),
     replyMessageId: str(lane.replyMessageId),
+    ...(takeId ? { takeId } : {}),
     /** Claude Code model id ("claude-opus-5-5"); null = Claude Code's default. */
     model: str(lane.model).trim() || null,
     /** The Durango model id the reply runs on ("openai/gpt-6.1-sol"): a non-Claude one runs on this machine's harness for it. */
     modelId: str(lane.modelId).trim() || null,
     /** Reasoning effort for Claude Code ("low" … "max"); null = CLI default. */
     reasoningEffort: str(lane.reasoningEffort).trim() || null,
+    /** Scoped trust tier for local execution ('supervised' | 'workspace-write' | 'full-access'). */
+    ...(trustTier ? { trustTier } : {}),
+    /** True when triggered by an external agent/webhook turn (never runs with Full access). */
+    ...(lane.externalAgentTurn === true ? { externalAgentTurn: true } : {}),
+    /** Origin trigger ('person' | 'routine' | 'webhook' | 'bot' | 'agent' | …). */
+    ...(triggerSource ? { triggerSource } : {}),
+    /** True when the turn is an unattended automated trigger (routine/webhook/bot-to-bot). */
+    ...(lane.unattendedTrigger === true ? { unattendedTrigger: true } : {}),
     /** Appended to Claude Code's system prompt. */
     systemPrompt: str(lane.systemPrompt),
     prompt: str(lane.prompt),
@@ -764,14 +779,90 @@ export const createDurangoClient = ({
                 skipHosts: Array.isArray(item.skipHosts) ? item.skipHosts.filter((name) => typeof name === 'string').slice(0, 20) : [],
               }))
           : [],
+        // Cancelled bot lanes or takes to abort immediately.
+        cancelledLaneIds: Array.isArray(data.cancelledLaneIds)
+          ? data.cancelledLaneIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
+        cancelledTakeIds: Array.isArray(data.cancelledTakeIds)
+          ? data.cancelledTakeIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
         // The account has no bots: ask again only after this long.
         ...(Number.isFinite(data.idleMs) && data.idleMs > 0 ? { idleMs: Math.min(data.idleMs, 60 * 60_000) } : {}),
       };
     },
-    /** `{ botId, machineId, text, activeTool?, takeInbox }` → `{ stop, inbox }`. */
+    /** `{ botId, machineId, text, activeTool?, takeInbox }` → `{ stop, cancelled, cancelledTakeIds, cancelledLaneIds, inbox }`. */
     async reportBotLaneProgress({ laneId, signal, ...body } = {}) {
       const data = await request('POST', botLanePath(laneId, 'progress'), { body, signal });
-      return { stop: data.stop === true, inbox: normalizeBotInbox(data.inbox) };
+      return {
+        stop: data.stop === true,
+        cancelled: data.cancelled === true,
+        cancelledTakeIds: Array.isArray(data.cancelledTakeIds)
+          ? data.cancelledTakeIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
+        cancelledLaneIds: Array.isArray(data.cancelledLaneIds)
+          ? data.cancelledLaneIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
+        inbox: normalizeBotInbox(data.inbox),
+      };
+    },
+    /**
+     * Machine-level bot heartbeat carrying quota health and active harness
+     * cooldowns: `POST /api/v1/code/bots/heartbeat`. Returns any cancellation
+     * signals from the backend.
+     */
+    async sendBotHeartbeat({
+      machineId,
+      platform,
+      machine,
+      quotaHealth,
+      harnessCooldowns,
+      activeLaneIds,
+      activeTakeIds,
+      signal,
+    } = {}) {
+      const data = await request('POST', '/code/bots/heartbeat', {
+        body: {
+          machineId,
+          ...(platform ? { platform } : {}),
+          ...(machine ? { machine } : {}),
+          ...(quotaHealth && typeof quotaHealth === 'object' ? { quotaHealth } : {}),
+          ...(harnessCooldowns && typeof harnessCooldowns === 'object' ? { harnessCooldowns } : {}),
+          ...(Array.isArray(activeLaneIds) && activeLaneIds.length ? { activeLaneIds } : {}),
+          ...(Array.isArray(activeTakeIds) && activeTakeIds.length ? { activeTakeIds } : {}),
+        },
+        signal,
+      });
+      return {
+        ok: data.ok !== false,
+        cancelled: data.cancelled === true,
+        cancelledLaneIds: Array.isArray(data.cancelledLaneIds)
+          ? data.cancelledLaneIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
+        cancelledTakeIds: Array.isArray(data.cancelledTakeIds)
+          ? data.cancelledTakeIds.filter((id) => typeof id === 'string' && id).slice(0, 40)
+          : [],
+      };
+    },
+    /**
+     * Best-effort proactive offline beacon on OS suspend or app quit:
+     * `POST /api/v1/code/bots/offline` with `{ machineId }`. Ignores 404 and
+     * network errors gracefully so suspend/quit never blocks.
+     */
+    async reportBotMachineOffline({ machineId, reason, timeoutMs: beaconTimeoutMs = 2_000 } = {}) {
+      const id = str(machineId).trim();
+      if (!id) return { ok: false };
+      try {
+        await request('POST', '/code/bots/offline', {
+          body: {
+            machineId: id,
+            ...(typeof reason === 'string' && reason ? { reason } : {}),
+          },
+          timeout: beaconTimeoutMs,
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
     },
     /**
      * One of a reply's messages before its final answer (the text it wrote

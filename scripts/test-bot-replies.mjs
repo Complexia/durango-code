@@ -357,7 +357,13 @@ try {
     assert.deepEqual(lane.tools.map((tool) => tool.name), ['web_search'], 'invalid tool names are dropped');
     assert.deepEqual(requests[0], { pathname: '/api/v1/code/bots/claim', auth: 'Bearer dgo_k', body: { machineId: 'm1', platform: 'darwin', waitMs: 25_000 } });
     const progress = await client.reportBotLaneProgress({ laneId: 'ln1', botId: 'b1', machineId: 'm1', text: 'so far', takeInbox: true });
-    assert.deepEqual(progress, { stop: false, inbox: [{ seq: 4, source: 'routine', label: 'Digest', content: 'x' }] });
+    assert.deepEqual(progress, {
+      stop: false,
+      cancelled: false,
+      cancelledTakeIds: [],
+      cancelledLaneIds: [],
+      inbox: [{ seq: 4, source: 'routine', label: 'Digest', content: 'x' }],
+    });
     assert.deepEqual(requests[1].body, { botId: 'b1', machineId: 'm1', text: 'so far', takeInbox: true });
     assert.deepEqual(await client.callBotLaneTool({ laneId: 'ln1', botId: 'b1', machineId: 'm1', name: 'web_search', input: { q: 'x' }, toolCallId: 'tu' }), { result: { hits: 2 } });
     assert.deepEqual(requests[2].body, { botId: 'b1', machineId: 'm1', name: 'web_search', input: { q: 'x' }, toolCallId: 'tu' });
@@ -952,10 +958,33 @@ try {
     assert.ok(botProjectsNote({ projects: [], accessMode: 'read-only', threads: 'local' }).includes('None are open'));
   });
 
-  await test('bot settings: on by default, always Full access (a saved older choice no longer applies)', async () => {
-    assert.deepEqual(normalizeBotSettings(undefined), { enabled: true, accessMode: 'full-access' });
-    assert.deepEqual(normalizeBotSettings({ enabled: false, accessMode: 'full-access' }), { enabled: false, accessMode: 'full-access' });
-    assert.deepEqual(normalizeBotSettings({ accessMode: 'workspace-write' }), { enabled: true, accessMode: 'full-access' });
+  await test('bot settings: on by default, always Full access, all providers enabled, unattended triggers opt-in', async () => {
+    const allEnabled = { claude: true, codex: true, antigravity: true, grok: true, muse: true };
+    assert.deepEqual(normalizeBotSettings(undefined), {
+      enabled: true,
+      accessMode: 'full-access',
+      allowedBotProviders: allEnabled,
+      unattendedLocalTriggers: false,
+    });
+    assert.deepEqual(normalizeBotSettings({ enabled: false, accessMode: 'full-access' }), {
+      enabled: false,
+      accessMode: 'full-access',
+      allowedBotProviders: allEnabled,
+      unattendedLocalTriggers: false,
+    });
+    assert.deepEqual(
+      normalizeBotSettings({
+        accessMode: 'workspace-write',
+        allowedBotProviders: { antigravity: false },
+        unattendedLocalTriggers: true,
+      }),
+      {
+        enabled: true,
+        accessMode: 'full-access',
+        allowedBotProviders: { ...allEnabled, antigravity: false },
+        unattendedLocalTriggers: true,
+      }
+    );
   });
 
   await test('the claim carries this machine\'s presence: name, allowed projects, Claude models', async () => {
@@ -4461,6 +4490,181 @@ try {
     } finally {
       await worker?.stop?.();
     }
+  });
+
+  await test('compliance & observability: unattended triggers, provider switches, trustTier/externalAgentTurn delegation, live IPC, cancellation, heartbeat & offline beacon', async () => {
+    const liveUpdates = [];
+    const startedThreads = [];
+    const heartbeats = [];
+    const offlineBeacons = [];
+    let progressCancel = false;
+    let releaseCancellable = null;
+
+    const batch1 = [
+      // 1) Routine lane refused when unattendedLocalTriggers is false
+      makeLane({ laneId: 'lane_routine', triggerSource: 'routine', unattendedTrigger: true }),
+      // 2) Antigravity lane refused when antigravity is disabled in allowedBotProviders
+      makeLane({ laneId: 'lane_disabled_agy', modelId: 'google/gemini-4-neon' }),
+    ];
+    const batch2 = [
+      // 3) External agent / supervised lane forces accessMode: 'ask' on delegate_task
+      makeLane({
+        laneId: 'lane_supervised',
+        trustTier: 'supervised',
+        externalAgentTurn: true,
+        tools: [{ name: 'delegate_task', description: 'Delegate', inputSchema: { type: 'object', properties: {} } }],
+      }),
+      // 4) Cancellable lane stopped by Desktop UI IPC cancelLane()
+      makeLane({ laneId: 'lane_cancel_ui', botId: 'bot_cancel_ui' }),
+      // 5) Cancellable lane stopped by backend /progress cancelled: true
+      makeLane({ laneId: 'lane_cancel_backend', botId: 'bot_cancel_be' }),
+    ];
+    const queue = [...batch1];
+    let wakeClaim = null;
+    const baseClient = createFakeClient({
+      claim: async ({ signal }) => {
+        if (queue.length > 0) return { lane: queue.shift(), stopTasks: [] };
+        await new Promise((resolve) => {
+          const onWake = () => {
+            wakeClaim = null;
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          };
+          const onAbort = () => {
+            wakeClaim = null;
+            resolve();
+          };
+          wakeClaim = onWake;
+          if (signal?.aborted) return onAbort();
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+        if (queue.length > 0) return { lane: queue.shift(), stopTasks: [] };
+        return { lane: null, stopTasks: [] };
+      },
+    });
+    const client = {
+      ...baseClient,
+      createBotLaneTask: async ({ title }) => ({ taskId: 'task_sup_1', title }),
+      reportBotTask: async () => ({ ok: true }),
+      reportBotLaneProgress: async (input) => {
+        const res = await baseClient.reportBotLaneProgress(input);
+        if (input.laneId === 'lane_cancel_backend' && progressCancel) {
+          return { ...res, cancelled: true };
+        }
+        return res;
+      },
+      sendBotHeartbeat: async (input) => {
+        heartbeats.push(input);
+        return { ok: true, cancelled: false, cancelledLaneIds: [], cancelledTakeIds: [] };
+      },
+      reportBotMachineOffline: async (input) => {
+        offlineBeacons.push(input);
+        return { ok: true };
+      },
+    };
+
+    const worker = createBotReplyWorker({
+      client,
+      getMachineId: async () => 'mach_obs',
+      getMachineInfo: async () => ({
+        name: 'Obs Mac',
+        projects: [{ id: 'proj_1', name: 'durango', path: '/tmp/durango' }],
+        models: ['claude-opus-5-5'],
+      }),
+      getQuotaHealth: () => ({ claude: 'ok', antigravity: 'low' }),
+      getHarnessCooldowns: () => ({ codex: { until: Date.now() + 60_000, reason: '429 rate limit' } }),
+      getAvailableProviders: () => ['claude', 'antigravity'],
+      onLiveUpdate: (event) => liveUpdates.push(event),
+      heartbeatIntervalMs: 0,
+      throttleMs: 5,
+      claimWaitMs: 20,
+      startProjectThread: async (input) => {
+        startedThreads.push(input);
+        return { ok: true, threadId: 'thr_sup_1', accessMode: input.accessMode };
+      },
+      runLane: async (item, ctx) => {
+        if (item.laneId === 'lane_supervised') {
+          ctx.update({ text: 'Delegating...', activeTool: 'delegate_task' });
+          await ctx.callTool({ name: 'delegate_task', input: { project: 'durango', title: 'Check', instructions: 'Inspect', access_mode: 'full-access' }, toolCallId: 'tc_sup' });
+          return { text: 'Delegated safely.' };
+        }
+        if (item.laneId === 'lane_cancel_ui' || item.laneId === 'lane_cancel_backend') {
+          ctx.update({ text: 'Working...' });
+          if (item.laneId === 'lane_cancel_backend') {
+            progressCancel = true;
+            await ctx.takeInbox();
+          }
+          await new Promise((resolve) => {
+            releaseCancellable = resolve;
+            if (ctx.signal.aborted) return resolve();
+            ctx.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { text: 'Working...', aborted: true };
+        }
+        return { text: 'Unexpected' };
+      },
+    });
+    worker.accountChanged(true);
+    // Start with antigravity disabled and unattendedLocalTriggers false
+    worker.configure({
+      settings: {
+        enabled: true,
+        allowedBotProviders: { antigravity: false },
+        unattendedLocalTriggers: false,
+      },
+    });
+
+    await waitFor(() => client.calls.finish.length >= 2, { label: 'refused routine + disabled provider' });
+    const routineFinish = client.calls.finish.find((f) => f.laneId === 'lane_routine');
+    assert.equal(routineFinish?.retryElsewhere, true);
+    assert.equal(routineFinish?.retryReason, 'unattended_triggers_disabled');
+    const disabledAgyFinish = client.calls.finish.find((f) => f.laneId === 'lane_disabled_agy');
+    assert.equal(disabledAgyFinish?.retryElsewhere, true);
+    assert.equal(disabledAgyFinish?.retryReason, 'provider_disabled');
+
+    // Now enable unattendedLocalTriggers and enqueue batch2
+    worker.configure({
+      settings: {
+        enabled: true,
+        allowedBotProviders: { antigravity: false },
+        unattendedLocalTriggers: true,
+      },
+    });
+    queue.push(...batch2);
+    wakeClaim?.();
+    await waitFor(() => startedThreads.length >= 1, { label: 'supervised delegation' });
+    assert.equal(startedThreads[0].accessMode, 'ask', 'externalAgentTurn / supervised forces accessMode: "ask" even when full-access was requested');
+
+    // Verify UI cancelLane stops active lane_cancel_ui and reports cancelled: true
+    await waitFor(() => worker.getState().running.some((r) => r.laneId === 'lane_cancel_ui'), { label: 'lane_cancel_ui active' });
+    const cancelRes = worker.cancelLane({ laneId: 'lane_cancel_ui' });
+    assert.deepEqual(cancelRes, { ok: true, stopped: true, laneIds: ['lane_cancel_ui'] });
+    await waitFor(() => client.calls.finish.some((f) => f.laneId === 'lane_cancel_ui'), { label: 'lane_cancel_ui finished' });
+    const uiCancelFinish = client.calls.finish.find((f) => f.laneId === 'lane_cancel_ui');
+    assert.equal(uiCancelFinish?.cancelled, true);
+
+    // Wait for backend-cancelled lane to abort
+    await waitFor(() => !worker.getState().running.some((r) => r.laneId === 'lane_cancel_backend'), { label: 'lane_cancel_backend aborted' });
+
+    // Verify direct live updates & worker state observability
+    assert.ok(liveUpdates.some((u) => u.laneId === 'lane_supervised' && u.place === 'machine' && u.harness === 'claude' && u.toolTimeline.length >= 1));
+    const state = worker.getState();
+    assert.deepEqual(state.quotaHealth, { claude: 'ok', antigravity: 'low' });
+    assert.ok(state.harnessCooldowns.codex?.reason === '429 rate limit');
+
+    // Verify quota-aware heartbeat + proactive offline beacon on suspend & stop
+    await worker.pushHeartbeat();
+    assert.ok(heartbeats.length >= 1);
+    assert.deepEqual(heartbeats[0].quotaHealth, { claude: 'ok', antigravity: 'low' });
+    assert.ok(heartbeats[0].harnessCooldowns.codex);
+
+    worker.suspend();
+    await waitFor(() => offlineBeacons.some((b) => b.reason === 'suspend'), { label: 'suspend offline beacon' });
+    worker.resume();
+    worker.stop();
+    await waitFor(() => offlineBeacons.some((b) => b.reason === 'quit'), { label: 'quit offline beacon' });
+    assert.equal(offlineBeacons[0].machineId, 'mach_obs');
+    if (releaseCancellable) releaseCancellable();
   });
 } finally {
   await fs.rm(testRoot, { recursive: true, force: true });

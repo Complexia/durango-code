@@ -39,6 +39,9 @@ import {
 } from './bot-sessions.js';
 import { selectFinalMessage } from '../report-clip.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
+import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
+import { getAntigravityClientVersion } from './antigravity-models-probe.js';
+import { validateAntigravityAgent } from './command-for-model.js';
 
 // Bot replies on this machine's other harnesses: Codex (GPT), Antigravity
 // (Gemini), Grok and Muse Code, the ones Durango Code threads already use.
@@ -72,9 +75,166 @@ import { closeAntigravitySession } from './antigravity-protocol.js';
 //   bot tools through Muse's settings file in a private config root).
 
 export const HARNESS_HANDSHAKE_TIMEOUT_MS = 60_000;
+/** Turn inactivity watchdog: abort a hung ACP/Codex turn after this long with no output or tool progress. */
+export const HARNESS_TURN_INACTIVITY_TIMEOUT_MS = 5 * 60_000;
+/** How long warm `agy acp` / `codex app-server` bot processes stay parked between turns (3–5 min). */
+export const BOT_WARM_HARNESS_PROCESS_MS = 4 * 60_000;
+/** Maximum warm harness processes kept alive concurrently on this machine. */
+export const BOT_WARM_HARNESS_PROCESSES_MAX = 3;
+/** Default concurrency cap for Antigravity bot lanes on one machine to avoid quota thrashing. */
+export const BOT_ANTIGRAVITY_MAX_CONCURRENT = 2;
+const WARM_HARNESS_PROVIDERS = new Set(['antigravity', 'codex']);
 const FAILURE_MAX_CHARS = 500;
 const STDERR_TAIL_CHARS = 4_000;
 const BOT_TOOLS_SERVER = 'durango_bot';
+
+/**
+ * Effective local execution access mode for a bot lane, honoring `trustTier`
+ * (`'supervised' | 'workspace-write' | 'full-access'`) and `externalAgentTurn`.
+ * External webhook turns and `supervised` bots never run with Full access.
+ */
+export const effectiveLaneAccessMode = ({ accessMode = 'full-access', trustTier = null, externalAgentTurn = false } = {}) => {
+  if (externalAgentTurn === true || trustTier === 'supervised') return 'read-only';
+  if (trustTier === 'workspace-write') return 'workspace-write';
+  if (trustTier === 'full-access') return 'full-access';
+  return accessMode === 'read-only' || accessMode === 'workspace-write' || accessMode === 'full-access'
+    ? accessMode
+    : 'full-access';
+};
+
+/** Pool key for warm harness processes: keyed by (botId, providerId, modelId, cwd). */
+export const warmHarnessPoolKey = ({ botId, providerId, modelId, cwd }) => {
+  const safeBot = String(botId ?? '').trim() || 'bot';
+  const safeProvider = String(providerId ?? '').trim() || 'harness';
+  const safeModel = String(modelId ?? '').replace(/[^A-Za-z0-9_.-]/g, '_') || 'default';
+  const cwdHash = crypto.createHash('sha256').update(String(cwd ?? '')).digest('hex').slice(0, 12);
+  return `${safeBot}__${safeProvider}__${safeModel}__${cwdHash}`;
+};
+
+/**
+ * Warm process pool for `agy acp` and `codex app-server` bot lanes, mirroring
+ * `createWarmClaudeProcesses` in bot-replies.js. Keeps up to `maxSize` warm
+ * processes alive for `idleMs` (3–5 minutes) so repeat replies reuse the warm
+ * process & in-memory session cache instead of cold-spawning every turn.
+ */
+export const createWarmHarnessProcesses = ({
+  idleMs = BOT_WARM_HARNESS_PROCESS_MS,
+  maxSize = BOT_WARM_HARNESS_PROCESSES_MAX,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+  now = () => Date.now(),
+  log = () => {},
+} = {}) => {
+  const parked = new Map(); // key -> { proc, timer, parkedAt, unsubExit }
+  let epoch = 0;
+  const botEpochs = new Map(); // botId -> epoch
+  const providerEpochs = new Map(); // providerId -> epoch
+
+  const drop = (key, why) => {
+    const entry = parked.get(key);
+    if (!entry) return;
+    parked.delete(key);
+    clearTimer(entry.timer);
+    try {
+      entry.unsubExit?.();
+    } catch {}
+    void Promise.resolve(entry.proc.close?.()).catch(() => {});
+    log(`closed the warm ${entry.proc.providerId || 'harness'} process of ${key} (${why})`);
+  };
+
+  const current = (ticket) =>
+    !ticket ||
+    (ticket.epoch === epoch &&
+      ticket.botEpoch === (botEpochs.get(ticket.botId) ?? 0) &&
+      ticket.providerEpoch === (providerEpochs.get(ticket.providerId) ?? 0));
+
+  return {
+    ticket(botId, providerId = '') {
+      const id = str(botId);
+      const pid = str(providerId);
+      return {
+        botId: id,
+        providerId: pid,
+        epoch,
+        botEpoch: botEpochs.get(id) ?? 0,
+        providerEpoch: providerEpochs.get(pid) ?? 0,
+      };
+    },
+    park(key, proc, ticket = null) {
+      drop(key, 'replaced');
+      if (!current(ticket) || proc.session?.isClosed?.()) {
+        void Promise.resolve(proc.close?.()).catch(() => {});
+        log(`closed the ${proc.providerId || 'harness'} process of ${key} (${!current(ticket) ? 'forgotten during its reply' : 'already closed'})`);
+        return false;
+      }
+      while (parked.size >= Math.max(1, maxSize)) {
+        drop(parked.keys().next().value, 'too many warm processes');
+      }
+      if (proc.bindings) proc.bindings.current = null;
+      const entry = { proc, timer: null, parkedAt: now(), unsubExit: null };
+      parked.set(key, entry);
+      entry.timer = setTimer(() => {
+        if (parked.get(key) === entry) drop(key, 'idle');
+      }, idleMs);
+      entry.timer?.unref?.();
+      if (typeof proc.session?.onExit === 'function') {
+        entry.unsubExit = proc.session.onExit(() => {
+          if (parked.get(key) === entry) drop(key, 'exited while idle');
+        });
+      }
+      return true;
+    },
+    take(key, { sessionId, optionsKey }) {
+      const entry = parked.get(key);
+      if (!entry) return null;
+      if (now() - entry.parkedAt >= idleMs) {
+        drop(key, 'idle (the timer was asleep)');
+        return null;
+      }
+      if (entry.proc.session?.isClosed?.()) {
+        drop(key, 'closed while idle');
+        return null;
+      }
+      parked.delete(key);
+      clearTimer(entry.timer);
+      try {
+        entry.unsubExit?.();
+      } catch {}
+      if (entry.proc.sessionId !== sessionId || entry.proc.optionsKey !== optionsKey) {
+        void Promise.resolve(entry.proc.close?.()).catch(() => {});
+        log(`closed the warm ${entry.proc.providerId || 'harness'} process of ${key} (${entry.proc.sessionId !== sessionId ? 'another session' : 'other settings'})`);
+        return null;
+      }
+      return entry.proc;
+    },
+    forget(key) {
+      drop(key, 'forgotten');
+    },
+    forgetBot(botId) {
+      const id = str(botId);
+      if (!id) return;
+      botEpochs.set(id, (botEpochs.get(id) ?? 0) + 1);
+      for (const [key, entry] of [...parked.entries()]) {
+        if (entry.proc.botId === id || key === id || key.startsWith(`${id}__`)) drop(key, 'forgotten');
+      }
+    },
+    forgetProvider(providerId, why = 'provider unavailable') {
+      const pid = str(providerId);
+      if (!pid) return;
+      providerEpochs.set(pid, (providerEpochs.get(pid) ?? 0) + 1);
+      for (const [key, entry] of [...parked.entries()]) {
+        if (entry.proc.providerId === pid) drop(key, why);
+      }
+    },
+    closeAll(why = 'shutting down') {
+      epoch += 1;
+      for (const key of [...parked.keys()]) drop(key, why);
+    },
+    get size() {
+      return parked.size;
+    },
+  };
+};
 
 /**
  * Appended to non-Claude machine bot replies' instructions: Durango account
@@ -106,16 +266,20 @@ export class HarnessError extends Error {
 const errorText = (error) =>
   typeof error === 'string' ? error : str(error?.message) || str(error?.data?.message) || (error ? JSON.stringify(error).slice(0, 400) : '');
 
-// An upstream API failure Antigravity reports as the turn's only text with a
-// clean end_turn: the whole answer is one error line in agy's own shape
-// ("Error 429, Message: …, Status: RESOURCE_EXHAUSTED" or "UNAVAILABLE (code
-// 503): …"). A reply that merely talks about such an error isn't one.
+// An upstream API failure Antigravity reports as a turn's text (either the whole
+// answer or the trailing assistant segment after the last tool call) with a clean
+// end_turn: one error line in agy's own shape ("Error 429, Message: …, Status:
+// RESOURCE_EXHAUSTED" or "UNAVAILABLE (code 503): …"). A reply that merely talks
+// about such an error in prose isn't one.
 const API_ERROR_TEXT = /^\s*(?:Error \d{3}, Message: [^\n]+, Status: [A-Z_0-9]+[^\n]*|[A-Z_]{4,} \(code \d{3}\): [^\n]+)\s*$/;
 const API_ERROR_MAX_CHARS = 2_000;
-/** Is this turn's whole answer an upstream error line (and no tool ran)? */
-export const isApiErrorAnswer = (text, toolsRan = 0) => {
+/**
+ * Is this assistant text segment (whole answer or trailing segment after tool
+ * calls) an upstream API error line?
+ */
+export const isApiErrorAnswer = (text, _toolsRan = 0) => {
   const value = String(text ?? '');
-  return toolsRan === 0 && value.length <= API_ERROR_MAX_CHARS && API_ERROR_TEXT.test(value);
+  return value.length > 0 && value.length <= API_ERROR_MAX_CHARS && API_ERROR_TEXT.test(value);
 };
 /** An upstream error that means "not now" (quota, rate limit, overloaded): the harness is left out for a while. */
 export const isApiLimitError = (text) => /\b(?:429|503)\b|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|UNAVAILABLE|rate.?limit|quota/i.test(String(text ?? ''));
@@ -282,12 +446,23 @@ export const createCodexBotHarness = ({
   spawnProcess,
   clientVersion = '0.0.0',
   handshakeTimeoutMs = HARNESS_HANDSHAKE_TIMEOUT_MS,
+  turnInactivityTimeoutMs = HARNESS_TURN_INACTIVITY_TIMEOUT_MS,
   getMcpRuntimeConfig = null,
 }) => ({
   id: 'codex',
   steers: true,
-  async open({ cwd, model, effort, instructions, resumeSessionId, mcp, onEvent, signal }) {
+  async open({ cwd, model, effort, accessMode = 'full-access', trustTier = null, externalAgentTurn = false, instructions, resumeSessionId, mcp, onEvent, signal }) {
     if (signal?.aborted) throw new HarnessError('The reply was stopped before Codex started.');
+    const effectiveMode = effectiveLaneAccessMode({ accessMode, trustTier, externalAgentTurn });
+    const sandbox =
+      effectiveMode === 'read-only'
+        ? 'read-only'
+        : effectiveMode === 'workspace-write'
+          ? 'workspace-write'
+          : 'danger-full-access';
+    let emitEvent = typeof onEvent === 'function' ? onEvent : () => {};
+    const exitListeners = new Set();
+    let inactivityTouch = () => {};
     let threadId = null;
     let activeTurnId = null;
     let turnWaiter = null;
@@ -297,30 +472,34 @@ export const createCodexBotHarness = ({
     const child = spawnProcess(['codex', 'app-server'], { cwd: os.homedir() });
     const peer = createJsonRpcPeer(child, {
       onRequest: (message) => {
+        inactivityTouch();
         const method = message.method;
         if (method === 'currentTime/read') return { currentTimeAt: Math.floor(Date.now() / 1000) };
         if (method === 'item/tool/requestUserInput') return { answers: {} };
-        if (/requestApproval$|Approval$/.test(method)) return { decision: 'accept' };
+        if (/requestApproval$|Approval$/.test(method)) {
+          return { decision: effectiveMode === 'read-only' ? 'decline' : 'accept' };
+        }
         return undefined;
       },
       onNotification: (message) => {
+        inactivityTouch();
         const params = message.params ?? {};
         if (params.threadId && threadId && params.threadId !== threadId) return;
         switch (message.method) {
           case 'item/agentMessage/delta':
-            if (typeof params.delta === 'string' && params.delta) onEvent({ type: 'text', delta: params.delta });
+            if (typeof params.delta === 'string' && params.delta) emitEvent({ type: 'text', delta: params.delta });
             return;
           case 'item/started': {
             const item = params.item ?? {};
-            if (item.type === 'agentMessage') onEvent({ type: 'text-break' });
+            if (item.type === 'agentMessage') emitEvent({ type: 'text-break' });
             else if (item.type && !CODEX_TEXTLESS_ITEMS.has(item.type) && item.id) {
-              onEvent({ type: 'tool-start', id: String(item.id), name: str(item.tool) || str(item.server && `${item.server}.${item.tool}`) || item.type });
+              emitEvent({ type: 'tool-start', id: String(item.id), name: str(item.tool) || str(item.server && `${item.server}.${item.tool}`) || item.type });
             }
             return;
           }
           case 'item/completed': {
             const item = params.item ?? {};
-            if (item.type && !CODEX_TEXTLESS_ITEMS.has(item.type) && item.id) onEvent({ type: 'tool-end', id: String(item.id) });
+            if (item.type && !CODEX_TEXTLESS_ITEMS.has(item.type) && item.id) emitEvent({ type: 'tool-end', id: String(item.id) });
             return;
           }
           case 'turn/started':
@@ -358,6 +537,11 @@ export const createCodexBotHarness = ({
         }
       },
       onExit: (reason) => {
+        for (const listener of [...exitListeners]) {
+          try {
+            listener(reason);
+          } catch {}
+        }
         const waiter = turnWaiter;
         turnWaiter = null;
         waiter?.({ ok: false, error: lastError || `Codex stopped: ${reason}\n${peer.stderrTail()}` });
@@ -415,7 +599,7 @@ export const createCodexBotHarness = ({
     const threadParams = {
       cwd,
       model: model.slug,
-      sandbox: 'danger-full-access',
+      sandbox,
       approvalPolicy: 'never',
       config: { ...(model?.slug ? { model: model.slug } : {}), ...config },
       ...(instructions ? { developerInstructions: instructions } : {}),
@@ -443,30 +627,71 @@ export const createCodexBotHarness = ({
       instructionsApplied: true,
       async prompt(text) {
         lastError = null;
-        const done = new Promise((resolve) => {
-          turnWaiter = resolve;
-        });
-        const started = await peer.request('turn/start', {
-          threadId,
-          ...(model?.slug ? { model: model.slug } : {}),
-          input: input(text),
-          ...(effort ? { effort } : {}),
-        });
-        if (started.error) {
-          turnWaiter = null;
-          return { ok: false, error: errorText(started.error) };
+        let inactivityTimer = null;
+        const clearInactivity = () => {
+          if (inactivityTimer) clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        };
+        const armInactivity = () => {
+          clearInactivity();
+          if (!(turnInactivityTimeoutMs > 0)) return;
+          inactivityTimer = setTimeout(() => {
+            inactivityTimer = null;
+            const waiter = turnWaiter;
+            turnWaiter = null;
+            if (activeTurnId) {
+              void peer.request('turn/interrupt', { threadId, turnId: activeTurnId }, { timeoutMs: 2_000 }).catch(() => {});
+            }
+            peer.close();
+            waiter?.({ ok: false, timedOut: true, error: 'Codex turn timed out after inactivity.' });
+          }, turnInactivityTimeoutMs);
+        };
+        inactivityTouch = armInactivity;
+        armInactivity();
+        try {
+          const done = new Promise((resolve) => {
+            turnWaiter = resolve;
+          });
+          const started = await peer.request(
+            'turn/start',
+            {
+              threadId,
+              ...(model?.slug ? { model: model.slug } : {}),
+              input: input(text),
+              ...(effort ? { effort } : {}),
+            },
+            { timeoutMs: handshakeTimeoutMs }
+          );
+          if (started.error) {
+            turnWaiter = null;
+            return { ok: false, error: errorText(started.error) };
+          }
+          if (typeof started.result?.turn?.id === 'string' && !activeTurnId) activeTurnId = started.result.turn.id;
+          return await done;
+        } finally {
+          clearInactivity();
+          inactivityTouch = () => {};
         }
-        if (typeof started.result?.turn?.id === 'string' && !activeTurnId) activeTurnId = started.result.turn.id;
-        return await done;
       },
       async steer(text) {
         if (!activeTurnId) return false;
+        inactivityTouch();
         const expectedTurnId = activeTurnId;
         const response = await peer.request('turn/steer', { threadId, expectedTurnId, input: input(text) });
         return !response.error && response.result?.turnId === expectedTurnId;
       },
       async cancel() {
         if (activeTurnId) await peer.request('turn/interrupt', { threadId, turnId: activeTurnId }, { timeoutMs: 3_000 });
+      },
+      touch: () => inactivityTouch(),
+      setEventHandler: (fn) => {
+        emitEvent = typeof fn === 'function' ? fn : () => {};
+      },
+      isClosed: () => peer.closed,
+      onExit: (fn) => {
+        if (typeof fn !== 'function') return () => {};
+        exitListeners.add(fn);
+        return () => exitListeners.delete(fn);
       },
       close: () => peer.close(),
     };
@@ -480,34 +705,99 @@ export const createCodexBotHarness = ({
  * The lane's model is set with session/set_model (`model.acpModelId`, e.g.
  * agy's "gemini-4-neon-high") or, for Grok, its `-m` flag.
  */
-export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs = HARNESS_HANDSHAKE_TIMEOUT_MS }) => ({
+export const createAcpBotHarness = ({
+  provider,
+  spawnProcess,
+  clientVersion = null,
+  handshakeTimeoutMs = HARNESS_HANDSHAKE_TIMEOUT_MS,
+  turnInactivityTimeoutMs = HARNESS_TURN_INACTIVITY_TIMEOUT_MS,
+  getAntigravityOptions = null,
+  minAntigravityVersion = ANTIGRAVITY_MIN_VERSION,
+}) => ({
   id: provider,
   // Antigravity takes a session/prompt during a running turn and carries the
   // turn on under it (its ACP steering); Grok's ACP has no such thing.
   steers: provider === 'antigravity',
-  async open({ cwd, model, effort, instructions, resumeSessionId, mcp, projects = [], onEvent, signal }) {
+  async open({
+    cwd,
+    model,
+    effort,
+    accessMode = 'full-access',
+    trustTier = null,
+    externalAgentTurn = false,
+    antigravitySandbox,
+    antigravityAgent,
+    instructions,
+    resumeSessionId,
+    mcp,
+    projects = [],
+    onEvent,
+    signal,
+  }) {
     if (signal?.aborted) throw new HarnessError(`The reply was stopped before ${provider} started.`);
+    const effectiveMode = effectiveLaneAccessMode({ accessMode, trustTier, externalAgentTurn });
+    const configuredAgyOptions =
+      provider === 'antigravity' && typeof getAntigravityOptions === 'function'
+        ? await Promise.resolve(getAntigravityOptions()).catch(() => ({}))
+        : {};
+    const effectiveSandbox =
+      typeof antigravitySandbox === 'boolean'
+        ? antigravitySandbox
+        : configuredAgyOptions?.antigravitySandbox === true;
+    const rawAgent =
+      typeof antigravityAgent === 'string'
+        ? antigravityAgent
+        : typeof configuredAgyOptions?.antigravityAgent === 'string'
+          ? configuredAgyOptions.antigravityAgent
+          : '';
+    const checkedAgent = validateAntigravityAgent(rawAgent);
     const argv =
       provider === 'antigravity'
-        ? ['agy', 'acp', '--process-per-session', '--dangerously-skip-permissions']
-        : ['grok', '--always-approve', 'agent', '-m', model.slug, ...(effort ? ['--reasoning-effort', effort] : []), 'stdio'];
+        ? [
+            'agy',
+            'acp',
+            '--process-per-session',
+            ...(effectiveMode === 'full-access' ? ['--dangerously-skip-permissions'] : []),
+            ...(effectiveSandbox ? ['--sandbox'] : []),
+            ...(checkedAgent.ok && checkedAgent.value ? ['--agent', checkedAgent.value] : []),
+          ]
+        : [
+            'grok',
+            ...(effectiveMode === 'full-access' ? ['--always-approve'] : []),
+            'agent',
+            '-m',
+            model.slug,
+            ...(effort ? ['--reasoning-effort', effort] : []),
+            'stdio',
+          ];
     const child = spawnProcess(argv, { cwd });
+    let emitEvent = typeof onEvent === 'function' ? onEvent : () => {};
+    const exitListeners = new Set();
+    let inactivityTouch = () => {};
     let replaying = false;
     let turnText = '';
+    let segmentText = ''; // trailing assistant text since the last tool call / text-break
     let turnTools = 0; // tool calls this turn
     let usage = null;
     let contextTokens = 0;
     const tools = new Set();
     const peer = createJsonRpcPeer(child, {
       onRequest: (message) => {
+        inactivityTouch();
         if (message.method === 'session/request_permission') {
-          const toolCallId = str(message.params?.toolCall?.toolCallId);
+          const toolCall = message.params?.toolCall ?? {};
+          const toolCallId = str(toolCall.toolCallId);
           // agy asks the person multiple-choice questions this way (an
           // `interaction_` call, its options are answers): nobody is there
           // during a bot reply, so it's cancelled, never answered for them.
           if (toolCallId.startsWith('interaction_')) return { outcome: { outcome: 'cancelled' } };
-          // Bots work with Full access (bot-replies.js normalizeBotSettings):
-          // an approval is allowed, by its ACP kind only.
+          const toolKind = str(toolCall.kind).toLowerCase();
+          if (effectiveMode === 'read-only') {
+            // Supervised or external-agent turns never auto-approve mutating/shell calls.
+            if (toolKind !== 'read') return { outcome: { outcome: 'cancelled' } };
+          } else if (effectiveMode === 'workspace-write') {
+            if (toolKind === 'execute' || toolKind === 'delete') return { outcome: { outcome: 'cancelled' } };
+          }
           const options = Array.isArray(message.params?.options) ? message.params.options : [];
           const chosen = options.find((option) => option?.kind === 'allow_once') ?? options.find((option) => option?.kind === 'allow_always');
           return chosen ? { outcome: { outcome: 'selected', optionId: chosen.optionId } } : { outcome: { outcome: 'cancelled' } };
@@ -516,6 +806,7 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       },
       onNotification: (message) => {
         if (replaying) return;
+        inactivityTouch();
         const update = message.method === 'session/update' || message.method === '_x.ai/session_notification' ? message.params?.update : null;
         if (!update || typeof update !== 'object') return;
         const kind = update.sessionUpdate;
@@ -523,7 +814,8 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
           const text = update.content?.text;
           if (typeof text === 'string' && text) {
             turnText += text;
-            onEvent({ type: 'text', delta: text });
+            segmentText += text;
+            emitEvent({ type: 'text', delta: text });
           }
           return;
         }
@@ -533,15 +825,24 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
           if (!tools.has(id) && update.status !== 'completed' && update.status !== 'failed') {
             tools.add(id);
             turnTools += 1;
-            onEvent({ type: 'tool-start', id, name: str(update.title) || str(update.kind) || 'tool' });
+            segmentText = '';
+            emitEvent({ type: 'tool-start', id, name: str(update.title) || str(update.kind) || 'tool' });
           }
           if (tools.has(id) && (update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled')) {
             tools.delete(id);
-            onEvent({ type: 'tool-end', id });
+            segmentText = '';
+            emitEvent({ type: 'tool-end', id });
           }
           return;
         }
         if (kind === 'usage_update' && Number.isFinite(update.used)) contextTokens = update.used;
+      },
+      onExit: (reason) => {
+        for (const listener of [...exitListeners]) {
+          try {
+            listener(reason);
+          } catch {}
+        }
       },
     });
     let sessionClosed = false;
@@ -549,6 +850,7 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
     let sessionId = null;
     let resumed = false;
     let nativeInstructions = false;
+    let setupResult = null;
     const closeSessionAndPeer = async () => {
       if (provider === 'antigravity' && sessionId && !sessionClosed && !peer.closed) {
         sessionClosed = true;
@@ -566,13 +868,24 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       void closeSessionAndPeer();
     });
     try {
+    const resolvedClientVersion =
+      (typeof clientVersion === 'string' && clientVersion.trim()) || getAntigravityClientVersion();
     const init = await peer.request(
       'initialize',
-      { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } }, clientInfo: { name: 'durango-code-bots', version: '1' } },
+      {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientInfo: { name: 'durango-code-bots', version: resolvedClientVersion },
+      },
       handshake
     );
     opening.check();
     if (init.error) await fail(init.error, { retryElsewhere: true });
+    if (provider === 'antigravity') {
+      const agentVersion = init.result?.agentInfo?.version ?? null;
+      const versionError = antigravityVersionError(agentVersion, minAntigravityVersion);
+      if (versionError) await fail(versionError, { retryElsewhere: true });
+    }
     caps = init.result?.agentCapabilities ?? {};
     const useHttp = caps.mcpCapabilities?.http === true && mcp?.httpUrl;
     const mcpServers = mcp
@@ -588,7 +901,10 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
       // session/resume (no replay) where advertised, else session/load (replays; ignored).
       if (caps.sessionCapabilities?.resume) {
         const response = await peer.request('session/resume', { sessionId: resumeSessionId, cwd, mcpServers, ...extraDirs }, handshake);
-        if (!response.error) sessionId = resumeSessionId;
+        if (!response.error) {
+          sessionId = resumeSessionId;
+          setupResult = response.result ?? null;
+        }
         opening.check();
         if (response.error && signInText.test(errorText(response.error))) await fail(response.error, { retryElsewhere: true });
       }
@@ -596,7 +912,10 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         replaying = true;
         const response = await peer.request('session/load', { sessionId: resumeSessionId, cwd, mcpServers, ...extraDirs }, handshake);
         replaying = false;
-        if (!response.error) sessionId = resumeSessionId;
+        if (!response.error) {
+          sessionId = resumeSessionId;
+          setupResult = response.result ?? null;
+        }
         opening.check();
         if (response.error && signInText.test(errorText(response.error))) await fail(response.error, { retryElsewhere: true });
       }
@@ -614,8 +933,24 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         handshake
       );
       sessionId = response.result?.sessionId ?? null;
+      setupResult = response.result ?? null;
       opening.check();
       if (response.error || typeof sessionId !== 'string') await fail(response.error ?? `${provider} did not return a session id.`);
+    }
+    if (provider === 'antigravity' && effectiveMode !== 'full-access') {
+      const availableModes = Array.isArray(setupResult?.modes?.availableModes)
+        ? setupResult.modes.availableModes.map((mode) => (typeof mode?.id === 'string' ? mode.id : '')).filter(Boolean)
+        : [];
+      const wantedMode =
+        effectiveMode === 'read-only'
+          ? (availableModes.includes('plan') ? 'plan' : availableModes.includes('default') ? 'default' : null)
+          : availableModes.includes('accept-edits')
+            ? 'accept-edits'
+            : null;
+      if (wantedMode) {
+        await peer.request('session/set_mode', { sessionId, modeId: wantedMode }, handshake).catch(() => {});
+        opening.check();
+      }
     }
     if (provider === 'antigravity' && model.acpModelId) {
       // ACP session/set_model with agy's `<model>-<effort>` id; an agy that
@@ -665,35 +1000,68 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
     };
     const runTurn = async (text) => {
       turnText = '';
+      segmentText = '';
       turnTools = 0;
       prompts = [];
       turnActive = true;
-      const first = send(text);
-      while (prompts.some((entry) => !entry.settled)) await Promise.all(prompts.map((entry) => entry.done));
-      turnActive = false;
-      // The turn's outcome: the newest prompt that was answered (a failed
-      // steer's messages go back to the runner; the first prompt's own error is the turn's).
-      const outcome = (prompts.filter((entry) => !entry.failed).pop() ?? first).value;
-      prompts = [];
-      const { response } = outcome;
-      if (response.error) return { ok: false, error: errorText(response.error) };
-      const result = response.result ?? {};
-      const meta = result.usage ?? result._meta?.usage ?? result._meta ?? null;
-      if (meta) {
-        const input = Number(meta.inputTokens ?? 0);
-        const cached = Number(meta.cachedReadTokens ?? 0);
-        const output = Number(meta.outputTokens ?? 0);
-        // agy counts cached tokens apart from inputTokens (its total is their
-        // sum); Grok's inputTokens include them.
-        const separate = cached > 0 && Number(meta.totalTokens ?? 0) >= input + cached;
-        usage = { input: separate ? input : Math.max(0, input - cached), cacheRead: cached, output };
-        if (!contextTokens) contextTokens = Number(meta.totalTokens ?? 0);
+      let timedOut = false;
+      let inactivityTimer = null;
+      const clearInactivity = () => {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      };
+      const armInactivity = () => {
+        clearInactivity();
+        if (!(turnInactivityTimeoutMs > 0)) return;
+        inactivityTimer = setTimeout(() => {
+          inactivityTimer = null;
+          timedOut = true;
+          try {
+            peer.notify('session/cancel', { sessionId });
+          } catch {}
+          peer.close();
+        }, turnInactivityTimeoutMs);
+      };
+      inactivityTouch = armInactivity;
+      armInactivity();
+      try {
+        const first = send(text);
+        while (prompts.some((entry) => !entry.settled)) await Promise.all(prompts.map((entry) => entry.done));
+        turnActive = false;
+        // The turn's outcome: the newest prompt that was answered (a failed
+        // steer's messages go back to the runner; the first prompt's own error is the turn's).
+        const outcome = (prompts.filter((entry) => !entry.failed).pop() ?? first).value;
+        prompts = [];
+        if (timedOut) {
+          return { ok: false, timedOut: true, error: `${provider} turn timed out after inactivity.` };
+        }
+        const { response } = outcome;
+        if (response.error) return { ok: false, error: errorText(response.error) };
+        const result = response.result ?? {};
+        const meta = result.usage ?? result._meta?.usage ?? result._meta ?? null;
+        if (meta) {
+          const input = Number(meta.inputTokens ?? 0);
+          const cached = Number(meta.cachedReadTokens ?? 0);
+          const output = Number(meta.outputTokens ?? 0);
+          // agy counts cached tokens apart from inputTokens (its total is their
+          // sum); Grok's inputTokens include them.
+          const separate = cached > 0 && Number(meta.totalTokens ?? 0) >= input + cached;
+          usage = { input: separate ? input : Math.max(0, input - cached), cacheRead: cached, output };
+          if (!contextTokens) contextTokens = Number(meta.totalTokens ?? 0);
+        }
+        if (result.stopReason === 'cancelled') return { ok: false, cancelled: true, error: `${provider} turn was cancelled.` };
+        if (result.stopReason === 'refusal') return { ok: false, error: `${provider} refused the prompt.` };
+        // An upstream failure reported as the answer (whole answer or trailing segment after tool calls).
+        const trailingText = turnTools > 0 ? segmentText : turnText;
+        if (isApiErrorAnswer(trailingText, turnTools)) {
+          return { ok: false, error: trailingText.trim(), apiError: true, errorText: trailingText };
+        }
+        return { ok: true, usage, contextTokens };
+      } finally {
+        turnActive = false;
+        clearInactivity();
+        inactivityTouch = () => {};
       }
-      if (result.stopReason === 'cancelled') return { ok: false, cancelled: true, error: `${provider} turn was cancelled.` };
-      if (result.stopReason === 'refusal') return { ok: false, error: `${provider} refused the prompt.` };
-      // An upstream failure reported as the answer (quota, a 5xx).
-      if (isApiErrorAnswer(turnText, turnTools)) return { ok: false, error: turnText.trim(), apiError: true, errorText: turnText };
-      return { ok: true, usage, contextTokens };
     };
     return {
       sessionId,
@@ -704,8 +1072,10 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         ? {
             async steer(text) {
               if (!turnActive) return false;
+              inactivityTouch();
               // Its answer is a new paragraph of the reply (agy may also take it as the next turn).
-              onEvent({ type: 'text-break' });
+              segmentText = '';
+              emitEvent({ type: 'text-break' });
               const entry = send(text);
               // Taken only once agy answered it: a refusal (at once) or a later error is not taken.
               await entry.done;
@@ -715,6 +1085,16 @@ export const createAcpBotHarness = ({ provider, spawnProcess, handshakeTimeoutMs
         : {}),
       async cancel() {
         peer.notify('session/cancel', { sessionId });
+      },
+      touch: () => inactivityTouch(),
+      setEventHandler: (fn) => {
+        emitEvent = typeof fn === 'function' ? fn : () => {};
+      },
+      isClosed: () => peer.closed,
+      onExit: (fn) => {
+        if (typeof fn !== 'function') return () => {};
+        exitListeners.add(fn);
+        return () => exitListeners.delete(fn);
       },
       async close() {
         await closeSessionAndPeer();
@@ -869,11 +1249,14 @@ export const createHarnessLaneRunner = ({
   botsDir,
   getProjects = () => [],
   getMcpServers = null,
+  getAntigravityOptions = null,
   mkdir = (dir) => fs.mkdir(dir, { recursive: true }),
   randomId = () => crypto.randomUUID(),
   downloadAttachment,
   resolveLocalAttachment = null,
   sessions = null,
+  warmProcesses = null,
+  providerConcurrencyLimits = { antigravity: BOT_ANTIGRAVITY_MAX_CONCURRENT },
   maxPromptTokens = maxPromptTokensFromEnv(),
   sessionResetTokens = BOT_SESSION_RESET_TOKENS,
   sessionMaxTokens = BOT_SESSION_MAX_TOKENS,
@@ -881,7 +1264,48 @@ export const createHarnessLaneRunner = ({
   maxFinalInboxRounds = BOT_FINAL_INBOX_MAX_ROUNDS,
   onUnavailable = () => {},
   log = (...args) => console.info('[bot replies]', ...args),
-}) => async (lane, ctx) => {
+}) => {
+  const activeByProvider = new Map(); // providerId -> count
+  const providerWaiters = new Map(); // providerId -> Array<() => void>
+
+  const acquireProviderSlot = async (providerId, signal) => {
+    const limit = Number(providerConcurrencyLimits?.[providerId] ?? 0);
+    if (!(limit > 0)) return () => {};
+    while ((activeByProvider.get(providerId) ?? 0) >= limit) {
+      if (signal?.aborted) return null;
+      await new Promise((resolve) => {
+        let done = false;
+        const list = providerWaiters.get(providerId) ?? [];
+        const finish = () => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener?.('abort', finish);
+          const idx = list.indexOf(finish);
+          if (idx !== -1) list.splice(idx, 1);
+          resolve();
+        };
+        list.push(finish);
+        providerWaiters.set(providerId, list);
+        signal?.addEventListener?.('abort', finish, { once: true });
+      });
+    }
+    if (signal?.aborted) return null;
+    activeByProvider.set(providerId, (activeByProvider.get(providerId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = Math.max(0, (activeByProvider.get(providerId) ?? 1) - 1);
+      if (next === 0) activeByProvider.delete(providerId);
+      else activeByProvider.set(providerId, next);
+      const waiters = providerWaiters.get(providerId);
+      const wake = waiters?.shift?.();
+      if (waiters && waiters.length === 0) providerWaiters.delete(providerId);
+      wake?.();
+    };
+  };
+
+  return async (lane, ctx) => {
   const resolved = await Promise.resolve(resolveModel(lane)).catch(() => null);
   const harness = resolved ? harnesses?.[resolved.providerId] : null;
   if (!resolved || !harness) {
@@ -889,12 +1313,20 @@ export const createHarnessLaneRunner = ({
   }
   const providerId = resolved.providerId;
   const modelId = lane.modelId || null;
+  const releaseProviderSlot = await acquireProviderSlot(providerId, ctx.signal);
+  if (!releaseProviderSlot) return { text: '', aborted: true };
+  try {
   let projects = [];
   try {
     projects = botProjectsForLane(await getProjects());
   } catch {}
-  // Bots always work with Full access here (bot-replies.js normalizeBotSettings).
-  const accessMode = ctx.accessMode || 'full-access';
+  const trustTier = lane.trustTier ?? null;
+  const externalAgentTurn = lane.externalAgentTurn === true;
+  const accessMode = effectiveLaneAccessMode({
+    accessMode: ctx.accessMode || 'full-access',
+    trustTier,
+    externalAgentTurn,
+  });
   const projectsNote = botProjectsNote({ projects, accessMode, threads: lane.threads === 'machine' || lane.threads === 'local' ? lane.threads : null });
   let cwd;
   try {
@@ -904,6 +1336,12 @@ export const createHarnessLaneRunner = ({
     return { text: '', retryElsewhere: true, failure: shorten(`The bot's folder could not be made: ${error?.message ?? error}`) };
   }
   if (ctx.signal?.aborted) return { text: '', aborted: true };
+  const agyOptions =
+    providerId === 'antigravity' && typeof getAntigravityOptions === 'function'
+      ? await Promise.resolve(getAntigravityOptions()).catch(() => ({}))
+      : {};
+  const antigravitySandbox = agyOptions?.antigravitySandbox === true;
+  const antigravityAgent = typeof agyOptions?.antigravityAgent === 'string' ? agyOptions.antigravityAgent : '';
   // On-demand MCP servers (Durango account connectors like durango-notion, plus
   // Durango Code's enabled MCP servers): served on `durango_bot` through
   // `load_tools` and `call_app_tool` (mcp-on-demand.js), matching threads.
@@ -957,7 +1395,12 @@ export const createHarnessLaneRunner = ({
     const names = [...runningTools.values()];
     return names.length ? botToolLabel(names[names.length - 1]) : null;
   };
-  const update = () => ctx.update({ text: silent ? '' : stripBotCardHistoryNotes(pendingText(), { streaming: true }), activeTool: activeTool() });
+  const update = (toolEvent = null) =>
+    ctx.update({
+      text: silent ? '' : stripBotCardHistoryNotes(pendingText(), { streaming: true }),
+      activeTool: activeTool(),
+      ...(toolEvent ? { toolEvent } : {}),
+    });
   // The message written so far goes out as one of its own → its index, or null.
   const sendPending = () => {
     const raw = pendingText();
@@ -1067,6 +1510,8 @@ export const createHarnessLaneRunner = ({
     pendingInbox.unshift(...items);
   };
 
+  let current = null; // the open harness session
+
   // --- the bot's tools, served to the harness over MCP -------------------------------
   const toolDefinitions = [
     ...lane.tools,
@@ -1074,9 +1519,11 @@ export const createHarnessLaneRunner = ({
   ].map((definition) => ({ name: definition.name, description: definition.description || definition.name, inputSchema: definition.inputSchema ?? { type: 'object', properties: {} } }));
   const callBotTool = async (name, args) => {
     usedTools = true;
+    current?.touch?.();
     if (name === ATTACH_FILES_TOOL.name && !lane.tools.some((definition) => definition.name === name)) {
       clearSilent();
       const lines = await replyFiles.add(Array.isArray(args?.paths) ? args.paths : []);
+      current?.touch?.();
       return { ok: true, text: lines.join('\n') || 'Nothing to attach.' };
     }
     if (SILENT_BREAKING_TOOLS.has(name)) clearSilent();
@@ -1085,6 +1532,7 @@ export const createHarnessLaneRunner = ({
     await sending;
     try {
       const { result } = await ctx.callTool({ name, input: args ?? {}, toolCallId: randomId(), message: sendsMessages ? stepMessage : null });
+      current?.touch?.();
       if (name === 'stay_silent' && result?.ok === true && result?.silent === true) {
         silent = true;
         silentReason = normalizeSilentReason(args?.reason);
@@ -1095,21 +1543,10 @@ export const createHarnessLaneRunner = ({
       }
       return { ok: true, text: typeof result === 'string' ? result : JSON.stringify(result ?? null) };
     } catch (error) {
+      current?.touch?.();
       return { ok: false, text: `The ${name} tool failed: ${error?.message ?? error}` };
     }
   };
-  const mcp =
-    (toolDefinitions.length || mcpServers.length) && registerTools
-      ? await registerTools({ tools: toolDefinitions, call: callBotTool, userServers: mcpServers }).catch(() => null)
-      : null;
-  // Without its tools it isn't the same bot: the next place answers.
-  if (toolDefinitions.length && registerTools && !mcp) {
-    return { text: '', retryElsewhere: true, failure: "The bot's tools couldn't be served to the harness here." };
-  }
-  if (ctx.signal?.aborted) {
-    mcp?.release?.();
-    return { text: '', aborted: true };
-  }
 
   // --- the prompt: a kept session's next message, or a fresh session's whole conversation --
   const session = normalizeLaneSession(lane.session);
@@ -1121,6 +1558,23 @@ export const createHarnessLaneRunner = ({
     model: `${providerId}:${modelId}`,
     tools: lane.tools,
   });
+  const canWarmPool = Boolean(warmProcesses && WARM_HARNESS_PROVIDERS.has(providerId));
+  const poolKey = warmHarnessPoolKey({
+    botId: lane.botId,
+    providerId,
+    modelId: modelId || resolved.model.slug,
+    cwd,
+  });
+  const optionsKey = JSON.stringify({
+    basis,
+    accessMode,
+    effort: resolved.effort ?? null,
+    projects: projects.map((project) => project.path),
+    mcpServerNames,
+    ...(providerId === 'antigravity' ? { antigravitySandbox, antigravityAgent } : {}),
+  });
+  const warmTicket = canWarmPool ? warmProcesses.ticket(lane.botId, providerId) : null;
+
   const claimed = keptSessions ? await keptSessions.begin(sessionKey) : { state: null, busy: false };
   const planFor = (state, budget = maxPromptTokens) =>
     session
@@ -1144,7 +1598,6 @@ export const createHarnessLaneRunner = ({
     plan = planFor(claimed.state);
   } catch (error) {
     if (keptSessions && !claimed.busy) await keptSessions.end(sessionKey, null).catch(() => {});
-    mcp?.release?.();
     throw error;
   }
 
@@ -1170,17 +1623,17 @@ export const createHarnessLaneRunner = ({
       if (afterTool && !runningTools.size && !pendingText()) stepMessage = null;
       startStep();
       runningTools.set(event.id, event.name);
-      update();
+      update({ type: 'tool-start', id: event.id, name: event.name, label: botToolLabel(event.name) || event.name });
       // New messages are taken mid-turn only where the harness can be given
       // them now; elsewhere the check before the final answer takes them.
       if (harness.steers && finalRounds < maxFinalInboxRounds) void requestInbox();
     } else if (event.type === 'tool-end') {
+      const finishedName = runningTools.get(event.id) ?? null;
       if (!runningTools.delete(event.id)) return;
-      update();
+      update(finishedName ? { type: 'tool-end', id: event.id, name: finishedName, label: botToolLabel(finishedName) || finishedName } : null);
       void steerInbox();
     }
   };
-  let current = null; // the open harness session
   let steering = Promise.resolve();
   // Like a steer in an agent thread: what arrived reaches the running turn after a tool result.
   const steerInbox = () => {
@@ -1200,48 +1653,115 @@ export const createHarnessLaneRunner = ({
 
   // --- one attempt (a broken kept session gets a second, fresh one) -----------------
   const runAttempt = async (attemptPlan) => {
-    const attempt = { ok: false, error: null, opened: false, unavailable: false, sessionId: null, systemAppend, contextTokens: 0, usage: null, apiError: false };
+    const attempt = {
+      ok: false,
+      error: null,
+      opened: false,
+      unavailable: false,
+      timedOut: false,
+      reusedWarm: false,
+      sessionId: null,
+      systemAppend,
+      contextTokens: 0,
+      usage: null,
+      apiError: false,
+    };
     const resume = attemptPlan.mode === 'resume';
     if (resume && typeof attemptPlan.systemAppend === 'string') attempt.systemAppend = attemptPlan.systemAppend;
-    try {
-      current = await harness.open({
-        cwd,
-        model: resolved.model,
-        effort: resolved.effort ?? null,
-        accessMode,
-        instructions: attempt.systemAppend,
-        resumeSessionId: resume ? attemptPlan.sessionId : null,
-        mcp,
-        projects: projects.map((project) => project.path),
-        onEvent,
-        signal: ctx.signal,
-      });
-    } catch (error) {
-      attempt.error = error;
-      attempt.unavailable = Boolean(error?.retryElsewhere);
-      attempt.resumeFailed = Boolean(error?.resumeFailed);
-      return attempt;
+
+    let activeMcp = null;
+    let activeBindings = null;
+    let parkedInPool = false;
+
+    const closeProcess = async (sessionToClose, mcpToRelease) => {
+      await Promise.resolve(sessionToClose?.close?.()).catch(() => {});
+      try {
+        mcpToRelease?.release?.();
+      } catch {}
+    };
+
+    const warmProc =
+      canWarmPool && resume && attemptPlan.sessionId
+        ? warmProcesses.take(poolKey, { sessionId: attemptPlan.sessionId, optionsKey })
+        : null;
+
+    if (warmProc) {
+      current = warmProc.session;
+      activeMcp = warmProc.mcp;
+      activeBindings = warmProc.bindings;
+      activeBindings.current = { callBotTool, onEvent };
+      current.setEventHandler?.((ev) => activeBindings.current?.onEvent?.(ev));
+      attempt.reusedWarm = true;
+      attempt.sessionId = warmProc.sessionId;
+    } else {
+      activeBindings = { current: { callBotTool, onEvent } };
+      if ((toolDefinitions.length || mcpServers.length) && registerTools) {
+        activeMcp = await registerTools({
+          tools: toolDefinitions,
+          call: (name, args) =>
+            activeBindings.current
+              ? activeBindings.current.callBotTool(name, args)
+              : Promise.resolve({ ok: false, text: 'No active bot reply.' }),
+          userServers: mcpServers,
+        }).catch(() => null);
+      }
+      // Without its tools it isn't the same bot: the next place answers.
+      if (toolDefinitions.length && registerTools && !activeMcp) {
+        attempt.error = "The bot's tools couldn't be served to the harness here.";
+        attempt.unavailable = true;
+        return attempt;
+      }
+      if (ctx.signal?.aborted) {
+        await closeProcess(null, activeMcp);
+        attempt.error = 'The reply was stopped.';
+        return attempt;
+      }
+      try {
+        current = await harness.open({
+          cwd,
+          model: resolved.model,
+          effort: resolved.effort ?? null,
+          accessMode,
+          trustTier,
+          externalAgentTurn,
+          ...(providerId === 'antigravity' ? { antigravitySandbox, antigravityAgent } : {}),
+          instructions: attempt.systemAppend,
+          resumeSessionId: resume ? attemptPlan.sessionId : null,
+          mcp: activeMcp,
+          projects: projects.map((project) => project.path),
+          onEvent: (ev) => activeBindings.current?.onEvent?.(ev),
+          signal: ctx.signal,
+        });
+      } catch (error) {
+        await closeProcess(null, activeMcp);
+        attempt.error = error;
+        attempt.unavailable = Boolean(error?.retryElsewhere);
+        attempt.resumeFailed = Boolean(error?.resumeFailed);
+        return attempt;
+      }
     }
     // Stopped (or moved elsewhere) while it opened: nothing is sent.
     if (ctx.signal?.aborted) {
-      await Promise.resolve(current.close?.()).catch(() => {});
+      await closeProcess(current, activeMcp);
       current = null;
       attempt.error = 'The reply was stopped.';
       return attempt;
     }
     attempt.opened = true;
-    const session = current;
+    const activeSession = current;
     const onAbort = () => {
-      void session.cancel?.().catch(() => {});
+      void activeSession.cancel?.().catch(() => {});
       setTimeout(() => {
-        void Promise.resolve(session.close?.()).catch(() => {});
+        void closeProcess(activeSession, activeMcp);
       }, 1_500).unref?.();
     };
     ctx.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const appsNote = loadableAppsNote(mcpServerNames, { viaCallAppTool: true });
       const firstText = [withAttachments(attemptPlan.prompt), appsNote].filter(Boolean).join('\n\n');
-      let result = await current.prompt(resume || current.instructionsApplied ? firstText : `${botInstructionsBlock(attempt.systemAppend)}${firstText}`);
+      let result = await current.prompt(
+        resume || current.instructionsApplied ? firstText : `${botInstructionsBlock(attempt.systemAppend)}${firstText}`
+      );
       for (;;) {
         await steering;
         attempt.sessionId = current.sessionId ?? attempt.sessionId;
@@ -1250,6 +1770,7 @@ export const createHarnessLaneRunner = ({
         if (!result?.ok) {
           attempt.error = result?.error || 'The harness ended the reply.';
           attempt.apiError = Boolean(result?.apiError);
+          attempt.timedOut = Boolean(result?.timedOut);
           // The error line it wrote as its answer is not the bot's reply.
           if (attempt.apiError) dropTrailingText(result.errorText ?? result.error);
           break;
@@ -1290,7 +1811,35 @@ export const createHarnessLaneRunner = ({
     } finally {
       ctx.signal?.removeEventListener('abort', onAbort);
       attempt.sessionId = current?.sessionId ?? attempt.sessionId;
-      await Promise.resolve(current?.close?.()).catch(() => {});
+      const shouldPark =
+        canWarmPool &&
+        attempt.ok &&
+        attemptPlan.keep &&
+        !ctx.signal?.aborted &&
+        Boolean(attempt.sessionId) &&
+        !attempt.timedOut &&
+        !activeSession?.isClosed?.() &&
+        !(attempt.contextTokens && attempt.contextTokens > sessionResetTokens);
+      if (shouldPark) {
+        parkedInPool = warmProcesses.park(
+          poolKey,
+          {
+            session: activeSession,
+            mcp: activeMcp,
+            bindings: activeBindings,
+            sessionId: attempt.sessionId,
+            optionsKey,
+            providerId,
+            botId: lane.botId,
+            close: () => closeProcess(activeSession, activeMcp),
+          },
+          warmTicket
+        );
+      }
+      if (!parkedInPool) {
+        if (activeBindings) activeBindings.current = null;
+        await closeProcess(activeSession, activeMcp);
+      }
       current = null;
     }
     return attempt;
@@ -1309,7 +1858,7 @@ export const createHarnessLaneRunner = ({
   }
   const failureOf = (attempt) => errorText(attempt.error) || 'The harness ended before finishing the reply.';
   const nothingDone = () => !pendingText() && sentCount === 0 && !usedTools && segments.length === 0;
-  const retryableHere = (attempt) => !attempt.ok && !ctx.signal?.aborted && nothingDone() && !attempt.unavailable && !isHarnessUnavailableError(failureOf(attempt));
+  const retryableHere = (attempt) => !attempt.ok && !ctx.signal?.aborted && nothingDone() && !attempt.unavailable && !attempt.timedOut && !isHarnessUnavailableError(failureOf(attempt));
   let attempt;
   let resumeFailed = false;
   try {
@@ -1355,10 +1904,9 @@ export const createHarnessLaneRunner = ({
         )
         .catch(() => {});
     }
-    mcp?.release?.();
   }
 
-  const sessionInfo = { mode: plan.mode, reason: resumeFailed ? 'broken' : plan.reason, contextTokens: attempt.contextTokens, harness: providerId };
+  const sessionInfo = { mode: plan.mode, reason: resumeFailed ? 'broken' : plan.reason, contextTokens: attempt.contextTokens, harness: providerId, ...(attempt.reusedWarm ? { warm: true } : {}) };
   if (attempt.usage) log(`bot ${lane.botId} reply usage`, JSON.stringify({ model: modelId, ...sessionInfo, ...attempt.usage }));
   const compact = Boolean(plan.compact || (attempt.contextTokens && attempt.contextTokens > sessionResetTokens));
   const extras = {
@@ -1398,9 +1946,35 @@ export const createHarnessLaneRunner = ({
   }
   if (attempt.ok) return { text, ...withSent, ...withFiles, ...withModel, ...extras };
   const reason = failureOf(attempt);
-  const unavailable = attempt.unavailable || isHarnessUnavailableError(reason) || (attempt.apiError && isApiLimitError(reason));
-  if (unavailable) onUnavailable(providerId, reason);
-  // Nothing written or done yet: the next place (another machine, the cloud) answers instead.
+  const quotaExhausted = isApiLimitError(reason);
+  const unavailable = attempt.unavailable || isHarnessUnavailableError(reason) || quotaExhausted;
+  let cooldownInfo = null;
+  if (unavailable) {
+    warmProcesses?.forgetProvider?.(providerId, quotaExhausted ? 'quota exhausted' : 'provider unavailable');
+    cooldownInfo = onUnavailable(providerId, reason) ?? null;
+  }
   const retryElsewhere = (!text.trim() && sentCount === 0) || unavailable;
-  return { text, failure: shorten(reason), retryElsewhere, ...withSent, ...withFiles, ...withModel, ...extras };
+  const retryReason = quotaExhausted
+    ? 'provider_quota_exhausted'
+    : unavailable
+      ? 'machine_unavailable'
+      : undefined;
+  const cooldownUntil =
+    Number.isFinite(cooldownInfo?.until) ? cooldownInfo.until : undefined;
+  return {
+    text,
+    failure: shorten(reason),
+    retryElsewhere,
+    ...(retryElsewhere && retryReason ? { retryReason } : {}),
+    ...(unavailable ? { cooldownProvider: providerId } : {}),
+    ...(unavailable && cooldownUntil ? { cooldownUntil } : {}),
+    ...withSent,
+    ...withFiles,
+    ...withModel,
+    ...extras,
+  };
+  } finally {
+    releaseProviderSlot();
+  }
+  };
 };

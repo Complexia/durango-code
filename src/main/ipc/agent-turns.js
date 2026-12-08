@@ -26,7 +26,7 @@ import { captureGitChangeSnapshot, summarizeChangedFiles } from '../git-utils.js
 import { createFxAcpDriver, fxReadOnlyOneShot, fxStatsFromPromptResult, fxSteerableRunDrivers, steerFxRun } from '../fx-driver.js';
 import { prepareFxLaunch } from '../fx-provider.js';
 import { antigravityChildTranscriptPath, handleAntigravitySubagentLine, resolveAntigravityChild } from '../antigravity-child-work.js';
-import { ANTIGRAVITY_BACKGROUND_COMMAND_TIPS, antigravityExtraDirsFromArgs, antigravityReadOnlyOneShot, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
+import { ANTIGRAVITY_BACKGROUND_COMMAND_TIPS, antigravityExtraDirsFromArgs, antigravityRunDrivers, antigravityStatsFromPromptResult, cancelAntigravityRun, createAntigravityAcpDriver, steerAntigravityRun } from '../antigravity-driver.js';
 import { antigravitySessionManager } from '../antigravity-session-manager.js';
 import { getProtectedAntigravitySessionIds } from '../../antigravity-storage-helpers.js';
 import { createAntigravityCleanupController, createAntigravityCompactController, deleteSingleAntigravityConversation, listAntigravityConversations, removeAntigravitySessionFiles } from '../antigravity-session-files.js';
@@ -39,6 +39,7 @@ import { sanitizeInitialActivities } from '../../subagent-reports.js';
 import { ackSubagentReports, discardSubagentReports, handleSubagentResult, handleSubagentStarted, legacyMcpCleanupPromise, listSubagentReportThreads, openCodeMcpConfigContent, orionAcpHttpMcpServers, orionAcpMcpServers, peekSubagentReports, pendingSubagentStops, providerSupportsRunPlugin, providerSupportsThreadReader, registerMcpBridgeForRun, writeMuseMcpConfigRoot } from '../mcp-bridge.js';
 import { isEffectiveThreadReaderBridgeReady, isMcpBridgeProvider, isRequiredThreadReaderBridgeMissing } from '../thread-reader-routing.js';
 import { titleFromResponseText, utilityReplyFromOutput } from '../utility-reply.js';
+import { isUtilityOneShotModelAllowed, resolveUtilityOneShotModel, runDirectGeminiApiOneShot } from '../utility-one-shot.js';
 import { readThreadsIndex } from '../thread-storage.js';
 import { clearDiscoveredProviderModels, getAgentModels, invalidateAgentModelsCache, listAgentModelsWithAvailability, resolveLegacyAntigravityModelId } from '../models.js';
 import { getNoProjectDirectoryPath } from '../paths.js';
@@ -2328,10 +2329,10 @@ export function registerAgentTurnIpc({
     const cwd = projectPath || process.cwd();
     if (signal?.aborted) return '';
 
-    // OpenCode's non-interactive command does not currently expose a mode that
-    // Orion can enforce as read-only. Hidden utility turns must fail closed
-    // instead of inheriting the user's normal repository permissions.
-    if (model.providerId === 'opencode') {
+    // Hidden utility turns must fail closed for OpenCode (no enforceable
+    // read-only mode) and Antigravity (never repurpose `agy acp` as a hidden
+    // stateless one-shot proxy).
+    if (!isUtilityOneShotModelAllowed(model)) {
       return '';
     }
 
@@ -2341,17 +2342,6 @@ export function registerAgentTurnIpc({
     // execution.
     if (model.providerId === 'kimi') {
       return (await kimiPlanModeOneShot(model, prompt, cwd, { signal, threadId })) || '';
-    }
-    // Antigravity turns only run over ACP; Read only policy denies every
-    // non-read tool, so the hidden turn cannot change anything.
-    if (model.providerId === 'antigravity') {
-      return (
-        (await antigravityReadOnlyOneShot(model, prompt, cwd, {
-          signal,
-          threadId,
-          reasoningEffort: reasoningEffort || 'low',
-        })) || ''
-      );
     }
     // fx turns only run over ACP; its ask mode with every permission denied
     // keeps the hidden turn read-only.
@@ -2445,23 +2435,26 @@ export function registerAgentTurnIpc({
   };
 
   // Look up a model id, verify its CLI is on PATH, and run a one-shot prompt.
+  // Antigravity models are excluded from hidden utility one-shots and fall back
+  // to another installed non-Antigravity provider (or direct GEMINI_API_KEY).
   // `options.reasoningEffort` comes from Settings → Text generation.
   const runOneShotForModelId = async (modelId, prompt, projectPath, options) => {
     if (!modelId) return '';
     if (options?.signal?.aborted) return '';
     const models = await getAgentModels();
     if (options?.signal?.aborted) return '';
-    const legacyAntigravity = models.some((candidate) => candidate.id === modelId)
-      ? null
-      : resolveLegacyAntigravityModelId(models, modelId);
-    const model = models.find((candidate) => candidate.id === modelId) ?? legacyAntigravity?.model;
-    if (!model) return '';
-    if (!(await checkCommandAvailable(model.command))) return '';
+    const resolved = await resolveUtilityOneShotModel(models, modelId, { checkCommandAvailable });
     if (options?.signal?.aborted) return '';
-    return runOneShotAgentText(model, prompt, projectPath, {
-      ...options,
-      reasoningEffort: options?.reasoningEffort ?? legacyAntigravity?.effort,
-    });
+    if (resolved?.model) {
+      return runOneShotAgentText(resolved.model, prompt, projectPath, {
+        ...options,
+        reasoningEffort: resolved.fallback ? 'low' : options?.reasoningEffort,
+      });
+    }
+    if (String(modelId).startsWith('antigravity:') && process.env.GEMINI_API_KEY) {
+      return runDirectGeminiApiOneShot(prompt, { signal: options?.signal });
+    }
+    return '';
   };
 
   // Generate a short, relevant title for a thread based on the first user prompt.
@@ -2481,11 +2474,8 @@ export function registerAgentTurnIpc({
     const operation = (async () => {
       const models = await getAgentModels();
       if (controller.signal.aborted) return '';
-      const model = models.find((candidate) => candidate.id === input.modelId);
-      if (!model) return '';
-
-      const available = await checkCommandAvailable(model.command);
-      if (!available || controller.signal.aborted) return '';
+      const resolved = await resolveUtilityOneShotModel(models, input.modelId, { checkCommandAvailable });
+      if (controller.signal.aborted) return '';
 
       const titleInstruction =
         'Reply with ONLY a concise, specific title (3-8 words) for the following user request. ' +
@@ -2493,6 +2483,13 @@ export function registerAgentTurnIpc({
         'No quotes, no explanations, no trailing punctuation. Just the title.\n\n' +
         'Request:\n' +
         input.prompt;
+
+      if (!resolved?.model) {
+        if (String(input.modelId).startsWith('antigravity:') && process.env.GEMINI_API_KEY) {
+          return titleFromResponseText(await runDirectGeminiApiOneShot(titleInstruction, { signal: controller.signal }));
+        }
+        return '';
+      }
 
       // An empty folder, not the project: the request alone names the thread,
       // and in the project the model loads its instructions, skills and tools
@@ -2502,10 +2499,10 @@ export function registerAgentTurnIpc({
         scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'durango-title-'));
         if (controller.signal.aborted) return '';
         return titleFromResponseText(
-          await runOneShotAgentText(model, titleInstruction, scratch, {
+          await runOneShotAgentText(resolved.model, titleInstruction, scratch, {
             signal: controller.signal,
             threadId,
-            reasoningEffort: input.reasoningEffort,
+            reasoningEffort: resolved.fallback ? 'low' : input.reasoningEffort,
           })
         );
       } finally {

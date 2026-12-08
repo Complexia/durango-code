@@ -5,6 +5,7 @@ import { checkCommandAvailable, execFileAsync, resolveCommandPath, shellPathSync
 import { fxFallbackModels, listFxModels } from './fx-provider.js';
 import { probeAntigravityModelsOverAcp } from './antigravity-models-probe.js';
 import { codexAppServerManager } from './codex-app-server-manager.js';
+import { isUtilityOneShotModelAllowed } from './utility-one-shot.js';
 
 export const normalizeModelDescription = (value) => {
   if (typeof value !== 'string') return undefined;
@@ -1809,12 +1810,14 @@ export const listAgentModelsWithAvailability = async ({ fresh = false } = {}) =>
   }
 
   return models.map(({ command, ...model }) => {
+    const supportsUtilityOneShot = isUtilityOneShotModelAllowed(model);
     // Models without a CLI command require no PATH probe.
-    if (!command) return { ...model, available: true };
+    if (!command) return { ...model, available: true, supportsUtilityOneShot };
     const available = availability.get(command) === true;
     return {
       ...model,
       available,
+      supportsUtilityOneShot,
       ...(available ? {} : { unavailableReason: `Install or authenticate ${command} on PATH.` }),
     };
   });

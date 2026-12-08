@@ -14,8 +14,12 @@ import { DurangoError, accountKeyOf } from '../durango-client.js';
 import { createDispatchWorker, dispatchSourceLabel, dispatchSourceUrl, isProjectAllowed, normalizeDispatchSettings } from '../durango-dispatch.js';
 import { BOT_MCP_SERVER, createBotReplyWorker, createBotSessionStore, createClaudeLaneRunner, createClaudeOneShot, createWarmClaudeProcesses, normalizeBotSettings } from '../bot-replies.js';
 import { createBotAttachmentManager } from '../bot-attachments.js';
-import { grokOrMuseBotEffort, harnessModelFor, localBotModelIds } from '../bot-harness-models.js';
-import { createAcpBotHarness, createCodexBotHarness, createHarnessLaneRunner, createMuseBotHarness } from '../bot-harness-lanes.js';
+import { BOT_ALL_PROVIDERS, availableLocalBotProviders, grokOrMuseBotEffort, harnessModelFor, isBotProviderAllowed, localBotModelIds } from '../bot-harness-models.js';
+import { createAcpBotHarness, createCodexBotHarness, createHarnessLaneRunner, createMuseBotHarness, createWarmHarnessProcesses } from '../bot-harness-lanes.js';
+import { activeHarnessCooldowns, computeBotQuotaHealth } from '../bot-quota-health.js';
+import { createDispatchRendererCommandRequester } from '../headless-dispatch.js';
+import { getCachedProviderUsageLimits, readProviderUsageLimits } from '../provider-usage-limits.js';
+import { claudeRateLimits } from '../usage-limits.js';
 import { createLocalBotEngine } from '../local-bots.js';
 import { createBotThreadTools, withThreadReportFooter } from '../bot-thread-tools.js';
 import { clipMiddle, compactFileLinks } from '../../report-clip.js';
@@ -52,6 +56,8 @@ export function registerDurangoIpc({
   publishAccountState,
   readAccountSession,
   getRemoteCommandRenderer,
+  ensureRemoteCommandRenderer = null,
+  getAntigravityOptions = null,
   getRemoteControlReady,
   signInBundledCli,
   startDesktopAuth,
@@ -63,81 +69,14 @@ export function registerDurangoIpc({
   // the renderer through the remote-control command bridge (same runTurn path
   // as a paired controller), so the renderer stays authoritative.
 
-  const DISPATCH_START_TIMEOUT_MS = 120_000;
-  const DISPATCH_COMPLETION_TIMEOUT_MS = 5 * 60_000;
-  const DISPATCH_COMMAND_PREFIX = 'durango-dispatch:';
-  const dispatchRendererCommands = new Map(); // commandId -> pending
-
-  const settleDispatchRendererCommand = (commandId, result) => {
-    const pending = dispatchRendererCommands.get(commandId);
-    if (!pending) return false;
-    dispatchRendererCommands.delete(commandId);
-    clearTimeout(pending.timer);
-    pending.resolve(result);
-    return true;
-  };
-
-  const requestDispatchRendererCommand = (command, timeoutMs = DISPATCH_START_TIMEOUT_MS) =>
-    new Promise((resolve) => {
-      const commandId = `${DISPATCH_COMMAND_PREFIX}${crypto.randomUUID()}`;
-      const timer = setTimeout(
-        () => settleDispatchRendererCommand(commandId, { ok: false, error: 'Durango Code did not start the agent in time.' }),
-        timeoutMs
-      );
-      timer.unref?.();
-      dispatchRendererCommands.set(commandId, { resolve, timer, claimed: false });
-      if (dispatchRemoteCommand({ commandId, expiresAt: Date.now() + timeoutMs, command }) === 0) {
-        settleDispatchRendererCommand(commandId, {
-          ok: false,
-          error: 'Open a Durango Code window on this Mac to run agents from Durango Chat.',
-        });
-      }
-    });
-
-  const isDispatchRendererCommand = (commandId) =>
-    typeof commandId === 'string' && commandId.startsWith(DISPATCH_COMMAND_PREFIX);
-
-  const claimDispatchRendererCommand = ({ commandId } = {}) => {
-    const pending = dispatchRendererCommands.get(commandId);
-    if (!pending || pending.claimed) return { ok: false };
-    pending.claimed = true;
-    clearTimeout(pending.timer);
-    pending.timer = setTimeout(
-      () => settleDispatchRendererCommand(commandId, { ok: false, error: 'Durango Code did not confirm the agent start in time.' }),
-      DISPATCH_COMPLETION_TIMEOUT_MS
-    );
-    pending.timer.unref?.();
-    return { ok: true };
-  };
-
-  const resolveDispatchRendererCommand = (payload) => ({
-    ok: settleDispatchRendererCommand(payload?.commandId, {
-      ok: payload?.ok === true,
-      threadId: typeof payload?.threadId === 'string' ? payload.threadId : undefined,
-      threadTitle: typeof payload?.threadTitle === 'string' ? payload.threadTitle : undefined,
-      projectId: typeof payload?.projectId === 'string' ? payload.projectId : undefined,
-      modelId: typeof payload?.modelId === 'string' ? payload.modelId : undefined,
-      reasoningEffort: typeof payload?.reasoningEffort === 'string' ? payload.reasoningEffort : undefined,
-      accessMode: typeof payload?.accessMode === 'string' ? payload.accessMode : undefined,
-      mirrored: payload?.mirrored === true ? true : undefined,
-      // threadTurnState: whether it runs a turn, and the "Needs you" requests it waits on.
-      running: typeof payload?.running === 'boolean' ? payload.running : undefined,
-      requests: Array.isArray(payload?.requests)
-        ? payload.requests
-            .filter((request) => request && typeof request.id === 'string' && typeof request.action === 'string')
-            .slice(0, 20)
-            .map((request) => ({
-              id: request.id,
-              action: request.action.slice(0, 2_000),
-              ...(typeof request.url === 'string' ? { url: request.url } : {}),
-              ...(typeof request.threadId === 'string' ? { threadId: request.threadId } : {}),
-            }))
-        : undefined,
-      secretIds: Array.isArray(payload?.secretIds) ? payload.secretIds.filter((id) => typeof id === 'string').slice(0, 20) : undefined,
-      // runTurn: a bot's follow-up went to the thread's pending request as its reply instead.
-      answeredRequest: typeof payload?.answeredRequest === 'string' ? payload.answeredRequest : undefined,
-      error: typeof payload?.error === 'string' ? payload.error : undefined,
-    }),
+  const {
+    request: requestDispatchRendererCommand,
+    isCommand: isDispatchRendererCommand,
+    claim: claimDispatchRendererCommand,
+    resolve: resolveDispatchRendererCommand,
+  } = createDispatchRendererCommandRequester({
+    dispatchRemoteCommand,
+    ensureRenderer: ensureRemoteCommandRenderer,
   });
 
   let dispatchMachineName = null;
@@ -279,7 +218,11 @@ export function registerDurangoIpc({
     platform: process.platform,
     isSignedIn: isDispatchSignedIn,
     isOnline: () => net.isOnline(),
-    canStart: () => Boolean(getRemoteCommandRenderer() && !getRemoteCommandRenderer().isDestroyed()),
+    canStart: () =>
+      Boolean(
+        (getRemoteCommandRenderer() && !getRemoteCommandRenderer().isDestroyed()) ||
+          typeof ensureRemoteCommandRenderer === 'function'
+      ),
     checkoutProject: sourceCheckoutAvailable() ? checkoutSourceProject : null,
     getThread: async (threadId) => {
       const thread = await readThreadById(threadId);
@@ -346,6 +289,10 @@ export function registerDurangoIpc({
   // A bot's Claude Code process, left running for two minutes after a reply so
   // the bot's next message goes straight into it (bot-replies.js).
   const botWarmProcesses = createWarmClaudeProcesses({ log: (...args) => console.info('[bot replies]', ...args) });
+  // Warm process pool for Antigravity (`agy acp`) and Codex (`codex app-server`) bot lanes.
+  const botWarmHarnessProcesses = createWarmHarnessProcesses({ log: (...args) => console.info('[bot replies]', ...args) });
+  let currentBotSettings = normalizeBotSettings(null);
+  let lastAvailableProviders = [];
 
   // Local staging + background cloud upload for files attached to bot messages.
   // Replies on this Mac read the local copy straight away; cloud/other machines
@@ -407,8 +354,39 @@ export function registerDurangoIpc({
   // a usage limit) is left out of this machine's presence for a while, so
   // Durango sends those bots' replies elsewhere meanwhile.
   const BOT_HARNESS_DOWN_MS = 10 * 60_000;
-  const botHarnessDownUntil = new Map(); // providerId -> until
-  const isBotHarnessDown = (providerId) => (botHarnessDownUntil.get(providerId) ?? 0) > Date.now();
+  const botHarnessDownUntil = new Map(); // providerId -> { until, reason }
+  const isBotHarnessDown = (providerId) => (botHarnessDownUntil.get(providerId)?.until ?? 0) > Date.now();
+  const getBotHarnessCooldowns = () => activeHarnessCooldowns(botHarnessDownUntil);
+  // Gently refresh cached provider usage limits at most every 5 minutes (never polling aggressively).
+  const BOT_USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
+  let lastUsageRefreshAt = 0;
+  const maybeRefreshUsageLimits = () => {
+    const now = Date.now();
+    if (now - lastUsageRefreshAt < BOT_USAGE_REFRESH_INTERVAL_MS) return;
+    lastUsageRefreshAt = now;
+    const enabled = BOT_ALL_PROVIDERS.filter(
+      (providerId) =>
+        providerId !== 'muse' &&
+        isBotProviderAllowed(providerId, currentBotSettings.allowedBotProviders)
+    );
+    if (!enabled.length) return;
+    void readProviderUsageLimits({ providers: enabled }).catch(() => {});
+  };
+  const getBotQuotaHealth = () =>
+    computeBotQuotaHealth({
+      providerLimits: getCachedProviderUsageLimits(),
+      claudeSdkLimits: claudeRateLimits(),
+      harnessCooldowns: botHarnessDownUntil,
+    });
+  const getAvailableBotProviders = async () => {
+    const models = await listDispatchModels().catch(() => []);
+    const providers = availableLocalBotProviders(models, {
+      down: isBotHarnessDown,
+      allowedProviders: currentBotSettings.allowedBotProviders,
+    });
+    lastAvailableProviders = providers;
+    return providers;
+  };
   // Each harness runs under the supervisor Codex threads use
   // (codex-server-process.js): it owns the whole process group (the native
   // binary behind a JS launcher, the bot tools' MCP shim) and reaps it when the
@@ -425,7 +403,9 @@ export function registerDurangoIpc({
     return child;
   };
   const resolveBotHarnessModel = async (lane) => {
-    const found = harnessModelFor(await listDispatchModels(), lane.modelId);
+    const found = harnessModelFor(await listDispatchModels(), lane.modelId, {
+      allowedProviders: currentBotSettings.allowedBotProviders,
+    });
     if (!found || isBotHarnessDown(found.providerId)) return null;
     const models = await getAgentModels();
     const model = models.find((candidate) => candidate.id === found.model.id);
@@ -454,8 +434,17 @@ export function registerDurangoIpc({
         getMcpRuntimeConfig: ({ cwd }) =>
           readMcpRuntimeConfig({ cwd, shellCwd: os.homedir(), configArgs: [] }).catch(() => ({})),
       }),
-      antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess: spawnBotHarness }),
-      grok: createAcpBotHarness({ provider: 'grok', spawnProcess: spawnBotHarness }),
+      antigravity: createAcpBotHarness({
+        provider: 'antigravity',
+        spawnProcess: spawnBotHarness,
+        clientVersion: app.getVersion(),
+        getAntigravityOptions,
+      }),
+      grok: createAcpBotHarness({
+        provider: 'grok',
+        spawnProcess: spawnBotHarness,
+        clientVersion: app.getVersion(),
+      }),
       muse: createMuseBotHarness({
         spawnProcess: spawnBotHarness,
         // Muse reads MCP servers only from its settings file: a private config root per reply.
@@ -469,12 +458,20 @@ export function registerDurangoIpc({
     botsDir: () => path.join(app.getPath('userData'), 'bots'),
     getProjects: botProjects,
     getMcpServers: ({ providerId, cwd, signal }) => resolveBotMcpServers({ providerId, cwd, signal }),
+    getAntigravityOptions,
     resolveLocalAttachment: (item) => botAttachments.resolveLocalPath(item),
     sessions: botSessions,
+    warmProcesses: botWarmHarnessProcesses,
     onUnavailable: (providerId, reason) => {
-      botHarnessDownUntil.set(providerId, Date.now() + BOT_HARNESS_DOWN_MS);
+      const until = Date.now() + BOT_HARNESS_DOWN_MS;
+      const cleanReason = String(reason ?? 'Temporarily unavailable').trim().slice(0, 240);
+      botHarnessDownUntil.set(providerId, { until, reason: cleanReason });
       botMachineInfoCache = null;
-      console.warn(`[bot replies] ${providerId} can't answer bots now (left out for 10 minutes):`, String(reason).slice(0, 300));
+      botWarmHarnessProcesses.forgetProvider(providerId, cleanReason);
+      console.warn(`[bot replies] ${providerId} can't answer bots now (left out for 10 minutes):`, cleanReason);
+      botReplyWorker.publish();
+      void botReplyWorker.pushHeartbeat();
+      return { until, reason: cleanReason };
     },
   });
   // A reply runs on Claude Code for a Claude model (or a Durango that names no
@@ -680,35 +677,61 @@ export function registerDurangoIpc({
   const BOT_MACHINE_INFO_TTL_MS = 2 * 60_000;
   let botMachineInfoCache = null;
   const botMachineInfo = async () => {
-    if (botMachineInfoCache && Date.now() - botMachineInfoCache.at < BOT_MACHINE_INFO_TTL_MS) return botMachineInfoCache.info;
+    maybeRefreshUsageLimits();
+    if (botMachineInfoCache && Date.now() - botMachineInfoCache.at < BOT_MACHINE_INFO_TTL_MS) {
+      return {
+        ...botMachineInfoCache.info,
+        quotaHealth: getBotQuotaHealth(),
+        harnessCooldowns: getBotHarnessCooldowns(),
+      };
+    }
     const dispatchModels = await listDispatchModels().catch(() => []);
+    const allowedProviders = currentBotSettings.allowedBotProviders;
+    const claudeAllowed = isBotProviderAllowed('claude', allowedProviders) && !isBotHarnessDown('claude');
+    const availableProviders = availableLocalBotProviders(dispatchModels, {
+      down: isBotHarnessDown,
+      allowedProviders,
+    });
+    lastAvailableProviders = availableProviders;
     const info = {
       name: await getDispatchMachineName(),
       projects: await getBotsIpc().botProjectsWithKeys({ local: false }),
-      models: dispatchModels
-        .filter((model) => model.providerId === 'claude' && model.available !== false)
-        .map((model) => model.slug || model.id),
-      // Every bot model a harness here answers with (Claude Code: any Claude model).
-      localModels: localBotModelIds(dispatchModels, { down: isBotHarnessDown }),
+      models: claudeAllowed
+        ? dispatchModels
+            .filter((model) => model.providerId === 'claude' && model.available !== false)
+            .map((model) => model.slug || model.id)
+        : [],
+      // Every bot model an allowed, healthy harness here answers with (Claude Code: any Claude model).
+      localModels: localBotModelIds(dispatchModels, { down: isBotHarnessDown, allowedProviders }),
+      allowedProviders: BOT_ALL_PROVIDERS.filter((providerId) => isBotProviderAllowed(providerId, allowedProviders)),
+      unattendedLocalTriggers: currentBotSettings.unattendedLocalTriggers,
     };
     botMachineInfoCache = { at: Date.now(), info };
-    return info;
+    return {
+      ...info,
+      quotaHealth: getBotQuotaHealth(),
+      harnessCooldowns: getBotHarnessCooldowns(),
+    };
   };
 
-  // Signed in, this machine answers the person's Durango bots on its Claude
-  // Code (on by default; Settings → Durango "Answer your bots on this
-  // computer"). Its claim poll is its bot presence on Durango, with its name,
-  // projects and Claude models.
+  // Signed in, this machine answers the person's Durango bots on its allowed
+  // local harnesses (Settings → Durango). Its claim poll & heartbeat advertise
+  // its presence, projects, allowed models, quota health, and cooldowns.
   const botReplyWorker = createBotReplyWorker({
     client: durangoClient,
     getMachineId: () => getDurangoDeviceId(),
     platform: process.platform,
     isSignedIn: isDispatchSignedIn,
     isOnline: () => net.isOnline(),
-    // Claude Code or another harness can answer here.
-    isAvailable: async () => (await botRepliesAvailable()) || localBotModelIds(await listDispatchModels(), { down: isBotHarnessDown }).length > 0,
+    // Any available, allowed, non-cooldown local harness can answer here.
+    isAvailable: async () => (await getAvailableBotProviders()).length > 0,
     runLane: botLaneRunner,
     getMachineInfo: () => botMachineInfo(),
+    getQuotaHealth: getBotQuotaHealth,
+    getHarnessCooldowns: getBotHarnessCooldowns,
+    getAvailableProviders: () => lastAvailableProviders,
+    onStateChange: (state) => sendToAllWindows('durango:botWorkerState', state),
+    onLiveUpdate: (update) => sendToAllWindows('durango:botLiveUpdate', update),
     listModels: listDispatchModels,
     startProjectThread: startBotProjectThread(BOT_TASK_DISPATCH_PREFIX),
     startThreadFollowUp: startBotThreadFollowUp(BOT_TASK_DISPATCH_PREFIX),
@@ -905,6 +928,7 @@ export function registerDurangoIpc({
         await localBots.markSynced();
         // This device's bots are now Durango's (other ids): their processes go.
         botWarmProcesses.closeAll('local bots uploaded');
+        botWarmHarnessProcesses.closeAll('local bots uploaded');
         console.log(`[local bots] uploaded ${result.bots.length} bot(s) to Durango`);
       } catch (error) {
         if (error instanceof LocalBotsAccountChanged) rerun = true;
@@ -988,18 +1012,41 @@ export function registerDurangoIpc({
     const projects = settings.enabled ? await dispatchProjectsWithRepoIds(input?.projects) : [];
     if (seq !== dispatchConfigureSeq) return { ok: true, superseded: true };
     dispatchWorker.configure({ settings, projects });
-    // Bots have their own switch and access level (not the dispatch opt-in);
+    // Bots have their own switch, per-provider switches, and unattended-trigger opt-in;
     // the projects they see are the ones allowed for Durango.
+    const previousBotSettings = currentBotSettings;
     const botSettings = normalizeBotSettings(input?.bots);
+    currentBotSettings = botSettings;
+    botMachineInfoCache = null;
     botReplyWorker.configure({ settings: botSettings });
-    if (!botSettings.enabled) botWarmProcesses.closeAll('bot replies turned off');
+    if (!botSettings.enabled) {
+      botWarmProcesses.closeAll('bot replies turned off');
+      botWarmHarnessProcesses.closeAll('bot replies turned off');
+    } else {
+      for (const providerId of BOT_ALL_PROVIDERS) {
+        if (
+          previousBotSettings.allowedBotProviders[providerId] &&
+          !botSettings.allowedBotProviders[providerId]
+        ) {
+          if (providerId === 'claude') botWarmProcesses.closeAll('Claude bot replies disabled');
+          else botWarmHarnessProcesses.forgetProvider(providerId, `${providerId} bot replies disabled`);
+        }
+      }
+    }
     localBotsAccessMode = botSettings.accessMode;
     botAllowedProjectIds = settings.allowedProjectIds;
-    return { ok: true, state: dispatchWorker.getState(), deployWatcherState: deployWatcher.getState() };
+    return {
+      ok: true,
+      state: dispatchWorker.getState(),
+      deployWatcherState: deployWatcher.getState(),
+      botWorkerState: botReplyWorker.getState(),
+    };
   };
 
   ipcMain.handle('durango:configure', (_event, input) => configureDurango(input));
   ipcMain.handle('durango:dispatchState', () => dispatchWorker.getState());
+  ipcMain.handle('durango:botWorkerState', () => botReplyWorker.getState());
+  ipcMain.handle('durango:stopBotLane', (_event, input) => botReplyWorker.cancelLane(input ?? {}));
   ipcMain.handle('durango:deployWatcherState', () => deployWatcher.getState());
   ipcMain.handle('durango:openDeployLog', async (_event, input) => {
     // Only logs the watcher itself reported (the runner's log under ~/.durango/deploys/logs).
@@ -1395,6 +1442,7 @@ export function registerDurangoIpc({
     botRepliesAvailable,
     botReplyWorker,
     botSessions,
+    botWarmHarnessProcesses,
     botWarmProcesses,
     checkoutSourceProject,
     claimDispatchRendererCommand,
@@ -1402,6 +1450,8 @@ export function registerDurangoIpc({
     deployWatcher,
     dispatchWorker,
     durangoAccountKey,
+    getAvailableBotProviders,
+    getBotAllowedProviders: () => currentBotSettings.allowedBotProviders,
     getConfiguredProjects: () => configuredProjects,
     getDispatchConfigureSeq: () => dispatchConfigureSeq,
     getDispatchMachineName,

@@ -16,24 +16,37 @@ import { createRequire } from 'node:module';
 
 import {
   BOT_LOCAL_CLAUDE_WILDCARD,
+  availableLocalBotProviders,
   durangoIdForHarnessModel,
   grokOrMuseBotEffort,
   harnessModelFor,
+  isBotProviderAllowed,
   localBotModelHarnesses,
   localBotModelIds,
+  normalizeAllowedBotProviders,
 } from '../src/main/bot-harness-models.js';
 import {
   BOT_HARNESS_CONNECTORS_NOTE,
   HarnessError,
   botInstructionsBlock,
-  isApiErrorAnswer,
-  isApiLimitError,
   createAcpBotHarness,
   createCodexBotHarness,
   createHarnessLaneRunner,
   createMuseBotHarness,
+  createWarmHarnessProcesses,
+  effectiveLaneAccessMode,
+  isApiErrorAnswer,
+  isApiLimitError,
   isHarnessUnavailableError,
+  warmHarnessPoolKey,
 } from '../src/main/bot-harness-lanes.js';
+import {
+  isUtilityOneShotModelAllowed,
+  resolveUtilityOneShotModel,
+  runDirectGeminiApiOneShot,
+} from '../src/main/utility-one-shot.js';
+import { activeHarnessCooldowns, computeBotQuotaHealth } from '../src/main/bot-quota-health.js';
+import { createDispatchRendererCommandRequester } from '../src/main/headless-dispatch.js';
 import { BOT_FINAL_INBOX_HEADER, BOT_INBOX_HEADER, createBotSessionStore, loadableAppsNote, presenceOf } from '../src/main/bot-replies.js';
 import { normalizeBotLane } from '../src/main/durango-client.js';
 import { mergeDesktopBotModelCatalog } from '../src/main/bot-models.js';
@@ -646,12 +659,12 @@ await test('antigravity: an upstream error reported as the answer moves the repl
   assert.deepEqual(down, ['antigravity']);
 });
 
-await test('only a whole-answer agy error line counts as an API error; a reply about one does not', () => {
+await test('only a whole-segment agy error line counts as an API error (including after tool calls); prose about one does not', () => {
   assert.equal(isApiErrorAnswer('Error 429, Message: Resource has been exhausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED'), true);
   assert.equal(isApiErrorAnswer('UNAVAILABLE (code 503): The model is overloaded.'), true);
   assert.equal(isApiErrorAnswer('The log shows reason:QUOTA_EXHAUSTED at 10:02, so the job hit its quota.'), false);
   assert.equal(isApiErrorAnswer('Here is what happened:\n\nError 429, Message: x, Status: RESOURCE_EXHAUSTED'), false, 'more than the error line');
-  assert.equal(isApiErrorAnswer('Error 429, Message: x, Status: RESOURCE_EXHAUSTED', 1), false, 'a tool ran this turn');
+  assert.equal(isApiErrorAnswer('Error 429, Message: x, Status: RESOURCE_EXHAUSTED', 1), true, 'trailing error segment after tool call is caught (R2)');
   assert.equal(isApiLimitError('Error 429, Message: x, Status: RESOURCE_EXHAUSTED'), true);
   assert.equal(isApiLimitError('INVALID_ARGUMENT (code 400): bad request'), false);
 });
@@ -1242,6 +1255,471 @@ await test('codex: strips leaked card-history notes and suppresses duplicate rep
   const adv = `${' '.repeat(10_000)}<bot_card_history>${'a'.repeat(10_000)}`;
   assert.equal(stripBotCardHistoryNotes(adv), adv);
   assert.ok(performance.now() - t0 < 100, 'linear sanitizer avoids ReDoS');
+});
+
+await test('R2: antigravity post-tool 429 error is stripped, sets cooldown, and returns provider_quota_exhausted metadata', async () => {
+  const registry = fakeRegistry();
+  const cooldownUntil = Date.now() + 600_000;
+  const unavailableCalls = [];
+  const agy = fakeAcp({
+    provider: 'antigravity',
+    registry,
+    caps: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    onPrompt: async ({ message, peer, update }) => {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking docs now.' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'tc_1', title: 'web_search', status: 'in_progress' });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_1', status: 'completed' });
+      update({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Error 429, Message: Resource has been exhausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED' },
+      });
+      peer.reply(message, { stopReason: 'end_turn' });
+    },
+  });
+  const ctx = ctxFor();
+  const outcome = await runnerFor({
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess: agy.spawnProcess, clientVersion: '1.2.3' }) },
+    registry,
+    onUnavailable: (provider, reason) => {
+      unavailableCalls.push({ provider, reason });
+      return { until: cooldownUntil, reason };
+    },
+  })(lane({ modelId: 'google/gemini-4-neon' }), ctx);
+  assert.equal(outcome.retryElsewhere, true);
+  assert.equal(outcome.retryReason, 'provider_quota_exhausted');
+  assert.equal(outcome.cooldownProvider, 'antigravity');
+  assert.equal(outcome.cooldownUntil, cooldownUntil);
+  assert.equal(outcome.text, '', 'raw 429 error string is stripped from trailing reply text');
+  assert.equal(unavailableCalls.length, 1);
+  assert.equal(unavailableCalls[0].provider, 'antigravity');
+});
+
+await test('compliance: antigravity sends real clientVersion, checks ANTIGRAVITY_MIN_VERSION, and respects sandbox/agent/trustTier/externalAgentTurn', async () => {
+  const registry = fakeRegistry();
+  const spawnedArgvs = [];
+  const seenInit = [];
+  const permissionResults = [];
+  const spawnCustom = (version = '1.6.2') => (argv) => {
+    spawnedArgvs.push(argv);
+    const child = fakeChild(async (message, peer) => {
+      if (message.method === 'initialize') {
+        seenInit.push(message.params);
+        return peer.reply(message, {
+          agentInfo: { name: 'agy', version },
+          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+        });
+      }
+      if (message.method === 'session/new') {
+        return peer.reply(message, {
+          sessionId: 'agy_sec_1',
+          modes: { availableModes: [{ id: 'plan' }, { id: 'accept-edits' }, { id: 'auto' }] },
+        });
+      }
+      if (message.method === 'session/set_mode' || message.method === 'session/set_model' || message.method === 'session/close') {
+        return peer.reply(message, {});
+      }
+      if (message.method === 'session/prompt') {
+        // Ask permission for an execute call (should be cancelled under supervised/externalAgentTurn)
+        peer.send({
+          id: 99,
+          method: 'session/request_permission',
+          params: {
+            toolCall: { toolCallId: 'exec_1', kind: 'execute' },
+            options: [{ optionId: 'opt_allow', kind: 'allow_once' }],
+          },
+        });
+        return;
+      }
+      if (message.id === 99) {
+        permissionResults.push(message.result);
+        peer.send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Safe reply.' } } },
+        });
+        peer.reply({ id: 5 }, { stopReason: 'end_turn' });
+      }
+    });
+    return child;
+  };
+
+  // 1) Old version rejected with retryElsewhere
+  const oldHarness = createAcpBotHarness({
+    provider: 'antigravity',
+    spawnProcess: spawnCustom('1.4.9'),
+    clientVersion: '2.5.0',
+  });
+  await assert.rejects(
+    () =>
+      oldHarness.open({
+        cwd: testRoot,
+        model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' },
+        effort: 'high',
+        onEvent: () => {},
+      }),
+    (err) => err instanceof HarnessError && err.retryElsewhere === true && /1\.4\.9/.test(err.message)
+  );
+  assert.equal(seenInit[0].clientInfo.name, 'durango-code-bots');
+  assert.equal(seenInit[0].clientInfo.version, '2.5.0');
+
+  // 2) Sandbox + agent + externalAgentTurn: omits --dangerously-skip-permissions, passes --sandbox and --agent, cancels execute permission
+  assert.equal(effectiveLaneAccessMode({ accessMode: 'full-access', externalAgentTurn: true }), 'read-only');
+  assert.equal(effectiveLaneAccessMode({ accessMode: 'full-access', trustTier: 'supervised' }), 'read-only');
+  assert.equal(effectiveLaneAccessMode({ accessMode: 'full-access', trustTier: 'workspace-write' }), 'workspace-write');
+
+  const safeSpawned = [];
+  const safeChild = fakeChild(async (message, peer) => {
+    if (message.method === 'initialize') {
+      return peer.reply(message, { agentInfo: { version: '1.6.2' }, agentCapabilities: {} });
+    }
+    if (message.method === 'session/new') {
+      return peer.reply(message, { sessionId: 's_safe', modes: { availableModes: [{ id: 'plan' }] } });
+    }
+    if (message.method === 'session/set_mode' || message.method === 'session/set_model' || message.method === 'session/close') {
+      return peer.reply(message, {});
+    }
+    if (message.method === 'session/prompt') {
+      const promptMsgId = message.id;
+      peer.send({
+        id: 77,
+        method: 'session/request_permission',
+        params: { toolCall: { toolCallId: 'exec_2', kind: 'execute' }, options: [{ optionId: 'a', kind: 'allow_once' }] },
+      });
+      setTimeout(() => {
+        peer.send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Supervised ok.' } } } });
+        peer.reply({ id: promptMsgId }, { stopReason: 'end_turn' });
+      }, 10);
+      return;
+    }
+    if (message.id === 77) {
+      permissionResults.push(message.result);
+    }
+  });
+  const safeHarness = createAcpBotHarness({
+    provider: 'antigravity',
+    spawnProcess: (argv) => {
+      safeSpawned.push(argv);
+      return safeChild;
+    },
+    clientVersion: '2.5.0',
+    getAntigravityOptions: async () => ({ antigravitySandbox: true, antigravityAgent: 'reviewer' }),
+  });
+  const session = await safeHarness.open({
+    cwd: testRoot,
+    model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' },
+    effort: 'high',
+    accessMode: 'full-access',
+    externalAgentTurn: true,
+    onEvent: () => {},
+  });
+  const turnRes = await session.prompt('Hello');
+  await session.close();
+  assert.equal(turnRes.ok, true);
+  assert.ok(!safeSpawned[0].includes('--dangerously-skip-permissions'), 'externalAgentTurn must omit --dangerously-skip-permissions');
+  assert.ok(safeSpawned[0].includes('--sandbox'), 'honors antigravitySandbox');
+  assert.equal(safeSpawned[0][safeSpawned[0].indexOf('--agent') + 1], 'reviewer', 'honors antigravityAgent');
+  assert.equal(permissionResults[0]?.outcome?.outcome, 'cancelled', 'execute permission cancelled under externalAgentTurn');
+});
+
+await test('warm process pool: repeat Antigravity and Codex turns reuse warm process & MCP bindings and evict on TTL/forget/quota', async () => {
+  const sessions = createBotSessionStore({ dir: path.join(testRoot, 'warm-sessions') });
+  let clock = 10_000;
+  const warmPool = createWarmHarnessProcesses({ idleMs: 60_000, maxSize: 2, now: () => clock });
+  const registry = fakeRegistry();
+  let spawnCount = 0;
+  let promptCount = 0;
+  const activeChildren = [];
+  const spawnAgy = () => {
+    spawnCount += 1;
+    const child = fakeChild(async (message, peer) => {
+      if (message.method === 'initialize') {
+        return peer.reply(message, {
+          agentInfo: { version: '1.6.0' },
+          agentCapabilities: {
+            sessionCapabilities: { resume: true },
+            _meta: { antigravity: { systemPrompt: { append: true } } },
+          },
+        });
+      }
+      if (message.method === 'session/new') return peer.reply(message, { sessionId: `agy_warm_${spawnCount}` });
+      if (message.method === 'session/resume') return peer.reply(message, {});
+      if (message.method === 'session/set_model' || message.method === 'session/close') return peer.reply(message, {});
+      if (message.method === 'session/prompt') {
+        promptCount += 1;
+        // Invoke bot tool through MCP bridge to prove mutable bindings route to current reply's ctx
+        await registry.registered[registry.registered.length - 1].call('web_search', { query: `q${promptCount}` });
+        peer.send({
+          method: 'session/update',
+          params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Reply ${promptCount}` } } },
+        });
+        return peer.reply(message, { stopReason: 'end_turn', usage: { inputTokens: 10, cachedReadTokens: 8, outputTokens: 5, totalTokens: 23 } });
+      }
+    });
+    activeChildren.push(child);
+    return child;
+  };
+  const runner = createHarnessLaneRunner({
+    resolveModel: async () => ({ providerId: 'antigravity', model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' }, effort: 'high' }),
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess: spawnAgy, clientVersion: '2.0.0' }) },
+    registerTools: registry.register,
+    botsDir: path.join(testRoot, 'bots-warm'),
+    getProjects: () => [{ name: 'durango', path: testRoot }],
+    sessions,
+    warmProcesses: warmPool,
+    log: () => {},
+  });
+
+  const ctx1 = ctxFor();
+  const out1 = await runner(
+    lane({
+      botId: 'bot_warm',
+      laneId: 'ln_w1',
+      modelId: 'google/gemini-4-neon',
+      session: { history: [{ id: 'm1', seq: 1, role: 'user', text: 'First' }], answering: [1], context: [] },
+    }),
+    ctx1
+  );
+  assert.equal(out1.text, 'Reply 1');
+  assert.equal(spawnCount, 1);
+  assert.equal(warmPool.size, 1, 'warm process parked after turn 1');
+  assert.equal(ctx1.calls.length, 1);
+  assert.equal(ctx1.calls[0].input.query, 'q1');
+
+  // Second turn reuses warm process (no cold spawn!) and routes MCP tool calls to ctx2
+  const ctx2 = ctxFor();
+  const out2 = await runner(
+    lane({
+      botId: 'bot_warm',
+      laneId: 'ln_w2',
+      modelId: 'google/gemini-4-neon',
+      session: {
+        history: [
+          { id: 'm1', seq: 1, role: 'user', text: 'First' },
+          { id: 'reply_1', seq: 2, role: 'assistant', text: 'Reply 1' },
+          { id: 'm3', seq: 3, role: 'user', text: 'Second' },
+        ],
+        answering: [3],
+        context: [],
+      },
+    }),
+    ctx2
+  );
+  assert.equal(out2.text, 'Reply 2');
+  assert.equal(spawnCount, 1, 'second turn reused warm process without spawning');
+  assert.equal(out2.usage?.warm, true);
+  assert.equal(ctx2.calls.length, 1, 'MCP tool call routed to second reply ctx');
+  assert.equal(ctx2.calls[0].input.query, 'q2');
+  assert.equal(warmPool.size, 1);
+
+  // Wall-clock TTL expiry evicts parked process cleanly
+  clock += 65_000;
+  const key = warmHarnessPoolKey({
+    botId: 'bot_warm',
+    providerId: 'antigravity',
+    modelId: 'google/gemini-4-neon',
+    cwd: path.join(testRoot, 'bots-warm', 'bot_warm'),
+  });
+  assert.equal(warmPool.take(key, { sessionId: 'agy_warm_1', optionsKey: 'any' }), null);
+  assert.equal(warmPool.size, 0);
+  warmPool.closeAll('test cleanup');
+});
+
+await test('concurrency cap: Antigravity bot lanes enforce max 2 concurrent runs', async () => {
+  const registry = fakeRegistry();
+  let active = 0;
+  let peak = 0;
+  const resolvers = [];
+  const spawnSlowAgy = () =>
+    fakeChild(async (message, peer) => {
+      if (message.method === 'initialize') return peer.reply(message, { agentInfo: { version: '1.6.0' }, agentCapabilities: {} });
+      if (message.method === 'session/new') return peer.reply(message, { sessionId: `s_${Math.random()}` });
+      if (message.method === 'session/set_model' || message.method === 'session/close') return peer.reply(message, {});
+      if (message.method === 'session/prompt') {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => resolvers.push(resolve));
+        active -= 1;
+        peer.send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } } } });
+        return peer.reply(message, { stopReason: 'end_turn' });
+      }
+    });
+  const runner = createHarnessLaneRunner({
+    resolveModel: async () => ({ providerId: 'antigravity', model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' }, effort: 'high' }),
+    harnesses: { antigravity: createAcpBotHarness({ provider: 'antigravity', spawnProcess: spawnSlowAgy }) },
+    registerTools: registry.register,
+    botsDir: path.join(testRoot, 'bots-cap'),
+    providerConcurrencyLimits: { antigravity: 2 },
+    log: () => {},
+  });
+
+  const p1 = runner(lane({ botId: 'b1', laneId: 'l1', modelId: 'google/gemini-4-neon' }), ctxFor());
+  const p2 = runner(lane({ botId: 'b2', laneId: 'l2', modelId: 'google/gemini-4-neon' }), ctxFor());
+  const p3 = runner(lane({ botId: 'b3', laneId: 'l3', modelId: 'google/gemini-4-neon' }), ctxFor());
+  await delay(60);
+  assert.equal(active, 2, 'only 2 concurrent Antigravity lanes run at once');
+  assert.equal(peak, 2);
+  resolvers.shift()();
+  await delay(60);
+  assert.equal(peak, 2, '3rd lane starts only after one of the first 2 finishes');
+  while (resolvers.length) resolvers.shift()();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1.text, 'Done');
+  assert.equal(r2.text, 'Done');
+  assert.equal(r3.text, 'Done');
+  assert.equal(peak, 2);
+});
+
+await test('R1: turn inactivity timeout aborts hung Antigravity and Codex processes cleanly', async () => {
+  // Antigravity hung prompt
+  let agyClosed = false;
+  const hungAgy = createAcpBotHarness({
+    provider: 'antigravity',
+    turnInactivityTimeoutMs: 60,
+    spawnProcess: () =>
+      fakeChild(async (message, peer) => {
+        if (message.method === 'initialize') return peer.reply(message, { agentInfo: { version: '1.6.0' }, agentCapabilities: {} });
+        if (message.method === 'session/new') return peer.reply(message, { sessionId: 's_hung' });
+        if (message.method === 'session/set_model') return peer.reply(message, {});
+        if (message.method === 'session/cancel') agyClosed = true;
+        // Never replies to session/prompt
+      }),
+  });
+  const agySession = await hungAgy.open({
+    cwd: testRoot,
+    model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' },
+    effort: 'high',
+    onEvent: () => {},
+  });
+  const agyRes = await agySession.prompt('Hang forever');
+  assert.equal(agyRes.ok, false);
+  assert.equal(agyRes.timedOut, true);
+  assert.match(agyRes.error, /timed out/i);
+  assert.equal(agyClosed, true, 'sent session/cancel before closing');
+
+  // Codex hung turn
+  const hungCodex = createCodexBotHarness({
+    turnInactivityTimeoutMs: 60,
+    spawnProcess: () =>
+      fakeChild(async (message, peer) => {
+        if (message.method === 'initialize') return peer.reply(message, { userAgent: 'codex' });
+        if (message.method === 'thread/start') return peer.reply(message, { thread: { id: 'thr_hung' } });
+        if (message.method === 'turn/start') return peer.reply(message, { turn: { id: 'turn_hung' } });
+        // Never emits turn/completed
+      }),
+  });
+  const codexSession = await hungCodex.open({
+    cwd: testRoot,
+    model: { slug: 'gpt-6.1-sol' },
+    effort: 'high',
+    onEvent: () => {},
+  });
+  const codexRes = await codexSession.prompt('Hang forever');
+  assert.equal(codexRes.ok, false);
+  assert.equal(codexRes.timedOut, true);
+  assert.match(codexRes.error, /timed out/i);
+});
+
+await test('P0-2 & P1-1: per-provider filtering, utility one-shot Antigravity exclusion, quota health, and R5 headless delegation', async () => {
+  // Per-provider filtering in bot-harness-models.js
+  const sampleModels = [
+    { id: 'claude:claude-opus-5-5', providerId: 'claude', slug: 'claude-opus-5-5', available: true },
+    { id: 'codex:gpt-6.1-sol', providerId: 'codex', slug: 'gpt-6.1-sol', available: true },
+    { id: 'antigravity:gemini-4-neon', providerId: 'antigravity', slug: 'gemini-4-neon', available: true },
+    { id: 'grok:grok-4.7', providerId: 'grok', slug: 'grok-4.7', available: true },
+  ];
+  const noAgy = normalizeAllowedBotProviders({ antigravity: false });
+  assert.equal(isBotProviderAllowed('antigravity', noAgy), false);
+  assert.equal(isBotProviderAllowed('codex', noAgy), true);
+  assert.deepEqual(
+    localBotModelIds(sampleModels, { allowedProviders: noAgy }),
+    [BOT_LOCAL_CLAUDE_WILDCARD, 'openai/gpt-6.1-sol', 'x-ai/grok-4.7']
+  );
+  assert.equal(harnessModelFor(sampleModels, 'google/gemini-4-neon', { allowedProviders: noAgy }), null);
+  assert.deepEqual(
+    availableLocalBotProviders(sampleModels, { allowedProviders: noAgy }),
+    ['claude', 'codex', 'grok']
+  );
+  // Multi-harness availability without Claude Code installed
+  assert.deepEqual(
+    availableLocalBotProviders(sampleModels.filter((m) => m.providerId !== 'claude')),
+    ['codex', 'antigravity', 'grok']
+  );
+
+  // P1-1: utility one-shot Antigravity exclusion & fallback
+  const utilityModels = [
+    { id: 'antigravity:gemini-4-neon', providerId: 'antigravity', command: 'agy', available: true },
+    { id: 'opencode:foo', providerId: 'opencode', command: 'opencode', available: true },
+    { id: 'claude:claude-code-cli', providerId: 'claude', command: 'claude', available: true },
+    { id: 'claude:claude-haiku-5-5', providerId: 'claude', command: 'claude', available: true },
+  ];
+  assert.equal(isUtilityOneShotModelAllowed(utilityModels[0]), false);
+  assert.equal(isUtilityOneShotModelAllowed(utilityModels[1]), false);
+  assert.equal(isUtilityOneShotModelAllowed(utilityModels[2]), false);
+  assert.equal(isUtilityOneShotModelAllowed(utilityModels[3]), true);
+  const fallback = await resolveUtilityOneShotModel(utilityModels, 'antigravity:gemini-4-neon');
+  assert.equal(fallback?.model?.id, 'claude:claude-haiku-5-5');
+  assert.equal(fallback?.fallback, true);
+  const directText = await runDirectGeminiApiOneShot('Name this thread', {
+    apiKey: 'AIza-test-key',
+    fetchImpl: async (url, init) => {
+      assert.match(String(url), /generativelanguage\.googleapis\.com\/v1beta\/models\//);
+      assert.equal(init.headers['x-goog-api-key'], 'AIza-test-key');
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Direct Gemini Title' }] } }] }), { status: 200 });
+    },
+  });
+  assert.equal(directText, 'Direct Gemini Title');
+
+  // Quota health + active cooldowns
+  const now = 1_000_000;
+  const cooldownMap = new Map([
+    ['antigravity', { until: now + 60_000, reason: '429 RESOURCE_EXHAUSTED' }],
+    ['grok', { until: now - 1_000, reason: 'expired' }],
+  ]);
+  assert.deepEqual(activeHarnessCooldowns(cooldownMap, now), {
+    antigravity: { until: now + 60_000, reason: '429 RESOURCE_EXHAUSTED' },
+  });
+  const health = computeBotQuotaHealth({
+    providerLimits: {
+      codex: { status: 'ok', at: now, windows: [{ id: '5h', usedPercent: 91, resetsAt: now + 3_600_000 }] },
+      grok: { status: 'ok', at: now, windows: [{ id: '5h', usedPercent: 20, resetsAt: now + 3_600_000 }] },
+    },
+    claudeSdkLimits: {
+      five_hour: { status: 'allowed', utilization: 0.4, resetsAt: now + 3_600_000, at: now },
+    },
+    harnessCooldowns: cooldownMap,
+    now,
+  });
+  assert.equal(health.antigravity, 'exhausted');
+  assert.equal(health.codex, 'low');
+  assert.equal(health.claude, 'ok');
+  assert.equal(health.grok, 'ok');
+
+  // R5: headless delegation wakes hidden background renderer once across concurrent commands
+  let rendererReady = false;
+  let ensureCount = 0;
+  const dispatched = [];
+  const requester = createDispatchRendererCommandRequester({
+    dispatchRemoteCommand: (payload) => {
+      if (!rendererReady) return 0;
+      dispatched.push(payload);
+      setTimeout(() => requester.resolve({ commandId: payload.commandId, ok: true, threadId: `thr_${payload.command.kind}` }), 5);
+      return 1;
+    },
+    ensureRenderer: async () => {
+      ensureCount += 1;
+      await delay(15);
+      rendererReady = true;
+      return true;
+    },
+  });
+  const [res1, res2] = await Promise.all([
+    requester.request({ kind: 'runTurn', projectId: 'p1', prompt: 'Do work' }, 2_000),
+    requester.request({ kind: 'threadTurnState', threadId: 't1' }, 2_000),
+  ]);
+  assert.equal(ensureCount, 1, 'concurrent headless commands deduplicate background window creation');
+  assert.equal(res1.ok, true);
+  assert.equal(res1.threadId, 'thr_runTurn');
+  assert.equal(res2.ok, true);
+  assert.equal(dispatched.length, 2);
 });
 
 await fs.rm(testRoot, { recursive: true, force: true }).catch(() => {});

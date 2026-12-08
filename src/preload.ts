@@ -480,6 +480,9 @@ const orionApi: OrionBridgeApi = {
   // Durango Tasks backend + Durango Chat dispatch (agents started from chat)
   durangoConfigure: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.configure, input),
   durangoDispatchState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.dispatchState),
+  durangoBotWorkerState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.botWorkerState),
+  stopBotLane: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.stopBotLane, input),
+  durangoStopBotLane: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.durangoStopBotLane, input),
   durangoDispatchSettled: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.dispatchSettled, input),
   durangoDispatchNotice: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.dispatchNotice, input),
   botThreadTurnSettled: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.botThreadTurnSettled, input),
@@ -488,6 +491,8 @@ const orionApi: OrionBridgeApi = {
   answerBotThreadRequest: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.answerBotThreadRequest, input),
   resolveLocalBotNotice: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.resolveLocalBotNotice, input),
   onDurangoDispatchState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.dispatchState, callback),
+  onDurangoBotWorkerState: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.botWorkerState, callback),
+  onDurangoBotLiveUpdate: (callback) => subscribe(IPC_CHANNELS.botsAndDurango.botLiveUpdate, callback),
   // Deploy watcher (deploys changes landed elsewhere; main: durango-deploy-watcher.js)
   durangoDeployWatcherState: () => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.deployWatcherState),
   durangoOpenDeployLog: (input) => ipcRenderer.invoke(IPC_CHANNELS.botsAndDurango.openDeployLog, input),

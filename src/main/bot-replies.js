@@ -19,6 +19,7 @@ import { loadClaudeMcpServers, loadToolsDescription, syncClaudeMcpServers } from
 import { zodShapeForInputSchema } from './json-schema-zod.js';
 import { recordClaudeRateLimit } from './usage-limits.js';
 import { BOT_THREAD_ACCESS_MODES, SHIP_VIA_THREAD_MESSAGE, machineNameKey, resolveThreadModelChoice } from './bot-thread-tools.js';
+import { isBotProviderAllowed, normalizeAllowedBotProviders } from './bot-harness-models.js';
 
 // What a thread action from Durango (the claim's threadActions / legacy
 // settleThreads) can't ever do here: acknowledged at once. Anything else (no
@@ -143,13 +144,63 @@ export const BOT_REPLIES_CAPABILITY = 'bot-replies';
 // 2026-11-19). A saved older choice (Workspace write) no longer applies.
 export const BOT_DEFAULT_ACCESS_MODE = 'full-access';
 
-/** Settings → Durango for bots: `{ enabled }` (on unless turned off); `accessMode` is always Full access. */
+/**
+ * Settings → Durango for bots:
+ * - `enabled`: on unless turned off
+ * - `accessMode`: Full access (scoped downward per-lane by `trustTier` / `externalAgentTurn`)
+ * - `allowedBotProviders`: per-provider enable/disable map (`claude`, `codex`, `antigravity`, `grok`, `muse`)
+ * - `unattendedLocalTriggers`: opt-in boolean governing scheduled routines, webhooks, and bot-to-bot wakes on local subscriptions
+ */
 export const normalizeBotSettings = (raw) => {
   const value = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: value.enabled !== false,
     accessMode: BOT_DEFAULT_ACCESS_MODE,
+    allowedBotProviders: normalizeAllowedBotProviders(value.allowedBotProviders),
+    unattendedLocalTriggers: value.unattendedLocalTriggers === true,
   };
+};
+
+const UNATTENDED_TRIGGER_SOURCES = new Set(['routine', 'webhook', 'bot', 'agent']);
+
+/** Whether a claimed lane represents an unattended trigger (routine, webhook, or bot-to-bot wake). */
+export const isUnattendedTriggerLane = (lane) => {
+  if (!lane || typeof lane !== 'object') return false;
+  if (lane.unattendedTrigger === true || lane.externalAgentTurn === true) return true;
+  const source = String(lane.triggerSource ?? lane.source ?? '').trim().toLowerCase();
+  return UNATTENDED_TRIGGER_SOURCES.has(source);
+};
+
+/** Effective local reply access mode honoring `trustTier` and `externalAgentTurn`. */
+export const effectiveReplyAccessModeForLane = (lane, defaultAccessMode = BOT_DEFAULT_ACCESS_MODE) => {
+  if (lane?.externalAgentTurn === true || lane?.trustTier === 'supervised') return 'read-only';
+  if (lane?.trustTier === 'workspace-write') return 'workspace-write';
+  if (lane?.trustTier === 'full-access') return 'full-access';
+  return defaultAccessMode || BOT_DEFAULT_ACCESS_MODE;
+};
+
+/**
+ * Effective access mode for delegated Durango Code threads (`delegate_task` / `message_thread`).
+ * Forces `'ask'` when `externalAgentTurn` is true or `trustTier === 'supervised'`,
+ * caps at `'workspace-write'` when `trustTier === 'workspace-write'`.
+ */
+export const delegatedAccessModeForLane = (lane, requestedAccessMode, defaultAccessMode = BOT_DEFAULT_ACCESS_MODE) => {
+  if (lane?.externalAgentTurn === true || lane?.trustTier === 'supervised') return 'ask';
+  if (lane?.trustTier === 'workspace-write') {
+    return requestedAccessMode === 'read-only' ? 'read-only' : 'workspace-write';
+  }
+  return requestedAccessMode ?? defaultAccessMode;
+};
+
+/** Infer the local harness provider id for a claimed bot lane. */
+export const harnessProviderForLane = (lane) => {
+  const modelId = String(lane?.modelId ?? '').trim().toLowerCase();
+  if (!modelId || modelId.startsWith('anthropic/')) return 'claude';
+  if (modelId.startsWith('openai/')) return 'codex';
+  if (modelId.startsWith('google/')) return 'antigravity';
+  if (modelId.startsWith('x-ai/')) return 'grok';
+  if (modelId.startsWith('meta/')) return 'muse';
+  return null;
 };
 /** Claim feature: this machine keeps a Claude Code session per bot (bot-sessions.js). */
 export const BOT_SESSIONS_FEATURE = 'bot-sessions';
@@ -356,6 +407,16 @@ export const presenceOf = (info) => ({
   // when its models are among them.
   ...(Array.isArray(info?.localModels)
     ? { localModels: info.localModels.filter((model) => typeof model === 'string' && model).slice(0, 80) }
+    : {}),
+  ...(typeof info?.unattendedLocalTriggers === 'boolean'
+    ? { unattendedLocalTriggers: info.unattendedLocalTriggers }
+    : {}),
+  ...(Array.isArray(info?.allowedProviders)
+    ? { allowedProviders: info.allowedProviders.filter((id) => typeof id === 'string' && id).slice(0, 10) }
+    : {}),
+  ...(info?.quotaHealth && typeof info.quotaHealth === 'object' ? { quotaHealth: info.quotaHealth } : {}),
+  ...(info?.harnessCooldowns && typeof info.harnessCooldowns === 'object'
+    ? { harnessCooldowns: info.harnessCooldowns }
     : {}),
 });
 
@@ -735,7 +796,7 @@ export const createClaudeLaneRunner = ({
   warmProcesses = null,
   log = (...args) => console.info('[bot replies]', ...args),
 }) => async (lane, ctx) => {
-  const accessMode = ctx.accessMode || 'read-only';
+  const accessMode = effectiveReplyAccessModeForLane(lane, ctx.accessMode || 'read-only');
   let sdk;
   let zod;
   let binary;
@@ -1638,13 +1699,27 @@ export const createClaudeLaneRunner = ({
   // A reply that failed before writing anything (a usage limit, no login, an
   // older Claude Code that doesn't have the model, an API error) loses nothing
   // by moving: the next place (another machine or the cloud) answers instead.
+  const quotaLimit =
+    attempt.rateLimited ||
+    assistantError === 'rate_limit' ||
+    assistantError === 'billing_error' ||
+    /usage limit|rate[ _-]?limit|limit reached|out of (?:extra )?usage|credit balance/i.test(`${reason}\n${attempt.stderrTail}`);
   const retryElsewhere =
     (!text.trim() && sentCount === 0) ||
     attempt.rateLimited ||
     RETRY_ELSEWHERE_ASSISTANT_ERRORS.has(assistantError) ||
     (Boolean(thrown) && !attempt.sawInit) ||
     isRetryElsewhereError(`${reason}\n${attempt.stderrTail}`);
-  return { text, failure: shorten(reason), retryElsewhere, ...withSent, ...withFiles, ...withModel, ...extras };
+  return {
+    text,
+    failure: shorten(reason),
+    retryElsewhere,
+    ...(retryElsewhere && quotaLimit ? { retryReason: 'provider_quota_exhausted', cooldownProvider: 'claude' } : {}),
+    ...withSent,
+    ...withFiles,
+    ...withModel,
+    ...extras,
+  };
 };
 
 // --- the worker ------------------------------------------------------------------------
@@ -1693,6 +1768,9 @@ export const createBotReplyWorker = ({
   isAvailable = async () => true,
   runLane,
   getMachineInfo = async () => null,
+  getQuotaHealth = null,
+  getHarnessCooldowns = null,
+  getAvailableProviders = null,
   listModels = null,
   startProjectThread = null,
   startThreadFollowUp = null,
@@ -1702,11 +1780,13 @@ export const createBotReplyWorker = ({
   maxLanes = BOT_MAX_LANES,
   claimWaitMs = BOT_CLAIM_WAIT_MS,
   throttleMs = BOT_PROGRESS_THROTTLE_MS,
+  heartbeatIntervalMs = 20_000,
   reportRetryDelaysMs = REPORT_RETRY_DELAYS_MS,
   unavailableRecheckMs = UNAVAILABLE_RECHECK_MS,
   sleep = abortableSleep,
   random = Math.random,
   onStateChange = () => {},
+  onLiveUpdate = () => {},
   log = (...args) => console.warn('[durango bots]', ...args),
 }) => {
   let settings = normalizeBotSettings({ enabled: false });
@@ -1721,6 +1801,10 @@ export const createBotReplyWorker = ({
   let slotWaiters = [];
   // Set while the loop waits out an idle period (an account with no bots).
   let idleWait = null;
+  // Periodic machine heartbeat (`POST /api/v1/code/bots/heartbeat`) for quota/cooldown signals & cancellations.
+  let machineHeartbeatTimer = null;
+  let machineHeartbeatUnsupported = false;
+  let machineHeartbeatInFlight = false;
   // Task id -> the thread here working on it (started by a reply here), so a
   // task cancelled on Durango stops its thread (the claim's stopTasks). Each
   // stop is acknowledged on the next claim once handled; until then Durango
@@ -2020,6 +2104,131 @@ export const createBotReplyWorker = ({
     }
   };
 
+  const TOOL_TIMELINE_MAX = 30;
+  const safeRead = (fn, fallback) => {
+    if (typeof fn !== 'function') return fallback;
+    try {
+      const val = fn();
+      return val ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const emitLive = (entry, liveStatus, textDelta = '') => {
+    try {
+      onLiveUpdate({
+        laneId: entry.lane.laneId,
+        botId: entry.lane.botId,
+        botName: entry.lane.botName,
+        replyMessageId: entry.lane.replyMessageId || null,
+        status: liveStatus,
+        harness: entry.harness,
+        modelId: entry.modelId,
+        place: 'machine',
+        text: entry.text,
+        textDelta,
+        activeTool: entry.activeTool,
+        toolTimeline: entry.toolTimeline.map((item) => ({ ...item })),
+        updatedAt: Date.now(),
+      });
+    } catch {}
+  };
+  const cancelEntry = (entry, { byUser = false } = {}) => {
+    if (!entry || entry.cancelled) return false;
+    entry.cancelled = true;
+    if (byUser) {
+      entry.cancelledByUser = true;
+    } else {
+      entry.stopped = true;
+    }
+    if (entry.throttleTimer) clearTimeout(entry.throttleTimer);
+    if (entry.heartbeatTimer) clearTimeout(entry.heartbeatTimer);
+    entry.throttleTimer = null;
+    entry.heartbeatTimer = null;
+    entry.abort.abort();
+    emitLive(entry, 'cancelled');
+    return true;
+  };
+  const entryMatchesCancelled = (entry, payload) => {
+    if (!entry || !payload) return false;
+    if (Array.isArray(payload.cancelledLaneIds) && payload.cancelledLaneIds.includes(entry.lane.laneId)) return true;
+    if (Array.isArray(payload.cancelledTakeIds)) {
+      for (const id of payload.cancelledTakeIds) {
+        if (id === entry.lane.laneId || entry.activeTakeIds.has(id)) return true;
+      }
+    }
+    return false;
+  };
+  const applyCancellationPayload = (payload, { singleEntry = null } = {}) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (singleEntry) {
+      if (payload.stop || payload.cancelled || entryMatchesCancelled(singleEntry, payload)) {
+        cancelEntry(singleEntry, { byUser: false });
+      }
+      return;
+    }
+    const hasScopedIds =
+      (Array.isArray(payload.cancelledLaneIds) && payload.cancelledLaneIds.length > 0) ||
+      (Array.isArray(payload.cancelledTakeIds) && payload.cancelledTakeIds.length > 0);
+    for (const entry of [...running.values()]) {
+      if (entryMatchesCancelled(entry, payload) || (!hasScopedIds && payload.cancelled === true)) {
+        cancelEntry(entry, { byUser: false });
+      }
+    }
+  };
+  const stopMachineHeartbeat = () => {
+    if (machineHeartbeatTimer) clearInterval(machineHeartbeatTimer);
+    machineHeartbeatTimer = null;
+  };
+  const pushMachineHeartbeat = async () => {
+    if (machineHeartbeatUnsupported || machineHeartbeatInFlight || !shouldRun() || !isOnline()) return;
+    if (typeof client?.sendBotHeartbeat !== 'function') return;
+    machineHeartbeatInFlight = true;
+    try {
+      const machineId = await getMachineId().catch(() => null);
+      if (!machineId || !shouldRun()) return;
+      const info = await Promise.resolve(getMachineInfo()).catch(() => null);
+      const quotaHealth = safeRead(getQuotaHealth, null);
+      const harnessCooldowns = safeRead(getHarnessCooldowns, null);
+      const activeLaneIds = [...running.keys()];
+      const activeTakeIds = [...running.values()].flatMap((entry) => [...entry.activeTakeIds]);
+      const response = await client.sendBotHeartbeat({
+        machineId,
+        platform,
+        ...(info ? { machine: presenceOf(info) } : {}),
+        ...(quotaHealth ? { quotaHealth } : {}),
+        ...(harnessCooldowns ? { harnessCooldowns } : {}),
+        ...(activeLaneIds.length ? { activeLaneIds } : {}),
+        ...(activeTakeIds.length ? { activeTakeIds } : {}),
+        signal: controller?.signal,
+      });
+      applyCancellationPayload(response);
+    } catch (error) {
+      if (error instanceof DurangoError && error.code === 'api' && error.status === 404) {
+        machineHeartbeatUnsupported = true;
+        stopMachineHeartbeat();
+      }
+    } finally {
+      machineHeartbeatInFlight = false;
+    }
+  };
+  const startMachineHeartbeat = () => {
+    stopMachineHeartbeat();
+    if (machineHeartbeatUnsupported || typeof client?.sendBotHeartbeat !== 'function' || !(heartbeatIntervalMs > 0)) return;
+    machineHeartbeatTimer = setInterval(() => void pushMachineHeartbeat(), heartbeatIntervalMs);
+    machineHeartbeatTimer.unref?.();
+  };
+  const sendOfflineBeacon = async (reason = 'offline') => {
+    if (!signedIn || typeof client?.reportBotMachineOffline !== 'function') return { ok: false };
+    try {
+      const machineId = await getMachineId().catch(() => null);
+      if (!machineId) return { ok: false };
+      return await client.reportBotMachineOffline({ machineId, reason });
+    } catch {
+      return { ok: false };
+    }
+  };
+
   // --- one lane ------------------------------------------------------------------------
 
   const handleLane = async (lane) => {
@@ -2027,10 +2236,17 @@ export const createBotReplyWorker = ({
     const entry = {
       lane,
       abort,
-      stopped: false, // Durango moved the reply elsewhere: never finish
+      stopped: false, // Durango moved or cancelled the reply elsewhere: never finish
+      cancelled: false,
+      cancelledByUser: false, // Stopped from local Desktop UI: finish with cancelled: true
       shutdown: false, // turned off / signed out / quit here
+      harness: harnessProviderForLane(lane),
+      modelId: lane.modelId || lane.model || null,
+      startedAt: Date.now(),
       text: '',
       activeTool: null,
+      toolTimeline: [],
+      activeTakeIds: new Set(lane.takeId ? [lane.takeId] : []),
       dirty: false,
       lastSentAt: 0,
       throttleTimer: null,
@@ -2042,6 +2258,7 @@ export const createBotReplyWorker = ({
     // occupied slot immediately and cannot exceed `maxLanes`.
     running.set(lane.laneId, entry);
     publish();
+    emitLive(entry, 'running');
     let machineId;
     const heartbeatMs = lane.heartbeatMs || 10_000;
 
@@ -2073,7 +2290,10 @@ export const createBotReplyWorker = ({
         armHeartbeat();
         // A take is named, and the name kept until it gets through: a retry
         // after a lost response returns the same messages (not none).
-        if (takeInbox && !entry.pendingTakeId) entry.pendingTakeId = `t${(entry.takeCount = (entry.takeCount ?? 0) + 1)}`;
+        if (takeInbox && !entry.pendingTakeId) {
+          entry.pendingTakeId = `t${(entry.takeCount = (entry.takeCount ?? 0) + 1)}`;
+          entry.activeTakeIds.add(entry.pendingTakeId);
+        }
         const takeId = takeInbox ? entry.pendingTakeId : null;
         let response;
         try {
@@ -2098,8 +2318,8 @@ export const createBotReplyWorker = ({
           }
           return [];
         }
-        if (response?.stop) {
-          stopLane();
+        if (response?.stop || response?.cancelled || entryMatchesCancelled(entry, response)) {
+          applyCancellationPayload(response, { singleEntry: entry });
           return [];
         }
         const items = [];
@@ -2123,13 +2343,65 @@ export const createBotReplyWorker = ({
       return next;
     };
 
-    const update = ({ text, activeTool } = {}) => {
+    const recordToolTimeline = (toolEvent, prevTool, nextTool) => {
+      const nowMs = Date.now();
+      if (toolEvent?.type === 'tool-start' && toolEvent.id) {
+        entry.toolTimeline.push({
+          id: String(toolEvent.id),
+          name: String(toolEvent.name || toolEvent.label || 'tool'),
+          label: String(toolEvent.label || botToolLabel(toolEvent.name) || 'tool'),
+          startedAt: nowMs,
+          status: 'running',
+        });
+        while (entry.toolTimeline.length > TOOL_TIMELINE_MAX) entry.toolTimeline.shift();
+        return;
+      }
+      if (toolEvent?.type === 'tool-end' && toolEvent.id) {
+        const match = [...entry.toolTimeline].reverse().find((item) => item.id === String(toolEvent.id));
+        if (match) {
+          match.status = 'done';
+          match.endedAt = nowMs;
+        }
+        return;
+      }
+      if (nextTool && nextTool !== prevTool) {
+        for (const item of entry.toolTimeline) {
+          if (item.status === 'running') {
+            item.status = 'done';
+            item.endedAt = nowMs;
+          }
+        }
+        entry.toolTimeline.push({
+          id: `tool_${entry.toolTimeline.length + 1}`,
+          name: nextTool,
+          label: nextTool,
+          startedAt: nowMs,
+          status: 'running',
+        });
+        while (entry.toolTimeline.length > TOOL_TIMELINE_MAX) entry.toolTimeline.shift();
+      } else if (!nextTool && prevTool) {
+        for (const item of entry.toolTimeline) {
+          if (item.status === 'running') {
+            item.status = 'done';
+            item.endedAt = nowMs;
+          }
+        }
+      }
+    };
+
+    const update = ({ text, activeTool, toolEvent } = {}) => {
       if (abort.signal.aborted) return;
+      const prevText = entry.text;
+      const prevTool = entry.activeTool;
       const nextText = entry.silent ? '' : typeof text === 'string' ? text : entry.text;
       const nextTool = activeTool || null;
-      if (nextText === entry.text && nextTool === entry.activeTool) return;
+      if (nextText === prevText && nextTool === prevTool && !toolEvent) return;
       entry.text = nextText;
       entry.activeTool = nextTool;
+      recordToolTimeline(toolEvent, prevTool, nextTool);
+      const textDelta = nextText.startsWith(prevText) ? nextText.slice(prevText.length) : '';
+      emitLive(entry, 'running', textDelta);
+      if (nextTool !== prevTool) publish();
       entry.dirty = true;
       if (entry.throttleTimer) return;
       const wait = Math.max(0, entry.lastSentAt + throttleMs - Date.now());
@@ -2218,7 +2490,7 @@ export const createBotReplyWorker = ({
         claudeContextWindow: input?.claude_context_window,
       });
       if (!choice.ok) return { ok: false, error: choice.error };
-      const accessMode = choice.accessMode ?? settings.accessMode;
+      const accessMode = delegatedAccessModeForLane(lane, choice.accessMode, settings.accessMode);
       const created = await withRetries(() =>
         client.createBotLaneTask({
           laneId: lane.laneId,
@@ -2292,7 +2564,13 @@ export const createBotReplyWorker = ({
     // continues the thread) and its outcome comes back to the inbox like
     // any task's.
     const followUpElsewhere = async (found, input, message, toolCallId) => {
-      const accessMode = input?.access_mode === 'read-only' || input?.access_mode === 'full-access' ? input.access_mode : undefined;
+      const requestedAccess = input?.access_mode === 'read-only' || input?.access_mode === 'full-access' ? input.access_mode : undefined;
+      const accessMode =
+        lane?.externalAgentTurn === true || lane?.trustTier === 'supervised'
+          ? 'ask'
+          : lane?.trustTier === 'workspace-write' && requestedAccess === 'full-access'
+            ? 'workspace-write'
+            : requestedAccess;
       const body = {
         title: String(input?.title ?? '').trim() || `Follow-up: ${found.entry.title || 'thread'}`.slice(0, 80),
         instructions: message,
@@ -2370,7 +2648,7 @@ export const createBotReplyWorker = ({
         claudeContextWindow: input?.claude_context_window,
       });
       if (!choice.ok) return { ok: false, error: choice.error };
-      const accessMode = choice.accessMode ?? settings.accessMode;
+      const accessMode = delegatedAccessModeForLane(lane, choice.accessMode, settings.accessMode);
       const title = String(input?.title ?? '').trim() || `Follow-up: ${entry.title || 'thread'}`.slice(0, 80);
       const created = await withRetries(() =>
         client.createBotLaneTask({
@@ -2434,6 +2712,12 @@ export const createBotReplyWorker = ({
       const threadId = where?.threadId ?? String(input.thread_id ?? '');
       const runOn = where?.machine ? { run_on: where.machine } : input.run_on ? { run_on: input.run_on } : {};
       const steer = name === 'message_thread' && input.steer === true;
+      const elsewhereAccessMode =
+        lane?.externalAgentTurn === true || lane?.trustTier === 'supervised'
+          ? 'ask'
+          : input.access_mode === 'read-only' || input.access_mode === 'full-access'
+            ? (lane?.trustTier === 'workspace-write' && input.access_mode === 'full-access' ? 'workspace-write' : input.access_mode)
+            : undefined;
       const [serverName, serverInput] =
         name === 'message_thread' && !steer
           ? [
@@ -2445,7 +2729,7 @@ export const createBotReplyWorker = ({
                 ...runOn,
                 ...(input.model ? { model: input.model } : {}),
                 ...(input.effort ?? input.reasoning_effort ? { effort: input.effort ?? input.reasoning_effort } : {}),
-                ...(input.access_mode === 'read-only' || input.access_mode === 'full-access' ? { access_mode: input.access_mode } : {}),
+                ...(elsewhereAccessMode ? { access_mode: elsewhereAccessMode } : {}),
               },
             ]
           : [name, { ...input, thread_id: threadId, ...(name === 'read_thread' ? {} : runOn) }];
@@ -2613,6 +2897,22 @@ export const createBotReplyWorker = ({
     let outcome;
     try {
       machineId = (await getMachineId().catch(() => null)) ?? undefined;
+      // Compliance guards: honor per-provider switches & unattended trigger opt-in before running locally.
+      if (entry.harness && !isBotProviderAllowed(entry.harness, settings.allowedBotProviders)) {
+        outcome = {
+          text: '',
+          retryElsewhere: true,
+          retryReason: 'provider_disabled',
+          failure: `${entry.harness} is disabled for bot replies on this machine.`,
+        };
+      } else if (isUnattendedTriggerLane(lane) && !settings.unattendedLocalTriggers) {
+        outcome = {
+          text: '',
+          retryElsewhere: true,
+          retryReason: 'unattended_triggers_disabled',
+          failure: 'Unattended triggers on local subscriptions are turned off on this machine.',
+        };
+      } else {
       void send(false); // started: the first heartbeat
       try {
         // Threads in a project start here (delegate_task `project`); the
@@ -2628,7 +2928,7 @@ export const createBotReplyWorker = ({
           : lane.tools.map(enrichDelegateTaskTool);
         outcome = await runLane({ ...lane, threads: 'machine', tools }, {
           signal: abort.signal,
-          accessMode: settings.accessMode,
+          accessMode: effectiveReplyAccessModeForLane(lane, settings.accessMode),
           update,
           takeInbox: (options) => send(true, options),
           callTool,
@@ -2639,12 +2939,15 @@ export const createBotReplyWorker = ({
         const reason = error?.message ?? String(error);
         outcome = { text: entry.text, failure: shorten(reason), retryElsewhere: isRetryElsewhereError(reason) };
       }
+      }
       clearTimers();
       // Progress already queued goes out before the finish.
       await entry.chain;
       if (entry.stopped) return;
       let body;
-      if (entry.shutdown) {
+      if (entry.cancelledByUser) {
+        body = { text: String(entry.text ?? '').trim(), cancelled: true };
+      } else if (entry.shutdown) {
         // Turned off or signed out here mid-reply: Durango runs it elsewhere.
         body = { text: '', retryElsewhere: true };
       } else {
@@ -2656,10 +2959,15 @@ export const createBotReplyWorker = ({
         // Claude Code or other harnesses (Codex/Antigravity/Grok/Muse).
         const silent = !failure && !outcome?.retryElsewhere && !outcome?.aborted && sent === 0 && (outcome?.silent === true || entry.silent === true);
         const silentReason = normalizeSilentReason(outcome?.silentReason) ?? entry.silentReason ?? null;
+        const retryMeta = {
+          ...(typeof outcome?.retryReason === 'string' && outcome.retryReason ? { retryReason: outcome.retryReason } : {}),
+          ...(typeof outcome?.cooldownProvider === 'string' && outcome.cooldownProvider ? { cooldownProvider: outcome.cooldownProvider } : {}),
+          ...(Number.isFinite(outcome?.cooldownUntil) ? { cooldownUntil: outcome.cooldownUntil } : {}),
+        };
         body = silent
           ? { text: '', silent: true, ...(silentReason ? { silentReason } : {}) }
-          : outcome?.retryElsewhere && !text
-            ? { text: '', retryElsewhere: true, ...(failure ? { failure } : {}) }
+          : outcome?.retryElsewhere && (!text || outcome?.retryReason === 'provider_quota_exhausted')
+            ? { text: '', retryElsewhere: true, ...retryMeta, ...(failure ? { failure } : {}) }
             : { text, ...(failure ? { failure } : {}) };
         if (outcome?.modelId) body.modelId = outcome.modelId;
         // Its files go up now, in parallel (on its final answer, or its last message); one that doesn't is named under the text.
@@ -2700,6 +3008,9 @@ export const createBotReplyWorker = ({
       clearTimers();
       abort.abort();
       if (running.get(lane.laneId) === entry) running.delete(lane.laneId);
+      if (!entry.cancelled) {
+        emitLive(entry, outcome?.failure && !outcome?.retryElsewhere ? 'failed' : 'finished');
+      }
       wakeSlotWaiters();
       publish();
     }
@@ -2784,6 +3095,7 @@ export const createBotReplyWorker = ({
         continue;
       }
       stopCancelledTasks(claimed?.stopTasks);
+      applyCancellationPayload(claimed);
       if (current()) {
         settleQueuedThreads(claimed?.settleThreads, current);
         runQueuedThreadActions(claimed?.threadActions, current);
@@ -2814,6 +3126,7 @@ export const createBotReplyWorker = ({
     generation += 1;
     controller?.abort();
     controller = null;
+    stopMachineHeartbeat();
     wakeSlotWaiters();
     if (!shouldRun()) {
       shutdownLanes();
@@ -2822,6 +3135,7 @@ export const createBotReplyWorker = ({
     }
     const myController = new AbortController();
     controller = myController;
+    startMachineHeartbeat();
     const myGeneration = generation;
     const previous = loopPromise ?? Promise.resolve();
     loopPromise = previous
@@ -2862,26 +3176,63 @@ export const createBotReplyWorker = ({
   }
 
   function getState() {
+    const harnessCooldowns = safeRead(getHarnessCooldowns, {});
+    const quotaHealth = safeRead(getQuotaHealth, {});
+    const availableProviders = safeRead(getAvailableProviders, []);
     return {
       enabled: settings.enabled,
       signedIn,
       status,
       lastError,
+      allowedBotProviders: { ...settings.allowedBotProviders },
+      unattendedLocalTriggers: settings.unattendedLocalTriggers,
       running: [...running.values()].map((entry) => ({
         laneId: entry.lane.laneId,
         botId: entry.lane.botId,
         botName: entry.lane.botName,
+        harness: entry.harness,
+        modelId: entry.modelId,
+        activeTool: entry.activeTool,
+        startedAt: entry.startedAt,
       })),
+      harnessCooldowns,
+      quotaHealth,
+      availableProviders,
     };
   }
 
   return {
     getState,
-    /** The bot settings (normalizeBotSettings): `enabled` gates the worker, `accessMode` is every reply's. */
+    /** Re-publish worker state (e.g., when harness cooldowns or quota health change externally). */
+    publish,
+    /** Send an immediate best-effort machine heartbeat (e.g., after a harness cooldown triggers). */
+    pushHeartbeat: () => pushMachineHeartbeat(),
+    /** Cancel active local bot lane(s) by laneId or botId (from Desktop UI). */
+    cancelLane({ laneId, botId } = {}) {
+      const targetLaneId = typeof laneId === 'string' && laneId.trim() ? laneId.trim() : null;
+      const targetBotId = typeof botId === 'string' && botId.trim() ? botId.trim() : null;
+      const cancelledIds = [];
+      for (const entry of [...running.values()]) {
+        if (targetLaneId && entry.lane.laneId !== targetLaneId) continue;
+        if (!targetLaneId && targetBotId && entry.lane.botId !== targetBotId) continue;
+        if (!targetLaneId && !targetBotId) continue;
+        if (cancelEntry(entry, { byUser: true })) cancelledIds.push(entry.lane.laneId);
+      }
+      if (cancelledIds.length) publish();
+      return { ok: true, stopped: cancelledIds.length > 0, laneIds: cancelledIds };
+    },
+    /** Fire a best-effort `POST /api/v1/code/bots/offline` beacon on suspend/quit. */
+    notifyOffline: (reason = 'offline') => sendOfflineBeacon(reason),
+    /** The bot settings (normalizeBotSettings): `enabled`, `allowedBotProviders`, `unattendedLocalTriggers`. */
     configure({ settings: nextSettings } = {}) {
       const previous = settings;
       settings = normalizeBotSettings(nextSettings);
+      const changed =
+        previous.enabled !== settings.enabled ||
+        previous.unattendedLocalTriggers !== settings.unattendedLocalTriggers ||
+        JSON.stringify(previous.allowedBotProviders) !== JSON.stringify(settings.allowedBotProviders);
       if (previous.enabled !== settings.enabled || !loopPromise) restart();
+      else if (changed && shouldRun()) void pushMachineHeartbeat();
       publish();
     },
     /**
@@ -2895,11 +3246,13 @@ export const createBotReplyWorker = ({
       const next = Boolean(isSignedInNow);
       if (next === signedIn && !(next && (status === 'signed_out' || status === 'error'))) return;
       signedIn = next;
+      machineHeartbeatUnsupported = false;
       restart();
     },
     suspend() {
       if (suspended) return;
       suspended = true;
+      void sendOfflineBeacon('suspend');
       restart();
     },
     resume() {
@@ -2907,8 +3260,9 @@ export const createBotReplyWorker = ({
       suspended = false;
       restart();
     },
-    /** Quit: stop claiming and abort running replies. */
+    /** Quit: stop claiming, send offline beacon, and abort running replies. */
     stop() {
+      void sendOfflineBeacon('quit');
       settings = { ...settings, enabled: false };
       restart();
     },

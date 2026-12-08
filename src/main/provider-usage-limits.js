@@ -920,6 +920,9 @@ export const clearProviderUsageLimitsCache = (providerIds = Object.keys(readers)
   for (const providerId of providerIds) cache.delete(providerId);
 };
 
+/** Synchronous non-blocking read of already-cached provider limit reports (never spawns CLIs or HTTP). */
+export const getCachedProviderUsageLimits = () => Object.fromEntries(cache.entries());
+
 /** `{ claude, codex, antigravity, grok }` reports (`at` = when read); cached for a minute unless forced. */
 export const readProviderUsageLimits = async ({ force = false, providers } = {}) =>
   Object.fromEntries(

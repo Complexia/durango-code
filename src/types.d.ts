@@ -1510,6 +1510,63 @@ type DurangoDispatchSettingsInput = {
   maxRunning: number | null;
 };
 
+export type DurangoBotProviderId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'muse';
+
+export type DurangoBotAllowedProviders = Record<DurangoBotProviderId, boolean>;
+
+export type DurangoBotQuotaHealthLevel = 'ok' | 'low' | 'exhausted';
+
+export type DurangoBotHarnessCooldown = {
+  until: number;
+  reason: string;
+};
+
+export type DurangoBotWorkerState = {
+  enabled: boolean;
+  signedIn: boolean;
+  status: 'off' | 'signed_out' | 'paused' | 'offline' | 'unavailable' | 'listening' | 'running' | 'busy' | 'error';
+  lastError: string | null;
+  allowedBotProviders: DurangoBotAllowedProviders;
+  unattendedLocalTriggers: boolean;
+  running: Array<{
+    laneId: string;
+    botId: string;
+    botName: string;
+    harness: DurangoBotProviderId | null;
+    modelId: string | null;
+    activeTool: string | null;
+    startedAt: number;
+  }>;
+  harnessCooldowns: Record<string, DurangoBotHarnessCooldown>;
+  quotaHealth: Record<string, DurangoBotQuotaHealthLevel>;
+  availableProviders: DurangoBotProviderId[];
+};
+
+export type DurangoBotLiveToolStep = {
+  id: string;
+  name: string;
+  label: string;
+  startedAt: number;
+  endedAt?: number;
+  status: 'running' | 'done';
+};
+
+export type DurangoBotLiveUpdate = {
+  laneId: string;
+  botId: string;
+  botName: string;
+  replyMessageId: string | null;
+  status: 'running' | 'finished' | 'cancelled' | 'failed';
+  harness: DurangoBotProviderId | null;
+  modelId: string | null;
+  place: 'machine';
+  text: string;
+  textDelta: string;
+  activeTool: string | null;
+  toolTimeline: DurangoBotLiveToolStep[];
+  updatedAt: number;
+};
+
 export type DurangoDispatchState = {
   enabled: boolean;
   signedIn: boolean;
@@ -3274,7 +3331,12 @@ type OrionCodexBrowserIntegrationStatus = {
         cursor?: string;
       }) => Promise<DurangoSearchChatsResult>;
       durangoOpenChat: (input: { chatId: string; url?: string | null }) => Promise<{ ok: boolean; error?: string }>;
-      getBotsMode: () => Promise<import('./app/bots').BotsModeResult>;
+      getBotsMode: () => Promise<
+        import('./app/bots').BotsModeResult & {
+          localHarnessAvailable?: boolean;
+          availableProviders?: DurangoBotProviderId[];
+        }
+      >;
       listBots: () => Promise<import('./app/bots').BotsListResult>;
       setBotModel: (input: { botId: string; model?: string; reasoningEffort?: string | null }) => Promise<import('./app/bots').SetBotModelResult>;
       updateBot: (input: import('./app/bots').UpdateBotInput) => Promise<import('./app/bots').UpdateBotResult>;
@@ -3367,10 +3429,25 @@ type OrionCodexBrowserIntegrationStatus = {
         dispatch: DurangoDispatchSettingsInput;
         deployWatcher: DurangoDeployWatcherSettingsInput;
         /** Durango bots on this computer (Settings → Durango; main: bot-replies.js). */
-        bots?: { enabled: boolean; accessMode: 'read-only' | 'workspace-write' | 'full-access' };
+        bots?: {
+          enabled: boolean;
+          accessMode: 'read-only' | 'workspace-write' | 'full-access';
+          allowedBotProviders?: Partial<DurangoBotAllowedProviders> | DurangoBotProviderId[];
+          unattendedLocalTriggers?: boolean;
+        };
         projects: Array<{ id: string; name: string; path: string }>;
-      }) => Promise<{ ok: boolean; state?: DurangoDispatchState; deployWatcherState?: DurangoDeployWatcherState }>;
+      }) => Promise<{
+        ok: boolean;
+        state?: DurangoDispatchState;
+        deployWatcherState?: DurangoDeployWatcherState;
+        botWorkerState?: DurangoBotWorkerState;
+      }>;
       durangoDispatchState: () => Promise<DurangoDispatchState>;
+      durangoBotWorkerState: () => Promise<DurangoBotWorkerState>;
+      stopBotLane: (input: { laneId?: string; botId?: string }) => Promise<{ ok: boolean; stopped: boolean; laneIds: string[] }>;
+      durangoStopBotLane: (input: { laneId?: string; botId?: string }) => Promise<{ ok: boolean; stopped: boolean; laneIds: string[] }>;
+      onDurangoBotWorkerState: (cb: (state: DurangoBotWorkerState) => void) => () => void;
+      onDurangoBotLiveUpdate: (cb: (update: DurangoBotLiveUpdate) => void) => () => void;
       durangoDeployWatcherState: () => Promise<DurangoDeployWatcherState>;
       durangoOpenDeployLog: (input: { log: string }) => Promise<{ ok: boolean; error?: string }>;
       onDurangoDeployWatcherState: (cb: (state: DurangoDeployWatcherState) => void) => () => void;

@@ -13,6 +13,39 @@ export const BOT_LOCAL_CLAUDE_WILDCARD = 'anthropic/*';
 /** The harnesses a bot reply can run on here, besides Claude Code. */
 export const BOT_HARNESS_PROVIDERS = ['codex', 'antigravity', 'grok', 'muse'];
 
+/** Every local harness provider that can run bot replies on this machine. */
+export const BOT_ALL_PROVIDERS = ['claude', ...BOT_HARNESS_PROVIDERS];
+
+export const DEFAULT_ALLOWED_BOT_PROVIDERS = Object.freeze({
+  claude: true,
+  codex: true,
+  antigravity: true,
+  grok: true,
+  muse: true,
+});
+
+/**
+ * Normalize per-provider bot switches (`allowedBotProviders`) into a full
+ * `{ claude, codex, antigravity, grok, muse }` boolean map.
+ * Accepts either a map (`{ antigravity: false }`, omitted keys default true)
+ * or an allowlist array (`['claude', 'codex']`). Null/undefined enables all.
+ */
+export const normalizeAllowedBotProviders = (raw) => {
+  if (Array.isArray(raw)) {
+    const allowed = new Set(raw.filter((id) => typeof id === 'string'));
+    return Object.fromEntries(BOT_ALL_PROVIDERS.map((id) => [id, allowed.has(id)]));
+  }
+  const map = raw && typeof raw === 'object' ? raw : {};
+  return Object.fromEntries(BOT_ALL_PROVIDERS.map((id) => [id, map[id] !== false]));
+};
+
+/** Whether a given local provider is allowed to run bot replies. */
+export const isBotProviderAllowed = (providerId, allowedBotProviders = null) => {
+  if (!BOT_ALL_PROVIDERS.includes(providerId)) return false;
+  if (!allowedBotProviders) return true;
+  return normalizeAllowedBotProviders(allowedBotProviders)[providerId] === true;
+};
+
 export const BOT_HARNESS_LABELS = {
   claude: 'Claude Code',
   codex: 'Codex',
@@ -59,10 +92,11 @@ export const durangoIdForHarnessModel = (model) => {
  * slug, available }). `down(providerId)`: a harness that just failed for a
  * reason a retry won't fix soon (signed out, a usage limit), left out for now.
  */
-export const localBotModelIds = (models, { down = () => false } = {}) => {
+export const localBotModelIds = (models, { down = () => false, allowedProviders = null } = {}) => {
   const ids = new Set();
   for (const model of Array.isArray(models) ? models : []) {
     if (!model || model.available === false) continue;
+    if (allowedProviders && !isBotProviderAllowed(model.providerId, allowedProviders)) continue;
     if (down(model.providerId)) continue;
     if (model.providerId === 'claude') {
       if (model.slug !== 'claude-code-cli') ids.add(BOT_LOCAL_CLAUDE_WILDCARD);
@@ -75,16 +109,37 @@ export const localBotModelIds = (models, { down = () => false } = {}) => {
 };
 
 /**
+ * Local bot providers that have at least one available, allowed, and non-cooldown
+ * model on this machine. Used for capability reporting (`bots:mode`, worker state).
+ */
+export const availableLocalBotProviders = (models, { down = () => false, allowedProviders = null } = {}) => {
+  const providers = new Set();
+  for (const model of Array.isArray(models) ? models : []) {
+    if (!model || model.available === false) continue;
+    if (!BOT_ALL_PROVIDERS.includes(model.providerId)) continue;
+    if (allowedProviders && !isBotProviderAllowed(model.providerId, allowedProviders)) continue;
+    if (down(model.providerId)) continue;
+    if (model.providerId === 'claude') {
+      if (model.slug !== 'claude-code-cli') providers.add('claude');
+      continue;
+    }
+    if (durangoIdForHarnessModel(model)) providers.add(model.providerId);
+  }
+  return BOT_ALL_PROVIDERS.filter((providerId) => providers.has(providerId));
+};
+
+/**
  * The harness model for a lane's Durango model id → { providerId, model } (the
  * models.js entry), or null when no available harness here has it. Claude
  * models aren't resolved here: they run on Claude Code (createClaudeLaneRunner).
  */
-export const harnessModelFor = (models, durangoModelId) => {
+export const harnessModelFor = (models, durangoModelId, { allowedProviders = null } = {}) => {
   const wanted = String(durangoModelId ?? '').trim().toLowerCase();
   if (!wanted || wanted.startsWith('anthropic/')) return null;
   const museSlug = MUSE_LOCAL_ALIASES[wanted];
   for (const model of Array.isArray(models) ? models : []) {
     if (!model || model.available === false || !BOT_HARNESS_PROVIDERS.includes(model.providerId)) continue;
+    if (allowedProviders && !isBotProviderAllowed(model.providerId, allowedProviders)) continue;
     if (durangoIdForHarnessModel(model) === wanted || (museSlug && model.providerId === 'muse' && model.slug === museSlug)) {
       return { providerId: model.providerId, model };
     }
@@ -97,6 +152,7 @@ export const localBotModelHarnesses = (models, options) => {
   const out = new Map();
   for (const model of Array.isArray(models) ? models : []) {
     if (!model || model.available === false || options?.down?.(model.providerId)) continue;
+    if (options?.allowedProviders && !isBotProviderAllowed(model.providerId, options.allowedProviders)) continue;
     const id = durangoIdForHarnessModel(model);
     if (id && !out.has(id)) out.set(id, BOT_HARNESS_LABELS[model.providerId] ?? model.providerId);
   }

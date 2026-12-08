@@ -23,7 +23,10 @@ export function registerBotsIpc({
   botRepliesAvailable,
   botReplyWorker,
   botSessions,
+  botWarmHarnessProcesses = null,
   botWarmProcesses,
+  getAvailableBotProviders = null,
+  getBotAllowedProviders = null,
   getConfiguredProjects,
   durangoAccountKey,
   getDispatchMachineName,
@@ -70,12 +73,29 @@ export function registerBotsIpc({
     error: error?.message ?? String(error),
   });
 
-  ipcMain.handle('bots:mode', async () => ({
-    mode: (await isDispatchSignedIn()) ? 'durango' : 'local',
-    claudeAvailable: await botRepliesAvailable().catch(() => false),
-    // Signed in: whether this machine takes bot replies (the dispatch opt-in).
-    machineReplies: botReplyWorker.getState().enabled,
-  }));
+  ipcMain.handle('bots:mode', async () => {
+    const signedIn = await isDispatchSignedIn();
+    const claudeOnlyAvailable = await botRepliesAvailable().catch(() => false);
+    const availableProviders =
+      typeof getAvailableBotProviders === 'function'
+        ? await getAvailableBotProviders().catch(() => [])
+        : claudeOnlyAvailable
+          ? ['claude']
+          : [];
+    const localHarnessAvailable = availableProviders.length > 0;
+    return {
+      mode: signedIn ? 'durango' : 'local',
+      // Signed in: any available & enabled local harness (Claude, Codex, Antigravity, Grok, Muse).
+      // Signed out: local bots run on Claude Code only.
+      claudeAvailable: signedIn ? localHarnessAvailable : claudeOnlyAvailable,
+      localHarnessAvailable,
+      availableProviders,
+      // Signed in: whether this machine takes bot replies (the dispatch opt-in).
+      machineReplies: botReplyWorker.getState().enabled,
+    };
+  });
+
+  ipcMain.handle('bots:stopLane', (_event, input) => botReplyWorker.cancelLane(input ?? {}));
 
   ipcMain.handle('bots:list', async () => {
     const localClaudePromise = listClaudeModels().catch(() => []);
@@ -115,9 +135,12 @@ export function registerBotsIpc({
               modelChoices: list.modelChoices,
               modelCatalog: list.modelCatalog,
               localClaudeModels,
-              // Models this machine's Codex, Antigravity, Grok or Muse answer with
+              // Models this machine's enabled Codex, Antigravity, Grok or Muse answer with
               // (the picker says when machine replies are off).
-              localHarnessModels: localBotModelHarnesses(dispatchModels, { down: isBotHarnessDown }),
+              localHarnessModels: localBotModelHarnesses(dispatchModels, {
+                down: isBotHarnessDown,
+                allowedProviders: typeof getBotAllowedProviders === 'function' ? getBotAllowedProviders() : null,
+              }),
             })
           : null;
       return { ok: true, ...list, modelCatalog, projectKeys: await botProjectKeys({ local: false }), account };
@@ -244,6 +267,7 @@ export function registerBotsIpc({
       try {
         await localBots.deleteBot(botId);
         botWarmProcesses.forgetBot(botId);
+        botWarmHarnessProcesses?.forgetBot?.(botId);
         await botSessions.forgetBot(botId).catch(() => {});
         return { ok: true };
       } catch (error) {
@@ -253,6 +277,7 @@ export function registerBotsIpc({
     try {
       await durangoClient.deleteBot(botId);
       botWarmProcesses.forgetBot(botId);
+      botWarmHarnessProcesses?.forgetBot?.(botId);
       await botSessions.forgetBot(botId).catch(() => {});
       return { ok: true };
     } catch (error) {
@@ -267,6 +292,7 @@ export function registerBotsIpc({
       try {
         const bot = await localBots.clear(botId);
         botWarmProcesses.forgetBot(botId);
+        botWarmHarnessProcesses?.forgetBot?.(botId);
         await botSessions.forgetBot(botId).catch(() => {});
         return { ok: true, bot };
       } catch (error) {
@@ -276,6 +302,7 @@ export function registerBotsIpc({
     try {
       const result = await durangoClient.clearBot(botId);
       botWarmProcesses.forgetBot(botId);
+      botWarmHarnessProcesses?.forgetBot?.(botId);
       await botSessions.forgetBot(botId).catch(() => {});
       return { ok: true, ...(result.bot ? { bot: result.bot } : {}) };
     } catch (error) {

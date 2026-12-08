@@ -283,12 +283,26 @@ let storageSyncSnapshot = null; // { seq, value } from the latest sync flush
 // renderer that explicitly announces readiness may receive a command.
 let remoteCommandRenderer = null;
 let remoteCommandRendererCleanup = null;
+const remoteCommandRendererWaiters = new Set();
+
+const notifyRemoteCommandRendererReady = () => {
+  for (const resolve of [...remoteCommandRendererWaiters]) {
+    remoteCommandRendererWaiters.delete(resolve);
+    try {
+      resolve(true);
+    } catch {}
+  }
+};
 
 const markRemoteCommandRendererReady = (webContents) => {
   if (!webContents || webContents.isDestroyed()) return { ok: false };
-  if (remoteCommandRenderer === webContents) return { ok: true };
+  if (remoteCommandRenderer === webContents) {
+    notifyRemoteCommandRendererReady();
+    return { ok: true };
+  }
   remoteCommandRendererCleanup?.();
   remoteCommandRenderer = webContents;
+  notifyRemoteCommandRendererReady();
   // Only the window's own page reloading or navigating ends its readiness.
   // `did-start-loading` also fires when a frame inside it loads (a theme's
   // scene, an HTML visual in a thread), which used to leave Durango Code
@@ -313,6 +327,45 @@ const markRemoteCommandRendererReady = (webContents) => {
   webContents.once('render-process-gone', clear);
   webContents.once('destroyed', clear);
   return { ok: true };
+};
+
+let ensureRendererInFlight = null;
+const ensureRemoteCommandRenderer = ({ timeoutMs = 20_000 } = {}) => {
+  if (remoteCommandRenderer && !remoteCommandRenderer.isDestroyed()) return Promise.resolve(true);
+  if (appShutdownRequested) return Promise.resolve(false);
+  if (ensureRendererInFlight) return ensureRendererInFlight;
+  ensureRendererInFlight = (async () => {
+    try {
+      if (getAppWindows().length === 0) {
+        await waitForPendingAgentShutdowns().catch(() => {});
+        await threadsSaveQueue.catch(() => {});
+        if (appShutdownRequested) return false;
+        if (getAppWindows().length === 0) {
+          createWindow({ show: false });
+        }
+      }
+      if (remoteCommandRenderer && !remoteCommandRenderer.isDestroyed()) return true;
+      return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          remoteCommandRendererWaiters.delete(finish);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), Math.max(1_000, timeoutMs));
+        timer.unref?.();
+        remoteCommandRendererWaiters.add(finish);
+        if (remoteCommandRenderer && !remoteCommandRenderer.isDestroyed()) finish(true);
+      });
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    ensureRendererInFlight = null;
+  });
+  return ensureRendererInFlight;
 };
 
 const dispatchRemoteCommand = (payload) => {
@@ -853,6 +906,7 @@ const clearAccountSession = async ({ preserveRepository = false } = {}) => {
   botReplyWorker.accountChanged(durangoMock);
   // The account's bots no longer reply here: nothing of theirs stays running.
   botWarmProcesses.closeAll('signed out');
+  botWarmHarnessProcesses.closeAll('signed out');
   localBots.setActive(!durangoMock);
   deployWatcher.accountChanged(false);
   await Promise.all([repositoryClear, durangoClear.catch(() => {})]);
@@ -884,7 +938,10 @@ const publishAccountState = async (session) => {
   dispatchWorker.accountChanged(durangoMock || account.authenticated);
   botReplyWorker.accountChanged(durangoMock || account.authenticated);
   // Signed in or out: the other side's bots reply from now on.
-  if (wasAuthenticated !== null && wasAuthenticated !== account.authenticated) botWarmProcesses.closeAll('account changed');
+  if (wasAuthenticated !== null && wasAuthenticated !== account.authenticated) {
+    botWarmProcesses.closeAll('account changed');
+    botWarmHarnessProcesses.closeAll('account changed');
+  }
   // Bots on this device while signed out; signing in uploads them to Durango.
   localBots.setActive(!(durangoMock || account.authenticated));
   if (account.authenticated && wasAuthenticated !== true) void syncLocalBotsToDurango();
@@ -1191,7 +1248,7 @@ const attachMainWindowCsp = (mainWindow) => {
   });
 };
 
-const createWindow = () => {
+const createWindow = ({ show = true } = {}) => {
   const macWindowChrome =
     process.platform === 'darwin'
       ? {
@@ -1208,6 +1265,8 @@ const createWindow = () => {
     height: 907,
     minWidth: 900,
     minHeight: 600,
+    show,
+    ...(show ? {} : { paintWhenInitiallyHidden: true }),
     title: PRODUCT_DISPLAY_NAME,
     icon: appIcon,
     backgroundColor: '#101012',
@@ -1220,6 +1279,8 @@ const createWindow = () => {
       // Electron disables Chromium plugins by default; its built-in PDF
       // viewer needs them in order to render Code-tab PDF iframes.
       plugins: true,
+      // Keep background headless bot-dispatch windows responsive while hidden on macOS.
+      ...(show ? {} : { backgroundThrottling: false }),
       // Security best practices: nodeIntegration false, contextIsolation true (default)
     },
   });
@@ -2007,6 +2068,13 @@ app.whenReady().then(async () => {
         .then(() => {
           if (getAppWindows().length === 0) createWindow();
         });
+    } else {
+      // If only a hidden background bot-dispatch window exists, reveal it instead of spawning a duplicate.
+      const windows = getAppWindows();
+      if (windows.every((win) => !win.isVisible())) {
+        windows[0].show();
+        windows[0].focus();
+      }
     }
   });
 
@@ -2069,6 +2137,7 @@ app.whenReady().then(async () => {
       botReplyWorker.suspend();
       // Connections die over sleep, and timers stop: no warm process outlives it.
       botWarmProcesses.closeAll('the computer went to sleep');
+      botWarmHarnessProcesses.closeAll('the computer went to sleep');
       deployWatcher.suspend();
       suspendWorkspaceSync();
       setOpenFileWatchersSuspended(true);
@@ -2097,6 +2166,7 @@ app.whenReady().then(async () => {
           await configureDurango({
             dispatch: state.durangoSettings.dispatch,
             deployWatcher: state.durangoSettings.deployWatcher,
+            bots: state.durangoSettings.bots,
             projects: state.projects,
           });
         }
@@ -2351,6 +2421,7 @@ const appShutdownError = () =>
 let stopSkillsWatcherRef = () => {};
 
 app.on('before-quit', () => {
+  void botReplyWorker.notifyOffline('quit');
   getBrowserCopilotHub().cancelAllHandoffs();
   void disposeBrowserReplAll();
   disposeAntigravityLogin();
@@ -2372,6 +2443,7 @@ app.on('will-quit', (event) => {
   botReplyWorker.stop();
   void localBots.stop();
   botWarmProcesses.closeAll();
+  botWarmHarnessProcesses.closeAll();
   deployWatcher.stop();
   disposeForQuit();
   if (quitBarrierSatisfied) return;
@@ -2408,6 +2480,7 @@ const settleQuitBarrierForUpdate = async () => {
   botReplyWorker.stop();
   void localBots.stop();
   botWarmProcesses.closeAll();
+  botWarmHarnessProcesses.closeAll();
   deployWatcher.stop();
   disposeForQuit('update');
   // If a quit is already draining this same work, waiting on it here settles at
@@ -2824,6 +2897,15 @@ const durangoIpc = registerDurangoIpc({
   publishAccountState,
   readAccountSession,
   getRemoteCommandRenderer: () => remoteCommandRenderer,
+  ensureRemoteCommandRenderer,
+  getAntigravityOptions: async () => {
+    const state = await readPersistedStoreState().catch(() => null);
+    const opts = state?.providerSettings?.antigravity?.options;
+    return {
+      antigravitySandbox: opts?.antigravitySandbox === true,
+      antigravityAgent: typeof opts?.antigravityAgent === 'string' ? opts.antigravityAgent : '',
+    };
+  },
   getRemoteControlReady: () => remoteControlReady,
   signInBundledCli,
   startDesktopAuth,
@@ -2832,6 +2914,7 @@ const durangoIpc = registerDurangoIpc({
 });
 const {
   botReplyWorker,
+  botWarmHarnessProcesses,
   botWarmProcesses,
   checkoutSourceProject,
   claimDispatchRendererCommand,
@@ -2855,7 +2938,10 @@ botsIpc = registerBotsIpc({
   botRepliesAvailable: durangoIpc.botRepliesAvailable,
   botReplyWorker: durangoIpc.botReplyWorker,
   botSessions: durangoIpc.botSessions,
+  botWarmHarnessProcesses: durangoIpc.botWarmHarnessProcesses,
   botWarmProcesses: durangoIpc.botWarmProcesses,
+  getAvailableBotProviders: durangoIpc.getAvailableBotProviders,
+  getBotAllowedProviders: durangoIpc.getBotAllowedProviders,
   getConfiguredProjects: durangoIpc.getConfiguredProjects,
   durangoAccountKey: durangoIpc.durangoAccountKey,
   getDispatchMachineName: durangoIpc.getDispatchMachineName,
