@@ -1186,6 +1186,8 @@ setInterval(() => {}, 1000);
   assert.match(html, /Esc or move mouse to pause/);
   assert.match(html, /Take Over/);
   assert.match(html, /window\.__setHudState/);
+  assert.match(html, /durango-hud:/);
+  assert.doesNotMatch(html, /window\.location\.hash/);
 
   let takeoverFromHud = null;
   let resumedFromHud = false;
@@ -1256,12 +1258,31 @@ setInterval(() => {}, 1000);
 
   await hud.show({ state: 'active', mode: 'screen', action: 'Click Save' });
   assert.equal(lastWindowOptions.focusable, false);
+  assert.equal(lastWindowOptions.acceptFirstMouse, true);
   assert.equal(lastWindowOptions.transparent, true);
   assert.equal(lastWindowOptions.frame, false);
   assert.equal(shownInactive, true);
   assert.equal(createdWin.bounds.y, 37); // 25 + 12
   assert.ok(executedScripts.some((s) => s.includes('"mode":"screen"')));
 
+  // Unrelated titles are ignored; durango-hud:* titles trigger takeover/resume and preventDefault
+  let prevented = 0;
+  createdWin.webContents.emit('page-title-updated', { preventDefault: () => { prevented += 1; } }, 'Durango Desktop Control');
+  assert.equal(takeoverFromHud, null);
+  assert.equal(resumedFromHud, false);
+  assert.equal(prevented, 0);
+
+  createdWin.webContents.emit('page-title-updated', { preventDefault: () => { prevented += 1; } }, 'durango-hud:takeover:1:123');
+  assert.equal(takeoverFromHud, 'hud');
+  assert.equal(prevented, 1);
+
+  createdWin.webContents.emit('page-title-updated', { preventDefault: () => { prevented += 1; } }, 'durango-hud:resume:2:456');
+  assert.equal(resumedFromHud, true);
+  assert.equal(prevented, 2);
+
+  // Backwards-compatible fallback on did-navigate-in-page
+  takeoverFromHud = null;
+  resumedFromHud = false;
   createdWin.webContents.emit('did-navigate-in-page', {}, 'data:text/html,#takeover-123');
   assert.equal(takeoverFromHud, 'hud');
   createdWin.webContents.emit('did-navigate-in-page', {}, 'data:text/html,#resume-456');

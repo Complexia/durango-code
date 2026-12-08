@@ -18,6 +18,7 @@ export const buildHudHtml = () => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<title>Durango Desktop Control</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -143,10 +144,12 @@ export const buildHudHtml = () => `<!doctype html>
       var hint = document.getElementById('hint');
       var btn = document.getElementById('actionBtn');
       var currentState = 'active';
+      var commandSeq = 0;
 
       btn.addEventListener('click', function () {
         var cmd = currentState === 'paused_by_user' ? 'resume' : 'takeover';
-        window.location.hash = '#' + cmd + '-' + Date.now();
+        commandSeq += 1;
+        document.title = 'durango-hud:' + cmd + ':' + commandSeq + ':' + Date.now();
       });
 
       window.__setHudState = function (next) {
@@ -253,6 +256,7 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
           closable: false,
           skipTaskbar: true,
           focusable: false,
+          acceptFirstMouse: true,
           hasShadow: true,
           show: false,
           webPreferences: {
@@ -273,13 +277,28 @@ export const createComputerHud = ({ electron = null, onTakeover = null, onResume
           pushStateToWindow();
         });
 
-        browserWin.webContents?.on?.('did-navigate-in-page', (_event, url) => {
-          const hash = String(url ?? '').split('#')[1] ?? '';
-          if (hash.startsWith('takeover')) {
+        const dispatchHudCommand = (raw) => {
+          const token = String(raw ?? '').trim();
+          if (!token) return;
+          if (token.startsWith('takeover')) {
             onTakeover?.('hud');
-          } else if (hash.startsWith('resume')) {
+          } else if (token.startsWith('resume')) {
             onResume?.();
           }
+        };
+
+        // HUD buttons signal via document.title (`page-title-updated`) because
+        // Chromium blocks top-frame fragment navigations on `data:` URLs.
+        browserWin.webContents?.on?.('page-title-updated', (event, title) => {
+          const text = String(title ?? '');
+          if (!text.startsWith('durango-hud:')) return;
+          event?.preventDefault?.();
+          dispatchHudCommand(text.slice('durango-hud:'.length));
+        });
+
+        browserWin.webContents?.on?.('did-navigate-in-page', (_event, url) => {
+          const hash = String(url ?? '').split('#')[1] ?? '';
+          dispatchHudCommand(hash);
         });
 
         browserWin.on?.('closed', () => {
