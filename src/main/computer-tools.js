@@ -6,6 +6,12 @@ import { AX_SNAPSHOT_DEFAULT_MAX_CHARS, AX_SNAPSHOT_MAX_MAX_CHARS, AX_SNAPSHOT_M
 import { createHelperClient } from './computer/helper-client.js';
 import { createComputerHud } from './computer/hud.js';
 import {
+  DESKTOP_CORTEX_DEFAULT_MAX_TURNS,
+  DESKTOP_CORTEX_MAX_MAX_TURNS,
+  runDesktopMotorCortex,
+} from './computer/motor-cortex.js';
+import { createDesktopPlaybookStore, replayDesktopPlaybook } from './computer/playbooks.js';
+import {
   DEFAULT_DESKTOP_CONTROL_SETTINGS,
   checkToolPolicy,
   createTakeoverController,
@@ -17,6 +23,8 @@ import {
   MIN_REPL_TIMEOUT_MS,
   createComputerReplManager,
 } from './computer/repl.js';
+import { locateDesktopTarget } from './computer/spatial-grounding.js';
+import { DESKTOP_SPECULATIVE_MAX_ACTIONS, runDesktopBatch } from './computer/speculative.js';
 import { redactSecrets } from './secret-requests.js';
 
 const UNTRUSTED_DESKTOP_NOTE =
@@ -30,7 +38,7 @@ export const COMPUTER_TOOLS = [
       'Prefer this over repeated atomic calls for multi-step desktop workflows: batch snapshots, `computer.find(...)`, clicks, typing, `computer.waitFor(...)`, and verification in one turn.',
       'Background-first: `computer.click(ref)` and `computer.type(text, { ref })` use native Accessibility actions (`AXPress` / `AXSetValue`) without hijacking the mouse cursor when supported, automatically falling back to tagged `CGEvent` input.',
       'Persistent across calls in the same thread via `state` / `globalThis` and the latest snapshot refs. Pass `dsr_…` secret refs from `request_secret` directly to `computer.type(...)` (resolved safely outside the VM and scrubbed from outputs).',
-      'Available SDK: `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action: "focus"|"launch"|"hide"|"focus-window", name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)` (`{ text, refs, window, image }`), `computer.screenshot(opts?)`, `computer.find(query)`, `computer.click(target, opts?)`, `computer.doubleClick(target, opts?)`, `computer.rightClick(target, opts?)`, `computer.drag(from, to, opts?)`, `computer.scroll(targetOrCoords, opts?)`, `computer.type(text, opts?)`, `computer.press(chord, opts?)`, `computer.waitFor(matchOrFn, opts?)`, `computer.clipboard.get()`, `computer.clipboard.set(text)`, `computer.sleep(ms)`.',
+      'Available SDK: `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action: "focus"|"launch"|"hide"|"focus-window", name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)` (`{ text, refs, window, image, isDiff, ocrUsed }`), `computer.screenshot(opts?)`, `computer.find(query)`, `computer.click(target, opts?)` (accepts ref, semantic `{ query, role, name }`, or coords), `computer.doubleClick(target, opts?)`, `computer.rightClick(target, opts?)`, `computer.drag(from, to, opts?)`, `computer.scroll(targetOrCoords, opts?)` (`intoView: true` supported on refs; `dy > 0` scrolls down), `computer.type(text, opts?)` (auto-pastes long/multiline text safely), `computer.fill(fields, opts?)`, `computer.select(target, value, opts?)`, `computer.menu(path, opts?)`, `computer.selectFile(paths, opts?)`, `computer.ocr(opts?)`, `computer.locate(description, opts?)`, `computer.press(chord, opts?)`, `computer.waitFor(matchOrFn, opts?)`, `computer.clipboard.get()`, `computer.clipboard.set(text)`, `computer.sleep(ms)`.',
       UNTRUSTED_DESKTOP_NOTE,
     ].join(' '),
     readOnly: false,
@@ -109,6 +117,22 @@ export const COMPUTER_TOOLS = [
           type: 'boolean',
           description: 'Only list interactive/actionable controls in the outline (default false).',
         },
+        visible_only: {
+          type: 'boolean',
+          description: 'Skip elements scrolled outside the window viewport (default false).',
+        },
+        include_popups: {
+          type: 'boolean',
+          description: 'Include open dropdown menus, popovers, sheets, and overlay windows for the app (default true).',
+        },
+        diff: {
+          type: 'boolean',
+          description: 'Return a compact incremental diff against the previous snapshot of the same window when modest changes occurred (default false).',
+        },
+        ocr: {
+          oneOf: [{ type: 'boolean' }, { type: 'string', enum: ['auto'] }],
+          description: 'Run Apple Vision OCR and fuse clickable text boxes into the snapshot ("auto" enables OCR automatically when AX returns sparse nodes).',
+        },
         max_chars: {
           type: 'integer',
           minimum: AX_SNAPSHOT_MIN_MAX_CHARS,
@@ -119,7 +143,7 @@ export const COMPUTER_TOOLS = [
           type: 'integer',
           minimum: 320,
           maximum: 3840,
-          description: 'Maximum long-edge dimension in pixels for the screenshot (default 1600).',
+          description: 'Maximum long-edge dimension in pixels for the screenshot (default 1280).',
         },
       },
       additionalProperties: false,
@@ -128,7 +152,7 @@ export const COMPUTER_TOOLS = [
   {
     name: 'computer_action',
     description:
-      'Perform one atomic desktop action (`click`, `double_click`, `right_click`, `drag`, `type`, `press`, `scroll`, `app`, `clipboard_get`, `clipboard_set`). For multi-step workflows, prefer `computer_repl`. Uses background AX actions first for snapshot refs when supported, falling back to `CGEvent` input.',
+      'Perform one atomic desktop action (`click`, `double_click`, `right_click`, `drag`, `type`, `fill`, `select`, `press`, `scroll`, `app`, `menu`, `select_file`, `ocr`, `locate`, `clipboard_get`, `clipboard_set`). Targets accept a snapshot `ref`, semantic `query`/`role`/`name`, or `x`/`y` coordinates. For multi-step workflows, prefer `computer_run`, `computer_batch`, or `computer_repl`.',
     readOnly: false,
     inputSchema: {
       type: 'object',
@@ -141,9 +165,15 @@ export const COMPUTER_TOOLS = [
             'right_click',
             'drag',
             'type',
+            'fill',
+            'select',
             'press',
             'scroll',
             'app',
+            'menu',
+            'select_file',
+            'ocr',
+            'locate',
             'clipboard_get',
             'clipboard_set',
           ],
@@ -152,6 +182,19 @@ export const COMPUTER_TOOLS = [
         ref: {
           type: 'string',
           description: 'Element ref from the latest computer_snapshot (e.g. "e12").',
+        },
+        query: {
+          type: 'string',
+          description: 'Semantic lookup string instead of `ref` (matches accessible label/title/value; supports `|` OR clauses).',
+        },
+        role: {
+          type: 'string',
+          description: 'Optional role filter for semantic lookup (e.g. "button", "text-field", "combobox").',
+        },
+        nth: {
+          type: 'integer',
+          minimum: 0,
+          description: '0-based match index when multiple elements match a semantic query.',
         },
         x: { type: 'number', description: 'Target x coordinate (image pixels if a screenshot was captured, or global logical points).' },
         y: { type: 'number', description: 'Target y coordinate.' },
@@ -181,23 +224,178 @@ export const COMPUTER_TOOLS = [
           type: 'string',
           description: 'Text to type or set on clipboard. Supports `dsr_…` secret refs from `request_secret`.',
         },
+        value: {
+          type: 'string',
+          description: 'Option label/value to choose for action="select".',
+        },
+        fields: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Array of `{ ref|query|role|name, value, clear?, paste? }` objects for action="fill".',
+        },
+        menu_path: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Menu bar path for action="menu" (e.g. ["File", "Export…"]).',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Local file paths for action="select_file" in an active macOS Open/Save dialog.',
+        },
+        description: {
+          type: 'string',
+          description: 'Visual/text target description for action="locate" (AX → Vision OCR → fast spatial vision model).',
+        },
         clear: { type: 'boolean', description: 'Clear existing text before typing (action="type").' },
-        submit: { type: 'boolean', description: 'Press Enter / confirm after typing (action="type").' },
-        paste: { type: 'boolean', description: 'Paste via clipboard instead of typing key-by-key (action="type").' },
+        submit: { type: 'boolean', description: 'Press Enter / confirm after typing or filling.' },
+        paste: { type: 'boolean', description: 'Paste via clipboard instead of typing key-by-key (action="type"; auto-enabled for long/multiline text).' },
         key: { type: 'string', description: 'Key or chord to press, e.g. "Enter", "Cmd+Space", "Cmd+Shift+P" (action="press").' },
         dx: { type: 'number', description: 'Horizontal scroll delta (action="scroll").' },
-        dy: { type: 'number', description: 'Vertical scroll delta (action="scroll").' },
+        dy: { type: 'number', description: 'Vertical scroll delta (action="scroll"; positive scrolls down, negative scrolls up).' },
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Scroll direction (action="scroll").' },
         amount: { type: 'number', description: 'Scroll magnitude when using direction (default 300).' },
+        into_view: { type: 'boolean', description: 'Use native AXScrollToVisible on a ref (action="scroll").' },
         app_action: {
           type: 'string',
           enum: ['launch', 'focus', 'activate', 'hide', 'focus-window'],
           description: 'App lifecycle operation (for action="app"; "activate" is an alias for "focus").',
         },
-        name: { type: 'string', description: 'App name (for action="app").' },
+        name: { type: 'string', description: 'App name (for action="app") or accessible name (for semantic lookup).' },
         bundle_id: { type: 'string', description: 'App bundle ID (for action="app").' },
-        pid: { type: 'integer', description: 'Process ID (for action="app").' },
-        window_id: { type: 'integer', description: 'Window ID (for action="app" with focus-window).' },
+        pid: { type: 'integer', description: 'Process ID (for action="app" or "menu").' },
+        window_id: { type: 'integer', description: 'Window ID (for action="app", "ocr", "locate", or coordinate actions).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'computer_batch',
+    description: [
+      `Run a speculative sequence of 1–${DESKTOP_SPECULATIVE_MAX_ACTIONS} native macOS desktop actions in one call (\`app\`, \`snapshot\`, \`click\`, \`double_click\`, \`right_click\`, \`type\`, \`fill\`, \`select\`, \`press\`, \`scroll\`, \`drag\`, \`menu\`, \`select_file\`, \`ocr\`, \`locate\`, \`wait_for\`, \`sleep\`, \`clipboard_get\`, \`clipboard_set\`).`,
+      'Supports pre-step conditional guards (`if_present`, `if_absent`, `if_text`, `if_not_text`, `if_window`), `optional: true`, and post-step `expect` assertions (`present`, `absent`, `text`, `text_gone`, `window_title`, `timeout_ms`).',
+      'Halts immediately on mismatch or user takeover and returns a compact incremental AX diff of the resulting window state.',
+      UNTRUSTED_DESKTOP_NOTE,
+    ].join(' '),
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: DESKTOP_SPECULATIVE_MAX_ACTIONS,
+          items: { type: 'object' },
+          description: 'Ordered list of desktop step objects, each with `action` plus step parameters and optional guards/`expect`.',
+        },
+        read_only: {
+          type: 'boolean',
+          description: 'When true, refuse any mutating action in the batch.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: MIN_REPL_TIMEOUT_MS,
+          maximum: MAX_REPL_TIMEOUT_MS,
+          description: `Batch timeout in milliseconds (default ${DEFAULT_REPL_TIMEOUT_MS}, max ${MAX_REPL_TIMEOUT_MS}).`,
+        },
+      },
+      required: ['actions'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'computer_run',
+    description: [
+      'Execute a multi-step native macOS desktop goal fast using 0-LLM saved desktop playbooks, speculative pipelines, Apple Vision OCR, spatial grounding, and the fast Desktop Motor Cortex.',
+      'Prefer this over manual turn-by-turn desktop clicks/snapshots for multi-step native app workflows so the main conversation avoids slow round-trips.',
+      'Automatically escalates on auth/2FA/destructive confirmations and aborts immediately on user takeover.',
+      UNTRUSTED_DESKTOP_NOTE,
+    ].join(' '),
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goal: {
+          type: 'string',
+          description: 'Plain-language desktop goal to accomplish (e.g. "In System Settings, enable Dark Mode" or "Export the active Keynote deck as PDF to ~/Desktop").',
+        },
+        app: {
+          type: 'string',
+          description: 'Optional target macOS app name or bundle ID.',
+        },
+        window_id: {
+          type: 'integer',
+          description: 'Optional target window ID.',
+        },
+        params: {
+          type: 'object',
+          description: 'Optional template parameters for playbook replay.',
+        },
+        playbook: {
+          type: 'string',
+          description: 'Optional playbook ID or name to replay first.',
+        },
+        use_playbook: {
+          type: 'boolean',
+          description: 'Try matching saved playbooks before running the Motor Cortex loop (default true).',
+        },
+        save_playbook: {
+          type: 'boolean',
+          description: 'Compile and save a durable secret-free playbook on success (default false).',
+        },
+        read_only: {
+          type: 'boolean',
+          description: 'Restrict execution to read-only inspection actions.',
+        },
+        max_turns: {
+          type: 'integer',
+          minimum: 1,
+          maximum: DESKTOP_CORTEX_MAX_MAX_TURNS,
+          description: `Maximum fast Motor Cortex turns (default ${DESKTOP_CORTEX_DEFAULT_MAX_TURNS}, max ${DESKTOP_CORTEX_MAX_MAX_TURNS}).`,
+        },
+        model: {
+          type: 'string',
+          description: 'Optional override model for the Desktop Motor Cortex (defaults to fast Flash/Nano model).',
+        },
+      },
+      required: ['goal'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'computer_playbook',
+    description:
+      'List, inspect, replay (0-LLM deterministic), or delete saved native desktop playbooks and built-in macOS recipes.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'run', 'delete'],
+          description: 'Playbook operation: "list", "get", "run", or "delete".',
+        },
+        id: {
+          type: 'string',
+          description: 'Playbook ID (for get, run, delete).',
+        },
+        query: {
+          type: 'string',
+          description: 'Filter or fuzzy lookup query (for list, get, run).',
+        },
+        app: {
+          type: 'string',
+          description: 'Optional app name filter.',
+        },
+        params: {
+          type: 'object',
+          description: 'Template parameters for action="run".',
+        },
+        read_only: {
+          type: 'boolean',
+          description: 'Restrict replay to read-only steps (for action="run").',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -248,18 +446,20 @@ export const computerToolTips = (settings = null, { onDemand = false, loaderHint
   if (isOnDemand) {
     const how =
       loaderHint ||
-      'load_tools({ tools: ["computer_repl", "computer_state", "computer_snapshot", "computer_action"] })';
+      'load_tools({ tools: ["computer_run", "computer_batch", "computer_repl", "computer_state", "computer_snapshot", "computer_action", "computer_playbook"] })';
     return [
       '# Native Desktop Control (Durango Code — on demand)',
-      `Native macOS Desktop Control is enabled on demand. When a task needs to inspect or control a native macOS app, call \`${how}\` to load \`computer_repl\`, \`computer_state\`, \`computer_snapshot\`, and \`computer_action\`.`,
+      `Native macOS Desktop Control is enabled on demand. When a task needs to inspect or control a native macOS app, call \`${how}\` to load \`computer_run\`, \`computer_batch\`, \`computer_repl\`, \`computer_state\`, \`computer_snapshot\`, \`computer_action\`, and \`computer_playbook\`.`,
       scopeNote,
     ].join('\n');
   }
   return [
     '# Native Desktop Control (Durango Code)',
-    'Use `mcp__orion__computer_repl` for multi-step native macOS app automation (persistent sandboxed JS REPL with automatic background AX actions before physical mouse/keyboard fallback).',
-    '- REPL SDK: `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app({ action: "focus"|"launch"|"hide"|"focus-window", name?, bundleId?, pid?, windowId? })`, `computer.snapshot(opts?)` → `{ text, refs, window, image }`, `computer.find(query)`, `computer.click(refOrPt, { physical?, double?, button?, modifiers? })`, `computer.doubleClick(refOrPt)`, `computer.rightClick(refOrPt)`, `computer.type(text, { ref?, clear?, submit?, paste?, physical? })`, `computer.press(chord, { modifiers? })`, `computer.scroll(...)`, `computer.drag(...)`, `computer.waitFor(...)`, `computer.sleep(ms)`.',
-    '- For single atomic calls use `computer_state`, `computer_snapshot`, and `computer_action` (`press` accepts chord `"Cmd+Shift+G"` or `key` + `modifiers: ["cmd","shift"]`; `coord_space` is `"image"`, `"logical"`, or `"window"`).',
+    'Fast-path selection: for web pages in Chrome/Arc/Brave/Edge, ALWAYS prefer `browser_*` tools (`browser_fill`, `browser_upload`, `browser_batch`, `browser_run`) over `computer_*` — reserve Desktop Control for native macOS apps and OS dialogs.',
+    '- **Fast multi-step goals:** use `computer_run` (0-LLM saved desktop playbooks + fast Desktop Motor Cortex speculative loop + Vision OCR + spatial grounding) or `computer_batch` (1–25 speculative steps with `if_present`/`if_text`/`expect` guards and compact diffs) instead of slow turn-by-turn clicks/snapshots.',
+    '- **Programmable workflows:** use `mcp__orion__computer_repl` (persistent sandboxed JS REPL with resident native daemon, O(1) background AX handles, popup/sheet inspection, auto-paste for long text, and semantic targeting).',
+    '- **REPL SDK:** `computer.state(opts?)`, `computer.displays()`, `computer.windows(opts?)`, `computer.app(...)`, `computer.snapshot({ screenshot?, diff?, ocr?, includePopups?, visibleOnly? })`, `computer.find(query)`, `computer.click(refOrQueryOrPt, opts?)`, `computer.fill(fields, opts?)`, `computer.select(target, value)`, `computer.menu(["File", "Save…"])`, `computer.selectFile(paths)`, `computer.ocr()`, `computer.locate(desc)`, `computer.type(text, opts?)`, `computer.press(chord)`, `computer.scroll(target, { intoView?, direction?, dy? })`, `computer.drag(...)`, `computer.waitFor(...)`, `computer.sleep(ms)`.',
+    '- **Atomic & reusable:** use `computer_state`, `computer_snapshot`, and `computer_action` (`press` accepts chord `"Cmd+Shift+G"` or `key` + `modifiers`; `coord_space` is `"image"`, `"logical"`, or `"window"`), and `computer_playbook` to list/run/delete saved desktop playbooks.',
     scopeNote,
     '- If the user pauses control by pressing Esc, moving the mouse, or clicking Take Over on the floating HUD, stop acting immediately and wait for them to resume.',
   ].join('\n');
@@ -351,6 +551,10 @@ export const createComputerManager = ({
   screenshotsDirectory = null,
   workerSource = null,
   onStateChange = null,
+  isChromeBridgeConnected = () => false,
+  locateTarget = locateDesktopTarget,
+  playbookStore = null,
+  cortexFetch = globalThis.fetch,
 } = {}) => {
   let localSettings = normalizeDesktopControlSettings(initialSettings);
   const currentSettings = () =>
@@ -400,7 +604,11 @@ export const createComputerManager = ({
     getSettings: currentSettings,
     screenshotsDirectory,
     workerSource,
+    isChromeBridgeConnected,
+    locateTarget,
   });
+
+  const resolvedPlaybookStore = playbookStore ?? createDesktopPlaybookStore();
 
   const activeControlAborts = new Set();
 
@@ -573,6 +781,10 @@ export const createComputerManager = ({
       screenshot: args.screenshot !== false,
       ax: args.ax !== false,
       interactiveOnly: args.interactive_only === true,
+      visibleOnly: args.visible_only === true,
+      includePopups: args.include_popups !== false,
+      diff: args.diff === true,
+      ocr: args.ocr,
       maxChars: args.max_chars,
       maxEdge: args.max_edge,
     };
@@ -585,6 +797,236 @@ export const createComputerManager = ({
     return withMcpContent({ ok: true, text: res.text, images: res.images });
   };
 
+  const extractStepTarget = (args) => {
+    if (typeof args.ref === 'string' && args.ref.trim()) return args.ref.trim();
+    if (Number.isFinite(args.x) && Number.isFinite(args.y)) {
+      return {
+        x: args.x,
+        y: args.y,
+        ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
+        ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+      };
+    }
+    const sem = {};
+    if (args.query !== undefined) sem.query = args.query;
+    if (args.role !== undefined) sem.role = args.role;
+    if (args.name !== undefined) sem.name = args.name;
+    if (args.title !== undefined) sem.title = args.title;
+    if (args.text !== undefined && args.action !== 'type' && args.action !== 'clipboard_set') sem.text = args.text;
+    if (Number.isInteger(args.nth)) sem.nth = args.nth;
+    if (Number.isInteger(args.window_id ?? args.windowId)) sem.windowId = args.window_id ?? args.windowId;
+    if (typeof args.app === 'string' && args.app.trim()) sem.app = args.app.trim();
+    if (Object.keys(sem).length > 0) return sem;
+    return null;
+  };
+
+  const dispatchDesktopStep = async (ctx, step) => {
+    const action = step.action;
+    const args = step.args && typeof step.args === 'object' ? step.args : {};
+    switch (action) {
+      case 'app': {
+        const appAction = args.app_action ?? args.appAction ?? args.action ?? 'focus';
+        const res = await ctx.dispatch('app', [
+          {
+            action: appAction,
+            ...(args.name ? { name: args.name } : {}),
+            ...(args.bundle_id ?? args.bundleId ? { bundleId: args.bundle_id ?? args.bundleId } : {}),
+            ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
+            ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'snapshot': {
+        const snap = await ctx.dispatch('snapshot', [
+          {
+            windowId: args.window_id ?? args.windowId,
+            displayId: args.display_id ?? args.displayId,
+            app: args.app,
+            screenshot: args.screenshot === true,
+            ax: args.ax !== false,
+            interactiveOnly: args.interactive_only === true || args.interactiveOnly === true,
+            visibleOnly: args.visible_only === true || args.visibleOnly === true,
+            includePopups: args.include_popups !== false && args.includePopups !== false,
+            diff: args.diff === true,
+            ocr: args.ocr,
+            maxChars: args.max_chars ?? args.maxChars,
+            maxEdge: args.max_edge ?? args.maxEdge,
+          },
+        ]);
+        return { ok: true, value: snap, snapshot: ctx.session.refStore.getLatestSnapshot(), text: snap.text };
+      }
+      case 'click':
+      case 'double_click':
+      case 'right_click': {
+        const method = action === 'double_click' ? 'doubleClick' : action === 'right_click' ? 'rightClick' : 'click';
+        const target = extractStepTarget(args);
+        const opts = {
+          ...(args.button ? { button: args.button } : {}),
+          ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers } : {}),
+          ...(args.physical === true ? { physical: true } : {}),
+          ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          ...(typeof args.app === 'string' ? { app: args.app } : {}),
+        };
+        const res = await ctx.dispatch(method, [target, opts]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'type': {
+        const text = args.text ?? args.value;
+        if (typeof text !== 'string') throw new Error('action="type" requires `text`.');
+        const opts = {
+          ...(typeof args.ref === 'string' && args.ref.trim() ? { ref: args.ref.trim() } : {}),
+          ...(args.query !== undefined ? { query: args.query } : {}),
+          ...(args.role !== undefined ? { role: args.role } : {}),
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(Number.isInteger(args.nth) ? { nth: args.nth } : {}),
+          ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
+          ...(args.submit === true ? { submit: true } : {}),
+          ...(typeof args.paste === 'boolean' ? { paste: args.paste } : {}),
+          ...(args.physical === true ? { physical: true } : {}),
+        };
+        const res = await ctx.dispatch('type', [text, opts]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'fill': {
+        const res = await ctx.dispatch('fill', [args.fields, { submit: args.submit === true }]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'select': {
+        const target = extractStepTarget(args);
+        const val = args.value ?? args.option ?? args.text;
+        const res = await ctx.dispatch('select', [
+          target,
+          val,
+          {
+            physical: args.physical === true,
+            ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+            ...(typeof args.app === 'string' ? { app: args.app } : {}),
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'press': {
+        const key = args.key ?? args.chord;
+        const mods = Array.isArray(args.modifiers) && args.modifiers.length > 0 ? { modifiers: args.modifiers } : undefined;
+        const res = await ctx.dispatch('press', mods ? [key, mods] : [key]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'scroll': {
+        const target = extractStepTarget(args);
+        const opts = {
+          ...(Number.isFinite(args.dx) ? { dx: args.dx } : {}),
+          ...(Number.isFinite(args.dy) ? { dy: args.dy } : {}),
+          ...(args.direction ? { direction: args.direction } : {}),
+          ...(Number.isFinite(args.amount) ? { amount: args.amount } : {}),
+          ...(args.into_view === true || args.intoView === true ? { intoView: true } : {}),
+        };
+        const res = await ctx.dispatch('scroll', [target, opts]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'drag': {
+        const from =
+          typeof args.from_ref === 'string' && args.from_ref.trim()
+            ? args.from_ref.trim()
+            : {
+                x: args.from_x ?? args.fromX,
+                y: args.from_y ?? args.fromY,
+                ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
+              };
+        const to =
+          typeof args.to_ref === 'string' && args.to_ref.trim()
+            ? args.to_ref.trim()
+            : {
+                x: args.to_x ?? args.toX,
+                y: args.to_y ?? args.toY,
+                ...(args.coord_space || args.coordSpace ? { coordSpace: args.coord_space ?? args.coordSpace } : {}),
+              };
+        const opts = {
+          ...(Number.isFinite(args.duration_ms ?? args.durationMs)
+            ? { durationMs: args.duration_ms ?? args.durationMs }
+            : {}),
+          ...(args.button ? { button: args.button } : {}),
+        };
+        const res = await ctx.dispatch('drag', [from, to, opts]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'menu': {
+        const menuPath = args.menu_path ?? args.path;
+        const res = await ctx.dispatch('menu', [
+          menuPath,
+          {
+            ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
+            ...(args.bundle_id ?? args.bundleId ? { bundleId: args.bundle_id ?? args.bundleId } : {}),
+            ...(args.name ? { name: args.name } : {}),
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'select_file': {
+        const paths = args.paths ?? (args.path ? [args.path] : []);
+        const res = await ctx.dispatch('selectFile', [
+          paths,
+          {
+            ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
+            ...(Number.isInteger(args.window_id ?? args.windowId) ? { windowId: args.window_id ?? args.windowId } : {}),
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'ocr': {
+        const res = await ctx.dispatch('ocr', [
+          {
+            windowId: args.window_id ?? args.windowId,
+            displayId: args.display_id ?? args.displayId,
+            fast: args.fast !== false,
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'locate': {
+        const desc = args.description ?? args.query ?? args.name;
+        const res = await ctx.dispatch('locate', [
+          desc,
+          {
+            windowId: args.window_id ?? args.windowId,
+            displayId: args.display_id ?? args.displayId,
+            app: args.app,
+            model: args.model,
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'wait_for': {
+        const matcher =
+          args.matcher ??
+          (args.window_title || args.windowTitle
+            ? { windowTitle: args.window_title ?? args.windowTitle, ...(args.app ? { app: args.app } : {}) }
+            : args.query ?? args.text ?? args.title ?? args.name ?? { role: args.role });
+        const res = await ctx.dispatch('waitFor', [
+          matcher,
+          {
+            timeoutMs: args.timeout_ms ?? args.timeoutMs,
+            intervalMs: args.interval_ms ?? args.intervalMs,
+            windowId: args.window_id ?? args.windowId,
+            app: args.app,
+          },
+        ]);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      case 'clipboard_get': {
+        const text = await ctx.dispatch('clipboard.get', []);
+        return { ok: true, value: { text }, text: JSON.stringify({ text }) };
+      }
+      case 'clipboard_set': {
+        const res = await ctx.dispatch('clipboard.set', [args.text ?? '']);
+        return { ok: true, value: res, text: JSON.stringify(res) };
+      }
+      default:
+        throw new Error(`Unknown desktop step action: "${action}".`);
+    }
+  };
+
   const buildAtomicActionCode = (args) => {
     const action = args.action;
     const coordTarget = () => {
@@ -594,8 +1036,15 @@ export const createComputerManager = ({
           x: args.x,
           y: args.y,
           ...(args.coord_space ? { coordSpace: args.coord_space } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
         });
       }
+      const sem = {};
+      if (args.query !== undefined) sem.query = args.query;
+      if (args.role !== undefined) sem.role = args.role;
+      if (args.name !== undefined && action !== 'app') sem.name = args.name;
+      if (Number.isInteger(args.nth)) sem.nth = args.nth;
+      if (Object.keys(sem).length > 0) return JSON.stringify(sem);
       return 'null';
     };
 
@@ -608,6 +1057,7 @@ export const createComputerManager = ({
           ...(args.button ? { button: args.button } : {}),
           ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers } : {}),
           ...(args.physical === true ? { physical: true } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
         };
         return `return await computer.${method}(${coordTarget()}, ${JSON.stringify(opts)});`;
       }
@@ -638,12 +1088,32 @@ export const createComputerManager = ({
         if (typeof args.text !== 'string') throw new Error('action="type" requires `text`.');
         const opts = {
           ...(typeof args.ref === 'string' && args.ref.trim() ? { ref: args.ref.trim() } : {}),
+          ...(args.query !== undefined ? { query: args.query } : {}),
+          ...(args.role !== undefined ? { role: args.role } : {}),
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(Number.isInteger(args.nth) ? { nth: args.nth } : {}),
           ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
           ...(args.submit === true ? { submit: true } : {}),
-          ...(args.paste === true ? { paste: true } : {}),
+          ...(typeof args.paste === 'boolean' ? { paste: args.paste } : {}),
           ...(args.physical === true ? { physical: true } : {}),
         };
         return `return await computer.type(${JSON.stringify(args.text)}, ${JSON.stringify(opts)});`;
+      }
+      case 'fill': {
+        if (!Array.isArray(args.fields) || args.fields.length === 0) {
+          throw new Error('action="fill" requires a non-empty `fields` array.');
+        }
+        return `return await computer.fill(${JSON.stringify(args.fields)}, ${JSON.stringify({ submit: args.submit === true })});`;
+      }
+      case 'select': {
+        if (typeof args.value !== 'string' || !args.value.trim()) {
+          throw new Error('action="select" requires a non-empty `value`.');
+        }
+        const opts = {
+          ...(args.physical === true ? { physical: true } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+        };
+        return `return await computer.select(${coordTarget()}, ${JSON.stringify(args.value)}, ${JSON.stringify(opts)});`;
       }
       case 'press': {
         if (typeof args.key !== 'string' || !args.key.trim()) throw new Error('action="press" requires `key`.');
@@ -658,6 +1128,7 @@ export const createComputerManager = ({
           ...(Number.isFinite(args.dy) ? { dy: args.dy } : {}),
           ...(args.direction ? { direction: args.direction } : {}),
           ...(Number.isFinite(args.amount) ? { amount: args.amount } : {}),
+          ...(args.into_view === true ? { intoView: true } : {}),
         };
         return `return await computer.scroll(${coordTarget()}, ${JSON.stringify(opts)});`;
       }
@@ -671,6 +1142,43 @@ export const createComputerManager = ({
           ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
         };
         return `return await computer.app(${JSON.stringify(payload)});`;
+      }
+      case 'menu': {
+        if (!Array.isArray(args.menu_path) || args.menu_path.length === 0) {
+          throw new Error('action="menu" requires a non-empty `menu_path` array.');
+        }
+        const opts = {
+          ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
+          ...(args.bundle_id ? { bundleId: args.bundle_id } : {}),
+          ...(args.name ? { name: args.name } : {}),
+        };
+        return `return await computer.menu(${JSON.stringify(args.menu_path)}, ${JSON.stringify(opts)});`;
+      }
+      case 'select_file': {
+        if (!Array.isArray(args.paths) || args.paths.length === 0) {
+          throw new Error('action="select_file" requires a non-empty `paths` array.');
+        }
+        const opts = {
+          ...(Number.isInteger(args.pid) ? { pid: args.pid } : {}),
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+        };
+        return `return await computer.selectFile(${JSON.stringify(args.paths)}, ${JSON.stringify(opts)});`;
+      }
+      case 'ocr': {
+        const opts = {
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+        };
+        return `return await computer.ocr(${JSON.stringify(opts)});`;
+      }
+      case 'locate': {
+        const desc = args.description ?? args.query ?? args.name;
+        if (typeof desc !== 'string' || !desc.trim()) {
+          throw new Error('action="locate" requires `description` (or `query`).');
+        }
+        const opts = {
+          ...(Number.isInteger(args.window_id) ? { windowId: args.window_id } : {}),
+        };
+        return `return await computer.locate(${JSON.stringify(desc)}, ${JSON.stringify(opts)});`;
       }
       case 'clipboard_get':
         return 'return { text: await computer.clipboard.get() };';
@@ -715,10 +1223,167 @@ export const createComputerManager = ({
     });
   };
 
+  const runBatchTool = async (args, { threadId, accessMode, signal }) => {
+    if (!Array.isArray(args.actions) || args.actions.length === 0) {
+      return { ok: false, text: 'computer_batch requires a non-empty `actions` array.' };
+    }
+    if (args.actions.length > DESKTOP_SPECULATIVE_MAX_ACTIONS) {
+      return { ok: false, text: `computer_batch accepts at most ${DESKTOP_SPECULATIVE_MAX_ACTIONS} actions per call.` };
+    }
+    return withActiveControl({
+      threadId,
+      actionLabel: `Batch (${args.actions.length} steps)`,
+      signal,
+      task: async ({ signal: effectiveSignal }) => {
+        const sessionRes = await repl.runInSession(
+          threadId,
+          async (ctx) =>
+            runDesktopBatch({
+              actions: args.actions,
+              readOnly: args.read_only === true,
+              signal: ctx.signal,
+              executeStep: (step) => dispatchDesktopStep(ctx, step),
+              getSnapshot: (opts) => ctx.getSnapshot(opts),
+              getWindows: (opts) => ctx.getWindows(opts),
+            }),
+          { timeoutMs: args.timeout_ms, accessMode, signal: effectiveSignal }
+        );
+        if (!sessionRes.ok) {
+          return { ok: false, text: sessionRes.text };
+        }
+        const batch = sessionRes.value;
+        return withMcpContent({
+          ok: batch.ok === true,
+          text: batch.text || JSON.stringify(batch),
+          images: [...(sessionRes.images || []), ...(batch.images || [])],
+        });
+      },
+    });
+  };
+
+  const runGoalTool = async (args, { threadId, accessMode, signal }) => {
+    if (typeof args.goal !== 'string' || !args.goal.trim()) {
+      return { ok: false, text: 'computer_run requires a non-empty string `goal`.' };
+    }
+    return withActiveControl({
+      threadId,
+      actionLabel: `Goal: ${args.goal.trim().slice(0, 48)}`,
+      signal,
+      task: async ({ signal: effectiveSignal }) => {
+        const sessionRes = await repl.runInSession(
+          threadId,
+          async (ctx) =>
+            runDesktopMotorCortex({
+              goal: args.goal,
+              app: args.app,
+              windowId: args.window_id,
+              params: args.params,
+              playbook: args.playbook,
+              usePlaybook: args.use_playbook !== false,
+              savePlaybook: args.save_playbook === true,
+              readOnly: args.read_only === true,
+              maxTurns: args.max_turns,
+              model: args.model,
+              signal: ctx.signal,
+              fetchImpl: cortexFetch,
+              playbookStore: resolvedPlaybookStore,
+              executeStep: (step) => dispatchDesktopStep(ctx, step),
+              getSnapshot: (opts) => ctx.getSnapshot(opts),
+              getWindows: (opts) => ctx.getWindows(opts),
+              captureFrame: (opts) => ctx.captureFrame(opts),
+              runOcr: (opts) => ctx.runOcr(opts),
+              isSensitive: (opts) => ctx.isSensitive(opts),
+              checkTakeover: () => takeoverCtrl.isPaused,
+            }),
+          { timeoutMs: MAX_REPL_TIMEOUT_MS, accessMode, signal: effectiveSignal }
+        );
+        if (!sessionRes.ok) {
+          return { ok: false, text: sessionRes.text };
+        }
+        const outcome = sessionRes.value;
+        return withMcpContent({
+          ok: outcome.ok === true,
+          text: outcome.text || outcome.summary || JSON.stringify(outcome),
+          images: sessionRes.images || [],
+        });
+      },
+    });
+  };
+
+  const runPlaybookTool = async (args, { threadId, accessMode, signal }) => {
+    const action = String(args.action || '').trim().toLowerCase();
+    if (action === 'list') {
+      const items = await resolvedPlaybookStore.list({ app: args.app, query: args.query, includeBuiltins: true });
+      if (items.length === 0) {
+        return { ok: true, text: 'No saved desktop playbooks found.' };
+      }
+      const lines = items.map(
+        (pb) =>
+          `- ${pb.id}${pb.builtin ? ' [builtin]' : ''} · ${pb.name || pb.goal || '(unnamed)'}${pb.app ? ` (${pb.app})` : ''} · ${pb.steps?.length ?? 0} steps`
+      );
+      return { ok: true, text: `Desktop playbooks (${items.length}):\n${lines.join('\n')}` };
+    }
+    if (action === 'get') {
+      const lookup = args.id || args.query;
+      if (!lookup) return { ok: false, text: 'computer_playbook action "get" requires `id` or `query`.' };
+      const pb = await resolvedPlaybookStore.get(lookup, { app: args.app, includeBuiltins: true });
+      if (!pb) return { ok: false, text: `Desktop playbook "${lookup}" not found.` };
+      return { ok: true, text: JSON.stringify(pb, null, 2) };
+    }
+    if (action === 'delete') {
+      if (!args.id) return { ok: false, text: 'computer_playbook action "delete" requires `id`.' };
+      const removed = await resolvedPlaybookStore.delete(args.id);
+      return removed
+        ? { ok: true, text: `Deleted desktop playbook "${args.id}".` }
+        : { ok: false, text: `Desktop playbook "${args.id}" not found or is built-in.` };
+    }
+    if (action === 'run') {
+      const lookup = args.id || args.query;
+      if (!lookup) return { ok: false, text: 'computer_playbook action "run" requires `id` or `query`.' };
+      const pb = await resolvedPlaybookStore.get(lookup, { app: args.app, includeBuiltins: true });
+      if (!pb) return { ok: false, text: `Desktop playbook "${lookup}" not found.` };
+      return withActiveControl({
+        threadId,
+        actionLabel: `Playbook: ${pb.name || pb.id}`,
+        signal,
+        task: async ({ signal: effectiveSignal }) => {
+          const sessionRes = await repl.runInSession(
+            threadId,
+            async (ctx) =>
+              replayDesktopPlaybook({
+                playbook: pb,
+                params: args.params ?? {},
+                readOnly: args.read_only === true,
+                signal: ctx.signal,
+                executeStep: (step) => dispatchDesktopStep(ctx, step),
+                getSnapshot: (opts) => ctx.getSnapshot(opts),
+                getWindows: (opts) => ctx.getWindows(opts),
+              }),
+            { timeoutMs: MAX_REPL_TIMEOUT_MS, accessMode, signal: effectiveSignal }
+          );
+          if (!sessionRes.ok) return { ok: false, text: sessionRes.text };
+          const replay = sessionRes.value;
+          if (!pb.builtin && pb.id) {
+            await resolvedPlaybookStore
+              .recordOutcome(pb.id, { ok: replay.ok, durationMs: replay.durationMs })
+              .catch(() => {});
+          }
+          return withMcpContent({
+            ok: replay.ok === true,
+            text: replay.text || JSON.stringify(replay),
+            images: sessionRes.images || [],
+          });
+        },
+      });
+    }
+    return { ok: false, text: 'computer_playbook `action` must be one of "list", "get", "run", or "delete".' };
+  };
+
   return {
     driver,
     takeover: takeoverCtrl,
     repl,
+    playbookStore: resolvedPlaybookStore,
     configure,
     getSettings: currentSettings,
     getState: () => ({
@@ -740,6 +1405,9 @@ export const createComputerManager = ({
     runSnapshotTool,
     runActionTool,
     runReplTool,
+    runBatchTool,
+    runGoalTool,
+    runPlaybookTool,
   };
 };
 
@@ -809,6 +1477,12 @@ export const runComputerTool = async (
       result = await activeManager.runSnapshotTool(args, { threadId, accessMode, signal });
     } else if (name === 'computer_action') {
       result = await activeManager.runActionTool(args, { threadId, accessMode, signal });
+    } else if (name === 'computer_batch') {
+      result = await activeManager.runBatchTool(args, { threadId, accessMode, signal });
+    } else if (name === 'computer_run') {
+      result = await activeManager.runGoalTool(args, { threadId, accessMode, signal });
+    } else if (name === 'computer_playbook') {
+      result = await activeManager.runPlaybookTool(args, { threadId, accessMode, signal });
     } else {
       result = await activeManager.runReplTool(args, { threadId, accessMode, signal });
     }

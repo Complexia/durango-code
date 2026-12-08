@@ -27,10 +27,29 @@ import {
 import {
   buildAxSnapshot,
   createAxRefStore,
+  diffAxSnapshots,
   findNodes,
   formatRoleLabel,
+  mergeOcrNodes,
+  resolveSemanticTarget,
   stripAxPrefix,
 } from '../src/main/computer/ax-tree.js';
+import {
+  runDesktopBatch,
+  isDesktopStepReadOnly,
+  evaluateDesktopGuards,
+} from '../src/main/computer/speculative.js';
+import { locateDesktopTarget } from '../src/main/computer/spatial-grounding.js';
+import {
+  BUILTIN_DESKTOP_RECIPES,
+  compileDesktopTrajectoryToPlaybook,
+  createDesktopPlaybookStore,
+  replayDesktopPlaybook,
+} from '../src/main/computer/playbooks.js';
+import {
+  configureComputerMotorCortex,
+  runDesktopMotorCortex,
+} from '../src/main/computer/motor-cortex.js';
 import {
   DEFAULT_DESKTOP_CONTROL_SETTINGS,
   canMutateDesktop,
@@ -1367,13 +1386,21 @@ setInterval(() => {}, 1000);
 // 7. computer-tools.js
 // =============================================================================
 {
-  assert.deepEqual(COMPUTER_TOOL_NAMES, ['computer_repl', 'computer_state', 'computer_snapshot', 'computer_action']);
+  assert.deepEqual(COMPUTER_TOOL_NAMES, [
+    'computer_repl',
+    'computer_state',
+    'computer_snapshot',
+    'computer_action',
+    'computer_batch',
+    'computer_run',
+    'computer_playbook',
+  ]);
   assert.deepEqual(READ_ONLY_COMPUTER_TOOL_NAMES, ['computer_state', 'computer_snapshot']);
-  assert.equal(computerToolsForAccessMode('full-access').length, 4);
+  assert.equal(computerToolsForAccessMode('full-access').length, 7);
   assert.equal(computerToolsForAccessMode('workspace-write').length, 2);
   assert.equal(computerToolsForAccessMode('read-only').length, 2);
   assert.equal(computerBridgeToolDefinitions('full-access', { enabled: false }).length, 0);
-  assert.equal(computerBridgeToolDefinitions('full-access', { enabled: true }).length, 4);
+  assert.equal(computerBridgeToolDefinitions('full-access', { enabled: true }).length, 7);
   assert.equal(computerBridgeToolDefinitions('workspace-write', { enabled: true }).length, 2);
   assert.match(computerToolTips({ enabled: true, scopeMode: 'allowed-apps', allowedApps: ['Safari'] }), /Safari/);
   assert.equal(COMPUTER_TOOLS.every((t) => typeof t.description === 'string' && t.inputSchema?.type === 'object'), true);
@@ -1998,6 +2025,542 @@ setInterval(() => {}, 1000);
   } finally {
     ergoMgr.dispose();
     setComputerManager(null);
+  }
+}
+
+// =============================================================================
+// 11. Computer Use Turbo — Phases 1, 2, 3, and 4
+// =============================================================================
+{
+  const fsPromises = await import('node:fs/promises');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+
+  // --- Phase 1: Passive-action StaticText filtering, [offscreen], popups, OCR fusion, diffing, semantic ranking
+  {
+    const store = createAxRefStore();
+    const winBounds = { x: 0, y: 0, width: 1000, height: 700 };
+    const snapA = buildAxSnapshot({
+      app: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      pid: 901,
+      windowId: 501,
+      title: 'Store Listing',
+      windowBounds: winBounds,
+      interactiveOnly: true,
+      nodes: [
+        { depth: 0, role: 'AXWindow', title: 'Store Listing', frame: [0, 0, 1000, 700], path: [] },
+        // StaticText with passive-only AXScrollToVisible must NOT be treated as interactive
+        {
+          depth: 1,
+          role: 'AXStaticText',
+          value: 'Help tip text',
+          actions: ['AXScrollToVisible', 'AXShowMenu'],
+          frame: [20, 40, 200, 20],
+          path: [0],
+        },
+        // On-screen button
+        {
+          depth: 1,
+          role: 'AXButton',
+          title: 'Save draft',
+          actions: ['AXPress'],
+          frame: [800, 100, 120, 36],
+          path: [1],
+          handleId: 42,
+        },
+        // Off-screen button (below viewport)
+        {
+          depth: 1,
+          role: 'AXButton',
+          title: 'Submit for review',
+          actions: ['AXPress'],
+          frame: [800, 1200, 150, 36],
+          path: [2],
+          handleId: 43,
+        },
+        // Open popup menu option (allowed outside main window clip)
+        {
+          depth: 1,
+          role: 'AXMenuItem',
+          title: 'English',
+          actions: ['AXPress'],
+          popup: true,
+          frame: [900, 720, 140, 28],
+          path: [3],
+          handleId: 44,
+        },
+      ],
+      refStore: store,
+    });
+
+    assert.ok(!snapA.text.includes('Help tip text'), 'StaticText with passive-only actions must be filtered in interactiveOnly');
+    assert.match(snapA.text, /button "Submit for review".*\[offscreen\]/);
+    assert.match(snapA.text, /menu-item "English".*\[popup\]/);
+    const offBtn = snapA.refs.find((r) => r.label === 'Submit for review');
+    assert.equal(offBtn.offscreen, true);
+    assert.equal(offBtn.handleId, 43);
+    const popItem = snapA.refs.find((r) => r.label === 'English');
+    assert.equal(popItem.popup, true);
+    assert.equal(popItem.offscreen, false);
+
+    // Semantic ranking with `|` OR clauses prefers exact + on-screen + popup
+    const orHits = resolveSemanticTarget(snapA, 'Nonexistent|Save draft');
+    assert.equal(orHits.length, 1);
+    assert.equal(orHits[0].label, 'Save draft');
+
+    // OCR fusion deduplicates overlapping AX text and keeps unique OCR text
+    const fused = mergeOcrNodes(
+      [{ depth: 1, role: 'AXButton', title: 'Save draft', frame: [800, 100, 120, 36], path: [1] }],
+      [
+        { text: 'Save draft', confidence: 0.99, frame: [810, 108, 90, 20] },
+        { text: 'Upload Icon', confidence: 0.96, frame: [300, 400, 110, 24] },
+      ]
+    );
+    assert.equal(fused.length, 2);
+    assert.equal(fused[1].source, 'ocr');
+    assert.equal(fused[1].title, 'Upload Icon');
+
+    // Incremental snapshot diffing
+    const snapB = buildAxSnapshot({
+      app: 'Google Chrome',
+      bundleId: 'com.google.Chrome',
+      pid: 901,
+      windowId: 501,
+      title: 'Store Listing',
+      windowBounds: winBounds,
+      interactiveOnly: true,
+      nodes: [
+        { depth: 0, role: 'AXWindow', title: 'Store Listing', frame: [0, 0, 1000, 700], path: [] },
+        { depth: 1, role: 'AXButton', title: 'Save draft', actions: ['AXPress'], frame: [800, 100, 120, 36], path: [1] },
+        { depth: 1, role: 'AXButton', title: 'Submit for review', actions: ['AXPress'], frame: [800, 1200, 150, 36], path: [2] },
+        { depth: 1, role: 'AXMenuItem', title: 'English', actions: ['AXPress'], popup: true, frame: [900, 720, 140, 28], path: [3] },
+        { depth: 1, role: 'AXButton', title: 'Saved!', actions: ['AXPress'], frame: [650, 100, 90, 36], path: [4] },
+      ],
+      refStore: store,
+    });
+    const diffRes = diffAxSnapshots(snapA, snapB);
+    assert.equal(diffRes.isDiff, true);
+    assert.equal(diffRes.added, 1);
+    assert.match(diffRes.text, /\+ - button "Saved!"/);
+  }
+
+  // --- Phase 2: Resident Daemon JSON-RPC + Integrated Takeover + Zero Extra Spawns
+  {
+    let daemonSpawnCount = 0;
+    let execFallbackCount = 0;
+    const daemonRequests = [];
+    let emitDaemonLine = null;
+
+    const fakeSpawnDaemon = () => {
+      daemonSpawnCount += 1;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr: new PassThrough(),
+        exitCode: null,
+        kill() {
+          this.exitCode = 0;
+          this.emit('exit', 0, null);
+        },
+      });
+      emitDaemonLine = (obj) => stdout.write(`${JSON.stringify(obj)}\n`);
+
+      let buf = '';
+      stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const req = JSON.parse(line);
+          daemonRequests.push(req);
+          if (req.cmd === 'displays') {
+            emitDaemonLine({ id: req.id, ok: true, displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }] });
+          } else if (req.cmd === 'windows') {
+            emitDaemonLine({ id: req.id, ok: true, activePid: 100, windows: [] });
+          } else if (req.cmd === 'takeover-start' || req.cmd === 'takeover-stop' || req.cmd === 'takeover-expect') {
+            emitDaemonLine({ id: req.id, ok: true });
+          } else if (req.cmd === 'ocr') {
+            emitDaemonLine({ id: req.id, ok: true, items: [{ text: 'Settings', confidence: 0.98, frame: [10, 20, 80, 22] }] });
+          } else if (req.cmd === 'input-batch') {
+            emitDaemonLine({ id: req.id, ok: true, completed: req.payload.steps.length, results: [] });
+          } else if (req.cmd === 'menu') {
+            emitDaemonLine({ id: req.id, ok: true, path: req.payload.path });
+          } else if (req.cmd === 'select-file') {
+            emitDaemonLine({ id: req.id, ok: true, paths: req.payload.paths });
+          } else {
+            emitDaemonLine({ id: req.id, ok: true });
+          }
+        }
+      });
+
+      setImmediate(() => {
+        emitDaemonLine({
+          event: 'ready',
+          version: 3,
+          capabilities: ['snapshot', 'cua', 'ax-actions', 'screencapture', 'takeover-watch', 'daemon', 'vision-ocr', 'ax-handles', 'compound-ops'],
+        });
+      });
+      return child;
+    };
+
+    const daemonClient = createHelperClient({
+      platform: 'darwin',
+      resolveHelperPath: async () => '/fake/durango-snapshot',
+      execHelper: async ({ args }) => {
+        execFallbackCount += 1;
+        if (args[0] === 'version') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              version: 3,
+              capabilities: ['snapshot', 'cua', 'ax-actions', 'screencapture', 'takeover-watch', 'daemon', 'vision-ocr', 'ax-handles', 'compound-ops'],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ ok: true }) };
+      },
+      spawnDaemon: fakeSpawnDaemon,
+    });
+
+    await daemonClient.displays();
+    await daemonClient.windows();
+    const ocrRes = await daemonClient.ocr({ windowId: 1 });
+    assert.equal(ocrRes.items[0].text, 'Settings');
+    const menuRes = await daemonClient.menu({ pid: 100, path: ['File', 'Export…'] });
+    assert.deepEqual(menuRes.path, ['File', 'Export…']);
+    const fileRes = await daemonClient.selectFile({ paths: ['/tmp/demo.png'], pid: 100 });
+    assert.deepEqual(fileRes.paths, ['/tmp/demo.png']);
+    const batchRes = await daemonClient.inputBatch({ steps: [{ op: 'click', x: 10, y: 20 }, { op: 'paste', text: 'abc' }] });
+    assert.equal(batchRes.completed, 2);
+
+    // Only 1 daemon process spawned across all 6 RPCs + 1 initial version check!
+    assert.equal(daemonSpawnCount, 1);
+    assert.equal(execFallbackCount, 1);
+    assert.equal(daemonClient.isDaemonRunning(), true);
+
+    // Integrated daemon takeover watcher emits events with 0 extra processes
+    let takeoverReason = null;
+    const watcher = await daemonClient.startTakeoverWatcher({
+      onTakeover: (reason) => {
+        takeoverReason = reason;
+      },
+    });
+    assert.equal(watcher.isRunning(), true);
+    emitDaemonLine({ event: 'takeover', reason: 'escape', at: Date.now() });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(takeoverReason, 'escape');
+    daemonClient.stopTakeoverWatcher();
+    assert.equal(daemonSpawnCount, 1);
+    daemonClient.dispose();
+  }
+
+  // --- Phase 3 & 4: Semantic SDK, Auto-Paste, Offscreen Scroll, Browser Bridge Hint, Batch, Spatial Grounding, Playbooks, Motor Cortex
+  {
+    const tmpDir = await fsPromises.mkdtemp(pathMod.join(osMod.tmpdir(), 'durango-cua-turbo-'));
+    const pbPath = pathMod.join(tmpDir, 'computer-playbooks.json');
+    const turboStore = createDesktopPlaybookStore({ filePath: pbPath });
+    const turboLog = [];
+    let currentTitle = 'Draft Form';
+    let submitted = false;
+
+    const turboDriver = {
+      supported: true,
+      platform: 'darwin',
+      isDaemonRunning: () => false,
+      displays: async () => ({
+        ok: true,
+        displays: [{ id: 1, main: true, scale: 2, bounds: { x: 0, y: 0, width: 1440, height: 900 } }],
+      }),
+      windows: async () => ({
+        ok: true,
+        activePid: 800,
+        windows: [
+          {
+            windowId: 808,
+            pid: 800,
+            app: 'Google Chrome',
+            bundleId: 'com.google.Chrome',
+            title: currentTitle,
+            layer: 0,
+            onScreen: true,
+            focused: true,
+            displayId: 1,
+            bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          },
+        ],
+      }),
+      capture: async (params) => ({
+        ok: true,
+        path: params.out,
+        data: Buffer.from('turbo-jpeg').toString('base64'),
+        mimeType: 'image/jpeg',
+        imageWidth: 1200,
+        imageHeight: 800,
+        logicalBounds: { x: 0, y: 0, width: 1200, height: 800 },
+        scale: 1,
+        windowId: 808,
+      }),
+      ax: async () => ({
+        ok: true,
+        app: 'Google Chrome',
+        pid: 800,
+        title: currentTitle,
+        windowBounds: { x: 0, y: 0, width: 1200, height: 800 },
+        truncated: false,
+        nodes: [
+          {
+            depth: 1,
+            role: 'AXTextField',
+            title: 'Description',
+            value: '',
+            editable: true,
+            frame: [100, 120, 400, 80],
+            path: [0, 0],
+            handleId: 101,
+          },
+          {
+            depth: 1,
+            role: 'AXButton',
+            title: 'Submit',
+            actions: ['AXPress'],
+            // Offscreen initially so auto-scroll-into-view fires on physical click
+            frame: [100, 1200, 120, 36],
+            path: [0, 1],
+            handleId: 102,
+          },
+          ...(submitted
+            ? [{ depth: 1, role: 'AXStaticText', value: 'Submitted successfully', frame: [100, 260, 240, 24], path: [0, 2] }]
+            : []),
+        ],
+      }),
+      axAction: async (params) => {
+        turboLog.push({ op: 'ax-action', params });
+        if (params.action === 'AXPress' && params.expectedTitle === 'Submit') {
+          submitted = true;
+          currentTitle = 'Submitted Form';
+        }
+        return { ok: true, performed: params.action };
+      },
+      axSetValue: async (params) => {
+        turboLog.push({ op: 'ax-set-value', params });
+        // Force physical fallback so we verify auto-paste for long text!
+        return { ok: false, error: 'unsupported', fallbackRecommended: true };
+      },
+      axScrollIntoView: async (params) => {
+        turboLog.push({ op: 'ax-scroll-into-view', params });
+        return { ok: true, scrolled: true, frame: [100, 500, 120, 36] };
+      },
+      ocr: async () => ({
+        ok: true,
+        items: [{ text: 'Visual Badge', confidence: 0.97, frame: [500, 300, 120, 28] }],
+      }),
+      menu: async (params) => {
+        turboLog.push({ op: 'menu', params });
+        return { ok: true, path: params.path };
+      },
+      selectFile: async (params) => {
+        turboLog.push({ op: 'select-file', params });
+        return { ok: true, paths: params.paths };
+      },
+      input: async (payload) => {
+        turboLog.push({ op: 'input', payload });
+        return { ok: true };
+      },
+      app: async (payload) => {
+        turboLog.push({ op: 'app', payload });
+        return { ok: true, pid: 800, app: 'Google Chrome' };
+      },
+      clipboardGet: async () => ({ ok: true, text: 'orig-clip', hasNonText: false }),
+      clipboardSet: async (text) => {
+        turboLog.push({ op: 'clipboard-set', text });
+        return { ok: true, changeCount: 7 };
+      },
+      startTakeoverWatcher: async () => ({ expect: () => true, suppressEsc: () => true, stop: () => {}, isRunning: () => true }),
+      stopTakeoverWatcher: () => {},
+      dispose: () => {},
+    };
+
+    const turboMgr = createComputerManager({
+      driver: turboDriver,
+      hud: { show: async () => true, update: () => {}, hide: () => {}, dispose: () => {} },
+      settings: { enabled: true },
+      isChromeBridgeConnected: () => true,
+      playbookStore: turboStore,
+      cortexFetch: async () => {
+        const body = JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  done: true,
+                  summary: 'Form submitted via Motor Cortex',
+                }),
+              },
+            },
+          ],
+        });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => body,
+          json: async () => JSON.parse(body),
+        };
+      },
+    });
+    setComputerManager(turboMgr);
+
+    try {
+      // 1. Browser Bridge tip appears in snapshot when Chrome Bridge is connected
+      const snapToolRes = await runComputerTool(
+        'computer_snapshot',
+        { screenshot: false },
+        { threadId: 'turbo-1', accessMode: 'full-access' }
+      );
+      assert.equal(snapToolRes.ok, true);
+      assert.match(snapToolRes.text, /Durango Browser Bridge is connected/i);
+
+      // 2. Semantic fill + auto-paste for long text + menu + selectFile + locate (AX + OCR)
+      const longText = 'A'.repeat(64);
+      const replTurbo = await runComputerTool(
+        'computer_repl',
+        {
+          code: `
+            const filled = await computer.fill([{ query: "Description", value: ${JSON.stringify(longText)} }]);
+            const menuOut = await computer.menu(["File", "Save"]);
+            const fileOut = await computer.selectFile(["/tmp/icon.png"]);
+            const ocrLoc = await computer.locate("Visual Badge");
+            return { filled, menuOut, fileOut, ocrLoc };
+          `,
+        },
+        { threadId: 'turbo-1', accessMode: 'full-access' }
+      );
+      assert.equal(replTurbo.ok, true, replTurbo.text);
+      const turboParsed = JSON.parse(replTurbo.text);
+      assert.equal(turboParsed.filled.filled, 1);
+      assert.equal(turboParsed.filled.results[0].method, 'paste', 'long text should auto-paste on physical fallback');
+      assert.deepEqual(turboParsed.menuOut.path, ['File', 'Save']);
+      assert.deepEqual(turboParsed.fileOut.paths, ['/tmp/icon.png']);
+      assert.equal(turboParsed.ocrLoc.found, true);
+      assert.equal(turboParsed.ocrLoc.source, 'ocr');
+
+      // 3. computer_batch with guards, optional skip, semantic click, and expect assertion
+      const batchToolRes = await runComputerTool(
+        'computer_batch',
+        {
+          actions: [
+            { action: 'click', query: 'NonexistentOptional', optional: true },
+            { action: 'click', query: 'Submit', if_present: 'Submit', expect: { text: 'Submitted successfully', timeout_ms: 1000 } },
+          ],
+        },
+        { threadId: 'turbo-1', accessMode: 'full-access' }
+      );
+      assert.equal(batchToolRes.ok, true, batchToolRes.text);
+      assert.match(batchToolRes.text, /SKIPPED \(optional\)/);
+      assert.equal(submitted, true);
+      // Verify handleId was passed through to ax-action!
+      const pressCall = turboLog.find((e) => e.op === 'ax-action' && e.params.action === 'AXPress');
+      assert.equal(pressCall.params.handleId, 102);
+
+      // 4. Spatial grounding suppresses vision call on sensitive windows
+      const sensRes = await locateDesktopTarget({
+        description: 'Unknown Button',
+        snapshot: null,
+        isSensitive: true,
+        captureFrame: async () => {
+          throw new Error('captureFrame must not be called when window is sensitive');
+        },
+      });
+      assert.equal(sensRes.ok, false);
+      assert.equal(sensRes.reason, 'sensitive_window_suppressed');
+
+      // 5. Playbooks: secret rejection, ephemeral ref rejection, save, list, 0-LLM replay
+      assert.ok(BUILTIN_DESKTOP_RECIPES.length >= 3);
+      const secretCompile = compileDesktopTrajectoryToPlaybook({
+        name: 'Bad Secret Flow',
+        goal: 'Type password',
+        app: 'Notes',
+        steps: [{ action: 'type', query: 'Password', text: 'sk-proj-1234567890abcdefghij12345' }],
+      });
+      assert.equal(secretCompile.ok, false);
+
+      const ephCompile = compileDesktopTrajectoryToPlaybook({
+        name: 'Bad Ref Flow',
+        goal: 'Click e5',
+        app: 'Notes',
+        steps: [{ action: 'click', ref: 'e5' }],
+      });
+      assert.equal(ephCompile.ok, false);
+
+      const goodCompile = compileDesktopTrajectoryToPlaybook({
+        name: 'Save File Via Menu',
+        goal: 'Save current document via menu',
+        app: 'Google Chrome',
+        steps: [{ action: 'menu', menu_path: ['File', 'Save'] }],
+      });
+      assert.equal(goodCompile.ok, true);
+      await turboStore.save(goodCompile.playbook);
+
+      const pbList = await runComputerTool(
+        'computer_playbook',
+        { action: 'list' },
+        { threadId: 'turbo-1', accessMode: 'full-access' }
+      );
+      assert.equal(pbList.ok, true);
+      assert.match(pbList.text, /Save File Via Menu/);
+
+      // 6. computer_run hits Phase A 0-LLM playbook replay without calling any model!
+      let modelCalled = false;
+      configureComputerMotorCortex({
+        readGatewayApiKey: async () => 'test-gateway-key',
+      });
+      const replayGoal = await runDesktopMotorCortex({
+        goal: 'Save current document via menu',
+        app: 'Google Chrome',
+        playbookStore: turboStore,
+        executeStep: async (step) => ({ ok: true, text: `ran ${step.action}` }),
+        getSnapshot: async () => ({ text: 'Window #808', refs: [], items: [] }),
+        getWindows: async () => [],
+        fetchImpl: async () => {
+          modelCalled = true;
+          throw new Error('should not call LLM on 0-LLM playbook hit');
+        },
+      });
+      assert.equal(replayGoal.ok, true);
+      assert.equal(replayGoal.replayUsed, true);
+      assert.equal(replayGoal.turns, 0);
+      assert.equal(modelCalled, false);
+
+      // 7. computer_run Phase B fast Motor Cortex loop (speculative batch + done)
+      const cortexRes = await runComputerTool(
+        'computer_run',
+        { goal: 'Verify form is submitted', use_playbook: false },
+        { threadId: 'turbo-1', accessMode: 'full-access' }
+      );
+      assert.equal(cortexRes.ok, true, cortexRes.text);
+      assert.match(cortexRes.text, /Form submitted via Motor Cortex/);
+
+      // 8. Pure speculative helpers check
+      assert.equal(isDesktopStepReadOnly('snapshot'), true);
+      assert.equal(isDesktopStepReadOnly('ocr'), true);
+      assert.equal(isDesktopStepReadOnly('click'), false);
+      const batchReadOnlyFail = await runDesktopBatch({
+        actions: [{ action: 'click', query: 'Submit' }],
+        readOnly: true,
+        executeStep: async () => ({ ok: true }),
+      });
+      assert.equal(batchReadOnlyFail.ok, false);
+      assert.equal(batchReadOnlyFail.readOnlyBlocked, true);
+      assert.equal(evaluateDesktopGuards({ guards: { if_text: 'foo|bar' } }, { text: 'hello bar' }).shouldRun, true);
+    } finally {
+      turboMgr.dispose();
+      setComputerManager(null);
+      await fsPromises.rm(tmpDir, { recursive: true, force: true });
+    }
   }
 }
 

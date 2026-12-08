@@ -2,7 +2,14 @@
 // outline with monotonically increasing `[ref=eN]` refs, stale-ref validation,
 // and in-memory querying (`findNodes`) for `computer_repl`. Pure: no Electron.
 
-import { isFiniteNumber, logicalRectToImageRect, normalizeBounds, rectCenter } from './coords.js';
+import {
+  intersectBounds,
+  isFiniteNumber,
+  logicalRectToImageRect,
+  normalizeBounds,
+  pointInBounds,
+  rectCenter,
+} from './coords.js';
 
 export const AX_SNAPSHOT_DEFAULT_MAX_CHARS = 20_000;
 export const AX_SNAPSHOT_MIN_MAX_CHARS = 2_000;
@@ -103,7 +110,19 @@ const ROLE_LABELS = {
   ComboBox: 'combobox',
   TabGroup: 'tab-group',
   DisclosureTriangle: 'disclosure',
+  OcrText: 'ocr-text',
 };
+
+// Actions that indicate genuine interactive affordance (unlike passive AXScrollToVisible
+// or AXShowMenu which Chrome/Electron attach to every StaticText node).
+const ACTIVE_AX_ACTIONS = new Set([
+  'AXPress',
+  'AXConfirm',
+  'AXPick',
+  'AXIncrement',
+  'AXDecrement',
+  'AXCancel',
+]);
 
 export const clampAxMaxChars = (value) => {
   const num = Number(value);
@@ -159,7 +178,9 @@ export const coerceRegExp = (value) => {
 };
 
 const RECOGNIZED_FIND_KEYS = Object.freeze([
+  'query',
   'role',
+  'name',
   'title',
   'value',
   'text',
@@ -167,12 +188,28 @@ const RECOGNIZED_FIND_KEYS = Object.freeze([
   'enabled',
   'focused',
   'action',
+  'popup',
+  'source',
+  'offscreen',
+  'nth',
 ]);
 
+const hasActiveAction = (actions) =>
+  Array.isArray(actions) && actions.some((action) => ACTIVE_AX_ACTIONS.has(action));
+
 const isInteractiveNode = (node, shortRole) => {
+  if (shortRole === 'OcrText' || node?.source === 'ocr') return true;
   if (INTERACTIVE_ROLES.has(shortRole)) return true;
   if (node?.editable === true || node?.focused === true) return true;
-  if (Array.isArray(node?.actions) && node.actions.length > 0) return true;
+  if (hasActiveAction(node?.actions)) return true;
+  return false;
+};
+
+const isFrameOffscreen = (frame, windowBounds, { isPopup = false } = {}) => {
+  if (!frame || !windowBounds || isPopup) return false;
+  if (frame.width <= 0 || frame.height <= 0) return true;
+  const overlap = intersectBounds(frame, windowBounds);
+  if (!overlap || overlap.width < 2 || overlap.height < 2) return true;
   return false;
 };
 
@@ -302,12 +339,15 @@ export const buildAxSnapshot = ({
   truncated = false,
   captureMeta = null,
   interactiveOnly = false,
+  visibleOnly = false,
   maxChars = AX_SNAPSHOT_DEFAULT_MAX_CHARS,
   refStore = createAxRefStore(),
+  ephemeral = false,
   notes = [],
 } = {}) => {
+  const effectiveRefStore = ephemeral ? createAxRefStore() : refStore;
   const normWindowBounds = normalizeBounds(windowBounds);
-  const generation = refStore.beginGeneration();
+  const generation = effectiveRefStore.beginGeneration();
   const effectiveCaptureMeta = captureMeta ?? null;
 
   const headerParts = [];
@@ -388,16 +428,26 @@ export const buildAxSnapshot = ({
     }
 
     const frame = normalizeBounds(node.frame);
+    const isPopup = node.popup === true;
+    const source = node.source === 'ocr' || shortRole === 'OcrText' ? 'ocr' : 'ax';
+    const offscreen = isFrameOffscreen(frame, normWindowBounds, { isPopup });
+    if (visibleOnly && offscreen) {
+      continue;
+    }
     const logicalCenter = frame ? rectCenter(frame) : null;
-    const imageBounds = frame && effectiveCaptureMeta ? logicalRectToImageRect(frame, effectiveCaptureMeta) : null;
+    const imageBounds =
+      frame && effectiveCaptureMeta && !offscreen ? logicalRectToImageRect(frame, effectiveCaptureMeta) : null;
     const path = Array.isArray(node.path) ? node.path.filter((idx) => Number.isInteger(idx) && idx >= 0) : [];
+    const handleId = Number.isInteger(node.handleId) && node.handleId > 0 ? node.handleId : null;
 
     const displayValue = shownValue && isPassword ? '••••••' : shownValue;
 
     const shouldAllocateRef =
-      shortRole !== 'StaticText'
-        ? path.length > 0 || frame !== null || interactive
-        : actions.length > 0 || editable;
+      source === 'ocr'
+        ? frame !== null
+        : shortRole !== 'StaticText'
+          ? path.length > 0 || handleId !== null || frame !== null || interactive
+          : hasActiveAction(actions) || editable;
 
     let entry = null;
     const baseRecord = {
@@ -408,11 +458,16 @@ export const buildAxSnapshot = ({
       bundleId: clean(bundleId || ''),
       title: clean(title || ''),
       path,
+      handleId,
+      source,
+      popup: isPopup,
+      offscreen,
       role: roleLabel,
       rawRole,
       subrole: node.subrole ? String(node.subrole) : undefined,
       isPassword,
       label: text || (shortRole === 'StaticText' ? displayValue : ''),
+      name: text || (shortRole === 'StaticText' ? displayValue : ''),
       titleText: node.title ? clean(node.title, NAME_MAX) : '',
       description: node.description ? clean(node.description, NAME_MAX) : '',
       value: displayValue,
@@ -428,7 +483,7 @@ export const buildAxSnapshot = ({
     };
 
     if (shouldAllocateRef) {
-      entry = refStore.allocate(baseRecord);
+      entry = effectiveRefStore.allocate(baseRecord);
       refs.push(entry);
       allItems.push(entry);
     } else {
@@ -452,16 +507,24 @@ export const buildAxSnapshot = ({
     if (node.selected === true) parts.push('[selected]');
     if (toggleValue === '1' && !node.selected && CHECK_ROLES.has(shortRole)) parts.push('[checked]');
     if (editable && !EDITABLE_ROLES.has(shortRole)) parts.push('[editable]');
+    if (isPopup) parts.push('[popup]');
+    if (source === 'ocr') parts.push('[ocr]');
+    if (offscreen) parts.push('[offscreen]');
 
-    if (imageBounds) {
-      parts.push(`[${imageBounds.x},${imageBounds.y} ${imageBounds.width}×${imageBounds.height}]`);
-    } else if (frame && normWindowBounds) {
-      const rx = Math.round(frame.x - normWindowBounds.x);
-      const ry = Math.round(frame.y - normWindowBounds.y);
-      parts.push(`[${rx},${ry} ${Math.round(frame.width)}×${Math.round(frame.height)}]`);
+    if (!offscreen) {
+      if (imageBounds) {
+        parts.push(`[${imageBounds.x},${imageBounds.y} ${imageBounds.width}×${imageBounds.height}]`);
+      } else if (frame && normWindowBounds) {
+        const rx = Math.round(frame.x - normWindowBounds.x);
+        const ry = Math.round(frame.y - normWindowBounds.y);
+        parts.push(`[${rx},${ry} ${Math.round(frame.width)}×${Math.round(frame.height)}]`);
+      }
     }
 
-    emittedLines.push(parts.join(' '));
+    const formattedLine = parts.join(' ');
+    if (entry) entry.line = formattedLine;
+    else allItems[allItems.length - 1].line = formattedLine;
+    emittedLines.push(formattedLine);
     ancestors.push({ depth, label: shortRole === 'StaticText' ? '' : text || displayValue });
   }
 
@@ -488,6 +551,8 @@ export const buildAxSnapshot = ({
   const snapshot = {
     generation,
     text: output.join('\n'),
+    header: headerLines.join('\n'),
+    lines: emittedLines,
     refs,
     items: allItems,
     refCount: refs.length,
@@ -505,8 +570,21 @@ export const buildAxSnapshot = ({
     captureMeta: effectiveCaptureMeta,
   };
 
-  refStore.setLatestSnapshot(snapshot);
+  if (!ephemeral) {
+    effectiveRefStore.setLatestSnapshot(snapshot);
+  }
   return snapshot;
+};
+
+/**
+ * Splits a string query with `|` OR clauses into individual trimmed clauses.
+ */
+export const splitQueryClauses = (raw) => {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split('|')
+    .map((part) => part.trim())
+    .filter(Boolean);
 };
 
 const matchesMatcher = (candidate, matcher) => {
@@ -518,11 +596,248 @@ const matchesMatcher = (candidate, matcher) => {
     return regex.test(text);
   }
   if (typeof matcher === 'string') {
-    const needle = matcher.trim().toLowerCase();
-    if (!needle) return true;
-    return text.toLowerCase().includes(needle);
+    const clauses = splitQueryClauses(matcher);
+    if (clauses.length === 0) return true;
+    const lower = text.toLowerCase();
+    return clauses.some((clause) => lower.includes(clause.toLowerCase()));
   }
   return false;
+};
+
+/**
+ * Merges Apple Vision OCR items into an AX node list, deduplicating OCR text
+ * boxes that already overlap a matching AX element.
+ */
+export const mergeOcrNodes = (axNodes = [], ocrItems = []) => {
+  const existing = Array.isArray(axNodes) ? [...axNodes] : [];
+  if (!Array.isArray(ocrItems) || ocrItems.length === 0) return existing;
+
+  const existingFramed = existing
+    .map((node) => ({
+      frame: normalizeBounds(node?.frame),
+      text: `${node?.title ?? ''} ${node?.description ?? ''} ${node?.value ?? ''}`.toLowerCase(),
+    }))
+    .filter((item) => item.frame && item.frame.width > 0 && item.frame.height > 0);
+
+  for (const item of ocrItems) {
+    const text = clean(item?.text ?? '', NAME_MAX);
+    const frame = normalizeBounds(item?.frame);
+    if (!text || !frame || frame.width < 2 || frame.height < 2) continue;
+    const center = rectCenter(frame);
+    const needle = text.toLowerCase();
+    const duplicated =
+      center &&
+      existingFramed.some(
+        (ex) => pointInBounds(center, ex.frame) && (ex.text.includes(needle) || needle.includes(ex.text.trim()))
+      );
+    if (duplicated) continue;
+    existing.push({
+      depth: 1,
+      role: 'OcrText',
+      title: text,
+      frame: [frame.x, frame.y, frame.width, frame.height],
+      source: 'ocr',
+      actions: [],
+      path: [],
+    });
+  }
+  return existing;
+};
+
+const stripDynamicRef = (line) => String(line ?? '').replace(/\s*\[ref=e\d+\]/g, '').trim();
+
+const itemDiffKey = (item) =>
+  `${item.role}|${item.popup ? 'P' : ''}|${item.label || item.titleText || item.description || ''}`;
+
+const itemDiffSignature = (item) =>
+  JSON.stringify([
+    item.role,
+    item.label,
+    item.value,
+    item.enabled,
+    item.focused,
+    item.selected,
+    item.checked,
+    item.offscreen,
+    item.popup,
+  ]);
+
+/**
+ * Produces a compact incremental diff between two snapshots of the same window.
+ * Returns `{ isDiff: false, text }` (full snapshot) when the window changed
+ * substantially (>60% churn) or windows differ.
+ */
+export const diffAxSnapshots = (prevSnapshot, nextSnapshot, { maxChars = AX_SNAPSHOT_DEFAULT_MAX_CHARS } = {}) => {
+  if (!nextSnapshot) return { isDiff: false, text: '', added: 0, removed: 0, changed: 0 };
+  if (
+    !prevSnapshot ||
+    prevSnapshot.window?.windowId !== nextSnapshot.window?.windowId ||
+    prevSnapshot.window?.pid !== nextSnapshot.window?.pid ||
+    !Array.isArray(prevSnapshot.items) ||
+    prevSnapshot.items.length === 0
+  ) {
+    return { isDiff: false, text: nextSnapshot.text, added: 0, removed: 0, changed: 0 };
+  }
+
+  const prevByKey = new Map();
+  for (const item of prevSnapshot.items) {
+    const key = itemDiffKey(item);
+    if (!prevByKey.has(key)) prevByKey.set(key, []);
+    prevByKey.get(key).push(item);
+  }
+
+  const addedLines = [];
+  const changedLines = [];
+  const consumed = new Set();
+
+  for (const item of nextSnapshot.items) {
+    const key = itemDiffKey(item);
+    const bucket = prevByKey.get(key);
+    let matchedPrev = null;
+    if (bucket) {
+      for (const candidate of bucket) {
+        if (consumed.has(candidate)) continue;
+        matchedPrev = candidate;
+        consumed.add(candidate);
+        break;
+      }
+    }
+    if (!matchedPrev) {
+      addedLines.push(`+ ${item.line || stripDynamicRef(item.label)}`);
+    } else if (itemDiffSignature(matchedPrev) !== itemDiffSignature(item)) {
+      changedLines.push(`~ ${item.line || stripDynamicRef(item.label)}`);
+    }
+  }
+
+  const removedLines = [];
+  for (const item of prevSnapshot.items) {
+    if (!consumed.has(item)) {
+      removedLines.push(`- ${stripDynamicRef(item.line || item.label)}`);
+    }
+  }
+
+  const totalItems = Math.max(prevSnapshot.items.length, nextSnapshot.items.length, 1);
+  const totalChurn = addedLines.length + removedLines.length + changedLines.length;
+  if (totalChurn / totalItems > 0.6) {
+    return {
+      isDiff: false,
+      text: nextSnapshot.text,
+      added: addedLines.length,
+      removed: removedLines.length,
+      changed: changedLines.length,
+    };
+  }
+
+  const summary = `${nextSnapshot.header || `Window #${nextSnapshot.window?.windowId ?? ''}`}\n(diff vs previous snapshot: +${addedLines.length} added, ~${changedLines.length} changed, -${removedLines.length} removed; ${nextSnapshot.refCount} active refs)`;
+  if (totalChurn === 0) {
+    return {
+      isDiff: true,
+      text: `${summary}\n(no accessibility changes)`,
+      added: 0,
+      removed: 0,
+      changed: 0,
+    };
+  }
+
+  const budget = clampAxMaxChars(maxChars);
+  const allDiffLines = [...changedLines, ...addedLines, ...removedLines];
+  let used = summary.length;
+  const kept = [];
+  for (const line of allDiffLines) {
+    if (used + 1 + line.length > budget) break;
+    used += 1 + line.length;
+    kept.push(line);
+  }
+  const omitted = allDiffLines.length - kept.length;
+  const out = [summary, ...kept];
+  if (omitted > 0) {
+    out.push(`… ${omitted} more diff lines`);
+  }
+  return {
+    isDiff: true,
+    text: out.join('\n'),
+    added: addedLines.length,
+    removed: removedLines.length,
+    changed: changedLines.length,
+  };
+};
+
+const scoreTextMatch = (candidate, matcher) => {
+  if (!matcher) return 0;
+  const text = String(candidate ?? '').trim();
+  if (!text) return 0;
+  const regex = coerceRegExp(matcher);
+  if (regex) {
+    regex.lastIndex = 0;
+    return regex.test(text) ? 50 : 0;
+  }
+  if (typeof matcher !== 'string') return 0;
+  const lower = text.toLowerCase();
+  let best = 0;
+  for (const clause of splitQueryClauses(matcher)) {
+    const needle = clause.toLowerCase();
+    if (!needle) continue;
+    if (lower === needle) best = Math.max(best, 100);
+    else if (lower.startsWith(needle)) best = Math.max(best, 65);
+    else if (new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(text)) best = Math.max(best, 45);
+    else if (lower.includes(needle)) best = Math.max(best, 20);
+  }
+  return best;
+};
+
+/**
+ * Ranked semantic lookup for action tools (`click`, `type`, `select`, `fill`, `computer_batch`).
+ * Supports string (with `|` OR clauses), RegExp, or `{ query?, role?, name?, title?, text?, value?, editable?, enabled?, focused?, action?, popup?, nth? }`.
+ */
+export const resolveSemanticTarget = (snapshot, query, { includeUnreferenced = false } = {}) => {
+  const normalizedQuery =
+    query && typeof query === 'object' && !Array.isArray(query) && !isRegExpLike(query)
+      ? { ...query }
+      : query;
+  let nth = null;
+  let filterQuery = normalizedQuery;
+  if (normalizedQuery && typeof normalizedQuery === 'object' && !Array.isArray(normalizedQuery) && !isRegExpLike(normalizedQuery)) {
+    if (Number.isInteger(normalizedQuery.nth) && normalizedQuery.nth >= 0) {
+      nth = normalizedQuery.nth;
+    }
+    filterQuery = { ...normalizedQuery };
+    delete filterQuery.nth;
+    const hasFilter = RECOGNIZED_FIND_KEYS.some((k) => k !== 'nth' && filterQuery[k] !== undefined);
+    if (!hasFilter) return [];
+  }
+
+  const hits = findNodes(snapshot, filterQuery, { includeUnreferenced });
+  if (hits.length <= 1) {
+    return nth !== null ? (hits[nth] ? [hits[nth]] : []) : hits;
+  }
+
+  const textNeedle =
+    typeof filterQuery === 'string' || isRegExpLike(filterQuery)
+      ? filterQuery
+      : filterQuery?.name ?? filterQuery?.title ?? filterQuery?.query ?? filterQuery?.text ?? null;
+
+  const scored = hits.map((item, idx) => {
+    let score = 0;
+    if (textNeedle) {
+      score += Math.max(
+        scoreTextMatch(item.label, textNeedle),
+        scoreTextMatch(item.titleText, textNeedle),
+        scoreTextMatch(item.description, textNeedle),
+        scoreTextMatch(item.value, textNeedle) * 0.6
+      );
+    }
+    if (item.popup) score += 30;
+    if (!item.offscreen) score += 25;
+    if (item.enabled !== false) score += 10;
+    if (item.source !== 'ocr') score += 10;
+    if (hasActiveAction(item.actions) || item.editable) score += 15;
+    return { item, score, idx };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const ordered = scored.map((s) => s.item);
+  if (nth !== null) return ordered[nth] ? [ordered[nth]] : [];
+  return ordered;
 };
 
 /**
@@ -561,10 +876,26 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
   if (pool.length === 0) return [];
 
   return pool.filter((item) => {
+    if (query.query !== undefined) {
+      const ok =
+        matchesMatcher(item.label, query.query) ||
+        matchesMatcher(item.titleText, query.query) ||
+        matchesMatcher(item.description, query.query) ||
+        matchesMatcher(item.value, query.query) ||
+        matchesMatcher(item.role, query.query);
+      if (!ok) return false;
+    }
     if (query.role !== undefined) {
       if (!matchesMatcher(item.role, query.role) && !matchesMatcher(item.rawRole, query.role)) {
         return false;
       }
+    }
+    if (query.name !== undefined) {
+      const ok =
+        matchesMatcher(item.label, query.name) ||
+        matchesMatcher(item.titleText, query.name) ||
+        matchesMatcher(item.description, query.name);
+      if (!ok) return false;
     }
     if (query.title !== undefined) {
       const ok =
@@ -591,6 +922,15 @@ export const findNodes = (snapshot, query, { includeUnreferenced = false } = {})
       return false;
     }
     if (typeof query.focused === 'boolean' && item.focused !== query.focused) {
+      return false;
+    }
+    if (typeof query.popup === 'boolean' && Boolean(item.popup) !== query.popup) {
+      return false;
+    }
+    if (typeof query.offscreen === 'boolean' && Boolean(item.offscreen) !== query.offscreen) {
+      return false;
+    }
+    if (query.source !== undefined && !matchesMatcher(item.source || 'ax', query.source)) {
       return false;
     }
     if (query.action !== undefined) {

@@ -38,9 +38,21 @@ if (hasSwiftc) {
   {
     const v = runJson(['version']);
     assert.equal(v.ok, true);
-    assert.equal(v.version, 2);
+    assert.ok(v.version >= 3, `expected version >= 3, got ${v.version}`);
     assert.ok(Array.isArray(v.capabilities));
-    for (const cap of ['snapshot', 'cua', 'ax-actions', 'screencapture', 'takeover-watch']) {
+    for (const cap of [
+      'snapshot',
+      'cua',
+      'ax-actions',
+      'screencapture',
+      'takeover-watch',
+      'daemon',
+      'screen-capture-kit',
+      'vision-ocr',
+      'ax-handles',
+      'ax-popups',
+      'compound-ops',
+    ]) {
       assert.ok(v.capabilities.includes(cap), `missing capability ${cap}`);
     }
   }

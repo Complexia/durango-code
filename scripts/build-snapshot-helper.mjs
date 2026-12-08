@@ -38,7 +38,19 @@ export const buildSnapshotHelper = ({ ifNeeded = false, hostOnly = false, log = 
     log?.(`swiftc ${arch} → ${path.relative(root, output)}`);
     execFileSync(
       'xcrun',
-      ['swiftc', '-O', '-target', `${arch}-apple-macos${minimumMacOS}`, '-o', output, snapshotHelperSource],
+      [
+        'swiftc',
+        '-O',
+        '-target',
+        `${arch}-apple-macos${minimumMacOS}`,
+        '-Xlinker',
+        '-weak_framework',
+        '-Xlinker',
+        'ScreenCaptureKit',
+        '-o',
+        output,
+        snapshotHelperSource,
+      ],
       { stdio: 'inherit' }
     );
     return output;

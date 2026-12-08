@@ -71,6 +71,9 @@ export const ORION_COMPUTER_TOOL_NAMES = Object.freeze([
   'computer_state',
   'computer_snapshot',
   'computer_action',
+  'computer_batch',
+  'computer_run',
+  'computer_playbook',
 ]);
 export const orionComputerToolNamesForAccessMode = (accessMode) =>
   accessMode === 'full-access' ? ORION_COMPUTER_TOOL_NAMES : ORION_COMPUTER_READ_TOOL_NAMES;

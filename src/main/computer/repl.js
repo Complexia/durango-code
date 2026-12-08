@@ -18,11 +18,14 @@ import {
   buildAxSnapshot,
   coerceRegExp,
   createAxRefStore,
+  diffAxSnapshots,
   findNodes,
   isRegExpLike,
+  mergeOcrNodes,
+  resolveSemanticTarget,
   stripAxPrefix,
 } from './ax-tree.js';
-import { isFiniteNumber, pointInBounds, rectCenter, resolveTargetPoint } from './coords.js';
+import { isFiniteNumber, normalizeBounds, pointInBounds, rectCenter, resolveTargetPoint } from './coords.js';
 import {
   DEFAULT_DESKTOP_CONTROL_SETTINGS,
   checkAppScope,
@@ -41,9 +44,59 @@ const MAX_VALUE_CHARS = 12_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
 const DEFAULT_WAIT_INTERVAL_MS = 250;
 const DEFAULT_SCROLL_AMOUNT = 300;
+const AUTO_PASTE_MIN_LENGTH = 48;
 const MAX_SLEEP_MS = 120_000;
 const DEFAULT_JPEG_QUALITY = 0.8;
 const WORKER_READY_TIMEOUT_MS = 5_000;
+const REF_ID_RE = /^e\d{1,9}$/;
+const CHROMIUM_BROWSER_BUNDLE_IDS = new Set([
+  'com.google.chrome',
+  'com.google.chrome.canary',
+  'com.brave.browser',
+  'com.microsoft.edgemac',
+  'company.thebrowser.browser',
+  'org.chromium.chromium',
+  'com.vivaldi.vivaldi',
+]);
+const CHROMIUM_BROWSER_NAMES = new Set([
+  'google chrome',
+  'google chrome canary',
+  'brave browser',
+  'microsoft edge',
+  'arc',
+  'chromium',
+  'vivaldi',
+]);
+
+const isChromiumBrowserWindow = (win) => {
+  if (!win) return false;
+  const bid = String(win.bundleId || '').trim().toLowerCase();
+  if (bid && CHROMIUM_BROWSER_BUNDLE_IDS.has(bid)) return true;
+  const name = normalizeAppToken(win.app || win.appName || '');
+  return Boolean(name && CHROMIUM_BROWSER_NAMES.has(name));
+};
+
+const isSemanticQueryTarget = (target) => {
+  if (typeof target === 'string') {
+    const trimmed = target.trim();
+    return Boolean(trimmed) && !REF_ID_RE.test(trimmed);
+  }
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
+  if (typeof target.ref === 'string' && target.ref.trim()) return false;
+  if (isFiniteNumber(target.x) && isFiniteNumber(target.y)) return false;
+  if (target.logicalCenter && isFiniteNumber(target.logicalCenter.x) && isFiniteNumber(target.logicalCenter.y)) {
+    return false;
+  }
+  return Boolean(
+    target.query !== undefined ||
+      target.name !== undefined ||
+      target.title !== undefined ||
+      target.role !== undefined ||
+      target.text !== undefined ||
+      target.value !== undefined ||
+      typeof target.editable === 'boolean'
+  );
+};
 
 const RECOGNIZED_WAIT_WINDOW_KEYS = Object.freeze(['windowTitle', 'app']);
 const RECOGNIZED_WAIT_AX_KEYS = Object.freeze([
@@ -172,16 +225,23 @@ const summarizeRef = (entry) => ({
   rawRole: entry.rawRole,
   subrole: entry.subrole,
   label: entry.label,
+  name: entry.label,
   titleText: entry.titleText,
   description: entry.description,
   value: entry.value,
+  line: entry.line,
   editable: entry.editable,
   enabled: entry.enabled,
   focused: entry.focused,
   selected: entry.selected,
+  offscreen: Boolean(entry.offscreen),
+  popup: Boolean(entry.popup),
+  source: entry.source || 'ax',
   actions: [...(entry.actions ?? [])],
   frame: entry.frame ? { ...entry.frame } : null,
+  bounds: entry.frame ? { ...entry.frame } : null,
   logicalCenter: entry.logicalCenter ? { ...entry.logicalCenter } : null,
+  center: entry.logicalCenter ? { ...entry.logicalCenter } : null,
   imageBounds: entry.imageBounds ? { ...entry.imageBounds } : null,
 });
 
@@ -452,6 +512,8 @@ export const createComputerReplManager = ({
   workerSource = null,
   onActivity = null,
   createWorker = null,
+  isChromeBridgeConnected = () => false,
+  locateTarget = null,
 } = {}) => {
   const sessions = new Map(); // threadId -> session
 
@@ -636,9 +698,19 @@ export const createComputerReplManager = ({
           return { kind: 'ref', entry };
         }
         if (isFiniteNumber(target.x) && isFiniteNumber(target.y)) {
+          const requestedWinId =
+            target.windowId !== undefined && target.windowId !== null ? target.windowId : null;
+          const matchingCaptureMeta =
+            requestedWinId !== null && session.captureMeta && session.captureMeta.windowId !== requestedWinId
+              ? null
+              : session.captureMeta;
+          const matchingWindowBounds =
+            requestedWinId !== null && session.lastWindow && session.lastWindow.windowId !== requestedWinId
+              ? null
+              : session.lastWindow?.bounds ?? null;
           const pt = resolveTargetPoint(target, {
-            captureMeta: session.captureMeta,
-            windowBounds: session.lastWindow?.bounds ?? null,
+            captureMeta: matchingCaptureMeta ?? session.captureMeta,
+            windowBounds: matchingWindowBounds ?? session.lastWindow?.bounds ?? null,
             defaultCoordSpace: target.coordSpace ?? (session.captureMeta ? 'image' : 'logical'),
           });
           if (!pt) throw new Error('Could not resolve coordinates to screen points.');
@@ -648,7 +720,111 @@ export const createComputerReplManager = ({
           return { kind: 'point', x: target.logicalCenter.x, y: target.logicalCenter.y, coordSpace: 'logical' };
         }
       }
-      throw new Error('Target must be a snapshot ref ("e12") or { x, y } coordinates.');
+      throw new Error('Target must be a snapshot ref ("e12"), semantic query ({ query, role, name }), or { x, y } coordinates.');
+    };
+
+    const resolveTargetWithSemantics = async (call, target, { allowNull = false, windowId, app } = {}) => {
+      if (target === undefined || target === null) {
+        if (allowNull) return null;
+        throw new Error('Provide an element ref (e.g. "e12"), semantic query, or coordinates { x, y }.');
+      }
+      if (!isSemanticQueryTarget(target)) {
+        // Handle coordinate click with an explicit windowId that differs from lastWindow
+        if (
+          target &&
+          typeof target === 'object' &&
+          isFiniteNumber(target.x) &&
+          isFiniteNumber(target.y) &&
+          target.windowId !== undefined &&
+          target.windowId !== null &&
+          session.lastWindow?.windowId !== target.windowId &&
+          session.captureMeta?.windowId !== target.windowId
+        ) {
+          const { windows } = await fetchLiveWindows(call);
+          const win = windows.find((w) => w.windowId === target.windowId);
+          if (win?.bounds) {
+            const pt = resolveTargetPoint(target, {
+              captureMeta: {
+                imageWidth: win.bounds.width,
+                imageHeight: win.bounds.height,
+                logicalBounds: win.bounds,
+              },
+              windowBounds: win.bounds,
+              defaultCoordSpace: target.coordSpace ?? 'window',
+            });
+            if (pt) return { kind: 'point', x: pt.x, y: pt.y, coordSpace: pt.coordSpace };
+          }
+        }
+        return resolveTarget(target, { allowNull });
+      }
+
+      const semanticQuery =
+        typeof target === 'string'
+          ? target
+          : {
+              ...(target.query !== undefined ? { query: target.query } : {}),
+              ...(target.role !== undefined ? { role: target.role } : {}),
+              ...(target.name !== undefined ? { name: target.name } : {}),
+              ...(target.title !== undefined ? { title: target.title } : {}),
+              ...(target.text !== undefined ? { text: target.text } : {}),
+              ...(target.value !== undefined ? { value: target.value } : {}),
+              ...(typeof target.editable === 'boolean' ? { editable: target.editable } : {}),
+              ...(typeof target.enabled === 'boolean' ? { enabled: target.enabled } : {}),
+              ...(typeof target.popup === 'boolean' ? { popup: target.popup } : {}),
+              ...(Number.isInteger(target.nth) ? { nth: target.nth } : {}),
+            };
+
+      let snap = session.refStore.getLatestSnapshot();
+      let hits = snap ? resolveSemanticTarget(snap, semanticQuery) : [];
+      if (hits.length === 0) {
+        await doSnapshot(call, {
+          windowId: windowId ?? target?.windowId ?? session.lastWindow?.windowId,
+          app: app ?? target?.app,
+          ax: true,
+          screenshot: false,
+          includePopups: true,
+        });
+        snap = session.refStore.getLatestSnapshot();
+        hits = snap ? resolveSemanticTarget(snap, semanticQuery) : [];
+      }
+      if (hits.length === 0) {
+        const desc = typeof target === 'string' ? JSON.stringify(target) : JSON.stringify(semanticQuery);
+        const err = new Error(`No accessibility element matched ${desc}. Take a fresh computer.snapshot() or use computer.locate().`);
+        err.code = 'TARGET_NOT_FOUND';
+        throw err;
+      }
+      return { kind: 'ref', entry: hits[0] };
+    };
+
+    const ensureRefScrolledIntoView = async (entry, call) => {
+      if (!entry || !entry.offscreen) return entry;
+      const axPayload = {
+        handleId: entry.handleId,
+        pid: entry.pid,
+        windowId: entry.windowId,
+        windowBounds: entry.windowBounds,
+        title: entry.title || undefined,
+        path: entry.path,
+        expectedRole: entry.rawRole,
+        expectedTitle: entry.titleText || entry.label || undefined,
+      };
+      try {
+        let res = null;
+        if (typeof driver.axScrollIntoView === 'function') {
+          res = await driver.axScrollIntoView(axPayload, { signal: call.signal });
+        } else if (Array.isArray(entry.actions) && entry.actions.includes('AXScrollToVisible')) {
+          res = await driver.axAction({ ...axPayload, action: 'AXScrollToVisible' }, { signal: call.signal });
+        }
+        assertActive(call);
+        const nextFrame = normalizeBounds(res?.frame);
+        if (nextFrame && nextFrame.width > 0 && nextFrame.height > 0) {
+          const nextCenter = rectCenter(nextFrame);
+          return { ...entry, frame: nextFrame, logicalCenter: nextCenter, offscreen: false };
+        }
+      } catch (err) {
+        if (call.signal?.aborted) throw err;
+      }
+      return entry;
     };
 
     const resolveSecretInput = (call, rawText) => {
@@ -717,24 +893,34 @@ export const createComputerReplManager = ({
 
       const format = opts.format === 'png' ? 'png' : 'jpeg';
       const ext = format === 'png' ? 'png' : 'jpg';
-      const dir = screenshotsDirectory || path.join(os.tmpdir(), 'durango-cua-captures');
-      await fs.mkdir(dir, { recursive: true });
-      const outPath = path.join(dir, `capture-${crypto.randomUUID()}.${ext}`);
+      const useInlineBase64 =
+        opts.inlineBase64 === true ||
+        (!screenshotsDirectory && typeof driver.isDaemonRunning === 'function' && driver.isDaemonRunning());
+      let outPath;
+      if (!useInlineBase64) {
+        const dir = screenshotsDirectory || path.join(os.tmpdir(), 'durango-cua-captures');
+        await fs.mkdir(dir, { recursive: true });
+        outPath = path.join(dir, `capture-${crypto.randomUUID()}.${ext}`);
+      }
 
       const captureArgs = {
         ...(hasWindowId ? { windowId: opts.windowId } : {}),
         ...(hasDisplayId ? { displayId: opts.displayId } : {}),
         ...(opts.region ? { region: opts.region } : {}),
-        ...(opts.regionSpace === 'global' || opts.regionSpace === 'window' ? { regionSpace: opts.regionSpace } : {}),
-        maxEdge: opts.maxEdge ?? 1600,
+        ...(opts.regionSpace === 'global' || opts.regionSpace === 'window' || opts.regionSpace === 'display'
+          ? { regionSpace: opts.regionSpace }
+          : {}),
+        maxEdge: opts.maxEdge ?? 1280,
         format,
         ...(format === 'jpeg' ? { quality: normalizeJpegQuality(opts.quality) } : {}),
-        out: outPath,
+        ...(outPath ? { out: outPath } : {}),
+        ...(useInlineBase64 ? { inlineBase64: true } : {}),
+        ...(Number.isFinite(opts.maxAgeMs) ? { maxAgeMs: opts.maxAgeMs } : {}),
         signal: call.signal,
       };
       const res = await driver.capture(captureArgs);
       assertActive(call);
-      const image = await readCapturedImage(res, { removeAfterRead: !screenshotsDirectory });
+      const image = await readCapturedImage(res, { removeAfterRead: Boolean(outPath && !screenshotsDirectory) });
       const captureMeta = {
         imageWidth: res.imageWidth,
         imageHeight: res.imageHeight,
@@ -744,7 +930,9 @@ export const createComputerReplManager = ({
         displayId: res.displayId ?? (hasDisplayId ? opts.displayId : null),
       };
       session.captureMeta = captureMeta;
-      call.images.push({ data: image.data, mimeType: image.mimeType });
+      if (opts.attachToCall !== false) {
+        call.images.push({ data: image.data, mimeType: image.mimeType });
+      }
       return {
         suppressed: false,
         width: res.imageWidth,
@@ -752,6 +940,7 @@ export const createComputerReplManager = ({
         logicalBounds: res.logicalBounds ? { ...res.logicalBounds } : null,
         scale: res.scale ?? 1,
         mimeType: image.mimeType,
+        data: image.data,
         path: screenshotsDirectory ? res.path ?? outPath : undefined,
         captureMeta,
       };
@@ -773,7 +962,10 @@ export const createComputerReplManager = ({
 
     const doClick = async (call, target, opts = {}) => {
       const settings = assertMutating(call);
-      const resolved = resolveTarget(target);
+      const resolved = await resolveTargetWithSemantics(call, target, {
+        windowId: opts?.windowId ?? target?.windowId,
+        app: opts?.app ?? target?.app,
+      });
       // Accept single-object calls like `computer.click({ ref: "e12", physical: true, double: true })`
       // while letting explicit 2nd-arg `opts` take precedence.
       const mergedOpts =
@@ -795,32 +987,36 @@ export const createComputerReplManager = ({
       const physical = mergedOpts.physical === true;
 
       if (resolved.kind === 'ref') {
-        const entry = resolved.entry;
+        let entry = resolved.entry;
         await verifyLiveRefScope(entry, settings, call);
 
         const canAxPress =
           !physical &&
+          entry.source !== 'ocr' &&
           button === 'left' &&
           count === 1 &&
           modifiers.length === 0 &&
-          Array.isArray(entry.path) &&
-          entry.path.length > 0 &&
+          ((Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId)) &&
           Array.isArray(entry.actions) &&
           entry.actions.includes('AXPress');
 
         if (canAxPress) {
           recordAction(call, 'background', `Press ${entry.role} "${entry.label || entry.ref}"`);
           const axRes = await driver.axAction(
-            {
-              pid: entry.pid,
-              windowId: entry.windowId,
-              windowBounds: entry.windowBounds,
-              title: entry.title || undefined,
-              path: entry.path,
-              expectedRole: entry.rawRole,
-              expectedTitle: entry.titleText || entry.label || undefined,
-              action: 'AXPress',
-            },
+            withAllowedApps(
+              {
+                handleId: entry.handleId,
+                pid: entry.pid,
+                windowId: entry.windowId,
+                windowBounds: entry.windowBounds,
+                title: entry.title || undefined,
+                path: entry.path,
+                expectedRole: entry.rawRole,
+                expectedTitle: entry.titleText || entry.label || undefined,
+                action: 'AXPress',
+              },
+              settings
+            ),
             { signal: call.signal }
           );
           assertActive(call);
@@ -841,6 +1037,9 @@ export const createComputerReplManager = ({
           }
         }
 
+        if (entry.offscreen) {
+          entry = await ensureRefScrolledIntoView(entry, call);
+        }
         if (!entry.logicalCenter) {
           throw new Error(`Element ${entry.ref} has no screen frame for fallback click.`);
         }
@@ -848,7 +1047,7 @@ export const createComputerReplManager = ({
         recordAction(call, 'screen', `${count === 2 ? 'Double-click' : button === 'right' ? 'Right-click' : 'Click'} ${label}`);
         if (count >= 2 || physical) {
           const focused = await ensureTargetAppFocused(entry, call);
-          if (focused) await abortableSleep(40, call.signal);
+          if (focused) await abortableSleep(25, call.signal);
         }
         await driver.input(
           withAllowedApps(
@@ -869,6 +1068,7 @@ export const createComputerReplManager = ({
           ok: true,
           method: 'cgevent',
           ref: entry.ref,
+          label: entry.label,
           x: entry.logicalCenter.x,
           y: entry.logicalCenter.y,
           button,
@@ -949,26 +1149,53 @@ export const createComputerReplManager = ({
         if (targetWindow) session.lastWindow = targetWindow;
       }
 
-      let shot = null;
-      if (wantScreenshot) {
-        const captureTarget = hasDisplayId
-          ? { displayId: opts.displayId }
-          : targetWindow
-            ? { windowId: targetWindow.windowId }
-            : {};
-        shot = await doCapture(call, {
-          ...captureTarget,
-          region: opts?.region,
-          regionSpace: opts?.regionSpace,
-          maxEdge: opts?.maxEdge,
-          format: opts?.format,
-          quality: opts?.quality,
-        });
-      }
+      const prevSnapshot = opts?.diff === true ? session.refStore.getLatestSnapshot() : null;
+      const captureTarget = hasDisplayId
+        ? { displayId: opts.displayId }
+        : targetWindow
+          ? { windowId: targetWindow.windowId }
+          : {};
+
+      // Run screenshot capture and AX tree read concurrently to cut snapshot latency in half.
+      const capturePromise = wantScreenshot
+        ? doCapture(call, {
+            ...captureTarget,
+            region: opts?.region,
+            regionSpace: opts?.regionSpace,
+            maxEdge: opts?.maxEdge,
+            format: opts?.format,
+            quality: opts?.quality,
+          })
+        : Promise.resolve(null);
+
+      const axPromise =
+        wantAx && targetWindow
+          ? driver.ax({
+              pid: targetWindow.pid,
+              windowId: targetWindow.windowId,
+              windowBounds: targetWindow.bounds,
+              title: targetWindow.title || undefined,
+              maxNodes: opts?.maxNodes,
+              maxDepth: opts?.maxDepth,
+              deadlineMs: opts?.deadlineMs,
+              interactiveOnly: opts?.interactiveOnly === true,
+              visibleOnly: opts?.visibleOnly === true,
+              includePopups: opts?.includePopups !== false,
+              signal: call.signal,
+            })
+          : Promise.resolve(null);
+
+      const [shot, axRes] = await Promise.all([capturePromise, axPromise]);
+      assertActive(call);
 
       const notes = [];
       if (shot?.suppressed && shot.warning) {
         notes.push(shot.warning);
+      }
+      if (targetWindow && isChromiumBrowserWindow(targetWindow) && isChromeBridgeConnected()) {
+        notes.push(
+          '(Tip: Durango Browser Bridge is connected to Chrome — prefer `browser_*` tools like `browser_fill`, `browser_upload`, `browser_batch`, `browser_run` for web pages; use `computer_*` only for native OS dialogs.)'
+        );
       }
 
       if (!wantAx || !targetWindow) {
@@ -992,22 +1219,35 @@ export const createComputerReplManager = ({
         };
       }
 
-      const axRes = await driver.ax({
-        pid: targetWindow.pid,
-        windowId: targetWindow.windowId,
-        windowBounds: targetWindow.bounds,
-        title: targetWindow.title || undefined,
-        maxNodes: opts?.maxNodes,
-        maxDepth: opts?.maxDepth,
-        deadlineMs: opts?.deadlineMs,
-        interactiveOnly: opts?.interactiveOnly === true,
-        signal: call.signal,
-      });
-      assertActive(call);
-
       // Scrub secrets BEFORE buildAxSnapshot truncates values to VALUE_MAX / maxChars.
-      const scrubbedNodes = redactSecrets(axRes.nodes, { alsoValues: call.usedSecrets });
+      let scrubbedNodes = redactSecrets(axRes.nodes, { alsoValues: call.usedSecrets });
       const scrubbedTitle = redactSecrets(axRes.title || targetWindow.title, { alsoValues: call.usedSecrets });
+
+      // Optional / auto Vision OCR fusion when AX tree is sparse (canvas/Electron/Figma/PDF)
+      const wantOcr = opts?.ocr === true || (opts?.ocr === 'auto' && Array.isArray(scrubbedNodes) && scrubbedNodes.length < 6);
+      let ocrUsed = false;
+      if (
+        wantOcr &&
+        typeof driver.ocr === 'function' &&
+        !checkSensitiveCapture({ windowId: targetWindow.windowId })
+      ) {
+        try {
+          const ocrRes = await driver.ocr({
+            windowId: targetWindow.windowId,
+            fast: opts?.ocrFast !== false,
+            maxAgeMs: 500,
+            signal: call.signal,
+          });
+          assertActive(call);
+          if (ocrRes?.ok && Array.isArray(ocrRes.items) && ocrRes.items.length > 0) {
+            const scrubbedOcr = redactSecrets(ocrRes.items, { alsoValues: call.usedSecrets });
+            scrubbedNodes = mergeOcrNodes(scrubbedNodes, scrubbedOcr);
+            ocrUsed = true;
+          }
+        } catch (err) {
+          if (call.signal?.aborted) throw err;
+        }
+      }
 
       const snap = buildAxSnapshot({
         app: axRes.app || targetWindow.app,
@@ -1022,13 +1262,26 @@ export const createComputerReplManager = ({
           (shot && !shot.suppressed ? shot.captureMeta : null) ??
           (session.captureMeta?.windowId === targetWindow.windowId ? session.captureMeta : null),
         interactiveOnly: opts?.interactiveOnly === true,
+        visibleOnly: opts?.visibleOnly === true,
         maxChars: opts?.maxChars,
         refStore: session.refStore,
+        ephemeral: opts?.ephemeral === true,
         notes,
       });
 
+      let renderedText = snap.text;
+      let isDiff = false;
+      if (opts?.diff === true && prevSnapshot && opts?.ephemeral !== true) {
+        const diffed = diffAxSnapshots(prevSnapshot, snap, { maxChars: opts?.maxChars });
+        renderedText = diffed.text;
+        isDiff = diffed.isDiff;
+      }
+
       return {
-        text: snap.text,
+        text: renderedText,
+        fullText: snap.text,
+        isDiff,
+        ocrUsed,
         refs: snap.refs.map(summarizeRef),
         window: { ...snap.window },
         truncated: snap.truncated,
@@ -1275,14 +1528,27 @@ export const createComputerReplManager = ({
             typeof targetOrCoords === 'object' &&
             !targetOrCoords.ref &&
             !isFiniteNumber(targetOrCoords.x) &&
+            !isSemanticQueryTarget(targetOrCoords) &&
             (targetOrCoords.direction !== undefined ||
               isFiniteNumber(targetOrCoords.dx) ||
-              isFiniteNumber(targetOrCoords.dy))
+              isFiniteNumber(targetOrCoords.dy) ||
+              targetOrCoords.intoView === true)
           ) {
             options = targetOrCoords;
             target = null;
           }
-          const resolved = resolveTarget(target, { allowNull: true });
+          const resolved = await resolveTargetWithSemantics(call, target, { allowNull: true });
+          if (resolved?.kind === 'ref' && options?.intoView === true) {
+            await verifyLiveRefScope(resolved.entry, settings, call);
+            recordAction(call, 'background', `Scroll into view ${resolved.entry.label || resolved.entry.ref}`);
+            const updated = await ensureRefScrolledIntoView({ ...resolved.entry, offscreen: true }, call);
+            return {
+              ok: true,
+              method: 'ax-scroll-into-view',
+              ref: updated.ref,
+              frame: updated.frame,
+            };
+          }
           let point;
           if (resolved?.kind === 'ref') {
             point = resolved.entry.logicalCenter;
@@ -1328,6 +1594,19 @@ export const createComputerReplManager = ({
           if (opts?.ref) {
             entry = session.refStore.resolve(opts.ref);
             await verifyLiveRefScope(entry, settings, call);
+          } else if (opts?.query !== undefined || opts?.name !== undefined || opts?.role !== undefined || opts?.title !== undefined) {
+            const resolved = await resolveTargetWithSemantics(call, {
+              query: opts.query,
+              name: opts.name,
+              title: opts.title,
+              role: opts.role,
+              editable: opts.editable,
+              nth: opts.nth,
+              windowId: opts.windowId,
+              app: opts.app,
+            });
+            entry = resolved.entry;
+            await verifyLiveRefScope(entry, settings, call);
           } else {
             await verifyLiveActiveAppScope(settings, call);
           }
@@ -1351,11 +1630,11 @@ export const createComputerReplManager = ({
 
           const canAxSetValue =
             entry &&
+            entry.source !== 'ocr' &&
             entry.editable &&
             opts?.paste !== true &&
             opts?.physical !== true &&
-            Array.isArray(entry.path) &&
-            entry.path.length > 0;
+            ((Array.isArray(entry.path) && entry.path.length > 0) || Number.isInteger(entry.handleId));
 
           if (canAxSetValue) {
             let nextValue = resolvedText;
@@ -1365,15 +1644,19 @@ export const createComputerReplManager = ({
               // Never reconstruct replacement text from the 200-char truncated `entry.value`.
               if (typeof driver.axGetValue === 'function') {
                 const valRes = await driver.axGetValue(
-                  {
-                    pid: entry.pid,
-                    windowId: entry.windowId,
-                    windowBounds: entry.windowBounds,
-                    title: entry.title || undefined,
-                    path: entry.path,
-                    expectedRole: entry.rawRole,
-                    expectedTitle: entry.titleText || entry.label || undefined,
-                  },
+                  withAllowedApps(
+                    {
+                      handleId: entry.handleId,
+                      pid: entry.pid,
+                      windowId: entry.windowId,
+                      windowBounds: entry.windowBounds,
+                      title: entry.title || undefined,
+                      path: entry.path,
+                      expectedRole: entry.rawRole,
+                      expectedTitle: entry.titleText || entry.label || undefined,
+                    },
+                    settings
+                  ),
                   { signal: call.signal }
                 );
                 assertActive(call);
@@ -1397,16 +1680,20 @@ export const createComputerReplManager = ({
             if (!skipAxSetValue) {
               recordAction(call, 'background', `Set value on ${entry.role} "${entry.label || entry.ref}"`);
               const axRes = await driver.axSetValue(
-                {
-                  pid: entry.pid,
-                  windowId: entry.windowId,
-                  windowBounds: entry.windowBounds,
-                  title: entry.title || undefined,
-                  path: entry.path,
-                  expectedRole: entry.rawRole,
-                  expectedTitle: entry.titleText || entry.label || undefined,
-                  value: nextValue,
-                },
+                withAllowedApps(
+                  {
+                    handleId: entry.handleId,
+                    pid: entry.pid,
+                    windowId: entry.windowId,
+                    windowBounds: entry.windowBounds,
+                    title: entry.title || undefined,
+                    path: entry.path,
+                    expectedRole: entry.rawRole,
+                    expectedTitle: entry.titleText || entry.label || undefined,
+                    value: nextValue,
+                  },
+                  settings
+                ),
                 { signal: call.signal }
               );
               assertActive(call);
@@ -1417,16 +1704,20 @@ export const createComputerReplManager = ({
                   const supportsAxConfirm = Array.isArray(entry.actions) && entry.actions.includes('AXConfirm');
                   const confirmed = supportsAxConfirm
                     ? await driver.axAction(
-                        {
-                          pid: entry.pid,
-                          windowId: entry.windowId,
-                          windowBounds: entry.windowBounds,
-                          title: entry.title || undefined,
-                          path: entry.path,
-                          expectedRole: entry.rawRole,
-                          expectedTitle: entry.titleText || entry.label || undefined,
-                          action: 'AXConfirm',
-                        },
+                        withAllowedApps(
+                          {
+                            handleId: entry.handleId,
+                            pid: entry.pid,
+                            windowId: entry.windowId,
+                            windowBounds: entry.windowBounds,
+                            title: entry.title || undefined,
+                            path: entry.path,
+                            expectedRole: entry.rawRole,
+                            expectedTitle: entry.titleText || entry.label || undefined,
+                            action: 'AXConfirm',
+                          },
+                          settings
+                        ),
                         { signal: call.signal }
                       )
                     : null;
@@ -1443,7 +1734,7 @@ export const createComputerReplManager = ({
                   } else {
                     submitMethod = 'enter';
                     const focused = await ensureTargetAppFocused(entry, call);
-                    if (focused) await abortableSleep(40, call.signal);
+                    if (focused) await abortableSleep(25, call.signal);
                     if (entry.logicalCenter) {
                       await driver.input(
                         withAllowedApps(
@@ -1452,7 +1743,7 @@ export const createComputerReplManager = ({
                         ),
                         { signal: call.signal }
                       );
-                      await abortableSleep(40, call.signal);
+                      await abortableSleep(25, call.signal);
                     }
                     await driver.input(
                       withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings),
@@ -1485,10 +1776,72 @@ export const createComputerReplManager = ({
             }
           }
 
+          if (entry?.offscreen) {
+            entry = await ensureRefScrolledIntoView(entry, call);
+          }
+
+          const shouldUsePaste =
+            opts?.paste === true ||
+            (opts?.paste !== false &&
+              opts?.physical !== true &&
+              (resolvedText.length >= AUTO_PASTE_MIN_LENGTH || /[\r\n]/.test(resolvedText)) &&
+              typeof driver.clipboardGet === 'function' &&
+              typeof driver.clipboardSet === 'function');
+
           recordAction(call, 'screen', usedSecret ? 'Type [secret]' : `Type ${resolvedText.length} chars`);
+
+          // Fast path: execute focus + click + clear + paste/type + submit in ONE native daemon RPC.
+          if (
+            typeof driver.inputBatch === 'function' &&
+            typeof driver.isDaemonRunning === 'function' &&
+            driver.isDaemonRunning() &&
+            !usedSecret
+          ) {
+            const batchSteps = [];
+            if (entry?.pid) batchSteps.push({ op: 'focus', pid: entry.pid });
+            if (entry?.logicalCenter) {
+              batchSteps.push({ op: 'click', x: entry.logicalCenter.x, y: entry.logicalCenter.y, button: 'left', count: 1 });
+              batchSteps.push({ op: 'sleep', ms: 20 });
+            }
+            if (opts?.clear === true) {
+              batchSteps.push({ op: 'press', key: 'a', modifiers: ['cmd'] });
+              batchSteps.push({ op: 'press', key: 'Backspace', modifiers: [] });
+            }
+            if (shouldUsePaste) {
+              batchSteps.push({ op: 'paste', text: resolvedText });
+            } else {
+              batchSteps.push({
+                op: 'type',
+                text: resolvedText,
+                ...(Number.isFinite(opts?.delayMs) ? { delayMs: opts.delayMs } : {}),
+              });
+            }
+            if (opts?.submit === true) {
+              batchSteps.push({ op: 'sleep', ms: 20 });
+              batchSteps.push({ op: 'press', key: 'Enter', modifiers: [] });
+            }
+            const batchRes = await driver.inputBatch(
+              withAllowedApps({ steps: batchSteps }, settings),
+              { signal: call.signal }
+            );
+            assertActive(call);
+            if (batchRes?.ok) {
+              const markedSensitive = noteSensitiveIfNeeded();
+              return {
+                ok: true,
+                method: shouldUsePaste ? 'paste' : 'cgevent',
+                batched: true,
+                ...(entry ? { ref: entry.ref } : {}),
+                length: resolvedText.length,
+                secret: usedSecret,
+                ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
+              };
+            }
+          }
+
           if (entry) {
             const focused = await ensureTargetAppFocused(entry, call);
-            if (focused) await abortableSleep(40, call.signal);
+            if (focused) await abortableSleep(25, call.signal);
           }
           if (entry?.logicalCenter) {
             await driver.input(
@@ -1499,7 +1852,7 @@ export const createComputerReplManager = ({
               { signal: call.signal }
             );
             assertActive(call);
-            await abortableSleep(40, call.signal);
+            await abortableSleep(25, call.signal);
           }
           if (opts?.clear === true) {
             await driver.input(withAllowedApps({ op: 'press', key: 'a', modifiers: ['cmd'] }, settings), {
@@ -1513,7 +1866,7 @@ export const createComputerReplManager = ({
 
           let usedMethod = 'cgevent';
           let pasteFallbackReason = null;
-          if (opts?.paste === true) {
+          if (shouldUsePaste) {
             let previousClipboard = null;
             let hasNonText = false;
             try {
@@ -1580,7 +1933,7 @@ export const createComputerReplManager = ({
           const markedSensitive = noteSensitiveIfNeeded();
 
           if (opts?.submit === true) {
-            await abortableSleep(30, call.signal);
+            await abortableSleep(25, call.signal);
             await driver.input(withAllowedApps({ op: 'press', key: 'Enter', modifiers: [] }, settings), {
               signal: call.signal,
             });
@@ -1596,6 +1949,226 @@ export const createComputerReplManager = ({
             ...(pasteFallbackReason ? { pasteFallbackReason } : {}),
             ...(markedSensitive ? { sensitiveWindowWarning: true } : {}),
           };
+        }
+
+        case 'fill': {
+          const fields = args[0];
+          const opts = args[1] ?? {};
+          assertMutating(call);
+          if (!Array.isArray(fields) || fields.length === 0) {
+            throw new Error('computer.fill requires a non-empty array of field specs.');
+          }
+          const results = [];
+          for (const field of fields) {
+            if (!field || typeof field !== 'object') {
+              throw new Error('Each field in computer.fill must be an object.');
+            }
+            const value = field.value ?? field.text ?? '';
+            const typeOpts = {
+              ...(field.ref ? { ref: field.ref } : {}),
+              ...(field.query !== undefined ? { query: field.query } : {}),
+              ...(field.name !== undefined ? { name: field.name } : {}),
+              ...(field.title !== undefined ? { title: field.title } : {}),
+              ...(field.role !== undefined ? { role: field.role } : {}),
+              ...(Number.isInteger(field.nth) ? { nth: field.nth } : {}),
+              clear: field.clear !== false,
+              ...(field.paste !== undefined ? { paste: field.paste } : {}),
+              ...(field.physical === true ? { physical: true } : {}),
+              ...(field.submit === true ? { submit: true } : {}),
+            };
+            const res = await dispatchRpc(call, 'type', [String(value), typeOpts]);
+            results.push(res);
+          }
+          if (opts?.submit === true && !fields[fields.length - 1]?.submit) {
+            await dispatchRpc(call, 'press', ['Enter']);
+          }
+          return { ok: true, filled: results.length, results };
+        }
+
+        case 'select': {
+          const target = args[0];
+          const value = args[1];
+          const opts = args[2] ?? {};
+          assertMutating(call);
+          const optionText = String(value ?? '').trim();
+          if (!optionText) throw new Error('computer.select requires an option value/label to select.');
+
+          const clickRes = await doClick(call, target, {
+            physical: opts?.physical === true,
+            windowId: opts?.windowId,
+            app: opts?.app,
+          });
+          await abortableSleep(Number.isFinite(opts?.delayMs) ? opts.delayMs : 150, call.signal);
+          await doSnapshot(call, {
+            windowId: opts?.windowId ?? session.lastWindow?.windowId,
+            app: opts?.app,
+            ax: true,
+            screenshot: false,
+            includePopups: true,
+          });
+          const latest = session.refStore.getLatestSnapshot();
+          const popupHits = resolveSemanticTarget(latest, { query: optionText, popup: true });
+          const hits = popupHits.length > 0 ? popupHits : resolveSemanticTarget(latest, { query: optionText });
+          if (hits.length === 0) {
+            // Fallback: type the option prefix + Enter (works on native macOS PopUpButton & HTML select)
+            await dispatchRpc(call, 'type', [optionText, { physical: true, submit: true }]);
+            return { ok: true, method: 'type-select', opened: clickRes, selected: optionText };
+          }
+          const pickRes = await doClick(call, hits[0].ref, { physical: opts?.physical === true });
+          return { ok: true, method: 'popup-click', opened: clickRes, selected: hits[0].label, click: pickRes };
+        }
+
+        case 'menu': {
+          const menuPath = args[0];
+          const opts = args[1] ?? {};
+          const settings = assertMutating(call);
+          const pathList = Array.isArray(menuPath)
+            ? menuPath.map((s) => String(s).trim()).filter(Boolean)
+            : typeof menuPath === 'string'
+              ? menuPath.split('>').map((s) => s.trim()).filter(Boolean)
+              : [];
+          if (pathList.length === 0) {
+            throw new Error('computer.menu requires a menu path array (e.g. ["File", "Save…"]).');
+          }
+          if (typeof driver.menu !== 'function') {
+            throw new Error('Native menu bar automation is not supported by this helper driver.');
+          }
+          const pid = Number.isInteger(opts?.pid) ? opts.pid : session.lastWindow?.pid;
+          const bundleId = opts?.bundleId ?? session.lastWindow?.bundleId;
+          const name = opts?.name ?? session.lastWindow?.app;
+          if (settings.scopeMode === 'allowed-apps') {
+            assertAllowedDescriptor({ app: name, bundleId }, settings);
+          }
+          recordAction(call, 'background', `Menu ${pathList.join(' → ')}`);
+          const res = await driver.menu(
+            withAllowedApps({ pid, bundleId, name, path: pathList }, settings),
+            { signal: call.signal }
+          );
+          assertActive(call);
+          return { ok: true, path: pathList, ...(res && typeof res === 'object' ? res : {}) };
+        }
+
+        case 'selectFile': {
+          const rawPaths = args[0];
+          const opts = args[1] ?? {};
+          const settings = assertMutating(call);
+          const paths = Array.isArray(rawPaths) ? rawPaths.map(String).filter(Boolean) : rawPaths ? [String(rawPaths)] : [];
+          if (paths.length === 0) {
+            throw new Error('computer.selectFile requires a file path or array of paths.');
+          }
+          if (typeof driver.selectFile !== 'function') {
+            throw new Error('Native file picker automation is not supported by this helper driver.');
+          }
+          const pid = Number.isInteger(opts?.pid) ? opts.pid : session.lastWindow?.pid;
+          const windowId = Number.isInteger(opts?.windowId) ? opts.windowId : session.lastWindow?.windowId;
+          if (settings.scopeMode === 'allowed-apps') {
+            await verifyLiveActiveAppScope(settings, call);
+          }
+          recordAction(call, 'screen', `Select file ${path.basename(paths[0])}`);
+          const res = await driver.selectFile(
+            withAllowedApps({ paths, pid, windowId }, settings),
+            { signal: call.signal }
+          );
+          assertActive(call);
+          return { ok: true, paths, ...(res && typeof res === 'object' ? res : {}) };
+        }
+
+        case 'ocr': {
+          const opts = args[0] ?? {};
+          assertActive(call);
+          if (typeof driver.ocr !== 'function') {
+            throw new Error('Vision OCR is not supported by this helper driver.');
+          }
+          const windowId = opts?.windowId ?? session.lastWindow?.windowId;
+          const sensitive = checkSensitiveCapture({ windowId, displayId: opts?.displayId });
+          if (sensitive) {
+            return { ok: false, suppressed: true, warning: sensitive, items: [] };
+          }
+          const res = await driver.ocr({
+            windowId: opts?.displayId !== undefined ? undefined : windowId,
+            displayId: opts?.displayId,
+            region: opts?.region,
+            regionSpace: opts?.regionSpace,
+            fast: opts?.fast !== false,
+            maxAgeMs: opts?.maxAgeMs ?? 250,
+            signal: call.signal,
+          });
+          assertActive(call);
+          const scrubbedItems = redactSecrets(res?.items ?? [], { alsoValues: call.usedSecrets });
+          return { ok: true, items: scrubbedItems, logicalBounds: res?.logicalBounds ?? null };
+        }
+
+        case 'locate': {
+          const description = args[0];
+          const opts = args[1] ?? {};
+          assertActive(call);
+          const queryText = String(description ?? '').trim();
+          if (!queryText) throw new Error('computer.locate requires a non-empty target description.');
+          if (typeof locateTarget !== 'function') {
+            // Local AX + OCR fallback when no spatial grounder is injected
+            let latest = session.refStore.getLatestSnapshot();
+            if (!latest) {
+              await doSnapshot(call, {
+                windowId: opts?.windowId ?? session.lastWindow?.windowId,
+                app: opts?.app,
+                ax: true,
+                screenshot: false,
+                ocr: 'auto',
+              });
+              latest = session.refStore.getLatestSnapshot();
+            }
+            const hits = resolveSemanticTarget(latest, queryText);
+            if (hits.length > 0 && hits[0].logicalCenter) {
+              return {
+                ok: true,
+                found: true,
+                source: hits[0].source || 'ax',
+                ref: hits[0].ref,
+                x: hits[0].logicalCenter.x,
+                y: hits[0].logicalCenter.y,
+                label: hits[0].label,
+                confidence: 0.95,
+              };
+            }
+            return { ok: true, found: false, reason: 'not_found' };
+          }
+          const targetWindowId = opts?.windowId ?? session.lastWindow?.windowId;
+          const isSensitive = Boolean(checkSensitiveCapture({ windowId: targetWindowId, displayId: opts?.displayId }));
+          return locateTarget({
+            description: queryText,
+            snapshot: session.refStore.getLatestSnapshot(),
+            isSensitive,
+            model: opts?.model ?? null,
+            signal: call.signal,
+            captureFrame: async () => {
+              const shot = await doCapture(call, {
+                ...(opts?.displayId !== undefined ? { displayId: opts.displayId } : targetWindowId ? { windowId: targetWindowId } : {}),
+                maxEdge: opts?.maxEdge ?? 1280,
+                maxAgeMs: 250,
+                attachToCall: false,
+              });
+              if (shot.suppressed) return null;
+              return {
+                data: shot.data,
+                mimeType: shot.mimeType,
+                imageWidth: shot.width,
+                imageHeight: shot.height,
+                logicalBounds: shot.logicalBounds,
+              };
+            },
+            runOcr:
+              typeof driver.ocr === 'function'
+                ? async () => {
+                    const ocrRes = await driver.ocr({
+                      ...(opts?.displayId !== undefined ? { displayId: opts.displayId } : targetWindowId ? { windowId: targetWindowId } : {}),
+                      fast: true,
+                      maxAgeMs: 250,
+                      signal: call.signal,
+                    });
+                    return Array.isArray(ocrRes?.items) ? redactSecrets(ocrRes.items, { alsoValues: call.usedSecrets }) : [];
+                  }
+                : null,
+          });
         }
 
         case 'press': {
@@ -1671,15 +2244,30 @@ export const createComputerReplManager = ({
               });
               if (matched) return matched;
             } else {
-              await doSnapshot(call, {
+              // Poll ephemerally so failed waitFor checks don't wipe out refs held by the script.
+              const polled = await doSnapshot(call, {
                 windowId: opts?.windowId ?? session.lastWindow?.windowId,
                 app: opts?.app,
                 ax: true,
                 screenshot: false,
+                ephemeral: true,
               });
-              const latest = session.refStore.getLatestSnapshot();
-              const hits = findNodes(latest, matchOrFn);
-              if (hits.length > 0) return summarizeRef(hits[0]);
+              const hits = resolveSemanticTarget(
+                { refs: polled.refs, items: polled.refs },
+                matchOrFn
+              );
+              if (hits.length > 0) {
+                // Commit fresh refs into refStore only once the match is found.
+                await doSnapshot(call, {
+                  windowId: opts?.windowId ?? session.lastWindow?.windowId,
+                  app: opts?.app,
+                  ax: true,
+                  screenshot: false,
+                });
+                const latest = session.refStore.getLatestSnapshot();
+                const committedHits = resolveSemanticTarget(latest, matchOrFn);
+                return summarizeRef(committedHits[0] ?? hits[0]);
+              }
             }
 
             const remaining = deadline - Date.now();
@@ -1833,6 +2421,11 @@ export const createComputerReplManager = ({
     session.ensureWorker = ensureWorker;
     session.killWorker = killWorker;
     session.latestRefsJson = latestRefsJson;
+    session.dispatchRpc = dispatchRpc;
+    session.doSnapshot = doSnapshot;
+    session.doCapture = doCapture;
+    session.fetchLiveWindows = fetchLiveWindows;
+    session.checkSensitiveCapture = checkSensitiveCapture;
 
     sessions.set(threadId, session);
     return session;
@@ -2157,8 +2750,150 @@ export const createComputerReplManager = ({
     }
   };
 
+  const runInSession = async (
+    threadId,
+    fn,
+    { timeoutMs = DEFAULT_REPL_TIMEOUT_MS, accessMode = 'full-access', signal } = {}
+  ) => {
+    let session = getOrCreateSession(threadId, { reset: false });
+    let releaseTurn;
+    try {
+      releaseTurn = await waitForQueueTurn(session, signal);
+    } catch (err) {
+      return { ok: false, error: err?.message ?? String(err), text: `Error: ${err?.message ?? String(err)}`, images: [] };
+    }
+    if (sessions.get(threadId) !== session) {
+      releaseTurn();
+      session = getOrCreateSession(threadId, { reset: false });
+      releaseTurn = await waitForQueueTurn(session, signal);
+    }
+    const clampedTimeout = clampTimeout(timeoutMs);
+    const callId = crypto.randomUUID();
+    const abortController = new AbortController();
+    const abortWith = (message, codeName) => {
+      if (!abortController.signal.aborted) {
+        const err = new Error(message);
+        err.code = codeName;
+        abortController.abort(err);
+      }
+    };
+    const onExternalAbort = () =>
+      abortWith(signal?.reason?.message || 'Desktop Control action cancelled.', signal?.reason?.code || 'ABORTED');
+    if (signal?.aborted) onExternalAbort();
+    else if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
+
+    const unsubscribeTakeover = takeover
+      ? takeover.onTakeover((reason) => {
+          abortWith(`Paused: user took over (${reason}).`, 'TAKEOVER_PAUSED');
+        })
+      : () => {};
+
+    const timeoutTimer = setTimeout(() => {
+      abortWith(`Desktop Control timed out after ${clampedTimeout}ms.`, 'REPL_TIMEOUT');
+    }, clampedTimeout);
+    timeoutTimer.unref?.();
+
+    const call = {
+      callId,
+      accessMode,
+      abortController,
+      signal: abortController.signal,
+      logs: [],
+      images: [],
+      actionsPerformed: [],
+      usedSecrets: [],
+      inFlightRpcs: 0,
+      resolveWorkerResult: null,
+    };
+    session.activeCalls.set(callId, call);
+    try {
+      const value = await fn({
+        session,
+        call,
+        signal: call.signal,
+        dispatch: (method, args = []) => session.dispatchRpc(call, method, args),
+        getSnapshot: async (opts = {}) => {
+          const latest = session.refStore.getLatestSnapshot();
+          if (opts.cached === true && latest && (!opts.windowId || latest.window?.windowId === opts.windowId)) {
+            return latest;
+          }
+          await session.doSnapshot(call, {
+            windowId: opts.windowId ?? session.lastWindow?.windowId,
+            app: opts.app,
+            ax: true,
+            screenshot: opts.screenshot === true,
+            ocr: opts.ocr,
+            diff: opts.diff === true,
+            interactiveOnly: opts.interactiveOnly === true,
+            visibleOnly: opts.visibleOnly === true,
+            maxChars: opts.maxChars,
+          });
+          return session.refStore.getLatestSnapshot();
+        },
+        getWindows: async (opts = {}) => {
+          const { windows } = await session.fetchLiveWindows(call, opts);
+          return windows;
+        },
+        captureFrame: async (opts = {}) => {
+          const targetWinId = opts.windowId ?? session.lastWindow?.windowId;
+          const shot = await session.doCapture(call, {
+            ...(opts.displayId !== undefined ? { displayId: opts.displayId } : targetWinId ? { windowId: targetWinId } : {}),
+            maxEdge: opts.maxEdge ?? 1280,
+            maxAgeMs: opts.maxAgeMs ?? 250,
+            attachToCall: false,
+          });
+          if (shot.suppressed) return null;
+          return {
+            data: shot.data,
+            mimeType: shot.mimeType,
+            imageWidth: shot.width,
+            imageHeight: shot.height,
+            logicalBounds: shot.logicalBounds,
+          };
+        },
+        runOcr: async (opts = {}) => {
+          const res = await session.dispatchRpc(call, 'ocr', [opts]);
+          return Array.isArray(res?.items) ? res.items : [];
+        },
+        isSensitive: (opts = {}) =>
+          Boolean(session.checkSensitiveCapture({ windowId: opts.windowId ?? session.lastWindow?.windowId, displayId: opts.displayId })),
+      });
+      return redactSecrets(
+        {
+          ok: true,
+          value,
+          images: call.images,
+          actionsPerformed: call.actionsPerformed,
+        },
+        { alsoValues: call.usedSecrets }
+      );
+    } catch (error) {
+      const errMsg = redactSecrets(error?.message ?? String(error), { alsoValues: call.usedSecrets });
+      return {
+        ok: false,
+        error: errMsg,
+        errorCode: error?.code,
+        text: `Error: ${errMsg}`,
+        images: call.images,
+        actionsPerformed: call.actionsPerformed,
+      };
+    } finally {
+      clearTimeout(timeoutTimer);
+      unsubscribeTakeover();
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      if (!abortController.signal.aborted) {
+        const endErr = new Error('Desktop Control invocation ended.');
+        endErr.code = 'CALL_ENDED';
+        abortController.abort(endErr);
+      }
+      session.activeCalls.delete(callId);
+      releaseTurn();
+    }
+  };
+
   return {
     run,
+    runInSession,
     getSession: (threadId) => sessions.get(threadId) ?? null,
     getOrCreateSession,
     disposeThread,

@@ -56,7 +56,7 @@ function runComputerReplWorker(req) {
   const bootstrapFn = new vm.Script(
     `(function (__host) {
       'use strict';
-      const RECOGNIZED_FIND_KEYS = ['role', 'title', 'value', 'text', 'editable', 'enabled', 'focused', 'action'];
+      const RECOGNIZED_FIND_KEYS = ['query', 'role', 'name', 'title', 'value', 'text', 'editable', 'enabled', 'focused', 'action', 'popup', 'source', 'offscreen', 'nth'];
       let cachedRefs = [];
 
       const isRegExpLike = (v) => {
@@ -84,9 +84,10 @@ function runComputerReplWorker(req) {
           return re.test(text);
         }
         if (typeof matcher === 'string') {
-          const needle = matcher.trim().toLowerCase();
-          if (!needle) return true;
-          return text.toLowerCase().includes(needle);
+          const clauses = matcher.split('|').map((c) => c.trim()).filter(Boolean);
+          if (clauses.length === 0) return true;
+          const lower = text.toLowerCase();
+          return clauses.some((clause) => lower.includes(clause.toLowerCase()));
         }
         return false;
       };
@@ -208,10 +209,26 @@ function runComputerReplWorker(req) {
         }
         return cachedRefs
           .filter((item) => {
+            if (query.query !== undefined) {
+              const ok =
+                matchesMatcher(item.label, query.query) ||
+                matchesMatcher(item.titleText, query.query) ||
+                matchesMatcher(item.description, query.query) ||
+                matchesMatcher(item.value, query.query) ||
+                matchesMatcher(item.role, query.query);
+              if (!ok) return false;
+            }
             if (query.role !== undefined) {
               if (!matchesMatcher(item.role, query.role) && !matchesMatcher(item.rawRole, query.role)) {
                 return false;
               }
+            }
+            if (query.name !== undefined) {
+              const ok =
+                matchesMatcher(item.label, query.name) ||
+                matchesMatcher(item.titleText, query.name) ||
+                matchesMatcher(item.description, query.name);
+              if (!ok) return false;
             }
             if (query.title !== undefined) {
               const ok =
@@ -234,6 +251,9 @@ function runComputerReplWorker(req) {
             if (typeof query.editable === 'boolean' && item.editable !== query.editable) return false;
             if (typeof query.enabled === 'boolean' && item.enabled !== query.enabled) return false;
             if (typeof query.focused === 'boolean' && item.focused !== query.focused) return false;
+            if (typeof query.popup === 'boolean' && Boolean(item.popup) !== query.popup) return false;
+            if (typeof query.offscreen === 'boolean' && Boolean(item.offscreen) !== query.offscreen) return false;
+            if (query.source !== undefined && !matchesMatcher(item.source || 'ax', query.source)) return false;
             if (query.action !== undefined) {
               const actions = Array.isArray(item.actions) ? item.actions : [];
               if (!actions.some((action) => matchesMatcher(action, query.action))) return false;
@@ -299,6 +319,12 @@ function runComputerReplWorker(req) {
         drag(from, to, opts) { return callRpc('drag', [from, to, opts]); },
         scroll(targetOrCoords, opts) { return callRpc('scroll', [targetOrCoords, opts]); },
         type(text, opts) { return callRpc('type', [text, opts]); },
+        fill(fields, opts) { return callRpc('fill', [fields, opts]); },
+        select(target, value, opts) { return callRpc('select', [target, value, opts]); },
+        menu(path, opts) { return callRpc('menu', [path, opts]); },
+        selectFile(paths, opts) { return callRpc('selectFile', [paths, opts]); },
+        ocr(opts) { return callRpc('ocr', [opts]); },
+        locate(description, opts) { return callRpc('locate', [description, opts]); },
         press(chord, opts) { return callRpc('press', opts !== undefined ? [chord, opts] : [chord]); },
         async waitFor(matchOrFn, opts) {
           if (typeof matchOrFn === 'function') {

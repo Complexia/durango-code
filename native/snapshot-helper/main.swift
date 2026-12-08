@@ -1,28 +1,41 @@
-// Durango Code SnapShot & macOS Computer Use helper (macOS).
+// Durango Code SnapShot & macOS Computer Use helper v3 (macOS).
 //
-// A small command-line tool the desktop app runs to inspect windows and
-// displays, capture screenshots, read and act on macOS accessibility trees,
-// synthesize tagged keyboard/mouse input, and watch for modifier triggers or
-// user takeover. Every command prints JSON lines on stdout and exits non-zero
-// only on bad usage; failures are reported as {"ok":false,"error":"…"}.
+// A small command-line tool and resident NDJSON daemon the desktop app runs to
+// inspect windows and displays, capture screenshots (ScreenCaptureKit on
+// macOS 14+ with in-memory frame caching), run Apple Vision OCR, read and act
+// on macOS accessibility trees (viewport-prioritized BFS, popup/sheet/menu
+// inspection, in-memory AXUIElement handles), synthesize tagged keyboard/mouse
+// input and compound batches, invoke menu bar items, drive file pickers, and
+// watch for modifier triggers or user takeover.
+//
+// Every command prints JSON lines on stdout and exits non-zero only on bad
+// usage; failures are reported as {"ok":false,"error":"…"}.
 //
 // Commands:
 //   version
 //   displays
 //   windows [--limit 200] [--app <nameOrBundleId>]
 //   capture --stdin-json
-//   ax --pid <pid> [--window-id <id>] [--window-bounds x,y,w,h] [--title <t>]
-//      [--max-nodes 2000] [--max-depth 40] [--deadline-ms 2500] [--interactive-only]
+//   ocr [--stdin-json] [--window-id <id>] [--display-id <id>] [--fast]
+//   ax [--stdin-json] --pid <pid> [--window-id <id>] [--window-bounds x,y,w,h]
+//      [--title <t>] [--max-nodes 2000] [--max-depth 40] [--deadline-ms 2500]
+//      [--interactive-only] [--visible-only] [--include-popups] [--no-popups]
 //   ax-action --stdin-json
 //   ax-set-value --stdin-json
+//   ax-get-value --stdin-json
+//   ax-scroll-into-view --stdin-json
 //   input --stdin-json [--dry-run]
+//   input-batch --stdin-json [--dry-run]
 //   app --stdin-json
+//   menu --stdin-json
+//   select-file --stdin-json
 //   clipboard-get
 //   clipboard-set --stdin-json
 //   watch-modifiers --pair shift [--interval-ms 50] [--parent-pid <pid>]
 //   watch-takeover [--parent-pid <pid>] [--mouse-threshold 28] [--interval-ms 40]
 //   trigger-steps --pair shift --polls L,LR,-,...
 //   takeover-steps --stdin-json
+//   serve [--parent-pid <pid>] [--mouse-threshold 28] [--interval-ms 40]
 //
 // Built by scripts/build-snapshot-helper.mjs. TCC (Screen Recording,
 // Accessibility) attributes this process to the app that launched it.
@@ -33,24 +46,63 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
+#if canImport(ScreenCaptureKit)
+import ScreenCaptureKit
+#endif
 
-let helperVersion = 2
-let helperCapabilities = ["snapshot", "cua", "ax-actions", "screencapture", "takeover-watch"]
+let helperVersion = 3
+let helperCapabilities = [
+  "snapshot",
+  "cua",
+  "ax-actions",
+  "screencapture",
+  "takeover-watch",
+  "daemon",
+  "screen-capture-kit",
+  "vision-ocr",
+  "ax-handles",
+  "ax-popups",
+  "compound-ops",
+]
 // Magic tag stamped onto synthetic CGEventSourceUserData ("DURANGO" in ASCII).
 let durangoSyntheticEventTag: Int64 = 0x445552414E474F
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
+let emitLock = NSLock()
+
 func emit(_ object: [String: Any]) {
-  guard JSONSerialization.isValidJSONObject(object),
-        let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-        let line = String(data: data, encoding: .utf8)
-  else {
-    print("{\"ok\":false,\"error\":\"unserializable output\"}")
-    return
+  let line: String
+  if JSONSerialization.isValidJSONObject(object),
+     let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+     let encoded = String(data: data, encoding: .utf8) {
+    line = encoded
+  } else {
+    line = "{\"ok\":false,\"error\":\"unserializable output\"}"
   }
-  print(line)
+  emitLock.lock()
+  fputs(line + "\n", stdout)
   fflush(stdout)
+  emitLock.unlock()
+}
+
+struct HelperError: Error {
+  let message: String
+  let extra: [String: Any]
+  let exitCode: Int32
+
+  init(_ message: String, extra: [String: Any] = [:], exitCode: Int32 = 0) {
+    self.message = message
+    self.extra = extra
+    self.exitCode = exitCode
+  }
+
+  func toDict() -> [String: Any] {
+    var payload: [String: Any] = ["ok": false, "error": message]
+    for (key, value) in extra { payload[key] = value }
+    return payload
+  }
 }
 
 func fail(_ message: String, extra: [String: Any] = [:], code: Int32 = 0) -> Never {
@@ -58,6 +110,20 @@ func fail(_ message: String, extra: [String: Any] = [:], code: Int32 = 0) -> Nev
   for (key, value) in extra { payload[key] = value }
   emit(payload)
   exit(code)
+}
+
+func runCLI(_ body: () throws -> [String: Any]) -> Never {
+  do {
+    let result = try body()
+    emit(result)
+    exit(0)
+  } catch let err as HelperError {
+    emit(err.toDict())
+    exit(err.exitCode)
+  } catch {
+    emit(["ok": false, "error": error.localizedDescription])
+    exit(0)
+  }
 }
 
 func readStdinJson() -> [String: Any] {
@@ -71,7 +137,29 @@ func readStdinJson() -> [String: Any] {
   return dict
 }
 
-// MARK: - Arguments
+final class SendableBox<T>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storage: T
+
+  init(_ value: T) {
+    self.storage = value
+  }
+
+  var value: T {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return storage
+    }
+    set {
+      lock.lock()
+      defer { lock.unlock() }
+      storage = newValue
+    }
+  }
+}
+
+// MARK: - Arguments & JSON helpers
 
 struct Arguments {
   var values: [String: [String]] = [:]
@@ -104,25 +192,46 @@ struct Arguments {
   }
 }
 
+func finite(_ value: Double) -> Double {
+  value.isFinite ? value : 0
+}
+
 func number(_ value: Any?) -> Double? {
-  if let n = value as? NSNumber { return n.doubleValue }
-  if let d = value as? Double { return d }
+  if let n = value as? NSNumber {
+    if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+    let d = n.doubleValue
+    return d.isFinite ? d : nil
+  }
+  if let d = value as? Double { return d.isFinite ? d : nil }
   if let i = value as? Int { return Double(i) }
   return nil
 }
 
 func intValue(_ value: Any?) -> Int? {
+  if let n = value as? NSNumber {
+    if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+    return n.intValue
+  }
   if let i = value as? Int { return i }
-  if let n = value as? NSNumber { return n.intValue }
+  return nil
+}
+
+func boolValue(_ value: Any?) -> Bool? {
+  if let b = value as? Bool {
+    if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+      return nil
+    }
+    return b
+  }
   return nil
 }
 
 func rectDict(_ rect: CGRect) -> [String: Double] {
   [
-    "x": Double(rect.origin.x),
-    "y": Double(rect.origin.y),
-    "width": Double(rect.size.width),
-    "height": Double(rect.size.height),
+    "x": finite(Double(rect.origin.x)),
+    "y": finite(Double(rect.origin.y)),
+    "width": finite(Double(rect.size.width)),
+    "height": finite(Double(rect.size.height)),
   ]
 }
 
@@ -138,6 +247,12 @@ func parseRect(_ raw: Any?) -> CGRect? {
     return CGRect(x: x, y: y, width: w, height: h)
   }
   return nil
+}
+
+// MARK: - version
+
+func handleVersion() -> [String: Any] {
+  ["ok": true, "version": helperVersion, "capabilities": helperCapabilities]
 }
 
 // MARK: - watch-modifiers
@@ -301,7 +416,7 @@ func displayIdContaining(_ rect: CGRect, displays: [DisplayInfo]) -> Int {
   return Int(CGMainDisplayID())
 }
 
-func displaysCommand() -> Never {
+func handleDisplays() -> [String: Any] {
   let list = collectDisplays().map { info -> [String: Any] in
     [
       "id": Int(info.id),
@@ -311,8 +426,7 @@ func displaysCommand() -> Never {
       "visibleBounds": rectDict(info.visibleBounds),
     ]
   }
-  emit(["ok": true, "displays": list])
-  exit(0)
+  return ["ok": true, "displays": list]
 }
 
 // MARK: - windows
@@ -336,12 +450,14 @@ func cgWindowInfo(windowId: Int) -> (pid: pid_t, title: String, appName: String,
   return (pid, title, appName, rect)
 }
 
-func windows(_ args: Arguments) -> Never {
+func handleWindows(payload: [String: Any]) throws -> [String: Any] {
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]]
-  else { fail("could not read the window list") }
-  let limit = max(1, min(500, args.int("limit", 200)))
-  let appFilter = args.string("app")?.lowercased()
+  else {
+    throw HelperError("could not read the window list")
+  }
+  let limit = max(1, min(500, intValue(payload["limit"]) ?? 200))
+  let appFilter = (payload["app"] as? String)?.lowercased()
   let displays = collectDisplays()
   let activePid = NSWorkspace.shared.frontmostApplication?.processIdentifier
   var apps: [pid_t: NSRunningApplication?] = [:]
@@ -394,11 +510,111 @@ func windows(_ args: Arguments) -> Never {
   }
   var output: [String: Any] = ["ok": true, "windows": result, "screenRecording": CGPreflightScreenCaptureAccess()]
   if let activePid { output["activePid"] = Int(activePid) }
-  emit(output)
-  exit(0)
+  return output
 }
 
-// MARK: - capture
+// MARK: - capture, ScreenCaptureKit, Frame Cache & Vision OCR
+
+struct CachedFrame {
+  let image: CGImage
+  let logicalBounds: CGRect
+  let scale: Double
+  let displayId: Int?
+  let windowId: Int?
+  let capturedAt: Date
+}
+
+final class CaptureFrameCache: @unchecked Sendable {
+  private let lock = NSLock()
+  private var entries: [String: CachedFrame] = [:]
+  private let defaultTTL: TimeInterval = 0.25 // 250ms
+  private let maxEntries = 8
+
+  func get(key: String, maxAgeMs: Int? = nil) -> CachedFrame? {
+    let ttl = maxAgeMs.map { Double(max(0, $0)) / 1000.0 } ?? defaultTTL
+    guard ttl > 0 else { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = entries[key] else { return nil }
+    if Date().timeIntervalSince(entry.capturedAt) <= ttl {
+      return entry
+    }
+    entries.removeValue(forKey: key)
+    return nil
+  }
+
+  func set(key: String, frame: CachedFrame) {
+    lock.lock()
+    defer { lock.unlock() }
+    entries[key] = frame
+    if entries.count > maxEntries {
+      let oldest = entries.min { $0.value.capturedAt < $1.value.capturedAt }?.key
+      if let oldest { entries.removeValue(forKey: oldest) }
+    }
+  }
+
+  func invalidateAll() {
+    lock.lock()
+    defer { lock.unlock() }
+    entries.removeAll()
+  }
+}
+
+let captureFrameCache = CaptureFrameCache()
+
+#if canImport(ScreenCaptureKit)
+@available(macOS 14.0, *)
+func captureWithScreenCaptureKit(windowId: Int?, displayId: Int?, scale: Double) -> CGImage? {
+  let contentSem = DispatchSemaphore(value: 0)
+  let contentBox = SendableBox<SCShareableContent?>(nil)
+  SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+    contentBox.value = content
+    contentSem.signal()
+  }
+  guard contentSem.wait(timeout: .now() + 2.0) == .success, let content = contentBox.value else {
+    return nil
+  }
+
+  let filter: SCContentFilter
+  let config = SCStreamConfiguration()
+  config.scalesToFit = true
+  config.showsCursor = false
+
+  if let windowId {
+    guard let scWin = content.windows.first(where: { Int($0.windowID) == windowId }) else {
+      return nil
+    }
+    let w = max(1, Int((Double(scWin.frame.width) * scale).rounded()))
+    let h = max(1, Int((Double(scWin.frame.height) * scale).rounded()))
+    config.width = w
+    config.height = h
+    config.ignoreShadowsSingleWindow = true
+    filter = SCContentFilter(desktopIndependentWindow: scWin)
+  } else if let displayId {
+    guard let scDisplay = content.displays.first(where: { Int($0.displayID) == displayId }) else {
+      return nil
+    }
+    let w = max(1, Int((Double(scDisplay.width) * scale).rounded()))
+    let h = max(1, Int((Double(scDisplay.height) * scale).rounded()))
+    config.width = w
+    config.height = h
+    filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+  } else {
+    return nil
+  }
+
+  let imageSem = DispatchSemaphore(value: 0)
+  let imageBox = SendableBox<CGImage?>(nil)
+  SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, _ in
+    imageBox.value = image
+    imageSem.signal()
+  }
+  guard imageSem.wait(timeout: .now() + 3.0) == .success else {
+    return nil
+  }
+  return imageBox.value
+}
+#endif
 
 func resizeImageIfNeeded(_ image: CGImage, maxEdge: Int) -> CGImage {
   let w = image.width
@@ -422,6 +638,23 @@ func resizeImageIfNeeded(_ image: CGImage, maxEdge: Int) -> CGImage {
   ctx.interpolationQuality = .high
   ctx.draw(image, in: CGRect(x: 0, y: 0, width: newW, height: newH))
   return ctx.makeImage() ?? image
+}
+
+func encodeImageData(_ image: CGImage, format: String, quality: Double) -> Data? {
+  let isPng = format.lowercased() == "png"
+  let uti = (isPng ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
+  let data = NSMutableData()
+  guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, uti, 1, nil) else {
+    return nil
+  }
+  var props: [CFString: Any] = [:]
+  if !isPng {
+    let normalized = quality > 1.0 ? (quality / 100.0) : quality
+    props[kCGImageDestinationLossyCompressionQuality] = max(0.1, min(1.0, normalized))
+  }
+  CGImageDestinationAddImage(dest, image, props as CFDictionary)
+  guard CGImageDestinationFinalize(dest) else { return nil }
+  return data as Data
 }
 
 func writeImage(_ image: CGImage, to path: String, format: String, quality: Double) -> Bool {
@@ -460,43 +693,111 @@ func fallbackScreencapture(args: [String]) -> CGImage? {
   return img
 }
 
-func captureCommand(_ args: Arguments) -> Never {
-  guard CGPreflightScreenCaptureAccess() else { fail("screen-recording-denied") }
-  let payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
-
-  guard let outPath = (payload["out"] as? String) ?? args.string("out"), !outPath.isEmpty else {
-    fail("capture requires an `out` file path", code: 2)
+func cropImageToLogicalRegion(
+  image: CGImage,
+  fullLogicalBounds: CGRect,
+  clippedGlobal: CGRect
+) -> (image: CGImage, logicalBounds: CGRect)? {
+  guard fullLogicalBounds.width > 0, fullLogicalBounds.height > 0 else { return nil }
+  let sx = Double(image.width) / Double(fullLogicalBounds.width)
+  let sy = Double(image.height) / Double(fullLogicalBounds.height)
+  let px0 = max(0, min(image.width, Int(((clippedGlobal.minX - fullLogicalBounds.minX) * sx).rounded(.down))))
+  let py0 = max(0, min(image.height, Int(((clippedGlobal.minY - fullLogicalBounds.minY) * sy).rounded(.down))))
+  let px1 = max(px0, min(image.width, Int(((clippedGlobal.maxX - fullLogicalBounds.minX) * sx).rounded(.up))))
+  let py1 = max(py0, min(image.height, Int(((clippedGlobal.maxY - fullLogicalBounds.minY) * sy).rounded(.up))))
+  let cropRect = CGRect(x: px0, y: py0, width: px1 - px0, height: py1 - py0)
+  guard cropRect.width >= 1, cropRect.height >= 1, let cropped = image.cropping(to: cropRect) else {
+    return nil
   }
-  let windowId = intValue(payload["windowId"]) ?? args.string("window-id").flatMap { Int($0) }
-  let displayIdParam = intValue(payload["displayId"]) ?? args.string("display-id").flatMap { Int($0) }
-  let region = parseRect(payload["region"]) ?? args.doubles("region").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
-  let regionSpace = ((payload["regionSpace"] as? String) ?? args.string("region-space") ?? "global").lowercased()
-  let maxEdge = max(64, min(4096, intValue(payload["maxEdge"]) ?? args.int("max-edge", 1440)))
-  let format = ((payload["format"] as? String) ?? args.string("format") ?? "jpeg").lowercased()
-  let quality = number(payload["quality"]) ?? args.double("quality", 0.8)
+  let baseOrigin = fullLogicalBounds.origin
+  let adjustedBounds = CGRect(
+    x: baseOrigin.x + Double(px0) / sx,
+    y: baseOrigin.y + Double(py0) / sy,
+    width: Double(cropped.width) / sx,
+    height: Double(cropped.height) / sy
+  )
+  return (cropped, adjustedBounds)
+}
+
+struct CapturedFrameResult {
+  let image: CGImage
+  let logicalBounds: CGRect
+  let scale: Double
+  let displayId: Int?
+  let windowId: Int?
+  let fromCache: Bool
+}
+
+func captureRawFrame(
+  windowId: Int?,
+  displayIdParam: Int?,
+  region: CGRect?,
+  regionSpace: String,
+  useCache: Bool,
+  maxAgeMs: Int?
+) throws -> CapturedFrameResult {
+  guard CGPreflightScreenCaptureAccess() else {
+    throw HelperError("screen-recording-denied")
+  }
 
   let displays = collectDisplays()
-  var captured: CGImage?
-  var logicalBounds = CGRect.zero
-  var resolvedDisplayId: Int? = displayIdParam
-  var scale: Double = 1.0
 
   if let windowId {
     guard let info = cgWindowInfo(windowId: windowId), info.bounds.width > 0, info.bounds.height > 0 else {
-      fail("window \(windowId) not found or has empty bounds")
+      throw HelperError("window \(windowId) not found or has empty bounds")
     }
-    logicalBounds = info.bounds
-    resolvedDisplayId = displayIdContaining(info.bounds, displays: displays)
+    var logicalBounds = info.bounds
+    let resolvedDisplayId = displayIdContaining(info.bounds, displays: displays)
+    var scale: Double = 1.0
     if let d = displays.first(where: { Int($0.id) == resolvedDisplayId }) { scale = d.scale }
-    captured = CGWindowListCreateImage(
-      .null,
-      .optionIncludingWindow,
-      CGWindowID(windowId),
-      [.boundsIgnoreFraming, .bestResolution]
-    ) ?? fallbackScreencapture(args: ["-l", String(windowId), "-o", "-x"])
-    if let img = captured, let region {
+
+    let cacheKey = "win:\(windowId)"
+    var captured: CGImage?
+    var fromCache = false
+
+    if useCache,
+       let cached = captureFrameCache.get(key: cacheKey, maxAgeMs: maxAgeMs),
+       distance(cached.logicalBounds, info.bounds) <= 1.0 {
+      captured = cached.image
+      logicalBounds = cached.logicalBounds
+      scale = cached.scale
+      fromCache = true
+    } else {
+      #if canImport(ScreenCaptureKit)
+      if #available(macOS 14.0, *) {
+        captured = captureWithScreenCaptureKit(windowId: windowId, displayId: nil, scale: scale)
+      }
+      #endif
+      if captured == nil {
+        captured = CGWindowListCreateImage(
+          .null,
+          .optionIncludingWindow,
+          CGWindowID(windowId),
+          [.boundsIgnoreFraming, .bestResolution]
+        ) ?? fallbackScreencapture(args: ["-l", String(windowId), "-o", "-x"])
+      }
+      if useCache, let fullImg = captured {
+        captureFrameCache.set(
+          key: cacheKey,
+          frame: CachedFrame(
+            image: fullImg,
+            logicalBounds: logicalBounds,
+            scale: scale,
+            displayId: resolvedDisplayId,
+            windowId: windowId,
+            capturedAt: Date()
+          )
+        )
+      }
+    }
+
+    guard var img = captured else {
+      throw HelperError("could not capture screen or window image (check Screen Recording permission)")
+    }
+
+    if let region {
       guard region.width > 0, region.height > 0 else {
-        fail("capture region must have positive width and height", code: 2)
+        throw HelperError("capture region must have positive width and height", exitCode: 2)
       }
       let requestedGlobal = regionSpace == "window"
         ? CGRect(
@@ -508,97 +809,341 @@ func captureCommand(_ args: Arguments) -> Never {
         : region
       let clippedGlobal = logicalBounds.intersection(requestedGlobal)
       guard !clippedGlobal.isNull, clippedGlobal.width >= 1, clippedGlobal.height >= 1 else {
-        fail("capture region lies outside window bounds")
+        throw HelperError("capture region lies outside window bounds")
       }
-      let sx = Double(img.width) / Double(logicalBounds.width)
-      let sy = Double(img.height) / Double(logicalBounds.height)
-      let px0 = max(0, min(img.width, Int(((clippedGlobal.minX - logicalBounds.minX) * sx).rounded(.down))))
-      let py0 = max(0, min(img.height, Int(((clippedGlobal.minY - logicalBounds.minY) * sy).rounded(.down))))
-      let px1 = max(px0, min(img.width, Int(((clippedGlobal.maxX - logicalBounds.minX) * sx).rounded(.up))))
-      let py1 = max(py0, min(img.height, Int(((clippedGlobal.maxY - logicalBounds.minY) * sy).rounded(.up))))
-      let cropRect = CGRect(x: px0, y: py0, width: px1 - px0, height: py1 - py0)
-      guard cropRect.width >= 1, cropRect.height >= 1, let cropped = img.cropping(to: cropRect) else {
-        fail("could not crop window capture to requested region")
+      guard let cropped = cropImageToLogicalRegion(
+        image: img,
+        fullLogicalBounds: logicalBounds,
+        clippedGlobal: clippedGlobal
+      ) else {
+        throw HelperError("could not crop window capture to requested region")
       }
-      let baseOrigin = logicalBounds.origin
-      captured = cropped
-      logicalBounds = CGRect(
-        x: baseOrigin.x + Double(px0) / sx,
-        y: baseOrigin.y + Double(py0) / sy,
-        width: Double(cropped.width) / sx,
-        height: Double(cropped.height) / sy
+      img = cropped.image
+      logicalBounds = cropped.logicalBounds
+    }
+
+    return CapturedFrameResult(
+      image: img,
+      logicalBounds: logicalBounds,
+      scale: scale,
+      displayId: resolvedDisplayId,
+      windowId: windowId,
+      fromCache: fromCache
+    )
+  }
+
+  let targetDisplay: DisplayInfo
+  if let did = displayIdParam {
+    guard let found = displays.first(where: { Int($0.id) == did }) else {
+      throw HelperError("display \(did) not found")
+    }
+    targetDisplay = found
+  } else if let main = displays.first(where: { $0.main }) ?? displays.first {
+    targetDisplay = main
+  } else {
+    throw HelperError("no active displays found")
+  }
+  let resolvedDisplayId = Int(targetDisplay.id)
+  let scale = targetDisplay.scale
+  let cacheKey = "disp:\(resolvedDisplayId)"
+
+  var clippedRegion: CGRect?
+  if let region {
+    guard region.width > 0, region.height > 0 else {
+      throw HelperError("capture region must have positive width and height", exitCode: 2)
+    }
+    let requestedGlobal = regionSpace == "display"
+      ? CGRect(
+          x: targetDisplay.bounds.origin.x + region.origin.x,
+          y: targetDisplay.bounds.origin.y + region.origin.y,
+          width: region.width,
+          height: region.height
+        )
+      : region
+    let clippedGlobal = targetDisplay.bounds.intersection(requestedGlobal)
+    guard !clippedGlobal.isNull, clippedGlobal.width >= 1, clippedGlobal.height >= 1 else {
+      throw HelperError("capture region lies outside display bounds")
+    }
+    clippedRegion = clippedGlobal
+  }
+
+  var fullDisplayImage: CGImage?
+  var fromCache = false
+  if useCache, let cached = captureFrameCache.get(key: cacheKey, maxAgeMs: maxAgeMs) {
+    fullDisplayImage = cached.image
+    fromCache = true
+  }
+
+  if let clippedGlobal = clippedRegion {
+    if let fullImg = fullDisplayImage,
+       let cropped = cropImageToLogicalRegion(
+         image: fullImg,
+         fullLogicalBounds: targetDisplay.bounds,
+         clippedGlobal: clippedGlobal
+       ) {
+      return CapturedFrameResult(
+        image: cropped.image,
+        logicalBounds: cropped.logicalBounds,
+        scale: scale,
+        displayId: resolvedDisplayId,
+        windowId: nil,
+        fromCache: fromCache
       )
     }
-  } else {
-    let targetDisplay: DisplayInfo
-    if let did = displayIdParam {
-      guard let found = displays.first(where: { Int($0.id) == did }) else {
-        fail("display \(did) not found")
-      }
-      targetDisplay = found
-    } else if let main = displays.first(where: { $0.main }) ?? displays.first {
-      targetDisplay = main
-    } else {
-      fail("no active displays found")
+    var sckFull: CGImage?
+    #if canImport(ScreenCaptureKit)
+    if #available(macOS 14.0, *) {
+      sckFull = captureWithScreenCaptureKit(windowId: nil, displayId: resolvedDisplayId, scale: scale)
     }
-    resolvedDisplayId = Int(targetDisplay.id)
-    scale = targetDisplay.scale
-    if let region {
-      guard region.width > 0, region.height > 0 else {
-        fail("capture region must have positive width and height", code: 2)
-      }
-      let requestedGlobal = regionSpace == "display"
-        ? CGRect(
-            x: targetDisplay.bounds.origin.x + region.origin.x,
-            y: targetDisplay.bounds.origin.y + region.origin.y,
-            width: region.width,
-            height: region.height
+    #endif
+    if let sckFull {
+      if useCache {
+        captureFrameCache.set(
+          key: cacheKey,
+          frame: CachedFrame(
+            image: sckFull,
+            logicalBounds: targetDisplay.bounds,
+            scale: scale,
+            displayId: resolvedDisplayId,
+            windowId: nil,
+            capturedAt: Date()
           )
-        : region
-      let clippedGlobal = targetDisplay.bounds.intersection(requestedGlobal)
-      guard !clippedGlobal.isNull, clippedGlobal.width >= 1, clippedGlobal.height >= 1 else {
-        fail("capture region lies outside display bounds")
+        )
       }
-      logicalBounds = clippedGlobal
-      captured = CGWindowListCreateImage(clippedGlobal, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
-        ?? fallbackScreencapture(args: [
-          "-x", "-R",
-          "\(Int(clippedGlobal.origin.x)),\(Int(clippedGlobal.origin.y)),\(Int(clippedGlobal.width)),\(Int(clippedGlobal.height))",
-        ])
-    } else {
-      logicalBounds = targetDisplay.bounds
-      captured = CGDisplayCreateImage(targetDisplay.id)
+      if let cropped = cropImageToLogicalRegion(
+        image: sckFull,
+        fullLogicalBounds: targetDisplay.bounds,
+        clippedGlobal: clippedGlobal
+      ) {
+        return CapturedFrameResult(
+          image: cropped.image,
+          logicalBounds: cropped.logicalBounds,
+          scale: scale,
+          displayId: resolvedDisplayId,
+          windowId: nil,
+          fromCache: false
+        )
+      }
+    }
+    let direct = CGWindowListCreateImage(clippedGlobal, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution])
+      ?? fallbackScreencapture(args: [
+        "-x", "-R",
+        "\(Int(clippedGlobal.origin.x)),\(Int(clippedGlobal.origin.y)),\(Int(clippedGlobal.width)),\(Int(clippedGlobal.height))",
+      ])
+    guard let img = direct else {
+      throw HelperError("could not capture screen or window image (check Screen Recording permission)")
+    }
+    return CapturedFrameResult(
+      image: img,
+      logicalBounds: clippedGlobal,
+      scale: scale,
+      displayId: resolvedDisplayId,
+      windowId: nil,
+      fromCache: false
+    )
+  }
+
+  if fullDisplayImage == nil {
+    #if canImport(ScreenCaptureKit)
+    if #available(macOS 14.0, *) {
+      fullDisplayImage = captureWithScreenCaptureKit(windowId: nil, displayId: resolvedDisplayId, scale: scale)
+    }
+    #endif
+    if fullDisplayImage == nil {
+      fullDisplayImage = CGDisplayCreateImage(targetDisplay.id)
         ?? fallbackScreencapture(args: [
           "-x", "-R",
           "\(Int(targetDisplay.bounds.origin.x)),\(Int(targetDisplay.bounds.origin.y)),\(Int(targetDisplay.bounds.width)),\(Int(targetDisplay.bounds.height))",
         ])
     }
+    if useCache, let img = fullDisplayImage {
+      captureFrameCache.set(
+        key: cacheKey,
+        frame: CachedFrame(
+          image: img,
+          logicalBounds: targetDisplay.bounds,
+          scale: scale,
+          displayId: resolvedDisplayId,
+          windowId: nil,
+          capturedAt: Date()
+        )
+      )
+    }
   }
 
-  guard let rawImage = captured else {
-    fail("could not capture screen or window image (check Screen Recording permission)")
+  guard let img = fullDisplayImage else {
+    throw HelperError("could not capture screen or window image (check Screen Recording permission)")
   }
-  let finalImage = resizeImageIfNeeded(rawImage, maxEdge: maxEdge)
-  guard writeImage(finalImage, to: outPath, format: format, quality: quality) else {
-    fail("could not write captured image to \(outPath)")
+  return CapturedFrameResult(
+    image: img,
+    logicalBounds: targetDisplay.bounds,
+    scale: scale,
+    displayId: resolvedDisplayId,
+    windowId: nil,
+    fromCache: fromCache
+  )
+}
+
+func handleCapture(payload: [String: Any], useCache: Bool) throws -> [String: Any] {
+  let outPath = payload["out"] as? String
+  let inlineBase64 = boolValue(payload["inlineBase64"]) ?? false
+  if !inlineBase64 {
+    guard let outPath, !outPath.isEmpty else {
+      throw HelperError("capture requires an `out` file path", exitCode: 2)
+    }
+  }
+  let windowId = intValue(payload["windowId"])
+  let displayIdParam = intValue(payload["displayId"])
+  let region = parseRect(payload["region"])
+  let regionSpace = ((payload["regionSpace"] as? String) ?? "global").lowercased()
+  let maxEdge = max(64, min(4096, intValue(payload["maxEdge"]) ?? 1440))
+  let format = ((payload["format"] as? String) ?? "jpeg").lowercased()
+  let quality = number(payload["quality"]) ?? 0.8
+  let maxAgeMs = intValue(payload["maxAgeMs"])
+
+  let frame = try captureRawFrame(
+    windowId: windowId,
+    displayIdParam: displayIdParam,
+    region: region,
+    regionSpace: regionSpace,
+    useCache: useCache,
+    maxAgeMs: maxAgeMs
+  )
+  let finalImage = resizeImageIfNeeded(frame.image, maxEdge: maxEdge)
+
+  var result: [String: Any] = [
+    "ok": true,
+    "mimeType": format == "png" ? "image/png" : "image/jpeg",
+    "imageWidth": finalImage.width,
+    "imageHeight": finalImage.height,
+    "logicalBounds": rectDict(frame.logicalBounds),
+    "scale": frame.scale,
+  ]
+  if let wid = frame.windowId { result["windowId"] = wid }
+  if let did = frame.displayId { result["displayId"] = did }
+  if frame.fromCache { result["cached"] = true }
+
+  if inlineBase64 {
+    guard let encoded = encodeImageData(finalImage, format: format, quality: quality) else {
+      throw HelperError("could not encode captured image in memory")
+    }
+    result["data"] = encoded.base64EncodedString()
+    if let outPath, !outPath.isEmpty {
+      let url = URL(fileURLWithPath: outPath)
+      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      do {
+        try encoded.write(to: url)
+        result["path"] = outPath
+      } catch {
+        throw HelperError("could not write captured image to \(outPath)")
+      }
+    }
+  } else if let outPath {
+    guard writeImage(finalImage, to: outPath, format: format, quality: quality) else {
+      throw HelperError("could not write captured image to \(outPath)")
+    }
+    result["path"] = outPath
+  }
+
+  return result
+}
+
+func handleOCR(payload: [String: Any], useCache: Bool) throws -> [String: Any] {
+  let windowId = intValue(payload["windowId"])
+  let displayIdParam = intValue(payload["displayId"])
+  let region = parseRect(payload["region"])
+  let regionSpace = ((payload["regionSpace"] as? String) ?? "global").lowercased()
+  let fast = boolValue(payload["fast"]) ?? false
+  let maxAgeMs = intValue(payload["maxAgeMs"])
+
+  let frame = try captureRawFrame(
+    windowId: windowId,
+    displayIdParam: displayIdParam,
+    region: region,
+    regionSpace: regionSpace,
+    useCache: useCache,
+    maxAgeMs: maxAgeMs
+  )
+
+  let request = VNRecognizeTextRequest()
+  request.recognitionLevel = fast ? .fast : .accurate
+  request.usesLanguageCorrection = true
+
+  let handler = VNImageRequestHandler(cgImage: frame.image, options: [:])
+  do {
+    try handler.perform([request])
+  } catch {
+    throw HelperError("vision-ocr failed: \(error.localizedDescription)")
+  }
+
+  let observations: [VNRecognizedTextObservation] = request.results ?? []
+  let imgW = Double(frame.image.width)
+  let imgH = Double(frame.image.height)
+  let lb = frame.logicalBounds
+
+  struct RawOCRItem {
+    let rowBand: Int
+    let lx: Double
+    let ly: Double
+    let dict: [String: Any]
+  }
+
+  var rawItems: [RawOCRItem] = []
+  rawItems.reserveCapacity(observations.count)
+
+  for obs in observations {
+    guard let top = obs.topCandidates(1).first else { continue }
+    let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { continue }
+    let bb = obs.boundingBox
+    // Vision boundingBox is normalized [0, 1] with bottom-left origin;
+    // convert to top-left global logical coordinates and top-left image pixels.
+    let normLeft = Double(bb.origin.x)
+    let normTop = 1.0 - Double(bb.origin.y + bb.size.height)
+    let normW = Double(bb.size.width)
+    let normH = Double(bb.size.height)
+
+    let lx = finite(Double(lb.origin.x) + normLeft * Double(lb.size.width))
+    let ly = finite(Double(lb.origin.y) + normTop * Double(lb.size.height))
+    let lw = finite(normW * Double(lb.size.width))
+    let lh = finite(normH * Double(lb.size.height))
+
+    let ix = finite(normLeft * imgW)
+    let iy = finite(normTop * imgH)
+    let iw = finite(normW * imgW)
+    let ih = finite(normH * imgH)
+
+    let item: [String: Any] = [
+      "text": text,
+      "confidence": finite(Double(top.confidence)),
+      "frame": [lx, ly, lw, lh],
+      "imageBounds": [ix, iy, iw, ih],
+    ]
+    let rowBand = Int((ly / 12.0).rounded())
+    rawItems.append(RawOCRItem(rowBand: rowBand, lx: lx, ly: ly, dict: item))
+  }
+
+  rawItems.sort { a, b in
+    if a.rowBand != b.rowBand { return a.rowBand < b.rowBand }
+    if a.lx != b.lx { return a.lx < b.lx }
+    return a.ly < b.ly
   }
 
   var result: [String: Any] = [
     "ok": true,
-    "path": outPath,
-    "mimeType": format == "png" ? "image/png" : "image/jpeg",
-    "imageWidth": finalImage.width,
-    "imageHeight": finalImage.height,
-    "logicalBounds": rectDict(logicalBounds),
-    "scale": scale,
+    "items": rawItems.map { $0.dict },
+    "logicalBounds": rectDict(frame.logicalBounds),
+    "imageWidth": frame.image.width,
+    "imageHeight": frame.image.height,
+    "scale": frame.scale,
   ]
-  if let windowId { result["windowId"] = windowId }
-  if let resolvedDisplayId { result["displayId"] = resolvedDisplayId }
-  emit(result)
-  exit(0)
+  if let wid = frame.windowId { result["windowId"] = wid }
+  if let did = frame.displayId { result["displayId"] = did }
+  if frame.fromCache { result["cached"] = true }
+  return result
 }
 
-// MARK: - ax
+// MARK: - ax & AXHandleCache
 
 let nodeAttributes = [
   kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
@@ -611,18 +1156,90 @@ let interestingAXActions: Set<String> = [
   "AXIncrement", "AXDecrement", "AXPick", "AXCancel",
 ]
 
+// StaticText intentionally omitted to avoid expensive axActionNames Mach IPC on every label.
 let interactiveRoles: Set<String> = [
   "Button", "TextField", "TextArea", "CheckBox", "RadioButton", "PopUpButton",
   "MenuButton", "MenuItem", "Tab", "TabButton", "Link", "Slider", "Switch",
   "Toggle", "ComboBox", "SearchField", "DisclosureTriangle", "Incrementor",
-  "SegmentedControl", "ColorWell", "DateField", "Cell", "Row", "StaticText",
+  "SegmentedControl", "ColorWell", "DateField", "Cell", "Row",
 ]
 
 let editableRoles: Set<String> = [
   "TextField", "TextArea", "ComboBox", "SearchField", "Slider", "CheckBox", "Switch", "DateField",
 ]
 
+let popupWindowSubroles: Set<String> = [
+  "AXDialog", "AXSystemDialog", "AXSheet", "AXFloatingWindow", "AXPopover", "AXUnknown",
+  "Dialog", "SystemDialog", "Sheet", "FloatingWindow", "Popover", "Unknown",
+]
+
 let valueLimit = 500
+
+final class AXHandleCache: @unchecked Sendable {
+  struct Entry {
+    let element: AXUIElement
+    let pid: pid_t
+    let generation: Int
+  }
+
+  private let lock = NSLock()
+  private var entries: [Int: Entry] = [:]
+  private var nextId: Int = 1
+  private var currentGeneration: Int = 0
+  private let maxEntries: Int = 16_000
+
+  func beginGeneration() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    currentGeneration += 1
+    return currentGeneration
+  }
+
+  func store(_ element: AXUIElement, pid: pid_t, generation: Int) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    let id = nextId
+    nextId += 1
+    entries[id] = Entry(element: element, pid: pid, generation: generation)
+    if entries.count > maxEntries {
+      pruneLocked()
+    }
+    return id
+  }
+
+  func get(_ id: Int) -> Entry? {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries[id]
+  }
+
+  func clear() {
+    lock.lock()
+    defer { lock.unlock() }
+    entries.removeAll()
+  }
+
+  private func pruneLocked() {
+    let target = (maxEntries * 3) / 4
+    var minGen = Int.max
+    for entry in entries.values {
+      if entry.generation < minGen { minGen = entry.generation }
+    }
+    while entries.count > target && minGen < currentGeneration {
+      entries = entries.filter { $0.value.generation > minGen }
+      minGen += 1
+    }
+    if entries.count > target {
+      let sortedKeys = entries.keys.sorted()
+      let removeCount = entries.count - target
+      for key in sortedKeys.prefix(removeCount) {
+        entries.removeValue(forKey: key)
+      }
+    }
+  }
+}
+
+let axHandleCache = AXHandleCache()
 
 func axCopy(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
   var value: AnyObject?
@@ -672,6 +1289,14 @@ func distance(_ frame: CGRect, _ bounds: CGRect) -> Double {
     + abs(frame.width - bounds.width) + abs(frame.height - bounds.height)
 }
 
+func compareIntPaths(_ a: [Int], _ b: [Int]) -> Bool {
+  let count = min(a.count, b.count)
+  for i in 0..<count {
+    if a[i] != b[i] { return a[i] < b[i] }
+  }
+  return a.count < b.count
+}
+
 let axCallTimeout: Double = 0.75
 
 struct AXBudget {
@@ -687,15 +1312,26 @@ struct AXBudget {
   }
 }
 
-final class AXOutput {
-  private let lock = NSLock()
-  private var nodes: [[String: Any]] = []
-  private var meta: [String: Any] = [:]
+struct AXTimedOut: Error {}
 
-  func setMeta(_ extra: [String: Any]) {
+struct CollectedAXNode {
+  let rootIndex: Int
+  let path: [Int]
+  let dict: [String: Any]
+}
+
+final class AXTraversalState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var nodes: [CollectedAXNode] = []
+  private var meta: [String: Any] = [:]
+  private var cancelled = false
+  private var truncated = false
+  private var error: HelperError?
+
+  var isCancelled: Bool {
     lock.lock()
-    for (k, v) in extra { meta[k] = v }
-    lock.unlock()
+    defer { lock.unlock() }
+    return cancelled
   }
 
   var count: Int {
@@ -704,28 +1340,64 @@ final class AXOutput {
     return nodes.count
   }
 
-  func append(_ node: [String: Any]) {
+  func cancel() {
     lock.lock()
-    nodes.append(node)
+    cancelled = true
     lock.unlock()
   }
 
-  func failOnce(_ message: String) -> Never {
+  func setMeta(_ extra: [String: Any]) {
     lock.lock()
-    fail(message)
+    for (k, v) in extra { meta[k] = v }
+    lock.unlock()
   }
 
-  func finish(truncated: Bool, emptyError: String? = nil) -> Never {
+  func append(_ item: CollectedAXNode) {
     lock.lock()
-    if nodes.isEmpty, let emptyError { fail(emptyError) }
-    var payload: [String: Any] = ["ok": true, "nodes": nodes, "truncated": truncated]
-    for (k, v) in meta { payload[k] = v }
-    emit(payload)
-    exit(0)
+    nodes.append(item)
+    lock.unlock()
+  }
+
+  func markTruncated() {
+    lock.lock()
+    truncated = true
+    lock.unlock()
+  }
+
+  func setError(_ err: HelperError) {
+    lock.lock()
+    if error == nil { error = err }
+    lock.unlock()
+  }
+
+  func snapshotResult(forceTruncated: Bool, emptyError: String? = nil) throws -> [String: Any] {
+    lock.lock()
+    let currentError = error
+    let currentNodes = nodes
+    let currentMeta = meta
+    let wasTruncated = truncated || forceTruncated
+    lock.unlock()
+
+    if let currentError, currentNodes.isEmpty {
+      throw currentError
+    }
+    if currentNodes.isEmpty, let emptyError {
+      throw HelperError(emptyError)
+    }
+
+    let sorted = currentNodes.sorted { a, b in
+      if a.rootIndex != b.rootIndex { return a.rootIndex < b.rootIndex }
+      return compareIntPaths(a.path, b.path)
+    }
+    var payload: [String: Any] = [
+      "ok": true,
+      "nodes": sorted.map { $0.dict },
+      "truncated": wasTruncated,
+    ]
+    for (k, v) in currentMeta { payload[k] = v }
+    return payload
   }
 }
-
-struct AXTimedOut: Error {}
 
 func matchWindow(app: AXUIElement, bounds: CGRect?, title: String?, budget: AXBudget) throws -> AXUIElement? {
   guard budget.arm(app) else { throw AXTimedOut() }
@@ -755,6 +1427,119 @@ func matchWindow(app: AXUIElement, bounds: CGRect?, title: String?, budget: AXBu
     return (focused as! AXUIElement)
   }
   return windows.first
+}
+
+func addUniqueRoot(_ element: AXUIElement, seen: inout [AXUIElement], popups: inout [AXUIElement]) {
+  for existing in seen {
+    if CFEqual(existing, element) { return }
+  }
+  seen.append(element)
+  popups.append(element)
+}
+
+func discoverPopupRoots(app: AXUIElement, mainWindow: AXUIElement, pid: pid_t, budget: AXBudget) -> [AXUIElement] {
+  var seen: [AXUIElement] = [mainWindow]
+  var popups: [AXUIElement] = []
+
+  // Collect CGWindow bounds for overlay windows (layer > 0) belonging to this pid
+  // (e.g., Chrome/Electron dropdowns, popovers, autocomplete lists).
+  var overlayBounds: [CGRect] = []
+  if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+    for info in list {
+      guard let p = number(info[kCGWindowOwnerPID as String]), pid_t(p) == pid else { continue }
+      let layer = Int(number(info[kCGWindowLayer as String]) ?? 0)
+      if layer <= 0 { continue }
+      let alpha = Double(number(info[kCGWindowAlpha as String]) ?? 1)
+      if alpha <= 0.01 { continue }
+      if let b = info[kCGWindowBounds as String] as? [String: Any] {
+        let r = CGRect(
+          x: number(b["X"]) ?? 0,
+          y: number(b["Y"]) ?? 0,
+          width: number(b["Width"]) ?? 0,
+          height: number(b["Height"]) ?? 0
+        )
+        if r.width > 1 && r.height > 1 { overlayBounds.append(r) }
+      }
+    }
+  }
+
+  // 1. Attached sheets on the matched window.
+  if budget.arm(mainWindow), let sheets = axCopy(mainWindow, kAXSheetsAttribute) as? [AXUIElement] {
+    for sheet in sheets {
+      addUniqueRoot(sheet, seen: &seen, popups: &popups)
+    }
+  }
+
+  // 2. Focused window of the app if different from the matched window.
+  if budget.arm(app),
+     let focused = axCopy(app, kAXFocusedWindowAttribute),
+     CFGetTypeID(focused) == AXUIElementGetTypeID() {
+    addUniqueRoot(focused as! AXUIElement, seen: &seen, popups: &popups)
+  }
+
+  // 3. Other AXWindows of the same pid with dialog/sheet/popover/floating/unknown subroles
+  // or matching a CGWindowLayer > 0 overlay window.
+  if budget.arm(app), let allWindows = axCopy(app, kAXWindowsAttribute) as? [AXUIElement] {
+    for candidate in allWindows {
+      guard budget.remaining > 0.05 else { break }
+      var alreadySeen = false
+      for existing in seen {
+        if CFEqual(existing, candidate) {
+          alreadySeen = true
+          break
+        }
+      }
+      if alreadySeen { continue }
+
+      var isPopupWin = false
+      if budget.arm(candidate) {
+        let role = (axCopy(candidate, kAXRoleAttribute) as? String) ?? ""
+        let subrole = (axCopy(candidate, kAXSubroleAttribute) as? String) ?? ""
+        if role == "AXSheet" || role == "AXPopover" || role == "AXMenu"
+          || popupWindowSubroles.contains(subrole) {
+          isPopupWin = true
+        }
+      }
+      if !isPopupWin && !overlayBounds.isEmpty && budget.arm(candidate) {
+        if let origin = axPoint(axCopy(candidate, kAXPositionAttribute)),
+           budget.arm(candidate),
+           let size = axSize(axCopy(candidate, kAXSizeAttribute)),
+           size.width > 1, size.height > 1 {
+          let frame = CGRect(origin: origin, size: size)
+          if overlayBounds.contains(where: { distance(frame, $0) <= 16 }) {
+            isPopupWin = true
+          }
+        }
+      }
+      if isPopupWin {
+        addUniqueRoot(candidate, seen: &seen, popups: &popups)
+      }
+    }
+  }
+
+  // 4. Open AXMenu under the app's kAXMenuBarAttribute (only selected/open menu bar items).
+  if budget.remaining > 0.05,
+     budget.arm(app),
+     let menuBarObj = axCopy(app, kAXMenuBarAttribute),
+     CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() {
+    let menuBar = menuBarObj as! AXUIElement
+    if budget.arm(menuBar), let barItems = axCopy(menuBar, kAXChildrenAttribute) as? [AXUIElement] {
+      for barItem in barItems {
+        guard budget.remaining > 0.05, budget.arm(barItem) else { break }
+        guard (axCopy(barItem, kAXSelectedAttribute) as? Bool) == true else { continue }
+        guard budget.arm(barItem), let menuChildren = axCopy(barItem, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+        for mc in menuChildren {
+          guard budget.arm(mc) else { break }
+          let role = (axCopy(mc, kAXRoleAttribute) as? String) ?? ""
+          if role == "AXMenu" || role == "Menu" {
+            addUniqueRoot(mc, seen: &seen, popups: &popups)
+          }
+        }
+      }
+    }
+  }
+
+  return popups
 }
 
 func axActionNames(_ element: AXUIElement) -> [String] {
@@ -787,11 +1572,11 @@ func walkAXPath(root: AXUIElement, path: [Int], budget: AXBudget) throws -> AXUI
 
 let axWatchdogGrace: TimeInterval = 0.25
 
-func accessibilityTree(_ args: Arguments) -> Never {
-  let windowIdArg = args.string("window-id").flatMap { Int($0) }
-  var pidValue = args.string("pid").flatMap { Int32($0) }
-  var bounds = args.doubles("window-bounds").map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
-  var titleArg = args.string("title")
+func handleAX(payload: [String: Any], daemonMode: Bool) throws -> [String: Any] {
+  let windowIdArg = intValue(payload["windowId"])
+  var pidValue = intValue(payload["pid"]).map { Int32($0) }
+  var bounds = parseRect(payload["windowBounds"])
+  var titleArg = payload["title"] as? String
   var appName = ""
 
   if let windowIdArg, let info = cgWindowInfo(windowId: windowIdArg) {
@@ -801,130 +1586,310 @@ func accessibilityTree(_ args: Arguments) -> Never {
     appName = info.appName
   }
 
-  guard let pid = pidValue else { fail("--pid or --window-id is required", code: 2) }
-  guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+  guard let pid = pidValue else {
+    throw HelperError("--pid or --window-id is required", exitCode: 2)
+  }
+  guard AXIsProcessTrusted() else {
+    throw HelperError("accessibility-denied")
+  }
   if appName.isEmpty {
     appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""
   }
 
-  let interactiveOnly = args.has("interactive-only")
-  let maxNodes = max(1, min(10000, args.int("max-nodes", 2000)))
-  let maxDepth = max(1, min(200, args.int("max-depth", 40)))
-  let budget = AXBudget(deadline: Date().addingTimeInterval(Double(max(100, args.int("deadline-ms", 2500))) / 1000))
+  let interactiveOnly = boolValue(payload["interactiveOnly"]) ?? false
+  let visibleOnly = boolValue(payload["visibleOnly"]) ?? false
+  let includePopups = boolValue(payload["includePopups"]) ?? true
+  let maxNodes = max(1, min(10000, intValue(payload["maxNodes"]) ?? 2000))
+  let maxDepth = max(1, min(200, intValue(payload["maxDepth"]) ?? 40))
+  let deadlineMs = max(100, intValue(payload["deadlineMs"]) ?? 2500)
+  let budget = AXBudget(deadline: Date().addingTimeInterval(Double(deadlineMs) / 1000.0))
 
-  let output = AXOutput()
-  output.setMeta(["pid": Int(pid), "app": appName])
-  DispatchQueue.global(qos: .userInitiated).asyncAfter(wallDeadline: .now() + budget.remaining + axWatchdogGrace) {
-    output.finish(truncated: true, emptyError: "ax-timeout")
-  }
+  let state = AXTraversalState()
+  state.setMeta(["pid": Int(pid), "app": appName])
 
-  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
-  let app = AXUIElementCreateApplication(pid)
-  if budget.arm(app) {
-    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-  }
+  let targetBounds = bounds
+  let targetTitle = titleArg
+  let handleGen = daemonMode ? axHandleCache.beginGeneration() : 0
+  let sem = DispatchSemaphore(value: 0)
 
-  let found: AXUIElement?
-  do {
-    found = try matchWindow(app: app, bounds: bounds, title: titleArg, budget: budget)
-  } catch {
-    output.failOnce("ax-timeout")
-  }
-  guard let window = found else { output.failOnce("no-ax-window") }
+  DispatchQueue.global(qos: .userInitiated).async {
+    defer { sem.signal() }
 
-  var resolvedTitle = titleArg ?? ""
-  if budget.arm(window), let t = axCopy(window, kAXTitleAttribute) as? String, !t.isEmpty {
-    resolvedTitle = t
-  }
-  var resolvedWindowBounds = bounds
-  if resolvedWindowBounds == nil, budget.arm(window),
-     let origin = axPoint(axCopy(window, kAXPositionAttribute)),
-     budget.arm(window),
-     let size = axSize(axCopy(window, kAXSizeAttribute)) {
-    resolvedWindowBounds = CGRect(origin: origin, size: size)
-  }
-  var windowMeta: [String: Any] = ["title": resolvedTitle]
-  if let wb = resolvedWindowBounds { windowMeta["windowBounds"] = rectDict(wb) }
-  output.setMeta(windowMeta)
-
-  var truncated = false
-  var stack: [(AXUIElement, Int, [Int])] = [(window, 0, [])]
-  while let (element, depth, path) = stack.popLast() {
-    if output.count >= maxNodes || !budget.arm(element) {
-      truncated = true
-      break
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
+    let app = AXUIElementCreateApplication(pid)
+    if budget.arm(app) {
+      AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
-    var raw: CFArray?
-    let status = AXUIElementCopyMultipleAttributeValues(element, nodeAttributes as CFArray, AXCopyMultipleAttributeOptions(), &raw)
-    guard status == .success, let values = raw as? [AnyObject], values.count == nodeAttributes.count else {
-      if status == .cannotComplete { truncated = true }
-      continue
-    }
-    let roleStr = (values[0] as? String).map(stripAX)
-    let subroleStr = (values[1] as? String).map(stripAX)
-    let titleStr = describeValue(values[2])
-    let descStr = describeValue(values[3])
-    let isSecureField = (subroleStr == "SecureTextField" || roleStr == "SecureTextField")
-    let rawValueStr = describeValue(values[4])
-    let valueStr = isSecureField ? (rawValueStr == nil ? nil : "••••") : rawValueStr
-    let enabledBool = values[5] as? Bool
-    let focusedBool = values[6] as? Bool
-    let selectedBool = values[7] as? Bool
-    let frameOrigin = axPoint(values[8])
-    let frameSize = axSize(values[9])
 
-    var actions: [String] = []
-    var editable = false
-    let likelyInteractive = (roleStr.map { interactiveRoles.contains($0) } ?? false) || (focusedBool == true)
-    if likelyInteractive && budget.arm(element) {
-      actions = axActionNames(element)
-      if let r = roleStr, editableRoles.contains(r), budget.arm(element) {
-        editable = axValueEditable(element)
+    let found: AXUIElement?
+    do {
+      found = try matchWindow(app: app, bounds: targetBounds, title: targetTitle, budget: budget)
+    } catch {
+      state.setError(HelperError("ax-timeout"))
+      return
+    }
+    guard let window = found else {
+      state.setError(HelperError("no-ax-window"))
+      return
+    }
+
+    var resolvedTitle = targetTitle ?? ""
+    if budget.arm(window), let t = axCopy(window, kAXTitleAttribute) as? String, !t.isEmpty {
+      resolvedTitle = t
+    }
+    var resolvedWindowBounds = targetBounds
+    if resolvedWindowBounds == nil, budget.arm(window),
+       let origin = axPoint(axCopy(window, kAXPositionAttribute)),
+       budget.arm(window),
+       let size = axSize(axCopy(window, kAXSizeAttribute)) {
+      resolvedWindowBounds = CGRect(origin: origin, size: size)
+    }
+
+    let popupRoots: [AXUIElement] = includePopups
+      ? discoverPopupRoots(app: app, mainWindow: window, pid: pid, budget: budget)
+      : []
+
+    var windowMeta: [String: Any] = [
+      "title": resolvedTitle,
+      "popupCount": popupRoots.count,
+    ]
+    if let wb = resolvedWindowBounds { windowMeta["windowBounds"] = rectDict(wb) }
+    state.setMeta(windowMeta)
+
+    struct QueueEntry {
+      let element: AXUIElement
+      let depth: Int
+      let path: [Int]
+      let rootIndex: Int
+      let isPopup: Bool
+    }
+
+    struct DeferredOffscreen {
+      let node: CollectedAXNode?
+      let children: [AXUIElement]
+      let depth: Int
+      let path: [Int]
+      let rootIndex: Int
+      let isPopup: Bool
+    }
+
+    var visibleQueue: [QueueEntry] = [
+      QueueEntry(element: window, depth: 0, path: [], rootIndex: 0, isPopup: false)
+    ]
+    for (idx, popup) in popupRoots.enumerated() {
+      visibleQueue.append(
+        QueueEntry(element: popup, depth: 0, path: [], rootIndex: idx + 1, isPopup: true)
+      )
+    }
+    var visibleHead = 0
+    var deferredOffscreen: [DeferredOffscreen] = []
+    var offscreenQueue: [QueueEntry] = []
+    var offscreenHead = 0
+
+    func processEntry(_ item: QueueEntry, deferIfOffscreen: Bool) -> Bool {
+      if state.isCancelled || state.count >= maxNodes || !budget.arm(item.element) {
+        state.markTruncated()
+        return false
+      }
+      var raw: CFArray?
+      let status = AXUIElementCopyMultipleAttributeValues(
+        item.element,
+        nodeAttributes as CFArray,
+        AXCopyMultipleAttributeOptions(),
+        &raw
+      )
+      guard status == .success, let values = raw as? [AnyObject], values.count == nodeAttributes.count else {
+        if status == .cannotComplete { state.markTruncated() }
+        return true
+      }
+
+      let roleStr = (values[0] as? String).map(stripAX)
+      let subroleStr = (values[1] as? String).map(stripAX)
+      let titleStr = describeValue(values[2])
+      let descStr = describeValue(values[3])
+      let isSecureField = (subroleStr == "SecureTextField" || roleStr == "SecureTextField")
+      let rawValueStr = describeValue(values[4])
+      let valueStr = isSecureField ? (rawValueStr == nil ? nil : "••••") : rawValueStr
+      let enabledBool = values[5] as? Bool
+      let focusedBool = values[6] as? Bool
+      let selectedBool = values[7] as? Bool
+      let frameOrigin = axPoint(values[8])
+      let frameSize = axSize(values[9])
+
+      let isOffscreen: Bool
+      if !item.isPopup, item.depth > 0, let wb = resolvedWindowBounds,
+         let origin = frameOrigin, let size = frameSize,
+         size.width > 0, size.height > 0 {
+        let nf = CGRect(origin: origin, size: size)
+        isOffscreen = !nf.intersects(wb)
+      } else {
+        isOffscreen = false
+      }
+
+      if isOffscreen && visibleOnly {
+        // Skip node and its entire offscreen subtree when visibleOnly is requested.
+        return true
+      }
+
+      var actions: [String] = []
+      var editable = false
+      let likelyInteractive = (roleStr.map { interactiveRoles.contains($0) } ?? false) || (focusedBool == true)
+      if likelyInteractive && budget.arm(item.element) {
+        actions = axActionNames(item.element)
+        if let r = roleStr, editableRoles.contains(r), budget.arm(item.element) {
+          editable = axValueEditable(item.element)
+        }
+      }
+
+      let keepNode: Bool
+      if !interactiveOnly {
+        keepNode = true
+      } else {
+        keepNode = item.depth == 0
+          || !actions.isEmpty
+          || editable
+          || (focusedBool == true)
+          || (roleStr.map { interactiveRoles.contains($0) } ?? false)
+          || titleStr != nil || descStr != nil || valueStr != nil
+      }
+
+      var collected: CollectedAXNode?
+      if keepNode {
+        var node: [String: Any] = ["depth": item.depth, "path": item.path]
+        if let roleStr { node["role"] = roleStr }
+        if let subroleStr { node["subrole"] = subroleStr }
+        if let titleStr { node["title"] = titleStr }
+        if let descStr { node["description"] = descStr }
+        if let valueStr { node["value"] = valueStr }
+        if let enabledBool, !enabledBool { node["enabled"] = false }
+        if let focusedBool, focusedBool { node["focused"] = true }
+        if let selectedBool, selectedBool { node["selected"] = true }
+        if editable { node["editable"] = true }
+        if !actions.isEmpty { node["actions"] = actions }
+        if item.isPopup { node["popup"] = true }
+        if let origin = frameOrigin, let size = frameSize {
+          node["frame"] = [
+            finite(Double(origin.x)),
+            finite(Double(origin.y)),
+            finite(Double(size.width)),
+            finite(Double(size.height)),
+          ]
+        }
+        if daemonMode {
+          node["handleId"] = axHandleCache.store(item.element, pid: pid, generation: handleGen)
+        }
+        collected = CollectedAXNode(rootIndex: item.rootIndex, path: item.path, dict: node)
+      }
+
+      var children: [AXUIElement] = []
+      if item.depth + 1 > maxDepth {
+        if !isAXError(values[10]), let rawChildren = values[10] as? [AnyObject], !rawChildren.isEmpty {
+          state.markTruncated()
+        }
+      } else if !isAXError(values[10]), let rawChildren = values[10] as? [AXUIElement] {
+        children = rawChildren
+      }
+
+      if deferIfOffscreen && isOffscreen {
+        deferredOffscreen.append(
+          DeferredOffscreen(
+            node: collected,
+            children: children,
+            depth: item.depth,
+            path: item.path,
+            rootIndex: item.rootIndex,
+            isPopup: item.isPopup
+          )
+        )
+        return true
+      }
+
+      if let collected {
+        state.append(collected)
+      }
+      if !children.isEmpty {
+        if deferIfOffscreen {
+          for (idx, child) in children.enumerated() {
+            visibleQueue.append(
+              QueueEntry(
+                element: child,
+                depth: item.depth + 1,
+                path: item.path + [idx],
+                rootIndex: item.rootIndex,
+                isPopup: item.isPopup
+              )
+            )
+          }
+        } else {
+          for (idx, child) in children.enumerated() {
+            offscreenQueue.append(
+              QueueEntry(
+                element: child,
+                depth: item.depth + 1,
+                path: item.path + [idx],
+                rootIndex: item.rootIndex,
+                isPopup: item.isPopup
+              )
+            )
+          }
+        }
+      }
+      return true
+    }
+
+    // Phase A: BFS over visible (and popup) nodes first.
+    while visibleHead < visibleQueue.count {
+      let entry = visibleQueue[visibleHead]
+      visibleHead += 1
+      if !processEntry(entry, deferIfOffscreen: true) {
+        break
       }
     }
-
-    let keepNode: Bool
-    if !interactiveOnly {
-      keepNode = true
-    } else {
-      keepNode = depth == 0
-        || !actions.isEmpty
-        || editable
-        || (focusedBool == true)
-        || (roleStr.map { interactiveRoles.contains($0) } ?? false)
-        || titleStr != nil || descStr != nil || valueStr != nil
+    if visibleHead < visibleQueue.count {
+      state.markTruncated()
     }
 
-    if keepNode {
-      var node: [String: Any] = ["depth": depth, "path": path]
-      if let roleStr { node["role"] = roleStr }
-      if let subroleStr { node["subrole"] = subroleStr }
-      if let titleStr { node["title"] = titleStr }
-      if let descStr { node["description"] = descStr }
-      if let valueStr { node["value"] = valueStr }
-      if let enabledBool, !enabledBool { node["enabled"] = false }
-      if let focusedBool, focusedBool { node["focused"] = true }
-      if let selectedBool, selectedBool { node["selected"] = true }
-      if editable { node["editable"] = true }
-      if !actions.isEmpty { node["actions"] = actions }
-      if let origin = frameOrigin, let size = frameSize {
-        node["frame"] = [origin.x, origin.y, size.width, size.height].map { Double($0) }
+    // Phase B: if !visibleOnly and budget/node slots remain, drain deferred offscreen nodes in BFS order.
+    if !visibleOnly && !state.isCancelled {
+      for deferred in deferredOffscreen {
+        if state.isCancelled || state.count >= maxNodes || budget.remaining <= 0.01 {
+          state.markTruncated()
+          break
+        }
+        if let node = deferred.node {
+          state.append(node)
+        }
+        for (idx, child) in deferred.children.enumerated() {
+          offscreenQueue.append(
+            QueueEntry(
+              element: child,
+              depth: deferred.depth + 1,
+              path: deferred.path + [idx],
+              rootIndex: deferred.rootIndex,
+              isPopup: deferred.isPopup
+            )
+          )
+        }
       }
-      output.append(node)
-    }
-
-    if depth + 1 > maxDepth {
-      if !isAXError(values[10]), let children = values[10] as? [AnyObject], !children.isEmpty { truncated = true }
-      continue
-    }
-    if !isAXError(values[10]), let children = values[10] as? [AXUIElement] {
-      for idx in stride(from: children.count - 1, through: 0, by: -1) {
-        stack.append((children[idx], depth + 1, path + [idx]))
+      while offscreenHead < offscreenQueue.count {
+        let entry = offscreenQueue[offscreenHead]
+        offscreenHead += 1
+        if !processEntry(entry, deferIfOffscreen: false) {
+          break
+        }
+      }
+      if offscreenHead < offscreenQueue.count {
+        state.markTruncated()
       }
     }
   }
-  if !stack.isEmpty { truncated = true }
-  output.finish(truncated: truncated)
+
+  let waitResult = sem.wait(timeout: .now() + max(0.2, budget.remaining + axWatchdogGrace))
+  if waitResult == .timedOut {
+    state.cancel()
+    return try state.snapshotResult(forceTruncated: true, emptyError: "ax-timeout")
+  }
+  return try state.snapshotResult(forceTruncated: false)
 }
 
 // MARK: - allowedApps scope helpers
@@ -971,62 +1936,182 @@ func topWindowAt(point: CGPoint) -> (windowId: Int, pid: pid_t, appName: String,
   return nil
 }
 
-func enforceAllowedAppsForPid(_ pid: pid_t, allowedApps: [String]?, context: String) {
+func enforceAllowedAppsForPid(_ pid: pid_t, allowedApps: [String]?, context: String) throws {
   guard let allowedApps, !allowedApps.isEmpty else { return }
   let running = NSRunningApplication(processIdentifier: pid)
   let appName = running?.localizedName ?? ""
   let bundleId = running?.bundleIdentifier ?? ""
   if !matchesAllowedApps(appName: appName, bundleId: bundleId, allowedApps: allowedApps) {
-    fail("scope-violation: \(context) target \"\(appName)\" (\(bundleId)) is outside Allowed Apps")
+    throw HelperError("scope-violation: \(context) target \"\(appName)\" (\(bundleId)) is outside Allowed Apps")
   }
 }
 
-func enforceAllowedAppsAtPoint(_ point: CGPoint, allowedApps: [String]?, context: String) {
+func enforceAllowedAppsAtPoint(_ point: CGPoint, allowedApps: [String]?, context: String) throws {
   guard let allowedApps, !allowedApps.isEmpty else { return }
   guard let top = topWindowAt(point: point) else {
-    fail("scope-violation: no allowed app window is visible at (\(Int(point.x)), \(Int(point.y))) for \(context)")
+    throw HelperError("scope-violation: no allowed app window is visible at (\(Int(point.x)), \(Int(point.y))) for \(context)")
   }
   if !matchesAllowedApps(appName: top.appName, bundleId: top.bundleId, allowedApps: allowedApps) {
-    fail("scope-violation: \(context) at (\(Int(point.x)), \(Int(point.y))) would hit \"\(top.appName)\" (\(top.bundleId)), which is outside Allowed Apps")
+    throw HelperError("scope-violation: \(context) at (\(Int(point.x)), \(Int(point.y))) would hit \"\(top.appName)\" (\(top.bundleId)), which is outside Allowed Apps")
   }
 }
 
-func enforceAllowedAppsFrontmost(allowedApps: [String]?, context: String) {
+func enforceAllowedAppsFrontmost(allowedApps: [String]?, context: String) throws {
   guard let allowedApps, !allowedApps.isEmpty else { return }
   guard let front = NSWorkspace.shared.frontmostApplication else {
-    fail("scope-violation: no frontmost application for \(context)")
+    throw HelperError("scope-violation: no frontmost application for \(context)")
   }
   let appName = front.localizedName ?? ""
   let bundleId = front.bundleIdentifier ?? ""
   if !matchesAllowedApps(appName: appName, bundleId: bundleId, allowedApps: allowedApps) {
-    fail("scope-violation: frontmost app \"\(appName)\" (\(bundleId)) is outside Allowed Apps for \(context)")
+    throw HelperError("scope-violation: frontmost app \"\(appName)\" (\(bundleId)) is outside Allowed Apps for \(context)")
   }
 }
 
-// MARK: - ax-action, ax-set-value & ax-get-value
+// MARK: - ax-action, ax-set-value, ax-get-value & ax-scroll-into-view
 
-func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget: AXBudget) {
-  guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+func collapseWhitespace(_ text: String) -> String {
+  text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+}
+
+func stripDirtySuffixes(_ title: String) -> String {
+  var s = title.trimmingCharacters(in: .whitespacesAndNewlines)
+  let suffixes = [" — Edited", " - Edited", " •", "•", " *", "*"]
+  var changed = true
+  while changed {
+    changed = false
+    for suffix in suffixes {
+      if s.hasSuffix(suffix) {
+        s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        changed = true
+      }
+    }
+  }
+  return s
+}
+
+func matchesExpectedLabel(actual: String, expected: String) -> Bool {
+  let normExpected = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+  if normExpected.isEmpty { return true }
+  let normActual = actual.trimmingCharacters(in: .whitespacesAndNewlines)
+  if normActual == normExpected { return true }
+  let collapsedActual = collapseWhitespace(normActual)
+  let collapsedExpected = collapseWhitespace(normExpected)
+  if collapsedActual == collapsedExpected { return true }
+  if normExpected.hasSuffix("…") {
+    let prefix = String(normExpected.dropLast())
+    if !prefix.isEmpty && (normActual.hasPrefix(prefix) || collapsedActual.hasPrefix(collapseWhitespace(prefix))) {
+      return true
+    }
+  }
+  return false
+}
+
+func matchesExpectedWindowTitle(actual: String, expected: String) -> Bool {
+  if actual.isEmpty || expected.isEmpty { return true }
+  if actual == expected { return true }
+  let cleanActual = stripDirtySuffixes(actual)
+  let cleanExpected = stripDirtySuffixes(expected)
+  if cleanActual == cleanExpected { return true }
+  if expected.hasSuffix("…") {
+    let prefix = stripDirtySuffixes(String(expected.dropLast()))
+    if !prefix.isEmpty && cleanActual.hasPrefix(prefix) { return true }
+  }
+  if cleanExpected.hasSuffix("…") {
+    let prefix = String(cleanExpected.dropLast())
+    if !prefix.isEmpty && cleanActual.hasPrefix(prefix) { return true }
+  }
+  return false
+}
+
+func verifyAXElementMatches(element: AXUIElement, payload: [String: Any], budget: AXBudget) throws {
+  if let expectedRole = payload["expectedRole"] as? String, !expectedRole.isEmpty, budget.arm(element) {
+    let actual = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX) ?? ""
+    if actual != stripAX(expectedRole) {
+      throw HelperError(
+        "stale-element: expected role \(stripAX(expectedRole)), got \(actual)",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
+    }
+  }
+  if let expectedTitle = payload["expectedTitle"] as? String, !expectedTitle.isEmpty, budget.arm(element) {
+    let actualTitle = describeValue(axCopy(element, kAXTitleAttribute)) ?? ""
+    let actualDesc = describeValue(axCopy(element, kAXDescriptionAttribute)) ?? ""
+    let matched = matchesExpectedLabel(actual: actualTitle, expected: expectedTitle)
+      || matchesExpectedLabel(actual: actualDesc, expected: expectedTitle)
+    if !matched {
+      let normExpected = expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+      let shown = actualTitle.isEmpty ? actualDesc : actualTitle
+      throw HelperError(
+        "stale-element: expected label \"\(normExpected)\", got \"\(shown)\"",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
+    }
+  }
+}
+
+func resolveAXTarget(_ payload: [String: Any]) throws -> (element: AXUIElement, budget: AXBudget) {
+  guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
   let windowId = intValue(payload["windowId"])
   let allowedApps = payload["allowedApps"] as? [String]
   var pidVal = intValue(payload["pid"]).map { Int32($0) }
   var bounds = parseRect(payload["windowBounds"])
   var title = payload["title"] as? String
+  let deadlineMs = max(200, min(10000, intValue(payload["deadlineMs"]) ?? 2500))
+  let budget = AXBudget(deadline: Date().addingTimeInterval(Double(deadlineMs) / 1000.0))
+
+  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
+
+  // Fast O(1) in-memory handle lookup (daemon mode).
+  let requestedHandleId = intValue(payload["handleId"])
+  if let handleId = requestedHandleId, handleId > 0,
+     let cached = axHandleCache.get(handleId) {
+    let pidMatches = pidVal == nil || pidVal == cached.pid
+    if pidMatches {
+      try enforceAllowedAppsForPid(cached.pid, allowedApps: allowedApps, context: "AX operation")
+      var roleCheck: AnyObject?
+      let status: AXError = budget.arm(cached.element)
+        ? AXUIElementCopyAttributeValue(cached.element, kAXRoleAttribute as CFString, &roleCheck)
+        : .cannotComplete
+      if status == .success {
+        try verifyAXElementMatches(element: cached.element, payload: payload, budget: budget)
+        return (cached.element, budget)
+      }
+      // If handle element became invalid, fall through to path resolution when available.
+    }
+  }
+
+  let hasExplicitPath = payload["path"] is [Any]
+  if let handleId = requestedHandleId, handleId > 0, (!hasExplicitPath || boolValue(payload["popup"]) == true) {
+    throw HelperError(
+      "stale-element: AX handle \(handleId) is no longer valid",
+      extra: ["stale": true, "fallbackRecommended": false]
+    )
+  }
+
   if let windowId {
     guard let info = cgWindowInfo(windowId: windowId) else {
-      fail("stale-element: window \(windowId) no longer exists", extra: ["stale": true, "fallbackRecommended": false])
+      throw HelperError(
+        "stale-element: window \(windowId) no longer exists",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
     }
     if pidVal == nil { pidVal = info.pid }
     if bounds == nil { bounds = info.bounds }
     if title == nil && !info.title.isEmpty { title = info.title }
   }
-  guard let pid = pidVal else { fail("pid or windowId is required", code: 2) }
-  enforceAllowedAppsForPid(pid, allowedApps: allowedApps, context: "AX operation")
+  guard let pid = pidVal else {
+    if let handleId = intValue(payload["handleId"]), handleId > 0 {
+      throw HelperError(
+        "stale-element: AX handle \(handleId) no longer exists",
+        extra: ["stale": true, "fallbackRecommended": false]
+      )
+    }
+    throw HelperError("pid or windowId is required", exitCode: 2)
+  }
+  try enforceAllowedAppsForPid(pid, allowedApps: allowedApps, context: "AX operation")
   let path = (payload["path"] as? [Any])?.compactMap { intValue($0) } ?? []
-  let deadlineMs = max(200, min(10000, intValue(payload["deadlineMs"]) ?? 2500))
-  let budget = AXBudget(deadline: Date().addingTimeInterval(Double(deadlineMs) / 1000))
 
-  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
   let app = AXUIElementCreateApplication(pid)
   if budget.arm(app) {
     AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -1036,16 +2121,16 @@ func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget:
   do {
     window = try matchWindow(app: app, bounds: bounds, title: title, budget: budget)
   } catch {
-    fail("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
+    throw HelperError("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
   }
   guard let matchedWindow = window else {
-    fail("no-ax-window", extra: ["stale": true, "fallbackRecommended": false])
+    throw HelperError("no-ax-window", extra: ["stale": true, "fallbackRecommended": false])
   }
 
   if let expectedWinTitle = title, !expectedWinTitle.isEmpty, bounds != nil, budget.arm(matchedWindow) {
     let actualWinTitle = (axCopy(matchedWindow, kAXTitleAttribute) as? String) ?? ""
-    if !actualWinTitle.isEmpty && actualWinTitle != expectedWinTitle {
-      fail(
+    if !matchesExpectedWindowTitle(actual: actualWinTitle, expected: expectedWinTitle) {
+      throw HelperError(
         "stale-element: window title changed from \"\(expectedWinTitle)\" to \"\(actualWinTitle)\"",
         extra: ["stale": true, "fallbackRecommended": false]
       )
@@ -1056,32 +2141,13 @@ func resolveAXTarget(_ payload: [String: Any]) -> (element: AXUIElement, budget:
   do {
     target = try walkAXPath(root: matchedWindow, path: path, budget: budget)
   } catch {
-    fail("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
+    throw HelperError("ax-timeout", extra: ["stale": false, "fallbackRecommended": false])
   }
   guard let element = target else {
-    fail("stale-element: element path no longer exists", extra: ["stale": true, "fallbackRecommended": false])
+    throw HelperError("stale-element: element path no longer exists", extra: ["stale": true, "fallbackRecommended": false])
   }
 
-  if let expectedRole = payload["expectedRole"] as? String, !expectedRole.isEmpty, budget.arm(element) {
-    let actual = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX) ?? ""
-    if actual != stripAX(expectedRole) {
-      fail(
-        "stale-element: expected role \(stripAX(expectedRole)), got \(actual)",
-        extra: ["stale": true, "fallbackRecommended": false]
-      )
-    }
-  }
-  if let expectedTitle = payload["expectedTitle"] as? String, !expectedTitle.isEmpty, budget.arm(element) {
-    let actualTitle = describeValue(axCopy(element, kAXTitleAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let actualDesc = describeValue(axCopy(element, kAXDescriptionAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let normExpected = expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-    if actualTitle != normExpected && actualDesc != normExpected {
-      fail(
-        "stale-element: expected label \"\(normExpected)\", got \"\(actualTitle.isEmpty ? actualDesc : actualTitle)\"",
-        extra: ["stale": true, "fallbackRecommended": false]
-      )
-    }
-  }
+  try verifyAXElementMatches(element: element, payload: payload, budget: budget)
   return (element, budget)
 }
 
@@ -1089,71 +2155,66 @@ func isUnsupportedAXError(_ status: AXError) -> Bool {
   status == .actionUnsupported || status == .attributeUnsupported || status == .notImplemented || status == .noValue
 }
 
-func axActionCommand() -> Never {
-  let payload = readStdinJson()
+func handleAXAction(payload: [String: Any]) throws -> [String: Any] {
   guard let action = payload["action"] as? String, !action.isEmpty else {
-    fail("ax-action requires an `action` name", code: 2)
+    throw HelperError("ax-action requires an `action` name", exitCode: 2)
   }
-  let (element, budget) = resolveAXTarget(payload)
+  let (element, budget) = try resolveAXTarget(payload)
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": false])
+    throw HelperError("ax-timeout", extra: ["fallbackRecommended": false])
   }
   let status = AXUIElementPerformAction(element, action as CFString)
   if status == .success {
-    emit(["ok": true, "performed": action])
-    exit(0)
+    return ["ok": true, "performed": action]
   }
   let unsupported = isUnsupportedAXError(status)
-  fail("AXUIElementPerformAction(\(action)) failed with code \(status.rawValue)", extra: [
+  throw HelperError("AXUIElementPerformAction(\(action)) failed with code \(status.rawValue)", extra: [
     "axError": Int(status.rawValue),
     "unsupported": unsupported,
     "fallbackRecommended": unsupported,
   ])
 }
 
-func axSetValueCommand() -> Never {
-  let payload = readStdinJson()
+func handleAXSetValue(payload: [String: Any]) throws -> [String: Any] {
   guard let value = payload["value"] as? String else {
-    fail("ax-set-value requires a string `value`", code: 2)
+    throw HelperError("ax-set-value requires a string `value`", exitCode: 2)
   }
-  let (element, budget) = resolveAXTarget(payload)
+  let (element, budget) = try resolveAXTarget(payload)
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": false])
+    throw HelperError("ax-timeout", extra: ["fallbackRecommended": false])
   }
   var settable: DarwinBoolean = false
   let check = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
   guard check == .success, settable.boolValue else {
-    fail("element value is not settable via AX", extra: ["unsupported": true, "fallbackRecommended": true])
+    throw HelperError("element value is not settable via AX", extra: ["unsupported": true, "fallbackRecommended": true])
   }
   if budget.arm(element) {
     _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
   }
   guard budget.arm(element) else {
-    fail("ax-timeout", extra: ["fallbackRecommended": false])
+    throw HelperError("ax-timeout", extra: ["fallbackRecommended": false])
   }
   let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
   if status == .success {
-    emit(["ok": true])
-    exit(0)
+    return ["ok": true]
   }
   let unsupported = isUnsupportedAXError(status)
-  fail("AXUIElementSetAttributeValue failed with code \(status.rawValue)", extra: [
+  throw HelperError("AXUIElementSetAttributeValue failed with code \(status.rawValue)", extra: [
     "axError": Int(status.rawValue),
     "unsupported": unsupported,
     "fallbackRecommended": unsupported,
   ])
 }
 
-func axGetValueCommand() -> Never {
-  let payload = readStdinJson()
-  let (element, budget) = resolveAXTarget(payload)
-  guard budget.arm(element) else { fail("ax-timeout") }
+func handleAXGetValue(payload: [String: Any]) throws -> [String: Any] {
+  let (element, budget) = try resolveAXTarget(payload)
+  guard budget.arm(element) else { throw HelperError("ax-timeout") }
   let role = (axCopy(element, kAXRoleAttribute) as? String).map(stripAX)
   let subrole = (axCopy(element, kAXSubroleAttribute) as? String).map(stripAX)
   if role == "SecureTextField" || subrole == "SecureTextField" {
-    fail("cannot read raw value from a secure text field")
+    throw HelperError("cannot read raw value from a secure text field")
   }
-  guard budget.arm(element) else { fail("ax-timeout") }
+  guard budget.arm(element) else { throw HelperError("ax-timeout") }
   let raw = axCopy(element, kAXValueAttribute)
   var str = ""
   if let s = raw as? String {
@@ -1163,8 +2224,40 @@ func axGetValueCommand() -> Never {
   } else if let n = raw as? NSNumber {
     str = n.stringValue
   }
-  emit(["ok": true, "value": str])
-  exit(0)
+  return ["ok": true, "value": str]
+}
+
+func handleAXScrollIntoView(payload: [String: Any]) throws -> [String: Any] {
+  let (element, budget) = try resolveAXTarget(payload)
+  guard budget.arm(element) else {
+    throw HelperError("ax-timeout", extra: ["fallbackRecommended": false])
+  }
+  let status = AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+  guard status == .success else {
+    let unsupported = isUnsupportedAXError(status)
+    throw HelperError(
+      "AXUIElementPerformAction(AXScrollToVisible) failed with code \(status.rawValue)",
+      extra: [
+        "axError": Int(status.rawValue),
+        "unsupported": unsupported,
+        "fallbackRecommended": unsupported,
+      ]
+    )
+  }
+  usleep(15_000)
+  var res: [String: Any] = ["ok": true, "scrolled": true]
+  if budget.arm(element),
+     let origin = axPoint(axCopy(element, kAXPositionAttribute)),
+     budget.arm(element),
+     let size = axSize(axCopy(element, kAXSizeAttribute)) {
+    res["frame"] = [
+      finite(Double(origin.x)),
+      finite(Double(origin.y)),
+      finite(Double(size.width)),
+      finite(Double(size.height)),
+    ]
+  }
+  return res
 }
 
 // MARK: - input (CGEvent, tagged with durangoSyntheticEventTag)
@@ -1218,6 +2311,19 @@ func postEvent(_ event: CGEvent) {
   event.post(tap: .cghidEventTap)
 }
 
+func postKeyPress(source: CGEventSource?, keyCode: CGKeyCode, flags: CGEventFlags) {
+  if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+     let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+    if !flags.isEmpty {
+      down.flags = flags
+      up.flags = flags
+    }
+    postEvent(down)
+    usleep(18_000)
+    postEvent(up)
+  }
+}
+
 func mouseTypes(button: String) -> (down: CGEventType, up: CGEventType, drag: CGEventType, cgButton: CGMouseButton) {
   switch button.lowercased() {
   case "right":
@@ -1228,6 +2334,53 @@ func mouseTypes(button: String) -> (down: CGEventType, up: CGEventType, drag: CG
     return (.leftMouseDown, .leftMouseUp, .leftMouseDragged, .left)
   }
 }
+
+final class ActiveDragGuard: @unchecked Sendable {
+  private let lock = NSLock()
+  private var held = false
+  private var upType: CGEventType = .leftMouseUp
+  private var cgButton: CGMouseButton = .left
+  private var point = CGPoint.zero
+
+  func begin(upType: CGEventType, cgButton: CGMouseButton, point: CGPoint) {
+    lock.lock()
+    self.held = true
+    self.upType = upType
+    self.cgButton = cgButton
+    self.point = point
+    lock.unlock()
+  }
+
+  func update(point: CGPoint) {
+    lock.lock()
+    self.point = point
+    lock.unlock()
+  }
+
+  func endIfHeld() -> (upType: CGEventType, cgButton: CGMouseButton, point: CGPoint)? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard held else { return nil }
+    held = false
+    return (upType, cgButton, point)
+  }
+
+  func releaseNow() {
+    if let state = endIfHeld() {
+      let source = makeEventSource()
+      if let up = CGEvent(
+        mouseEventSource: source,
+        mouseType: state.upType,
+        mouseCursorPosition: state.point,
+        mouseButton: state.cgButton
+      ) {
+        postEvent(up)
+      }
+    }
+  }
+}
+
+let activeDragGuard = ActiveDragGuard()
 
 enum TypeStep {
   case text([UniChar])
@@ -1283,13 +2436,65 @@ func buildTypePlan(_ text: String) -> [TypeStep] {
   return steps
 }
 
-func inputCommand(_ args: Arguments) -> Never {
-  let dryRun = args.has("dry-run")
-  let payload = readStdinJson()
-  guard let op = payload["op"] as? String else { fail("input requires an `op` field", code: 2) }
+func executeTypePlan(_ plan: [TypeStep], delayMs: Int, source: CGEventSource?) {
+  for step in plan {
+    switch step {
+    case .text(var slice):
+      if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+        postEvent(down)
+        postEvent(up)
+      }
+    case .special(let keyCode):
+      if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+         let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+        postEvent(down)
+        postEvent(up)
+      }
+    }
+    if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+  }
+}
+
+// Atomically pastes `text` while preserving any previous text-only clipboard.
+// Falls back to direct Unicode typing when the clipboard holds non-text data
+// (images, files, PDFs) so user clipboard contents are never clobbered.
+func performSafePaste(text: String, restoreDelayMs: Int = 25, source: CGEventSource?) -> String {
+  let pb = NSPasteboard.general
+  if pasteboardHasNonText(pb) {
+    executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
+    return "type-fallback"
+  }
+  let prevText = pb.string(forType: .string)
+  let hadPrev = (prevText != nil)
+  pb.clearContents()
+  guard pb.setString(text, forType: .string) else {
+    executeTypePlan(buildTypePlan(text), delayMs: 2, source: source)
+    return "type-fallback"
+  }
+  let expectedChangeCount = pb.changeCount
+  postKeyPress(source: source, keyCode: 9, flags: .maskCommand) // Cmd+V
+  if restoreDelayMs > 0 {
+    usleep(useconds_t(restoreDelayMs * 1000))
+  }
+  if pb.changeCount == expectedChangeCount {
+    pb.clearContents()
+    if hadPrev, let prev = prevText {
+      _ = pb.setString(prev, forType: .string)
+    }
+  }
+  return "clipboard"
+}
+
+func handleInput(payload: [String: Any], dryRun: Bool, isDaemon: Bool) throws -> [String: Any] {
+  guard let op = payload["op"] as? String else {
+    throw HelperError("input requires an `op` field", exitCode: 2)
+  }
   let allowedApps = payload["allowedApps"] as? [String]
   if !dryRun {
-    guard AXIsProcessTrusted() else { fail("accessibility-denied") }
+    guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
   }
 
   let source = dryRun ? nil : makeEventSource()
@@ -1297,33 +2502,30 @@ func inputCommand(_ args: Arguments) -> Never {
   switch op {
   case "move":
     guard let x = number(payload["x"]), let y = number(payload["y"]) else {
-      fail("move requires numeric x and y", code: 2)
+      throw HelperError("move requires numeric x and y", exitCode: 2)
     }
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "x": x, "y": y])
-      exit(0)
+      return ["ok": true, "dryRun": true, "op": op, "x": x, "y": y]
     }
     let pt = CGPoint(x: x, y: y)
-    enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "move")
+    try enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "move")
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
       postEvent(move)
     }
-    emit(["ok": true, "op": op, "x": x, "y": y])
-    exit(0)
+    return ["ok": true, "op": op, "x": x, "y": y]
 
   case "click":
     guard let x = number(payload["x"]), let y = number(payload["y"]) else {
-      fail("click requires numeric x and y", code: 2)
+      throw HelperError("click requires numeric x and y", exitCode: 2)
     }
     let button = (payload["button"] as? String) ?? "left"
     let count = max(1, min(3, intValue(payload["count"]) ?? 1))
     let mods = modifierFlags(from: payload["modifiers"] as? [String])
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "x": x, "y": y, "button": button, "count": count, "modifiers": mods.rawValue])
-      exit(0)
+      return ["ok": true, "dryRun": true, "op": op, "x": x, "y": y, "button": button, "count": count, "modifiers": mods.rawValue]
     }
     let pt = CGPoint(x: x, y: y)
-    enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "click")
+    try enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "click")
     let types = mouseTypes(button: button)
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: types.cgButton) {
       if !mods.isEmpty { move.flags = mods }
@@ -1345,54 +2547,47 @@ func inputCommand(_ args: Arguments) -> Never {
         if clickIdx < count { usleep(35_000) }
       }
     }
-    emit(["ok": true, "op": op, "x": x, "y": y, "button": button, "count": count])
-    exit(0)
+    return ["ok": true, "op": op, "x": x, "y": y, "button": button, "count": count]
 
   case "drag":
     guard let fromX = number(payload["fromX"]), let fromY = number(payload["fromY"]),
           let toX = number(payload["toX"]), let toY = number(payload["toY"])
-    else { fail("drag requires fromX, fromY, toX, toY", code: 2) }
+    else {
+      throw HelperError("drag requires fromX, fromY, toX, toY", exitCode: 2)
+    }
     let durationMs = max(40, min(5000, intValue(payload["durationMs"]) ?? 220))
     let button = (payload["button"] as? String) ?? "left"
     let steps = max(4, min(60, durationMs / 16))
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "steps": steps, "button": button])
-      exit(0)
+      return ["ok": true, "dryRun": true, "op": op, "steps": steps, "button": button]
     }
     let types = mouseTypes(button: button)
     let start = CGPoint(x: fromX, y: fromY)
     let end = CGPoint(x: toX, y: toY)
-    enforceAllowedAppsAtPoint(start, allowedApps: allowedApps, context: "drag start")
-    enforceAllowedAppsAtPoint(end, allowedApps: allowedApps, context: "drag end")
+    try enforceAllowedAppsAtPoint(start, allowedApps: allowedApps, context: "drag start")
+    try enforceAllowedAppsAtPoint(end, allowedApps: allowedApps, context: "drag end")
 
-    // Release the held mouse button cleanly if the parent cancels via SIGTERM.
-    let dragLock = NSLock()
-    var dragDown = false
-    var currentPt = start
-    signal(SIGTERM, SIG_IGN)
-    let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
-    termSource.setEventHandler {
-      dragLock.lock()
-      let held = dragDown
-      let pt = currentPt
-      dragDown = false
-      dragLock.unlock()
-      if held, let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: pt, mouseButton: types.cgButton) {
-        postEvent(up)
+    // In CLI mode install a per-command SIGTERM handler to release the held mouse
+    // button on cancel. In daemon mode serveCommand installs a single global one.
+    var termSource: DispatchSourceSignal?
+    if !isDaemon {
+      signal(SIGTERM, SIG_IGN)
+      let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
+      src.setEventHandler {
+        activeDragGuard.releaseNow()
+        exit(143)
       }
-      exit(143)
+      src.resume()
+      termSource = src
     }
-    termSource.resume()
+    defer { termSource?.cancel() }
 
     if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: types.cgButton) {
       postEvent(move)
       usleep(15_000)
     }
     if let down = CGEvent(mouseEventSource: source, mouseType: types.down, mouseCursorPosition: start, mouseButton: types.cgButton) {
-      dragLock.lock()
-      dragDown = true
-      currentPt = start
-      dragLock.unlock()
+      activeDragGuard.begin(upType: types.up, cgButton: types.cgButton, point: start)
       postEvent(down)
       usleep(20_000)
     }
@@ -1400,54 +2595,81 @@ func inputCommand(_ args: Arguments) -> Never {
     for step in 1...steps {
       let t = Double(step) / Double(steps)
       let pt = CGPoint(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
-      dragLock.lock()
-      currentPt = pt
-      dragLock.unlock()
+      activeDragGuard.update(point: pt)
       if let drag = CGEvent(mouseEventSource: source, mouseType: types.drag, mouseCursorPosition: pt, mouseButton: types.cgButton) {
         postEvent(drag)
       }
       usleep(stepSleep)
     }
-    dragLock.lock()
-    let stillHeld = dragDown
-    dragDown = false
-    dragLock.unlock()
-    if stillHeld, let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: end, mouseButton: types.cgButton) {
+    if activeDragGuard.endIfHeld() != nil,
+       let up = CGEvent(mouseEventSource: source, mouseType: types.up, mouseCursorPosition: end, mouseButton: types.cgButton) {
       postEvent(up)
     }
-    termSource.cancel()
-    emit(["ok": true, "op": op, "steps": steps])
-    exit(0)
+    return ["ok": true, "op": op, "steps": steps]
 
   case "scroll":
     let x = number(payload["x"])
     let y = number(payload["y"])
-    let dx = Int32(number(payload["dx"]) ?? 0)
-    let dy = Int32(number(payload["dy"]) ?? 0)
+    let clampedDx = max(-100_000.0, min(100_000.0, number(payload["dx"]) ?? 0))
+    let clampedDy = max(-100_000.0, min(100_000.0, number(payload["dy"]) ?? 0))
+    let dx = Int32(clampedDx)
+    let dy = Int32(clampedDy)
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "dx": Int(dx), "dy": Int(dy)])
-      exit(0)
+      return ["ok": true, "dryRun": true, "op": op, "dx": Int(dx), "dy": Int(dy)]
     }
     if let x, let y {
       let pt = CGPoint(x: x, y: y)
-      enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "scroll")
+      try enforceAllowedAppsAtPoint(pt, allowedApps: allowedApps, context: "scroll")
       if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         postEvent(move)
         usleep(10_000)
       }
     } else if let cursor = CGEvent(source: nil)?.location {
-      enforceAllowedAppsAtPoint(cursor, allowedApps: allowedApps, context: "scroll")
+      try enforceAllowedAppsAtPoint(cursor, allowedApps: allowedApps, context: "scroll")
+    }
+    // Chunk large pixel scrolls (> 180px) into smooth 3–5 micro-events 6ms apart
+    // so Chromium/Electron/Cocoa scroll views process the full distance reliably.
+    let mag = max(abs(Int(dx)), abs(Int(dy)))
+    let stepCount: Int
+    if let requested = intValue(payload["steps"]) {
+      stepCount = max(1, min(20, requested))
+    } else if mag > 180 {
+      stepCount = max(3, min(5, (mag + 119) / 120))
+    } else {
+      stepCount = 1
     }
     // macOS CGEvent scroll wheel: positive wheel1 scrolls UP, negative scrolls DOWN.
-    // Invert standard web/screen dy (positive = down) to macOS wheel convention.
-    if let scroll = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0) {
-      postEvent(scroll)
+    // Invert standard web/screen dy (positive = down) so dy > 0 consistently scrolls DOWN.
+    let totalW1 = Int(-dy)
+    let totalW2 = Int(-dx)
+    var sentW1 = 0
+    var sentW2 = 0
+    for i in 1...stepCount {
+      let targetW1 = (totalW1 * i) / stepCount
+      let targetW2 = (totalW2 * i) / stepCount
+      let deltaW1 = Int32(targetW1 - sentW1)
+      let deltaW2 = Int32(targetW2 - sentW2)
+      sentW1 = targetW1
+      sentW2 = targetW2
+      if deltaW1 == 0 && deltaW2 == 0 && stepCount > 1 { continue }
+      if let scroll = CGEvent(
+        scrollWheelEvent2Source: source,
+        units: .pixel,
+        wheelCount: 2,
+        wheel1: deltaW1,
+        wheel2: deltaW2,
+        wheel3: 0
+      ) {
+        postEvent(scroll)
+      }
+      if i < stepCount { usleep(6_000) }
     }
-    emit(["ok": true, "op": op, "dx": Int(dx), "dy": Int(dy)])
-    exit(0)
+    return ["ok": true, "op": op, "dx": Int(dx), "dy": Int(dy), "steps": stepCount]
 
   case "type":
-    guard let text = payload["text"] as? String else { fail("type requires a string `text`", code: 2) }
+    guard let text = payload["text"] as? String else {
+      throw HelperError("type requires a string `text`", exitCode: 2)
+    }
     let delayMs = max(0, min(100, intValue(payload["delayMs"]) ?? 4))
     let plan = buildTypePlan(text)
     if dryRun {
@@ -1466,7 +2688,7 @@ func inputCommand(_ args: Arguments) -> Never {
         default: break
         }
       }
-      emit([
+      return [
         "ok": true,
         "dryRun": true,
         "op": op,
@@ -1475,35 +2697,27 @@ func inputCommand(_ args: Arguments) -> Never {
         "returns": returns,
         "tabs": tabs,
         "splitSurrogate": splitSurrogate,
-      ])
-      exit(0)
+      ]
     }
-    enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "type")
-    for step in plan {
-      switch step {
-      case .text(var slice):
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-           let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-          down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-          up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-          postEvent(down)
-          postEvent(up)
-        }
-      case .special(let keyCode):
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-           let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-          postEvent(down)
-          postEvent(up)
-        }
-      }
-      if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+    try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "type")
+    executeTypePlan(plan, delayMs: delayMs, source: source)
+    return ["ok": true, "op": op, "length": text.count]
+
+  case "paste":
+    guard let text = payload["text"] as? String else {
+      throw HelperError("paste requires a string `text`", exitCode: 2)
     }
-    emit(["ok": true, "op": op, "length": text.count])
-    exit(0)
+    if dryRun {
+      return ["ok": true, "dryRun": true, "op": op, "length": text.count]
+    }
+    try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "paste")
+    let restoreDelayMs = max(0, min(500, intValue(payload["restoreDelayMs"]) ?? 25))
+    let method = performSafePaste(text: text, restoreDelayMs: restoreDelayMs, source: source)
+    return ["ok": true, "op": op, "method": method, "length": text.count]
 
   case "press":
     guard let keyRaw = payload["key"] as? String, !keyRaw.isEmpty else {
-      fail("press requires a `key` string", code: 2)
+      throw HelperError("press requires a `key` string", exitCode: 2)
     }
     let parts = keyRaw.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
     var modsList = (payload["modifiers"] as? [String]) ?? []
@@ -1516,33 +2730,118 @@ func inputCommand(_ args: Arguments) -> Never {
     }
     let normalizedKey = keyToken.lowercased()
     guard let keyCode = virtualKeyCodes[normalizedKey] else {
-      fail("unknown key: \(keyToken)", code: 2)
+      throw HelperError("unknown key: \(keyToken)", exitCode: 2)
     }
     var mods = modifierFlags(from: modsList)
     if keyToken.count == 1, let first = keyToken.first, first.isUppercase, !mods.contains(.maskShift) {
       mods.insert(.maskShift)
     }
     if dryRun {
-      emit(["ok": true, "dryRun": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode), "modifiers": mods.rawValue])
-      exit(0)
+      return ["ok": true, "dryRun": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode), "modifiers": mods.rawValue]
     }
-    enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "press")
-    if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-       let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-      if !mods.isEmpty {
-        down.flags = mods
-        up.flags = mods
-      }
-      postEvent(down)
-      usleep(18_000)
-      postEvent(up)
-    }
-    emit(["ok": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode)])
-    exit(0)
+    try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "press")
+    postKeyPress(source: source, keyCode: keyCode, flags: mods)
+    return ["ok": true, "op": op, "key": normalizedKey, "keyCode": Int(keyCode)]
 
   default:
-    fail("unknown input op: \(op)", code: 2)
+    throw HelperError("unknown input op: \(op)", exitCode: 2)
   }
+}
+
+func autoExpectTakeoverForInput(_ payload: [String: Any], watcher: DaemonTakeoverWatcher?) {
+  guard let watcher else { return }
+  guard let op = payload["op"] as? String else { return }
+  let nowMs = Date().timeIntervalSince1970 * 1000
+  if op == "click" || op == "move" || op == "scroll" {
+    if let x = number(payload["x"]), let y = number(payload["y"]) {
+      watcher.setExpected(x: x, y: y, untilMs: nowMs + 600)
+    }
+  } else if op == "drag" {
+    let dur = Double(intValue(payload["durationMs"]) ?? 300)
+    if let toX = number(payload["toX"]), let toY = number(payload["toY"]) {
+      watcher.setExpected(x: toX, y: toY, untilMs: nowMs + dur + 600)
+    }
+  } else if op == "press", let keyRaw = (payload["key"] as? String)?.lowercased() {
+    let last = keyRaw.split(separator: "+").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? keyRaw
+    if last == "escape" || last == "esc" {
+      watcher.suppressEsc(untilMs: nowMs + 600)
+    }
+  }
+}
+
+func handleInputBatch(
+  payload: [String: Any],
+  dryRun: Bool,
+  isDaemon: Bool,
+  watcher: DaemonTakeoverWatcher?
+) throws -> [String: Any] {
+  guard let steps = payload["steps"] as? [[String: Any]] else {
+    throw HelperError("input-batch requires a `steps` array", exitCode: 2)
+  }
+  let defaultAllowedApps = payload["allowedApps"] as? [String]
+  var results: [[String: Any]] = []
+  results.reserveCapacity(steps.count)
+
+  for (idx, rawStep) in steps.enumerated() {
+    var step = rawStep
+    if step["allowedApps"] == nil, let defaultAllowedApps {
+      step["allowedApps"] = defaultAllowedApps
+    }
+    let op = (step["op"] as? String) ?? (step["cmd"] as? String) ?? ""
+    if op.isEmpty {
+      return [
+        "ok": false,
+        "error": "input-batch step \(idx) is missing `op`",
+        "completed": idx,
+        "results": results,
+      ]
+    }
+
+    do {
+      let res: [String: Any]
+      switch op {
+      case "focus", "focus-window":
+        if dryRun {
+          res = ["ok": true, "dryRun": true, "op": op]
+        } else {
+          var appPayload = step
+          appPayload["action"] = op
+          res = try handleApp(payload: appPayload)
+        }
+      case "click", "move", "drag", "scroll", "type", "press", "paste":
+        step["op"] = op
+        if !dryRun { autoExpectTakeoverForInput(step, watcher: watcher) }
+        res = try handleInput(payload: step, dryRun: dryRun, isDaemon: isDaemon)
+      case "sleep":
+        let ms = max(0, min(10_000, intValue(step["ms"] ?? step["durationMs"]) ?? 50))
+        if !dryRun && ms > 0 { usleep(useconds_t(ms * 1000)) }
+        res = dryRun ? ["ok": true, "dryRun": true, "op": "sleep", "ms": ms] : ["ok": true, "op": "sleep", "ms": ms]
+      case "ax-action":
+        res = dryRun ? ["ok": true, "dryRun": true, "op": op] : try handleAXAction(payload: step)
+      case "ax-set-value":
+        res = dryRun ? ["ok": true, "dryRun": true, "op": op] : try handleAXSetValue(payload: step)
+      case "ax-scroll-into-view":
+        res = dryRun ? ["ok": true, "dryRun": true, "op": op] : try handleAXScrollIntoView(payload: step)
+      default:
+        throw HelperError("unknown input-batch op: \(op)", exitCode: 2)
+      }
+      results.append(res)
+    } catch let err as HelperError {
+      var errDict = err.toDict()
+      errDict["completed"] = idx
+      errDict["results"] = results
+      return errDict
+    } catch {
+      return [
+        "ok": false,
+        "error": error.localizedDescription,
+        "completed": idx,
+        "results": results,
+      ]
+    }
+  }
+
+  return ["ok": true, "completed": steps.count, "results": results]
 }
 
 // MARK: - app
@@ -1588,10 +2887,11 @@ func resolveAppUrl(bundleId: String?, name: String?) -> URL? {
   return nil
 }
 
-func appCommand() -> Never {
-  let payload = readStdinJson()
-  guard let action = payload["action"] as? String else { fail("app requires an `action` field", code: 2) }
-  let name = payload["name"] as? String
+func handleApp(payload: [String: Any]) throws -> [String: Any] {
+  guard let action = payload["action"] as? String else {
+    throw HelperError("app requires an `action` field", exitCode: 2)
+  }
+  let name = (payload["name"] as? String) ?? (payload["app"] as? String)
   let bundleId = payload["bundleId"] as? String
   let pidParam = intValue(payload["pid"])
   let windowId = intValue(payload["windowId"])
@@ -1600,19 +2900,18 @@ func appCommand() -> Never {
   switch action {
   case "launch":
     if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
-      enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "launch")
+      try enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "launch")
       running.activate(options: [.activateIgnoringOtherApps])
-      emit([
+      return [
         "ok": true,
         "pid": Int(running.processIdentifier),
         "app": running.localizedName ?? "",
         "bundleId": running.bundleIdentifier ?? "",
         "alreadyRunning": true,
-      ])
-      exit(0)
+      ]
     }
     guard let url = resolveAppUrl(bundleId: bundleId, name: name) else {
-      fail("could not find application \(bundleId ?? name ?? "(unspecified)")")
+      throw HelperError("could not find application \(bundleId ?? name ?? "(unspecified)")")
     }
     if let allowedApps, !allowedApps.isEmpty {
       let bundle = Bundle(url: url)
@@ -1621,57 +2920,57 @@ func appCommand() -> Never {
         ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
         ?? url.deletingPathExtension().lastPathComponent
       if !matchesAllowedApps(appName: resolvedName, bundleId: resolvedBid, allowedApps: allowedApps) {
-        fail("scope-violation: cannot launch \"\(resolvedName)\" (\(resolvedBid)), outside Allowed Apps")
+        throw HelperError("scope-violation: cannot launch \"\(resolvedName)\" (\(resolvedBid)), outside Allowed Apps")
       }
     }
     let sem = DispatchSemaphore(value: 0)
-    var launchedApp: NSRunningApplication?
-    var launchErr: Error?
+    let launchedBox = SendableBox<NSRunningApplication?>(nil)
+    let launchErrBox = SendableBox<Error?>(nil)
     let cfg = NSWorkspace.OpenConfiguration()
     cfg.activates = true
     NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in
-      launchedApp = app
-      launchErr = err
+      launchedBox.value = app
+      launchErrBox.value = err
       sem.signal()
     }
     _ = sem.wait(timeout: .now() + 10)
-    if let err = launchErr { fail("failed to launch application: \(err.localizedDescription)") }
-    emit([
+    if let err = launchErrBox.value {
+      throw HelperError("failed to launch application: \(err.localizedDescription)")
+    }
+    let launchedApp = launchedBox.value
+    return [
       "ok": true,
       "pid": Int(launchedApp?.processIdentifier ?? 0),
       "app": launchedApp?.localizedName ?? (name ?? ""),
       "bundleId": launchedApp?.bundleIdentifier ?? (bundleId ?? ""),
-    ])
-    exit(0)
+    ]
 
   case "focus":
     if let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) {
-      enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "focus")
+      try enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "focus")
       running.activate(options: [.activateIgnoringOtherApps])
-      emit([
+      return [
         "ok": true,
         "pid": Int(running.processIdentifier),
         "app": running.localizedName ?? "",
         "bundleId": running.bundleIdentifier ?? "",
-      ])
-      exit(0)
+      ]
     }
-    fail("application is not running: \(bundleId ?? name ?? String(pidParam ?? 0))")
+    throw HelperError("application is not running: \(bundleId ?? name ?? String(pidParam ?? 0))")
 
   case "hide":
     guard let running = findRunningApp(pid: pidParam, bundleId: bundleId, name: name) else {
-      fail("application is not running")
+      throw HelperError("application is not running")
     }
-    enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "hide")
+    try enforceAllowedAppsForPid(running.processIdentifier, allowedApps: allowedApps, context: "hide")
     running.hide()
-    emit(["ok": true, "pid": Int(running.processIdentifier), "app": running.localizedName ?? ""])
-    exit(0)
+    return ["ok": true, "pid": Int(running.processIdentifier), "app": running.localizedName ?? ""]
 
   case "focus-window":
     guard let windowId, let info = cgWindowInfo(windowId: windowId) else {
-      fail("window not found")
+      throw HelperError("window not found")
     }
-    enforceAllowedAppsForPid(info.pid, allowedApps: allowedApps, context: "focus-window")
+    try enforceAllowedAppsForPid(info.pid, allowedApps: allowedApps, context: "focus-window")
     let running = NSRunningApplication(processIdentifier: info.pid)
     running?.activate(options: [.activateIgnoringOtherApps])
     if AXIsProcessTrusted() {
@@ -1682,18 +2981,206 @@ func appCommand() -> Never {
         _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
       }
     }
-    emit([
+    return [
       "ok": true,
       "windowId": windowId,
       "pid": Int(info.pid),
       "app": info.appName,
       "bundleId": running?.bundleIdentifier ?? "",
-    ])
-    exit(0)
+    ]
 
   default:
-    fail("unknown app action: \(action)", code: 2)
+    throw HelperError("unknown app action: \(action)", exitCode: 2)
   }
+}
+
+// MARK: - menu & select-file
+
+func normalizeMenuSegment(_ raw: String) -> String {
+  var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  while s.hasSuffix("...") || s.hasSuffix("…") {
+    if s.hasSuffix("...") {
+      s = String(s.dropLast(3))
+    } else if s.hasSuffix("…") {
+      s = String(s.dropLast(1))
+    }
+    s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  return s.lowercased()
+}
+
+func handleMenu(payload: [String: Any]) throws -> [String: Any] {
+  guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
+  guard let path = (payload["path"] as? [String])?.filter({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+        !path.isEmpty
+  else {
+    throw HelperError("menu requires a non-empty `path` array of menu item labels", exitCode: 2)
+  }
+
+  let allowedApps = payload["allowedApps"] as? [String]
+  let pidParam = intValue(payload["pid"])
+  let bundleId = payload["bundleId"] as? String
+  let name = (payload["name"] as? String) ?? (payload["app"] as? String)
+  let windowId = intValue(payload["windowId"])
+
+  var targetApp: NSRunningApplication?
+  if let windowId, let info = cgWindowInfo(windowId: windowId) {
+    targetApp = NSRunningApplication(processIdentifier: info.pid)
+  } else if pidParam != nil || bundleId != nil || name != nil {
+    targetApp = findRunningApp(pid: pidParam, bundleId: bundleId, name: name)
+  } else {
+    targetApp = NSWorkspace.shared.frontmostApplication
+  }
+
+  guard let running = targetApp else {
+    throw HelperError("application is not running: \(bundleId ?? name ?? String(pidParam ?? 0))")
+  }
+  let pid = running.processIdentifier
+  try enforceAllowedAppsForPid(pid, allowedApps: allowedApps, context: "menu")
+
+  let budget = AXBudget(deadline: Date().addingTimeInterval(3.0))
+  AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(axCallTimeout))
+  let axApp = AXUIElementCreateApplication(pid)
+  guard budget.arm(axApp),
+        let menuBarObj = axCopy(axApp, kAXMenuBarAttribute),
+        CFGetTypeID(menuBarObj) == AXUIElementGetTypeID()
+  else {
+    throw HelperError("could not read menu bar for application \"\(running.localizedName ?? "")\"")
+  }
+
+  var current: AXUIElement = menuBarObj as! AXUIElement
+
+  for (segIdx, segment) in path.enumerated() {
+    let needle = normalizeMenuSegment(segment)
+    var candidates: [AXUIElement] = []
+
+    if segIdx == 0 {
+      guard budget.arm(current) else { throw HelperError("ax-timeout") }
+      candidates = (axCopy(current, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    } else {
+      // Unwrap AXMenu inside the matched AXMenuBarItem / AXMenuItem.
+      func readSubmenuItems(_ parent: AXUIElement) -> [AXUIElement] {
+        guard budget.arm(parent), let children = axCopy(parent, kAXChildrenAttribute) as? [AXUIElement] else {
+          return []
+        }
+        for child in children {
+          guard budget.arm(child) else { break }
+          let role = (axCopy(child, kAXRoleAttribute) as? String) ?? ""
+          if role == "AXMenu" || role == "Menu" {
+            if budget.arm(child), let items = axCopy(child, kAXChildrenAttribute) as? [AXUIElement] {
+              return items
+            }
+          }
+        }
+        return children
+      }
+
+      candidates = readSubmenuItems(current)
+      if candidates.isEmpty && budget.arm(current) {
+        // Some apps populate dynamic submenus lazily only after opening.
+        _ = AXUIElementPerformAction(current, kAXPressAction as CFString)
+        usleep(60_000)
+        candidates = readSubmenuItems(current)
+      }
+    }
+
+    var matched: AXUIElement?
+    for item in candidates {
+      guard budget.arm(item) else { throw HelperError("ax-timeout") }
+      let rawTitle = (axCopy(item, kAXTitleAttribute) as? String) ?? ""
+      let title = rawTitle.isEmpty ? ((axCopy(item, kAXDescriptionAttribute) as? String) ?? "") : rawTitle
+      if title.isEmpty { continue }
+      if normalizeMenuSegment(title) == needle {
+        matched = item
+        break
+      }
+    }
+
+    guard let found = matched else {
+      throw HelperError("menu item not found: \"\(segment)\" (path: \(path.joined(separator: " > ")))")
+    }
+
+    if segIdx == path.count - 1 {
+      if budget.arm(found), (axCopy(found, kAXEnabledAttribute) as? Bool) == false {
+        throw HelperError("menu item is disabled: \"\(segment)\"")
+      }
+      guard budget.arm(found) else { throw HelperError("ax-timeout") }
+      let status = AXUIElementPerformAction(found, kAXPressAction as CFString)
+      guard status == .success else {
+        throw HelperError(
+          "AXUIElementPerformAction(AXPress) on menu item \"\(segment)\" failed with code \(status.rawValue)",
+          extra: ["axError": Int(status.rawValue)]
+        )
+      }
+      return [
+        "ok": true,
+        "path": path,
+        "pid": Int(pid),
+        "app": running.localizedName ?? "",
+      ]
+    }
+    current = found
+  }
+
+  throw HelperError("menu path traversal failed")
+}
+
+func handleSelectFile(payload: [String: Any]) throws -> [String: Any] {
+  guard AXIsProcessTrusted() else { throw HelperError("accessibility-denied") }
+
+  var paths: [String] = []
+  if let arr = payload["paths"] as? [String] {
+    paths = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+  } else if let single = payload["path"] as? String {
+    let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty { paths = [trimmed] }
+  }
+  guard let firstPath = paths.first else {
+    throw HelperError("select-file requires a non-empty `paths` array", exitCode: 2)
+  }
+
+  let allowedApps = payload["allowedApps"] as? [String]
+  let windowId = intValue(payload["windowId"])
+  let pidParam = intValue(payload["pid"])
+  let bundleId = payload["bundleId"] as? String
+  let name = (payload["name"] as? String) ?? (payload["app"] as? String)
+
+  if let windowId {
+    var focusPayload: [String: Any] = ["action": "focus-window", "windowId": windowId]
+    if let allowedApps { focusPayload["allowedApps"] = allowedApps }
+    _ = try handleApp(payload: focusPayload)
+    usleep(80_000)
+  } else if pidParam != nil || bundleId != nil || name != nil {
+    var focusPayload: [String: Any] = ["action": "focus"]
+    if let pidParam { focusPayload["pid"] = pidParam }
+    if let bundleId { focusPayload["bundleId"] = bundleId }
+    if let name { focusPayload["name"] = name }
+    if let allowedApps { focusPayload["allowedApps"] = allowedApps }
+    _ = try handleApp(payload: focusPayload)
+    usleep(80_000)
+  } else {
+    try enforceAllowedAppsFrontmost(allowedApps: allowedApps, context: "select-file")
+  }
+
+  let source = makeEventSource()
+  // Open Go To Folder sheet in NSOpenPanel / NSSavePanel via Cmd+Shift+G.
+  postKeyPress(source: source, keyCode: 5, flags: [.maskCommand, .maskShift])
+  usleep(180_000)
+
+  let pasteMethod = performSafePaste(text: firstPath, restoreDelayMs: 35, source: source)
+  usleep(60_000)
+
+  // Press Return to navigate Go To Folder to the path, wait 180ms, then press Return to confirm.
+  postKeyPress(source: source, keyCode: 36, flags: [])
+  usleep(180_000)
+  postKeyPress(source: source, keyCode: 36, flags: [])
+
+  return [
+    "ok": true,
+    "paths": paths,
+    "selected": firstPath,
+    "method": pasteMethod,
+  ]
 }
 
 // MARK: - clipboard
@@ -1725,33 +3212,32 @@ func pasteboardHasNonText(_ pb: NSPasteboard) -> Bool {
   return false
 }
 
-func clipboardGetCommand() -> Never {
+func handleClipboardGet() -> [String: Any] {
   let pb = NSPasteboard.general
   let text = pb.string(forType: .string) ?? ""
-  emit([
+  return [
     "ok": true,
     "text": text,
     "changeCount": pb.changeCount,
     "hasNonText": pasteboardHasNonText(pb),
-  ])
-  exit(0)
+  ]
 }
 
-func clipboardSetCommand() -> Never {
-  let payload = readStdinJson()
-  guard let text = payload["text"] as? String else { fail("clipboard-set requires a string `text`", code: 2) }
+func handleClipboardSet(payload: [String: Any]) throws -> [String: Any] {
+  guard let text = payload["text"] as? String else {
+    throw HelperError("clipboard-set requires a string `text`", exitCode: 2)
+  }
   let pb = NSPasteboard.general
   if let expectedChangeCount = intValue(payload["expectedChangeCount"]), pb.changeCount != expectedChangeCount {
-    fail("clipboard-changed", extra: ["changeCount": pb.changeCount])
+    throw HelperError("clipboard-changed", extra: ["changeCount": pb.changeCount])
   }
   pb.clearContents()
   let ok = pb.setString(text, forType: .string)
-  if !ok { fail("could not write to clipboard") }
-  emit(["ok": true, "length": text.count, "changeCount": pb.changeCount])
-  exit(0)
+  if !ok { throw HelperError("could not write to clipboard") }
+  return ["ok": true, "length": text.count, "changeCount": pb.changeCount]
 }
 
-// MARK: - watch-takeover (Escape + physical mouse move)
+// MARK: - watch-takeover & DaemonTakeoverWatcher (Escape + physical mouse move)
 
 struct ExpectedCursor {
   let x: Double
@@ -1799,19 +3285,139 @@ func takeoverCheckStep(
   return (nil, lastCursor ?? cursor)
 }
 
-func watchTakeover(_ args: Arguments) -> Never {
-  let parentPid = pid_t(args.int("parent-pid", Int(getppid())))
-  let threshold = max(8.0, min(400.0, args.double("mouse-threshold", 28.0)))
-  let interval = max(15, min(250, args.int("interval-ms", 40)))
+final class DaemonTakeoverWatcher: @unchecked Sendable {
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "durango.takeover", qos: .userInitiated)
+  private var timer: DispatchSourceTimer?
+  private var running = false
+  private var threshold: Double
+  private var intervalMs: Int
+  private var expected: ExpectedCursor? = nil
+  private var suppressEscUntilMs: Double = 0
+  private var lastCursor: CGPoint? = nil
+  private var wasEscDown: Bool = false
 
-  signal(SIGPIPE, SIG_IGN)
+  init(threshold: Double, intervalMs: Int) {
+    self.threshold = threshold
+    self.intervalMs = intervalMs
+  }
 
+  func start(threshold newThreshold: Double?, intervalMs newIntervalMs: Int?) -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    if let t = newThreshold {
+      threshold = max(8.0, min(400.0, t))
+    }
+    if let ms = newIntervalMs {
+      intervalMs = max(15, min(250, ms))
+    }
+    stopTimerLocked()
+    lastCursor = CGEvent(source: nil)?.location
+    wasEscDown = CGEventSource.keyState(.combinedSessionState, key: 53)
+    running = true
+    let src = DispatchSource.makeTimerSource(queue: queue)
+    src.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs))
+    src.setEventHandler { [weak self] in
+      self?.tick()
+    }
+    timer = src
+    src.resume()
+    return ["ok": true, "running": true, "threshold": threshold, "intervalMs": intervalMs]
+  }
+
+  func stop() -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    stopTimerLocked()
+    running = false
+    expected = nil
+    return ["ok": true, "running": false]
+  }
+
+  func setExpected(x: Double, y: Double, untilMs: Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    expected = ExpectedCursor(x: x, y: y, untilMs: untilMs)
+  }
+
+  func suppressEsc(untilMs: Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    suppressEscUntilMs = max(suppressEscUntilMs, untilMs)
+  }
+
+  func resetCursor() {
+    lock.lock()
+    defer { lock.unlock() }
+    lastCursor = CGEvent(source: nil)?.location
+  }
+
+  private func stopTimerLocked() {
+    if let t = timer {
+      t.setEventHandler {}
+      t.cancel()
+      timer = nil
+    }
+  }
+
+  private func tick() {
+    lock.lock()
+    guard running else {
+      lock.unlock()
+      return
+    }
+    let currentExpected = expected
+    let currentSuppressEsc = suppressEscUntilMs
+    let currentThreshold = threshold
+    let prevCursor = lastCursor
+    let prevEsc = wasEscDown
+    lock.unlock()
+
+    guard let cursor = CGEvent(source: nil)?.location else { return }
+    let nowMs = Date().timeIntervalSince1970 * 1000
+    let escDown = CGEventSource.keyState(.combinedSessionState, key: 53)
+    let step = takeoverCheckStep(
+      cursor: cursor,
+      lastCursor: prevCursor,
+      escDown: escDown,
+      wasEscDown: prevEsc,
+      expected: currentExpected,
+      suppressEscUntilMs: currentSuppressEsc,
+      nowMs: nowMs,
+      threshold: currentThreshold
+    )
+
+    lock.lock()
+    guard running else {
+      lock.unlock()
+      return
+    }
+    wasEscDown = escDown
+    lastCursor = step.reason != nil ? cursor : step.nextCursor
+    lock.unlock()
+
+    if let reason = step.reason {
+      emit(["event": "takeover", "reason": reason, "at": nowMs])
+    }
+  }
+}
+
+final class WatchTakeoverState: @unchecked Sendable {
   let lock = NSLock()
   var expected: ExpectedCursor? = nil
   var suppressEscUntilMs: Double = 0
   var paused = false
   var shouldResetCursor = false
   var stdinClosed = false
+}
+
+func watchTakeover(_ args: Arguments) -> Never {
+  let parentPid = pid_t(args.int("parent-pid", Int(getppid())))
+  let threshold = max(8.0, min(400.0, args.double("mouse-threshold", 28.0)))
+  let interval = max(15, min(250, args.int("interval-ms", 40)))
+
+  signal(SIGPIPE, SIG_IGN)
+  let shared = WatchTakeoverState()
 
   // Read control JSON lines from stdin on a background thread.
   DispatchQueue.global(qos: .userInitiated).async {
@@ -1819,28 +3425,28 @@ func watchTakeover(_ args: Arguments) -> Never {
       guard let data = line.data(using: .utf8),
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { continue }
-      lock.lock()
+      shared.lock.lock()
       if let exp = obj["expect"] as? [String: Any],
          let x = number(exp["x"]), let y = number(exp["y"]) {
         let nowMs = Date().timeIntervalSince1970 * 1000
         let untilMs = number(exp["untilMs"]) ?? (nowMs + 1200)
-        expected = ExpectedCursor(x: x, y: y, untilMs: untilMs)
+        shared.expected = ExpectedCursor(x: x, y: y, untilMs: untilMs)
       }
       if let until = number(obj["suppressEscUntilMs"]) {
-        suppressEscUntilMs = max(suppressEscUntilMs, until)
+        shared.suppressEscUntilMs = max(shared.suppressEscUntilMs, until)
       }
-      if let p = obj["pause"] as? Bool {
-        paused = p
-        if !p { shouldResetCursor = true }
+      if let p = boolValue(obj["pause"]) {
+        shared.paused = p
+        if !p { shared.shouldResetCursor = true }
       }
-      if obj["reset"] as? Bool == true {
-        shouldResetCursor = true
+      if boolValue(obj["reset"]) == true {
+        shared.shouldResetCursor = true
       }
-      lock.unlock()
+      shared.lock.unlock()
     }
-    lock.lock()
-    stdinClosed = true
-    lock.unlock()
+    shared.lock.lock()
+    shared.stdinClosed = true
+    shared.lock.unlock()
   }
 
   emit(["event": "ready", "version": helperVersion, "threshold": threshold])
@@ -1849,16 +3455,16 @@ func watchTakeover(_ args: Arguments) -> Never {
   var tick = 0
 
   while true {
-    lock.lock()
-    let isPaused = paused
-    let closed = stdinClosed
-    let currentExpected = expected
-    let currentSuppressEsc = suppressEscUntilMs
-    if shouldResetCursor {
+    shared.lock.lock()
+    let isPaused = shared.paused
+    let closed = shared.stdinClosed
+    let currentExpected = shared.expected
+    let currentSuppressEsc = shared.suppressEscUntilMs
+    if shared.shouldResetCursor {
       lastCursor = CGEvent(source: nil)?.location
-      shouldResetCursor = false
+      shared.shouldResetCursor = false
     }
-    lock.unlock()
+    shared.lock.unlock()
 
     if closed { exit(0) }
 
@@ -1890,8 +3496,7 @@ func watchTakeover(_ args: Arguments) -> Never {
   }
 }
 
-func takeoverStepsCommand() -> Never {
-  let payload = readStdinJson()
+func handleTakeoverSteps(payload: [String: Any]) -> [String: Any] {
   let threshold = number(payload["threshold"]) ?? 28.0
   let steps = (payload["steps"] as? [[String: Any]]) ?? []
   var lastCursor: CGPoint? = nil
@@ -1899,7 +3504,7 @@ func takeoverStepsCommand() -> Never {
   var events: [[String: Any]] = []
   for (index, item) in steps.enumerated() {
     let cursor = CGPoint(x: number(item["x"]) ?? 0, y: number(item["y"]) ?? 0)
-    let escDown = (item["esc"] as? Bool) ?? false
+    let escDown = boolValue(item["esc"]) ?? false
     let nowMs = number(item["nowMs"]) ?? Double(index * 50)
     let suppressEscUntilMs = number(item["suppressEscUntilMs"]) ?? 0
     var expected: ExpectedCursor? = nil
@@ -1924,8 +3529,228 @@ func takeoverStepsCommand() -> Never {
       lastCursor = cursor
     }
   }
-  emit(["ok": true, "events": events])
+  return ["ok": true, "events": events]
+}
+
+// MARK: - Resident Daemon (`serve`)
+
+func dispatchDaemonCommand(
+  cmd: String,
+  payload: [String: Any],
+  watcher: DaemonTakeoverWatcher
+) throws -> [String: Any] {
+  switch cmd {
+  case "ping":
+    return ["ok": true, "pong": true, "version": helperVersion]
+  case "version":
+    return handleVersion()
+  case "displays":
+    return handleDisplays()
+  case "windows":
+    return try handleWindows(payload: payload)
+  case "capture":
+    return try handleCapture(payload: payload, useCache: true)
+  case "ocr":
+    return try handleOCR(payload: payload, useCache: true)
+  case "ax":
+    return try handleAX(payload: payload, daemonMode: true)
+  case "ax-action":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleAXAction(payload: payload)
+  case "ax-set-value":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleAXSetValue(payload: payload)
+  case "ax-get-value":
+    return try handleAXGetValue(payload: payload)
+  case "ax-scroll-into-view":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleAXScrollIntoView(payload: payload)
+  case "input":
+    let dryRun = boolValue(payload["dryRun"]) ?? false
+    if !dryRun { autoExpectTakeoverForInput(payload, watcher: watcher) }
+    defer { if !dryRun { captureFrameCache.invalidateAll() } }
+    return try handleInput(payload: payload, dryRun: dryRun, isDaemon: true)
+  case "input-batch":
+    let dryRun = boolValue(payload["dryRun"]) ?? false
+    defer { if !dryRun { captureFrameCache.invalidateAll() } }
+    return try handleInputBatch(payload: payload, dryRun: dryRun, isDaemon: true, watcher: watcher)
+  case "app":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleApp(payload: payload)
+  case "menu":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleMenu(payload: payload)
+  case "select-file":
+    defer { captureFrameCache.invalidateAll() }
+    return try handleSelectFile(payload: payload)
+  case "clipboard-get":
+    return handleClipboardGet()
+  case "clipboard-set":
+    return try handleClipboardSet(payload: payload)
+  case "takeover-start":
+    return watcher.start(
+      threshold: number(payload["mouseThreshold"]),
+      intervalMs: intValue(payload["intervalMs"])
+    )
+  case "takeover-stop":
+    return watcher.stop()
+  case "takeover-expect":
+    guard let x = number(payload["x"]), let y = number(payload["y"]) else {
+      throw HelperError("takeover-expect requires numeric x and y", exitCode: 2)
+    }
+    let nowMs = Date().timeIntervalSince1970 * 1000
+    let untilMs = number(payload["untilMs"]) ?? (nowMs + 1200)
+    watcher.setExpected(x: x, y: y, untilMs: untilMs)
+    return ["ok": true]
+  case "takeover-suppress-esc":
+    let nowMs = Date().timeIntervalSince1970 * 1000
+    let untilMs = number(payload["untilMs"]) ?? (nowMs + 800)
+    watcher.suppressEsc(untilMs: untilMs)
+    return ["ok": true]
+  case "takeover-reset":
+    watcher.resetCursor()
+    return ["ok": true]
+  case "takeover-steps":
+    return handleTakeoverSteps(payload: payload)
+  default:
+    throw HelperError("unknown command: \(cmd)", exitCode: 2)
+  }
+}
+
+func serveCommand(_ args: Arguments) -> Never {
+  let parentPid = pid_t(args.int("parent-pid", Int(getppid())))
+  let defaultThreshold = max(8.0, min(400.0, args.double("mouse-threshold", 28.0)))
+  let defaultInterval = max(15, min(250, args.int("interval-ms", 40)))
+
+  signal(SIGPIPE, SIG_IGN)
+  signal(SIGTERM, SIG_IGN)
+  let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
+  termSource.setEventHandler {
+    activeDragGuard.releaseNow()
+    exit(0)
+  }
+  termSource.resume()
+
+  let watcher = DaemonTakeoverWatcher(threshold: defaultThreshold, intervalMs: defaultInterval)
+
+  // Periodically check parent liveness so the daemon exits cleanly if parent dies.
+  let parentWatch = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+  parentWatch.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+  parentWatch.setEventHandler {
+    if !parentAlive(parentPid) {
+      activeDragGuard.releaseNow()
+      exit(0)
+    }
+  }
+  parentWatch.resume()
+
+  emit([
+    "event": "ready",
+    "version": helperVersion,
+    "capabilities": helperCapabilities,
+  ])
+
+  while let line = readLine(strippingNewline: true) {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { continue }
+    guard let data = trimmed.data(using: .utf8),
+          let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+          let req = parsed as? [String: Any]
+    else {
+      emit(["ok": false, "error": "invalid JSON request"])
+      continue
+    }
+
+    let reqId = req["id"]
+    guard let cmd = req["cmd"] as? String, !cmd.isEmpty else {
+      var errRes: [String: Any] = ["ok": false, "error": "request missing `cmd` field"]
+      if let reqId { errRes["id"] = reqId }
+      emit(errRes)
+      continue
+    }
+
+    if cmd == "shutdown" {
+      _ = watcher.stop()
+      axHandleCache.clear()
+      captureFrameCache.invalidateAll()
+      var res: [String: Any] = ["ok": true, "shutdown": true]
+      if let reqId { res["id"] = reqId }
+      emit(res)
+      parentWatch.cancel()
+      termSource.cancel()
+      exit(0)
+    }
+
+    let payload = (req["payload"] as? [String: Any]) ?? [:]
+    var response: [String: Any]
+    do {
+      response = try dispatchDaemonCommand(cmd: cmd, payload: payload, watcher: watcher)
+    } catch let err as HelperError {
+      response = err.toDict()
+    } catch {
+      response = ["ok": false, "error": error.localizedDescription]
+    }
+    if let reqId { response["id"] = reqId }
+    emit(response)
+  }
+
+  _ = watcher.stop()
+  parentWatch.cancel()
+  termSource.cancel()
   exit(0)
+}
+
+// MARK: - CLI payload adapters
+
+func windowsPayloadFromArgs(_ args: Arguments) -> [String: Any] {
+  var payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
+  if let limit = args.string("limit").flatMap({ Int($0) }) { payload["limit"] = limit }
+  if let app = args.string("app") { payload["app"] = app }
+  return payload
+}
+
+func capturePayloadFromArgs(_ args: Arguments) -> [String: Any] {
+  var payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
+  if let out = args.string("out") { payload["out"] = out }
+  if let wid = args.string("window-id").flatMap({ Int($0) }) { payload["windowId"] = wid }
+  if let did = args.string("display-id").flatMap({ Int($0) }) { payload["displayId"] = did }
+  if let reg = args.doubles("region") { payload["region"] = reg }
+  if let space = args.string("region-space") { payload["regionSpace"] = space }
+  if let maxEdge = args.string("max-edge").flatMap({ Int($0) }) { payload["maxEdge"] = maxEdge }
+  if let format = args.string("format") { payload["format"] = format }
+  if let quality = args.string("quality").flatMap({ Double($0) }) { payload["quality"] = quality }
+  if args.has("inline-base64") { payload["inlineBase64"] = true }
+  return payload
+}
+
+func ocrPayloadFromArgs(_ args: Arguments) -> [String: Any] {
+  var payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
+  if let wid = args.string("window-id").flatMap({ Int($0) }) { payload["windowId"] = wid }
+  if let did = args.string("display-id").flatMap({ Int($0) }) { payload["displayId"] = did }
+  if let reg = args.doubles("region") { payload["region"] = reg }
+  if let space = args.string("region-space") { payload["regionSpace"] = space }
+  if args.has("fast") { payload["fast"] = true }
+  if let maxAge = args.string("max-age-ms").flatMap({ Int($0) }) { payload["maxAgeMs"] = maxAge }
+  return payload
+}
+
+func axPayloadFromArgs(_ args: Arguments) -> [String: Any] {
+  var payload: [String: Any] = args.has("stdin-json") ? readStdinJson() : [:]
+  if let wid = args.string("window-id").flatMap({ Int($0) }) { payload["windowId"] = wid }
+  if let pid = args.string("pid").flatMap({ Int($0) }) { payload["pid"] = pid }
+  if let bounds = args.doubles("window-bounds") { payload["windowBounds"] = bounds }
+  if let title = args.string("title") { payload["title"] = title }
+  if let maxNodes = args.string("max-nodes").flatMap({ Int($0) }) { payload["maxNodes"] = maxNodes }
+  if let maxDepth = args.string("max-depth").flatMap({ Int($0) }) { payload["maxDepth"] = maxDepth }
+  if let deadlineMs = args.string("deadline-ms").flatMap({ Int($0) }) { payload["deadlineMs"] = deadlineMs }
+  if args.has("interactive-only") { payload["interactiveOnly"] = true }
+  if args.has("visible-only") { payload["visibleOnly"] = true }
+  if args.has("no-popups") {
+    payload["includePopups"] = false
+  } else if args.has("include-popups") {
+    payload["includePopups"] = true
+  }
+  return payload
 }
 
 // MARK: - main
@@ -1933,30 +3758,56 @@ func takeoverStepsCommand() -> Never {
 let argv = CommandLine.arguments
 guard argv.count >= 2 else {
   fail(
-    "usage: durango-snapshot <version|displays|windows|capture|ax|ax-action|ax-set-value|ax-get-value|input|app|clipboard-get|clipboard-set|watch-modifiers|watch-takeover|trigger-steps|takeover-steps> [options]",
+    "usage: durango-snapshot <version|displays|windows|capture|ocr|ax|ax-action|ax-set-value|ax-get-value|ax-scroll-into-view|input|input-batch|app|menu|select-file|clipboard-get|clipboard-set|watch-modifiers|watch-takeover|trigger-steps|takeover-steps|serve> [options]",
     code: 2
   )
 }
 let args = Arguments(argv.dropFirst(2))
 switch argv[1] {
 case "version":
-  emit(["ok": true, "version": helperVersion, "capabilities": helperCapabilities])
-  exit(0)
-case "displays": displaysCommand()
-case "windows": windows(args)
-case "capture": captureCommand(args)
-case "ax": accessibilityTree(args)
-case "ax-action": axActionCommand()
-case "ax-set-value": axSetValueCommand()
-case "ax-get-value": axGetValueCommand()
-case "input": inputCommand(args)
-case "app": appCommand()
-case "clipboard-get": clipboardGetCommand()
-case "clipboard-set": clipboardSetCommand()
-case "watch-modifiers": watchModifiers(args)
-case "watch-takeover": watchTakeover(args)
-case "trigger-steps": triggerSteps(args)
-case "takeover-steps": takeoverStepsCommand()
+  runCLI { handleVersion() }
+case "displays":
+  runCLI { handleDisplays() }
+case "windows":
+  runCLI { try handleWindows(payload: windowsPayloadFromArgs(args)) }
+case "capture":
+  runCLI { try handleCapture(payload: capturePayloadFromArgs(args), useCache: false) }
+case "ocr":
+  runCLI { try handleOCR(payload: ocrPayloadFromArgs(args), useCache: false) }
+case "ax":
+  runCLI { try handleAX(payload: axPayloadFromArgs(args), daemonMode: false) }
+case "ax-action":
+  runCLI { try handleAXAction(payload: readStdinJson()) }
+case "ax-set-value":
+  runCLI { try handleAXSetValue(payload: readStdinJson()) }
+case "ax-get-value":
+  runCLI { try handleAXGetValue(payload: readStdinJson()) }
+case "ax-scroll-into-view":
+  runCLI { try handleAXScrollIntoView(payload: readStdinJson()) }
+case "input":
+  runCLI { try handleInput(payload: readStdinJson(), dryRun: args.has("dry-run"), isDaemon: false) }
+case "input-batch":
+  runCLI { try handleInputBatch(payload: readStdinJson(), dryRun: args.has("dry-run"), isDaemon: false, watcher: nil) }
+case "app":
+  runCLI { try handleApp(payload: readStdinJson()) }
+case "menu":
+  runCLI { try handleMenu(payload: readStdinJson()) }
+case "select-file":
+  runCLI { try handleSelectFile(payload: readStdinJson()) }
+case "clipboard-get":
+  runCLI { handleClipboardGet() }
+case "clipboard-set":
+  runCLI { try handleClipboardSet(payload: readStdinJson()) }
+case "watch-modifiers":
+  watchModifiers(args)
+case "watch-takeover":
+  watchTakeover(args)
+case "trigger-steps":
+  triggerSteps(args)
+case "takeover-steps":
+  runCLI { handleTakeoverSteps(payload: readStdinJson()) }
+case "serve":
+  serveCommand(args)
 default:
   fail("unknown command: \(argv[1])", code: 2)
 }

@@ -44,6 +44,7 @@ import { getCurrentGitBranch } from './main/git-utils.js';
 import { fxSteerableRunDrivers } from './main/fx-driver.js';
 import { configureFxProvider, installFx, readFxConnections } from './main/fx-provider.js';
 import { configureBrowserMotorCortex } from './main/browser/motor-cortex.js';
+import { configureComputerMotorCortex } from './main/computer/motor-cortex.js';
 import { deletePlaybook, listPlaybooks } from './main/browser/playbooks.js';
 import {
   configureBrowserCopilotEmitter,
@@ -106,6 +107,7 @@ import { browserScreenshotsDirectory } from './main/browser/security.js';
 import {
   disposeBrowserReplAll,
   disposeBrowserReplForThread,
+  isChromeBridgeConnected,
   setBrowserManager,
   setBrowserReplWorkerSource,
   setChromeBridge,
@@ -800,6 +802,12 @@ configureBrowserMotorCortex({
   isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),
   readGatewayApiKey: readFxGatewayApiKey,
   playbooksPath: path.join(app.getPath('userData'), 'browser-playbooks.json'),
+});
+configureComputerMotorCortex({
+  getDurangoCredentials: () => durangoCredentials.get(),
+  isDurangoSignedIn: async () => !durangoMock && Boolean(await readAccountSession()),
+  readGatewayApiKey: readFxGatewayApiKey,
+  playbooksPath: path.join(app.getPath('userData'), 'computer-playbooks.json'),
 });
 setGhostDomainStorePath(path.join(app.getPath('userData'), 'browser-ghost-domains.json'));
 configureBrowserCopilotEmitter((channel, payload) => sendToAllWindows(channel, payload));
@@ -3294,6 +3302,7 @@ const computerManager = createComputerManager({
   }),
   screenshotsDirectory: path.join(getAttachmentDirectoryPath(), 'computer-captures'),
   workerSource: computerReplWorkerSource,
+  isChromeBridgeConnected,
   onStateChange: () => {
     publishComputerState(computerManager.getState());
   },
