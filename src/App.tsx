@@ -300,6 +300,15 @@ import { isMissingWorkspaceError } from './app/workspaceRecovery';
 import { WorkspaceSyncConsentDialog } from './app/WorkspaceSyncConsentDialog';
 import { OnboardingModal, OnboardingSettingsHint } from './app/OnboardingModal';
 import { pickDefaultModelForProviders } from './app/onboarding';
+import { DurangoCreditsOnRampCard } from './app/DurangoCreditsBanner';
+import {
+  DURANGO_CREDITS_URL,
+  getRecommendedDurangoValueModels,
+  isFxInstalledInModels,
+  resolveLatestDetectedProviders,
+  shouldShowDurangoCreditsOnRamp,
+} from './app/durangoCreditsOnRamp';
+import { installFx } from './app/fxInstall';
 import { RestartToUpdateDialog, WhatsNewNotice } from './app/AppUpdateUi';
 import { ConfirmDialogHost, confirmDialog } from './app/ConfirmDialog';
 import { confirmDeleteThreadDialog } from './app/deleteThreadDialog';
@@ -605,6 +614,8 @@ const App: React.FC = () => {
     setTextGenerationSettings,
     onboardingCompleted,
     setOnboardingCompleted,
+    durangoCreditsOnRampDismissed,
+    setDurangoCreditsOnRampDismissed,
     defaultModelId,
     setDefaultModelId,
     setThreadAgentSession,
@@ -676,6 +687,8 @@ const App: React.FC = () => {
       setTextGenerationSettings: state.setTextGenerationSettings,
       onboardingCompleted: state.onboardingCompleted,
       setOnboardingCompleted: state.setOnboardingCompleted,
+      durangoCreditsOnRampDismissed: state.durangoCreditsOnRampDismissed,
+      setDurangoCreditsOnRampDismissed: state.setDurangoCreditsOnRampDismissed,
       defaultModelId: state.defaultModelId,
       setDefaultModelId: state.setDefaultModelId,
       setThreadAgentSession: state.setThreadAgentSession,
@@ -1689,6 +1702,112 @@ const App: React.FC = () => {
       setShowOnboardingSettingsHint(false);
     }
   }, [settingsOpen, showOnboardingSettingsHint]);
+
+  // Durango Credits on-ramp: ONLY shown when provider detection has finished
+  // and NO local coding agent subscription/CLI is authenticated.
+  const latestDetectedProviders = useMemo(
+    () => resolveLatestDetectedProviders(detectedProvidersState, providerUpdateState),
+    [detectedProvidersState, providerUpdateState]
+  );
+  const showDurangoCreditsOnRamp = useMemo(
+    () =>
+      storeHydrated &&
+      shouldShowDurangoCreditsOnRamp({
+        providers: latestDetectedProviders,
+        dismissed: durangoCreditsOnRampDismissed,
+      }),
+    [durangoCreditsOnRampDismissed, latestDetectedProviders, storeHydrated]
+  );
+  const recommendedDurangoValueModels = useMemo(
+    () => getRecommendedDurangoValueModels(agentModels),
+    [agentModels]
+  );
+  const fxInstalled = useMemo(
+    () => isFxInstalledInModels(agentModels, latestDetectedProviders),
+    [agentModels, latestDetectedProviders]
+  );
+  const handleOpenDurangoCredits = useCallback(() => {
+    void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL);
+  }, []);
+  const handleDismissDurangoCreditsOnRamp = useCallback(() => {
+    setDurangoCreditsOnRampDismissed(true);
+  }, [setDurangoCreditsOnRampDismissed]);
+  const handleSelectDurangoStarterModel = useCallback(
+    async (model: AgentModel) => {
+      const state = useOrionStore.getState();
+      if (state.providerSettings.fx?.enabled === false) {
+        setProviderEnabled('fx', true);
+      }
+      if (!fxInstalled) {
+        const ok = await installFx();
+        if (!ok) return;
+      }
+      userPickedModelRef.current = true;
+      setActiveProviderTab('fx');
+      if (!useOrionStore.getState().defaultModelId) {
+        setDefaultModelId(model.id);
+      }
+      const activeId = useOrionStore.getState().selectedThreadId;
+      const activeThread = activeId
+        ? useOrionStore.getState().threads.find((candidate) => candidate.id === activeId)
+        : undefined;
+      if (activeThread && !activeThread.subagent && !activeThread.remote) {
+        updateThread(activeThread.id, { modelId: model.id });
+      }
+      if (!useOrionStore.getState().onboardingCompleted) {
+        setOnboardingCompleted(true);
+      }
+      toast.success(`Selected ${model.label}`);
+    },
+    [fxInstalled, setDefaultModelId, setOnboardingCompleted, setProviderEnabled, updateThread]
+  );
+  const durangoCreditsWelcomeBanner = useMemo(() => {
+    if (!showDurangoCreditsOnRamp) return undefined;
+    return (
+      <DurangoCreditsOnRampCard
+        variant="welcome"
+        accountAuthenticated={accountState.authenticated}
+        accountBusy={accountBusy}
+        fxInstalled={fxInstalled}
+        recommendedModels={recommendedDurangoValueModels}
+        selectedModelId={selectedAgentModel?.id ?? selectedThread?.modelId ?? null}
+        onSignInToDurango={() => void handleStartAccountAuth()}
+        onOpenCreditsBilling={handleOpenDurangoCredits}
+        onSelectStarterModel={(model) => void handleSelectDurangoStarterModel(model)}
+        onDismiss={handleDismissDurangoCreditsOnRamp}
+      />
+    );
+  }, [
+    accountBusy,
+    accountState.authenticated,
+    fxInstalled,
+    handleDismissDurangoCreditsOnRamp,
+    handleOpenDurangoCredits,
+    handleSelectDurangoStarterModel,
+    handleStartAccountAuth,
+    recommendedDurangoValueModels,
+    selectedAgentModel?.id,
+    selectedThread?.modelId,
+    showDurangoCreditsOnRamp,
+  ]);
+  const durangoCreditsModelPickerHint = useMemo(
+    () =>
+      showDurangoCreditsOnRamp
+        ? {
+            accountAuthenticated: accountState.authenticated,
+            onSignInToDurango: () => void handleStartAccountAuth(),
+            onOpenCredits: handleOpenDurangoCredits,
+            onDismiss: handleDismissDurangoCreditsOnRamp,
+          }
+        : undefined,
+    [
+      accountState.authenticated,
+      handleDismissDurangoCreditsOnRamp,
+      handleOpenDurangoCredits,
+      handleStartAccountAuth,
+      showDurangoCreditsOnRamp,
+    ]
+  );
   const visibleAgentModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return agentModels.filter((model) => {
@@ -11929,6 +12048,7 @@ const App: React.FC = () => {
                 onSearchChange={setModelSearch}
                 selectedModelId={selectedAgentModel?.id ?? selectedThread.modelId}
                 hint={composerIsSending ? MID_TURN_PICKER_HINT : undefined}
+                durangoCreditsHint={durangoCreditsModelPickerHint}
                 onSelect={async (model) => {
                   if (isNativeSubagentThread) return;
                   const fresh = useOrionStore.getState().threads.find((candidate) => candidate.id === selectedThread.id);
@@ -12436,6 +12556,11 @@ const App: React.FC = () => {
                           canChangeProject={pane.canChangeProject}
                           onOpenProjectPicker={openProjectPicker}
                           agentModels={agentModels}
+                          welcomeBanner={
+                            pane.focused && !pane.thread.remote && !pane.thread.subagent
+                              ? durangoCreditsWelcomeBanner
+                              : undefined
+                          }
                           mediaBaseDirs={pane.mediaBaseDirs}
                           isSending={pane.isSending}
                           remoteMachineUnreachable={
@@ -13145,6 +13270,13 @@ const App: React.FC = () => {
           onOpenProviderSettings={handleOnboardingOpenProviderSettings}
           onContinue={() => handleCompleteOnboarding(false)}
           onDismiss={() => handleCompleteOnboarding(true)}
+          accountAuthenticated={accountState.authenticated}
+          accountBusy={accountBusy}
+          fxInstalled={fxInstalled}
+          recommendedValueModels={recommendedDurangoValueModels}
+          onSignInToDurango={() => void handleStartAccountAuth()}
+          onOpenDurangoCredits={handleOpenDurangoCredits}
+          onSelectStarterModel={(model) => void handleSelectDurangoStarterModel(model)}
         />
       )}
 

@@ -1004,7 +1004,16 @@ export const AgentsWelcome: React.FC<{
   onOpenProjectPicker?: () => void;
   /** Enables the Claude Code / Codex import card above the heading. */
   agentModels?: AgentModel[];
-}> = ({ projectName, selectedProjectId, canChangeProject, onOpenProjectPicker, agentModels }) => {
+  /** Optional card shown below the welcome heading (e.g. Durango Credits on-ramp when no local CLI is authenticated). */
+  welcomeBanner?: React.ReactNode;
+}> = ({
+  projectName,
+  selectedProjectId,
+  canChangeProject,
+  onOpenProjectPicker,
+  agentModels,
+  welcomeBanner,
+}) => {
   // Always interactive when changing is allowed: "No project" is an option
   // even before any project has been added.
   const interactive = !!canChangeProject && !!onOpenProjectPicker;
@@ -1040,6 +1049,7 @@ export const AgentsWelcome: React.FC<{
         )}
         ?
       </h2>
+      {welcomeBanner}
     </div>
   );
 };
@@ -1090,6 +1100,8 @@ export type ChatTranscriptProps = {
   onOpenProjectPicker?: () => void;
   /** Models available for imported Claude Code / Codex threads (welcome screen). */
   agentModels?: AgentModel[];
+  /** Optional card shown on an empty thread's welcome screen. */
+  welcomeBanner?: React.ReactNode;
   mediaBaseDirs: string[];
   isSending: boolean;
   /** Why a thread on another machine can't load from it now; absent while it can. */
@@ -1214,6 +1226,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
   canChangeProject,
   onOpenProjectPicker,
   agentModels,
+  welcomeBanner,
   mediaBaseDirs,
   isSending,
   remoteMachineUnreachable,
@@ -2203,6 +2216,7 @@ export const ChatTranscript = React.memo(function ChatTranscript({
                 canChangeProject={canChangeProject}
                 onOpenProjectPicker={onOpenProjectPicker}
                 agentModels={agentModels}
+                welcomeBanner={welcomeBanner}
               />
             )}
 

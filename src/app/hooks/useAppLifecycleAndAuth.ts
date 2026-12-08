@@ -312,16 +312,24 @@ export function useAppLifecycleAndAuth({
     };
   }, []);
 
+  const refreshAgentModelsRef = useRef(refreshAgentModels);
+  refreshAgentModelsRef.current = refreshAgentModels;
+
   useEffect(() => {
     let mounted = true;
+    let lastAuthenticated: boolean | null = null;
 
     void window.orion
       ?.getAccountSession?.()
       .then((state) => {
-        if (mounted) setAccountState(state);
+        if (mounted) {
+          lastAuthenticated = state.authenticated;
+          setAccountState(state);
+        }
       })
       .catch(() => {
         if (mounted) {
+          lastAuthenticated = false;
           setAccountState({
             authenticated: false,
             user: null,
@@ -334,9 +342,16 @@ export function useAppLifecycleAndAuth({
       });
 
     const unsubscribe = window.orion?.onAccountChanged?.((state) => {
+      const transitionedToSignedIn = lastAuthenticated === false && state.authenticated === true;
+      lastAuthenticated = state.authenticated;
       setAccountState(state);
       setAccountLoading(false);
       setAccountBusy(false);
+      if (transitionedToSignedIn) {
+        // Refresh the model catalog so Durango's live fx catalog (including
+        // value models like Haiku, Luna, DeepSeek, and GLM) loads right away.
+        void refreshAgentModelsRef.current(true);
+      }
     });
 
     return () => {

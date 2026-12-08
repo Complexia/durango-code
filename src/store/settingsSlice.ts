@@ -43,6 +43,7 @@ export type SettingsSlice = Pick<
   | 'notificationSettings'
   | 'textGenerationSettings'
   | 'onboardingCompleted'
+  | 'durangoCreditsOnRampDismissed'
   | 'defaultModelId'
   | 'hideAccountDetails'
   | 'setProviderEnabled'
@@ -53,6 +54,7 @@ export type SettingsSlice = Pick<
   | 'setNotificationSettings'
   | 'setTextGenerationSettings'
   | 'setOnboardingCompleted'
+  | 'setDurangoCreditsOnRampDismissed'
   | 'setDefaultModelId'
   | 'setHideAccountDetails'
   | 'setBrowserSettings'
@@ -89,6 +91,7 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
   notificationSettings: defaultNotificationSettings,
   textGenerationSettings: defaultTextGenerationSettings,
   onboardingCompleted: false,
+  durangoCreditsOnRampDismissed: false,
   defaultModelId: null,
   hideAccountDetails: false,
 
@@ -184,6 +187,9 @@ export const createSettingsSlice: OrionSliceCreator<SettingsSlice> = (set) => ({
     })),
 
   setOnboardingCompleted: (completed) => set({ onboardingCompleted: completed }),
+
+  setDurangoCreditsOnRampDismissed: (dismissed) =>
+    set({ durangoCreditsOnRampDismissed: dismissed }),
 
   setDefaultModelId: (modelId) => set({ defaultModelId: modelId }),
 

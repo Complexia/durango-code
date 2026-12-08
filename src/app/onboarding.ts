@@ -1,5 +1,9 @@
 import { claudeCodeCliModelId, type AgentModel, type AgentProviderId } from '../agentCatalog';
 import type { DetectedProviderItem } from './appTypes';
+import {
+  isFxOnlyDurangoCredits,
+  pickRecommendedDurangoValueModel,
+} from './durangoCreditsOnRamp';
 
 // Preference order when choosing a first-time default model across multiple
 // active subscriptions on the user's machine.
@@ -77,7 +81,10 @@ export const pickDefaultModelForProviders = ({
     const detected = getDetectedProviders(providers).filter((provider) => isEnabled(provider.id));
     for (const provider of detected) {
       if (provider.auth?.authenticated !== true) continue;
-      const model = pickModelForProvider(models, provider.id);
+      const model =
+        isFxOnlyDurangoCredits(provider)
+          ? (pickRecommendedDurangoValueModel(models) ?? pickModelForProvider(models, provider.id))
+          : pickModelForProvider(models, provider.id);
       if (model) return model.id;
     }
     for (const provider of detected) {

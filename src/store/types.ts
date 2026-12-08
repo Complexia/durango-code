@@ -1243,6 +1243,7 @@ export interface OrionState {
   notificationSettings: NotificationSettings;
   textGenerationSettings: TextGenerationSettings;
   onboardingCompleted: boolean;
+  durangoCreditsOnRampDismissed: boolean;
   defaultModelId: string | null;
   /** Mask display name, email address, and profile photo across Settings for screen-sharing or streaming. */
   hideAccountDetails: boolean;
@@ -1258,6 +1259,7 @@ export interface OrionState {
   setNotificationSettings: (updates: Partial<NotificationSettings>) => void;
   setTextGenerationSettings: (updates: Partial<TextGenerationSettings>) => void;
   setOnboardingCompleted: (completed: boolean) => void;
+  setDurangoCreditsOnRampDismissed: (dismissed: boolean) => void;
   setDefaultModelId: (modelId: string | null) => void;
   setHideAccountDetails: (value: boolean) => void;
   setThreadAgentSession: (threadId: string, providerId: ProviderId, sessionId: string) => void;

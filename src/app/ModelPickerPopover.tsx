@@ -20,6 +20,11 @@ import {
 } from '../agentCatalog';
 import { installFx, useFxInstall } from './fxInstall';
 import {
+  DurangoCreditsModelPickerHint,
+  type DurangoCreditsModelPickerHintProps,
+} from './DurangoCreditsBanner';
+import { isDurangoValueModel } from './durangoCreditsOnRamp';
+import {
   formatPlatformShortcutBadge,
   formatShortcut,
   isImeComposingEvent,
@@ -75,6 +80,8 @@ type ModelPickerPopoverProps = {
   searchPlaceholder?: string;
   /** Subtle note shown below the search bar (e.g. mid-turn next-turn hint). */
   hint?: string;
+  /** Shown on the `fx` tab ONLY when the user has no authenticated local coding agent. */
+  durangoCreditsHint?: DurangoCreditsModelPickerHintProps;
 };
 
 const MarkDot = ({ title }: { title?: string }) => (
@@ -283,6 +290,7 @@ export type ModelPickerRowProps = {
   disabled: boolean;
   marked: boolean;
   markTitle?: string;
+  valueRecommended?: boolean;
   description?: string;
   tooltipId?: string;
   infoOpen: boolean;
@@ -304,6 +312,7 @@ export const ModelPickerRow = ({
   disabled,
   marked,
   markTitle,
+  valueRecommended = false,
   description,
   tooltipId,
   infoOpen,
@@ -331,6 +340,15 @@ export const ModelPickerRow = ({
         <span className="model-row-text">
           <span className="model-row-label">
             {model.label}
+            {valueRecommended && (
+              <span
+                data-testid={`model-value-badge-${model.slug}`}
+                className="ml-1.5 inline-flex items-center rounded-full border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0 text-[10px] font-medium leading-[1.45] text-emerald-300 align-middle"
+                title="Recommended value model for stretching Durango Credits"
+              >
+                Value
+              </span>
+            )}
             {marked && <MarkDot title={markTitle} />}
           </span>
           <span className="model-row-provider">
@@ -406,6 +424,7 @@ export const ModelPickerPopover = ({
   markTitle,
   searchPlaceholder = 'Search models...',
   hint,
+  durangoCreditsHint,
 }: ModelPickerPopoverProps) => {
   const { models: visibleModels, crossProvider } = useMemo(
     () => filterAndOrderPickerModels(models, providers, activeProviderId, search),
@@ -419,6 +438,8 @@ export const ModelPickerPopover = ({
     models.some((model) => model.providerId === 'fx') &&
     models.every((model) => model.providerId !== 'fx' || model.available === false);
   const showFxMissingBanner = fxMissing && !crossProvider && activeProviderId === 'fx';
+  const showDurangoCreditsHint =
+    Boolean(durangoCreditsHint) && !crossProvider && activeProviderId === 'fx';
   const isModelInstallable = useCallback(
     (model: AgentModel) => fxMissing && model.providerId === 'fx',
     [fxMissing]
@@ -934,6 +955,9 @@ export const ModelPickerPopover = ({
               </button>
             </div>
           )}
+          {showDurangoCreditsHint && durangoCreditsHint && (
+            <DurangoCreditsModelPickerHint {...durangoCreditsHint} />
+          )}
           {leadingRows}
           {visibleModels.map((model, index) => {
             const ProviderIcon =
@@ -965,6 +989,7 @@ export const ModelPickerPopover = ({
                   disabled={disabled}
                   marked={Boolean(markedModelIds?.has(model.id))}
                   markTitle={markTitle}
+                  valueRecommended={showDurangoCreditsHint && isDurangoValueModel(model)}
                   description={described?.description}
                   tooltipId={described?.tooltipId}
                   infoOpen={activeEntry?.model.id === model.id}

@@ -1,8 +1,13 @@
 import React, { useEffect, useId, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { agentProviders } from '../agentCatalog';
+import { agentProviders, type AgentModel } from '../agentCatalog';
 import type { DetectedProviderItem } from './appTypes';
+import { DurangoCreditsOnRampCard } from './DurangoCreditsBanner';
+import {
+  DURANGO_CREDITS_URL,
+  shouldShowDurangoCreditsOnRamp,
+} from './durangoCreditsOnRamp';
 import { getDetectedProviders } from './onboarding';
 
 const orionIconUrl = './icon.png';
@@ -16,6 +21,13 @@ export type OnboardingModalProps = {
   onOpenProviderSettings: () => void;
   onContinue: () => void;
   onDismiss: () => void;
+  accountAuthenticated?: boolean;
+  accountBusy?: boolean;
+  fxInstalled?: boolean;
+  recommendedValueModels?: readonly AgentModel[];
+  onSignInToDurango?: () => void;
+  onOpenDurangoCredits?: () => void;
+  onSelectStarterModel?: (model: AgentModel) => void;
 };
 
 // First-download onboarding modal: scans for supported provider CLIs on the
@@ -31,6 +43,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   onOpenProviderSettings,
   onContinue,
   onDismiss,
+  accountAuthenticated = false,
+  accountBusy = false,
+  fxInstalled = false,
+  recommendedValueModels = [],
+  onSignInToDurango,
+  onOpenDurangoCredits,
+  onSelectStarterModel,
 }) => {
   const titleId = useId();
   const descriptionId = useId();
@@ -40,6 +59,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   const detectedProviders = useMemo(() => getDetectedProviders(providers), [providers]);
   const initialScan = providers === null;
+  const showCreditsOnRamp = useMemo(
+    () => shouldShowDurangoCreditsOnRamp({ providers }),
+    [providers]
+  );
 
   const providerIconById = useMemo(
     () => new Map(agentProviders.map((provider) => [provider.id, provider.icon])),
@@ -233,6 +256,23 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 Open Provider Settings
               </button>
             </div>
+          )}
+          {showCreditsOnRamp && (
+            <DurangoCreditsOnRampCard
+              variant="onboarding"
+              accountAuthenticated={accountAuthenticated}
+              accountBusy={accountBusy}
+              fxInstalled={fxInstalled}
+              recommendedModels={recommendedValueModels}
+              onSignInToDurango={onSignInToDurango ?? onOpenProviderSettings}
+              onOpenCreditsBilling={
+                onOpenDurangoCredits ??
+                (() => {
+                  void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL);
+                })
+              }
+              onSelectStarterModel={onSelectStarterModel}
+            />
           )}
         </div>
       </div>

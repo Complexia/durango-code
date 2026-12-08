@@ -592,6 +592,7 @@ const PERSISTED_SOURCE_KEYS = [
   'composerDrafts',
   'defaultModelId',
   'deploymentSettings',
+  'durangoCreditsOnRampDismissed',
   'durangoSettings',
   'durangoWorkspaceSettings',
   'expandedProjects',
@@ -693,6 +694,7 @@ const buildPersistedSettings = (state: OrionState) => ({
     ...state.textGenerationSettings,
   },
   onboardingCompleted: state.onboardingCompleted,
+  durangoCreditsOnRampDismissed: state.durangoCreditsOnRampDismissed === true,
   defaultModelId: state.defaultModelId,
   hideAccountDetails: state.hideAccountDetails === true,
 });
@@ -839,6 +841,8 @@ export const mergePersistedState = (persisted: unknown, current: OrionState): Or
       : upgradeModelId(merged.textGenerationSettings.modelId);
   }
   merged.onboardingCompleted = resolveOnboardingCompletedOnMerge(persisted);
+  merged.durangoCreditsOnRampDismissed =
+    (persisted as Partial<OrionState> | undefined)?.durangoCreditsOnRampDismissed === true;
   merged.hideAccountDetails = merged.hideAccountDetails === true;
   const rawDefaultModelId = (persisted as Partial<OrionState> | undefined)?.defaultModelId;
   if (typeof rawDefaultModelId === 'string' && rawDefaultModelId.trim()) {

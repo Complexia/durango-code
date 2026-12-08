@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProviderRuntimeOptions } from '../store';
+import { DURANGO_CREDITS_URL } from './durangoCreditsOnRamp';
 import { SelectMenu } from './SelectMenu';
 import { installFx, useFxInstall } from './fxInstall';
 import { createFocusCooldown } from './focusCooldown';
@@ -178,18 +180,38 @@ export const FxConnectionsPanel = ({
           </span>
         </span>
         {accountAuthenticated ? (
-          <label className="provider-toggle" title={durangoEnabled ? 'Enabled' : 'Disabled'}>
-            <input
-              type="checkbox"
-              checked={durangoEnabled}
-              onChange={(event) => setOptions({ fxDurangoInference: event.target.checked })}
-            />
-            <span />
-          </label>
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button
+              type="button"
+              className="provider-auth-button compact inline-flex items-center gap-1"
+              onClick={() => void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL)}
+            >
+              <span>Add credits</span>
+              <ExternalLink size={11} aria-hidden />
+            </button>
+            <label className="provider-toggle" title={durangoEnabled ? 'Enabled' : 'Disabled'}>
+              <input
+                type="checkbox"
+                checked={durangoEnabled}
+                onChange={(event) => setOptions({ fxDurangoInference: event.target.checked })}
+              />
+              <span />
+            </label>
+          </div>
         ) : (
-          <button type="button" className="provider-auth-button compact" onClick={onSignInToDurango}>
-            Sign in
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              className="provider-auth-button compact inline-flex items-center gap-1"
+              onClick={() => void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL)}
+            >
+              <span>Add credits</span>
+              <ExternalLink size={11} aria-hidden />
+            </button>
+            <button type="button" className="provider-auth-button compact" onClick={onSignInToDurango}>
+              Sign in
+            </button>
+          </div>
         )}
       </div>
 
