@@ -314,21 +314,32 @@ export function useAppLifecycleAndAuth({
 
   const refreshAgentModelsRef = useRef(refreshAgentModels);
   refreshAgentModelsRef.current = refreshAgentModels;
+  const refreshDetectedProvidersRef = useRef(refreshDetectedProviders);
+  refreshDetectedProvidersRef.current = refreshDetectedProviders;
+  const refreshProviderUpdatesRef = useRef(refreshProviderUpdates);
+  refreshProviderUpdatesRef.current = refreshProviderUpdates;
+  const onboardingCompletedRef = useRef(onboardingCompleted);
+  onboardingCompletedRef.current = onboardingCompleted;
+  const storeHydratedRef = useRef(storeHydrated);
+  storeHydratedRef.current = storeHydrated;
+  const accountBusyRef = useRef(accountBusy);
+  accountBusyRef.current = accountBusy;
 
   useEffect(() => {
     let mounted = true;
+    let receivedLiveEvent = false;
     let lastAuthenticated: boolean | null = null;
 
     void window.orion
       ?.getAccountSession?.()
       .then((state) => {
-        if (mounted) {
+        if (mounted && !receivedLiveEvent) {
           lastAuthenticated = state.authenticated;
           setAccountState(state);
         }
       })
       .catch(() => {
-        if (mounted) {
+        if (mounted && !receivedLiveEvent) {
           lastAuthenticated = false;
           setAccountState({
             authenticated: false,
@@ -342,7 +353,11 @@ export function useAppLifecycleAndAuth({
       });
 
     const unsubscribe = window.orion?.onAccountChanged?.((state) => {
-      const transitionedToSignedIn = lastAuthenticated === false && state.authenticated === true;
+      receivedLiveEvent = true;
+      const authChanged = lastAuthenticated !== null && lastAuthenticated !== state.authenticated;
+      const transitionedToSignedIn =
+        state.authenticated === true &&
+        (lastAuthenticated === false || (lastAuthenticated === null && accountBusyRef.current));
       lastAuthenticated = state.authenticated;
       setAccountState(state);
       setAccountLoading(false);
@@ -351,6 +366,14 @@ export function useAppLifecycleAndAuth({
         // Refresh the model catalog so Durango's live fx catalog (including
         // value models like Haiku, Luna, DeepSeek, and GLM) loads right away.
         void refreshAgentModelsRef.current(true);
+      }
+      if (authChanged || transitionedToSignedIn) {
+        // Refresh provider detection / update snapshots immediately on sign-in
+        // or sign-out so fx's Durango credits auth status stays current.
+        if (storeHydratedRef.current) {
+          if (!onboardingCompletedRef.current) void refreshDetectedProvidersRef.current(true);
+          void refreshProviderUpdatesRef.current();
+        }
       }
     });
 

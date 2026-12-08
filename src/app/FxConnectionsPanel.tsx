@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProviderRuntimeOptions } from '../store';
-import { DURANGO_CREDITS_URL } from './durangoCreditsOnRamp';
+import { durangoCreditsUrl } from './durangoCreditsOnRamp';
 import { SelectMenu } from './SelectMenu';
 import { installFx, useFxInstall } from './fxInstall';
 import { createFocusCooldown } from './focusCooldown';
@@ -15,6 +15,8 @@ type FxConnectionsPanelProps = {
   setOptions: (patch: Partial<ProviderRuntimeOptions>) => void;
   accountAuthenticated: boolean;
   onSignInToDurango: () => void;
+  onOpenDurangoCredits?: () => void;
+  webOrigin?: string | null;
   /** Start installing as soon as the panel opens (the provider row's Install button). */
   installOnOpen?: boolean;
   onInstallStarted?: () => void;
@@ -35,6 +37,8 @@ export const FxConnectionsPanel = ({
   setOptions,
   accountAuthenticated,
   onSignInToDurango,
+  onOpenDurangoCredits,
+  webOrigin,
   installOnOpen = false,
   onInstallStarted,
 }: FxConnectionsPanelProps) => {
@@ -120,6 +124,11 @@ export const FxConnectionsPanel = ({
 
   const durangoEnabled = options.fxDurangoInference !== false;
   const installed = connections?.installed !== false;
+  const openDurangoCredits =
+    onOpenDurangoCredits ??
+    (() => {
+      void window.orion?.openExternalUrl?.(durangoCreditsUrl(webOrigin));
+    });
 
   const subscriptionRow = (target: 'codex' | 'grok', label: string, models: string) => {
     const connected = connections?.[target] === true;
@@ -184,7 +193,7 @@ export const FxConnectionsPanel = ({
             <button
               type="button"
               className="provider-auth-button compact inline-flex items-center gap-1"
-              onClick={() => void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL)}
+              onClick={openDurangoCredits}
             >
               <span>Add credits</span>
               <ExternalLink size={11} aria-hidden />
@@ -203,7 +212,7 @@ export const FxConnectionsPanel = ({
             <button
               type="button"
               className="provider-auth-button compact inline-flex items-center gap-1"
-              onClick={() => void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL)}
+              onClick={openDurangoCredits}
             >
               <span>Add credits</span>
               <ExternalLink size={11} aria-hidden />

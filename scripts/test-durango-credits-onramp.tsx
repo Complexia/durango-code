@@ -23,6 +23,7 @@ import {
   durangoCreditsUrl,
   getRecommendedDurangoValueModels,
   hasAuthenticatedLocalCodingAgent,
+  hasIndeterminateProviderAuth,
   isDurangoValueModel,
   isFxInstalledInModels,
   isFxOnlyDurangoCredits,
@@ -44,11 +45,13 @@ const makeProvider = (
     installed = true,
     enabled = true,
     authenticated = false,
+    status,
     detail,
   }: {
     installed?: boolean;
     enabled?: boolean;
     authenticated?: boolean | null;
+    status?: DetectedProviderItem['auth']['status'];
     detail?: string;
   } = {}
 ): DetectedProviderItem => ({
@@ -60,13 +63,15 @@ const makeProvider = (
   path: installed ? `/usr/local/bin/${id}` : null,
   auth: {
     authenticated: installed ? authenticated : false,
-    status: !installed
-      ? 'missing'
-      : authenticated === true
-        ? 'authenticated'
-        : authenticated === false
-          ? 'unauthenticated'
-          : 'unknown',
+    status:
+      status ??
+      (!installed
+        ? 'missing'
+        : authenticated === true
+          ? 'authenticated'
+          : authenticated === false
+            ? 'unauthenticated'
+            : 'unknown'),
     label: !installed
       ? 'Not installed'
       : authenticated === true
@@ -170,6 +175,64 @@ assert.equal(
   false
 );
 
+// 4b. Fail CLOSED on indeterminate / errored auth probes (timeouts, unknown status).
+const timedOutClaude = [
+  makeProvider('claude', 'Claude Code', { installed: true, authenticated: null, status: 'error' }),
+  makeProvider('codex', 'Codex', { installed: false }),
+];
+assert.equal(hasIndeterminateProviderAuth(timedOutClaude), true);
+assert.equal(
+  shouldShowDurangoCreditsOnRamp({ providers: timedOutClaude }),
+  false,
+  'errored/timed-out local CLI auth probe must hide the Durango Credits on-ramp'
+);
+
+const unknownStatusCodex = [
+  makeProvider('codex', 'Codex', { installed: true, authenticated: null, status: 'unknown' }),
+];
+assert.equal(hasIndeterminateProviderAuth(unknownStatusCodex), true);
+assert.equal(
+  shouldShowDurangoCreditsOnRamp({ providers: unknownStatusCodex }),
+  false,
+  'indeterminate local CLI auth probe (authenticated: null) must hide the on-ramp'
+);
+
+const unknownFalseStatus = [
+  makeProvider('grok', 'Grok', { installed: true, authenticated: false, status: 'unknown' }),
+];
+assert.equal(hasIndeterminateProviderAuth(unknownFalseStatus), true);
+assert.equal(
+  shouldShowDurangoCreditsOnRamp({ providers: unknownFalseStatus }),
+  false,
+  'unknown status on an installed enabled provider must fail closed'
+);
+
+const indeterminateFx = [
+  makeProvider('fx', 'fx', { installed: true, authenticated: null, status: 'unknown' }),
+];
+assert.equal(hasIndeterminateProviderAuth(indeterminateFx), true);
+assert.equal(
+  shouldShowDurangoCreditsOnRamp({ providers: indeterminateFx }),
+  false,
+  'indeterminate fx auth probe must fail closed'
+);
+
+const disabledIndeterminate = [
+  makeProvider('claude', 'Claude Code', {
+    installed: true,
+    enabled: false,
+    authenticated: null,
+    status: 'error',
+  }),
+  makeProvider('codex', 'Codex', { installed: false }),
+];
+assert.equal(hasIndeterminateProviderAuth(disabledIndeterminate), false);
+assert.equal(
+  shouldShowDurangoCreditsOnRamp({ providers: disabledIndeterminate }),
+  true,
+  'disabled provider with indeterminate auth does not block the on-ramp'
+);
+
 // 5. resolveLatestDetectedProviders picks the fresher snapshot without extra shell checks.
 const olderDetect: ProviderDetectionState = {
   checkedAt: '2026-12-08T10:00:00.000Z',
@@ -262,7 +325,7 @@ assert.equal(
   true
 );
 
-// Heavy frontier models must NOT be recommended as starter value models.
+// Heavy frontier models and premium speed/tier variants must NOT be recommended as starter value models.
 for (const slug of [
   'anthropic/claude-opus-5.5',
   'anthropic/claude-sonnet-5.5',
@@ -270,11 +333,16 @@ for (const slug of [
   'openai/gpt-6.1-sol',
   'x-ai/grok-4.7',
   'moonshotai/kimi-k3.1-pro',
+  'openai/gpt-6-luna-fast',
+  'deepseek/deepseek-v4.1-flash-1017-ultrafast',
+  'z-ai/glm-5.3-prime',
+  'moonshotai/kimi-k3-fast',
+  'moonshotai/kimi-k2.7-code-highspeed',
 ]) {
   assert.equal(
     isDurangoValueModel({ providerId: 'fx', slug, label: slug }),
     false,
-    `frontier model ${slug} must not be classified as a value starter model`
+    `frontier or premium-speed model ${slug} must not be classified as a value starter model`
   );
 }
 
@@ -339,9 +407,16 @@ assert.equal(
 );
 
 // 8. Credits URL builder.
+assert.equal(DURANGO_CREDITS_URL, 'https://durango.sh/?settings=usage&section=buy-credits');
 assert.equal(durangoCreditsUrl(), DURANGO_CREDITS_URL);
-assert.equal(durangoCreditsUrl('https://durango.sh'), 'https://durango.sh/?settings=usage#buy-credits');
-assert.equal(durangoCreditsUrl('http://127.0.0.1:3000'), 'http://127.0.0.1:3000/?settings=usage#buy-credits');
+assert.equal(
+  durangoCreditsUrl('https://durango.sh'),
+  'https://durango.sh/?settings=usage&section=buy-credits'
+);
+assert.equal(
+  durangoCreditsUrl('http://127.0.0.1:3000'),
+  'http://127.0.0.1:3000/?settings=usage&section=buy-credits'
+);
 assert.equal(durangoCreditsUrl('not a url'), DURANGO_CREDITS_URL);
 
 // 9. Store persistence for durangoCreditsOnRampDismissed.
@@ -397,15 +472,59 @@ const onboardingUnauthenticated = renderToStaticMarkup(
     accountAuthenticated={false}
     recommendedValueModels={sampleValueModels}
     onSelectStarterModel={noop}
+    onDismissDurangoCredits={noop}
   />
 );
 assert.match(onboardingUnauthenticated, /data-testid="onboarding-durango-credits-onramp"/);
+assert.match(onboardingUnauthenticated, /max-h-\[calc\(100vh-48px\)\]/);
+assert.match(onboardingUnauthenticated, /min-h-0 flex-1 overflow-y-auto/);
+assert.match(onboardingUnauthenticated, /data-testid="durango-credits-onramp-dismiss"/);
 assert.match(onboardingUnauthenticated, /From \$5/);
-assert.match(onboardingUnauthenticated, /Claude Haiku, GPT-6 Luna, DeepSeek, or GLM/);
+assert.match(
+  onboardingUnauthenticated,
+  /Claude Haiku 5\.5, GPT-6 Luna, DeepSeek V3\.2, or GLM-5/
+);
+assert.match(onboardingUnauthenticated, /Sign in to Durango to start using Claude Haiku 5\.5/);
 assert.match(onboardingUnauthenticated, /Sign in to Durango/);
 assert.match(onboardingUnauthenticated, /Add credits \(\$5\+\)/);
 
-// Welcome card: signed-out vs signed-in markup.
+// OnboardingModal respects durangoCreditsDismissed.
+const onboardingDismissedCredits = renderToStaticMarkup(
+  <OnboardingModal
+    providers={unauthenticatedOnly}
+    checking={false}
+    authenticatingProviderId={null}
+    onAuthenticateProvider={noop}
+    onRecheck={noop}
+    onOpenProviderSettings={noop}
+    onContinue={noop}
+    onDismiss={noop}
+    durangoCreditsDismissed={true}
+    recommendedValueModels={sampleValueModels}
+  />
+);
+assert.doesNotMatch(onboardingDismissedCredits, /data-testid="onboarding-durango-credits-onramp"/);
+
+// Welcome card: signed-out vs signed-in markup + fallback copy sync + install error surface.
+const fallbackValueModels = getRecommendedDurangoValueModels(fxUninstalledModels, 4);
+const welcomeSignedOutFallback = renderToStaticMarkup(
+  <DurangoCreditsOnRampCard
+    variant="welcome"
+    accountAuthenticated={false}
+    fxInstalled={false}
+    recommendedModels={fallbackValueModels}
+    onSignInToDurango={noop}
+    onOpenCreditsBilling={noop}
+    onSelectStarterModel={noop}
+    onDismiss={noop}
+  />
+);
+assert.match(
+  welcomeSignedOutFallback,
+  /Claude Haiku 5\.5, GPT-6 Luna, Gemini 3\.8 Flash, or Kimi K3/,
+  'banner copy must stay in sync with the fallback pills rendered right below it'
+);
+
 const welcomeSignedOut = renderToStaticMarkup(
   <DurangoCreditsOnRampCard
     variant="welcome"
@@ -431,6 +550,7 @@ const welcomeSignedIn = renderToStaticMarkup(
     variant="welcome"
     accountAuthenticated={true}
     fxInstalled={false}
+    installError="Network timeout downloading fx"
     recommendedModels={sampleValueModels}
     onSignInToDurango={noop}
     onOpenCreditsBilling={noop}
@@ -441,6 +561,8 @@ const welcomeSignedIn = renderToStaticMarkup(
 assert.doesNotMatch(welcomeSignedIn, /data-testid="durango-credits-signin"/);
 assert.match(welcomeSignedIn, /Add Durango Credits \(\$5\+\)/);
 assert.match(welcomeSignedIn, /Start with Claude Haiku 5\.5/);
+assert.match(welcomeSignedIn, /data-testid="durango-credits-install-error"/);
+assert.match(welcomeSignedIn, /Install failed: Network timeout downloading fx/);
 
 // ModelPickerPopover: shows value hint & Value badges when hint is active,
 // keeps frontier models unlocked/enabled, and hides both when hint is absent.
@@ -464,6 +586,11 @@ const pickerWithHint = renderToStaticMarkup(
 );
 assert.match(pickerWithHint, /data-testid="model-picker-durango-credits-hint"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-anthropic\/claude-haiku-5\.5"/);
+assert.match(
+  pickerWithHint,
+  /<span class="min-w-0 truncate">Claude Haiku 5\.5<\/span><span data-testid="model-value-badge-anthropic\/claude-haiku-5\.5" class="inline-flex shrink-0/,
+  'label text truncates cleanly without clipping the shrink-0 Value badge'
+);
 assert.match(pickerWithHint, /data-testid="model-value-badge-openai\/gpt-6-luna"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-deepseek\/deepseek-chat"/);
 assert.match(pickerWithHint, /data-testid="model-value-badge-z-ai\/glm-5"/);

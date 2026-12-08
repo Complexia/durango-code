@@ -5,7 +5,7 @@ import { agentProviders, type AgentModel } from '../agentCatalog';
 import type { DetectedProviderItem } from './appTypes';
 import { DurangoCreditsOnRampCard } from './DurangoCreditsBanner';
 import {
-  DURANGO_CREDITS_URL,
+  durangoCreditsUrl,
   shouldShowDurangoCreditsOnRamp,
 } from './durangoCreditsOnRamp';
 import { getDetectedProviders } from './onboarding';
@@ -24,10 +24,14 @@ export type OnboardingModalProps = {
   accountAuthenticated?: boolean;
   accountBusy?: boolean;
   fxInstalled?: boolean;
+  installError?: string | null;
+  durangoCreditsDismissed?: boolean;
   recommendedValueModels?: readonly AgentModel[];
+  webOrigin?: string | null;
   onSignInToDurango?: () => void;
   onOpenDurangoCredits?: () => void;
   onSelectStarterModel?: (model: AgentModel) => void;
+  onDismissDurangoCredits?: () => void;
 };
 
 // First-download onboarding modal: scans for supported provider CLIs on the
@@ -46,10 +50,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   accountAuthenticated = false,
   accountBusy = false,
   fxInstalled = false,
+  installError,
+  durangoCreditsDismissed = false,
   recommendedValueModels = [],
+  webOrigin,
   onSignInToDurango,
   onOpenDurangoCredits,
   onSelectStarterModel,
+  onDismissDurangoCredits,
 }) => {
   const titleId = useId();
   const descriptionId = useId();
@@ -60,8 +68,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const detectedProviders = useMemo(() => getDetectedProviders(providers), [providers]);
   const initialScan = providers === null;
   const showCreditsOnRamp = useMemo(
-    () => shouldShowDurangoCreditsOnRamp({ providers }),
-    [providers]
+    () => shouldShowDurangoCreditsOnRamp({ providers, dismissed: durangoCreditsDismissed }),
+    [durangoCreditsDismissed, providers]
   );
 
   const providerIconById = useMemo(
@@ -114,9 +122,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         data-testid="onboarding-modal"
-        className="w-full max-w-[430px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-raised)] text-[var(--text-primary)] outline-none [box-shadow:0_24px_64px_rgb(0_0_0_/_0.65),inset_0_1px_0_rgb(255_255_255_/_0.05)] animate-[modal-in_200ms_var(--ease-out)_both]"
+        className="flex max-h-[calc(100vh-48px)] w-full max-w-[430px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-raised)] text-[var(--text-primary)] outline-none [box-shadow:0_24px_64px_rgb(0_0_0_/_0.65),inset_0_1px_0_rgb(255_255_255_/_0.05)] animate-[modal-in_200ms_var(--ease-out)_both]"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 pb-3.5 pt-4">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 pb-3.5 pt-4">
           <div className="flex min-w-0 items-center gap-3">
             <img
               src={orionIconUrl}
@@ -167,7 +175,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           </div>
         </div>
 
-        <div>
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {initialScan ? (
             <div
               data-testid="onboarding-loading"
@@ -177,10 +185,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <span>Checking installed providers and authentication status…</span>
             </div>
           ) : detectedProviders.length > 0 ? (
-            <div
-              data-testid="onboarding-provider-list"
-              className="max-h-[min(440px,calc(100vh-140px))] overflow-y-auto py-2"
-            >
+            <div data-testid="onboarding-provider-list" className="py-2">
               {detectedProviders.map((provider) => {
                 const Icon = providerIconById.get(provider.id as (typeof agentProviders)[number]['id']);
                 const authenticated = provider.auth?.authenticated === true;
@@ -263,15 +268,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               accountAuthenticated={accountAuthenticated}
               accountBusy={accountBusy}
               fxInstalled={fxInstalled}
+              installError={installError}
               recommendedModels={recommendedValueModels}
               onSignInToDurango={onSignInToDurango ?? onOpenProviderSettings}
               onOpenCreditsBilling={
                 onOpenDurangoCredits ??
                 (() => {
-                  void window.orion?.openExternalUrl?.(DURANGO_CREDITS_URL);
+                  void window.orion?.openExternalUrl?.(durangoCreditsUrl(webOrigin));
                 })
               }
               onSelectStarterModel={onSelectStarterModel}
+              onDismiss={onDismissDurangoCredits}
             />
           )}
         </div>

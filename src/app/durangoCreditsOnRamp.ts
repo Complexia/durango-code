@@ -6,14 +6,17 @@ import type {
 } from './appTypes';
 
 export const DEFAULT_DURANGO_ORIGIN = 'https://durango.sh';
-export const DURANGO_CREDITS_URL = 'https://durango.sh/?settings=usage#buy-credits';
+export const DURANGO_CREDITS_URL = 'https://durango.sh/?settings=usage&section=buy-credits';
 
 /**
- * URL to Durango's billing & credits top-up flow (`/?settings=usage#buy-credits`).
+ * URL to Durango's billing & credits top-up flow (`/?settings=usage&section=buy-credits`).
  */
 export const durangoCreditsUrl = (webOrigin?: string | null): string => {
   try {
-    return new URL('/?settings=usage#buy-credits', webOrigin || DEFAULT_DURANGO_ORIGIN).toString();
+    return new URL(
+      '/?settings=usage&section=buy-credits',
+      webOrigin || DEFAULT_DURANGO_ORIGIN
+    ).toString();
   } catch {
     return DURANGO_CREDITS_URL;
   }
@@ -90,10 +93,31 @@ export const hasAuthenticatedLocalCodingAgent = (
 };
 
 /**
+ * True when any installed, enabled provider has an indeterminate or errored
+ * auth probe (e.g. CLI timeout, missing status, or error). Used to fail closed
+ * so the Durango Credits on-ramp never appears when a local subscription's
+ * auth state could not be confirmed.
+ */
+export const hasIndeterminateProviderAuth = (
+  providers: readonly DetectedProviderItem[] | null | undefined
+): boolean => {
+  if (!Array.isArray(providers) || providers.length === 0) return false;
+  return providers.some((provider) => {
+    if (provider.installed !== true || provider.enabled === false) return false;
+    const auth = provider.auth;
+    if (!auth) return true;
+    if (auth.authenticated === null || auth.authenticated === undefined) return true;
+    return auth.status === 'error' || auth.status === 'unknown';
+  });
+};
+
+/**
  * Determines whether to show the Durango Credits on-ramp:
  * - Never shown when dismissed by the user.
  * - Never shown before provider detection completes (avoids flashing for users
  *   who already have a local coding agent authenticated).
+ * - Never shown when any installed, enabled provider has an indeterminate or
+ *   errored auth probe (fail closed).
  * - Never shown when any local coding agent subscription/CLI is authenticated.
  */
 export const shouldShowDurangoCreditsOnRamp = ({
@@ -105,6 +129,7 @@ export const shouldShowDurangoCreditsOnRamp = ({
 }): boolean => {
   if (dismissed) return false;
   if (!Array.isArray(providers) || providers.length === 0) return false;
+  if (hasIndeterminateProviderAuth(providers)) return false;
   return !hasAuthenticatedLocalCodingAgent(providers);
 };
 
@@ -113,6 +138,11 @@ export const shouldShowDurangoCreditsOnRamp = ({
 // always remain freely selectable in the model picker).
 const FRONTIER_EXPENSIVE_PATTERN =
   /\b(?:opus|fable|sonnet|astra|sol|neon|hydrogen|wonder|ultra|o1|o3|grok-4(?:\.\d+)?|pro)\b/i;
+
+// Higher-priced priority/speed/prime tiers that cost significantly more per
+// token than standard value models.
+const PREMIUM_SPEED_PATTERN =
+  /(?:^|[^a-z0-9])(?:fast|ultrafast|highspeed|prime)(?:$|[^a-z0-9])/i;
 
 type ValueModelFamily = {
   id: 'haiku' | 'luna' | 'deepseek' | 'glm' | 'flash' | 'kimi';
@@ -165,7 +195,12 @@ const findValueFamilyIndex = (
   if (model.providerId !== 'fx') return -1;
   const slug = model.slug ?? '';
   const label = model.label ?? '';
-  if (FRONTIER_EXPENSIVE_PATTERN.test(slug) || FRONTIER_EXPENSIVE_PATTERN.test(label)) {
+  if (
+    FRONTIER_EXPENSIVE_PATTERN.test(slug) ||
+    FRONTIER_EXPENSIVE_PATTERN.test(label) ||
+    PREMIUM_SPEED_PATTERN.test(slug) ||
+    PREMIUM_SPEED_PATTERN.test(label)
+  ) {
     return -1;
   }
   return DURANGO_VALUE_MODEL_FAMILIES.findIndex((family) => family.matches(slug, label));

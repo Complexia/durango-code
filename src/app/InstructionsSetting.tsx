@@ -276,10 +276,10 @@ export const InstructionsSetting: React.FC<InstructionsSettingProps> = ({
               <RowIcon size={18} />
               <span className="model-row-text">
                 <span className="model-row-label">
-                  {row.label}
+                  <span className="min-w-0 truncate">{row.label}</span>
                   {row.marked && (
                     <span
-                      className="ml-1.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] align-middle"
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
                       title={HAS_INSTRUCTIONS}
                     />
                   )}

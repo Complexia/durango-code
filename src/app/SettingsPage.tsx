@@ -454,6 +454,7 @@ export type SettingsPageProps = {
   handleOpenChromeDebugSetup: () => Promise<void>;
   handleStartAccountAuth: () => Promise<void>;
   handleSignOutAccount: () => Promise<void>;
+  handleOpenDurangoCredits: () => void;
   handleAuthenticateProvider: (providerId: string, methodId?: string, opts?: { headless?: boolean }) => Promise<void>;
   formatCheckedTime: (iso: string) => string;
   formatBytes: (bytes: number | null | undefined) => string;
@@ -549,6 +550,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
     handleOpenChromeDebugSetup,
     handleStartAccountAuth,
     handleSignOutAccount,
+    handleOpenDurangoCredits,
     handleAuthenticateProvider,
     formatCheckedTime,
     formatBytes,
@@ -1753,6 +1755,7 @@ const SettingsPage = React.memo(function SettingsPage(props: SettingsPageProps) 
                               setOptions={(patch) => setProviderOptions('fx', patch)}
                               accountAuthenticated={accountState.authenticated}
                               onSignInToDurango={() => void handleStartAccountAuth()}
+                              onOpenDurangoCredits={handleOpenDurangoCredits}
                               installOnOpen={fxInstallOnOpen}
                               onInstallStarted={clearFxInstallOnOpen}
                             />

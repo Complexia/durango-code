@@ -17,12 +17,30 @@ export type DurangoCreditsOnRampCardProps = {
   accountAuthenticated: boolean;
   accountBusy?: boolean;
   fxInstalled: boolean;
+  installError?: string | null;
   recommendedModels: readonly AgentModel[];
   selectedModelId?: string | null;
   onSignInToDurango: () => void;
   onOpenCreditsBilling: () => void;
   onSelectStarterModel?: (model: AgentModel) => void;
   onDismiss?: () => void;
+};
+
+const FALLBACK_VALUE_MODEL_COPY = 'Claude Haiku, GPT-6 Luna, DeepSeek, or GLM';
+
+const formatValueModelList = (
+  models: readonly AgentModel[] | undefined,
+  fallback = FALLBACK_VALUE_MODEL_COPY
+): string => {
+  if (!models || models.length === 0) return fallback;
+  const labels = models
+    .slice(0, 4)
+    .map((model) => model.label.trim())
+    .filter(Boolean);
+  if (labels.length === 0) return fallback;
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} or ${labels[1]}`;
+  return `${labels.slice(0, -1).join(', ')}, or ${labels[labels.length - 1]}`;
 };
 
 /**
@@ -37,6 +55,7 @@ export const DurangoCreditsOnRampCard: React.FC<DurangoCreditsOnRampCardProps> =
   accountAuthenticated,
   accountBusy = false,
   fxInstalled,
+  installError,
   recommendedModels,
   selectedModelId,
   onSignInToDurango,
@@ -45,7 +64,9 @@ export const DurangoCreditsOnRampCard: React.FC<DurangoCreditsOnRampCardProps> =
   onDismiss,
 }) => {
   const fxInstall = useFxInstall();
+  const effectiveInstallError = installError !== undefined ? installError : fxInstall.error;
   const topStarter = recommendedModels[0] ?? null;
+  const recommendedCopy = formatValueModelList(recommendedModels);
   const isOnboarding = variant === 'onboarding';
 
   return (
@@ -106,10 +127,8 @@ export const DurangoCreditsOnRampCard: React.FC<DurangoCreditsOnRampCardProps> =
           <span>
             <strong className="font-medium text-[var(--text-primary)]">Make $5 go further:</strong>{' '}
             Start with a value model like{' '}
-            <span className="text-[var(--text-primary)]">
-              Claude Haiku, GPT-6 Luna, DeepSeek, or GLM
-            </span>{' '}
-            instead of heavy frontier models. Every model stays unlocked — switch anytime.
+            <span className="text-[var(--text-primary)]">{recommendedCopy}</span> instead of heavy
+            frontier models. Every model stays unlocked — switch anytime.
           </span>
         </div>
 
@@ -125,12 +144,14 @@ export const DurangoCreditsOnRampCard: React.FC<DurangoCreditsOnRampCardProps> =
                   key={model.id}
                   type="button"
                   data-testid={`durango-credits-model-${model.slug}`}
-                  disabled={fxInstall.installing}
+                  disabled={accountAuthenticated ? fxInstall.installing : accountBusy}
                   onClick={() => onSelectStarterModel(model)}
                   title={
-                    fxInstalled
-                      ? `Switch to ${model.label} (recommended value model)`
-                      : `Install fx and switch to ${model.label}`
+                    !accountAuthenticated
+                      ? `Sign in to Durango to start using ${model.label}`
+                      : fxInstalled
+                        ? `Switch to ${model.label} (recommended value model)`
+                        : `Install fx and switch to ${model.label}`
                   }
                   className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                     isSelected
@@ -204,12 +225,22 @@ export const DurangoCreditsOnRampCard: React.FC<DurangoCreditsOnRampCardProps> =
           </>
         )}
       </div>
+      {effectiveInstallError && (
+        <p
+          role="alert"
+          data-testid="durango-credits-install-error"
+          className="m-0 mt-2 text-[11.5px] leading-snug text-[var(--danger,#f87171)]"
+        >
+          Install failed: {effectiveInstallError}
+        </p>
+      )}
     </section>
   );
 };
 
 export type DurangoCreditsModelPickerHintProps = {
   accountAuthenticated: boolean;
+  recommendedModels?: readonly AgentModel[];
   onSignInToDurango?: () => void;
   onOpenCredits: () => void;
   onDismiss: () => void;
@@ -222,6 +253,7 @@ export type DurangoCreditsModelPickerHintProps = {
  */
 export const DurangoCreditsModelPickerHint: React.FC<DurangoCreditsModelPickerHintProps> = ({
   accountAuthenticated,
+  recommendedModels,
   onSignInToDurango,
   onOpenCredits,
   onDismiss,
@@ -237,7 +269,7 @@ export const DurangoCreditsModelPickerHint: React.FC<DurangoCreditsModelPickerHi
         </span>{' '}
         Value models like{' '}
         <span className="text-[var(--text-primary,#e5e5e5)]">
-          Haiku, Luna, DeepSeek, or GLM
+          {formatValueModelList(recommendedModels, 'Haiku, Luna, DeepSeek, or GLM')}
         </span>{' '}
         go much further than heavy frontier models.
       </div>

@@ -85,7 +85,7 @@ type ModelPickerPopoverProps = {
 };
 
 const MarkDot = ({ title }: { title?: string }) => (
-  <span className="ml-1.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] align-middle" title={title} />
+  <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" title={title} />
 );
 
 const DEFAULT_TOOLTIP_WIDTH = 264;
@@ -339,11 +339,11 @@ export const ModelPickerRow = ({
         <ProviderIcon size={18} />
         <span className="model-row-text">
           <span className="model-row-label">
-            {model.label}
+            <span className="min-w-0 truncate">{model.label}</span>
             {valueRecommended && (
               <span
                 data-testid={`model-value-badge-${model.slug}`}
-                className="ml-1.5 inline-flex items-center rounded-full border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0 text-[10px] font-medium leading-[1.45] text-emerald-300 align-middle"
+                className="inline-flex shrink-0 items-center rounded-full border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0 text-[10px] font-medium leading-[1.45] text-emerald-300"
                 title="Recommended value model for stretching Durango Credits"
               >
                 Value

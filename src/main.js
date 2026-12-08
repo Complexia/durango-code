@@ -3880,6 +3880,7 @@ ipcMain.handle('fx:disconnect', async (_event, target) => {
   try {
     await runShellCommand(`fx logout ${target} </dev/null`, 15000, { FX_AUTO_UPGRADE: '0' });
     invalidateAgentModelsCache();
+    sendToAllWindows('providers:authenticated', { providerId: 'fx' });
     return { ok: true };
   } catch (error) {
     return { ok: false, error: getProcessErrorMessage(error) };
@@ -3892,6 +3893,8 @@ ipcMain.handle('fx:setGatewayApiKey', async (_event, key) => {
   }
   try {
     await writeFxGatewayApiKey(value || null);
+    invalidateAgentModelsCache();
+    sendToAllWindows('providers:authenticated', { providerId: 'fx' });
     return { ok: true };
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
