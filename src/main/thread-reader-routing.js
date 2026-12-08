@@ -144,6 +144,23 @@ export const ORION_NOTES_TOOL_NAMES = Object.freeze([
 export const orionNotesToolNamesForAccessMode = (accessMode) =>
   accessMode === 'read-only' ? ORION_NOTES_READ_TOOL_NAMES : ORION_NOTES_TOOL_NAMES;
 
+// Creator Studio Movie Editor (durango-movie-tools.js): list_movie_canvases and
+// get_movie_canvas only read the user's canvases, so every mode approves them;
+// create/pull/apply/publish write locally or modify canvases, so Read only
+// leaves them unapproved (and the tools themselves refuse in that mode). Served
+// through `__tools` for the bridge.
+export const ORION_MOVIE_READ_TOOL_NAMES = Object.freeze(['list_movie_canvases', 'get_movie_canvas']);
+export const ORION_MOVIE_TOOL_NAMES = Object.freeze([
+  'list_movie_canvases',
+  'get_movie_canvas',
+  'create_movie_canvas',
+  'pull_movie_canvas',
+  'apply_movie_canvas_ops',
+  'publish_movie_render',
+]);
+export const orionMovieToolNamesForAccessMode = (accessMode) =>
+  accessMode === 'read-only' ? ORION_MOVIE_READ_TOOL_NAMES : ORION_MOVIE_TOOL_NAMES;
+
 // load_tools (mcp-on-demand.js, mcp-bridge-shim.cjs) only returns tool
 // definitions and connects servers the user set up; their tools keep their
 // own approval. Claude pre-approves it in every mode too.
@@ -167,7 +184,8 @@ export const isPreapprovedOrionTool = (name, accessMode, { hopDepth = 0 } = {}) 
     orionAppToolNamesForAccessMode(accessMode).includes(name) ||
     orionComputerToolNamesForAccessMode(accessMode).includes(name) ||
     ORION_PROJECT_NOTES_TOOL_NAMES.includes(name) ||
-    orionNotesToolNamesForAccessMode(accessMode).includes(name));
+    orionNotesToolNamesForAccessMode(accessMode).includes(name) ||
+    orionMovieToolNamesForAccessMode(accessMode).includes(name));
 
 const runPluginHelpCommand = (providerId) =>
   providerId === 'cursor'

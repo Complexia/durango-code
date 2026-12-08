@@ -79,12 +79,27 @@ import { DEVICE_TOOL_DESCRIPTIONS, DEVICE_TOOL_INPUT_SCHEMAS, DEVICE_TOOL_NAMES 
 import { ORION_DEVICE_TOOL_NAMES } from '../src/main/thread-reader-routing.js';
 import { VISUAL_TOOL_DESCRIPTIONS, VISUAL_TOOL_INPUT_SCHEMAS, VISUAL_TOOL_NAMES } from '../src/main/visual-tools.js';
 import { THEME_TOOL_DESCRIPTIONS, THEME_TOOL_INPUT_SCHEMAS } from '../src/main/theme-tools.js';
-import { orionNotesToolNamesForAccessMode, orionThemeToolNamesForAccessMode } from '../src/main/thread-reader-routing.js';
+import {
+  ORION_MOVIE_READ_TOOL_NAMES,
+  ORION_MOVIE_TOOL_NAMES,
+  orionMovieToolNamesForAccessMode,
+  orionNotesToolNamesForAccessMode,
+  orionThemeToolNamesForAccessMode,
+} from '../src/main/thread-reader-routing.js';
 import {
   NOTES_TOOL_NAMES,
   noteIdFromArgument,
   runNotesTool,
 } from '../src/main/durango-notes-tools.js';
+import {
+  MOVIE_READ_TOOL_NAMES,
+  MOVIE_TOOL_NAMES,
+  MOVIE_WRITE_TOOL_NAMES,
+  discoverMovieWorkspaceManifest,
+  movieCanvasIdFromArgument,
+  movieMcpToolDefinitions,
+  runMovieTool,
+} from '../src/main/durango-movie-tools.js';
 import {
   PROJECT_NOTES_TOOL_DESCRIPTION,
   createProjectFileReader,
@@ -1305,7 +1320,20 @@ try {
     const themeNames = orionThemeToolNamesForAccessMode('read-only');
     const appNames = orionAppToolNamesForAccessMode('read-only');
     const notesNames = orionNotesToolNamesForAccessMode('read-only');
-    assert.deepEqual(shimTools.map((tool) => tool.name), [...ORION_BUILTIN_TOOL_NAMES, ...themeNames, ...appNames, 'project_notes', 'read_project_file', ...notesNames]);
+    const movieNames = orionMovieToolNamesForAccessMode('read-only');
+    assert.deepEqual(
+      shimTools.map((tool) => tool.name),
+      [...ORION_BUILTIN_TOOL_NAMES, ...themeNames, ...appNames, 'project_notes', 'read_project_file', ...notesNames, ...movieNames]
+    );
+
+    // Creator Studio Movie Editor tools work over the bridge and honor read-only gating.
+    const bridgeMovieList = await call('tools/call', { name: 'list_movie_canvases', arguments: {} });
+    assert.notEqual(bridgeMovieList.result.isError, true);
+    assert.match(bridgeMovieList.result.content[0].text, /Launch Trailer/);
+    const bridgeMovieGet = await call('tools/call', { name: 'get_movie_canvas', arguments: { canvasId: 'latest' } });
+    assert.notEqual(bridgeMovieGet.result.isError, true);
+    assert.match(bridgeMovieGet.result.content[0].text, /Intro Hero/);
+    assert.match(shimSource, /Movie Editor/, 'bridge shim server instructions classify Movie Editor tools');
 
     // Durango Notes tools work over the bridge and honor read-only gating.
     const bridgeNotesList = await call('tools/call', { name: 'list_notes', arguments: { query: 'roadmap' } });
@@ -1349,6 +1377,329 @@ try {
       true
     );
     assert.equal(NOTES_TOOL_NAMES.length, 9);
+
+    // --- Creator Studio Movie Editor tools: routing, client streaming, Remotion workspace & publish ---
+    assert.deepEqual([...MOVIE_READ_TOOL_NAMES], [...ORION_MOVIE_READ_TOOL_NAMES]);
+    assert.deepEqual([...MOVIE_TOOL_NAMES], [...ORION_MOVIE_TOOL_NAMES]);
+    assert.equal(MOVIE_TOOL_NAMES.length, 6);
+    assert.equal(movieMcpToolDefinitions('read-only').length, 2);
+    assert.equal(movieMcpToolDefinitions({ accessMode: 'read-only' }).length, 2);
+    assert.equal(movieMcpToolDefinitions({ accessMode: 'full-access' }).length, 6);
+    for (const name of MOVIE_READ_TOOL_NAMES) {
+      assert.equal(isPreapprovedOrionTool(name, 'read-only'), true, `${name} pre-approved in read-only`);
+      assert.ok(registered.some((entry) => entry.name === name), `Claude registers ${name} in read-only`);
+    }
+    for (const name of MOVIE_WRITE_TOOL_NAMES) {
+      assert.equal(isPreapprovedOrionTool(name, 'read-only'), false, `${name} not pre-approved in read-only`);
+      assert.equal(isPreapprovedOrionTool(name, 'workspace-write'), true, `${name} pre-approved in workspace-write`);
+      assert.equal(registered.some((entry) => entry.name === name), false, `Claude omits ${name} in read-only`);
+      const blocked = await runMovieTool(name, { filePath: '/tmp/a.mp4', name: 'x' }, { accessMode: 'read-only' });
+      assert.equal(blocked.ok, false, `${name} refused in read-only`);
+      assert.match(blocked.text, /Read only/);
+    }
+    // Claude registers all 6 movie tools in full-access.
+    const movieClaudeRegistered = [];
+    createOrionMcpServer(
+      {
+        createSdkMcpServer: (config) => config,
+        tool: (name, description, schema, handler, extra) => {
+          movieClaudeRegistered.push({ name, description, schema, handler, extra });
+          return { name };
+        },
+      },
+      { z },
+      { threadId: 't-movie', projectPath: testRoot, accessMode: 'full-access', sender: null }
+    );
+    for (const def of movieMcpToolDefinitions({ accessMode: 'full-access' })) {
+      const entry = movieClaudeRegistered.find((candidate) => candidate.name === def.name);
+      assert.ok(entry, `Claude registers ${def.name} in full-access`);
+      assert.equal(entry.description, def.description);
+      assert.deepEqual(Object.keys(entry.schema).sort(), Object.keys(def.inputSchema.properties).sort());
+    }
+
+    // Canvas ID URL extraction.
+    assert.equal(movieCanvasIdFromArgument('latest'), 'latest');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio/movie/canvas_123'), 'canvas_123');
+    assert.equal(movieCanvasIdFromArgument('https://durango.sh/studio?canvas=canvas_456'), 'canvas_456');
+
+    // DurangoClient REST + streaming download/upload contract tests.
+    {
+      const moviePayload = Buffer.from('FAKE_MP4_STREAM_PAYLOAD_BYTES');
+      const downloadDest = path.join(testRoot, 'client-dl', 'hero.mp4');
+      const uploadSource = path.join(testRoot, 'client-upload.mp4');
+      await fs.writeFile(uploadSource, moviePayload);
+
+      const movieFixture = fixture({
+        apiResponses: [
+          (url, init) => {
+            assert.equal(init.method, 'GET');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases');
+            return json({ canvases: [{ id: 'cv_1', name: 'Demo', revision: 1 }] });
+          },
+          (url, init) => {
+            assert.equal(init.method, 'POST');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases');
+            assert.deepEqual(JSON.parse(init.body), { name: 'New Cut', aspect: '9:16', fps: 60 });
+            return json({ canvas: { id: 'cv_2', name: 'New Cut', revision: 1 } }, { status: 201 });
+          },
+          (url, init) => {
+            assert.equal(init.method, 'PATCH');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2');
+            assert.deepEqual(JSON.parse(init.body), { name: 'Renamed Cut', ops: [{ type: 'noop' }], expectedRevision: 1 });
+            return json({ canvas: { id: 'cv_2', name: 'Renamed Cut', revision: 2 }, appliedOps: 1 });
+          },
+          (url, init) => {
+            assert.equal(init.method, 'GET');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2/media/shot_1');
+            return new Response(moviePayload, {
+              status: 200,
+              headers: { 'content-type': 'video/mp4', 'content-length': String(moviePayload.length) },
+            });
+          },
+          // Truncated Content-Length must fail and clean up .part file.
+          () =>
+            new Response(Buffer.from('short'), {
+              status: 200,
+              headers: { 'content-type': 'video/mp4', 'content-length': '9999' },
+            }),
+          async (url, init) => {
+            assert.equal(init.method, 'POST');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2/publish');
+            assert.equal(url.searchParams.get('name'), 'Final Render');
+            assert.equal(url.searchParams.get('place'), 'replace_cut');
+            assert.equal(url.searchParams.get('filename'), 'client-upload.mp4');
+            assert.equal(url.searchParams.get('expectedRevision'), '2');
+            assert.equal(init.headers['content-type'], 'application/octet-stream');
+            assert.equal(init.headers['content-length'], String(moviePayload.length));
+            assert.equal(init.duplex, 'half');
+            const chunks = [];
+            for await (const chunk of init.body) chunks.push(Buffer.from(chunk));
+            assert.deepEqual(Buffer.concat(chunks), moviePayload, 'publish streams exact file bytes');
+            return json({
+              ok: true,
+              canvasId: 'cv_2',
+              revision: 3,
+              shot: { id: 'shot_pub', name: 'Final Render' },
+              clipId: 'clip_pub',
+              uploadId: 'up_1',
+              mediaUrl: 'https://durango.example/api/v1/studio/movie/canvases/cv_2/media/shot_pub',
+              url: 'https://durango.example/studio/movie/cv_2',
+              duration: 12.5,
+              width: 1080,
+              height: 1920,
+              aspectRatio: '9:16',
+              hasAudio: true,
+            });
+          },
+          (url, init) => {
+            assert.equal(init.method, 'DELETE');
+            assert.equal(url.pathname, '/api/v1/studio/movie/canvases/cv_2');
+            return json({ deleted: true, id: 'cv_2' });
+          },
+        ],
+      });
+
+      assert.equal((await movieFixture.client.listMovieCanvases()).canvases[0].id, 'cv_1');
+      assert.equal((await movieFixture.client.createMovieCanvas({ name: 'New Cut', aspect: '9:16', fps: 60 })).canvas.id, 'cv_2');
+      assert.equal(
+        (await movieFixture.client.patchMovieCanvas('cv_2', { name: 'Renamed Cut', ops: [{ type: 'noop' }], expectedRevision: 1 })).appliedOps,
+        1
+      );
+      const downloaded = await movieFixture.client.downloadMovieCanvasMedia(
+        '/api/v1/studio/movie/canvases/cv_2/media/shot_1',
+        downloadDest
+      );
+      assert.equal(downloaded.bytes, moviePayload.length);
+      assert.deepEqual(await fs.readFile(downloadDest), moviePayload);
+      await assert.rejects(fs.stat(`${downloadDest}.part`), 'no leftover .part file after successful download');
+
+      const badDest = path.join(testRoot, 'client-dl', 'truncated.mp4');
+      await assert.rejects(
+        movieFixture.client.downloadMovieCanvasMedia('/api/v1/studio/movie/canvases/cv_2/media/shot_bad', badDest),
+        /Incomplete media download/
+      );
+      await assert.rejects(fs.stat(`${badDest}.part`), '.part file is removed after truncated download');
+      await assert.rejects(
+        movieFixture.client.downloadMovieCanvasMedia('https://evil.example/api/v1/studio/movie/canvases/x/media/y', badDest),
+        /outside Durango/
+      );
+
+      const published = await movieFixture.client.publishMovieCanvasRender('cv_2', {
+        filePath: uploadSource,
+        name: 'Final Render',
+        place: 'replace_cut',
+        expectedRevision: 2,
+      });
+      assert.equal(published.ok, true);
+      assert.equal(published.revision, 3);
+      assert.deepEqual(await movieFixture.client.deleteMovieCanvas('cv_2'), { deleted: true, id: 'cv_2' });
+    }
+
+    // End-to-end tool lifecycle: create, apply_ops, pull (scaffold + traversal protection + incremental skip + force + resetTemplate), publish with .durango-movie.json auto-discovery.
+    {
+      const downloadCalls = [];
+      const publishedCalls = [];
+      const customCanvas = {
+        id: 'canvas_local_test_99',
+        name: 'Product Launch Video',
+        revision: 4,
+        updatedAt: '2026-12-08T14:00:00.000Z',
+        summary: { aspect: '16:9', fps: 30, shotCount: 2, clipCount: 1, audioClipCount: 0, duration: 9 },
+        url: 'https://durango.sh/studio/movie/canvas_local_test_99',
+        project: {
+          aspect: '16:9',
+          fps: 30,
+          shots: [{ id: 's1', kind: 'video', name: 'Hero', duration: 9 }],
+          clips: [{ id: 'c1', itemId: 's1', duration: 9 }],
+          audioClips: [],
+          groups: [],
+        },
+        assets: [
+          {
+            itemId: 's1',
+            kind: 'video',
+            name: 'Hero',
+            src: 'https://cdn.durango.sh/hero-v1.mp4',
+            downloadable: true,
+            downloadPath: '/api/v1/studio/movie/canvases/canvas_local_test_99/media/s1',
+            extension: '.mp4',
+            suggestedFilename: '../../escape/hero.mp4',
+            duration: 9,
+            aspectRatio: '16:9',
+          },
+          {
+            itemId: 's_unavail',
+            kind: 'video',
+            name: 'Pending Gen',
+            src: '',
+            downloadable: false,
+            downloadPath: null,
+            extension: '.mp4',
+            suggestedFilename: 'pending.mp4',
+            reason: 'still rendering',
+          },
+        ],
+      };
+      const fakeMovieClient = {
+        listMovieCanvases: async () => ({ canvases: [customCanvas] }),
+        getMovieCanvas: async () => ({ canvas: structuredClone(customCanvas) }),
+        createMovieCanvas: async (payload) => ({ canvas: { id: 'canvas_created', name: payload.name || 'Untitled', revision: 1, url: 'https://durango.sh/studio/movie/canvas_created' } }),
+        patchMovieCanvas: async (id, payload) => {
+          if (payload.expectedRevision === 999) {
+            throw new DurangoError('api', 'Revision mismatch', { status: 409, apiCode: 'revision_conflict' });
+          }
+          return { canvas: { id, name: payload.name || customCanvas.name, revision: 5, url: customCanvas.url }, appliedOps: payload.ops?.length ?? 0 };
+        },
+        downloadMovieCanvasMedia: async (downloadPath, destFilePath) => {
+          downloadCalls.push({ downloadPath, destFilePath });
+          await fs.mkdir(path.dirname(destFilePath), { recursive: true });
+          const bytes = Buffer.from(`bytes:${downloadPath}`);
+          await fs.writeFile(destFilePath, bytes);
+          return { path: destFilePath, bytes: bytes.length, contentType: 'video/mp4' };
+        },
+        publishMovieCanvasRender: async (canvasId, opts) => {
+          publishedCalls.push({ canvasId, ...opts });
+          return {
+            ok: true,
+            canvasId,
+            revision: 6,
+            shot: { id: 'shot_pub_1', name: opts.name || 'render' },
+            clipId: 'clip_pub_1',
+            uploadId: 'up_pub_1',
+            mediaUrl: `https://durango.sh/api/v1/studio/movie/canvases/${canvasId}/media/shot_pub_1`,
+            url: customCanvas.url,
+            duration: 9,
+            width: 1920,
+            height: 1080,
+            aspectRatio: '16:9',
+            hasAudio: true,
+          };
+        },
+      };
+
+      const created = await runMovieTool('create_movie_canvas', { name: 'Teaser', aspect: '16:9', fps: 30 }, { accessMode: 'full-access', clientOverride: fakeMovieClient });
+      assert.equal(created.ok, true);
+      assert.match(created.text, /canvas_created/);
+
+      const emptyOps = await runMovieTool('apply_movie_canvas_ops', { canvasId: 'canvas_local_test_99' }, { accessMode: 'full-access', clientOverride: fakeMovieClient });
+      assert.equal(emptyOps.ok, false);
+      const patched = await runMovieTool(
+        'apply_movie_canvas_ops',
+        { canvasId: 'canvas_local_test_99', name: 'Renamed Launch', ops: [{ type: 'reorder_clips' }], expectedRevision: 4 },
+        { accessMode: 'full-access', clientOverride: fakeMovieClient }
+      );
+      assert.equal(patched.ok, true);
+      assert.match(patched.text, /appliedOps: 1/);
+      const conflict = await runMovieTool(
+        'apply_movie_canvas_ops',
+        { canvasId: 'canvas_local_test_99', name: 'Bad Rev', expectedRevision: 999 },
+        { accessMode: 'full-access', clientOverride: fakeMovieClient }
+      );
+      assert.equal(conflict.ok, false);
+      assert.match(conflict.text, /Revision mismatch/);
+
+      const wsDir = path.join(testRoot, 'remotion-ws');
+      const pulled1 = await runMovieTool('pull_movie_canvas', { canvasId: 'canvas_local_test_99', dir: wsDir }, { accessMode: 'full-access', clientOverride: fakeMovieClient });
+      assert.equal(pulled1.ok, true);
+      assert.equal(downloadCalls.length, 1);
+      assert.equal(downloadCalls[0].destFilePath, path.join(wsDir, 'public', 'media', 'hero.mp4'), 'traversal filename sanitized into public/media/');
+      assert.match(pulled1.text, /1 downloaded, 0 unchanged\/skipped, 1 unavailable/);
+      assert.match(pulled1.text, /still rendering/);
+
+      const remotionCfg = await fs.readFile(path.join(wsDir, 'remotion.config.ts'), 'utf8');
+      assert.equal(/setChromiumOpenGlRenderer\s*\(\s*['"]swangle['"]/.test(remotionCfg), false, 'remotion.config.ts does not force swangle');
+      const canvasJson = JSON.parse(await fs.readFile(path.join(wsDir, 'canvas.json'), 'utf8'));
+      assert.equal(canvasJson.canvasId, 'canvas_local_test_99');
+      assert.equal(canvasJson.media[0].staticFile, 'media/hero.mp4');
+      assert.equal(canvasJson.media[0].path, 'public/media/hero.mp4');
+
+      // User edits src/Cut.tsx; second pull preserves edits AND skips unchanged media.
+      const cutPath = path.join(wsDir, 'src', 'Cut.tsx');
+      await fs.writeFile(cutPath, '// custom user edit\n', 'utf8');
+      const pulled2 = await runMovieTool('pull_movie_canvas', { canvasId: 'canvas_local_test_99', dir: wsDir }, { accessMode: 'full-access', clientOverride: fakeMovieClient });
+      assert.equal(pulled2.ok, true);
+      assert.equal(downloadCalls.length, 1, 'unchanged media is skipped on incremental pull');
+      assert.match(pulled2.text, /0 downloaded, 1 unchanged\/skipped/);
+      assert.equal(await fs.readFile(cutPath, 'utf8'), '// custom user edit\n', 'existing Cut.tsx is preserved');
+
+      // force: true re-downloads; resetTemplate: true restores Cut.tsx.
+      const pulled3 = await runMovieTool(
+        'pull_movie_canvas',
+        { canvasId: 'canvas_local_test_99', dir: wsDir, force: true, resetTemplate: true },
+        { accessMode: 'full-access', clientOverride: fakeMovieClient }
+      );
+      assert.equal(pulled3.ok, true);
+      assert.equal(downloadCalls.length, 2, 'force: true re-downloads media');
+      assert.match(await fs.readFile(cutPath, 'utf8'), /OffthreadVideo/, 'resetTemplate: true restores starter Cut.tsx');
+
+      // publish_movie_render validates extension & auto-discovers canvasId from .durango-movie.json.
+      const badExt = path.join(wsDir, 'out', 'not-video.txt');
+      await fs.writeFile(badExt, 'hi', 'utf8');
+      assert.equal((await runMovieTool('publish_movie_render', { filePath: badExt }, { accessMode: 'full-access', clientOverride: fakeMovieClient })).ok, false);
+      const emptyMp4 = path.join(wsDir, 'out', 'empty.mp4');
+      await fs.writeFile(emptyMp4, Buffer.alloc(0));
+      assert.equal((await runMovieTool('publish_movie_render', { filePath: emptyMp4 }, { accessMode: 'full-access', clientOverride: fakeMovieClient })).ok, false);
+
+      const nestedOut = path.join(wsDir, 'out', 'v2');
+      await fs.mkdir(nestedOut, { recursive: true });
+      const renderFile = path.join(nestedOut, 'final-cut.mp4');
+      await fs.writeFile(renderFile, Buffer.from('REAL_RENDER_MP4'));
+      const discovered = await discoverMovieWorkspaceManifest(nestedOut);
+      assert.equal(discovered?.manifest?.canvasId, 'canvas_local_test_99');
+
+      const pub = await runMovieTool(
+        'publish_movie_render',
+        { filePath: renderFile, name: 'Final Cut v2', place: 'cut_end' },
+        { accessMode: 'full-access', clientOverride: fakeMovieClient }
+      );
+      assert.equal(pub.ok, true);
+      assert.equal(publishedCalls.length, 1);
+      assert.equal(publishedCalls[0].canvasId, 'canvas_local_test_99', 'auto-discovered canvasId from .durango-movie.json');
+      assert.equal(publishedCalls[0].place, 'cut_end');
+      assert.match(pub.text, /shotId: shot_pub_1/);
+      assert.match(pub.text, /clipId: clip_pub_1/);
+      assert.match(pub.text, /1920x1080/);
+    }
     const notesTool = shimTools.find((candidate) => candidate.name === 'project_notes');
     assert.equal(notesTool.description, PROJECT_NOTES_TOOL_DESCRIPTION, 'project_notes description matches project-notes-tool.js');
     const shimNotes = await call('tools/call', { name: 'project_notes', arguments: {} });

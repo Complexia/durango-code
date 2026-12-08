@@ -1,4 +1,8 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, createWriteStream, readFileSync } from 'node:fs';
+import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { DEFAULT_PACKAGED_WEB_URL, isSameWebOrigin } from './web-origin.js';
 
 // Durango (durango.sh) access for the desktop: a scoped `dgo_` API key minted
@@ -1434,10 +1438,208 @@ export const createDurangoClient = ({
     async importNotes(payload, { signal } = {}) {
       return request('POST', '/notes/import', { body: payload ?? {}, signal });
     },
+    // --- Creator Studio Movie Editor (/api/v1/studio/movie/canvases) --------
+    /** Creator Studio Movie Editor: list the signed-in user's movie canvases. */
+    async listMovieCanvases({ signal } = {}) {
+      return request('GET', '/studio/movie/canvases', { signal });
+    },
+    /** Creator Studio Movie Editor: get a movie canvas detail by id or "latest". */
+    async getMovieCanvas(canvasId = 'latest', { signal } = {}) {
+      const id = str(canvasId).trim() || 'latest';
+      return request('GET', `/studio/movie/canvases/${encodeURIComponent(id)}`, { signal });
+    },
+    /** Creator Studio Movie Editor: create a new movie canvas. */
+    async createMovieCanvas({ name, aspect, fps } = {}, { signal } = {}) {
+      return request('POST', '/studio/movie/canvases', {
+        body: {
+          ...(name !== undefined ? { name } : {}),
+          ...(aspect !== undefined ? { aspect } : {}),
+          ...(fps !== undefined ? { fps } : {}),
+        },
+        signal,
+      });
+    },
+    /** Creator Studio Movie Editor: apply canvas ops and/or rename a canvas. */
+    async patchMovieCanvas(canvasId, { name, ops, expectedRevision } = {}, { signal } = {}) {
+      const id = str(canvasId).trim();
+      if (!id) throw new DurangoError('api', 'A movie canvas id is required.');
+      return request('PATCH', `/studio/movie/canvases/${encodeURIComponent(id)}`, {
+        body: {
+          ...(name !== undefined ? { name } : {}),
+          ...(ops !== undefined ? { ops } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
+        signal,
+      });
+    },
+    /** Creator Studio Movie Editor: delete a movie canvas. */
+    async deleteMovieCanvas(canvasId, { signal } = {}) {
+      const id = str(canvasId).trim();
+      if (!id) throw new DurangoError('api', 'A movie canvas id is required.');
+      return request('DELETE', `/studio/movie/canvases/${encodeURIComponent(id)}`, { signal });
+    },
+    /**
+     * Creator Studio Movie Editor: download a canvas media asset directly to
+     * `destFilePath` via an atomic `.part` file, verifying Content-Length when
+     * present and cleaning up `.part` on any error.
+     */
+    async downloadMovieCanvasMedia(downloadPath, destFilePath, { signal, timeout = MOVIE_MEDIA_DOWNLOAD_TIMEOUT_MS } = {}) {
+      const rawPath = str(downloadPath).trim();
+      if (!rawPath) throw new DurangoError('api', 'A media download path is required.');
+      const dest = str(destFilePath).trim();
+      if (!dest) throw new DurangoError('api', 'A destination file path is required.');
+      const session = await readSession();
+      if (!session?.token) throw notSignedIn();
+      let credential = await credentials.get();
+      for (let attempt = 0; ; attempt += 1) {
+        const url = new URL(rawPath, credential.baseUrl);
+        if (
+          url.origin !== new URL(credential.baseUrl).origin ||
+          !url.pathname.startsWith('/api/v1/studio/movie/canvases/')
+        ) {
+          throw new DurangoError('api', 'Refusing to download movie canvas media from outside Durango.');
+        }
+        let response;
+        try {
+          const timeoutSignal = AbortSignal.timeout(timeout);
+          response = await fetchImpl(url, {
+            method: 'GET',
+            headers: { authorization: `Bearer ${credential.key}` },
+            signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
+            redirect: 'follow',
+          });
+        } catch (error) {
+          throw networkError('Durango', error);
+        }
+        if (response.status === 401) {
+          if (attempt === 0) {
+            credential = await credentials.refresh(credential.keyId);
+            continue;
+          }
+          throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+            status: 401,
+          });
+        }
+        if (!response.ok) {
+          const data = await readJson(response);
+          throw new DurangoError(
+            'api',
+            errorMessageFrom(data) || `Movie media download failed (${response.status}).`,
+            { status: response.status, apiCode: errorCodeFrom(data) }
+          );
+        }
+        await mkdir(path.dirname(dest), { recursive: true });
+        const partPath = `${dest}.part`;
+        try {
+          if (response.body && typeof response.body.getReader === 'function') {
+            await pipeline(Readable.fromWeb(response.body), createWriteStream(partPath));
+          } else {
+            await writeFile(partPath, Buffer.from(await response.arrayBuffer()));
+          }
+          const written = await stat(partPath);
+          const expectedLengthHeader = response.headers?.get?.('content-length');
+          if (expectedLengthHeader !== null && expectedLengthHeader !== undefined && expectedLengthHeader !== '') {
+            const expectedLength = Number(expectedLengthHeader);
+            if (Number.isFinite(expectedLength) && expectedLength >= 0 && written.size !== expectedLength) {
+              throw new DurangoError(
+                'network',
+                `Incomplete media download (expected ${expectedLength} bytes, got ${written.size}).`
+              );
+            }
+          }
+          await rename(partPath, dest);
+          return {
+            path: dest,
+            bytes: written.size,
+            contentType: response.headers?.get?.('content-type') || 'application/octet-stream',
+          };
+        } catch (error) {
+          await unlink(partPath).catch(() => {});
+          if (error instanceof DurangoError) throw error;
+          throw networkError('Durango media stream', error);
+        }
+      }
+    },
+    /**
+     * Creator Studio Movie Editor: stream a rendered local video file directly
+     * to `POST /api/v1/studio/movie/canvases/:id/publish`.
+     */
+    async publishMovieCanvasRender(
+      canvasId,
+      { filePath, name, place, filename, expectedRevision } = {},
+      { signal, timeout = MOVIE_PUBLISH_TIMEOUT_MS } = {}
+    ) {
+      const id = str(canvasId).trim() || 'latest';
+      const sourcePath = str(filePath).trim();
+      if (!sourcePath) throw new DurangoError('api', 'A local video filePath is required.');
+      let fileInfo;
+      try {
+        fileInfo = await stat(sourcePath);
+      } catch (error) {
+        throw new DurangoError('api', `Could not read render file "${sourcePath}": ${error?.message ?? error}`);
+      }
+      if (!fileInfo.isFile() || fileInfo.size <= 0) {
+        throw new DurangoError('api', `Render file "${sourcePath}" must be a non-empty file.`);
+      }
+      const session = await readSession();
+      if (!session?.token) throw notSignedIn();
+      let credential = await credentials.get();
+      for (let attempt = 0; ; attempt += 1) {
+        const url = new URL(`/api/v1/studio/movie/canvases/${encodeURIComponent(id)}/publish`, credential.baseUrl);
+        if (typeof name === 'string' && name.trim()) url.searchParams.set('name', name.trim());
+        if (typeof place === 'string' && place.trim()) url.searchParams.set('place', place.trim());
+        const uploadFilename = (typeof filename === 'string' && filename.trim()) || path.basename(sourcePath);
+        if (uploadFilename) url.searchParams.set('filename', uploadFilename);
+        if (expectedRevision !== undefined && expectedRevision !== null && Number.isFinite(Number(expectedRevision))) {
+          url.searchParams.set('expectedRevision', String(Math.trunc(Number(expectedRevision))));
+        }
+        const stream = createReadStream(sourcePath);
+        let response;
+        try {
+          const timeoutSignal = AbortSignal.timeout(timeout);
+          response = await fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${credential.key}`,
+              accept: 'application/json',
+              'content-type': 'application/octet-stream',
+              'content-length': String(fileInfo.size),
+            },
+            body: stream,
+            duplex: 'half',
+            signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
+            redirect: 'error',
+          });
+        } catch (error) {
+          stream.destroy();
+          throw networkError('Durango', error);
+        }
+        const data = await readJson(response);
+        if (response.status === 401) {
+          if (attempt === 0) {
+            credential = await credentials.refresh(credential.keyId);
+            continue;
+          }
+          throw new DurangoError('not_connected', "Durango rejected this device's key. Sign out and back in to reconnect.", {
+            status: 401,
+          });
+        }
+        if (!response.ok) {
+          throw new DurangoError(
+            'api',
+            errorMessageFrom(data) || `Movie render publish failed (${response.status}).`,
+            { status: response.status, apiCode: errorCodeFrom(data) }
+          );
+        }
+        return data ?? {};
+      }
+    },
   };
 };
 
 const MEDIA_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const MOVIE_MEDIA_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const MOVIE_PUBLISH_TIMEOUT_MS = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // DURANGO_MOCK=1: fixture client for development, GUI verification and tests.
@@ -1519,6 +1721,53 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
       updatedAt: Date.now(),
       path: '/notes/mock-note-roadmap',
       url: `${DEFAULT_DURANGO_URL}/notes/mock-note-roadmap`,
+    },
+  ];
+  const mockMovieCanvases = [
+    {
+      id: 'mock-canvas-launch-trailer',
+      name: 'Launch Trailer',
+      revision: 2,
+      updatedAt: '2026-12-08T12:00:00.000Z',
+      summary: { aspect: '16:9', fps: 30, shotCount: 2, clipCount: 1, audioClipCount: 0, duration: 8.5 },
+      url: `${DEFAULT_DURANGO_URL}/studio/movie/mock-canvas-launch-trailer`,
+      project: {
+        aspect: '16:9',
+        fps: 30,
+        shots: [
+          { id: 'shot_intro', kind: 'video', name: 'Intro Hero', duration: 5.0, aspectRatio: '16:9' },
+          { id: 'shot_card', kind: 'image', name: 'Logo Card', duration: 3.5, aspectRatio: '16:9' },
+        ],
+        clips: [{ id: 'clip_1', itemId: 'shot_intro', duration: 5.0, start: 0 }],
+        audioClips: [],
+        groups: [],
+      },
+      assets: [
+        {
+          itemId: 'shot_intro',
+          kind: 'video',
+          name: 'Intro Hero',
+          src: 'https://cdn.durango.sh/mock/intro-hero.mp4',
+          downloadable: true,
+          downloadPath: '/api/v1/studio/movie/canvases/mock-canvas-launch-trailer/media/shot_intro',
+          extension: '.mp4',
+          suggestedFilename: 'shot_intro-intro-hero.mp4',
+          duration: 5.0,
+          aspectRatio: '16:9',
+        },
+        {
+          itemId: 'shot_card',
+          kind: 'image',
+          name: 'Logo Card',
+          src: 'https://cdn.durango.sh/mock/logo-card.png',
+          downloadable: true,
+          downloadPath: '/api/v1/studio/movie/canvases/mock-canvas-launch-trailer/media/shot_card',
+          extension: '.png',
+          suggestedFilename: 'shot_card-logo-card.png',
+          duration: 3.5,
+          aspectRatio: '16:9',
+        },
+      ],
     },
   ];
   const mockBots = readMockBotLanes(botLanesFile);
@@ -1910,6 +2159,111 @@ export const createMockDurangoClient = ({ dispatchDelayMs = 4_000, botLanesFile 
         status: 'created',
       }));
       return { created: createdNotes.length, updated: 0, notes: createdNotes };
+    },
+    async listMovieCanvases() {
+      return {
+        canvases: mockMovieCanvases.map((canvas) => ({
+          id: canvas.id,
+          name: canvas.name,
+          revision: canvas.revision,
+          updatedAt: canvas.updatedAt,
+          summary: canvas.summary,
+          url: canvas.url,
+        })),
+      };
+    },
+    async getMovieCanvas(canvasId = 'latest') {
+      const id = str(canvasId).trim() || 'latest';
+      const found = id === 'latest' ? mockMovieCanvases[0] : mockMovieCanvases.find((c) => c.id === id);
+      if (!found) throw new DurangoError('api', `Movie canvas "${id}" was not found.`, { status: 404, apiCode: 'canvas_not_found' });
+      return { canvas: structuredClone(found) };
+    },
+    async createMovieCanvas({ name, aspect = '16:9', fps = 30 } = {}) {
+      const id = `mock-canvas-${mockMovieCanvases.length + 1}`;
+      const canvas = {
+        id,
+        name: str(name).trim() || 'Untitled Movie',
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+        summary: { aspect, fps, shotCount: 0, clipCount: 0, audioClipCount: 0, duration: 0 },
+        url: `${DEFAULT_DURANGO_URL}/studio/movie/${id}`,
+        project: { aspect, fps, shots: [], clips: [], audioClips: [], groups: [] },
+        assets: [],
+      };
+      mockMovieCanvases.unshift(canvas);
+      return { canvas: structuredClone(canvas) };
+    },
+    async patchMovieCanvas(canvasId, { name, ops, expectedRevision } = {}) {
+      const id = str(canvasId).trim() || 'latest';
+      const found = id === 'latest' ? mockMovieCanvases[0] : mockMovieCanvases.find((c) => c.id === id);
+      if (!found) throw new DurangoError('api', `Movie canvas "${id}" was not found.`, { status: 404, apiCode: 'canvas_not_found' });
+      if (expectedRevision !== undefined && expectedRevision !== found.revision) {
+        throw new DurangoError('api', `Revision conflict: expected ${expectedRevision}, actual ${found.revision}.`, {
+          status: 409,
+          apiCode: 'revision_conflict',
+        });
+      }
+      if (typeof name === 'string' && name.trim()) found.name = name.trim();
+      const appliedOps = Array.isArray(ops) ? ops.length : 0;
+      found.revision += 1;
+      found.updatedAt = new Date().toISOString();
+      return { canvas: structuredClone(found), appliedOps };
+    },
+    async deleteMovieCanvas(canvasId) {
+      const id = str(canvasId).trim();
+      const idx = mockMovieCanvases.findIndex((c) => c.id === id);
+      if (idx === -1) throw new DurangoError('api', `Movie canvas "${id}" was not found.`, { status: 404, apiCode: 'canvas_not_found' });
+      mockMovieCanvases.splice(idx, 1);
+      return { deleted: true, id };
+    },
+    async downloadMovieCanvasMedia(downloadPath, destFilePath) {
+      await mkdir(path.dirname(destFilePath), { recursive: true });
+      const payload = Buffer.from(`mock-media:${str(downloadPath)}`);
+      await writeFile(destFilePath, payload);
+      return { path: destFilePath, bytes: payload.length, contentType: 'application/octet-stream' };
+    },
+    async publishMovieCanvasRender(canvasId, { filePath, name, place = 'board', filename, expectedRevision } = {}) {
+      const id = str(canvasId).trim() || 'latest';
+      const found = id === 'latest' ? mockMovieCanvases[0] : mockMovieCanvases.find((c) => c.id === id);
+      if (!found) throw new DurangoError('api', `Movie canvas "${id}" was not found.`, { status: 404, apiCode: 'canvas_not_found' });
+      if (expectedRevision !== undefined && expectedRevision !== found.revision) {
+        throw new DurangoError('api', `Revision conflict: expected ${expectedRevision}, actual ${found.revision}.`, {
+          status: 409,
+          apiCode: 'revision_conflict',
+        });
+      }
+      const fileInfo = await stat(filePath);
+      if (!fileInfo.isFile() || fileInfo.size <= 0) {
+        throw new DurangoError('api', `Render file "${filePath}" must be a non-empty file.`);
+      }
+      const shotId = `shot_render_${found.revision + 1}`;
+      const shotName = str(name).trim() || path.basename(filename || filePath, path.extname(filename || filePath));
+      const shot = { id: shotId, kind: 'video', name: shotName, duration: 10, aspectRatio: found.project.aspect || '16:9' };
+      found.project.shots.push(shot);
+      let clipId = null;
+      if (place === 'cut_end' || place === 'replace_cut') {
+        clipId = `clip_render_${found.revision + 1}`;
+        const clip = { id: clipId, itemId: shotId, duration: 10 };
+        if (place === 'replace_cut') found.project.clips = [clip];
+        else found.project.clips.push(clip);
+      }
+      found.revision += 1;
+      found.updatedAt = new Date().toISOString();
+      return {
+        ok: true,
+        canvasId: found.id,
+        revision: found.revision,
+        shot,
+        clipId,
+        uploadId: `upload_${shotId}`,
+        mediaUrl: `${DEFAULT_DURANGO_URL}/api/v1/studio/movie/canvases/${found.id}/media/${shotId}`,
+        url: found.url,
+        duration: 10,
+        width: 1920,
+        height: 1080,
+        aspectRatio: '16:9',
+        hasAudio: true,
+      };
     },
   };
 };

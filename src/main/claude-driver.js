@@ -44,6 +44,7 @@ import {
   orionDeviceToolNamesForAccessMode,
   orionMachineToolNamesForAccessMode,
   orionNotesToolNamesForAccessMode,
+  orionMovieToolNamesForAccessMode,
   ORION_COMPUTER_READ_TOOL_NAMES,
   ORION_MACHINE_READ_TOOL_NAMES,
   ORION_MACHINE_TOOL_NAMES,
@@ -63,6 +64,7 @@ import {
 } from './computer-tools.js';
 import { PROJECT_NOTES_PROMPT_HINT, projectNotesToolDefinitions, runProjectNotesTool } from './project-notes-tool.js';
 import { NOTES_PROMPT_HINT, notesMcpToolDefinitions, runNotesTool } from './durango-notes-tools.js';
+import { MOVIE_PROMPT_HINT, movieMcpToolDefinitions, runMovieTool } from './durango-movie-tools.js';
 import { zodForJsonSchema, zodShapeForInputSchema } from './json-schema-zod.js';
 import { VISUAL_MAX_HEIGHT, VISUAL_MIN_HEIGHT, VISUAL_TOOL_DESCRIPTIONS, VISUAL_TOOL_INPUT_SCHEMAS, runVisualTool } from './visual-tools.js';
 import {
@@ -715,6 +717,7 @@ export const createOrionMcpServer = ({ createSdkMcpServer, tool }, { z }, sessio
         : []),
       ...claudeProjectNotesTools(tool, z, session),
       ...claudeNotesTools(tool, z, session),
+      ...claudeMovieTools(tool, z, session),
     ],
   });
 
@@ -816,6 +819,24 @@ const claudeNotesTools = (tool, z, session) =>
           await runNotesTool(definition.name, args, {
             accessMode: session.accessMode,
             threadId: session.threadId,
+          })
+        ),
+      ...(definition.annotations ? [{ annotations: definition.annotations }] : [])
+    )
+  );
+
+// Creator Studio Movie Editor (durango-movie-tools.js holds the schemas; the
+// bridge lists the same ones through `__tools`).
+const claudeMovieTools = (tool, z, session) =>
+  movieMcpToolDefinitions({ accessMode: session.accessMode }).map((definition) =>
+    tool(
+      definition.name,
+      definition.description,
+      zodShapeForInputSchema(z, definition.inputSchema),
+      async (args) =>
+        durangoToolResult(
+          await runMovieTool(definition.name, args, {
+            accessMode: session.accessMode,
           })
         ),
       ...(definition.annotations ? [{ annotations: definition.annotations }] : [])
@@ -2735,6 +2756,7 @@ export const createClaudeSdkSession = ({
                   : []),
                 ...ORION_PROJECT_NOTES_TOOL_NAMES,
                 ...orionNotesToolNamesForAccessMode(sdkOptions.accessMode),
+                ...orionMovieToolNamesForAccessMode(sdkOptions.accessMode),
                 ...(devicesEnabled ? orionDeviceToolNamesForAccessMode(sdkOptions.accessMode) : []),
                 ...(machinesEnabled ? orionMachineToolNamesForAccessMode(sdkOptions.accessMode, { hopDepth: session.hopDepth }) : []),
                 'wait_for_background_tasks',
@@ -2810,6 +2832,7 @@ export const createClaudeSdkSession = ({
             APP_TOOLS_PROMPT_HINT,
             PROJECT_NOTES_PROMPT_HINT,
             NOTES_PROMPT_HINT,
+            MOVIE_PROMPT_HINT,
             ...(chromeEnabled ? [CLAUDE_CHROME_BROWSER_TIPS] : []),
             ...(builtinBrowser ? [builtinBrowserTips(signedInBrowserFor(sdkOptions.browser))] : []),
             ...(devicesEnabled ? [DEVICE_TOOLS_PROMPT_HINT] : []),

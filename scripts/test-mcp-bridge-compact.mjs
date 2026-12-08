@@ -127,7 +127,7 @@ try {
 
   // --- Server instructions (Codex): one line on what orion is for ---------------------------
   const fullInit = await full.call('initialize', { protocolVersion: '2025-06-18' });
-  assert.match(fullInit.result.instructions, /^Durango Code, the app running you: subagents, threads, Durango Chat, memory, user actions, secrets, HTML visuals, browser, simulators, machines, app theme, app window, project notes, Durango Notes, connected apps\.$/);
+  assert.match(fullInit.result.instructions, /^Durango Code, the app running you: subagents, threads, Durango Chat, memory, user actions, secrets, HTML visuals, browser, simulators, machines, app theme, app window, project notes, Durango Notes, Movie Editor, connected apps\.$/);
   assert.ok(fullInit.result.instructions.length <= 246, 'fits the namespace line Codex shows (250 characters)');
   const compactInit = await compact.call('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(compactInit.result.instructions, undefined, 'only with --instructions (fx repeats it on every tool)');

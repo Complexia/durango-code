@@ -751,6 +751,7 @@ const TOOL_AREAS = [
   [/^computer_/, 'desktop control'],
   [/^(project_notes|read_project_file)$/, 'project notes'],
   [/^(list_notes|read_note|create_note|update_note|append_daily_note|move_note|archive_note|restore_note|import_notes)$/, 'Durango Notes'],
+  [/^(list_movie_canvases|get_movie_canvas|create_movie_canvas|pull_movie_canvas|apply_movie_canvas_ops|publish_movie_render)$/, 'Movie Editor'],
   [/^load_tools$/, 'connected apps'],
 ];
 const serverInstructions = (all) => {
