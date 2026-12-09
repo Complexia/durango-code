@@ -1297,6 +1297,43 @@ assert.match(chatHtml, /All set\./);
   assert.equal(lazyApp?.serverName, 'weather');
   assert.equal(lazyApp?.toolName, 'get_forecast');
   assert.deepEqual(lazyApp?.toolInput, { city: 'Austin' });
+
+  // Follow-up tool_call_update without new MCP App metadata preserves unwrapped existing.toolInput
+  // instead of overwriting it with the call_mcp_tool wrapper object.
+  const followUpApp = extractMcpAppFromAntigravityUpdate(
+    {
+      name: 'call_mcp_tool',
+      rawInput: { ServerName: 'weather', ToolName: 'get_forecast', Arguments: { city: 'Austin' } },
+      rawOutput: { content: [{ type: 'text', text: '86F Sunny' }] },
+    },
+    { existing: lazyApp, toolName: 'call_mcp_tool', rawInput: { ServerName: 'weather', ToolName: 'get_forecast', Arguments: { city: 'Austin' } } }
+  );
+  assert.deepEqual(followUpApp?.toolInput, { city: 'Austin' }, 'follow-up preserves unwrapped toolInput');
+
+  // call_mcp_tool without Arguments does not leak { ServerName, ToolName } wrapper as toolInput.
+  const noArgsApp = extractMcpAppFromAntigravityUpdate(
+    {
+      name: 'call_mcp_tool',
+      rawInput: { ServerName: 'weather', ToolName: 'get_forecast' },
+      rawOutput: {
+        _meta: { ui: { resourceUri: 'ui://weather/forecast', title: 'Forecast' } },
+        content: [{ type: 'text', text: 'ok' }],
+      },
+    },
+    { toolName: 'call_mcp_tool' }
+  );
+  assert.equal(noArgsApp?.toolInput, undefined, 'absent Arguments does not leak wrapper object');
+
+  // _meta-only call_mcp_tool targeting orion.call_app_tool (without rawInput) is still skipped.
+  const metaOnlySkipped = extractMcpAppFromAntigravityUpdate(
+    {
+      name: 'call_mcp_tool',
+      _meta: { mcp_server_name: 'orion', mcp_tool_name: 'call_app_tool' },
+      rawOutput: { _meta: { ui: { resourceUri: 'ui://orion/app' } }, content: [] },
+    },
+    { toolName: 'call_mcp_tool' }
+  );
+  assert.equal(metaOnlySkipped, null, '_meta-only orion.call_app_tool wrapper is skipped');
 }
 
 console.log('MCP Apps (SEP-1865) unit tests passed');

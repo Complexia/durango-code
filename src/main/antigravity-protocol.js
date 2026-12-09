@@ -381,17 +381,15 @@ const isMcpTool = (toolState) => {
         ? toolState.name
         : '';
   if (name === 'call_mcp_tool' || name.startsWith('mcp_')) return true;
-  if (toolState?.mcpCall) return true;
+  if (toolState?.mcpCall || toolState?._meta?.is_mcp_tool_call === true) return true;
   const raw = toolState?.rawInput ?? toolState?.args;
-  if (
-    raw &&
-    typeof raw === 'object' &&
-    !Array.isArray(raw) &&
-    typeof (raw.ServerName ?? raw.serverName ?? raw.server_name) === 'string' &&
-    typeof (raw.ToolName ?? raw.toolName ?? raw.tool_name) === 'string' &&
-    !(raw.CommandLine ?? raw.command ?? raw.commandLine ?? raw.command_line)
-  ) {
-    return true;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const serverName = raw.ServerName ?? raw.serverName ?? raw.server_name;
+    const toolName = raw.ToolName ?? raw.toolName ?? raw.tool_name;
+    const hasCommand = Boolean(raw.CommandLine ?? raw.command ?? raw.commandLine ?? raw.command_line ?? raw.cmd);
+    if (typeof serverName === 'string' && serverName.trim() && typeof toolName === 'string' && toolName.trim() && !hasCommand) {
+      return true;
+    }
   }
   return false;
 };

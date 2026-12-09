@@ -1250,11 +1250,15 @@ const antigravityToolActivity = (call) => {
     const command = args?.CommandLine ?? args?.command ?? args?.commandLine ?? '';
     const commandPreview = meaningfulCommandLine(command);
     const summary = String(args?.toolSummary || commandPreview || command || 'Command');
+    const boundedDetail =
+      typeof command === 'string' && command.trim()
+        ? clampToolText(command, 'head', IMPORT_TOOL_TEXT_LIMIT)
+        : stringifySummary(summary);
     return {
       type: 'command',
       kind: 'execute',
       title: `Command - ${stringifySummary(summary, 80)}`,
-      detail: typeof command === 'string' && command.trim() ? command : stringifySummary(summary),
+      detail: boundedDetail,
       input: formatToolInput(command || args),
     };
   }

@@ -904,4 +904,80 @@ assert.equal(
   'Steps · Implement (1/2)'
 );
 
+// Review regression tests: ReDoS resistance, multi-option shopt, POSIX `[ -f ... ]` / brace commands in input,
+// Grep/Find details starting with `[` or `{`, truncated MCP with nested `"command"`, and strict truncated-JSON matching.
+{
+  const { meaningfulCommandLine, parseLegacyAntigravityMcpInput, unwrapAntigravityMcpCall } = await import(
+    '../src/shared/antigravity-tools.js'
+  );
+
+  // Linear-time boilerplate scanner: adversarial `set -o -o ... -o && echo hi` must not backtrack exponentially.
+  const evilSetLine = `set ${'-o '.repeat(60)}&& echo done`;
+  const startedAt = performance.now();
+  assert.equal(meaningfulCommandLine(`${evilSetLine}\necho fallback`), evilSetLine);
+  assert.ok(performance.now() - startedAt < 50, 'meaningfulCommandLine handles adversarial set -o chains in linear time');
+
+  // Multi-option shopt boilerplate is skipped.
+  assert.equal(meaningfulCommandLine('shopt -s globstar nullglob\nls **/*.ts'), 'ls **/*.ts');
+
+  // POSIX test command `[ -f ... ]` and brace-grouped shell command stored only in `input` are preserved.
+  const posixInputCmd = step('rx1', {
+    type: 'command',
+    kind: 'execute',
+    title: 'Command',
+    input: '[ -f package.json ] && bun test',
+  });
+  const braceInputCmd = step('rx2', {
+    type: 'command',
+    kind: 'execute',
+    title: 'Command',
+    input: '{\n  git status -s\n}',
+  });
+  assert.deepEqual(activityLabel(posixInputCmd), { text: '[ -f package.json ] && bun test', code: true });
+  assert.deepEqual(activityLabel(braceInputCmd), { text: 'git status -s', code: true });
+
+  // Grep regexes and Find globs starting with `[` or `{` are NOT suppressed as JSON.
+  assert.equal(
+    activityLabel(step('rx3', { kind: 'search', title: 'Grep - [TODO]', detail: '[TODO]' })).text,
+    'Grep · [TODO]'
+  );
+  assert.equal(
+    activityLabel(step('rx4', { kind: 'search', title: 'Find', detail: '{a,b}.ts' })).text,
+    'Find · {a,b}.ts'
+  );
+  assert.equal(
+    activityLabel(step('rx5', { title: 'Custom', detail: '{"opaque":1}' })).text,
+    'Custom',
+    'actual JSON object detail is still suppressed'
+  );
+
+  // Truncated call_mcp_tool whose nested Arguments contain `"command"` still unwraps cleanly.
+  const nestedCmdTruncated = step('rx6', {
+    type: 'command',
+    kind: 'execute',
+    title: 'MCP tool',
+    input: '{\n  "ServerName": "ssh",\n  "ToolName": "run_remote",\n  "Arguments": {\n    "command": "uname -a",\n    "log": "…\n…(2,000 characters hidden)…\n',
+  });
+  assert.deepEqual(activityLabel(nestedCmdTruncated), { text: 'Run remote · ssh' });
+  assert.equal(activityAction(nestedCmdTruncated), 'other');
+
+  // Truncated non-MCP JSON with only `"server_name"` is NOT misclassified as MCP on an arbitrary command.
+  const nonMcpTruncated = step('rx7', {
+    type: 'command',
+    kind: 'execute',
+    title: 'Command - deploy',
+    input: '{\n  "server_name": "staging",\n  "payload": "…\n…(1,000 characters hidden)…\n',
+  });
+  assert.equal(activityAction(nonMcpTruncated), 'command');
+  assert.deepEqual(activityLabel(nonMcpTruncated), { text: 'deploy', code: true });
+  assert.equal(parseLegacyAntigravityMcpInput(nonMcpTruncated.input), null);
+
+  // Array Arguments in call_mcp_tool never violates the Record<string, unknown> | null contract.
+  const arrayArgs = unwrapAntigravityMcpCall({
+    toolName: 'call_mcp_tool',
+    rawInput: { ServerName: 'orion', ToolName: 'list_notes', Arguments: ['unexpected'] },
+  });
+  assert.equal(arrayArgs?.arguments, null);
+}
+
 console.log('work log tests passed');

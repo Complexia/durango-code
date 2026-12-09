@@ -745,21 +745,17 @@ export const extractMcpAppFromAntigravityUpdate = (
   if (!isPlainRecord(update)) return existing;
   const effectiveName = (typeof update.name === 'string' && update.name) || toolName || '';
   const parsedName = parseMcpQualifiedToolName(effectiveName);
-  const inputRecord = isPlainRecord(rawInput) ? rawInput : isPlainRecord(update.rawInput) ? update.rawInput : null;
+  const inputRecord = isPlainRecord(rawInput)
+    ? rawInput
+    : isPlainRecord(update.rawInput)
+      ? update.rawInput
+      : isPlainRecord(update.args)
+        ? update.args
+        : null;
   const wrappedCall =
-    effectiveName === 'call_mcp_tool' && inputRecord
+    effectiveName === 'call_mcp_tool'
       ? unwrapAntigravityMcpCall({ toolName: effectiveName, rawInput: inputRecord, meta: update._meta })
       : null;
-
-  // Skip Orion's `call_app_tool` wrapper: mcp-bridge.js emits the MCP App
-  // activity directly with full MCP metadata, avoiding duplicate cards.
-  if (
-    effectiveName === 'call_app_tool' ||
-    (parsedName?.serverName === 'orion' && parsedName?.toolName === 'call_app_tool') ||
-    (wrappedCall?.serverName === 'orion' && wrappedCall?.toolName === 'call_app_tool')
-  ) {
-    return existing;
-  }
 
   const updateMeta = isPlainRecord(update._meta) ? update._meta : null;
   const serverName =
@@ -776,7 +772,20 @@ export const extractMcpAppFromAntigravityUpdate = (
     parsedName?.toolName ||
     existing?.toolName ||
     effectiveName;
-  const effectiveToolInput = isPlainRecord(wrappedCall?.arguments) ? wrappedCall.arguments : inputRecord;
+
+  // Skip Orion's `call_app_tool` wrapper: mcp-bridge.js emits the MCP App
+  // activity directly with full MCP metadata, avoiding duplicate cards.
+  if (
+    effectiveName === 'call_app_tool' ||
+    (serverName === 'orion' && resolvedToolName === 'call_app_tool')
+  ) {
+    return existing;
+  }
+
+  const effectiveToolInput =
+    effectiveName === 'call_mcp_tool'
+      ? (isPlainRecord(wrappedCall?.arguments) ? wrappedCall.arguments : null)
+      : inputRecord;
 
   const rawOutput = update.rawOutput;
   const outputCandidate = isPlainRecord(rawOutput)
@@ -805,7 +814,7 @@ export const extractMcpAppFromAntigravityUpdate = (
 
   if (!extracted && !existing) return null;
   if (!extracted) {
-    const nextInput = isPlainRecord(rawInput) ? safeCloneBounded(rawInput).value : existing.toolInput;
+    const nextInput = isPlainRecord(effectiveToolInput) ? safeCloneBounded(effectiveToolInput).value : existing.toolInput;
     const nextResult = normalizeToolResultPayload(outputCandidate) ?? existing.toolResult;
     return {
       ...existing,

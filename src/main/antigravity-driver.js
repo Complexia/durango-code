@@ -16,6 +16,7 @@ import {
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
 import {
+  formatMcpToolLabel,
   meaningfulCommandLine,
   summarizeAntigravityMetaTool,
   unwrapAntigravityMcpCall,
@@ -683,18 +684,16 @@ export const createAntigravityAcpDriver = ({
 
     const unwrappedMcp = unwrapAntigravityMcpCall({
       toolName: state.toolName,
-      rawInput: state.rawInput ?? rawInput,
+      rawInput: rawInput ?? state.rawInput,
       meta: update._meta,
     });
     if (unwrappedMcp) {
+      const mergedServerName = unwrappedMcp.serverName || state.mcpCall?.serverName || '';
+      const mergedToolName = unwrappedMcp.toolName || state.mcpCall?.toolName || '';
       state.mcpCall = {
-        serverName: unwrappedMcp.serverName || state.mcpCall?.serverName || '',
-        toolName: unwrappedMcp.toolName || state.mcpCall?.toolName || '',
-        arguments: unwrappedMcp.arguments ?? state.mcpCall?.arguments ?? null,
-        label:
-          unwrappedMcp.serverName || unwrappedMcp.toolName
-            ? unwrappedMcp.label
-            : state.mcpCall?.label || unwrappedMcp.label,
+        serverName: mergedServerName,
+        toolName: mergedToolName,
+        label: formatMcpToolLabel(mergedServerName, mergedToolName),
         summary: unwrappedMcp.summary || state.mcpCall?.summary || '',
       };
     }
@@ -1413,8 +1412,11 @@ export const createAntigravityAcpDriver = ({
           readPreEditFile: (targetPath) => readAntigravityPreEditFile(targetPath, cwd),
         })?.patch ?? null;
     }
+    const unwrappedApprovalMcp = unwrapAntigravityMcpCall({ toolName, rawInput, meta: toolCall._meta });
     const mcpCall =
-      unwrapAntigravityMcpCall({ toolName, rawInput, meta: toolCall._meta }) ?? known?.mcpCall ?? null;
+      unwrappedApprovalMcp && (unwrappedApprovalMcp.serverName || unwrappedApprovalMcp.toolName)
+        ? unwrappedApprovalMcp
+        : known?.mcpCall ?? null;
     const toolDisplayLabel =
       mcpCall && (mcpCall.serverName || mcpCall.toolName) ? mcpCall.label : antigravityToolLabel(toolName);
     const boundedDiff = diffPatch ? boundCommandText(diffPatch, TOOL_TEXT_LIMIT) : undefined;
@@ -1536,10 +1538,15 @@ export const createAntigravityAcpDriver = ({
         syncRunningToolTracking(known);
         emitToolActivity(known, true);
       }
+      const unwrappedApprovalMcp = unwrapAntigravityMcpCall({
+        toolName,
+        rawInput: rawInput ?? known?.rawInput,
+        meta: toolCall._meta,
+      });
       const approvalMcp =
-        unwrapAntigravityMcpCall({ toolName, rawInput: rawInput ?? known?.rawInput, meta: toolCall._meta }) ??
-        known?.mcpCall ??
-        null;
+        unwrappedApprovalMcp && (unwrappedApprovalMcp.serverName || unwrappedApprovalMcp.toolName)
+          ? unwrappedApprovalMcp
+          : known?.mcpCall ?? null;
       const approvalHeader =
         approvalMcp && (approvalMcp.serverName || approvalMcp.toolName)
           ? approvalMcp.label

@@ -4,6 +4,7 @@ import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExch
 import { isSubagentReportActivity } from '../subagent-reports.js';
 import {
   extractCommandFromJsonInput,
+  looksLikeJsonPayload,
   meaningfulCommandLine,
   parseLegacyAntigravityMcpInput,
   summarizeAntigravityMetaTool,
@@ -493,7 +494,7 @@ const legacyMcpCallFor = (activity: AgentActivity): UnwrappedAntigravityMcpCall 
   const isRawCmd = hasRawCommandMarker(activity);
 
   if (isMcpTitle) {
-    const parsed = parseLegacyAntigravityMcpInput(activity.input);
+    const parsed = parseLegacyAntigravityMcpInput(activity.input, { allowPartial: true });
     if (parsed) return parsed;
     if (isRawCmd || (isBareMcpTitle && !activity.detail?.trim())) {
       return { serverName: '', toolName: '', arguments: null, label: 'MCP tool', summary: '' };
@@ -502,7 +503,7 @@ const legacyMcpCallFor = (activity: AgentActivity): UnwrappedAntigravityMcpCall 
   }
 
   if (isRawCmd && !activity.detail?.trim() && activity.input?.trimStart().startsWith('{')) {
-    return parseLegacyAntigravityMcpInput(activity.input);
+    return parseLegacyAntigravityMcpInput(activity.input, { allowPartial: false });
   }
 
   return null;
@@ -556,7 +557,7 @@ const commandLabelFor = (activity: AgentActivity): { text: string; code?: boolea
     return { text: jsonInput.summary };
   }
 
-  if (rawInput && !rawInput.startsWith('{') && !rawInput.startsWith('[')) {
+  if (rawInput && !looksLikeJsonPayload(rawInput)) {
     const fromInput = meaningfulCommandLine(rawInput);
     if (fromInput) return { text: fromInput, code: true };
   }
@@ -589,7 +590,7 @@ export const activityLabel = (activity: AgentActivity): { text: string; code?: b
       const verb = /^Write\b/i.test(activity.title) ? 'Wrote' : 'Edited';
       return { text: `${verb} ${shortPath(detail)}` };
     }
-    if (detail && detail !== activity.title && !detail.startsWith('{') && !detail.startsWith('[')) {
+    if (detail && detail !== activity.title && !looksLikeJsonPayload(detail)) {
       const sep = activity.title.indexOf(' - ');
       const titleTail = sep >= 0 ? activity.title.slice(sep + 3) : '';
       if (titleTail && detail.startsWith(titleTail)) {

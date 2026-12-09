@@ -652,6 +652,35 @@ try {
       {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-26T06:00:05Z',
+        model: 'gemini-3.8-flash-low',
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: '"orion"',
+              ToolName: '"read_thread"',
+              Arguments: JSON.stringify({ query: 'pipeline audit' }),
+            },
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify(`{\n  git status -s\n  echo "${'x'.repeat(2000)}"\n}`),
+            },
+          },
+          {
+            name: 'manage_task',
+            args: { Action: '"status"', TaskId: '"t-1"' },
+          },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', created_at: '2026-11-26T06:00:06Z', content: 'ok' },
+      { step_index: 3, type: 'GENERIC', created_at: '2026-11-26T06:00:07Z', content: 'clean' },
+      { step_index: 4, type: 'GENERIC', created_at: '2026-11-26T06:00:08Z', content: 'running' },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
         created_at: '2026-11-26T06:00:10Z',
         model: 'gemini-3.8-flash-low',
         content: 'Build pipeline looks solid.',
@@ -776,6 +805,16 @@ try {
 
   assert.equal(agyUntitled.title, 'Audit build pipeline', 'derives title from first user prompt when ACP title is blank');
   assert.equal(agyUntitled.createdAt, '2026-11-26T06:00:00Z', 'derives createdAt from transcript when ACP createdAt is blank');
+  const untitledActivities = agyUntitled.messages[1].activities;
+  assert.equal(untitledActivities[0].type, 'tool', 'imported call_mcp_tool is not a shell command');
+  assert.equal(untitledActivities[0].kind, 'other');
+  assert.equal(untitledActivities[0].title, 'Read thread · orion - pipeline audit');
+  assert.equal(untitledActivities[0].detail, 'pipeline audit');
+  assert.equal(untitledActivities[1].type, 'command');
+  assert.equal(untitledActivities[1].title, 'Command - git status -s', 'multiline brace command uses meaningful preview');
+  assert.ok(untitledActivities[1].detail.length <= 1600, 'imported run_command detail is length-bounded');
+  assert.equal(untitledActivities[2].title, 'Task - status', 'imported meta-tool gets concise summary');
+  assert.equal(untitledActivities[2].detail, 'status');
 
   assert.equal(agyResumeOnly.providerId, 'antigravity');
   assert.equal(agyResumeOnly.sessionId, 'agy-sess-2');

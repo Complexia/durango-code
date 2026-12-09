@@ -10,13 +10,18 @@ export function formatMcpToolLabel(serverName?: string | null, toolName?: string
 
 export function summarizeMcpArguments(args: unknown, maxLength?: number): string;
 
+export function looksLikeJsonPayload(text?: string | null): boolean;
+
 export function unwrapAntigravityMcpCall(options?: {
   toolName?: string | null;
   rawInput?: unknown;
   meta?: unknown;
 }): UnwrappedAntigravityMcpCall | null;
 
-export function parseLegacyAntigravityMcpInput(inputText?: string | null): UnwrappedAntigravityMcpCall | null;
+export function parseLegacyAntigravityMcpInput(
+  inputText?: string | null,
+  options?: { allowPartial?: boolean }
+): UnwrappedAntigravityMcpCall | null;
 
 export function meaningfulCommandLine(commandText?: string | null): string;
 

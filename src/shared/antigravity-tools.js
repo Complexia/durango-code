@@ -219,13 +219,32 @@ const hasCommandField = (record) =>
   );
 
 /**
+ * True when `text` looks like a JSON object/array payload (including bare `{`/`[`
+ * or clamped/truncated JSON), without flagging shell commands (`[ -f ... ]`,
+ * `{ git status; }`) or search patterns (`[TODO]`, `{a,b}.ts`).
+ */
+export const looksLikeJsonPayload = (text) => {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed === '{' || trimmed === '[') return true;
+  const head = trimmed.slice(0, 512);
+  if (head.startsWith('{')) {
+    return /^\{\s*(?:"(?:[^"\\\n\r]|\\.)*"\s*:|\})/.test(head);
+  }
+  if (head.startsWith('[')) {
+    return /^\[\s*(?:"|\{|\[|-?\d|true\b|false\b|null\b|\])/.test(head);
+  }
+  return false;
+};
+
+/**
  * Unwraps Antigravity's generic `call_mcp_tool` wrapper (or raw `{ ServerName, ToolName, Arguments }`
  * payload / `_meta` fields) into `{ serverName, toolName, arguments, label, summary }`.
  */
 export const unwrapAntigravityMcpCall = ({ toolName = '', rawInput = null, meta = null } = {}) => {
   const inputRecord = parseJsonObject(rawInput);
   const metaRecord = parseJsonObject(meta);
-  const isWrapperName = toolName === 'call_mcp_tool' || metaRecord?.is_mcp_tool_call === true;
 
   const inputServer = pickStringField(inputRecord, ['servername', 'server_name']);
   const inputTool = pickStringField(inputRecord, ['toolname', 'tool_name']);
@@ -233,12 +252,22 @@ export const unwrapAntigravityMcpCall = ({ toolName = '', rawInput = null, meta 
   const metaTool = pickStringField(metaRecord, ['mcp_tool_name', 'toolname', 'tool_name']);
 
   const looksLikeWrapperPayload = Boolean(inputServer && inputTool && !hasCommandField(inputRecord));
-  if (!isWrapperName && !looksLikeWrapperPayload) return null;
+  const isExplicitWrapper = toolName === 'call_mcp_tool' || looksLikeWrapperPayload;
+  const isDirectMcpMeta = !isExplicitWrapper && metaRecord?.is_mcp_tool_call === true;
+
+  if (!isExplicitWrapper && !isDirectMcpMeta) return null;
 
   const serverName = inputServer || metaServer;
   const resolvedTool = inputTool || metaTool;
+
+  // For direct/eager MCP tools that merely carry `_meta.is_mcp_tool_call: true`
+  // without server/tool metadata, leave standard driver field extraction intact.
+  if (isDirectMcpMeta && !serverName && !resolvedTool) return null;
+
   const rawArgs = pickCaseInsensitive(inputRecord, ['arguments', 'args']);
-  const parsedArgs = parseJsonObject(rawArgs) ?? (rawArgs && typeof rawArgs === 'object' ? rawArgs : null);
+  const parsedArgs = isExplicitWrapper
+    ? parseJsonObject(rawArgs)
+    : (parseJsonObject(rawArgs) ?? inputRecord);
   const summary = parsedArgs ? summarizeMcpArguments(parsedArgs) : '';
 
   return {
@@ -250,22 +279,80 @@ export const unwrapAntigravityMcpCall = ({ toolName = '', rawInput = null, meta 
   };
 };
 
-const extractJsonStringProperty = (text, keyPattern) => {
-  const regex = new RegExp(`"(?:${keyPattern})"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
-  const match = regex.exec(text);
-  if (!match) return '';
-  try {
-    return JSON.parse(`"${match[1]}"`).trim();
-  } catch {
-    return match[1].trim();
+// Linear single-pass scanner over top-level (brace depth 1) string properties of
+// a JSON object, tolerant of clamped/truncated payloads where JSON.parse fails.
+const scanTopLevelJsonFields = (text) => {
+  const fields = new Map();
+  let depth = 0;
+  let i = 0;
+  const len = text.length;
+
+  const readJsonString = () => {
+    if (text[i] !== '"') return null;
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = text[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        const raw = text.slice(start, i + 1);
+        i += 1;
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return raw.slice(1, -1);
+        }
+      }
+      i += 1;
+    }
+    return null;
+  };
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (depth === 1) {
+        const key = readJsonString();
+        if (key === null) break;
+        while (i < len && /\s/.test(text[i])) i += 1;
+        if (text[i] === ':') {
+          i += 1;
+          while (i < len && /\s/.test(text[i])) i += 1;
+          const lower = key.toLowerCase();
+          if (text[i] === '"') {
+            const val = readJsonString();
+            if (val !== null && !fields.has(lower)) fields.set(lower, val);
+          } else if (!fields.has(lower)) {
+            // Record presence of non-string top-level key (e.g. CommandLine) without consuming nested container.
+            fields.set(lower, null);
+          }
+          continue;
+        }
+      } else {
+        if (readJsonString() === null) break;
+      }
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth <= 0) break;
+    }
+    i += 1;
   }
+  return fields;
 };
+
+const TOP_LEVEL_COMMAND_KEYS = ['commandline', 'command', 'command_line', 'cmd'];
 
 /**
  * Parses a persisted legacy `activity.input` payload from `call_mcp_tool`,
  * including inputs truncated by `clampToolText` where `JSON.parse` fails.
  */
-export const parseLegacyAntigravityMcpInput = (inputText) => {
+export const parseLegacyAntigravityMcpInput = (inputText, { allowPartial = false } = {}) => {
   if (typeof inputText !== 'string') return null;
   const trimmed = inputText.trim();
   if (!trimmed.startsWith('{')) return null;
@@ -275,11 +362,12 @@ export const parseLegacyAntigravityMcpInput = (inputText) => {
     return unwrapAntigravityMcpCall({ rawInput: parsed });
   }
 
-  // Fallback for clamped/truncated JSON inputs: extract ServerName/ToolName directly.
-  if (/"(?:CommandLine|commandLine|command_line|command)"\s*:/.test(trimmed)) return null;
-  const serverName = extractJsonStringProperty(trimmed, 'ServerName|serverName|server_name');
-  const toolName = extractJsonStringProperty(trimmed, 'ToolName|toolName|tool_name');
-  if (!serverName && !toolName) return null;
+  // Fallback for clamped/truncated JSON inputs: inspect top-level keys only.
+  const topFields = scanTopLevelJsonFields(trimmed);
+  if (TOP_LEVEL_COMMAND_KEYS.some((key) => topFields.has(key))) return null;
+  const serverName = String(topFields.get('servername') ?? topFields.get('server_name') ?? '').trim();
+  const toolName = String(topFields.get('toolname') ?? topFields.get('tool_name') ?? '').trim();
+  if (allowPartial ? !serverName && !toolName : !serverName || !toolName) return null;
 
   return {
     serverName,
@@ -291,8 +379,40 @@ export const parseLegacyAntigravityMcpInput = (inputText) => {
 };
 
 const PURE_PUNCTUATION_LINE = /^[{}()[\];&|\\]+$/;
-const SHELL_BOILERPLATE_LINE =
-  /^(?:set\s+(?:[-+][a-zA-Z0-9]*o\s+\S+|[-+][a-zA-Z0-9]+)(?:\s+(?:[-+][a-zA-Z0-9]*o\s+\S+|[-+][a-zA-Z0-9]+))*|shopt\s+-[su]\s+\S+)\s*;?$/;
+const SET_FLAG_TOKEN = /^[-+][a-zA-Z0-9]+$/;
+const SHOPT_OPT_TOKEN = /^[a-zA-Z0-9_]+$/;
+const SHELL_CONTROL_TOKEN = /^(?:&&|\|\||[;|&<>]+)$/;
+
+const isShellBoilerplateLine = (line) => {
+  const stripped = line.replace(/;+\s*$/, '').trim();
+  if (!stripped) return false;
+  const tokens = stripped.split(/\s+/);
+  if (tokens[0] === 'set') {
+    if (tokens.length < 2) return false;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!SET_FLAG_TOKEN.test(token)) return false;
+      if (token.endsWith('o')) {
+        i += 1;
+        if (i >= tokens.length) return false;
+        const opt = tokens[i];
+        if (!opt || opt.startsWith('-') || opt.startsWith('+') || SHELL_CONTROL_TOKEN.test(opt)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (tokens[0] === 'shopt') {
+    if (tokens.length < 3) return false;
+    if (tokens[1] !== '-s' && tokens[1] !== '-u') return false;
+    for (let i = 2; i < tokens.length; i += 1) {
+      if (!SHOPT_OPT_TOKEN.test(tokens[i])) return false;
+    }
+    return true;
+  }
+  return false;
+};
 
 /**
  * Picks the first meaningful command line from a shell command string.
@@ -317,7 +437,7 @@ export const meaningfulCommandLine = (commandText) => {
   for (const line of lines) {
     if (PURE_PUNCTUATION_LINE.test(line)) continue;
     if (line.startsWith('#')) continue;
-    if (SHELL_BOILERPLATE_LINE.test(line)) continue;
+    if (isShellBoilerplateLine(line)) continue;
     return line;
   }
   return '';
@@ -340,8 +460,17 @@ export const extractCommandFromJsonInput = (inputText) => {
     return { command, summary };
   }
 
-  const command = extractJsonStringProperty(trimmed, 'CommandLine|commandLine|command_line|command|cmd');
-  const summary = extractJsonStringProperty(trimmed, 'toolSummary|tool_summary|summary');
+  const topFields = scanTopLevelJsonFields(trimmed);
+  const command = String(
+    topFields.get('commandline') ??
+      topFields.get('command') ??
+      topFields.get('command_line') ??
+      topFields.get('cmd') ??
+      ''
+  ).trim();
+  const summary = String(
+    topFields.get('toolsummary') ?? topFields.get('tool_summary') ?? topFields.get('summary') ?? ''
+  ).trim();
   if (!command && !summary) return null;
   return { command, summary };
 };

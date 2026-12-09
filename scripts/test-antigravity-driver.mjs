@@ -4769,6 +4769,152 @@ await check('fake: call_mcp_tool unwrapping, background-command exclusion, stric
   assert.equal(childActivities[1]?.type, 'tool');
   assert.equal(childActivities[1]?.title, 'Task - kill');
   assert.equal(childActivities[1]?.detail, 'kill');
+
+  // 4. Review regression checks: eager mcp_* with _meta.is_mcp_tool_call, split server/tool updates,
+  //    permission card fallback to known.mcpCall, large Arguments sanitization budget, stringified Arguments,
+  //    and antigravityCommandOutlivesPrompt edge cases.
+  assert.equal(
+    antigravityCommandOutlivesPrompt({
+      kind: 'execute',
+      status: 'running',
+      _meta: { is_mcp_tool_call: true },
+    }),
+    false,
+    '_meta.is_mcp_tool_call excludes tool from outliving command tracking'
+  );
+  assert.equal(
+    antigravityCommandOutlivesPrompt({
+      kind: 'execute',
+      status: 'running',
+      rawInput: { ServerName: '', ToolName: '', cmd: 'sleep 10' },
+    }),
+    true,
+    'empty ServerName/ToolName with cmd is not misclassified as MCP'
+  );
+
+  const prompt2 = deferred();
+  const capturedApprovals2 = [];
+  const agent2 = fakeAgent({
+    accessMode: 'workspace-write',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { name: 'agy', version: '1.5.16' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-mcp-regressions' };
+      if (method === 'session/set_model') return {};
+      if (method === 'session/prompt') return prompt2.promise;
+      return {};
+    },
+    onUserInput: (driver) => {
+      for (const req of driver.getUserInputs()) {
+        capturedApprovals2.push(req);
+        driver.answerUserInput(req.requestId, { permission: ['Deny'] });
+      }
+    },
+  });
+  void agent2.driver.start();
+  await tick(20);
+
+  // Eager mcp_* with _meta.is_mcp_tool_call: true and no mcp_server_name keeps query/filePath extraction.
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'eager-flat-1',
+    name: 'mcp_orion_read_thread',
+    kind: 'execute',
+    status: 'completed',
+    _meta: { is_mcp_tool_call: true },
+    rawInput: { query: 'Billing bug' },
+  });
+  const eagerFlat = agent2.events.activities.get('eager-flat-1');
+  assert.equal(eagerFlat?.type, 'tool');
+  assert.equal(eagerFlat?.kind, 'other');
+  assert.equal(eagerFlat?.title, 'orion · read thread - Billing bug');
+  assert.equal(eagerFlat?.detail, 'Billing bug');
+
+  // Eager mcp_* with _meta.mcp_server_name + mcp_tool_name summarizes flat args too.
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'eager-meta-1',
+    name: 'mcp_orion_read_thread',
+    kind: 'execute',
+    status: 'completed',
+    _meta: { is_mcp_tool_call: true, mcp_server_name: 'orion', mcp_tool_name: 'read_thread' },
+    rawInput: { query: 'Andromedus' },
+  });
+  const eagerMeta = agent2.events.activities.get('eager-meta-1');
+  assert.equal(eagerMeta?.title, 'Read thread · orion - Andromedus');
+  assert.equal(eagerMeta?.detail, 'Andromedus');
+
+  // Split updates: server arrives first, tool arrives second -> label recomputes cleanly.
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'split-mcp-1',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+    _meta: { mcp_server_name: 'github' },
+  });
+  assert.equal(agent2.events.activities.get('split-mcp-1')?.title, 'MCP tool · github');
+  agent2.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'split-mcp-1',
+    status: 'completed',
+    _meta: { mcp_tool_name: 'list_issues' },
+  });
+  assert.equal(agent2.events.activities.get('split-mcp-1')?.title, 'List issues · github');
+
+  // Large Arguments (exceeding sanitizeAntigravityToolPayload's 512-node budget) serialized before ServerName/ToolName.
+  const hugeArgs = Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`k${i}`, i]));
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'huge-mcp-1',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'completed',
+    rawInput: {
+      Arguments: { ...hugeArgs, query: 'big payload' },
+      ServerName: 'orion',
+      ToolName: 'create_note',
+    },
+  });
+  assert.equal(agent2.events.activities.get('huge-mcp-1')?.title, 'Create note · orion - big payload');
+
+  // Stringified Arguments on live ACP call_mcp_tool update.
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'str-args-1',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'completed',
+    rawInput: {
+      ServerName: 'orion',
+      ToolName: 'browser_open',
+      Arguments: JSON.stringify({ url: 'https://andromedus.dev' }),
+    },
+  });
+  assert.equal(agent2.events.activities.get('str-args-1')?.title, 'Browser open · orion - https://andromedus.dev');
+
+  // Permission request omitting rawInput falls back to known.mcpCall for card header & title.
+  agent2.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'perm-known-1',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { ServerName: 'linear', ToolName: 'create_issue', Arguments: { title: 'Fix' } },
+  });
+  agent2.ask('perm-known-req', 'session/request_permission', {
+    toolCall: { toolCallId: 'perm-known-1', name: 'call_mcp_tool', kind: 'execute' },
+    options: [
+      { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  await tick(20);
+  const linearPrompt = capturedApprovals2.find((r) => r.requestId === 'perm-known-req');
+  assert.equal(linearPrompt?.questions?.[0]?.header, 'Create issue · linear');
+  assert.equal(linearPrompt?.approval?.title, 'Antigravity wants to use Create issue · linear');
+
+  prompt2.resolve({ stopReason: 'end_turn' });
+  await tick(20);
 });
 
 if (process.env.AGY_LIVE === '1') {
