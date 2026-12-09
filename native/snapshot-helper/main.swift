@@ -4079,7 +4079,8 @@ func pathFieldMatches(actual: String, target: String) -> Bool {
 
 func probePathStat(_ path: String) -> (exists: Bool, isDir: Bool, definiteNotFound: Bool) {
   var st = Darwin.stat()
-  if Darwin.stat(path, &st) == 0 {
+  let rc: Int32 = stat(path, &st)
+  if rc == 0 {
     let isDirectory = (st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR)
     return (true, isDirectory, false)
   }
