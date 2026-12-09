@@ -104,16 +104,45 @@ function runBrowserReplWorker(req) {
         if (typeof arg === 'string') return arg;
         if (arg === undefined) return 'undefined';
         if (arg === null) return 'null';
-        if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint') return String(arg);
-        if (arg instanceof Error) return arg.message || String(arg);
-        if (Object.prototype.toString.call(arg) === '[object RegExp]') return String(arg);
+        if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint' || typeof arg === 'symbol') {
+          return String(arg);
+        }
+        if (typeof arg === 'function') {
+          return arg.name ? '[Function: ' + arg.name + ']' : '[Function (anonymous)]';
+        }
+        if (arg instanceof Error) {
+          const name = arg.name || 'Error';
+          return arg.message ? name + ': ' + arg.message : name;
+        }
+        const tag = Object.prototype.toString.call(arg);
+        if (tag === '[object RegExp]') return String(arg);
+        if (tag === '[object Date]') {
+          return Number.isNaN(arg.getTime()) ? 'Invalid Date' : arg.toISOString();
+        }
+        if (tag === '[object Set]') {
+          const items = Array.from(arg).map((v) => formatArg(v));
+          return 'Set(' + arg.size + ') { ' + items.join(', ') + ' }';
+        }
+        if (tag === '[object Map]') {
+          const pairs = Array.from(arg.entries()).map(([k, v]) => formatArg(k) + ' => ' + formatArg(v));
+          return 'Map(' + arg.size + ') { ' + pairs.join(', ') + ' }';
+        }
         try {
           const seen = new WeakSet();
           return JSON.stringify(
             arg,
             (_key, val) => {
               if (typeof val === 'bigint') return val.toString();
-              if (Object.prototype.toString.call(val) === '[object RegExp]') return String(val);
+              if (typeof val === 'symbol') return String(val);
+              if (typeof val === 'function') return val.name ? '[Function: ' + val.name + ']' : '[Function (anonymous)]';
+              if (val instanceof Error) {
+                const name = val.name || 'Error';
+                return val.message ? name + ': ' + val.message : name;
+              }
+              const valTag = Object.prototype.toString.call(val);
+              if (valTag === '[object RegExp]') return String(val);
+              if (valTag === '[object Set]') return Array.from(val);
+              if (valTag === '[object Map]') return Object.fromEntries(Array.from(val.entries()));
               if (val && typeof val === 'object') {
                 if (seen.has(val)) return '[Circular]';
                 seen.add(val);
@@ -617,6 +646,16 @@ function runBrowserReplWorker(req) {
                 ? Object.assign({}, opts)
                 : {};
           const res = await runTool('browser_network', withTab(args));
+          return attachTextToString(res);
+        },
+        async clipboard(opts) {
+          const args =
+            typeof opts === 'string'
+              ? { action: opts }
+              : isPlainObj(opts)
+                ? Object.assign({}, opts)
+                : {};
+          const res = await runTool('browser_clipboard', withTab(args));
           return attachTextToString(res);
         },
         async api(urlOrOpts, opts) {
@@ -1429,6 +1468,33 @@ function runBrowserReplWorker(req) {
     return new vm.Script(wrapped, { filename: 'browser_repl.js' });
   };
 
+  const DOM_GLOBAL_REF_ERROR_RE =
+    /^(?:ReferenceError:\s*)?(document|window|navigator|location|localStorage|sessionStorage) is not defined\b/;
+  const NAMED_JS_ERROR_TYPES = new Set([
+    'ReferenceError',
+    'TypeError',
+    'SyntaxError',
+    'RangeError',
+    'URIError',
+    'EvalError',
+  ]);
+
+  const formatWorkerError = (error) => {
+    const rawName = error && typeof error.name === 'string' ? error.name.trim() : '';
+    const rawMsg =
+      error && typeof error.message === 'string' && error.message
+        ? error.message
+        : String(error ?? 'browser_repl failed.');
+    const strippedMsg = rawMsg.replace(/^ReferenceError:\s*/, '');
+    if ((rawName === 'ReferenceError' || !rawName) && DOM_GLOBAL_REF_ERROR_RE.test(rawMsg)) {
+      return `ReferenceError: ${strippedMsg} (browser_repl runs in an isolated sandbox outside the page DOM — wrap DOM/window access in \`await page.evaluate(() => ...)\`.)`;
+    }
+    if (rawName && NAMED_JS_ERROR_TYPES.has(rawName) && !rawMsg.startsWith(`${rawName}:`)) {
+      return `${rawName}: ${rawMsg}`;
+    }
+    return rawMsg;
+  };
+
   process.on('message', async (msg) => {
     if (!msg || typeof msg !== 'object') return;
 
@@ -1478,7 +1544,8 @@ function runBrowserReplWorker(req) {
           type: 'result',
           callId,
           ok: false,
-          error: String(error && error.message ? error.message : error),
+          error: formatWorkerError(error),
+          errorName: error && typeof error.name === 'string' ? error.name : undefined,
           errorCode: error && error.code ? String(error.code) : undefined,
           activeTab: vmControls.getActiveTab(),
         });

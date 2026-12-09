@@ -61,8 +61,12 @@ const STREAMING_URL_RE =
 const NON_JSON_EXT_RE =
   /\.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|css|m?js|cjs|map|mp4|webm|mp3|wav|ogg|pdf|zip)(?:\?|$)/i;
 const NON_JSON_MIME_RE =
-  /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm)/i;
+  /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm|application\/pdf|application\/zip|application\/gzip|application\/x-gzip)/i;
+const TEXT_LIKE_MIME_RE =
+  /^(?:text\/plain|text\/csv|text\/tab-separated-values|text\/xml|application\/xml|application\/x-www-form-urlencoded|application\/x-ndjson|application\/ndjson|application\/json-seq)$/i;
 const GRAPHQL_URL_RE = /\/graphql(?:\b|\/|\?|$)/i;
+const BODY_FETCH_AWAIT_MS = 800;
+const ON_DEMAND_BODY_FETCH_MAX = 5;
 const CSRF_HEADER_NAME_RE =
   /^(?:x-csrf-token|x-xsrf-token|x-csrftoken|csrf-token|xsrf-token|x-requested-with|x-anti-forgery-token|x-security-token)$/i;
 const GRAPHQL_OP_NAME_RE = /^[a-zA-Z0-9_.-]{1,80}$/;
@@ -104,6 +108,8 @@ const MUTATING_CDP_METHODS = new Set([
   'Network.setBlockedURLs',
   'Runtime.evaluate',
   'Runtime.callFunctionOn',
+  'Runtime.addBinding',
+  'Runtime.removeBinding',
   'DOM.setFileInputFiles',
 ]);
 
@@ -173,10 +179,14 @@ function decodeBase64Utf8(b64) {
   return '';
 }
 
+const INLINE_SECRET_TOKEN_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9_]{12,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g;
+
 function scrubStringSecrets(str) {
   let out = String(str ?? '');
   if (out.includes('dsr_')) out = out.replace(DSR_REF_RE, '[redacted]');
   if (/bearer\s/i.test(out)) out = out.replace(BEARER_VALUE_RE, '$1 [redacted]');
+  out = out.replace(INLINE_SECRET_TOKEN_RE, '[redacted]');
   return out;
 }
 
@@ -255,31 +265,73 @@ function sanitizeUrl(url) {
   return scrubStringSecrets(raw);
 }
 
-function isCapturableJsonResponse({ mimeType, url, type, status } = {}) {
-  if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) return false;
-  if (status === 204 || status === 304) return false;
+function normalizeMime(mimeType, contentType) {
+  const primary = String(mimeType ?? '').split(';')[0].trim().toLowerCase();
+  if (primary) return primary;
+  return String(contentType ?? '').split(';')[0].trim().toLowerCase();
+}
+
+function isJsonMime(mime) {
+  return (
+    mime === 'application/json' ||
+    mime === 'text/json' ||
+    mime === 'application/graphql-response+json' ||
+    mime === 'application/x-ndjson' ||
+    mime === 'application/ndjson' ||
+    mime === 'application/json-seq' ||
+    mime.endsWith('+json')
+  );
+}
+
+function classifyBodyCaptureEligibility({ mimeType, contentType, url, type, status } = {}) {
+  if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) {
+    return { capturable: false, kind: null, reason: 'pending' };
+  }
+  if (status === 204 || status === 304) {
+    return { capturable: false, kind: null, reason: 'no_content' };
+  }
   const resourceType = String(type ?? '').trim().toLowerCase();
   const isDocument = resourceType === 'document';
-  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr' && !isDocument) return false;
+  const isFetchLike = !resourceType || resourceType === 'fetch' || resourceType === 'xhr';
+  const isOther = resourceType === 'other';
+  if (!isFetchLike && !isDocument && !isOther) {
+    return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+  }
   const urlStr = String(url ?? '');
   if (urlStr) {
-    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) return false;
-    if (NON_JSON_EXT_RE.test(urlStr)) return false;
-  }
-  const mime = String(mimeType ?? '').split(';')[0].trim().toLowerCase();
-  if (mime) {
-    if (NON_JSON_MIME_RE.test(mime)) return false;
-    if (
-      mime === 'application/json' ||
-      mime === 'text/json' ||
-      mime === 'application/graphql-response+json' ||
-      mime.endsWith('+json')
-    ) {
-      return true;
+    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'analytics_or_beacon' };
+    }
+    if (NON_JSON_EXT_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+    }
+    if (STREAMING_URL_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'streaming' };
     }
   }
-  if (!isDocument && urlStr && GRAPHQL_URL_RE.test(urlStr)) return true;
-  return false;
+  const mime = normalizeMime(mimeType, contentType);
+  if (mime === 'text/event-stream') {
+    return { capturable: false, kind: null, reason: 'streaming' };
+  }
+  if (mime) {
+    if (NON_JSON_MIME_RE.test(mime)) {
+      return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+    }
+    if (isJsonMime(mime)) {
+      return { capturable: true, kind: 'json', reason: null };
+    }
+  }
+  if (!isDocument && urlStr && GRAPHQL_URL_RE.test(urlStr)) {
+    return { capturable: true, kind: 'json', reason: null };
+  }
+  if (isFetchLike && (!mime || TEXT_LIKE_MIME_RE.test(mime) || mime.startsWith('text/'))) {
+    return { capturable: true, kind: 'text', reason: null };
+  }
+  return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+}
+
+function isCapturableJsonResponse(opts = {}) {
+  return classifyBodyCaptureEligibility(opts).kind === 'json';
 }
 
 function isInFlightTrackable(type, url) {
@@ -378,27 +430,32 @@ function summarizeJsonShape(parsed) {
   return { kind: parsed === null ? 'null' : typeof parsed };
 }
 
-function clearTabNetworkCaptures(store) {
+function clearTabNetworkCaptures(store, reason = 'debugger_detached') {
   if (!store) return;
   store.captureEpoch = (store.captureEpoch || 0) + 1;
   store.inFlight.clear();
   store.pendingJson.clear();
+  if (store.inFlightBodyFetches) store.inFlightBodyFetches.clear();
   store.capturedBodies.clear();
   store.capturedBytes = 0;
   for (const entry of store.network) {
     entry.hasJsonBody = false;
+    entry.hasTextBody = false;
     entry.jsonShape = null;
+    if (reason && !entry.bodyUnavailableReason) {
+      entry.bodyUnavailableReason = reason;
+    }
   }
 }
 
-function storeCapturedBody(store, requestId, bodyObj, shape, byteLength) {
+function storeCapturedBody(store, requestId, payload) {
   const existing = store.capturedBodies.get(requestId);
   if (existing) {
     store.capturedBytes = Math.max(0, store.capturedBytes - (existing.byteLength || 0));
     store.capturedBodies.delete(requestId);
   }
-  store.capturedBodies.set(requestId, { body: bodyObj, shape, byteLength });
-  store.capturedBytes += byteLength;
+  store.capturedBodies.set(requestId, payload);
+  store.capturedBytes += payload.byteLength || 0;
   while (
     store.capturedBodies.size > NETWORK_CAPTURE_MAX_ENTRIES ||
     store.capturedBytes > NETWORK_CAPTURE_MAX_TOTAL_BYTES
@@ -411,7 +468,10 @@ function storeCapturedBody(store, requestId, bodyObj, shape, byteLength) {
     const entry = store.networkById.get(oldestKey);
     if (entry) {
       entry.hasJsonBody = false;
+      entry.hasTextBody = false;
       entry.jsonShape = null;
+      entry.bodyUnavailableReason = 'evicted';
+      entry.bodyUnavailableDetail = 'evicted from capture ring buffer (max 50 bodies / 4 MiB)';
     }
   }
 }
@@ -440,6 +500,7 @@ function getOrCreateTelemetry(tabId) {
       networkById: new Map(),
       inFlight: new Set(),
       pendingJson: new Map(),
+      inFlightBodyFetches: new Map(),
       capturedBodies: new Map(),
       capturedBytes: 0,
       captureEpoch: 0,
@@ -462,8 +523,9 @@ function markTabNavigation(tabId, frame = {}) {
     store.currentLoaderId = loaderId;
   }
   const curEpoch = store.pageEpoch || 0;
-  for (const [reqId, reqEpoch] of [...store.pendingJson.entries()]) {
-    if (reqEpoch < curEpoch) {
+  for (const [reqId, pending] of [...store.pendingJson.entries()]) {
+    const reqEpoch = typeof pending === 'number' ? pending : pending?.pageEpoch ?? 0;
+    if (reqEpoch < curEpoch - 1) {
       store.pendingJson.delete(reqId);
     }
   }
@@ -535,7 +597,7 @@ function extractGraphqlOperationName(rawUrl, postData) {
   return null;
 }
 
-function recordNetworkRequest(tabId, params = {}) {
+function recordNetworkRequest(tabId, params = {}, sessionId = null) {
   const requestId = String(params.requestId ?? '');
   if (!requestId) return;
   const store = getOrCreateTelemetry(tabId);
@@ -547,9 +609,20 @@ function recordNetworkRequest(tabId, params = {}) {
   const isDocument = reqType.toLowerCase() === 'document';
   const isRedirect = Boolean(params.redirectResponse) || store.networkById.has(requestId);
   const frameId = typeof params.frameId === 'string' && params.frameId ? params.frameId : null;
-  const isMainFrame = !frameId || !store.mainFrameId || frameId === store.mainFrameId;
+  const initiatorType = String(params.initiator?.type || '').toLowerCase();
+  const isLikelySubframe =
+    Boolean(sessionId) ||
+    initiatorType === 'parser' ||
+    initiatorType === 'script' ||
+    (typeof params.documentURL === 'string' &&
+      params.documentURL &&
+      rawUrl &&
+      params.documentURL !== rawUrl);
+  const isMainFrame = store.mainFrameId
+    ? (!frameId || frameId === store.mainFrameId) && !sessionId
+    : !isLikelySubframe;
   if (isDocument && !isRedirect && isMainFrame) {
-    if (!store.mainFrameId && frameId && (!params.initiator?.type || params.initiator.type === 'other')) {
+    if (!store.mainFrameId && frameId && (!initiatorType || initiatorType === 'other')) {
       store.mainFrameId = frameId;
     }
     const loaderId =
@@ -571,13 +644,19 @@ function recordNetworkRequest(tabId, params = {}) {
     statusText: '',
     mimeType: '',
     contentType: contentType || existing?.contentType || '',
+    responseContentType: existing?.responseContentType || '',
+    ...(sessionId ? { sessionId } : existing?.sessionId ? { sessionId: existing.sessionId } : {}),
     ...(csrfHeaderNames.length > 0 ? { csrfHeaderNames } : existing?.csrfHeaderNames ? { csrfHeaderNames: existing.csrfHeaderNames } : {}),
     ...(graphqlOperation ? { graphqlOperation } : existing?.graphqlOperation ? { graphqlOperation: existing.graphqlOperation } : {}),
     ok: null,
     failed: false,
+    finished: false,
     errorText: '',
     hasJsonBody: false,
+    hasTextBody: false,
     jsonShape: null,
+    bodyUnavailableReason: null,
+    bodyUnavailableDetail: '',
   };
   if (existing) {
     Object.assign(existing, entry);
@@ -615,7 +694,7 @@ function recordNetworkRequest(tabId, params = {}) {
   }
 }
 
-function recordNetworkResponse(tabId, params = {}) {
+function recordNetworkResponse(tabId, params = {}, sessionId = null) {
   const requestId = String(params.requestId ?? '');
   const response = params.response || {};
   const store = getOrCreateTelemetry(tabId);
@@ -632,11 +711,18 @@ function recordNetworkResponse(tabId, params = {}) {
       status: null,
       statusText: '',
       mimeType: '',
+      contentType: '',
+      responseContentType: '',
+      ...(sessionId ? { sessionId } : {}),
       ok: null,
       failed: false,
+      finished: false,
       errorText: '',
       hasJsonBody: false,
+      hasTextBody: false,
       jsonShape: null,
+      bodyUnavailableReason: null,
+      bodyUnavailableDetail: '',
     };
     store.network.push(entry);
     if (requestId) store.networkById.set(requestId, entry);
@@ -656,9 +742,16 @@ function recordNetworkResponse(tabId, params = {}) {
   entry.status = status;
   entry.statusText = String(response.statusText || '');
   entry.mimeType = String(response.mimeType || '');
+  if (!entry.type && typeof params.type === 'string' && params.type) {
+    entry.type = params.type;
+  }
+  if (sessionId && !entry.sessionId) {
+    entry.sessionId = sessionId;
+  }
   const respHeadersMeta = extractSafeHeadersMeta(response.headers);
-  if (!entry.contentType && respHeadersMeta.contentType) {
-    entry.contentType = respHeadersMeta.contentType;
+  if (respHeadersMeta.contentType) {
+    entry.responseContentType = respHeadersMeta.contentType;
+    if (!entry.contentType) entry.contentType = respHeadersMeta.contentType;
   }
   if (respHeadersMeta.csrfHeaderNames.length > 0) {
     const merged = new Set(Array.isArray(entry.csrfHeaderNames) ? entry.csrfHeaderNames : []);
@@ -669,31 +762,217 @@ function recordNetworkResponse(tabId, params = {}) {
     entry.ok = status < 400;
     entry.failed = status >= 400;
   }
-  if (
-    requestId &&
-    isCapturableJsonResponse({
+  if (requestId) {
+    const elig = classifyBodyCaptureEligibility({
       mimeType: entry.mimeType,
+      contentType: entry.responseContentType,
       url: rawUrl || entry.url,
       type: entry.type || params.type,
       status: entry.status,
-    })
-  ) {
-    store.pendingJson.set(requestId, entry.pageEpoch ?? (store.pageEpoch || 0));
-    while (store.pendingJson.size > 200) {
-      const oldest = store.pendingJson.keys().next().value;
-      if (oldest === undefined) break;
-      store.pendingJson.delete(oldest);
+    });
+    if (elig.capturable) {
+      entry.bodyUnavailableReason = null;
+      entry.bodyUnavailableDetail = '';
+      store.pendingJson.set(requestId, {
+        pageEpoch: entry.pageEpoch ?? (store.pageEpoch || 0),
+        kind: elig.kind,
+        sessionId: entry.sessionId || sessionId || null,
+      });
+      while (store.pendingJson.size > 200) {
+        const oldest = store.pendingJson.keys().next().value;
+        if (oldest === undefined) break;
+        store.pendingJson.delete(oldest);
+      }
+    } else if (elig.reason) {
+      entry.bodyUnavailableReason = elig.reason;
+      entry.bodyUnavailableDetail = '';
     }
   }
 }
 
-function recordNetworkFinished(tabId, params = {}) {
+function classifyCdpBodyError(error) {
+  const msg = String(error?.message || error || '').trim();
+  const clean = scrubStringSecrets(msg).slice(0, 180);
+  if (/no resource with given identifier|no data found for resource|resource.*evicted/i.test(msg)) {
+    return { reason: 'evicted_or_pre_attach', detail: clean };
+  }
+  if (/detach|target closed|not attached/i.test(msg)) {
+    return { reason: 'debugger_detached', detail: clean };
+  }
+  return { reason: 'cdp_unavailable', detail: clean };
+}
+
+function fetchAndStoreResponseBody(tabId, store, requestId, { reqPageEpoch, kind = 'json', sessionId = null } = {}) {
+  const existing = store.inFlightBodyFetches.get(requestId);
+  if (existing) return existing;
+  const entry = store.networkById.get(requestId);
+  if (!attachedTabs.has(tabId)) {
+    if (entry && !entry.bodyUnavailableReason) {
+      entry.bodyUnavailableReason = 'debugger_detached';
+      entry.bodyUnavailableDetail = 'debugger not attached when response finished';
+    }
+    return Promise.resolve();
+  }
+  const epoch = store.captureEpoch || 0;
+  const target = sessionId ? { tabId, sessionId } : { tabId };
+  const fetchPromise = Promise.resolve(
+    chrome.debugger.sendCommand(target, 'Network.getResponseBody', { requestId })
+  )
+    .then((res) => {
+      const liveEntry = store.networkById.get(requestId);
+      if (tabTelemetry.get(tabId) !== store || (store.captureEpoch || 0) !== epoch || !attachedTabs.has(tabId)) {
+        if (liveEntry && !liveEntry.hasJsonBody && !liveEntry.hasTextBody) {
+          liveEntry.bodyUnavailableReason = 'debugger_detached';
+        }
+        return;
+      }
+      if (typeof res?.body !== 'string' || res.body.length === 0) {
+        if (liveEntry && !liveEntry.hasJsonBody && !liveEntry.hasTextBody) {
+          liveEntry.bodyUnavailableReason = 'empty';
+          liveEntry.bodyUnavailableDetail = '';
+        }
+        return;
+      }
+      let text = res.body;
+      if (res.base64Encoded === true) {
+        const estBytes = Math.ceil(text.length * 0.75);
+        if (estBytes > NETWORK_CAPTURE_MAX_BODY_BYTES * 1.15) {
+          if (liveEntry) {
+            liveEntry.bodyUnavailableReason = 'body_too_large';
+            liveEntry.bodyUnavailableDetail = `~${Math.round(estBytes / 1024)} KiB`;
+          }
+          return;
+        }
+        text = decodeBase64Utf8(text);
+      }
+      const rawBytes = utf8ByteLength(text);
+      if (!text) {
+        if (liveEntry) {
+          liveEntry.bodyUnavailableReason = 'empty';
+        }
+        return;
+      }
+      if (rawBytes > NETWORK_CAPTURE_MAX_BODY_BYTES) {
+        if (liveEntry) {
+          liveEntry.bodyUnavailableReason = 'body_too_large';
+          liveEntry.bodyUnavailableDetail = `${Math.round(rawBytes / 1024)} KiB`;
+        }
+        return;
+      }
+      let cleaned = text.trim();
+      if (cleaned.startsWith(")]}'")) {
+        const nl = cleaned.indexOf('\n');
+        cleaned = nl !== -1 ? cleaned.slice(nl + 1).trim() : cleaned.slice(4).replace(/^,/, '').trim();
+      }
+      let parsedRaw;
+      let parsedAsJson = false;
+      if (cleaned) {
+        const first = cleaned[0];
+        const looksJson =
+          first === '{' ||
+          first === '[' ||
+          first === '"' ||
+          first === '-' ||
+          (first >= '0' && first <= '9') ||
+          cleaned === 'true' ||
+          cleaned === 'false' ||
+          cleaned === 'null';
+        if (looksJson) {
+          try {
+            parsedRaw = JSON.parse(cleaned);
+            parsedAsJson = true;
+          } catch {
+            parsedAsJson = false;
+          }
+        }
+      }
+      if (parsedAsJson) {
+        const scrubbed = redactJsonSecrets(parsedRaw);
+        let scrubbedJson;
+        try {
+          scrubbedJson = JSON.stringify(scrubbed);
+        } catch {
+          if (liveEntry) liveEntry.bodyUnavailableReason = 'invalid_json';
+          return;
+        }
+        const byteLength = utf8ByteLength(scrubbedJson);
+        if (byteLength > NETWORK_CAPTURE_MAX_BODY_BYTES) {
+          if (liveEntry) {
+            liveEntry.bodyUnavailableReason = 'body_too_large';
+            liveEntry.bodyUnavailableDetail = `${Math.round(byteLength / 1024)} KiB`;
+          }
+          return;
+        }
+        const shape = summarizeJsonShape(scrubbed);
+        storeCapturedBody(store, requestId, { kind: 'json', body: scrubbed, shape, byteLength });
+        if (liveEntry) {
+          liveEntry.hasJsonBody = true;
+          liveEntry.hasTextBody = false;
+          liveEntry.jsonShape = shape;
+          liveEntry.byteLength = byteLength;
+          liveEntry.bodyUnavailableReason = null;
+          liveEntry.bodyUnavailableDetail = '';
+        }
+        return;
+      }
+      // Fallback: store scrubbed plain-text body for non-binary Fetch/XHR text responses.
+      const resType = String(liveEntry?.type || '').toLowerCase();
+      const isFetchOrXhr = !resType || resType === 'fetch' || resType === 'xhr';
+      if ((kind === 'text' || isFetchOrXhr) && !text.includes('\u0000')) {
+        const scrubbedText = scrubStringSecrets(text);
+        const byteLength = utf8ByteLength(scrubbedText);
+        if (byteLength > NETWORK_CAPTURE_MAX_BODY_BYTES) {
+          if (liveEntry) {
+            liveEntry.bodyUnavailableReason = 'body_too_large';
+            liveEntry.bodyUnavailableDetail = `${Math.round(byteLength / 1024)} KiB`;
+          }
+          return;
+        }
+        storeCapturedBody(store, requestId, { kind: 'text', textBody: scrubbedText, byteLength });
+        if (liveEntry) {
+          liveEntry.hasJsonBody = false;
+          liveEntry.hasTextBody = true;
+          liveEntry.jsonShape = null;
+          liveEntry.byteLength = byteLength;
+          liveEntry.bodyUnavailableReason = null;
+          liveEntry.bodyUnavailableDetail = '';
+        }
+        return;
+      }
+      if (liveEntry) {
+        liveEntry.bodyUnavailableReason = text.includes('\u0000') ? 'binary_or_non_text' : 'non_json';
+      }
+    })
+    .catch((err) => {
+      const liveEntry = store.networkById.get(requestId);
+      if (liveEntry && !liveEntry.hasJsonBody && !liveEntry.hasTextBody) {
+        const diag = classifyCdpBodyError(err);
+        liveEntry.bodyUnavailableReason =
+          diag.reason === 'evicted_or_pre_attach' &&
+          typeof reqPageEpoch === 'number' &&
+          (store.pageEpoch || 0) !== reqPageEpoch
+            ? 'page_navigated'
+            : diag.reason;
+        liveEntry.bodyUnavailableDetail = diag.detail;
+      }
+    })
+    .finally(() => {
+      if (store.inFlightBodyFetches.get(requestId) === fetchPromise) {
+        store.inFlightBodyFetches.delete(requestId);
+      }
+    });
+  store.inFlightBodyFetches.set(requestId, fetchPromise);
+  return fetchPromise;
+}
+
+function recordNetworkFinished(tabId, params = {}, sessionId = null) {
   const requestId = String(params.requestId ?? '');
   if (!requestId) return;
   const store = tabTelemetry.get(tabId);
   if (!store) return;
+  const entry = store.networkById.get(requestId);
+  if (entry) entry.finished = true;
   if (store.inFlight.delete(requestId)) {
-    const entry = store.networkById.get(requestId);
     postNative({
       event: 'net_activity',
       tabId,
@@ -705,62 +984,25 @@ function recordNetworkFinished(tabId, params = {}) {
       ...(entry?.mimeType ? { mimeType: entry.mimeType } : {}),
     });
   }
-  const reqPageEpoch = store.pendingJson.get(requestId);
-  if (reqPageEpoch === undefined) return;
+  const pending = store.pendingJson.get(requestId);
+  if (pending === undefined) return;
   store.pendingJson.delete(requestId);
+  const reqPageEpoch = typeof pending === 'number' ? pending : pending.pageEpoch;
+  const kind = typeof pending === 'object' && pending ? pending.kind : 'json';
+  const reqSessionId = (typeof pending === 'object' && pending?.sessionId) || entry?.sessionId || sessionId || null;
   const encodedLen = Number(params.encodedDataLength);
-  if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
-  if (!attachedTabs.has(tabId)) return;
-
-  const epoch = store.captureEpoch || 0;
-  Promise.resolve(chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId }))
-    .then((res) => {
-      if (
-        tabTelemetry.get(tabId) !== store ||
-        (store.captureEpoch || 0) !== epoch ||
-        (store.pageEpoch || 0) !== reqPageEpoch ||
-        !attachedTabs.has(tabId) ||
-        typeof res?.body !== 'string' ||
-        !res.body
-      ) {
-        return;
-      }
-      let text = res.body;
-      if (res.base64Encoded === true) {
-        if (text.length * 0.75 > NETWORK_CAPTURE_MAX_BODY_BYTES * 1.15) return;
-        text = decodeBase64Utf8(text);
-      }
-      if (!text || utf8ByteLength(text) > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
-      let cleaned = text.trim();
-      if (cleaned.startsWith(")]}'")) {
-        const nl = cleaned.indexOf('\n');
-        cleaned = nl !== -1 ? cleaned.slice(nl + 1).trim() : cleaned.slice(4).replace(/^,/, '').trim();
-      }
-      if (!cleaned) return;
-      let parsedRaw;
-      try {
-        parsedRaw = JSON.parse(cleaned);
-      } catch {
-        return;
-      }
-      const scrubbed = redactJsonSecrets(parsedRaw);
-      let scrubbedJson;
-      try {
-        scrubbedJson = JSON.stringify(scrubbed);
-      } catch {
-        return;
-      }
-      const byteLength = utf8ByteLength(scrubbedJson);
-      if (byteLength > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
-      const shape = summarizeJsonShape(scrubbed);
-      storeCapturedBody(store, requestId, scrubbed, shape, byteLength);
-      const entry = store.networkById.get(requestId);
-      if (entry) {
-        entry.hasJsonBody = true;
-        entry.jsonShape = shape;
-      }
-    })
-    .catch(() => {});
+  if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) {
+    if (entry) {
+      entry.bodyUnavailableReason = 'body_too_large';
+      entry.bodyUnavailableDetail = `encoded ${Math.round(encodedLen / 1024)} KiB`;
+    }
+    return;
+  }
+  void fetchAndStoreResponseBody(tabId, store, requestId, {
+    reqPageEpoch,
+    kind,
+    sessionId: reqSessionId,
+  });
 }
 
 function recordNetworkFailed(tabId, params = {}) {
@@ -774,8 +1016,13 @@ function recordNetworkFailed(tabId, params = {}) {
   const entry = store.networkById.get(requestId);
   if (!entry) return;
   entry.failed = true;
+  entry.finished = true;
   entry.ok = false;
   entry.errorText = String(params.errorText || (params.canceled ? 'canceled' : 'failed'));
+  if (!entry.bodyUnavailableReason) {
+    entry.bodyUnavailableReason = 'failed';
+    entry.bodyUnavailableDetail = entry.errorText;
+  }
 }
 
 // Tracks in-flight agent open_tab calls so premature chrome.tabs.onCreated /
@@ -1558,31 +1805,104 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
         params.requestId !== undefined && params.requestId !== null && String(params.requestId).trim()
           ? String(params.requestId).trim()
           : null;
+      // Wait briefly for any in-flight Network.getResponseBody calls so immediate
+      // post-action queries see freshly captured JSON/text bodies without racing.
+      if (store.inFlightBodyFetches && store.inFlightBodyFetches.size > 0) {
+        const toWait = targetRequestId
+          ? (store.inFlightBodyFetches.has(targetRequestId) ? [store.inFlightBodyFetches.get(targetRequestId)] : [])
+          : [...store.inFlightBodyFetches.values()];
+        if (toWait.length > 0) {
+          let timer = null;
+          await Promise.race([
+            Promise.allSettled(toWait),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, BODY_FETCH_AWAIT_MS);
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        }
+      }
       let rawEntries = failedOnly
         ? store.network.filter((entry) => entry.failed === true)
         : [...store.network];
       if (targetRequestId) {
         rawEntries = rawEntries.filter((entry) => entry.requestId === targetRequestId);
       }
+      // On-demand body recovery when explicitly inspecting a body and debugger is still attached.
+      if ((includeBody || targetRequestId) && attachedTabs.has(tabId)) {
+        const TERMINAL_SKIP = new Set([
+          'no_content',
+          'binary_or_non_text',
+          'streaming',
+          'analytics_or_beacon',
+          'body_too_large',
+          'empty',
+          'failed',
+          'evicted_or_pre_attach',
+        ]);
+        const candidates = [];
+        for (let i = rawEntries.length - 1; i >= 0 && candidates.length < ON_DEMAND_BODY_FETCH_MAX; i -= 1) {
+          const entry = rawEntries[i];
+          if (!entry?.requestId) continue;
+          if (store.capturedBodies.has(entry.requestId)) continue;
+          if (entry.status === null || entry.status === undefined) continue;
+          if (entry.bodyUnavailableReason && TERMINAL_SKIP.has(entry.bodyUnavailableReason)) continue;
+          const elig = classifyBodyCaptureEligibility({
+            mimeType: entry.mimeType,
+            contentType: entry.responseContentType,
+            url: entry.url,
+            type: entry.type,
+            status: entry.status,
+          });
+          if (!elig.capturable) continue;
+          candidates.push(
+            fetchAndStoreResponseBody(tabId, store, entry.requestId, {
+              reqPageEpoch: entry.pageEpoch,
+              kind: elig.kind,
+              sessionId: entry.sessionId || null,
+            })
+          );
+        }
+        if (candidates.length > 0) {
+          let timer = null;
+          await Promise.race([
+            Promise.allSettled(candidates),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, BODY_FETCH_AWAIT_MS);
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        }
+      }
       const entries = rawEntries.map((entry) => {
         const captured = store.capturedBodies.get(entry.requestId);
         const wantBody = includeBody || (targetRequestId !== null && entry.requestId === targetRequestId);
+        const isJsonCaptured = Boolean(captured && captured.kind !== 'text');
+        const isTextCaptured = Boolean(captured && captured.kind === 'text');
         const out = {
           ...entry,
           url: sanitizeUrl(entry.url || ''),
-          hasJsonBody: Boolean(captured || entry.hasJsonBody),
-          jsonShape: captured?.shape ?? entry.jsonShape ?? null,
+          hasJsonBody: Boolean(isJsonCaptured || entry.hasJsonBody),
+          hasTextBody: Boolean(isTextCaptured || entry.hasTextBody),
+          jsonShape: isJsonCaptured ? (captured.shape ?? entry.jsonShape ?? null) : (entry.jsonShape ?? null),
         };
         if (wantBody && captured) {
-          out.jsonBody = captured.body;
-          out.byteLength = captured.byteLength;
+          if (captured.kind === 'text') {
+            out.textBody = captured.textBody;
+            out.byteLength = captured.byteLength;
+          } else {
+            out.jsonBody = captured.body;
+            out.byteLength = captured.byteLength;
+          }
         }
         return out;
       });
       if (clear) {
         store.network = [];
         store.networkById.clear();
-        clearTabNetworkCaptures(store);
+        clearTabNetworkCaptures(store, null);
       }
       return { entries, pageEpoch: store.pageEpoch || 0 };
     }
@@ -1639,6 +1959,10 @@ async function handleRpc(method, params = {}, { fromPopup = false } = {}) {
           ? { tabId, sessionId: params.sessionId }
           : { tabId };
       const result = await chrome.debugger.sendCommand(target, cdpMethod, params.params || {});
+      if (!target.sessionId && cdpMethod === 'Page.getFrameTree' && typeof result?.frameTree?.frame?.id === 'string') {
+        const store = getOrCreateTelemetry(tabId);
+        store.mainFrameId = result.frameTree.frame.id;
+      }
       return result ?? {};
     }
 
@@ -2553,6 +2877,41 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         method,
         params: params || {},
       });
+    } else if (params?.name === '__durangoClipboardCapture' && !source.sessionId) {
+      const meta = trackedTabs.get(source.tabId);
+      if (!meta || (!meta.agentOwned && !meta.sharedByUser) || meta.controller === 'user') {
+        return;
+      }
+      const rawPayload = typeof params?.payload === 'string' ? params.payload : '';
+      if (!rawPayload) return;
+      let safePayload = '';
+      try {
+        const parsed = JSON.parse(rawPayload);
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.text !== 'string') return;
+        const scrubbedText = scrubStringSecrets(parsed.text);
+        const truncated = Boolean(parsed.truncated) || scrubbedText.length > 262_144;
+        const boundedText = scrubbedText.length > 262_144 ? scrubbedText.slice(0, 262_144) : scrubbedText;
+        safePayload = JSON.stringify({
+          ...parsed,
+          text: boundedText,
+          truncated,
+        });
+      } catch {
+        return;
+      }
+      postNative({
+        event: 'cdp_event',
+        tabId: source.tabId,
+        sessionId: null,
+        method,
+        params: {
+          name: params.name,
+          payload: safePayload,
+          ...(typeof params.executionContextId === 'number'
+            ? { executionContextId: params.executionContextId }
+            : {}),
+        },
+      });
     }
     return;
   }
@@ -2577,15 +2936,15 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   if (method === 'Network.requestWillBeSent') {
-    recordNetworkRequest(source.tabId, params || {});
+    recordNetworkRequest(source.tabId, params || {}, source.sessionId || null);
     return;
   }
   if (method === 'Network.responseReceived') {
-    recordNetworkResponse(source.tabId, params || {});
+    recordNetworkResponse(source.tabId, params || {}, source.sessionId || null);
     return;
   }
   if (method === 'Network.loadingFinished') {
-    recordNetworkFinished(source.tabId, params || {});
+    recordNetworkFinished(source.tabId, params || {}, source.sessionId || null);
     return;
   }
   if (method === 'Network.loadingFailed') {

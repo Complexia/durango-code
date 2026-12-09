@@ -34,6 +34,7 @@ export const createCdp = (
     onTargetDetached,
     onScreencastFrame,
     onShadowDirty,
+    onClipboardCapture,
     onDetach,
     onAutoAttachChange,
     hasOpenDialog,
@@ -79,13 +80,13 @@ export const createCdp = (
     } else if (method === 'Runtime.consoleAPICalled') {
       onConsole?.(params);
     } else if (method === 'Network.requestWillBeSent') {
-      onNetworkRequest?.(params);
+      onNetworkRequest?.(params, sessionId || null);
     } else if (method === 'Network.responseReceived') {
-      onNetworkResponse?.(params);
+      onNetworkResponse?.(params, sessionId || null);
     } else if (method === 'Network.loadingFinished') {
-      onNetworkFinished?.(params);
+      onNetworkFinished?.(params, sessionId || null);
     } else if (method === 'Network.loadingFailed') {
-      onNetworkFailed?.(params);
+      onNetworkFailed?.(params, sessionId || null);
     } else if (method === 'Target.attachedToTarget') {
       onTargetAttached?.(params, sessionId || null);
     } else if (method === 'Target.detachedFromTarget') {
@@ -95,6 +96,8 @@ export const createCdp = (
     } else if (method === 'Runtime.bindingCalled') {
       if (!sessionId && params?.name === '__durangoShadowNotify') {
         onShadowDirty?.(params);
+      } else if (!sessionId && params?.name === '__durangoClipboardCapture') {
+        onClipboardCapture?.(params);
       }
     }
   };

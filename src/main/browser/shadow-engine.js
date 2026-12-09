@@ -1254,28 +1254,105 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     return { ok: true };
   };
 
+  const isDirectlyEditable = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.isContentEditable) return true;
+    if (node.tagName === 'TEXTAREA') return true;
+    if (node.tagName === 'INPUT') {
+      return !BLOCKED_TEXT_INPUT_TYPES.has((node.type || '').toLowerCase());
+    }
+    return false;
+  };
+
+  const isCodeEditorElement = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    try {
+      if (typeof node.closest === 'function') {
+        return Boolean(node.closest('.monaco-editor, .CodeMirror, .cm-editor, [data-codemirror], [data-monaco]'));
+      }
+    } catch {}
+    return false;
+  };
+
+  const resolveEditableElement = (root) => {
+    if (!root || root.nodeType !== 1) return null;
+    if (isDirectlyEditable(root)) return root;
+    const searchRoots = [root];
+    if (root.shadowRoot) searchRoots.push(root.shadowRoot);
+    // Prefer known code-editor inner surfaces first (CodeMirror 6, Monaco, CodeMirror 5).
+    const editorSelectors = [
+      '.cm-content[contenteditable="true"]',
+      '.cm-content[contenteditable=""]',
+      'textarea.inputarea',
+      '.CodeMirror textarea',
+      '[role="textbox"][contenteditable="true"]',
+      '[role="textbox"][contenteditable=""]',
+    ];
+    for (const sr of searchRoots) {
+      if (typeof sr.querySelector !== 'function') continue;
+      for (const sel of editorSelectors) {
+        try {
+          const hit = sr.querySelector(sel);
+          if (hit && isDirectlyEditable(hit) && !hit.disabled && !hit.readOnly) return hit;
+        } catch {}
+      }
+    }
+    const candidates = [];
+    for (const sr of searchRoots) {
+      if (typeof sr.querySelectorAll !== 'function') continue;
+      let nodes;
+      try {
+        nodes = sr.querySelectorAll('textarea, input, [contenteditable="true"], [contenteditable=""]');
+      } catch {
+        continue;
+      }
+      for (let i = 0; i < nodes.length; i += 1) {
+        const c = nodes[i];
+        if (!isDirectlyEditable(c)) continue;
+        if (c.isContentEditable && c.parentElement && c.parentElement.isContentEditable) continue;
+        candidates.push(c);
+      }
+    }
+    if (candidates.length === 0) return null;
+    const enabled = candidates.filter((c) => !c.disabled && !c.readOnly);
+    const pool = enabled.length > 0 ? enabled : candidates;
+    const visible = pool.filter((c) => {
+      try {
+        const r = c.getBoundingClientRect ? c.getBoundingClientRect() : null;
+        return Boolean(r && (r.width > 0 || r.height > 0));
+      } catch {
+        return true;
+      }
+    });
+    if (visible.length === 1) return visible[0];
+    if (pool.length === 1) return pool[0];
+    return visible[0] || pool[0] || null;
+  };
+
   const prepareTextInput = (sid, opts = {}) => {
-    const el = getElement(sid);
-    if (!el || !el.isConnected) return { ok: false, detached: true };
+    const rawEl = getElement(sid);
+    if (!rawEl || !rawEl.isConnected) return { ok: false, detached: true };
+    const el = resolveEditableElement(rawEl) || rawEl;
     const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
     const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    const rect = rawEl.getBoundingClientRect ? rawEl.getBoundingClientRect() : null;
     if (rect && vw > 0 && vh > 0 && (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)) {
-      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+      try { rawEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
     }
     const tag = (el.tagName || '').toLowerCase();
     const type = (el.type || '').toLowerCase();
-    const editable =
-      Boolean(el.isContentEditable) ||
-      el.tagName === 'TEXTAREA' ||
-      (el.tagName === 'INPUT' && !BLOCKED_TEXT_INPUT_TYPES.has(type));
+    const editable = isDirectlyEditable(el);
     if (!editable) return { ok: false, tag, type };
     if (el.disabled || el.readOnly) return { ok: false, disabled: true, tag };
-    el.focus();
+    try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+    const isCodeEditor = isCodeEditorElement(el) || isCodeEditorElement(rawEl);
     if (opts.clear) {
-      if (typeof el.select === 'function' && 'value' in el) {
-        el.select();
-      } else {
+      if (!isCodeEditor && typeof el.select === 'function' && 'value' in el) {
+        try { el.select(); } catch {}
+        if (typeof el.setSelectionRange === 'function') {
+          try { el.setSelectionRange(0, String(el.value ?? '').length); } catch {}
+        }
+      } else if (!isCodeEditor && el.isContentEditable) {
         try {
           const range = document.createRange();
           range.selectNodeContents(el);
@@ -1284,7 +1361,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
           sel.addRange(range);
         } catch {}
       }
-    } else if ('value' in el && typeof el.setSelectionRange === 'function') {
+    } else if (!isCodeEditor && 'value' in el && typeof el.setSelectionRange === 'function') {
       try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
     }
     if (opts.isSecret) {
@@ -1292,7 +1369,14 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
       markDirtyInternal();
     }
     const isPassword = el.tagName === 'INPUT' && type === 'password';
-    return { ok: true, isPassword, isContentEditable: Boolean(el.isContentEditable), mutationSeq };
+    return {
+      ok: true,
+      isPassword,
+      isContentEditable: Boolean(el.isContentEditable),
+      isCodeEditor,
+      tag,
+      mutationSeq,
+    };
   };
 
   const selectOption = (sid, values) => {
@@ -1381,9 +1465,49 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     } catch { return null; }
   })();
 
-  const dispatchInputChange = (el) => {
+  const setNativeControlValue = (el, nextVal) => {
+    const prevVal = String(el.value ?? '');
+    const view = el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window;
+    let setter = null;
     try {
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+      const proto =
+        el.tagName === 'TEXTAREA'
+          ? (view.HTMLTextAreaElement ? view.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype)
+          : (view.HTMLInputElement ? view.HTMLInputElement.prototype : HTMLInputElement.prototype);
+      setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set || null;
+    } catch {
+      setter = el.tagName === 'TEXTAREA' ? nativeTextareaSetter : nativeInputSetter;
+    }
+    let applied = false;
+    if (setter) {
+      try {
+        setter.call(el, nextVal);
+        applied = true;
+      } catch {
+        applied = false;
+      }
+    }
+    if (!applied) {
+      el.value = nextVal;
+    }
+    // Notify React's internal _valueTracker so controlled inputs always observe programmatic updates.
+    try {
+      if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+        el._valueTracker.setValue(prevVal);
+      }
+    } catch {}
+  };
+
+  const dispatchInputChange = (el, { inputType = 'insertText', data = null } = {}) => {
+    try {
+      el.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType,
+          ...(typeof data === 'string' && !data.includes('\\n') ? { data } : {}),
+        })
+      );
     } catch {
       el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     }
@@ -1395,14 +1519,19 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
     const list = Array.isArray(ops) ? ops : [];
     for (let i = 0; i < list.length; i += 1) {
       const op = list[i];
-      const el = getElement(op.sid);
-      if (!el || !el.isConnected) {
+      const rawEl = getElement(op.sid);
+      if (!rawEl || !rawEl.isConnected) {
         results.push({ ref: op.ref, ok: false, detached: true });
         break;
       }
       if (op.kind === 'text') {
+        const el = resolveEditableElement(rawEl) || rawEl;
         if (el.isContentEditable) {
           results.push({ ref: op.ref, ok: false, fallback: true, reason: 'contenteditable' });
+          break;
+        }
+        if (isCodeEditorElement(el) || isCodeEditorElement(rawEl)) {
+          results.push({ ref: op.ref, ok: false, fallback: true, reason: 'code_editor' });
           break;
         }
         const tag = el.tagName;
@@ -1416,20 +1545,22 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
           results.push({ ref: op.ref, ok: false, disabled: true, tag: tag.toLowerCase() });
           break;
         }
-        el.focus();
+        try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
         const nextVal = op.clear === false
           ? String(el.value ?? '') + String(op.value ?? '')
           : String(op.value ?? '');
-        const setter = tag === 'TEXTAREA' ? nativeTextareaSetter : nativeInputSetter;
-        if (setter) setter.call(el, nextVal);
-        else el.value = nextVal;
-        dispatchInputChange(el);
+        setNativeControlValue(el, nextVal);
+        dispatchInputChange(el, {
+          inputType: op.clear === false ? 'insertText' : 'insertReplacementText',
+          data: typeof op.value === 'string' ? op.value : null,
+        });
         if (op.isSecret) taintedSids.add(Number(op.sid));
         markDirtyInternal();
         mutationSeq += 1;
         lastMutationAt = Date.now();
         results.push({ ref: op.ref, ok: true, isPassword: tag === 'INPUT' && type === 'password' });
       } else if (op.kind === 'select') {
+        const el = rawEl;
         if (el.tagName !== 'SELECT') {
           results.push({ ref: op.ref, ok: false, fallback: true, reason: 'custom_select' });
           break;
@@ -1445,6 +1576,7 @@ export const SHADOW_RUNTIME_SOURCE = `(() => {
         }
         results.push({ ref: op.ref, ok: true, matched: res.matched });
       } else if (op.kind === 'toggle') {
+        const el = rawEl;
         const tag = (el.tagName || '').toLowerCase();
         const type = (el.type || '').toLowerCase();
         const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();

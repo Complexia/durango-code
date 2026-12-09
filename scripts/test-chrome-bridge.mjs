@@ -1924,6 +1924,125 @@ try {
       assert.doesNotMatch(netFail.text, /\/api\/orders/);
       const netAfterClear = await runBrowserTool('browser_network', { tab: 'c2' }, CHROME_CTX);
       assert.match(netAfterClear.text, /No network requests recorded/);
+
+      // POST 201 JSON + plain-text body capture + specific bodyUnavailableReason diagnostics (never generic "(no captured JSON body)")
+      mockTelemetryByTab.set(200, {
+        console: [],
+        network: [
+          {
+            requestId: 'post201',
+            ts: Date.now(),
+            method: 'POST',
+            url: 'https://dash.example.com/api/widgets',
+            type: 'Fetch',
+            status: 201,
+            statusText: 'Created',
+            mimeType: '',
+            responseContentType: 'application/json',
+            ok: true,
+            failed: false,
+            errorText: '',
+            hasJsonBody: true,
+            jsonShape: { kind: 'object', keys: ['id', 'status', 'api_key'] },
+            jsonBody: { id: 'w_201', status: 'created', api_key: 'sk_live_' + 'post201_secret_val' },
+          },
+          {
+            requestId: 'csv200',
+            ts: Date.now(),
+            method: 'GET',
+            url: 'https://dash.example.com/api/export.csv',
+            type: 'Fetch',
+            status: 200,
+            statusText: 'OK',
+            mimeType: 'text/csv',
+            ok: true,
+            failed: false,
+            errorText: '',
+            hasJsonBody: false,
+            hasTextBody: true,
+            byteLength: 26,
+            textBody: 'id,name\n1,Alice\n2,Bob',
+          },
+          {
+            requestId: 'nocontent204',
+            ts: Date.now(),
+            method: 'DELETE',
+            url: 'https://dash.example.com/api/widgets/1',
+            type: 'Fetch',
+            status: 204,
+            statusText: 'No Content',
+            mimeType: '',
+            ok: true,
+            failed: false,
+            errorText: '',
+            hasJsonBody: false,
+            bodyUnavailableReason: 'no_content',
+          },
+          {
+            requestId: 'oversized201',
+            ts: Date.now(),
+            method: 'POST',
+            url: 'https://dash.example.com/api/bulk',
+            type: 'Fetch',
+            status: 201,
+            statusText: 'Created',
+            mimeType: 'application/json',
+            ok: true,
+            failed: false,
+            errorText: '',
+            hasJsonBody: false,
+            bodyUnavailableReason: 'body_too_large',
+            bodyUnavailableDetail: 'encoded 512 KiB',
+          },
+        ],
+      });
+
+      const post201Res = await runBrowserTool('browser_network', { tab: 'c2', request_id: 'post201' }, CHROME_CTX);
+      assert.equal(post201Res.ok, true);
+      assert.match(post201Res.text, /POST 201 Created/);
+      assert.match(post201Res.text, /"id": "w_201"/);
+      assert.match(post201Res.text, /"api_key": "\[redacted\]"/);
+      assert.doesNotMatch(post201Res.text, /post201_secret_val/);
+
+      const csvRes = await runBrowserTool('browser_network', { tab: 'c2', request_id: 'csv200' }, CHROME_CTX);
+      assert.equal(csvRes.ok, true);
+      assert.match(csvRes.text, /\[TEXT:/);
+      assert.match(csvRes.text, /id,name\n1,Alice/);
+
+      const noContentRes = await runBrowserTool('browser_network', { tab: 'c2', request_id: 'nocontent204' }, CHROME_CTX);
+      assert.equal(noContentRes.ok, true);
+      assert.match(noContentRes.text, /HTTP 204 has no response body/);
+      assert.doesNotMatch(noContentRes.text, /\(no captured JSON body\)/);
+
+      const oversizedRes = await runBrowserTool('browser_network', { tab: 'c2', request_id: 'oversized201' }, CHROME_CTX);
+      assert.equal(oversizedRes.ok, true);
+      assert.match(oversizedRes.text, /exceeded 256 KiB capture cap \(encoded 512 KiB\)/);
+
+      const replNetDiag = await runBrowserTool(
+        'browser_repl',
+        {
+          tab: 'c2',
+          code: `
+            const p201 = await page.network({ requestId: 'post201' });
+            const csv = await page.network({ requestId: 'csv200' });
+            const big = await page.network({ requestId: 'oversized201' });
+            return {
+              createdId: p201.json?.id,
+              csvBody: csv.textBody,
+              csvAlias: csv.body,
+              bigReason: big.bodyUnavailableReason,
+              bigDetail: big.bodyUnavailableDetail,
+            };
+          `,
+        },
+        CHROME_CTX
+      );
+      assert.equal(replNetDiag.ok, true, replNetDiag.text);
+      assert.match(replNetDiag.text, /"createdId": "w_201"/);
+      assert.match(replNetDiag.text, /"csvBody": "id,name\\n1,Alice\\n2,Bob"/);
+      assert.match(replNetDiag.text, /"csvAlias": "id,name\\n1,Alice\\n2,Bob"/);
+      assert.match(replNetDiag.text, /"bigReason": "body_too_large"/);
+      assert.match(replNetDiag.text, /"bigDetail": "encoded 512 KiB"/);
     }
 
     // Finding 4: Disconnect & reconnect preserves ownership, threadId, c2 id, AND respects controller='user' from extension!
@@ -2254,14 +2373,14 @@ try {
       });
       assert.doesNotMatch(interactiveSnap.text, /TAIL_MARKER/, 'normal interactive pages keep 400-char text cap');
 
-      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.1')
+      // Extension version mismatch detection (mock hello sent version '1.0.0', bundled manifest is '1.2.5')
       const extStatus = getChromeExtensionStatus({
         userDataDir: path.join(testRoot, 'userData'),
         bridge,
         extensionDir: path.resolve('extensions', 'chrome'),
       });
       assert.equal(extStatus.extensionVersion, '1.0.0');
-      assert.equal(extStatus.expectedExtensionVersion, '1.2.4');
+      assert.equal(extStatus.expectedExtensionVersion, '1.2.5');
       assert.equal(extStatus.extensionOutdated, true);
       assert.match(extStatus.detail, /reload extension/i);
 
@@ -2390,6 +2509,135 @@ try {
         } finally {
           delayedEnterNav = null;
         }
+      }
+
+      // browser_repl DX polish: top-level document/window ReferenceError hints + rich console.log formatting
+      {
+        const docErr = await runBrowserTool(
+          'browser_repl',
+          { tab: 'c2', code: 'return document.querySelector("h1");' },
+          CHROME_CTX
+        );
+        assert.equal(docErr.ok, false);
+        assert.match(docErr.text, /^ReferenceError: document is not defined/);
+        assert.match(docErr.text, /page\.evaluate\(\(\) => \.\.\.\)/);
+        assert.doesNotMatch(docErr.text, /^Error: ReferenceError:/);
+
+        const winErr = await runBrowserTool(
+          'browser_repl',
+          { tab: 'c2', code: 'return window.location.href;' },
+          CHROME_CTX
+        );
+        assert.equal(winErr.ok, false);
+        assert.match(winErr.text, /^ReferenceError: window is not defined/);
+        assert.match(winErr.text, /page\.evaluate/);
+
+        const logFormatting = await runBrowserTool(
+          'browser_repl',
+          {
+            tab: 'c2',
+            code: `
+              const s = new Set(['a', 'b']);
+              const m = new Map([['k', 42]]);
+              console.log('set:', s);
+              console.log('map:', m);
+              console.warn('err:', new TypeError('bad arg'));
+              return 'ok';
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(logFormatting.ok, true, logFormatting.text);
+        assert.match(logFormatting.text, /Set\(2\) \{ a, b \}/);
+        assert.match(logFormatting.text, /Map\(1\) \{ k => 42 \}/);
+        assert.match(logFormatting.text, /\[warn\] err: TypeError: bad arg/);
+      }
+
+      // Sandboxed clipboard capture on Chrome bridge: binding delivery, JSON parsing, secret redaction,
+      // Take Over gating, navigation clear, read-only refusal, and browser_repl page.clipboard().
+      {
+        const clipRo = await runBrowserTool(
+          'browser_clipboard',
+          { tab: 'c2' },
+          { threadId: 'thread-a', accessMode: 'read-only', browserMode: 'durango-chrome' }
+        );
+        assert.equal(clipRo.ok, false);
+        assert.match(clipRo.text, /Read only/i);
+
+        const armRes = await runBrowserTool('browser_clipboard', { tab: 'c2', action: 'arm' }, CHROME_CTX);
+        assert.equal(armRes.ok, true, armRes.text);
+        assert.match(armRes.text, /Armed sandboxed clipboard capture/);
+
+        // Simulate Chrome extension forwarding a Runtime.bindingCalled clipboard event with a secret
+        const fakeClipTok = 'ghp_' + '1234567890abcdef'.repeat(2) + '1234';
+        connA.sendToBridge({
+          event: 'cdp_event',
+          tabId: 200,
+          sessionId: null,
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__durangoClipboardCapture',
+            payload: JSON.stringify({
+              seq: 1,
+              text: JSON.stringify({ items: [{ id: 1, label: 'Alpha' }, { id: 2, label: 'Beta' }], token: fakeClipTok }),
+              mimeType: 'text/plain',
+              source: 'clipboard.writeText',
+              ts: Date.now(),
+              truncated: false,
+            }),
+          },
+        });
+        await sleep(30);
+
+        const readClip = await runBrowserTool(
+          'browser_clipboard',
+          { tab: 'c2', path: 'items', offset: 1, limit: 1 },
+          CHROME_CTX
+        );
+        assert.equal(readClip.ok, true, readClip.text);
+        assert.match(readClip.text, /"label": "Beta"/);
+        assert.ok(!readClip.text.includes(fakeClipTok));
+
+        const replClip = await runBrowserTool(
+          'browser_repl',
+          {
+            tab: 'c2',
+            code: `
+              const clip = await page.clipboard();
+              return { captured: clip.captured, count: clip.json?.items?.length, token: clip.json?.token, source: clip.source };
+            `,
+          },
+          CHROME_CTX
+        );
+        assert.equal(replClip.ok, true, replClip.text);
+        assert.match(replClip.text, /"captured": true/);
+        assert.match(replClip.text, /"count": 2/);
+        assert.match(replClip.text, /"token": "\[redacted\]"/);
+        assert.match(replClip.text, /"source": "clipboard\.writeText"/);
+
+        // User Take Over blocks incoming clipboard binding updates
+        const c2Tab = bridge.findTab('c2');
+        c2Tab.controller = 'user';
+        connA.sendToBridge({
+          event: 'cdp_event',
+          tabId: 200,
+          sessionId: null,
+          method: 'Runtime.bindingCalled',
+          params: {
+            name: '__durangoClipboardCapture',
+            payload: JSON.stringify({ seq: 2, text: 'user-private-copy', source: 'clipboard.writeText', ts: Date.now() }),
+          },
+        });
+        await sleep(25);
+        assert.doesNotMatch(String(c2Tab.lastClipboard?.text || ''), /user-private-copy/, 'clipboard binding ignored during Take Over');
+        c2Tab.controller = 'agent';
+
+        // Clear wipes sandboxed clipboard buffer
+        const clearClip = await runBrowserTool('browser_clipboard', { tab: 'c2', action: 'clear' }, CHROME_CTX);
+        assert.equal(clearClip.ok, true);
+        const afterClearClip = await runBrowserTool('browser_clipboard', { tab: 'c2' }, CHROME_CTX);
+        assert.equal(afterClearClip.ok, true);
+        assert.match(afterClearClip.text, /No sandboxed clipboard capture recorded yet/);
       }
 
       // browser_repl: page.use(openedObj), browser.close(openedObj), screenshot only attached when returned,
@@ -3009,7 +3257,7 @@ try {
     for (const readTool of ['browser_status', 'browser_snapshot', 'browser_console', 'browser_network']) {
       assert.equal(isPreapprovedOrionTool(readTool, 'read-only'), true, `${readTool} allowed in read-only`);
     }
-    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_drag', 'browser_upload', 'browser_fill', 'browser_batch', 'browser_repl']) {
+    for (const mutTool of ['browser_scroll', 'browser_hover', 'browser_drag', 'browser_upload', 'browser_fill', 'browser_clipboard', 'browser_batch', 'browser_repl']) {
       assert.ok(BROWSER_TOOL_NAMES.includes(mutTool), `${mutTool} in BROWSER_TOOL_NAMES`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'read-only'), false, `${mutTool} blocked in read-only`);
       assert.equal(isPreapprovedOrionTool(mutTool, 'workspace-write'), true, `${mutTool} preapproved in workspace-write`);

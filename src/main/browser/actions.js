@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { beginRefGeneration, getRefMeta, resolveRef } from './policy.js';
+import { beginRefGeneration, formatLastKnownRefHint, getLastKnownRefMeta, getRefMeta, resolveRef } from './policy.js';
 import {
   buildReadableTextFromAXTree,
   buildSnapshot,
@@ -170,16 +170,28 @@ export const createTabTelemetry = ({
     }
   };
 
-  const recordNetworkRequest = (params = {}) => {
+  const recordNetworkRequest = (params = {}, sessionId = null) => {
     const requestId = String(params.requestId ?? '');
     if (!requestId) return;
     const reqType = String(params.type || '');
+    const rawUrl = String(params.request?.url || '');
     const isDocument = reqType.toLowerCase() === 'document';
     const isRedirect = Boolean(params.redirectResponse) || networkById.has(requestId);
     const frameId = typeof params.frameId === 'string' && params.frameId ? params.frameId : null;
-    const isMainFrame = !frameId || !mainFrameId || frameId === mainFrameId;
+    const initiatorType = String(params.initiator?.type || '').toLowerCase();
+    const isLikelySubframe =
+      Boolean(sessionId) ||
+      initiatorType === 'parser' ||
+      initiatorType === 'script' ||
+      (typeof params.documentURL === 'string' &&
+        params.documentURL &&
+        rawUrl &&
+        params.documentURL !== rawUrl);
+    const isMainFrame = mainFrameId
+      ? (!frameId || frameId === mainFrameId) && !sessionId
+      : !isLikelySubframe;
     if (isDocument && !isRedirect && isMainFrame) {
-      if (!mainFrameId && frameId && (!params.initiator?.type || params.initiator.type === 'other')) {
+      if (!mainFrameId && frameId && (!initiatorType || initiatorType === 'other')) {
         mainFrameId = frameId;
       }
       const loaderId =
@@ -195,18 +207,22 @@ export const createTabTelemetry = ({
       ts: Date.now(),
       pageEpoch: existing?.pageEpoch ?? pageEpoch,
       method: String(params.request?.method || 'GET'),
-      url: sanitizeCapturedUrl(params.request?.url || '', { redactString }),
+      url: sanitizeCapturedUrl(rawUrl, { redactString }),
       type: reqType,
       status: null,
       statusText: '',
       mimeType: '',
+      responseContentType: existing?.responseContentType || '',
+      ...(sessionId ? { sessionId } : existing?.sessionId ? { sessionId: existing.sessionId } : {}),
       ok: null,
       failed: false,
       errorText: '',
+      bodyUnavailableReason: null,
+      bodyUnavailableDetail: '',
     };
     apiIndex.recordRequest({
       method: params.request?.method || 'GET',
-      url: params.request?.url || '',
+      url: rawUrl,
       type: reqType,
       requestHeaders: params.request?.headers || null,
       postData: params.request?.postData ?? null,
@@ -224,7 +240,7 @@ export const createTabTelemetry = ({
     }
   };
 
-  const recordNetworkResponse = (params = {}) => {
+  const recordNetworkResponse = (params = {}, sessionId = null) => {
     const requestId = String(params.requestId ?? '');
     const response = params.response || {};
     let entry = networkById.get(requestId);
@@ -239,9 +255,13 @@ export const createTabTelemetry = ({
         status: null,
         statusText: '',
         mimeType: '',
+        responseContentType: '',
+        ...(sessionId ? { sessionId } : {}),
         ok: null,
         failed: false,
         errorText: '',
+        bodyUnavailableReason: null,
+        bodyUnavailableDetail: '',
       };
       networkEntries.push(entry);
       if (requestId) networkById.set(requestId, entry);
@@ -254,6 +274,20 @@ export const createTabTelemetry = ({
     entry.status = status;
     entry.statusText = String(response.statusText || '');
     entry.mimeType = String(response.mimeType || '');
+    if (!entry.type && typeof params.type === 'string' && params.type) {
+      entry.type = params.type;
+    }
+    if (sessionId && !entry.sessionId) {
+      entry.sessionId = sessionId;
+    }
+    if (response.headers && typeof response.headers === 'object') {
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (String(k).toLowerCase() === 'content-type' && typeof v === 'string') {
+          entry.responseContentType = v.split(';')[0].trim().slice(0, 120);
+          break;
+        }
+      }
+    }
     if (status !== null) {
       entry.ok = status < 400;
       entry.failed = status >= 400;
@@ -262,8 +296,18 @@ export const createTabTelemetry = ({
       method: entry.method,
       url: response.url || entry.url,
       status,
-      mimeType: entry.mimeType,
+      mimeType: entry.mimeType || entry.responseContentType,
     });
+  };
+
+  const recordNetworkBodyStatus = (requestId, reason, detail = '') => {
+    const id = String(requestId ?? '');
+    if (!id) return false;
+    const entry = networkById.get(id);
+    if (!entry) return false;
+    entry.bodyUnavailableReason = reason ? String(reason) : null;
+    entry.bodyUnavailableDetail = detail ? String(detail) : '';
+    return true;
   };
 
   const recordNetworkResponseShape = (requestId, shape) => {
@@ -287,6 +331,10 @@ export const createTabTelemetry = ({
     entry.failed = true;
     entry.ok = false;
     entry.errorText = String(params.errorText || (params.canceled ? 'canceled' : 'failed'));
+    if (!entry.bodyUnavailableReason) {
+      entry.bodyUnavailableReason = 'failed';
+      entry.bodyUnavailableDetail = entry.errorText;
+    }
   };
 
   const getConsole = ({ level, clear = false } = {}) => {
@@ -325,6 +373,7 @@ export const createTabTelemetry = ({
     recordNetworkRequest,
     recordNetworkResponse,
     recordNetworkResponseShape,
+    recordNetworkBodyStatus,
     recordNetworkFailed,
     markNavigation,
     getPageEpoch,
@@ -1079,9 +1128,57 @@ const formatSemanticMatchSummary = (ref, meta) => {
   return `${ref} (${role}${name})`;
 };
 
+const resolveExplicitRefWithRecovery = async (tab, rawRef) => {
+  const ref = String(rawRef ?? '').trim();
+  const initial = resolveRef(tab.refs, ref);
+  if (initial.ok) {
+    return { ref, matchedLabel: null, semantic: false };
+  }
+  const canRecover =
+    (initial.staleKind === 'not_in_latest' || initial.staleKind === 'older_snapshot') &&
+    !tab?.refs?.invalidated &&
+    Boolean(initial.lastKnownMeta?.name) &&
+    !initial.lastKnownMeta?.hasSession;
+  if (!canRecover) {
+    throw new Error(initial.reason);
+  }
+  const recovered = await recoverDetachedRef(tab, ref, {
+    meta: initial.lastKnownMeta,
+    sessionId: null,
+  });
+  if (recovered?.ref) {
+    return {
+      ref: recovered.ref,
+      matchedLabel: formatSemanticMatchSummary(recovered.ref, recovered.target?.meta),
+      semantic: false,
+      recoveredFrom: ref,
+    };
+  }
+  // Check if recovery refused due to ambiguity (>1 matching element) to give a sharper hint.
+  const wantName = normalizeMatchName(initial.lastKnownMeta.name);
+  const wantRole = String(initial.lastKnownMeta.role || '').trim().toLowerCase();
+  let matchCount = 0;
+  if (tab?.refs?.meta instanceof Map && wantName) {
+    for (const [, candidateMeta] of tab.refs.meta.entries()) {
+      if (!candidateMeta?.name || candidateMeta.visibleBox === false) continue;
+      if (normalizeMatchName(candidateMeta.name) !== wantName) continue;
+      const candidateRole = String(candidateMeta.role || '').trim().toLowerCase();
+      if (candidateRole === wantRole || isCompatibleRoleUpgrade(wantRole, candidateRole)) {
+        matchCount += 1;
+      }
+    }
+  }
+  if (matchCount > 1) {
+    throw new Error(
+      `${initial.reason} (${matchCount} matching elements found on the page; pass { role: ${JSON.stringify(wantRole || 'element')}, name: ${JSON.stringify(initial.lastKnownMeta.name)}, nth } to disambiguate.)`
+    );
+  }
+  throw new Error(initial.reason);
+};
+
 const resolveRefOrSemantic = async (tab, spec, { kind = 'click', refresh = 'auto', preferValues = [] } = {}) => {
   if (typeof spec?.ref === 'string' && spec.ref.trim()) {
-    return { ref: spec.ref.trim(), matchedLabel: null, semantic: false };
+    return resolveExplicitRefWithRecovery(tab, spec.ref);
   }
   if (!hasSemanticTarget(spec)) return null;
 
@@ -1238,13 +1335,37 @@ const recoverDetachedRef = async (tab, ref, target) => {
   };
 };
 
+const formatDetachedRefError = (tab, ref, fallbackMeta = null) => {
+  const meta = fallbackMeta || getLastKnownRefMeta(tab?.refs, ref);
+  const { wasClause, recoveryHint } = formatLastKnownRefHint(meta);
+  let disambig = '';
+  if (meta?.name && tab?.refs?.meta instanceof Map) {
+    const wantName = normalizeMatchName(meta.name);
+    const wantRole = String(meta.role || '').trim().toLowerCase();
+    let matchCount = 0;
+    for (const [, candidateMeta] of tab.refs.meta.entries()) {
+      if (!candidateMeta?.name || candidateMeta.visibleBox === false) continue;
+      if (normalizeMatchName(candidateMeta.name) !== wantName) continue;
+      const candidateRole = String(candidateMeta.role || '').trim().toLowerCase();
+      if (candidateRole === wantRole || isCompatibleRoleUpgrade(wantRole, candidateRole)) {
+        matchCount += 1;
+      }
+    }
+    if (matchCount > 1) {
+      disambig = ` (${matchCount} matching elements found on the page; pass { role: ${JSON.stringify(wantRole || 'element')}, name: ${JSON.stringify(meta.name)}, nth } to disambiguate.)`;
+    }
+  }
+  const tail = recoveryHint || 'Take a new browser_snapshot.';
+  return `Element ${ref}${wasClause} is no longer on the page. ${tail}${disambig}`;
+};
+
 const resolveBackendNodeIdForTarget = async (tab, target, ref) => {
   if (typeof target.backendNodeId === 'number') return target.backendNodeId;
   if (typeof target.shadowId === 'number' && !target.sessionId) {
     const resolvedId = await resolveShadowBackendNodeId(tab, target.shadowId);
     if (typeof resolvedId === 'number') return resolvedId;
   }
-  throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+  throw new Error(formatDetachedRefError(tab, ref, target?.meta));
 };
 
 const resolveObjectForTarget = async (tab, target, ref) => {
@@ -1268,7 +1389,7 @@ const resolveObject = async (tab, backendNodeId, ref, sessionId = null) => {
     if (!object?.objectId) throw new Error('no object');
     return object.objectId;
   } catch {
-    throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+    throw new Error(formatDetachedRefError(tab, ref));
   }
 };
 
@@ -1468,7 +1589,7 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false, allowRecov
       if (shadowRes.detached) {
         const recoveredPoint = await tryRecover();
         if (recoveredPoint) return recoveredPoint;
-        throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+        throw new Error(formatDetachedRefError(tab, ref, target?.meta));
       }
       if (shadowRes.covered) {
         throw new Error(
@@ -1511,7 +1632,7 @@ const elementPointForRef = async (tab, ref, { checkOcclusion = false, allowRecov
         if (res?.detached) {
           const recoveredPoint = await tryRecover();
           if (recoveredPoint) return recoveredPoint;
-          throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+          throw new Error(formatDetachedRefError(tab, ref, target?.meta));
         }
         if (res?.covered) {
           throw new Error(
@@ -2465,7 +2586,7 @@ export const scrollAction = async (tab, args) => {
           res = await shadowScrollIntoView(tab, target.shadowId);
         }
       }
-      if (res?.detached) throw new Error(`Element ${resolved.ref} is no longer on the page. Take a new browser_snapshot.`);
+      if (res?.detached) throw new Error(formatDetachedRefError(tab, resolved.ref, target?.meta));
       if (res?.ok) {
         markShadowEngineDirty(tab);
         invalidateCompositorFrames(tab);
@@ -2798,10 +2919,15 @@ export const pressKey = async (tab, combo) => {
     ...(desc.windowsVirtualKeyCode ? { windowsVirtualKeyCode: desc.windowsVirtualKeyCode, nativeVirtualKeyCode: desc.windowsVirtualKeyCode } : {}),
     modifiers: mask,
   };
+  const isSelectAllShortcut =
+    String(keyCode || '').toLowerCase() === 'a' &&
+    modifiers.length === 1 &&
+    (modifiers[0] === 'meta' || modifiers[0] === 'control');
   await tab.cdp.send('Input.dispatchKeyEvent', {
     ...base,
     type: char !== null && desc.text ? 'keyDown' : 'rawKeyDown',
     ...(char !== null && desc.text ? { text: desc.text, unmodifiedText: desc.text } : {}),
+    ...(isSelectAllShortcut ? { commands: ['selectAll'] } : {}),
   });
   await tab.cdp.send('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 };
@@ -2819,30 +2945,109 @@ export const pressAction = async (tab, args) => {
 };
 
 const EDITABLE_CHECK = `function (clear) {
-  const el = this;
+  const rawEl = this;
   const blocked = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden'];
-  const editable =
-    el.isContentEditable ||
-    el.tagName === 'TEXTAREA' ||
-    (el.tagName === 'INPUT' && !blocked.includes((el.type || '').toLowerCase()));
-  if (!editable) return { ok: false, tag: el.tagName.toLowerCase(), type: el.type || '' };
-  if (el.disabled || el.readOnly) return { ok: false, disabled: true, tag: el.tagName.toLowerCase() };
-  el.focus();
+  const isDirectEditable = (node) =>
+    Boolean(
+      node &&
+        node.nodeType === 1 &&
+        (node.isContentEditable ||
+          node.tagName === 'TEXTAREA' ||
+          (node.tagName === 'INPUT' && !blocked.includes((node.type || '').toLowerCase())))
+    );
+  const isCodeEditorEl = (node) => {
+    try {
+      return Boolean(
+        node &&
+          typeof node.closest === 'function' &&
+          node.closest('.monaco-editor, .CodeMirror, .cm-editor, [data-codemirror], [data-monaco]')
+      );
+    } catch {
+      return false;
+    }
+  };
+  const resolveEditable = (root) => {
+    if (isDirectEditable(root)) return root;
+    const roots = [root];
+    if (root && root.shadowRoot) roots.push(root.shadowRoot);
+    const editorSelectors = [
+      '.cm-content[contenteditable="true"]',
+      '.cm-content[contenteditable=""]',
+      'textarea.inputarea',
+      '.CodeMirror textarea',
+      '[role="textbox"][contenteditable="true"]',
+      '[role="textbox"][contenteditable=""]',
+    ];
+    for (const sr of roots) {
+      if (!sr || typeof sr.querySelector !== 'function') continue;
+      for (const sel of editorSelectors) {
+        try {
+          const hit = sr.querySelector(sel);
+          if (hit && isDirectEditable(hit) && !hit.disabled && !hit.readOnly) return hit;
+        } catch {}
+      }
+    }
+    const candidates = [];
+    for (const sr of roots) {
+      if (!sr || typeof sr.querySelectorAll !== 'function') continue;
+      let list;
+      try {
+        list = sr.querySelectorAll('textarea, input, [contenteditable="true"], [contenteditable=""]');
+      } catch {
+        continue;
+      }
+      for (let i = 0; i < list.length; i += 1) {
+        const c = list[i];
+        if (!isDirectEditable(c)) continue;
+        if (c.isContentEditable && c.parentElement && c.parentElement.isContentEditable) continue;
+        candidates.push(c);
+      }
+    }
+    if (candidates.length === 0) return null;
+    const enabled = candidates.filter((c) => !c.disabled && !c.readOnly);
+    const pool = enabled.length > 0 ? enabled : candidates;
+    const visible = pool.filter((c) => {
+      try {
+        const r = c.getBoundingClientRect ? c.getBoundingClientRect() : null;
+        return Boolean(r && (r.width > 0 || r.height > 0));
+      } catch {
+        return true;
+      }
+    });
+    if (visible.length === 1) return visible[0];
+    if (pool.length === 1) return pool[0];
+    return visible[0] || pool[0] || null;
+  };
+  const el = resolveEditable(rawEl) || rawEl;
+  const editable = isDirectEditable(el);
+  if (!editable) return { ok: false, tag: (el.tagName || '').toLowerCase(), type: el.type || '' };
+  if (el.disabled || el.readOnly) return { ok: false, disabled: true, tag: (el.tagName || '').toLowerCase() };
+  try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+  const isCodeEditor = isCodeEditorEl(el) || isCodeEditorEl(rawEl);
   if (clear) {
-    if (typeof el.select === 'function' && 'value' in el) {
-      el.select();
-    } else {
+    if (!isCodeEditor && typeof el.select === 'function' && 'value' in el) {
+      try { el.select(); } catch {}
+      if (typeof el.setSelectionRange === 'function') {
+        try { el.setSelectionRange(0, String(el.value ?? '').length); } catch {}
+      }
+    } else if (!isCodeEditor && el.isContentEditable) {
       const range = document.createRange();
       range.selectNodeContents(el);
       const selection = getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
     }
-  } else if ('value' in el && typeof el.setSelectionRange === 'function') {
+  } else if (!isCodeEditor && 'value' in el && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
   }
   const isPassword = el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password';
-  return { ok: true, isPassword };
+  return {
+    ok: true,
+    isPassword,
+    isContentEditable: Boolean(el.isContentEditable),
+    isCodeEditor,
+    tag: (el.tagName || '').toLowerCase(),
+  };
 }`;
 
 const fillTextField = async (tab, { ref, text, clear = false, secretTyped = false, allowRecovery = true }) => {
@@ -2864,7 +3069,7 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
     if (prep?.detached) {
       const recovered = await tryRecover();
       if (recovered) return recovered;
-      throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+      throw new Error(formatDetachedRefError(tab, ref, target?.meta));
     }
     if (prep) {
       check = prep;
@@ -2904,16 +3109,24 @@ const fillTextField = async (tab, { ref, text, clear = false, secretTyped = fals
     void stopCompositorStream(tab).catch(() => {});
   }
   tab.markAgentInput?.();
+  const needsSelectAllShortcut = Boolean(clear && (check.isCodeEditor || check.isContentEditable));
   if (hasWebContents(tab)) {
     const wc = tab.view.webContents;
+    if (needsSelectAllShortcut) {
+      await pressKey(tab, 'CmdOrCtrl+a');
+      await pressKey(tab, 'Backspace');
+    }
     if (text) {
       await wc.insertText(text);
-    } else if (clear) {
+    } else if (clear && !needsSelectAllShortcut) {
       wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
       wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
     }
   } else {
-    if (clear) {
+    if (needsSelectAllShortcut) {
+      await pressKey(tab, 'CmdOrCtrl+a');
+      await pressKey(tab, 'Backspace');
+    } else if (clear) {
       await pressKey(tab, 'Backspace');
     }
     if (text) {
@@ -3902,7 +4115,7 @@ const selectFieldOptions = async (tab, { ref, values, allowRecovery = true }) =>
     if (shadowRes?.detached) {
       const recovered = await tryRecover();
       if (recovered) return recovered;
-      throw new Error(`Element ${ref} is no longer on the page. Take a new browser_snapshot.`);
+      throw new Error(formatDetachedRefError(tab, ref, target?.meta));
     }
     if (shadowRes) {
       if (!shadowRes.ok) {
@@ -4110,7 +4323,8 @@ export const fillAction = async (tab, args) => {
       throw new Error('Each entry in `fields` needs a `ref` or semantic target (`query`/`role`/`name`).');
     }
     if (typeof field.ref === 'string' && field.ref.trim()) {
-      resolvedFields.push(field);
+      const recovered = await resolveExplicitRefWithRecovery(tab, field.ref);
+      resolvedFields.push(recovered.ref !== field.ref.trim() ? { ...field, ref: recovered.ref } : field);
       continue;
     }
     const kind =
@@ -4274,7 +4488,8 @@ export const fillAction = async (tab, args) => {
   if (!tab.dialog) {
     let submitResolved = null;
     if (typeof args.submit_ref === 'string' && args.submit_ref.trim()) {
-      submitResolved = { ref: args.submit_ref.trim(), matchedLabel: null };
+      const recoveredSubmit = await resolveExplicitRefWithRecovery(tab, args.submit_ref);
+      submitResolved = { ref: recoveredSubmit.ref, matchedLabel: recoveredSubmit.matchedLabel };
     } else if (hasSubmitQuery) {
       submitResolved = await resolveRefOrSemantic(
         tab,

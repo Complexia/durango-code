@@ -20,16 +20,25 @@ import {
   createChromeBridge,
 } from '../src/main/browser/chrome-bridge.js';
 import {
+  classifyBodyCaptureEligibility,
   createInFlightNetworkTracker,
   extractJsonPath,
+  formatBodyUnavailableNote,
   formatCapturedNetworkOutput,
   isCapturableJsonResponse,
   parseAndScrubResponseBody,
+  parseAndScrubTextResponseBody,
   queryCapturedNetwork,
   redactJsonSecrets,
   sanitizeCapturedUrl,
   summarizeJsonShape,
 } from '../src/main/browser/network-capture.js';
+import {
+  CLIPBOARD_BINDING_NAME,
+  CLIPBOARD_INSTALL_SOURCE,
+  formatClipboardResult,
+  normalizeCapturedClipboard,
+} from '../src/main/browser/clipboard-capture.js';
 import {
   SHADOW_RUNTIME_SOURCE,
   SHADOW_WORLD_NAME,
@@ -865,7 +874,7 @@ try {
         runtime: {
           id: DURANGO_CHROME_EXTENSION_ID,
           lastError: null,
-          getManifest: () => ({ version: '1.2.4' }),
+          getManifest: () => ({ version: '1.2.5' }),
           connectNative: () => {
             const p = {
               posted: [],
@@ -931,6 +940,9 @@ try {
           sendCommand: async (_target, method, params) => {
             if (method === 'Network.getResponseBody' && params?.requestId === 'doc-json-1') {
               return { body: JSON.stringify({ url: 'https://httpbin.org/get', 'x-algolia-api-key': 'alg-secret' }) };
+            }
+            if (method === 'Network.getResponseBody' && params?.requestId === 'post-201-req') {
+              return { body: JSON.stringify({ createdId: 'item_201', token: 'ghp_' + '1234567890abcdef'.repeat(2) + '1234' }) };
             }
             return { ok: true };
           },
@@ -1003,6 +1015,56 @@ try {
     assert.equal(docEntry.jsonBody?.url, 'https://httpbin.org/get');
     assert.equal(docEntry.jsonBody?.['x-algolia-api-key'], '[redacted]');
 
+    // POST 201 with Content-Type header + empty mimeType is captured cleanly; clipboard binding respects Take Over!
+    emitDbg('Network.requestWillBeSent', {
+      requestId: 'post-201-req',
+      type: 'Fetch',
+      request: { method: 'POST', url: 'https://app.test/api/items' },
+    });
+    emitDbg('Network.responseReceived', {
+      requestId: 'post-201-req',
+      type: 'Fetch',
+      response: {
+        status: 201,
+        statusText: 'Created',
+        mimeType: '',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        url: 'https://app.test/api/items',
+      },
+    });
+    emitDbg('Network.loadingFinished', { requestId: 'post-201-req', encodedDataLength: 64 });
+    await sleep(30);
+    mockWsInstance.deliver({
+      id: 12,
+      method: 'get_telemetry',
+      params: { tabId: wsAgentTabId, kind: 'network', requestId: 'post-201-req' },
+    });
+    await sleep(20);
+    const post201Tel = mockWsInstance.sent.find((m) => m.id === 12);
+    assert.equal(post201Tel?.ok, true);
+    const post201Entry = post201Tel.result.entries.find((e) => e.requestId === 'post-201-req');
+    assert.equal(post201Entry?.hasJsonBody, true, 'background.js captured POST 201 JSON body via Content-Type header');
+    assert.equal(post201Entry?.jsonBody?.createdId, 'item_201');
+    assert.equal(post201Entry?.jsonBody?.token, '[redacted]');
+
+    // Clipboard binding forwarded with secrets scrubbed while agent controls tab
+    const sentBeforeClip = mockWsInstance.sent.length;
+    const fakeGhTok = 'ghp_' + '1234567890abcdef'.repeat(2) + '1234';
+    emitDbg('Runtime.bindingCalled', {
+      name: '__durangoClipboardCapture',
+      payload: JSON.stringify({
+        seq: 1,
+        text: `id,tok\n1,${fakeGhTok}`,
+        source: 'clipboard.writeText',
+      }),
+    });
+    await sleep(15);
+    const clipForwarded = mockWsInstance.sent
+      .slice(sentBeforeClip)
+      .find((m) => m.event === 'cdp_event' && m.method === 'Runtime.bindingCalled' && m.params?.name === '__durangoClipboardCapture');
+    assert.ok(clipForwarded, 'background.js forwards __durangoClipboardCapture while agent controls tab');
+    assert.ok(!clipForwarded.params.payload.includes(fakeGhTok), 'background.js scrubs secrets from clipboard binding payload');
+
     // Trigger Take Over from popup and immediately deliver mutating CDP over WS in the SAME tick!
     const popupDone = new Promise((resolve) => {
       msgListeners[0]({ type: 'popup_set_controller', tabId: wsAgentTabId, controller: 'user' }, {}, resolve);
@@ -1017,6 +1079,18 @@ try {
     const blockedWsReply = mockWsInstance.sent.find((m) => m.id === 2);
     assert.equal(blockedWsReply?.ok, false, 'Take Over synchronously blocks mutating RPC over Direct Localhost WS');
     assert.match(blockedWsReply?.error, /user is controlling/);
+
+    // Clipboard binding MUST NOT forward once user has Taken Over the tab
+    const sentAfterTakeOver = mockWsInstance.sent.length;
+    emitDbg('Runtime.bindingCalled', {
+      name: '__durangoClipboardCapture',
+      payload: JSON.stringify({ seq: 2, text: 'private-user-copy', source: 'clipboard.writeText' }),
+    });
+    await sleep(15);
+    const leakedClip = mockWsInstance.sent
+      .slice(sentAfterTakeOver)
+      .find((m) => m.event === 'cdp_event' && m.params?.name === '__durangoClipboardCapture');
+    assert.equal(leakedClip, undefined, 'background.js drops clipboard binding events during Take Over');
   }
 
   // =========================================================================
@@ -1569,6 +1643,75 @@ try {
     ]);
     assert.equal(ceFallback.results[0].fallback, true);
     assert.equal(ceFallback.results[0].reason, 'contenteditable');
+
+    // Multi-line React-controlled <textarea> + wrapper resolution + code editor fallback
+    {
+      const trackerVals = [];
+      const dispatchedEvents = [];
+      const notesTa = dom.makeNode('textarea', { attrs: { 'aria-label': 'Release Notes' }, value: 'old line' });
+      notesTa._valueTracker = {
+        setValue(v) {
+          trackerVals.push(v);
+        },
+      };
+      notesTa.dispatchEvent = (ev) => {
+        dispatchedEvents.push(ev.type);
+      };
+      notesTa.closest = () => null;
+      notesTa.ownerDocument = { defaultView: isolatedCtx };
+
+      const taWrapper = dom.makeNode('div', { attrs: { role: 'textbox', 'aria-label': 'Wrapped Notes' } });
+      taWrapper.isContentEditable = false;
+      taWrapper.closest = () => null;
+      taWrapper.querySelector = () => null;
+      taWrapper.querySelectorAll = () => [notesTa];
+
+      const cmWrapper = dom.makeNode('div', { attrs: { class: 'cm-editor', role: 'textbox', 'aria-label': 'Code Editor' } });
+      cmWrapper.isContentEditable = false;
+      cmWrapper.closest = (sel) => (String(sel).includes('.cm-editor') ? cmWrapper : null);
+      const cmContent = dom.makeNode('div', { attrs: { class: 'cm-content', contenteditable: 'true' } });
+      cmContent.isContentEditable = true;
+      cmContent.closest = (sel) => (String(sel).includes('.cm-editor') ? cmWrapper : null);
+      cmWrapper.querySelector = (sel) => (String(sel).includes('.cm-content') ? cmContent : null);
+      cmWrapper.querySelectorAll = () => [cmContent];
+
+      dom.body.appendChild(notesTa);
+      dom.body.appendChild(taWrapper);
+      dom.body.appendChild(cmWrapper);
+      dom.triggerMutation(dom.body, [notesTa, taWrapper, cmWrapper]);
+
+      const snapMulti = await snapshotTab(shadowTab, { preserveRefs: true });
+      const notesRef = snapMulti.text.match(/textbox "Release Notes" \[ref=(e\d+)\]/)?.[1];
+      const wrappedRef = snapMulti.text.match(/textbox "Wrapped Notes" \[ref=(e\d+)\]/)?.[1];
+      const cmRef = snapMulti.text.match(/textbox "Code Editor" \[ref=(e\d+)\]/)?.[1];
+      assert.ok(notesRef && wrappedRef && cmRef, `expected textarea/wrapper/cm refs in:\n${snapMulti.text}`);
+
+      const notesSid = resolveRef(shadowTab.refs, notesRef).shadowId;
+      const wrappedSid = resolveRef(shadowTab.refs, wrappedRef).shadowId;
+      const cmSid = resolveRef(shadowTab.refs, cmRef).shadowId;
+
+      const multiRes = await shadowFillBatch(shadowTab, [
+        { ref: notesRef, sid: notesSid, kind: 'text', value: 'Line 1\nLine 2\nLine 3', clear: true },
+      ]);
+      assert.equal(multiRes.results[0].ok, true);
+      assert.equal(notesTa.value, 'Line 1\nLine 2\nLine 3');
+      assert.equal(trackerVals[0], 'old line', 'React _valueTracker notified with previous value');
+      assert.ok(dispatchedEvents.includes('input') && dispatchedEvents.includes('change'));
+
+      // Wrapper container resolves into inner <textarea> cleanly without Illegal invocation
+      const wrapRes = await shadowFillBatch(shadowTab, [
+        { ref: wrappedRef, sid: wrappedSid, kind: 'text', value: 'Wrapped A\nWrapped B', clear: true },
+      ]);
+      assert.equal(wrapRes.results[0].ok, true);
+      assert.equal(notesTa.value, 'Wrapped A\nWrapped B');
+
+      // CodeMirror wrapper falls back cleanly to CDP CmdOrCtrl+a + Backspace + insertText
+      const cmRes = await shadowFillBatch(shadowTab, [
+        { ref: cmRef, sid: cmSid, kind: 'text', value: 'const x = 1;\nconst y = 2;', clear: true },
+      ]);
+      assert.equal(cmRes.results[0].fallback, true);
+      assert.equal(cmRes.results[0].reason, 'contenteditable');
+    }
 
     // 3e. 1-shot renderOverlays ([eN] badges + secret mask over password & tainted fields + viewport metrics) + removeOverlay
     const overlayRes = await shadowRenderOverlays(shadowTab, {
@@ -3396,6 +3539,155 @@ try {
         assert.ok(hoverEvents.length > eventsBeforeSnap, 'snapshotTab re-dispatches mouseMoved for fresh Chrome hover');
         assert.equal(concurrentHoverTab.lastHoverPoint, null, 'lastHoverPoint cleared after re-assertion');
         assert.match(snapAfterHover.text, /name: user2/);
+      }
+
+      // 3. POST 201 / text body capture eligibility + diagnostic reasons + background.js redirect/Take Over guards
+      {
+        assert.deepEqual(
+          classifyBodyCaptureEligibility({ mimeType: '', contentType: 'application/json; charset=utf-8', url: 'https://api.test/items', type: 'Fetch', status: 201 }),
+          { capturable: true, kind: 'json', reason: null }
+        );
+        assert.deepEqual(
+          classifyBodyCaptureEligibility({ mimeType: 'text/csv', url: 'https://api.test/export', type: 'Fetch', status: 200 }),
+          { capturable: true, kind: 'text', reason: null }
+        );
+        assert.deepEqual(
+          classifyBodyCaptureEligibility({ mimeType: 'application/json', url: 'https://api.test/items/1', type: 'Fetch', status: 204 }),
+          { capturable: false, kind: null, reason: 'no_content' }
+        );
+        assert.deepEqual(
+          classifyBodyCaptureEligibility({ mimeType: 'text/event-stream', url: 'https://api.test/stream', type: 'Fetch', status: 200 }),
+          { capturable: false, kind: null, reason: 'streaming' }
+        );
+        const fakeCsvTok = 'ghp_' + '1234567890abcdef'.repeat(2) + '1234';
+        const textRes = parseAndScrubTextResponseBody(`id,secret\n1,${fakeCsvTok}`);
+        assert.equal(textRes.ok, true);
+        assert.ok(!textRes.text.includes(fakeCsvTok));
+        assert.match(formatBodyUnavailableNote({ status: 204, bodyUnavailableReason: 'no_content' }), /HTTP 204 has no response body/);
+        assert.match(formatBodyUnavailableNote({ status: 201, bodyUnavailableReason: 'body_too_large', bodyUnavailableDetail: '400 KiB' }), /exceeded 256 KiB capture cap \(400 KiB\)/);
+        assert.match(formatBodyUnavailableNote({ status: 201, bodyUnavailableReason: 'page_navigated' }), /page navigated/);
+      }
+
+      // 4. Stale snapshot ref history hints & unambiguous recovery
+      {
+        const refs = createRefState();
+        const alloc1 = beginRefGeneration(refs);
+        const oldRef = alloc1(101, { role: 'button', name: 'Save Draft' });
+        const alloc2 = beginRefGeneration(refs);
+        alloc2(202, { role: 'button', name: 'Cancel' });
+        const stale = resolveRef(refs, oldRef);
+        assert.equal(stale.ok, false);
+        assert.equal(stale.staleKind, 'older_snapshot');
+        assert.equal(stale.lastKnownMeta?.role, 'button');
+        assert.equal(stale.lastKnownMeta?.name, 'Save Draft');
+        assert.match(stale.reason, /\(was button "Save Draft"\)/);
+        assert.match(stale.reason, /\{ role: "button", name: "Save Draft" \}/);
+        assert.match(stale.reason, /waitFor\(\{ textGone:/);
+      }
+
+      // 5. Sandboxed clipboard capture in-page interceptor (writeText unfocused fallback, write ClipboardItem,
+      //    execCommand copy, copy event setData, zero enumerable window globals, secret redaction)
+      {
+        const bindingEvents = [];
+        const listeners = {};
+        const fakeTextarea = { tagName: 'TEXTAREA', value: 'col1,col2\n1,2', selectionStart: 0, selectionEnd: 13 };
+        const fakeWin = {
+          getSelection: () => ({ toString: () => 'selected text' }),
+          [CLIPBOARD_BINDING_NAME]: (payload) => bindingEvents.push(payload),
+        };
+        const fakeDoc = {
+          activeElement: fakeTextarea,
+          addEventListener: (evt, fn) => {
+            (listeners[evt] ||= []).push(fn);
+          },
+          execCommand: (cmd) => {
+            if (cmd === 'copy') {
+              // Simulate unfocused background tab where native execCommand('copy') returns false
+              return false;
+            }
+            return false;
+          },
+        };
+        const fakeNav = {
+          clipboard: {
+            writeText: () => Promise.reject(new Error('NotAllowedError: Document is not focused')),
+            write: () => Promise.reject(new Error('NotAllowedError: Document is not focused')),
+          },
+        };
+        const clipCtx = vm.createContext({
+          globalThis: fakeWin,
+          window: fakeWin,
+          document: fakeDoc,
+          navigator: fakeNav,
+          Symbol,
+          Object,
+          Array,
+          Promise,
+          JSON,
+          Date,
+          String,
+          Number,
+          Boolean,
+          RegExp,
+        });
+        const keysBefore = new Set(Object.keys(fakeWin));
+        keysBefore.delete(CLIPBOARD_BINDING_NAME);
+        const installed = vm.runInContext(CLIPBOARD_INSTALL_SOURCE, clipCtx);
+        assert.equal(installed.ok, true);
+        assert.equal(CLIPBOARD_BINDING_NAME in fakeWin, false, 'transient CDP binding deleted from globalThis');
+        assert.deepEqual(Object.keys(fakeWin), [...keysBefore], 'zero enumerable globals leaked onto window');
+
+        // 5a. writeText succeeds even when native navigator.clipboard.writeText rejects (unfocused tab)
+        const fakeStripeTok = 'sk_live_' + 'clip_secret_1234567890';
+        await fakeNav.clipboard.writeText(JSON.stringify({ rows: [1, 2, 3], token: fakeStripeTok }));
+        assert.equal(bindingEvents.length, 1);
+        const norm1 = normalizeCapturedClipboard(JSON.parse(bindingEvents[0]));
+        assert.equal(norm1.captured, true);
+        assert.equal(norm1.isJson, true);
+        assert.deepEqual(norm1.json.rows, [1, 2, 3]);
+        assert.equal(norm1.json.token, '[redacted]');
+        assert.equal(norm1.source, 'clipboard.writeText');
+        const formatted1 = formatClipboardResult(norm1, { tabId: 't1', path: 'rows', offset: 1, limit: 2 });
+        assert.match(formatted1.text, /Captured clipboard \(clipboard\.writeText/);
+        assert.deepEqual(formatted1.data.json, [2, 3]);
+
+        // 5b. navigator.clipboard.write with ClipboardItem
+        await fakeNav.clipboard.write([
+          {
+            types: ['text/plain'],
+            getType: async () => ({ text: async () => 'a,b\n3,4' }),
+          },
+        ]);
+        assert.equal(bindingEvents.length, 2);
+        const norm2 = normalizeCapturedClipboard(JSON.parse(bindingEvents[1]));
+        assert.equal(norm2.text, 'a,b\n3,4');
+        assert.equal(norm2.source, 'clipboard.write');
+
+        // 5c. execCommand('copy') fallback returns true & captures textarea selection even when unfocused
+        const copiedOk = fakeDoc.execCommand('copy');
+        assert.equal(copiedOk, true, 'execCommand copy reports true when sandbox captured text');
+        assert.equal(bindingEvents.length, 3);
+        const norm3 = normalizeCapturedClipboard(JSON.parse(bindingEvents[2]));
+        assert.equal(norm3.text, 'col1,col2\n1,2');
+        assert.equal(norm3.source, 'execCommand.copy');
+
+        // 5d. copy event clipboardData.setData capture
+        let customWritten = null;
+        const fakeEvt = {
+          clipboardData: {
+            setData: (fmt, val) => {
+              customWritten = { fmt, val };
+            },
+          },
+        };
+        for (const fn of listeners.copy || []) fn(fakeEvt);
+        fakeEvt.clipboardData.setData('text/plain', '{"exported":true}');
+        assert.equal(customWritten?.val, '{"exported":true}');
+        assert.equal(bindingEvents.length, 4);
+        const norm4 = normalizeCapturedClipboard(JSON.parse(bindingEvents[3]));
+        assert.equal(norm4.isJson, true);
+        assert.equal(norm4.json.exported, true);
+        assert.equal(norm4.source, 'copy-event');
       }
     }
   }

@@ -57,7 +57,10 @@ const NON_JSON_EXT_RE =
   /\.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|css|m?js|cjs|map|mp4|webm|mp3|wav|ogg|pdf|zip)(?:\?|$)/i;
 
 const NON_JSON_MIME_RE =
-  /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm)/i;
+  /^(?:image\/|font\/|audio\/|video\/|text\/html|text\/css|text\/javascript|application\/javascript|application\/x-javascript|application\/octet-stream|application\/wasm|application\/pdf|application\/zip|application\/gzip|application\/x-gzip)/i;
+
+const TEXT_LIKE_MIME_RE =
+  /^(?:text\/plain|text\/csv|text\/tab-separated-values|text\/xml|application\/xml|application\/x-www-form-urlencoded|application\/x-ndjson|application\/ndjson|application\/json-seq)$/i;
 
 const GRAPHQL_URL_RE = /\/graphql(?:\b|\/|\?|$)/i;
 
@@ -72,7 +75,10 @@ const isOpaqueLongValue = (value) => {
   return s.length >= OPAQUE_PARAM_MIN_LEN && !/\s/.test(s);
 };
 
-const scrubStringInternal = (text, redactString) => {
+const INLINE_SECRET_TOKEN_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9_]{12,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g;
+
+export const scrubCapturedText = (text, redactString) => {
   let out = String(text ?? '');
   if (out.includes('dsr_')) {
     out = out.replace(DSR_REF_RE, '[redacted]');
@@ -80,12 +86,15 @@ const scrubStringInternal = (text, redactString) => {
   if (/bearer\s/i.test(out)) {
     out = out.replace(BEARER_VALUE_RE, '$1 [redacted]');
   }
+  out = out.replace(INLINE_SECRET_TOKEN_RE, '[redacted]');
   if (typeof redactString === 'function') {
     const next = redactString(out);
     if (typeof next === 'string') out = next;
   }
   return out;
 };
+
+const scrubStringInternal = scrubCapturedText;
 
 const sanitizeQueryPairs = (rawQuery, redactString) => {
   if (!rawQuery) return '';
@@ -157,41 +166,84 @@ export const sanitizeCapturedUrl = (url, { redactString } = {}) => {
   }
 };
 
-export const isCapturableJsonResponse = ({ mimeType, url, type, status } = {}) => {
-  if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) return false;
-  if (status === 204 || status === 304) return false;
+const normalizeMime = (mimeType, contentType) => {
+  const primary = String(mimeType ?? '').split(';')[0].trim().toLowerCase();
+  if (primary) return primary;
+  return String(contentType ?? '').split(';')[0].trim().toLowerCase();
+};
+
+const isJsonMime = (mime) =>
+  mime === 'application/json' ||
+  mime === 'text/json' ||
+  mime === 'application/graphql-response+json' ||
+  mime === 'application/x-ndjson' ||
+  mime === 'application/ndjson' ||
+  mime === 'application/json-seq' ||
+  mime.endsWith('+json');
+
+export const classifyBodyCaptureEligibility = ({ mimeType, contentType, url, type, status } = {}) => {
+  if (typeof status !== 'number' || !Number.isFinite(status) || status < 100) {
+    return { capturable: false, kind: null, reason: 'pending' };
+  }
+  if (status === 204 || status === 304) {
+    return { capturable: false, kind: null, reason: 'no_content' };
+  }
 
   const resourceType = String(type ?? '').trim().toLowerCase();
   const isDocument = resourceType === 'document';
-  if (resourceType && resourceType !== 'fetch' && resourceType !== 'xhr' && !isDocument) return false;
+  const isFetchLike = !resourceType || resourceType === 'fetch' || resourceType === 'xhr';
+  const isOther = resourceType === 'other';
+  if (!isFetchLike && !isDocument && !isOther) {
+    return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+  }
 
   const urlStr = String(url ?? '');
   if (urlStr) {
-    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) return false;
-    if (NON_JSON_EXT_RE.test(urlStr)) return false;
+    if (ANALYTICS_OR_BEACON_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'analytics_or_beacon' };
+    }
+    if (NON_JSON_EXT_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+    }
+    if (STREAMING_URL_RE.test(urlStr)) {
+      return { capturable: false, kind: null, reason: 'streaming' };
+    }
   }
 
-  const mime = String(mimeType ?? '').split(';')[0].trim().toLowerCase();
+  const mime = normalizeMime(mimeType, contentType);
+  if (mime === 'text/event-stream') {
+    return { capturable: false, kind: null, reason: 'streaming' };
+  }
   if (mime) {
-    if (NON_JSON_MIME_RE.test(mime)) return false;
-    if (
-      mime === 'application/json' ||
-      mime === 'text/json' ||
-      mime === 'application/graphql-response+json' ||
-      mime.endsWith('+json')
-    ) {
-      return true;
+    if (NON_JSON_MIME_RE.test(mime)) {
+      return { capturable: false, kind: null, reason: 'binary_or_non_text' };
+    }
+    if (isJsonMime(mime)) {
+      return { capturable: true, kind: 'json', reason: null };
     }
   }
 
   // Only treat GraphQL URLs without a JSON MIME type as capturable for XHR/Fetch,
   // never for HTML Document navigations that happen to live at a /graphql path.
   if (!isDocument && urlStr && GRAPHQL_URL_RE.test(urlStr)) {
-    return true;
+    return { capturable: true, kind: 'json', reason: null };
   }
 
-  return false;
+  // Capture text-like or unspecified-MIME Fetch/XHR responses too (many APIs return
+  // JSON with `text/plain` or omit `response.mimeType`, and non-JSON text/CSV responses
+  // are useful when explicitly inspecting a request body).
+  if (isFetchLike && (!mime || TEXT_LIKE_MIME_RE.test(mime) || mime.startsWith('text/'))) {
+    return { capturable: true, kind: 'text', reason: null };
+  }
+
+  return { capturable: false, kind: null, reason: 'binary_or_non_text' };
 };
+
+export const isCapturableJsonResponse = ({ mimeType, contentType, url, type, status } = {}) =>
+  classifyBodyCaptureEligibility({ mimeType, contentType, url, type, status }).kind === 'json';
+
+export const isCapturableResponseBody = ({ mimeType, contentType, url, type, status } = {}) =>
+  classifyBodyCaptureEligibility({ mimeType, contentType, url, type, status }).capturable === true;
 
 export const redactJsonSecrets = (value, { redactString } = {}) => {
   const seen = new WeakSet();
@@ -357,10 +409,48 @@ export const parseAndScrubResponseBody = (
   }
   const byteLength = Buffer.byteLength(jsonText, 'utf8');
   if (byteLength > maxBodyBytes) {
-    return { ok: false, reason: 'oversized' };
+    return { ok: false, reason: 'oversized', byteLength };
   }
   const shape = summarizeJsonShape(parsed);
   return { ok: true, parsed, jsonText, byteLength, shape };
+};
+
+export const parseAndScrubTextResponseBody = (
+  rawText,
+  { base64Encoded = false, redactString, maxBodyBytes = NETWORK_CAPTURE_MAX_BODY_BYTES } = {}
+) => {
+  if (typeof rawText !== 'string' || rawText.length === 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  let text = rawText;
+  if (base64Encoded) {
+    const estBytes = Math.ceil(rawText.length * 0.75);
+    if (estBytes > maxBodyBytes * 1.15) {
+      return { ok: false, reason: 'oversized', byteLength: estBytes };
+    }
+    try {
+      const buf = Buffer.from(rawText, 'base64');
+      if (buf.length > maxBodyBytes) return { ok: false, reason: 'oversized', byteLength: buf.length };
+      text = buf.toString('utf8');
+    } catch {
+      return { ok: false, reason: 'invalid_base64' };
+    }
+  } else {
+    const rawBytes = Buffer.byteLength(text, 'utf8');
+    if (rawBytes > maxBodyBytes) {
+      return { ok: false, reason: 'oversized', byteLength: rawBytes };
+    }
+  }
+  // Reject binary payloads containing NUL bytes.
+  if (text.includes('\u0000')) {
+    return { ok: false, reason: 'binary_or_non_text' };
+  }
+  const scrubbed = scrubStringInternal(text, redactString);
+  const byteLength = Buffer.byteLength(scrubbed, 'utf8');
+  if (byteLength > maxBodyBytes) {
+    return { ok: false, reason: 'oversized', byteLength };
+  }
+  return { ok: true, text: scrubbed, byteLength };
 };
 
 const parseJsonPathSegments = (dotPath) => {
@@ -425,8 +515,21 @@ const resolveJsonPath = (value, dotPath) => {
 
 export const extractJsonPath = (value, dotPath) => resolveJsonPath(value, dotPath).value;
 
-const formatShapeBadge = (shape, hasJsonBody) => {
-  if (!shape && !hasJsonBody) return '';
+const formatByteSize = (bytes) => {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${n} B`;
+  return `${(n / 1024).toFixed(1)} KiB`;
+};
+
+const formatShapeBadge = (shape, hasJsonBody, { hasTextBody = false, byteLength = null } = {}) => {
+  if (!shape && !hasJsonBody) {
+    if (hasTextBody) {
+      const sz = formatByteSize(byteLength);
+      return sz ? `[TEXT: ${sz}]` : '[TEXT]';
+    }
+    return '';
+  }
   if (!shape) return '[JSON]';
   if (typeof shape.rowCount === 'number') {
     const unit = shape.rowCount === 1 ? 'row' : 'rows';
@@ -446,13 +549,82 @@ const formatShapeBadge = (shape, hasJsonBody) => {
 
 const getEntryBody = (entry, redactString) => {
   if (entry.jsonBody !== undefined) {
-    return { hasBody: true, value: redactJsonSecrets(entry.jsonBody, { redactString }) };
+    return { hasBody: true, kind: 'json', value: redactJsonSecrets(entry.jsonBody, { redactString }) };
   }
   if (typeof entry.jsonText === 'string' && entry.jsonText) {
     const res = parseAndScrubResponseBody(entry.jsonText, { redactString });
-    if (res.ok) return { hasBody: true, value: res.parsed };
+    if (res.ok) return { hasBody: true, kind: 'json', value: res.parsed };
   }
-  return { hasBody: false, value: undefined };
+  if (typeof entry.textBody === 'string') {
+    return { hasBody: true, kind: 'text', text: scrubStringInternal(entry.textBody, redactString) };
+  }
+  return { hasBody: false, kind: null, value: undefined, text: undefined };
+};
+
+export const inferBodyUnavailableReason = (entry = {}) => {
+  if (typeof entry.bodyUnavailableReason === 'string' && entry.bodyUnavailableReason.trim()) {
+    return {
+      reason: entry.bodyUnavailableReason.trim(),
+      detail: typeof entry.bodyUnavailableDetail === 'string' ? entry.bodyUnavailableDetail.trim() : '',
+    };
+  }
+  if (entry.failed && (entry.status === null || entry.status === undefined)) {
+    return { reason: 'failed', detail: entry.errorText || 'network request failed' };
+  }
+  if (entry.status === null || entry.status === undefined) {
+    return { reason: 'pending', detail: 'request is still in flight' };
+  }
+  const elig = classifyBodyCaptureEligibility({
+    mimeType: entry.mimeType,
+    contentType: entry.responseContentType || entry.contentType,
+    url: entry.url,
+    type: entry.type,
+    status: entry.status,
+  });
+  if (!elig.capturable && elig.reason) {
+    return { reason: elig.reason, detail: '' };
+  }
+  return { reason: 'unavailable', detail: '' };
+};
+
+export const formatBodyUnavailableNote = (entry = {}) => {
+  const { reason, detail } = inferBodyUnavailableReason(entry);
+  const mime = normalizeMime(entry.mimeType, entry.responseContentType || entry.contentType);
+  const suffix = detail ? ` (${detail})` : '';
+  switch (reason) {
+    case 'body_too_large':
+    case 'oversized':
+      return `(response body not captured: exceeded ${Math.round(NETWORK_CAPTURE_MAX_BODY_BYTES / 1024)} KiB capture cap${suffix})`;
+    case 'no_content':
+      return `(response body not captured: HTTP ${entry.status ?? 204} has no response body)`;
+    case 'empty':
+      return `(response body empty: 0 bytes${suffix})`;
+    case 'binary_or_non_text':
+      return `(response body not captured: non-text/binary response${mime ? ` "${mime}"` : ''}${entry.type ? ` (${entry.type})` : ''}${suffix})`;
+    case 'streaming':
+      return `(response body not captured: streaming/SSE response${suffix})`;
+    case 'analytics_or_beacon':
+      return `(response body not captured: analytics/beacon endpoint skipped${suffix})`;
+    case 'evicted':
+      return `(response body not captured: evicted from in-memory capture ring buffer${suffix})`;
+    case 'debugger_detached':
+      return `(response body not captured: debugger was detached${suffix})`;
+    case 'page_navigated':
+      return `(response body not captured: page navigated while reading response body${suffix})`;
+    case 'evicted_or_pre_attach':
+      return `(response body not captured: unavailable in browser buffer — request may have completed before debugger attached or been evicted by Chrome${suffix})`;
+    case 'cdp_unavailable':
+      return `(response body not captured: CDP Network.getResponseBody failed${suffix})`;
+    case 'pending':
+      return `(response body not captured: request is still in flight${suffix})`;
+    case 'failed':
+      return `(response body not captured: request failed${suffix})`;
+    case 'invalid_json':
+    case 'non_json':
+      return `(response body not captured: response was not valid JSON${suffix})`;
+    default:
+      return `(response body not captured${suffix ? `: ${detail}` : ': body was not buffered by the browser debugger'})`;
+  }
 };
 
 export const queryCapturedNetwork = (
@@ -533,7 +705,22 @@ export const queryCapturedNetwork = (
       rawEntry.hasJsonBody === true ||
       rawEntry.jsonBody !== undefined ||
       typeof rawEntry.jsonText === 'string';
-    if (jsonOnly === true && !hasJson && !isCapturableJsonResponse(rawEntry)) continue;
+    const hasText =
+      !hasJson &&
+      (rawEntry.hasTextBody === true || typeof rawEntry.textBody === 'string');
+    if (
+      jsonOnly === true &&
+      !hasJson &&
+      !isCapturableJsonResponse({
+        mimeType: rawEntry.mimeType,
+        contentType: rawEntry.responseContentType || rawEntry.contentType,
+        url: rawEntry.url,
+        type: rawEntry.type,
+        status: rawEntry.status,
+      })
+    ) {
+      continue;
+    }
 
     let cachedBody = null;
     const ensureBody = () => {
@@ -542,16 +729,23 @@ export const queryCapturedNetwork = (
     };
 
     if (normQuery) {
-      const badge = formatShapeBadge(rawEntry.jsonShape, hasJson);
+      const badge = formatShapeBadge(rawEntry.jsonShape, hasJson, {
+        hasTextBody: hasText,
+        byteLength: rawEntry.byteLength,
+      });
       const metaHaystack = `${entryReqId} ${entryMethod} ${rawEntry.status ?? ''} ${sanitizedUrl} ${badge}`.toLowerCase();
       let matched = metaHaystack.includes(normQuery);
-      if (!matched && hasJson) {
+      if (!matched && (hasJson || hasText)) {
         const body = ensureBody();
         if (body.hasBody) {
-          try {
-            matched = JSON.stringify(body.value).toLowerCase().includes(normQuery);
-          } catch {
-            matched = false;
+          if (body.kind === 'text') {
+            matched = String(body.text ?? '').toLowerCase().includes(normQuery);
+          } else {
+            try {
+              matched = JSON.stringify(body.value).toLowerCase().includes(normQuery);
+            } catch {
+              matched = false;
+            }
           }
         }
       }
@@ -564,14 +758,16 @@ export const queryCapturedNetwork = (
       method: entryMethod,
       url: sanitizedUrl,
       hasJsonBody: hasJson,
+      hasTextBody: hasText,
       jsonShape: rawEntry.jsonShape ?? null,
     };
     delete sanitizedEntry.jsonBody;
     delete sanitizedEntry.jsonText;
+    delete sanitizedEntry.textBody;
 
     if (detailMode) {
       const body = ensureBody();
-      if (body.hasBody) {
+      if (body.hasBody && body.kind === 'json') {
         let extracted = body.value;
         let pathFound = true;
         if (normPath) {
@@ -590,6 +786,13 @@ export const queryCapturedNetwork = (
         sanitizedEntry.jsonBody = extracted;
         sanitizedEntry.pathFound = pathFound;
         if (sliceMeta) sanitizedEntry.slice = sliceMeta;
+      } else if (body.hasBody && body.kind === 'text') {
+        sanitizedEntry.textBody = body.text;
+        if (normPath) sanitizedEntry.pathFound = false;
+      } else {
+        const diag = inferBodyUnavailableReason(rawEntry);
+        sanitizedEntry.bodyUnavailableReason = diag.reason;
+        if (diag.detail) sanitizedEntry.bodyUnavailableDetail = scrubStringInternal(diag.detail, redactString);
       }
     }
 
@@ -634,7 +837,10 @@ const formatEntryLine = (entry) => {
         : 'pending';
   const extra = [entry.type, entry.errorText].filter(Boolean).join(' · ');
   const reqPrefix = entry.requestId ? `[${entry.requestId}] ` : '';
-  const badge = formatShapeBadge(entry.jsonShape, entry.hasJsonBody);
+  const badge = formatShapeBadge(entry.jsonShape, entry.hasJsonBody, {
+    hasTextBody: entry.hasTextBody === true || typeof entry.textBody === 'string',
+    byteLength: entry.byteLength,
+  });
   return `${reqPrefix}${entry.method} ${status} ${entry.url}${extra ? ` (${extra})` : ''}${badge ? ` ${badge}` : ''}`;
 };
 
@@ -675,8 +881,14 @@ export const formatCapturedNetworkOutput = (
   if (result.mode === 'detail') {
     const blocks = entries.map((entry) => {
       const header = formatEntryLine(entry);
+      if (entry.jsonBody === undefined && typeof entry.textBody === 'string') {
+        if (filters.path) {
+          return `${header}\n(path "${filters.path}" cannot be extracted from non-JSON text response)\n${entry.textBody}`;
+        }
+        return `${header}\n${entry.textBody}`;
+      }
       if (entry.jsonBody === undefined && entry.pathFound !== false) {
-        return `${header}\n(no captured JSON body)`;
+        return `${header}\n${formatBodyUnavailableNote(entry)}`;
       }
       if (entry.pathFound === false) {
         return `${header}\n(path "${filters.path}" not found in captured JSON body)`;

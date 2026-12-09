@@ -201,6 +201,8 @@ export const checkTabLimits = (tabs, ownerKey) => {
 // Snapshot refs (e1, e2, …) keep counting up across snapshots of a tab, so a
 // ref from an older snapshot never silently resolves to a different element.
 
+const REF_HISTORY_MAX = 500;
+
 export const createRefState = () => ({
   generation: 0,
   next: 1,
@@ -209,11 +211,28 @@ export const createRefState = () => ({
   sessions: new Map(),
   shadowIds: new Map(),
   meta: new Map(),
+  historyMeta: new Map(),
   byNode: new Map(),
   invalidated: null,
   navigatedBefore: 0,
   detachedBefore: 0,
 });
+
+const archiveRefMeta = (refs) => {
+  if (!(refs?.meta instanceof Map) || refs.meta.size === 0) return;
+  if (!(refs.historyMeta instanceof Map)) refs.historyMeta = new Map();
+  for (const [ref, meta] of refs.meta.entries()) {
+    if (!meta || typeof meta !== 'object') continue;
+    const hasSession = Boolean(refs.sessions?.has(ref));
+    refs.historyMeta.delete(ref);
+    refs.historyMeta.set(ref, hasSession ? { ...meta, hasSession: true } : meta);
+  }
+  while (refs.historyMeta.size > REF_HISTORY_MAX) {
+    const oldest = refs.historyMeta.keys().next().value;
+    if (oldest === undefined) break;
+    refs.historyMeta.delete(oldest);
+  }
+};
 
 /** Starts a new snapshot generation; returns an allocator for its refs. */
 export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
@@ -221,6 +240,7 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
   const prevShadowSize = refs.shadowIds?.size ?? 0;
   const shouldPreserve = preserveExisting && !refs.invalidated && (refs.map.size > 0 || prevShadowSize > 0);
   const prevByNode = shouldPreserve ? (refs.byNode ?? new Map()) : null;
+  archiveRefMeta(refs);
   if (!shouldPreserve) {
     refs.first = refs.next;
   }
@@ -293,6 +313,7 @@ export const beginRefGeneration = (refs, { preserveExisting = false } = {}) => {
 };
 
 export const invalidateRefs = (refs, reason) => {
+  archiveRefMeta(refs);
   refs.map = new Map();
   refs.sessions = new Map();
   refs.shadowIds = new Map();
@@ -312,11 +333,38 @@ export const getRefMeta = (refs, ref) => {
   return refs?.meta?.get(value) ?? null;
 };
 
+export const getLastKnownRefMeta = (refs, ref) => {
+  const value = String(ref ?? '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
+  return refs?.meta?.get(value) ?? refs?.historyMeta?.get(value) ?? null;
+};
+
+export const formatLastKnownRefHint = (meta) => {
+  if (!meta || typeof meta !== 'object') return { wasClause: '', recoveryHint: '' };
+  const role = String(meta.role || '').trim();
+  const name = String(meta.name || '').trim();
+  if (!role && !name) return { wasClause: '', recoveryHint: '' };
+  const desc = role && name ? `${role} ${JSON.stringify(name)}` : role || JSON.stringify(name);
+  let targetObj = '';
+  if (role && name) {
+    targetObj = `{ role: ${JSON.stringify(role)}, name: ${JSON.stringify(name)} }`;
+  } else if (name) {
+    targetObj = `{ name: ${JSON.stringify(name)} }`;
+  } else if (role) {
+    targetObj = `{ role: ${JSON.stringify(role)} }`;
+  }
+  return {
+    wasClause: ` (was ${desc})`,
+    recoveryHint: targetObj
+      ? `Use a semantic target like ${targetObj}, wait for async re-renders with waitFor({ textGone: ... }), or take a new browser_snapshot.`
+      : 'Take a new browser_snapshot.',
+  };
+};
+
 /** Resolves a ref to its backendDOMNodeId / shadowId (and optional OOPIF sessionId) or explains why it can't. */
 export const resolveRef = (refs, ref) => {
   const value = String(ref ?? '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
   const match = /^e(\d+)$/.exec(value);
-  if (!match) return { ok: false, reason: `"${ref}" is not a snapshot ref (refs look like e12).` };
+  if (!match) return { ok: false, staleKind: 'invalid', reason: `"${ref}" is not a snapshot ref (refs look like e12).` };
   const hasBackend = refs.map.has(value);
   const hasShadow = Boolean(refs.shadowIds?.has(value));
   if (hasBackend || hasShadow) {
@@ -331,30 +379,55 @@ export const resolveRef = (refs, ref) => {
     };
   }
   const number = Number(match[1]);
-  if (refs.generation === 0) return { ok: false, reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };
+  if (refs.generation === 0) {
+    return { ok: false, staleKind: 'no_snapshot', reason: 'Take a browser_snapshot first; refs come from the latest snapshot.' };
+  }
+  const lastKnownMeta = getLastKnownRefMeta(refs, value);
+  const { wasClause, recoveryHint } = formatLastKnownRefHint(lastKnownMeta);
   if (refs.navigatedBefore > 0 && number < refs.navigatedBefore) {
     return {
       ok: false,
-      reason: `Ref ${value} is stale: the page navigated since that snapshot. Take a new browser_snapshot and use its refs.`,
+      staleKind: 'navigation',
+      ...(lastKnownMeta ? { lastKnownMeta } : {}),
+      reason: `Ref ${value}${wasClause} is stale: the page navigated since that snapshot. Take a new browser_snapshot and use its refs.`,
     };
   }
   if (refs.detachedBefore > 0 && number < refs.detachedBefore) {
     return {
       ok: false,
-      reason: `Ref ${value} is stale: the debugger detached since that snapshot. Take a new browser_snapshot and use its refs.`,
+      staleKind: 'detached',
+      ...(lastKnownMeta ? { lastKnownMeta } : {}),
+      reason: `Ref ${value}${wasClause} is stale: the debugger detached since that snapshot. Take a new browser_snapshot and use its refs.`,
     };
   }
   if (number < refs.first || refs.invalidated) {
-    const why =
+    const staleKind =
       refs.invalidated === 'navigation'
-        ? 'the page navigated since that snapshot'
+        ? 'navigation'
         : refs.invalidated === 'detached'
+          ? 'detached'
+          : 'older_snapshot';
+    const why =
+      staleKind === 'navigation'
+        ? 'the page navigated since that snapshot'
+        : staleKind === 'detached'
           ? 'the debugger detached since that snapshot'
           : 'it came from an older snapshot';
+    const tail =
+      staleKind === 'older_snapshot' && recoveryHint
+        ? recoveryHint
+        : 'Take a new browser_snapshot and use its refs.';
     return {
       ok: false,
-      reason: `Ref ${value} is stale: ${why}. Take a new browser_snapshot and use its refs.`,
+      staleKind,
+      ...(lastKnownMeta ? { lastKnownMeta } : {}),
+      reason: `Ref ${value}${wasClause} is stale: ${why}. ${tail}`,
     };
   }
-  return { ok: false, reason: `Ref ${value} is not in the latest snapshot. Take a new browser_snapshot.` };
+  return {
+    ok: false,
+    staleKind: 'not_in_latest',
+    ...(lastKnownMeta ? { lastKnownMeta } : {}),
+    reason: `Ref ${value}${wasClause} is not in the latest snapshot.${recoveryHint ? ` ${recoveryHint}` : ' Take a new browser_snapshot.'}`,
+  };
 };

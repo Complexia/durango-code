@@ -45,6 +45,7 @@ const ALLOWED_TOOLS = new Set([
   'browser_evaluate',
   'browser_console',
   'browser_network',
+  'browser_clipboard',
   'browser_api',
   'browser_parallel',
   'browser_wait_for',
@@ -99,6 +100,7 @@ const CAMEL_TO_SNAKE = Object.freeze({
   matchQuery: 'match_query',
   promptText: 'prompt_text',
   includeUserTabs: 'include_user_tabs',
+  captureClipboard: 'capture_clipboard',
   fromRef: 'from_ref',
   fromQuery: 'from_query',
   fromRole: 'from_role',
@@ -683,14 +685,20 @@ export const createBrowserReplManager = ({
                 failed: entry.failed === true,
                 ...(entry.errorText ? { errorText: entry.errorText } : {}),
                 hasJsonBody: entry.hasJsonBody === true,
+                hasTextBody: entry.hasTextBody === true,
                 ...(entry.jsonShape ? { shape: entry.jsonShape, jsonShape: entry.jsonShape } : {}),
                 ...(entry.byteLength !== undefined ? { byteLength: entry.byteLength } : {}),
                 ...(entry.slice ? { slice: entry.slice } : {}),
                 ...(entry.pathFound !== undefined ? { pathFound: entry.pathFound } : {}),
+                ...(entry.bodyUnavailableReason ? { bodyUnavailableReason: entry.bodyUnavailableReason } : {}),
+                ...(entry.bodyUnavailableDetail ? { bodyUnavailableDetail: entry.bodyUnavailableDetail } : {}),
               };
               if (entry.jsonBody !== undefined) {
                 mapped.json = entry.jsonBody;
                 mapped.body = entry.jsonBody;
+              } else if (typeof entry.textBody === 'string') {
+                mapped.textBody = entry.textBody;
+                mapped.body = entry.textBody;
               }
               return mapped;
             })
@@ -702,11 +710,41 @@ export const createBrowserReplManager = ({
           totalCount: data?.totalCount ?? entries.length,
           matchedCount: data?.matchedCount ?? entries.length,
         };
-        if (entries.length === 1 && entries[0].json !== undefined) {
-          out.json = entries[0].json;
-          out.body = entries[0].body;
+        if (entries.length === 1) {
+          if (entries[0].json !== undefined) {
+            out.json = entries[0].json;
+            out.body = entries[0].body;
+          } else if (typeof entries[0].textBody === 'string') {
+            out.textBody = entries[0].textBody;
+            out.body = entries[0].textBody;
+          } else if (entries[0].bodyUnavailableReason) {
+            out.bodyUnavailableReason = entries[0].bodyUnavailableReason;
+            if (entries[0].bodyUnavailableDetail) {
+              out.bodyUnavailableDetail = entries[0].bodyUnavailableDetail;
+            }
+          }
         }
         return out;
+      }
+
+      if (toolName === 'browser_clipboard') {
+        const data = scrubbedResult?.data && typeof scrubbedResult.data === 'object' ? scrubbedResult.data : null;
+        return {
+          text: typeof data?.text === 'string' ? data.text : '',
+          summary: text,
+          captured: data?.captured === true,
+          ...(data?.armed === true ? { armed: true } : {}),
+          ...(data?.cleared === true ? { cleared: true } : {}),
+          ...(data?.json !== undefined ? { json: data.json } : {}),
+          isJson: data?.isJson === true,
+          mimeType: data?.mimeType ?? null,
+          source: data?.source ?? null,
+          ts: data?.ts ?? null,
+          byteLength: data?.byteLength ?? 0,
+          truncated: data?.truncated === true,
+          ...(data?.slice ? { slice: data.slice } : {}),
+          ...(data?.pathFound !== undefined ? { pathFound: data.pathFound } : {}),
+        };
       }
 
       if (toolName === 'browser_api') {
@@ -779,7 +817,11 @@ export const createBrowserReplManager = ({
       }
 
       if (TEXT_AND_REFS_TOOLS.has(toolName)) {
-        return { text, refs: parseSnapshotRefs(text) };
+        const out = { text, refs: parseSnapshotRefs(text) };
+        if (toolName === 'browser_click' && scrubbedResult?.data?.clipboard) {
+          out.clipboard = scrubbedResult.data.clipboard;
+        }
+        return out;
       }
 
       if (toolName === 'browser_evaluate') {
@@ -1138,13 +1180,23 @@ export const createBrowserReplManager = ({
       };
       return redactSecrets(result);
     } catch (error) {
-      const errMsg = redactSecrets(error?.message ?? String(error));
+      let errMsg = redactSecrets(error?.message ?? String(error));
+      if (
+        /^(?:ReferenceError:\s*)?(document|window|navigator|location|localStorage|sessionStorage) is not defined\b/.test(
+          errMsg
+        ) &&
+        !/page\.evaluate/.test(errMsg)
+      ) {
+        const cleaned = errMsg.replace(/^ReferenceError:\s*/, '');
+        errMsg = `ReferenceError: ${cleaned} (browser_repl runs in an isolated sandbox outside the page DOM — wrap DOM/window access in \`await page.evaluate(() => ...)\`.)`;
+      }
       const parts = [];
       if (call.logs.length > 0) {
         parts.push(formatLogs(call.logs));
       }
       const isTimeout = error?.code === 'REPL_TIMEOUT';
-      parts.push(isTimeout ? errMsg : `Error: ${errMsg}`);
+      const hasErrorPrefix = /^(?:[A-Z][A-Za-z]*Error): /.test(errMsg);
+      parts.push(isTimeout || hasErrorPrefix ? errMsg : `Error: ${errMsg}`);
 
       // Clean up any tabs newly opened during this failed invocation so failed
       // scripts do not leak orphan browser tabs.

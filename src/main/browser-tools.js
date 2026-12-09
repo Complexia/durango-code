@@ -82,6 +82,13 @@ import {
 } from './browser/ghost-workers.js';
 import { isGhostDomainAllowed } from './browser/ghost-domains.js';
 import { getBrowserCopilotHub, summarizeMutationBlastRadius } from './browser/copilot.js';
+import {
+  CLIPBOARD_CAPTURE_WAIT_MS,
+  armTabClipboardCapture,
+  clearTabClipboardCapture,
+  formatClipboardResult,
+  readTabClipboardCapture,
+} from './browser/clipboard-capture.js';
 import { startCompositorStream, stopCompositorStream } from './browser/compositor-stream.js';
 import { AGENT_TAB_IDLE_CLOSE_MS, USER_OWNER, checkTabCloseAccess, ownerKeyFor } from './browser/policy.js';
 
@@ -312,7 +319,7 @@ export const BROWSER_TOOLS = [
   {
     name: 'browser_click',
     description:
-      'Click an element by its snapshot `ref`, by semantic target (`query`/`role`/`name` — no prior snapshot needed), or at `x`/`y` viewport coordinates (scrolled into view; refused with what covers it if another element would take the click). Returns an updated page outline with refs (same-page refs stay stable).',
+      'Click an element by its snapshot `ref`, by semantic target (`query`/`role`/`name` — preferred across async React re-renders; no prior snapshot needed), or at `x`/`y` viewport coordinates (scrolled into view; refused with what covers it if another element would take the click). Pass `capture_clipboard: true` when clicking SPA "Copy JSON" / "Copy CSV" buttons to capture the copied text into a per-tab sandbox buffer. Returns an updated page outline with refs (same-page refs stay stable).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -331,6 +338,11 @@ export const BROWSER_TOOLS = [
         spatial_fallback: {
           type: 'boolean',
           description: 'Use fast multimodal spatial GUI grounding if semantic DOM targeting finds no match (ideal for <canvas>, WebGL, maps, or unlabelled icons; auto-enabled on canvas pages unless false).',
+        },
+        capture_clipboard: {
+          type: 'boolean',
+          description:
+            'Arm sandboxed per-tab clipboard interception before clicking (captures `navigator.clipboard.writeText`/`write`, `execCommand("copy")`, and `copy` events without reading the OS clipboard — ideal for SPA "Copy JSON" / "Copy CSV" buttons) and return the scrubbed copied text inline.',
         },
         snapshot: snapshotDefaultTrueProperty,
       },
@@ -686,7 +698,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_repl',
-    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate?, region? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, opts?), page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, body? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
+    description: `Run a JavaScript snippet in a persistent, sandboxed per-thread browser REPL (\`browser.*\` and \`page.*\` async SDK) to execute multi-step web flows (wizards, pagination, form sequences, searches, extractions) in a single turn. Note: \`browser_repl\` runs outside the page DOM—wrap any \`document\`/\`window\` access in \`await page.evaluate(() => ...)\`. Prefer semantic targets (\`{ role, name }\` / \`{ query }\`) and \`await page.waitFor({ textGone: ... })\` after async SPA updates so re-renders never break on stale refs. SDK: browser.status({ includeUserTabs? }?), browser.open(url, { target?, newTab?, mode?, query?, interactiveOnly?, maxChars? }) -> { tabId, text, refs } (also switches \`page\` to the opened tab), browser.close(tabIdOrOpenResult?), page.use(tabIdOrOpenResult), page.navigate(urlOrOpts, opts?), page.snapshot({ mode?, interactiveOnly?, query?, maxChars?, screenshot?, annotate?, region? }) -> { text, refs, image? } (\`query\` supports \`|\` OR clauses; screenshot images are only attached to the tool reply if returned by the script, e.g. \`return snap\` or \`return snap.image\`), page.screenshot({ region?, annotate?, mode?, query? }?) -> { text, refs, image? }, page.text({ query?, maxChars? }?) -> { text, refs: [] } (clean readable plain text), page.find(query) -> { text, refs } (note: snapshot/find return an object { text, refs }, NOT a raw string; each ref entry is { ref, role, name, line }), page.click(refOrTargetOrPt, { captureClipboard?, ... }?), page.clipboard({ action?: "read"|"arm"|"clear", clear?, path?, offset?, limit? }?) -> { text, captured, json?, source, ... }, page.drag(from, to, { steps?, snapshot? }?), page.fill(fields, { submitRef?, submitQuery?, submit? }?), page.type(refOrTarget, text, opts?), page.select(refOrTarget, values), page.press(key), page.hover(refOrTargetOrPt), page.scroll(opts?), page.upload(refOrTarget, files), page.evaluate(fnOrExpr, arg?) (accepts a JS expression string or function () => ...), page.waitFor(opts), page.dialog(accept, promptText?), page.console(opts?), page.network({ jsonOnly?, urlIncludes?, method?, requestId?, path?, query?, limit?, offset?, includeBody?, failedOnly?, allPages?, clear? }?) -> { text, entries, mode, totalCount, matchedCount, json?, textBody?, body?, bodyUnavailableReason? } (prefer \`page.network({ jsonOnly: true, includeBody: true })\` over scraping virtualized SPA tables/dashboards), sleep(ms) / page.sleep(ms) / setTimeout. Tabs newly opened during a failed script are closed automatically. ${UNTRUSTED_NOTE}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -745,7 +757,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'browser_network',
-    description: `Read recent network requests, responses, failures, and passively captured JSON/GraphQL payloads (including direct JSON document navigations) recorded in a tab (up to 100 requests; sensitive auth fields and secret query params are auto-redacted). Defaults to requests from the current page; pass \`all_pages: true\` to include earlier navigations. For data-heavy dashboards or virtualized SPA tables, prefer Network-First Read—call \`browser_network({ json_only: true })\` or filter by \`url_includes\`, then inspect structured data with \`request_id\`, \`path\`, \`offset\`/\`limit\`, or \`include_body: true\`—instead of scraping DOM rows. ${UNTRUSTED_NOTE}`,
+    description: `Read recent network requests, responses, failures, and passively captured JSON/GraphQL/text payloads (including POST/PUT/PATCH 200/201 responses and direct JSON document navigations) recorded in a tab (up to 100 requests; sensitive auth fields and secret query params are auto-redacted). Defaults to requests from the current page; pass \`all_pages: true\` to include earlier navigations. For data-heavy dashboards or virtualized SPA tables, prefer Network-First Read—call \`browser_network({ json_only: true })\` or filter by \`url_includes\`, then inspect structured data with \`request_id\`, \`path\`, \`offset\`/\`limit\`, or \`include_body: true\`—instead of scraping DOM rows. ${UNTRUSTED_NOTE}`,
     readOnly: true,
     inputSchema: {
       type: 'object',
@@ -794,6 +806,26 @@ export const BROWSER_TOOLS = [
         offset: { type: 'integer', minimum: 0, description: 'Zero-based slice offset for JSON array responses.' },
         limit: { type: 'integer', minimum: 1, description: 'Maximum endpoints (discover) or JSON array items (call) to return.' },
         timeout_ms: { type: 'integer', minimum: 500, maximum: 30000, description: 'Request timeout in ms (default 15000, max 30000).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_clipboard',
+    description: `Read, arm, or clear the sandboxed per-tab clipboard capture buffer (never reads the user's OS clipboard; only captures text written by the page via \`navigator.clipboard.writeText\`/\`write\`, \`document.execCommand("copy")\`, or \`copy\` events — ideal for SPA "Copy JSON" / "Copy CSV" buttons). Tip: pass \`capture_clipboard: true\` on \`browser_click\` to arm + click + capture in one turn. ${UNTRUSTED_NOTE}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: tabProperty,
+        action: {
+          type: 'string',
+          enum: ['read', 'arm', 'clear'],
+          description: '"read" (default: return latest scrubbed sandboxed clipboard capture), "arm" (install sandboxed clipboard capture hook before triggering a copy), or "clear" (wipe the tab\'s captured buffer).',
+        },
+        clear: { type: 'boolean', description: 'When reading, clear the tab\'s captured clipboard buffer afterwards.' },
+        path: { type: 'string', description: 'Optional dot/bracket JSON path to extract when the captured clipboard contains JSON (e.g. "items[0]" or "data.rows").' },
+        offset: { type: 'integer', minimum: 0, description: 'Zero-based starting index when slicing a JSON array in the captured clipboard.' },
+        limit: { type: 'integer', minimum: 1, description: 'Maximum number of JSON array items to return when slicing a captured JSON array.' },
       },
       additionalProperties: false,
     },
@@ -951,7 +983,7 @@ export const builtinBrowserTips = (signedInBrowser = null) =>
     signedInBrowser
       ? `- Anything that needs the user's accounts (dashboards and settings such as Cloudflare, Railway, Stripe, GitHub, Google or Vercel; email; any page behind a sign-in) goes to the user's own signed-in Chrome instead: ${signedInBrowser}. Never ask the user to sign in inside the built-in browser; if a built-in tab hits a sign-in page, continue in their Chrome.`
       : `- This session cannot reach the user's signed-in Chrome, so the built-in browser is the only way to act in a web app as the user (sending a message, changing settings or dashboards, anything in their account). It starts signed out. When a task needs their account and a page asks for a sign-in or shows you signed out, ${SIGNIN_STEP_JS}. Sign-ins persist in the built-in browser, so this is needed once per site.`,
-    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
+    '- Speed & fewer turns: browser_open, browser_navigate, browser_click, browser_drag, browser_fill, browser_press, browser_select and browser_dialog already return an updated page outline (or compact diff on large pages) with stable refs—pass `mode: "text"`, `interactive_only: true`, `query` (supports `|` OR clauses, e.g. `"Population|Elevation"`), or `max_chars` directly on `browser_open`/`browser_navigate` to keep responses compact and skip follow-up snapshots. Action tools (`click`, `type`, `select`, `fill`, `hover`, `scroll`, `drag`) also accept semantic `query`/`role`/`name` targets without a prior snapshot ref (prefer semantic targets + `waitFor({ textGone: ... })` across async React re-renders). Pass `capture_clipboard: true` to `browser_click` (or use `browser_clipboard` / `page.clipboard()`) for SPA "Copy JSON"/"Copy CSV" buttons. Pass `region: { x, y, width, height }` to `browser_snapshot` (or `page.screenshot({ region })`) to zoom into a specific CSS viewport region. Whenever chaining 2+ straightforward steps, pack them into a speculative `browser_batch` (with `if_present`/`if_text`/`if_url_includes` guards, `optional: true`, and `expect` assertions); use `browser_run` for fast goal-level execution (0-LLM saved playbook replay + Motor Cortex speculative loop), `browser_playbook` for curated developer dashboard route maps and saved playbooks, `browser_fill` for multi-field forms, and `browser_repl` for JS loops or complex branching.',
     '- Network-First Read for SPAs & dashboards: JSON/GraphQL responses (including direct JSON document navigations) are captured passively and scoped to the current page by default (`all_pages: true` for history)—prefer `browser_network({ json_only: true })` then `request_id`/`path` (or `page.network({ jsonOnly: true, includeBody: true })` inside `browser_repl`) to read structured data directly instead of scraping virtualized DOM tables.',
     '- For multi-step browser workflows (onboarding wizards, dashboards, settings, multi-page form flows) during a long coding thread, consider delegating the browser flow to a fresh-context fast subagent via spawn_subagent (with low/fast effort) and having it report back the result.',
     `- Close tabs you opened with browser_close when you are done (built-in tabs also close after ${AGENT_TAB_IDLE_CLOSE_MINUTES} minutes without use; Chrome tabs stay open across turns so the user can finish CAPTCHAs, logins, or forms).`,
@@ -1930,16 +1962,38 @@ const runBrowserToolUnscrubbed = async (
             : name === 'browser_type'
               ? args.snapshot === true || (args.submit === true && args.snapshot !== false)
               : false;
-        const { text, snapText } = await backend.runOnTab(
+        const { text, snapText, clipboardData } = await backend.runOnTab(
           tab,
           caller,
           async () => {
+            const wantsClipboard = name === 'browser_click' && args.capture_clipboard === true;
+            let beforeClipSeq = 0;
+            if (wantsClipboard) {
+              const armed = await armTabClipboardCapture(tab);
+              beforeClipSeq = Math.max(armed.seq || 0, tab.lastClipboard?.seq || 0);
+            }
             const beforeTabIds =
               name === 'browser_click'
                 ? new Set(listActionableTabs(backend, caller).map((t) => t.id))
                 : null;
             const beforeClickUrl = name === 'browser_click' ? getTabUrl(tab) : null;
             let out = await action(tab, args);
+            let capturedClip = null;
+            if (wantsClipboard) {
+              const clip = await readTabClipboardCapture(tab, {
+                waitMs: CLIPBOARD_CAPTURE_WAIT_MS,
+                sinceSeq: beforeClipSeq,
+                redactString: (value) => redactSecrets(value),
+              });
+              const formatted = formatClipboardResult(clip, {
+                tabId: tab.id,
+                redactString: (value) => redactSecrets(value),
+              });
+              capturedClip = formatted.data;
+              out = clip.captured
+                ? `${out}\n\n${formatted.text}`
+                : `${out}\n\n(No clipboard write detected after click; the button may use a different export mechanism or async delay.)`;
+            }
             if (name === 'browser_click' && beforeTabIds) {
               let newlyOpened = listActionableTabs(backend, caller).filter((t) => !beforeTabIds.has(t.id));
               if (newlyOpened.length === 0 && !tab.dialog && getTabUrl(tab) === beforeClickUrl) {
@@ -1967,11 +2021,15 @@ const runBrowserToolUnscrubbed = async (
               }
             }
             const snap = await inlineSnapshotText(tab, { enabled: wantsSnapshot });
-            return { text: out, snapText: snap };
+            return { text: out, snapText: snap, clipboardData: capturedClip };
           },
           { mutating: true }
         );
-        return { ok: true, text: appendInlineSnapshot(`${text}${downloadNote(tab)}`, snapText) };
+        return {
+          ok: true,
+          text: appendInlineSnapshot(`${text}${downloadNote(tab)}`, snapText),
+          ...(clipboardData ? { data: { clipboard: clipboardData } } : {}),
+        };
       }
 
       case 'browser_console':
@@ -1993,6 +2051,56 @@ const runBrowserToolUnscrubbed = async (
           { mutating: wantsClear, allowDialog: true }
         );
         return { ok: true, text, data: result };
+      }
+
+      case 'browser_clipboard': {
+        const clipAction = typeof args.action === 'string' ? args.action.trim().toLowerCase() : 'read';
+        const wantsClear = clipAction === 'clear' || args.clear === true;
+        const isMutating = clipAction === 'arm' || wantsClear;
+        const { backend, tab } = resolveBackendTab(args.tab, caller, resolveOpts(isMutating));
+        rememberLastTab(caller, tab);
+        return await backend.runOnTab(
+          tab,
+          caller,
+          async () => {
+            if (clipAction === 'arm') {
+              const armed = await armTabClipboardCapture(tab);
+              return {
+                ok: true,
+                text: `Tab ${tab.id} · Armed sandboxed clipboard capture (never reads OS clipboard). Trigger a copy action and read it with browser_clipboard.`,
+                data: { armed: true, seq: armed.seq, captured: false, text: '' },
+              };
+            }
+            if (clipAction === 'clear') {
+              await clearTabClipboardCapture(tab);
+              return {
+                ok: true,
+                text: `Tab ${tab.id} · Cleared sandboxed clipboard capture buffer.`,
+                data: { cleared: true, captured: false, text: '' },
+              };
+            }
+            if (clipAction !== 'read') {
+              return fail('browser_clipboard `action` must be "read", "arm", or "clear".');
+            }
+            const canEvaluatePage =
+              tab.controller === 'agent' &&
+              (tab.backend !== 'chrome' || tab.openedBy === 'agent' || tab.sharedByUser);
+            const clip = await readTabClipboardCapture(tab, {
+              clear: wantsClear,
+              redactString: (value) => redactSecrets(value),
+              allowEvaluate: canEvaluatePage,
+            });
+            const formatted = formatClipboardResult(clip, {
+              tabId: tab.id,
+              path: args.path,
+              offset: args.offset,
+              limit: args.limit,
+              redactString: (value) => redactSecrets(value),
+            });
+            return { ok: true, text: formatted.text, data: formatted.data };
+          },
+          { mutating: isMutating, allowDialog: !isMutating }
+        );
       }
 
       case 'browser_wait_for': {

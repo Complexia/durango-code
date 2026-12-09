@@ -29,6 +29,7 @@ export const SPECULATIVE_ALLOWED_ACTIONS = new Set([
   'evaluate',
   'console',
   'network',
+  'clipboard',
   'api',
   'wait_for',
   'dialog',

@@ -564,9 +564,72 @@ try {
           dragging = false;
         });
       </script>`,
+    '/bridge-capture-fixes': `<!doctype html><title>Bridge Capture Fixes</title>
+      <main>
+        <h1>Bridge Capture Verification</h1>
+        <button type="button" id="btn-post-201">Create Item</button>
+        <button type="button" id="btn-del-204">Delete Item</button>
+        <p id="api-status">api:idle</p>
+        <label for="ml-notes">Multi-line Notes</label>
+        <textarea id="ml-notes" aria-label="Multi-line Notes">initial value</textarea>
+        <p id="ml-status">ml:0</p>
+        <div id="ce-editor" role="textbox" aria-label="Rich Editor" contenteditable="true" style="border:1px solid #888;min-height:40px;">Old rich text</div>
+        <button type="button" id="btn-copy-json">Copy JSON</button>
+        <button type="button" id="btn-copy-csv">Copy CSV</button>
+        <button type="button" id="btn-rerender">Re-render List</button>
+        <div id="list-host"><button type="button" id="ephemeral-btn">Ephemeral Action</button></div>
+      </main>
+      <script>
+        const ml = document.getElementById('ml-notes');
+        let mlChanges = 0;
+        ml._valueTracker = {
+          _val: ml.value,
+          setValue(v) { this._val = v; },
+          getValue() { return this._val; },
+        };
+        ml.addEventListener('input', () => {
+          mlChanges += 1;
+          document.getElementById('ml-status').textContent = 'ml:' + mlChanges + ':' + ml.value.split('\\n').length;
+        });
+        document.getElementById('btn-post-201').addEventListener('click', async () => {
+          const res = await fetch('/api/create-item', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Widget' }) });
+          const data = await res.json();
+          document.getElementById('api-status').textContent = 'created:' + data.id;
+        });
+        document.getElementById('btn-del-204').addEventListener('click', async () => {
+          await fetch('/api/delete-item', { method: 'DELETE' });
+          document.getElementById('api-status').textContent = 'deleted:204';
+        });
+        document.getElementById('btn-copy-json').addEventListener('click', async () => {
+          const fakeKey = 'sk_live_' + 'electron_clip_secret';
+          await navigator.clipboard.writeText(JSON.stringify({ rows: [{ id: 10, name: 'Nova' }], api_key: fakeKey }));
+        });
+        document.getElementById('btn-copy-csv').addEventListener('click', () => {
+          const ta = document.createElement('textarea');
+          ta.value = 'id,name\\n10,Nova\\n11,Orion';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        });
+        document.getElementById('btn-rerender').addEventListener('click', () => {
+          const host = document.getElementById('list-host');
+          host.innerHTML = '<button type="button" id="ephemeral-btn-2">Ephemeral Action</button>';
+        });
+      </script>`,
   };
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url, 'http://x').pathname;
+    if (pathname === '/api/create-item' && request.method === 'POST') {
+      response.writeHead(201, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ id: 'item_201_live', status: 'created', access_token: ['tok', '201', 'val'].join('-') }));
+      return;
+    }
+    if (pathname === '/api/delete-item' && request.method === 'DELETE') {
+      response.writeHead(204);
+      response.end();
+      return;
+    }
     if (pathname === '/api/orders') {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({
@@ -1360,6 +1423,115 @@ try {
 
       await disposeBrowserReplAll();
       manager.userActions.closeThreadTabs({ threadId: 'thread-wave-a' });
+    }
+
+    // ---- Live Chromium verification: POST 201 capture, multi-line fill, sandboxed clipboard, stale refs & REPL DX ----
+    {
+      const capCaller = { threadId: 'thread-bridge-capture', projectPath: projectDir, accessMode: 'full-access' };
+      const capOpen = await run('browser_open', { url: `${origin}/bridge-capture-fixes` }, capCaller);
+      assert.equal(capOpen.ok, true, capOpen.text);
+      const capTabId = /Opened tab (t\d+)/.exec(capOpen.text)[1];
+
+      // 1. POST 201 JSON capture & DELETE 204 diagnostic reason in live Chromium
+      const click201 = await run('browser_click', { tab: capTabId, query: 'Create Item' }, capCaller);
+      assert.equal(click201.ok, true, click201.text);
+      assert.match(click201.text, /created:item_201_live/);
+      const click204 = await run('browser_click', { tab: capTabId, query: 'Delete Item' }, capCaller);
+      assert.equal(click204.ok, true, click204.text);
+      assert.match(click204.text, /deleted:204/);
+
+      const net201 = await run(
+        'browser_network',
+        { tab: capTabId, url_includes: '/api/create-item', include_body: true },
+        capCaller
+      );
+      assert.equal(net201.ok, true, net201.text);
+      assert.match(net201.text, /POST 201/);
+      assert.match(net201.text, /"id": "item_201_live"/);
+      assert.match(net201.text, /"access_token": "\[redacted\]"/);
+      assert.doesNotMatch(net201.text, /tok-201-val/);
+
+      const net204 = await run(
+        'browser_network',
+        { tab: capTabId, url_includes: '/api/delete-item', include_body: true },
+        capCaller
+      );
+      assert.equal(net204.ok, true, net204.text);
+      assert.match(net204.text, /HTTP 204 has no response body/);
+
+      // 2. Multi-line browser_fill on controlled <textarea> + contenteditable replacement
+      const mlFill = await run(
+        'browser_fill',
+        {
+          tab: capTabId,
+          fields: [
+            { role: 'textbox', name: 'Multi-line Notes', value: 'First line\nSecond line\nThird line' },
+            { role: 'textbox', name: 'Rich Editor', value: 'Replaced rich content' },
+          ],
+        },
+        capCaller
+      );
+      assert.equal(mlFill.ok, true, mlFill.text);
+      assert.match(mlFill.text, /ml:1:3/, 'multi-line textarea fill dispatched input event with 3 lines');
+      const ceVal = await run(
+        'browser_evaluate',
+        { tab: capTabId, expression: 'document.getElementById("ce-editor").textContent' },
+        capCaller
+      );
+      assert.equal(ceVal.ok, true);
+      assert.equal(ceVal.text, 'Replaced rich content', 'contenteditable replaced existing text cleanly');
+
+      // 3. Sandboxed clipboard capture on live "Copy JSON" (navigator.clipboard.writeText) & "Copy CSV" (execCommand copy)
+      const copyJsonClick = await run(
+        'browser_click',
+        { tab: capTabId, role: 'button', name: 'Copy JSON', capture_clipboard: true },
+        capCaller
+      );
+      assert.equal(copyJsonClick.ok, true, copyJsonClick.text);
+      assert.match(copyJsonClick.text, /Captured clipboard \(clipboard\.writeText/);
+      assert.match(copyJsonClick.text, /"name": "Nova"/);
+      assert.match(copyJsonClick.text, /"api_key": "\[redacted\]"/);
+      assert.doesNotMatch(copyJsonClick.text, /electron_clip_secret/);
+
+      const copyCsvClick = await run(
+        'browser_click',
+        { tab: capTabId, role: 'button', name: 'Copy CSV', capture_clipboard: true },
+        capCaller
+      );
+      assert.equal(copyCsvClick.ok, true, copyCsvClick.text);
+      assert.match(copyCsvClick.text, /Captured clipboard \(execCommand\.copy/);
+      assert.match(copyCsvClick.text, /10,Nova/);
+
+      // 4. Stale ref unambiguous recovery after React-style DOM unmount/remount + REPL DX hints
+      const snapBeforeRerender = await run('browser_snapshot', { tab: capTabId }, capCaller);
+      const oldEphemeralRef = refOf(snapBeforeRerender.text, /button "Ephemeral Action"/);
+      await run('browser_click', { tab: capTabId, query: 'Re-render List' }, capCaller);
+      // Clicking oldEphemeralRef should seamlessly recover the remounted button with same unique role/name!
+      const recoveredClick = await run('browser_click', { tab: capTabId, ref: oldEphemeralRef }, capCaller);
+      assert.equal(recoveredClick.ok, true, `stale ref recovered seamlessly:\n${recoveredClick.text}`);
+
+      const replE2e = await run(
+        'browser_repl',
+        {
+          tab: capTabId,
+          code: `
+            const clip = await page.clipboard();
+            const net = await page.network({ urlIncludes: '/api/create-item', includeBody: true });
+            return { clipText: clip.text, createdId: net.entries[0]?.json?.id };
+          `,
+        },
+        capCaller
+      );
+      assert.equal(replE2e.ok, true, replE2e.text);
+      assert.match(replE2e.text, /10,Nova/);
+      assert.match(replE2e.text, /"createdId": "item_201_live"/);
+
+      const replDomErr = await run('browser_repl', { tab: capTabId, code: 'return document.title;' }, capCaller);
+      assert.equal(replDomErr.ok, false);
+      assert.match(replDomErr.text, /^ReferenceError: document is not defined.*page\.evaluate/);
+
+      await disposeBrowserReplAll();
+      manager.userActions.closeThreadTabs({ threadId: 'thread-bridge-capture' });
     }
 
     // ---- Live Chromium verification of Browser Fixes 1-7 -------------------------

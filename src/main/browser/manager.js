@@ -14,14 +14,16 @@ import { createCdp } from './cdp.js';
 import { routeGuestDialogs } from './guest-dialogs.js';
 import { redactSecrets } from '../secret-requests.js';
 import {
+  classifyBodyCaptureEligibility,
+  createInFlightNetworkTracker,
   NETWORK_CAPTURE_MAX_BODY_BYTES,
   NETWORK_CAPTURE_MAX_ENTRIES,
   NETWORK_CAPTURE_MAX_TOTAL_BYTES,
-  createInFlightNetworkTracker,
-  isCapturableJsonResponse,
   parseAndScrubResponseBody,
+  parseAndScrubTextResponseBody,
   sanitizeCapturedUrl,
 } from './network-capture.js';
+import { parseClipboardBindingPayload } from './clipboard-capture.js';
 import {
   AGENT_TAB_IDLE_CLOSE_MS,
   HUMAN_INPUT_GRACE_MS,
@@ -389,6 +391,7 @@ export const createBrowserManager = ({
       onTargetDetached: (params) => hooks.current?.onTargetDetached?.(params),
       onScreencastFrame: (params) => hooks.current?.onScreencastFrame?.(params),
       onShadowDirty: (params) => hooks.current?.onShadowDirty?.(params),
+      onClipboardCapture: (params) => hooks.current?.onClipboardCapture?.(params),
     });
     wc.loadURL('about:blank').catch(() => {});
     void entry.cdp.attach().catch(() => {});
@@ -475,7 +478,9 @@ export const createBrowserManager = ({
       capturedResponses: new Map(),
       capturedResponseBytes: 0,
       pendingCapturableRequests: new Map(),
+      inFlightBodyFetches: new Map(),
       captureEpoch: 0,
+      lastClipboard: null,
       autoAttachEnabled: warmEntry ? Boolean(warmEntry.autoAttachEnabled) : false,
       turboActive: false,
       turboAllowImages: false,
@@ -527,6 +532,21 @@ export const createBrowserManager = ({
     };
     tab.getInFlightNetworkState = () => tab.inFlightNetwork.getState();
     tab.waitForNetworkQuiet = (opts) => tab.inFlightNetwork.waitForQuiet(opts);
+    const BODY_FETCH_AWAIT_MS = 800;
+    const ON_DEMAND_BODY_FETCH_MAX = 5;
+
+    const classifyCdpBodyError = (error) => {
+      const msg = String(error?.message || error || '').trim();
+      const clean = redactSecrets(msg).slice(0, 180);
+      if (/no resource with given identifier|no data found for resource|resource.*evicted/i.test(msg)) {
+        return { reason: 'evicted_or_pre_attach', detail: clean };
+      }
+      if (/detach|target closed|not attached|destroyed/i.test(msg)) {
+        return { reason: 'debugger_detached', detail: clean };
+      }
+      return { reason: 'cdp_unavailable', detail: clean };
+    };
+
     const storeCapturedResponse = (requestId, captured) => {
       const existing = tab.capturedResponses.get(requestId);
       if (existing) {
@@ -544,34 +564,205 @@ export const createBrowserManager = ({
         const oldest = tab.capturedResponses.get(oldestKey);
         tab.capturedResponses.delete(oldestKey);
         tab.capturedResponseBytes = Math.max(0, tab.capturedResponseBytes - (oldest?.byteLength || 0));
+        tab.telemetry.recordNetworkBodyStatus?.(
+          oldestKey,
+          'evicted',
+          'evicted from capture ring buffer (max 50 bodies / 4 MiB)'
+        );
       }
     };
-    const clearCapturedResponses = () => {
+    const clearCapturedResponses = (reason = null) => {
       tab.captureEpoch = (tab.captureEpoch || 0) + 1;
       tab.capturedResponses.clear();
       tab.capturedResponseBytes = 0;
       tab.pendingCapturableRequests.clear();
+      tab.inFlightBodyFetches.clear();
+      if (reason) {
+        for (const entry of tab.telemetry.getNetwork({ failedOnly: false, clear: false })) {
+          if (!entry.bodyUnavailableReason) {
+            tab.telemetry.recordNetworkBodyStatus?.(entry.requestId, reason, '');
+          }
+        }
+      }
+    };
+    const fetchAndStoreResponseBody = (reqId, { reqPageEpoch, kind = 'json', sessionId = null } = {}) => {
+      const existing = tab.inFlightBodyFetches.get(reqId);
+      if (existing) return existing;
+      const clearEpoch = tab.captureEpoch || 0;
+      const sendFn = sessionId
+        ? () => tab.cdp.sendToSession(sessionId, 'Network.getResponseBody', { requestId: reqId }, 2_000)
+        : () => tab.cdp.send('Network.getResponseBody', { requestId: reqId }, 2_000);
+      const promise = Promise.resolve()
+        .then(sendFn)
+        .then((res) => {
+          if (!tabs.has(tab.id) || (tab.captureEpoch || 0) !== clearEpoch) {
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, 'debugger_detached', '');
+            return;
+          }
+          if (typeof res?.body !== 'string' || res.body.length === 0) {
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, 'empty', '');
+            return;
+          }
+          const parsed = parseAndScrubResponseBody(res.body, {
+            base64Encoded: res.base64Encoded === true,
+            redactString: (text) => redactSecrets(text),
+          });
+          if (parsed.ok) {
+            storeCapturedResponse(reqId, {
+              requestId: reqId,
+              kind: 'json',
+              parsed: parsed.parsed,
+              jsonText: parsed.jsonText,
+              byteLength: parsed.byteLength,
+              shape: parsed.shape,
+            });
+            tab.telemetry.recordNetworkResponseShape?.(reqId, parsed.shape);
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, null, '');
+            return;
+          }
+          if (parsed.reason === 'oversized') {
+            const kb = parsed.byteLength ? `${Math.round(parsed.byteLength / 1024)} KiB` : '';
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, 'body_too_large', kb);
+            return;
+          }
+          if (parsed.reason === 'empty') {
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, 'empty', '');
+            return;
+          }
+          if (kind === 'text' || parsed.reason === 'non_json' || parsed.reason === 'invalid_json') {
+            const textRes = parseAndScrubTextResponseBody(res.body, {
+              base64Encoded: res.base64Encoded === true,
+              redactString: (text) => redactSecrets(text),
+            });
+            if (textRes.ok) {
+              storeCapturedResponse(reqId, {
+                requestId: reqId,
+                kind: 'text',
+                textBody: textRes.text,
+                byteLength: textRes.byteLength,
+              });
+              tab.telemetry.recordNetworkBodyStatus?.(reqId, null, '');
+              return;
+            }
+            const failReason = textRes.reason === 'oversized' ? 'body_too_large' : textRes.reason;
+            const kb = textRes.byteLength ? `${Math.round(textRes.byteLength / 1024)} KiB` : '';
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, failReason, kb);
+            return;
+          }
+          tab.telemetry.recordNetworkBodyStatus?.(reqId, parsed.reason || 'non_json', '');
+        })
+        .catch((err) => {
+          if (!tab.capturedResponses.has(reqId)) {
+            const diag = classifyCdpBodyError(err);
+            const reason =
+              diag.reason === 'evicted_or_pre_attach' &&
+              typeof reqPageEpoch === 'number' &&
+              tab.telemetry.getPageEpoch() !== reqPageEpoch
+                ? 'page_navigated'
+                : diag.reason;
+            tab.telemetry.recordNetworkBodyStatus?.(reqId, reason, diag.detail);
+          }
+        })
+        .finally(() => {
+          if (tab.inFlightBodyFetches.get(reqId) === promise) {
+            tab.inFlightBodyFetches.delete(reqId);
+          }
+        });
+      tab.inFlightBodyFetches.set(reqId, promise);
+      return promise;
     };
     tab.getNetworkPageEpoch = () => tab.telemetry.getPageEpoch();
-    tab.getNetwork = ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
+    tab.getNetwork = async ({ failedOnly = false, clear = false, includeBody = false, requestId = null } = {}) => {
       const targetReqId = requestId !== null && requestId !== undefined ? String(requestId).trim() || null : null;
+      if (tab.inFlightBodyFetches.size > 0) {
+        const pending = targetReqId
+          ? (tab.inFlightBodyFetches.has(targetReqId) ? [tab.inFlightBodyFetches.get(targetReqId)] : [])
+          : [...tab.inFlightBodyFetches.values()];
+        if (pending.length > 0) {
+          let timer = null;
+          await Promise.race([
+            Promise.allSettled(pending),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, BODY_FETCH_AWAIT_MS);
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        }
+      }
+      if ((includeBody === true || targetReqId) && tab.cdp?.isAttached?.()) {
+        const currentEntries = tab.telemetry.getNetwork({ failedOnly, clear: false });
+        const TERMINAL_SKIP = new Set([
+          'no_content',
+          'binary_or_non_text',
+          'streaming',
+          'analytics_or_beacon',
+          'body_too_large',
+          'empty',
+          'failed',
+          'evicted_or_pre_attach',
+        ]);
+        const onDemand = [];
+        for (let i = currentEntries.length - 1; i >= 0 && onDemand.length < ON_DEMAND_BODY_FETCH_MAX; i -= 1) {
+          const entry = currentEntries[i];
+          if (!entry?.requestId) continue;
+          if (targetReqId && entry.requestId !== targetReqId) continue;
+          if (tab.capturedResponses.has(entry.requestId)) continue;
+          if (entry.status === null || entry.status === undefined) continue;
+          if (entry.bodyUnavailableReason && TERMINAL_SKIP.has(entry.bodyUnavailableReason)) continue;
+          const elig = classifyBodyCaptureEligibility({
+            mimeType: entry.mimeType,
+            contentType: entry.responseContentType,
+            url: entry.url,
+            type: entry.type,
+            status: entry.status,
+          });
+          if (!elig.capturable) continue;
+          onDemand.push(
+            fetchAndStoreResponseBody(entry.requestId, {
+              reqPageEpoch: entry.pageEpoch,
+              kind: elig.kind,
+              sessionId: entry.sessionId || null,
+            })
+          );
+        }
+        if (onDemand.length > 0) {
+          let timer = null;
+          await Promise.race([
+            Promise.allSettled(onDemand),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, BODY_FETCH_AWAIT_MS);
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        }
+      }
       const entries = tab.telemetry.getNetwork({ failedOnly, clear });
       const merged = entries.map((entry) => {
         const captured = tab.capturedResponses.get(entry.requestId);
         const wantBody = includeBody === true || (targetReqId !== null && entry.requestId === targetReqId);
+        const isJsonCaptured = Boolean(captured && captured.kind !== 'text');
+        const isTextCaptured = Boolean(captured && captured.kind === 'text');
         const next = {
           ...entry,
           url: sanitizeCapturedUrl(entry.url || '', { redactString: (text) => redactSecrets(text) }),
-          hasJsonBody: Boolean(captured),
-          jsonShape: captured?.shape ?? null,
+          hasJsonBody: isJsonCaptured,
+          hasTextBody: isTextCaptured,
+          jsonShape: isJsonCaptured ? (captured.shape ?? null) : null,
+          ...(captured?.byteLength !== undefined ? { byteLength: captured.byteLength } : {}),
         };
         if (captured && wantBody) {
-          next.jsonBody = redactSecrets(captured.parsed);
+          if (captured.kind === 'text') {
+            next.textBody = redactSecrets(captured.textBody);
+          } else {
+            next.jsonBody = redactSecrets(captured.parsed);
+          }
           next.byteLength = captured.byteLength;
         }
         return next;
       });
-      if (clear) clearCapturedResponses();
+      if (clear) clearCapturedResponses(null);
       return merged;
     };
     const wc = view.webContents;
@@ -633,8 +824,8 @@ export const createBrowserManager = ({
         tab.turboScriptId = null;
         invalidateShadowEngine(tab);
         tab.inFlightNetwork.clear();
-        tab.captureEpoch = (tab.captureEpoch || 0) + 1;
-        tab.pendingCapturableRequests.clear();
+        clearCapturedResponses('debugger_detached');
+        tab.lastClipboard = null;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
@@ -662,13 +853,16 @@ export const createBrowserManager = ({
           frameId: frame?.id ?? null,
           loaderId: frame?.loaderId ?? null,
         });
-        // Drop pending body fetches from earlier pages, while keeping the
-        // committing Document's own JSON response (whose pageEpoch === curPageEpoch).
-        for (const [reqId, reqPageEpoch] of [...tab.pendingCapturableRequests.entries()]) {
-          if (reqPageEpoch < curPageEpoch) {
+        // Keep recently-started pending body fetches (e.g. a POST 201 that immediately triggers
+        // a redirect) so their response body can still be captured if Chrome still holds it;
+        // only prune older epochs.
+        for (const [reqId, pending] of [...tab.pendingCapturableRequests.entries()]) {
+          const reqPageEpoch = typeof pending === 'number' ? pending : pending?.pageEpoch ?? 0;
+          if (reqPageEpoch < curPageEpoch - 1) {
             tab.pendingCapturableRequests.delete(reqId);
           }
         }
+        tab.lastClipboard = null;
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
         tab.enabledOopifSessions.clear();
@@ -677,66 +871,71 @@ export const createBrowserManager = ({
         invalidateRefs(tab.refs, 'navigation');
       },
       onConsole: (params) => tab.telemetry.recordConsole(params),
-      onNetworkRequest: (params) => {
-        tab.telemetry.recordNetworkRequest(params);
+      onNetworkRequest: (params, sessionId = null) => {
+        tab.telemetry.recordNetworkRequest(params, sessionId);
         tab.inFlightNetwork.onRequestStart(params?.requestId, params?.type, params?.request?.url);
       },
-      onNetworkResponse: (params) => {
-        tab.telemetry.recordNetworkResponse(params);
+      onNetworkResponse: (params, sessionId = null) => {
+        tab.telemetry.recordNetworkResponse(params, sessionId);
         const reqId = String(params?.requestId ?? '');
-        if (
-          reqId &&
-          isCapturableJsonResponse({
-            mimeType: params?.response?.mimeType,
-            url: params?.response?.url,
-            type: params?.type,
-            status: params?.response?.status,
-          })
-        ) {
-          tab.pendingCapturableRequests.set(reqId, tab.telemetry.getPageEpoch());
+        if (!reqId) return;
+        let responseContentType = '';
+        const respHeaders = params?.response?.headers;
+        if (respHeaders && typeof respHeaders === 'object') {
+          for (const [k, v] of Object.entries(respHeaders)) {
+            if (String(k).toLowerCase() === 'content-type' && typeof v === 'string') {
+              responseContentType = v.split(';')[0].trim();
+              break;
+            }
+          }
+        }
+        const elig = classifyBodyCaptureEligibility({
+          mimeType: params?.response?.mimeType,
+          contentType: responseContentType,
+          url: params?.response?.url,
+          type: params?.type,
+          status: params?.response?.status,
+        });
+        if (elig.capturable) {
+          tab.telemetry.recordNetworkBodyStatus?.(reqId, null, '');
+          tab.pendingCapturableRequests.set(reqId, {
+            pageEpoch: tab.telemetry.getPageEpoch(),
+            kind: elig.kind,
+            sessionId: sessionId || null,
+          });
           while (tab.pendingCapturableRequests.size > 200) {
             const oldest = tab.pendingCapturableRequests.keys().next().value;
             if (oldest === undefined) break;
             tab.pendingCapturableRequests.delete(oldest);
           }
+        } else if (elig.reason) {
+          tab.telemetry.recordNetworkBodyStatus?.(reqId, elig.reason, '');
         }
       },
-      onNetworkFinished: (params) => {
+      onNetworkFinished: (params, sessionId = null) => {
         const reqId = String(params?.requestId ?? '');
         if (!reqId) return;
         tab.inFlightNetwork.onRequestEnd(reqId);
-        const reqPageEpoch = tab.pendingCapturableRequests.get(reqId);
-        if (reqPageEpoch === undefined) return;
+        const pending = tab.pendingCapturableRequests.get(reqId);
+        if (pending === undefined) return;
         tab.pendingCapturableRequests.delete(reqId);
+        const reqPageEpoch = typeof pending === 'number' ? pending : pending.pageEpoch;
+        const kind = typeof pending === 'object' && pending ? pending.kind : 'json';
+        const reqSessionId = (typeof pending === 'object' && pending?.sessionId) || sessionId || null;
         const encodedLen = Number(params?.encodedDataLength);
-        if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) return;
-        const clearEpoch = tab.captureEpoch || 0;
-        void tab.cdp
-          .send('Network.getResponseBody', { requestId: reqId }, 2_000)
-          .then((res) => {
-            if (
-              !tabs.has(tab.id) ||
-              (tab.captureEpoch || 0) !== clearEpoch ||
-              tab.telemetry.getPageEpoch() !== reqPageEpoch ||
-              typeof res?.body !== 'string'
-            ) {
-              return;
-            }
-            const parsed = parseAndScrubResponseBody(res.body, {
-              base64Encoded: res.base64Encoded === true,
-              redactString: (text) => redactSecrets(text),
-            });
-            if (!parsed.ok) return;
-            storeCapturedResponse(reqId, {
-              requestId: reqId,
-              parsed: parsed.parsed,
-              jsonText: parsed.jsonText,
-              byteLength: parsed.byteLength,
-              shape: parsed.shape,
-            });
-            tab.telemetry.recordNetworkResponseShape?.(reqId, parsed.shape);
-          })
-          .catch(() => {});
+        if (Number.isFinite(encodedLen) && encodedLen > NETWORK_CAPTURE_MAX_BODY_BYTES) {
+          tab.telemetry.recordNetworkBodyStatus?.(
+            reqId,
+            'body_too_large',
+            `encoded ${Math.round(encodedLen / 1024)} KiB`
+          );
+          return;
+        }
+        void fetchAndStoreResponseBody(reqId, {
+          reqPageEpoch,
+          kind,
+          sessionId: reqSessionId,
+        });
       },
       onNetworkFailed: (params) => {
         tab.telemetry.recordNetworkFailed(params);
@@ -769,6 +968,15 @@ export const createBrowserManager = ({
       onShadowDirty: (params) => {
         if (matchesShadowContext(tab, params)) {
           markShadowEngineDirty(tab);
+        }
+      },
+      onClipboardCapture: (params) => {
+        if (tab.controller !== 'agent') return;
+        const captured = parseClipboardBindingPayload(params?.payload, {
+          redactString: (text) => redactSecrets(text),
+        });
+        if (captured) {
+          tab.lastClipboard = captured;
         }
       },
     };

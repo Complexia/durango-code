@@ -32,6 +32,7 @@ import {
   ownerKeyFor,
   sameThreadFamily,
 } from './policy.js';
+import { CLIPBOARD_BINDING_NAME, parseClipboardBindingPayload } from './clipboard-capture.js';
 import {
   createTabTelemetry,
   describeNavigation,
@@ -1269,22 +1270,44 @@ export const createChromeBridge = ({
           );
         }
         await Promise.all(enableTasks);
-        // Enable OOPIF auto-attach cleanly on attach (skipping only if a JS dialog is open).
-        if (!tab.dialog && !tab.autoAttachEnabled) {
-          await rpc(
-            'cdp_send',
-            {
-              tabId: tab.chromeTabId,
-              method: 'Target.setAutoAttach',
-              params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
-            },
-            CDP_ENABLE_TIMEOUT_MS
-          )
-            .then(() => {
-              tab.autoAttachEnabled = true;
-            })
-            .catch(() => {});
-        }
+        // Seed mainFrameId on attach (mirrors built-in cdp.js) so already-open SPAs
+        // with iframes never misclassify subframe Document loads as main-frame navigations.
+        const postEnableTasks = [
+          !tab.dialog && !tab.autoAttachEnabled
+            ? rpc(
+                'cdp_send',
+                {
+                  tabId: tab.chromeTabId,
+                  method: 'Target.setAutoAttach',
+                  params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+                },
+                CDP_ENABLE_TIMEOUT_MS
+              )
+                .then(() => {
+                  tab.autoAttachEnabled = true;
+                })
+                .catch(() => {})
+            : Promise.resolve(),
+          !tab.mainFrameId
+            ? rpc(
+                'cdp_send',
+                {
+                  tabId: tab.chromeTabId,
+                  method: 'Page.getFrameTree',
+                  params: {},
+                },
+                CDP_ENABLE_TIMEOUT_MS
+              )
+                .then((tree) => {
+                  const frameId = tree?.frameTree?.frame?.id;
+                  if (typeof frameId === 'string' && frameId && attached) {
+                    tab.mainFrameId = frameId;
+                  }
+                })
+                .catch(() => {})
+            : Promise.resolve(),
+        ];
+        await Promise.all(postEnableTasks);
       })();
       attachPromise.catch(() => {
         attachPromise = null;
@@ -1314,6 +1337,7 @@ export const createChromeBridge = ({
       tab.turboScriptId = null;
       tab.turboTargetHost = '';
       tab.mainFrameId = null;
+      tab.lastClipboard = null;
       tab.enabledOopifSessions?.clear();
       tab.oopifSessions?.clear();
       tab.oopifOwnerNodes?.clear();
@@ -1401,6 +1425,7 @@ export const createChromeBridge = ({
     }
     tab.pendingPress = null;
     tab.dialog = null;
+    tab.lastClipboard = null;
     invalidateShadowEngine(tab);
     void stopCompositorStream(tab, { skipRemoteStop: true }).catch(() => {});
     tab.inFlightNetwork?.clear();
@@ -1567,6 +1592,7 @@ export const createChromeBridge = ({
       shadowLastTree: null,
       telemetry: createTabTelemetry({ redactString: (text) => redactSecrets(text) }),
       inFlightNetwork: createInFlightNetworkTracker(),
+      lastClipboard: null,
       mainFrameId: null,
       autoAttachEnabled: false,
       enabledOopifSessions: new Set(),
@@ -1663,6 +1689,12 @@ export const createChromeBridge = ({
       };
       if (next.jsonBody !== undefined) {
         next.jsonBody = redactJsonSecrets(next.jsonBody, { redactString: (text) => redactSecrets(text) });
+      }
+      if (typeof next.textBody === 'string') {
+        next.textBody = redactSecrets(next.textBody);
+      }
+      if (typeof next.bodyUnavailableDetail === 'string' && next.bodyUnavailableDetail) {
+        next.bodyUnavailableDetail = redactSecrets(next.bodyUnavailableDetail);
       }
       return redactSecrets(next);
     };
@@ -2195,6 +2227,7 @@ export const createChromeBridge = ({
         tab.turboScriptId = null;
         tab.turboTargetHost = '';
         tab.mainFrameId = null;
+        tab.lastClipboard = null;
         tab.enabledOopifSessions.clear();
         tab.oopifSessions.clear();
         tab.oopifOwnerNodes.clear();
@@ -2230,6 +2263,16 @@ export const createChromeBridge = ({
         }
         return;
       }
+      if (method === 'Runtime.bindingCalled' && !sessionId && params?.name === CLIPBOARD_BINDING_NAME) {
+        if (tab.controller !== 'agent') return;
+        const captured = parseClipboardBindingPayload(params?.payload, {
+          redactString: (text) => redactSecrets(text),
+        });
+        if (captured) {
+          tab.lastClipboard = captured;
+        }
+        return;
+      }
       if (method === 'Page.frameRequestedNavigation' && !sessionId) {
         if (!tab.mainFrameId || !params.frameId || params.frameId === tab.mainFrameId) {
           tab.navEpoch = (tab.navEpoch ?? 0) + 1;
@@ -2259,6 +2302,7 @@ export const createChromeBridge = ({
         tab.oopifOwnerNodes.clear();
         tab.secretTaintedNodes?.clear();
         tab.secretTaintedByEval = false;
+        tab.lastClipboard = null;
         invalidateShadowEngine(tab);
         clearCompositorFrames(tab);
         tab.inFlightNetwork?.clear();
