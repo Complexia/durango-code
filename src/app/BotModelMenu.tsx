@@ -169,6 +169,7 @@ export const BotModelMenu = ({
   claudeAvailable = true,
   localHarnessAvailable,
   machineReplies = true,
+  placement = 'down',
   onPick,
 }: {
   model: string;
@@ -184,6 +185,8 @@ export const BotModelMenu = ({
   localHarnessAvailable?: boolean;
   /** Whether Settings → Durango "Answer your bots on this computer" is enabled. */
   machineReplies?: boolean;
+  /** Popover direction: 'up' when anchored inside the composer toolbar, 'down' when in a top bar. */
+  placement?: 'up' | 'down';
   /** → an error to show, or null when it was saved. */
   onPick: (update: { model?: string; reasoningEffort?: string | null }) => Promise<string | null>;
 }) => {
@@ -394,7 +397,7 @@ export const BotModelMenu = ({
   };
 
   return (
-    <div className="relative shrink-0 [-webkit-app-region:no-drag]" ref={anchorRef}>
+    <div className="relative min-w-0 shrink-0 [-webkit-app-region:no-drag]" ref={anchorRef}>
       <button
         type="button"
         title="The model and reasoning level this bot replies to you with"
@@ -404,9 +407,13 @@ export const BotModelMenu = ({
           setError(null);
           setOpen((current) => !current);
         }}
-        className="flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
+        className={`flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+          placement === 'up'
+            ? `h-8 rounded-lg px-2.5 ${open ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]' : ''}`
+            : `h-7 rounded-md px-2 ${open ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]' : ''}`
+        }`}
       >
-        <span className="max-w-[160px] truncate">{botModelLabel(model, allChoices)}</span>
+        <span className="max-w-[180px] truncate font-medium">{botModelLabel(model, allChoices)}</span>
         {effortLabel && (
           <>
             <span className="opacity-40">·</span>
@@ -419,7 +426,9 @@ export const BotModelMenu = ({
         <div
           role="dialog"
           aria-label="Reply model and reasoning"
-          className="absolute right-0 top-[calc(100%+6px)] z-[100] w-[356px] overflow-hidden rounded-xl border border-[#3a3a40] bg-[#1c1c1f] shadow-2xl"
+          className={`absolute z-[100] w-[356px] max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-[#3a3a40] bg-[#1c1c1f] shadow-2xl ${
+            placement === 'up' ? 'bottom-[calc(100%+8px)] left-0' : 'right-0 top-[calc(100%+6px)]'
+          }`}
         >
           {/* Search input */}
           <div className="border-b border-white/[0.06] px-2.5 py-2">

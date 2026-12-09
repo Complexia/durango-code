@@ -908,143 +908,166 @@ export const BotPane = React.memo(function BotPane({
     radarSummary && (radarSummary.needsCount > 0 || (bot.role === 'primary' && fleet.unmirroredRequests.length > 0))
   );
   const radarHasReady = Boolean(radarSummary && radarSummary.readyCount > 0);
-  // The bot's name and status: in the shell bar's title spot (where "Bots" was),
-  // or as a row atop the pane when that spot isn't on screen.
+  const statusText = bot.paused
+    ? 'Paused'
+    : working
+      ? live.length > 1
+        ? `Working on ${live.length} replies…`
+        : localActiveLanes.length > 0 && localActiveLanes[0].harness
+          ? `Working via ${formatBotProviderLabel(localActiveLanes[0].harness)}…`
+          : 'Working…'
+      : bot.needsYou
+        ? 'Waiting on you'
+        : modelChoices?.length
+          ? null
+          : botModelLabel(bot.model, modelChoices);
+
+  // The bot's name, status, and actions: portaled into the shell bar's title
+  // slot (between the sidebar and right shell controls), or rendered as a
+  // header row atop the pane when that slot isn't mounted.
   const header = (
     <>
-      <BotAvatar bot={bot} size="md" projectPath={projectPath} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">{bot.name}</span>
-          {bot.role === 'primary' && <span className="shrink-0 text-[11px] text-[var(--text-muted)]">all projects</span>}
-          {bot.projectPrimary && (
-            <span className="shrink-0 rounded-full bg-amber-400/12 px-1.5 text-[10.5px] font-medium leading-[17px] text-amber-300/90 ring-1 ring-amber-400/20">
-              Primary
-            </span>
-          )}
-          {bot.trustTier && bot.trustTier !== 'full-access' && (
+      <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+        <BotAvatar bot={bot} size="md" projectPath={projectPath} />
+        <div className="min-w-0 flex-1 overflow-hidden">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span
-              title={`Trust tier: ${bot.trustTier}`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-400/12 px-1.5 text-[10px] font-medium leading-[17px] text-sky-300 ring-1 ring-sky-400/20"
+              className="min-w-0 truncate text-[13.5px] font-semibold leading-[1.25] text-[var(--text-primary)]"
+              title={bot.name}
             >
-              <Shield size={9} />
-              {bot.trustTier === 'supervised' ? 'Supervised' : 'Workspace Write'}
+              {bot.name}
             </span>
+            {bot.role === 'primary' && (
+              <span className="hidden shrink-0 text-[11px] text-[var(--text-muted)] sm:inline">all projects</span>
+            )}
+            {bot.projectPrimary && (
+              <span className="shrink-0 rounded-full bg-amber-400/12 px-1.5 text-[10px] font-medium leading-[16px] text-amber-300/90 ring-1 ring-amber-400/20">
+                Primary
+              </span>
+            )}
+            {bot.trustTier && bot.trustTier !== 'full-access' && (
+              <span
+                title={`Trust tier: ${bot.trustTier}`}
+                className="hidden shrink-0 items-center gap-1 rounded-full bg-sky-400/12 px-1.5 text-[10px] font-medium leading-[16px] text-sky-300 ring-1 ring-sky-400/20 md:inline-flex"
+              >
+                <Shield size={9} />
+                {bot.trustTier === 'supervised' ? 'Supervised' : 'Workspace Write'}
+              </span>
+            )}
+          </div>
+          {statusText && (
+            <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-[1.3] text-[var(--text-muted)]">
+              {bot.paused ? (
+                <Pause size={10} className="shrink-0" />
+              ) : working ? (
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+              ) : bot.needsYou ? (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+              ) : null}
+              <span className="min-w-0 truncate" title={statusText}>
+                {statusText}
+              </span>
+            </div>
           )}
-        </div>
-        <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-          {bot.paused ? <Pause size={11} /> : working ? <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" /> : null}
-          {bot.paused
-            ? 'Paused'
-            : working
-              ? live.length > 1
-                ? `Working on ${live.length} replies…`
-                : localActiveLanes.length > 0 && localActiveLanes[0].harness
-                  ? `Working via ${formatBotProviderLabel(localActiveLanes[0].harness)}…`
-                  : 'Working…'
-              : bot.needsYou
-                ? 'Waiting on you'
-                : modelChoices?.length
-                  ? null
-                  : botModelLabel(bot.model, modelChoices)}
         </div>
       </div>
-      {(working || live.length > 0) && !bot.paused && (
+      <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+        {(working || live.length > 0) && !bot.paused && (
+          <button
+            type="button"
+            disabled={stoppingKey !== null}
+            onClick={() => void handleStopReply(live[0]?.laneId, 'all')}
+            title="Stop active bot reply"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-red-500/15 px-2 text-[11.5px] font-medium text-red-300 ring-1 ring-red-400/25 transition-colors duration-75 hover:bg-red-500/25 disabled:opacity-45"
+          >
+            {stoppingKey !== null ? <Loader2 size={11} className="animate-spin" /> : <Square size={9} className="fill-current" />}
+            <span>Stop</span>
+          </button>
+        )}
+        {onTogglePause && bot.paused && (
+          <button
+            type="button"
+            disabled={pausing}
+            onClick={() => void handleTogglePause()}
+            title={`Resume ${bot.name}`}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-emerald-500/15 px-2 text-[11.5px] font-medium text-emerald-300 ring-1 ring-emerald-400/25 transition-colors duration-75 hover:bg-emerald-500/25 disabled:opacity-45"
+          >
+            {pausing ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+            <span>Resume</span>
+          </button>
+        )}
+        {onTogglePause && !bot.paused && (
+          <button
+            type="button"
+            disabled={pausing}
+            onClick={() => void handleTogglePause()}
+            title={`Pause ${bot.name}`}
+            aria-label={`Pause ${bot.name}`}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors duration-75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+          >
+            {pausing ? <Loader2 size={13} className="animate-spin" /> : <Pause size={13} />}
+          </button>
+        )}
         <button
           type="button"
-          disabled={stoppingKey !== null}
-          onClick={() => void handleStopReply(live[0]?.laneId, 'all')}
-          title="Stop active bot reply"
-          className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-red-500/15 px-2 text-[11.5px] font-medium text-red-300 ring-1 ring-red-400/25 transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-red-500/25 disabled:opacity-45"
+          onClick={() => setRoutinesOpen(true)}
+          title={`Routines & run history for ${bot.name}`}
+          aria-label={`Routines & run history for ${bot.name}`}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors duration-75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          {stoppingKey !== null ? <Loader2 size={11} className="animate-spin" /> : <Square size={10} className="fill-current" />}
-          <span>Stop</span>
+          <CalendarClock size={13.5} />
         </button>
-      )}
-      {onTogglePause && (
         <button
           type="button"
-          disabled={pausing}
-          onClick={() => void handleTogglePause()}
-          title={bot.paused ? `Resume ${bot.name}` : `Pause ${bot.name}`}
-          className={`flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] transition-colors duration-75 [-webkit-app-region:no-drag] disabled:opacity-45 ${
-            bot.paused
-              ? 'bg-emerald-500/15 font-medium text-emerald-300 ring-1 ring-emerald-400/25 hover:bg-emerald-500/25'
-              : 'text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]'
+          onClick={() => setContextOpen(true)}
+          title={`Inspect context, memory & token budget for ${bot.name}`}
+          aria-label={`Inspect context, memory & token budget for ${bot.name}`}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors duration-75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <Brain size={13.5} />
+        </button>
+        {bot.project && (
+          <button
+            type="button"
+            onClick={() => onOpenProject(bot)}
+            className="inline-flex h-7 max-w-[132px] shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            title={`${bot.project.name} — threads, notes and files`}
+            aria-label={`Open ${bot.project.name} project`}
+          >
+            <FolderOpen size={13} className="shrink-0" />
+            <span className="hidden truncate xl:inline">{bot.project.name}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onToggleRadar}
+          aria-pressed={radarOpen}
+          title={bot.role === 'primary' ? 'Toggle Fleet Radar across all bots & projects' : `Toggle Active Work panel for ${bot.name}`}
+          aria-label={bot.role === 'primary' ? 'Toggle Fleet Radar' : 'Toggle Active Work'}
+          className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors duration-75 ${
+            radarOpen
+              ? 'bg-[var(--bg-hover)] font-medium text-[var(--text-primary)] ring-1 ring-[var(--border-default)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
           }`}
         >
-          {pausing ? <Loader2 size={12} className="animate-spin" /> : bot.paused ? <Play size={12} /> : <Pause size={12} />}
-          <span>{bot.paused ? 'Resume' : 'Pause'}</span>
+          <Radar size={13} className={`shrink-0 ${radarHasNeeds ? 'text-amber-300' : radarHasReady ? 'text-emerald-300' : ''}`} />
+          <span className="hidden lg:inline">{bot.role === 'primary' ? 'Fleet Radar' : 'Active Work'}</span>
+          {radarCount > 0 && (
+            <span
+              className={`rounded-full px-1.5 text-[10.5px] font-semibold leading-[16px] tabular-nums ${
+                radarHasNeeds
+                  ? 'bg-amber-400/20 text-amber-200'
+                  : radarHasReady
+                    ? 'bg-emerald-400/20 text-emerald-200'
+                    : 'bg-sky-400/20 text-sky-200'
+              }`}
+            >
+              {radarCount}
+            </span>
+          )}
         </button>
-      )}
-      <button
-        type="button"
-        onClick={() => setRoutinesOpen(true)}
-        title={`Routines & run history for ${bot.name}`}
-        className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
-      >
-        <CalendarClock size={13} />
-        <span className="hidden xl:inline">Routines</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => setContextOpen(true)}
-        title={`Inspect context, memory & token budget for ${bot.name}`}
-        className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
-      >
-        <Brain size={13} />
-        <span className="hidden xl:inline">Context</span>
-      </button>
-      {bot.project && (
-        <button
-          type="button"
-          onClick={() => onOpenProject(bot)}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-[var(--text-secondary)] transition-colors duration-75 [-webkit-app-region:no-drag] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
-          title="The project: its threads, notes and files"
-        >
-          <FolderOpen size={13} /> {bot.project.name}
-        </button>
-      )}
-      <button
-        type="button"
-        onClick={onToggleRadar}
-        aria-pressed={radarOpen}
-        title={bot.role === 'primary' ? 'Toggle Fleet Radar across all bots & projects' : `Toggle Active Work panel for ${bot.name}`}
-        className={`flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors duration-75 [-webkit-app-region:no-drag] ${
-          radarOpen
-            ? 'bg-white/[0.1] font-medium text-[var(--text-primary)] ring-1 ring-white/[0.14]'
-            : 'text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]'
-        }`}
-      >
-        <Radar size={13} className={radarHasNeeds ? 'text-amber-300' : radarHasReady ? 'text-emerald-300' : undefined} />
-        <span>{bot.role === 'primary' ? 'Fleet Radar' : 'Active Work'}</span>
-        {radarCount > 0 && (
-          <span
-            className={`rounded-full px-1.5 text-[10.5px] font-semibold leading-[16px] tabular-nums ${
-              radarHasNeeds
-                ? 'bg-amber-400/20 text-amber-200'
-                : radarHasReady
-                  ? 'bg-emerald-400/20 text-emerald-200'
-                  : 'bg-sky-400/20 text-sky-200'
-            }`}
-          >
-            {radarCount}
-          </span>
-        )}
-      </button>
-      {modelChoices?.length ? (
-        <BotModelMenu
-          model={bot.model}
-          reasoningEffort={bot.reasoningEffort}
-          choices={modelChoices}
-          catalog={modelCatalog}
-          local={local}
-          claudeAvailable={claudeAvailable}
-          localHarnessAvailable={localHarnessAvailable}
-          machineReplies={machineReplies}
-          onPick={pickModel}
-        />
-      ) : null}
+        {shellSlot && <span className="ml-1.5 h-4 w-px shrink-0 bg-[var(--border-default)]" aria-hidden="true" />}
+      </div>
     </>
   );
   return (
@@ -1052,7 +1075,7 @@ export const BotPane = React.memo(function BotPane({
       {shellSlot ? (
         createPortal(header, shellSlot)
       ) : (
-        <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-4">{header}</div>
+        <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4">{header}</div>
       )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1215,6 +1238,22 @@ export const BotPane = React.memo(function BotPane({
             replyTo={replyTarget}
             onClearReply={() => setReplyTarget(null)}
             onJumpTo={jumpToMessage}
+            leadingControl={
+              modelChoices?.length ? (
+                <BotModelMenu
+                  model={bot.model}
+                  reasoningEffort={bot.reasoningEffort}
+                  choices={modelChoices}
+                  catalog={modelCatalog}
+                  local={local}
+                  claudeAvailable={claudeAvailable}
+                  localHarnessAvailable={localHarnessAvailable}
+                  machineReplies={machineReplies}
+                  placement="up"
+                  onPick={pickModel}
+                />
+              ) : null
+            }
             onSend={(text, files) => {
               const target = replyTarget;
               setReplyTarget(null);
@@ -1677,8 +1716,10 @@ const BotComposer: React.FC<{
   replyTo?: BotReplyTarget | null;
   onClearReply?: () => void;
   onJumpTo?: (seq: number) => void;
+  /** Optional control placed on the left side of the composer toolbar (e.g. model picker). */
+  leadingControl?: React.ReactNode;
   onSend: (text: string, files: BotAttachmentFile[]) => void;
-}> = ({ draftKey, botName, paused, onResume, replyTo = null, onClearReply, onJumpTo, onSend }) => {
+}> = ({ draftKey, botName, paused, onResume, replyTo = null, onClearReply, onJumpTo, leadingControl, onSend }) => {
   // The unsent draft (text and files) comes back after switching bots, tabs or threads, and after a restart.
   const [initialDraft] = useState(() => loadBotDraft(draftKey));
   const [text, setText] = useState(initialDraft.text);
@@ -1949,6 +1990,7 @@ const BotComposer: React.FC<{
             className={`chat-input min-h-[52px]${scrolling ? ' is-scrolling' : ''}`}
           />
           <div className="composer-controls">
+            {leadingControl}
             <button
               type="button"
               aria-label="Attach files"

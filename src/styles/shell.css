@@ -69,15 +69,26 @@
   letter-spacing: 0;
 }
 
-/* Sidebar v3 on a bot: the bot's header (avatar, name, status) sits in the
-   shell bar where the "Bots" title was. The bar stays a window drag region;
-   only the header's buttons opt out. */
+/* Sidebar v3 on a bot: the bot's header fills the title area between the
+   sidebar and the shell's right controls. The bar stays a window drag region;
+   only interactive buttons opt out. */
+.shell-main-chrome:has(.shell-bot-slot) {
+  gap: 10px;
+  padding-left: 18px;
+}
+
+.shell-title-group:has(.shell-bot-slot) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .shell-bot-slot {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: min(520px, 48vw);
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .shell-thread-title-menu {
