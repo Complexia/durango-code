@@ -39,7 +39,8 @@ import {
 } from './bot-sessions.js';
 import { selectFinalMessage } from '../report-clip.js';
 import { closeAntigravitySession } from './antigravity-protocol.js';
-import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError } from './antigravity-driver.js';
+import { ANTIGRAVITY_MIN_VERSION, antigravityVersionError, isAntigravityUnknownModelError } from './antigravity-driver.js';
+import { removeAntigravitySessionFiles } from './antigravity-session-files.js';
 import { getAntigravityClientVersion } from './antigravity-models-probe.js';
 import { validateAntigravityAgent } from './command-for-model.js';
 
@@ -713,6 +714,8 @@ export const createAcpBotHarness = ({
   turnInactivityTimeoutMs = HARNESS_TURN_INACTIVITY_TIMEOUT_MS,
   getAntigravityOptions = null,
   minAntigravityVersion = ANTIGRAVITY_MIN_VERSION,
+  maxAntigravityCatalogRetries = 2,
+  antigravityCatalogRetryDelayMs = 300,
 }) => ({
   id: provider,
   // Antigravity takes a session/prompt during a running turn and carries the
@@ -770,6 +773,7 @@ export const createAcpBotHarness = ({
             ...(effort ? ['--reasoning-effort', effort] : []),
             'stdio',
           ];
+    const openOnce = async () => {
     const child = spawnProcess(argv, { cwd });
     let emitEvent = typeof onEvent === 'function' ? onEvent : () => {};
     const exitListeners = new Set();
@@ -961,7 +965,22 @@ export const createAcpBotHarness = ({
       if (response.error) {
         const setModel = await peer.request('session/set_config_option', { sessionId, configId: 'model', value: model.slug }, handshake);
         opening.check();
-        if (setModel.error) await fail(response.error);
+        if (setModel.error) {
+          const isUnknownModel =
+            isAntigravityUnknownModelError(response.error) || isAntigravityUnknownModelError(setModel.error);
+          if (isUnknownModel) {
+            const emptySessionId = !resumeSessionId && sessionId ? sessionId : null;
+            const text = `${errorText(response.error) || `${provider} rejected model "${model.acpModelId}".`}\n${peer.stderrTail()}`.trim();
+            await closeSessionAndPeer();
+            if (emptySessionId) {
+              await removeAntigravitySessionFiles({ sessionId: emptySessionId, cwd }).catch(() => {});
+            }
+            const err = new HarnessError(text, { retryElsewhere: isHarnessUnavailableError(text) });
+            err.antigravityUnknownModel = true;
+            throw err;
+          }
+          await fail(response.error);
+        }
         if (effort) {
           const value = model.antigravityThoughtLevelValues?.[effort] ?? effort;
           const setEffort = await peer.request('session/set_config_option', { sessionId, configId: 'thought_level', value }, handshake);
@@ -1100,6 +1119,29 @@ export const createAcpBotHarness = ({
         await closeSessionAndPeer();
       },
     };
+    };
+
+    const maxRetries = provider === 'antigravity' ? Math.max(0, maxAntigravityCatalogRetries) : 0;
+    let lastError = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        return await openOnce();
+      } catch (error) {
+        lastError = error;
+        if (error?.antigravityUnknownModel && attempt < maxRetries && !signal?.aborted) {
+          if (antigravityCatalogRetryDelayMs > 0) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(resolve, antigravityCatalogRetryDelayMs);
+              timer.unref?.();
+            });
+          }
+          if (signal?.aborted) throw new HarnessError(`The reply was stopped before ${provider} started.`);
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
   },
 });
 

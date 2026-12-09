@@ -966,24 +966,65 @@ export const parseAntigravityModelsOutput = (output) => {
   return groupAntigravityModelRows(rows);
 };
 
-export const listAntigravityModels = async () => {
-  const binary = await resolveCommandPath('agy');
+export const listAntigravityModels = async ({
+  previousModels,
+  probe = probeAntigravityModelsOverAcp,
+  resolveBinary = resolveCommandPath,
+  execModelsCli = null,
+} = {}) => {
+  const binary = await resolveBinary('agy');
   if (!binary) return [];
+  const baselineCount = Math.max(
+    Array.isArray(previousModels) ? previousModels.length : 0,
+    antigravityFallbackModels.length
+  );
+  // Upstream Antigravity catalog blips intermittently return a truncated
+  // subset of models (e.g. 3 of 8 families). Confirm any sharp drop with one
+  // fresh probe before replacing the picker catalog.
+  const looksDegraded = (models) =>
+    models.length > 0 && baselineCount >= 4 && models.length <= Math.floor(baselineCount / 2);
+
   // Prefer live ACP `configOptions` probing so each model gets its exact
   // `thought_level` tiers directly from `agy acp`; fall back to `agy models`
   // text parsing if probing returns nothing (older CLI or transient failure).
   try {
-    const probed = await probeAntigravityModelsOverAcp({
+    const probed = await probe({
       fallbackGroupRows: groupAntigravityModelRows,
     });
-    if (probed.length > 0) return probed;
+    if (probed.length > 0) {
+      if (looksDegraded(probed)) {
+        try {
+          const retried = await probe({
+            fallbackGroupRows: groupAntigravityModelRows,
+          });
+          if (retried.length > probed.length) return retried;
+          if (retried.length === 0 && Array.isArray(previousModels) && previousModels.length > probed.length) {
+            return previousModels;
+          }
+        } catch {}
+      }
+      return probed;
+    }
   } catch {}
+  const runModelsCli =
+    typeof execModelsCli === 'function'
+      ? () => execModelsCli(binary)
+      : async () => {
+          const { stdout } = await execFileAsync(binary, ['models'], {
+            timeout: 20000,
+            env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+          });
+          return parseAntigravityModelsOutput(stdout);
+        };
   try {
-    const { stdout } = await execFileAsync(binary, ['models'], {
-      timeout: 20000,
-      env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
-    });
-    return parseAntigravityModelsOutput(stdout);
+    const parsed = await runModelsCli();
+    if (looksDegraded(parsed)) {
+      try {
+        const retried = await runModelsCli();
+        if (retried.length > parsed.length) return retried;
+      } catch {}
+    }
+    return parsed;
   } catch {
     return [];
   }
@@ -1546,7 +1587,10 @@ export const discoverAgentModels = async (discoverers = agentModelDiscoverers, o
     await Promise.all(
       Object.entries(discoverers).map(async ([providerId, discover]) => [
         providerId,
-        await discover(options).catch(() => []),
+        await discover({
+          ...options,
+          previousModels: options.previousProviderModels?.[providerId],
+        }).catch(() => []),
       ])
     )
   );
@@ -1725,7 +1769,10 @@ export const clearDiscoveredProviderModels = (providerIds) => {
 const refreshAgentModels = ({ fresh = false } = {}) => {
   if (agentModelsDiscoveryPromise) return agentModelsDiscoveryPromise;
   const cacheGeneration = agentModelsCacheGeneration;
-  const discovery = discoverAgentModels(activeAgentModelDiscoverers, { fresh }).then((blocks) => {
+  const discovery = discoverAgentModels(activeAgentModelDiscoverers, {
+    fresh,
+    previousProviderModels: discoveredProviderModels,
+  }).then((blocks) => {
     const providers = { ...discoveredProviderModels };
     for (const [providerId, block] of Object.entries(blocks)) {
       if (block.length > 0) providers[providerId] = block;

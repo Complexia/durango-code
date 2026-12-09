@@ -22,6 +22,7 @@ import {
   groupAntigravityModelRows,
   grokModelsFromCache,
   invalidateAgentModelsCache,
+  listAntigravityModels,
   listCodexModels,
   onAgentModelsChanged,
   cursorFrontierModelSlugs,
@@ -1098,6 +1099,46 @@ assert.equal(
   });
   assert.equal(probeCount, 2, 'fresh discovery must prefer live model/list over stale models_cache.json');
   assert.equal(fromFreshProbe[0]?.slug, 'gpt-6.1-sol');
+
+  // Antigravity catalog refresh confirms degraded partial responses with one retry.
+  const fullAntigravity = [...antigravityFallbackModels];
+  const degradedAntigravity = fullAntigravity.slice(0, Math.floor(fullAntigravity.length / 2));
+
+  let degradedRetries = 0;
+  const recovered = await listAntigravityModels({
+    previousModels: fullAntigravity,
+    resolveBinary: async () => '/usr/local/bin/agy',
+    probe: async () => {
+      degradedRetries += 1;
+      return degradedRetries === 1 ? degradedAntigravity : fullAntigravity;
+    },
+  });
+  assert.equal(degradedRetries, 2, 'degraded partial Antigravity probe must retry once');
+  assert.equal(recovered.length, fullAntigravity.length, 'recovered retry catalog replaces degraded partial result');
+
+  let confirmedDowngradeCalls = 0;
+  const downgraded = await listAntigravityModels({
+    previousModels: fullAntigravity,
+    resolveBinary: async () => '/usr/local/bin/agy',
+    probe: async () => {
+      confirmedDowngradeCalls += 1;
+      return degradedAntigravity;
+    },
+  });
+  assert.equal(confirmedDowngradeCalls, 2);
+  assert.equal(downgraded.length, degradedAntigravity.length, 'consistent smaller catalog is accepted after confirmation retry');
+
+  let failedRetryCalls = 0;
+  const preserved = await listAntigravityModels({
+    previousModels: fullAntigravity,
+    resolveBinary: async () => '/usr/local/bin/agy',
+    probe: async () => {
+      failedRetryCalls += 1;
+      return failedRetryCalls === 1 ? degradedAntigravity : [];
+    },
+  });
+  assert.equal(failedRetryCalls, 2);
+  assert.equal(preserved.length, fullAntigravity.length, 'failed confirmation retry preserves previous full Antigravity catalog');
 }
 
 console.log('Agent model discovery and cache tests passed.');

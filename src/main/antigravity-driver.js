@@ -214,6 +214,13 @@ const isAuthError = (error) =>
 const isStrictSessionNotFoundError = (error) => error?.code === -32002;
 const isStrictMethodNotFoundError = (error) => error?.code === -32601;
 
+// Upstream Antigravity model-catalog blips intermittently return a degraded
+// model list on worker boot, causing `session/set_model` or
+// `session/set_config_option` to reject a valid model with "Unknown model ID"
+// until a fresh `agy acp` process re-fetches its catalog.
+export const isAntigravityUnknownModelError = (error) =>
+  /\bunknown model(?:\s+(?:id|key))?\b/i.test(String(typeof error === 'string' ? error : (error?.message ?? '')));
+
 export const antigravityExtraDirsFromArgs = (args) => {
   if (!Array.isArray(args)) return [];
   const dirs = [];
@@ -2164,7 +2171,22 @@ export const createAntigravityAcpDriver = ({
             if (canRecover() && isStrictSessionNotFoundError(setOption.error)) {
               return { sessionNotFound: true };
             }
-            return { error: setModel.error, fallback: `Antigravity rejected model "${wireModelId}".` };
+            const isUnknownModel =
+              isAntigravityUnknownModelError(setModel.error) || isAntigravityUnknownModelError(setOption.error);
+            return {
+              error: setModel.error,
+              fallback: `Antigravity rejected model "${wireModelId}".`,
+              ...(isUnknownModel
+                ? {
+                    meta: {
+                      code: 'unknown-model',
+                      retryable: true,
+                      recycleProcess: true,
+                      promptSent: false,
+                    },
+                  }
+                : {}),
+            };
           }
           if (Array.isArray(setOption.result?.configOptions)) {
             callbacks.onConfigOptions?.(setOption.result.configOptions);
@@ -2273,7 +2295,7 @@ export const createAntigravityAcpDriver = ({
       }
       const setupOutcome = await applyModelAndMode({ isWarmReuse: false });
       if (setupOutcome.error) {
-        fail(setupOutcome.error, setupOutcome.fallback);
+        fail(setupOutcome.error, setupOutcome.fallback, setupOutcome.meta);
         return true;
       }
       activeSessionId = sessionId;
@@ -2294,7 +2316,7 @@ export const createAntigravityAcpDriver = ({
       return;
     }
     if (setupOutcome.error) {
-      return fail(setupOutcome.error, setupOutcome.fallback);
+      return fail(setupOutcome.error, setupOutcome.fallback, setupOutcome.meta);
     }
 
     activeSessionId = sessionId;
@@ -2396,6 +2418,7 @@ export const createAntigravityAcpDriver = ({
       if (
         failure.retryable &&
         !failure.brokenSession &&
+        !failure.recycleProcess &&
         transientRetryCount < Math.max(0, maxTransientRetries)
       ) {
         transientRetryCount += 1;
@@ -2439,6 +2462,7 @@ export const createAntigravityAcpDriver = ({
       return fail(failure.message, undefined, {
         retryable: Boolean(failure.retryable),
         ...(failure.retryable ? { resumeWith: shouldContinue ? 'continue' : 'retry' } : {}),
+        ...(failure.recycleProcess ? { recycleProcess: true, promptSent: true } : {}),
         ...(failure.code !== undefined && failure.code !== null && failure.code !== ''
           ? { code: failure.code }
           : {}),

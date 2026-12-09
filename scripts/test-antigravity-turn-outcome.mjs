@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { antigravityFailureFromErrorText } from '../src/main/antigravity-turn-outcome.js';
+import { createAntigravityAcpDriver, isAntigravityUnknownModelError } from '../src/main/antigravity-driver.js';
+import { EventEmitter } from 'node:events';
 import {
   ACP_MAX_AUDIO_BYTES,
   ACP_MAX_IMAGE_BYTES,
@@ -238,6 +240,30 @@ await check('existing error classifications remain intact', () => {
   assert.match(notFound.message, /can't use this model/);
   assert.equal(notFound.retryable, false);
 
+  const entityBlip404 = antigravityFailureFromErrorText(
+    'agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.'
+  );
+  assert.equal(entityBlip404.retryable, true);
+  assert.equal(entityBlip404.resumeWith, 'retry');
+  assert.doesNotMatch(entityBlip404.message, /can't use this model/);
+
+  const unknownModelKeyMidTurn = antigravityFailureFromErrorText(
+    'agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found',
+    { reachedModel: true }
+  );
+  assert.equal(unknownModelKeyMidTurn.retryable, true);
+  assert.equal(unknownModelKeyMidTurn.recycleProcess, true);
+  assert.equal(unknownModelKeyMidTurn.brokenSession, false);
+  assert.equal(unknownModelKeyMidTurn.code, 'unknown-model');
+  assert.equal(unknownModelKeyMidTurn.resumeWith, 'continue');
+
+  const unknownModelKeyFirstStep = antigravityFailureFromErrorText(
+    'generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found'
+  );
+  assert.equal(unknownModelKeyFirstStep.retryable, true);
+  assert.equal(unknownModelKeyFirstStep.recycleProcess, true);
+  assert.equal(unknownModelKeyFirstStep.resumeWith, undefined);
+
   const midTurn404 = antigravityFailureFromErrorText('Error 404, Message: edge blip, Status: NOT_FOUND', {
     reachedModel: true,
   });
@@ -246,6 +272,82 @@ await check('existing error classifications remain intact', () => {
 
   const transient503 = antigravityFailureFromErrorText('Error 503, Message: backend down, Status: UNAVAILABLE');
   assert.equal(transient503.retryable, true);
+});
+
+await check('createAntigravityAcpDriver flags Unknown model ID setup errors for worker recycle', async () => {
+  assert.equal(isAntigravityUnknownModelError({ code: -32602, message: 'Unknown model ID: gemini-4-neon-high' }), true);
+  assert.equal(isAntigravityUnknownModelError('unknown model key MODEL_PLACEHOLDER_M532: model not found'), true);
+  assert.equal(isAntigravityUnknownModelError({ code: -32602, message: 'Invalid parameter' }), false);
+
+  const child = new EventEmitter();
+  let driver;
+  child.stdin = {
+    write(raw) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        if (msg.method === 'initialize') {
+          driver.handleMessage({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: 1, agentInfo: { version: '1.5.27' }, agentCapabilities: {} },
+          });
+        } else if (msg.method === 'session/new') {
+          driver.handleMessage({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { sessionId: 'sess-degraded-catalog' },
+          });
+        } else if (msg.method === 'session/set_model') {
+          driver.handleMessage({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Unknown model ID: gemini-4-neon-high' },
+          });
+        } else if (msg.method === 'session/set_config_option') {
+          driver.handleMessage({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Unknown model ID: gemini-4-neon' },
+          });
+        }
+      });
+    },
+  };
+
+  let fatal = null;
+  driver = createAntigravityAcpDriver({
+    child,
+    cwd: process.cwd(),
+    model: {
+      id: 'antigravity:gemini-4-neon',
+      slug: 'gemini-4-neon',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultReasoningEffort: 'high',
+    },
+    reasoningEffort: 'high',
+    promptText: 'Hello',
+    accessMode: 'full-access',
+    callbacks: {
+      onSessionId: () => {},
+      onReasoning: () => {},
+      onText: () => {},
+      onActivity: () => {},
+      onTurnEnd: () => {},
+      onFatal: (message, meta) => {
+        fatal = { message, meta };
+      },
+    },
+  });
+
+  await driver.start();
+  assert.ok(fatal, 'expected fatal callback on Unknown model ID');
+  assert.match(fatal.message, /Unknown model ID: gemini-4-neon-high/);
+  assert.deepEqual(fatal.meta, {
+    code: 'unknown-model',
+    retryable: true,
+    recycleProcess: true,
+    promptSent: false,
+  });
 });
 
 // --- Part 3: ACP prompt blocks oversized local file resource_link fallback --

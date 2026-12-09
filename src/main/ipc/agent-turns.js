@@ -648,53 +648,64 @@ export function registerAgentTurnIpc({
       const antigravityEnv =
         model.providerId === 'antigravity' ? antigravityEnvForOptions(runtimeInput.providerOptions) : {};
       const turnSkillsGeneration = antigravitySkillsGeneration;
-      let antigravityLease = usePersistentAntigravity
-        ? await antigravitySessionManager.acquire({
-            threadId: input.threadId,
-            cwd: input.projectPath,
-            accessMode: input.accessMode || 'full-access',
-            commandArgs: commandForModel(model, {
-              ...runtimeInput,
-              acp: true,
-              resumeSessionId: forkRequested ? null : input.resumeSessionId,
-            }),
-            env: withClaudeEnv({
-              ...process.env,
-              FORCE_COLOR: '0',
-              NO_COLOR: '1',
-              ...antigravityEnv,
-              ...runAgentEnv,
-            }),
-            // A warm process keeps its environment: a new model or auto-compact
-            // override needs a new one so the env stays right.
-            envKey: JSON.stringify([
-              runAgentEnv.DURANGO_MODEL ?? '',
-              antigravityEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '',
-            ]),
-            agent: runtimeInput.providerOptions?.antigravityAgent ?? '',
-            additionalDirectories: runtimeInput.providerOptions?.antigravityAdditionalDirectories ?? [],
-            mcpKey: JSON.stringify({
-              servers: [...orionMcps.servers, ...accountMcps],
-              projectId: typeof input.projectId === 'string' ? input.projectId : null,
-              interactive: !input.spawnedSubagent,
-              remoteHopBucket: Number(input.hopDepth) >= 1 ? 1 : 0,
-            }),
-            resumeSessionId: forkRequested ? null : (input.resumeSessionId || null),
-            createMcp: createRunOrionMcp,
-            rebindMcp: (mcp) =>
-              mcp.rebindTurn?.({
-                runId,
-                modelId: model.id,
-                accessMode: input.accessMode || 'full-access',
-                hopDepth: input.hopDepth,
-                remoteOriginChain: input.remoteOriginChain,
-                browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
+      const acquireAntigravityLease = async ({ resumeSessionIdOverride } = {}) => {
+        const effectiveResumeId =
+          resumeSessionIdOverride !== undefined
+            ? resumeSessionIdOverride
+            : forkRequested
+              ? null
+              : (input.resumeSessionId || null);
+        const lease = await antigravitySessionManager.acquire({
+          threadId: input.threadId,
+          cwd: input.projectPath,
+          accessMode: input.accessMode || 'full-access',
+          commandArgs: commandForModel(model, {
+            ...runtimeInput,
+            acp: true,
+            resumeSessionId: effectiveResumeId,
+          }),
+          env: withClaudeEnv({
+            ...process.env,
+            FORCE_COLOR: '0',
+            NO_COLOR: '1',
+            ...antigravityEnv,
+            ...runAgentEnv,
+          }),
+          // A warm process keeps its environment: a new model or auto-compact
+          // override needs a new one so the env stays right.
+          envKey: JSON.stringify([
+            runAgentEnv.DURANGO_MODEL ?? '',
+            antigravityEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? '',
+          ]),
+          agent: runtimeInput.providerOptions?.antigravityAgent ?? '',
+          additionalDirectories: runtimeInput.providerOptions?.antigravityAdditionalDirectories ?? [],
+          mcpKey: JSON.stringify({
+            servers: [...orionMcps.servers, ...accountMcps],
+            projectId: typeof input.projectId === 'string' ? input.projectId : null,
+            interactive: !input.spawnedSubagent,
+            remoteHopBucket: Number(input.hopDepth) >= 1 ? 1 : 0,
+          }),
+          resumeSessionId: effectiveResumeId,
+          createMcp: createRunOrionMcp,
+          rebindMcp: (mcp) =>
+            mcp.rebindTurn?.({
+              runId,
+              modelId: model.id,
+              accessMode: input.accessMode || 'full-access',
+              hopDepth: input.hopDepth,
+              remoteOriginChain: input.remoteOriginChain,
+              browserMode: browserModeFor(model.providerId, input.providerOptions, input.accessMode || 'full-access', {
                 chromeConnected: isChromeBridgeConnected(),
               }),
-                getSender: () => event.sender,
-              }),
-          })
-        : null;
+              getSender: () => event.sender,
+            }),
+        });
+        if (lease && !lease.reused) {
+          lease.entry.skillsGeneration = turnSkillsGeneration;
+        }
+        return lease;
+      };
+      let antigravityLease = usePersistentAntigravity ? await acquireAntigravityLease() : null;
       if (antigravityLease && !antigravityLease.reused) {
         antigravityLease.entry.skillsGeneration = turnSkillsGeneration;
       }
@@ -707,7 +718,7 @@ export function registerAgentTurnIpc({
           orionMcp?.release();
         }
       };
-      const orionMcp = antigravityLease ? antigravityLease.orionMcp : await createRunOrionMcp();
+      let orionMcp = antigravityLease ? antigravityLease.orionMcp : await createRunOrionMcp();
       const openCodeConfig =
         model.providerId === 'opencode'
           ? openCodeMcpConfigContent(orionMcp, process.env.OPENCODE_CONFIG_CONTENT)
@@ -783,7 +794,10 @@ export function registerAgentTurnIpc({
           ? await codexAppServerManager.acquire()
           : null;
 
-      const startAttempt = (resumeSessionId, forceDirectCodexAppServer = false) => {
+      let antigravityProcessRetries = 0;
+      const MAX_ANTIGRAVITY_PROCESS_RETRIES = 2;
+
+      const startAttempt = (resumeSessionId, forceDirectCodexAppServer = false, attemptOptions = {}) => {
       const persistentCodexAppServer = Boolean(
         useCodexAppServer &&
           !forceDirectCodexAppServer &&
@@ -1422,6 +1436,151 @@ export function registerAgentTurnIpc({
                 : '';
           fatalError = text || null;
           fatalMeta = meta && typeof meta === 'object' ? meta : null;
+          if (
+            model.providerId === 'antigravity' &&
+            fatalMeta?.recycleProcess === true &&
+            antigravityProcessRetries < MAX_ANTIGRAVITY_PROCESS_RETRIES &&
+            !stoppedAgentRuns.has(runId)
+          ) {
+            // Upstream Antigravity model-catalog blips poison a worker's in-memory
+            // catalog (`Unknown model ID` during setup or `unknown model key` mid-turn).
+            // Tear down the poisoned worker, spawn a fresh one so it reloads its
+            // model catalog, and seamlessly retry this turn.
+            finalized = true;
+            clearFinalizeTimers();
+            antigravityProcessRetries += 1;
+            const retryAttempt = antigravityProcessRetries;
+            const retryKey = `antigravity-catalog-retry-${retryAttempt}`;
+            const promptSent = fatalMeta.promptSent === true;
+            const shouldContinue = promptSent && (fatalMeta.resumeWith === 'continue' || stdoutSeen);
+            const activeSession =
+              (input.aside ? antigravityAsideSessionId : reportedSessionId) ?? reportedSessionId ?? null;
+            const cleanupEmptySessionId =
+              !shouldContinue && !resumeSessionId && activeSession
+                ? activeSession
+                : input.aside &&
+                    !shouldContinue &&
+                    antigravityAsideSessionId &&
+                    antigravityAsideSessionId !== input.resumeSessionId &&
+                    antigravityAsideSessionId !== resumeSessionId
+                  ? antigravityAsideSessionId
+                  : null;
+            const nextResumeId = shouldContinue
+              ? (activeSession || resumeSessionId || null)
+              : resumeSessionId || null;
+            const nextAttemptOptions = shouldContinue
+              ? {
+                  promptOverride: 'Continue.',
+                  attachmentsOverride: [],
+                  forkOverride: false,
+                  suppressSystemPromptAppend: true,
+                }
+              : {};
+            antigravityRunDrivers.delete(runId);
+            subagentTracker.dispose('error');
+            emitActivity({
+              key: retryKey,
+              type: 'result',
+              status: 'running',
+              title: shouldContinue
+                ? 'Antigravity model catalog dropped — continuing on a fresh worker…'
+                : 'Antigravity model catalog incomplete — retrying on a fresh worker…',
+              detail: text || undefined,
+            });
+            void (async () => {
+              try {
+                if (persistentAntigravity && antigravityLease) {
+                  const staleLease = antigravityLease;
+                  antigravityLease = null;
+                  await acpDriver?.dispose?.();
+                  await staleLease.release({ keepAlive: false });
+                } else {
+                  await acpDriver?.closeSession?.().catch(() => {});
+                  await acpDriver?.dispose?.();
+                  await killAgentChild(child, input.threadId);
+                }
+                if (cleanupEmptySessionId) {
+                  await removeAntigravitySessionFiles({
+                    sessionId: cleanupEmptySessionId,
+                    cwd: input.projectPath,
+                  }).catch(() => {});
+                }
+                await new Promise((resolve) => {
+                  const timer = setTimeout(resolve, promptSent ? 500 : 300);
+                  timer.unref?.();
+                });
+                if (stoppedAgentRuns.has(runId)) {
+                  activeAgentRuns.delete(runId);
+                  stoppedAgentRuns.delete(runId);
+                  if (!usePersistentAntigravity) orionMcp?.release();
+                  emitAgentEvent(event.sender, {
+                    runId,
+                    threadId: input.threadId,
+                    type: 'error',
+                    exitCode: 1,
+                    changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                    error: text || 'Stopped.',
+                    providerId: model.providerId,
+                  });
+                  return;
+                }
+                if (usePersistentAntigravity) {
+                  antigravityLease = await acquireAntigravityLease({
+                    resumeSessionIdOverride: nextResumeId,
+                  });
+                  orionMcp = antigravityLease.orionMcp;
+                  if (stoppedAgentRuns.has(runId)) {
+                    const lease = antigravityLease;
+                    antigravityLease = null;
+                    await lease.release({ keepAlive: false });
+                    activeAgentRuns.delete(runId);
+                    stoppedAgentRuns.delete(runId);
+                    emitAgentEvent(event.sender, {
+                      runId,
+                      threadId: input.threadId,
+                      type: 'error',
+                      exitCode: 1,
+                      changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                      error: text || 'Stopped.',
+                      providerId: model.providerId,
+                    });
+                    return;
+                  }
+                }
+                emitActivity({
+                  key: retryKey,
+                  type: 'result',
+                  status: 'done',
+                  title: shouldContinue
+                    ? 'Recycled Antigravity worker (continued turn)'
+                    : 'Recycled Antigravity worker',
+                  detail: text || undefined,
+                });
+                startAttempt(nextResumeId, false, nextAttemptOptions);
+              } catch (retryError) {
+                activeAgentRuns.delete(runId);
+                stoppedAgentRuns.delete(runId);
+                if (antigravityLease) {
+                  const lease = antigravityLease;
+                  antigravityLease = null;
+                  await lease.release({ keepAlive: false }).catch(() => {});
+                } else {
+                  orionMcp?.release();
+                }
+                emitAgentEvent(event.sender, {
+                  runId,
+                  threadId: input.threadId,
+                  type: 'error',
+                  exitCode: 1,
+                  changedFiles: await summarizeChangedFiles(input.projectPath, beforeSnapshot),
+                  error: retryError?.message || text || `${model.label} failed to restart.`,
+                  providerId: model.providerId,
+                  retryable: true,
+                });
+              }
+            })();
+            return;
+          }
           if (model.providerId === 'codex' && isCodexModelCatalogError(text)) {
             clearDiscoveredProviderModels('codex');
             invalidateAgentModelsCache();
@@ -1492,34 +1651,43 @@ export function registerAgentTurnIpc({
               cwd: input.projectPath,
               model,
               reasoningEffort: input.antigravityReasoningEffort ?? legacyAntigravity?.effort,
-              promptText: input.prompt,
-              systemPromptAppend: [
-                input.systemPromptAppend,
-                (() => {
-                  if (!orionMcp) return '';
-                  const browserMode = browserModeFor(
-                    model.providerId,
-                    runtimeInput.providerOptions,
-                    input.accessMode || 'full-access',
-                    { chromeConnected: isChromeBridgeConnected() }
-                  );
-                  return hasBuiltinBrowser(browserMode)
-                    ? builtinBrowserTips(signedInBrowserFor(browserMode))
-                    : '';
-                })(),
-                orionMcp && computerSettingsForRuntime().enabled
-                  ? computerToolTips(computerSettingsForRuntime())
-                  : '',
-                input.accessMode !== 'read-only' && input.accessMode !== 'plan'
-                  ? ANTIGRAVITY_BACKGROUND_COMMAND_TIPS
-                  : '',
-              ]
-                .filter(Boolean)
-                .join('\n\n') || undefined,
-              attachments: input.attachments,
+              promptText:
+                attemptOptions.promptOverride !== undefined ? attemptOptions.promptOverride : input.prompt,
+              systemPromptAppend: attemptOptions.suppressSystemPromptAppend
+                ? undefined
+                : [
+                    input.systemPromptAppend,
+                    (() => {
+                      if (!orionMcp) return '';
+                      const browserMode = browserModeFor(
+                        model.providerId,
+                        runtimeInput.providerOptions,
+                        input.accessMode || 'full-access',
+                        { chromeConnected: isChromeBridgeConnected() }
+                      );
+                      return hasBuiltinBrowser(browserMode)
+                        ? builtinBrowserTips(signedInBrowserFor(browserMode))
+                        : '';
+                    })(),
+                    orionMcp && computerSettingsForRuntime().enabled
+                      ? computerToolTips(computerSettingsForRuntime())
+                      : '',
+                    input.accessMode !== 'read-only' && input.accessMode !== 'plan'
+                      ? ANTIGRAVITY_BACKGROUND_COMMAND_TIPS
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n') || undefined,
+              attachments:
+                attemptOptions.attachmentsOverride !== undefined
+                  ? attemptOptions.attachmentsOverride
+                  : input.attachments,
               resumeSessionId,
-              forkSession: forkWithNativeFlag && Boolean(resumeSessionId),
-              requireFork: Boolean(input.aside && forkWithNativeFlag),
+              forkSession:
+                attemptOptions.forkOverride === false
+                  ? false
+                  : forkWithNativeFlag && Boolean(resumeSessionId),
+              requireFork: Boolean(input.aside && forkWithNativeFlag) && attemptOptions.forkOverride !== false,
               accessMode: input.accessMode || 'full-access',
               extraWorkspaceDirs: antigravityExtraDirsFromArgs(args),
               additionalDirectories: runtimeInput.providerOptions?.antigravityAdditionalDirectories ?? [],

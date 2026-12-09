@@ -1618,6 +1618,56 @@ await test('R1: turn inactivity timeout aborts hung Antigravity and Codex proces
   assert.match(codexRes.error, /timed out/i);
 });
 
+await test('Antigravity bot harness recycles worker and retries once on degraded Unknown model ID', async () => {
+  let spawns = 0;
+  const closedSessions = [];
+  const harness = createAcpBotHarness({
+    provider: 'antigravity',
+    antigravityCatalogRetryDelayMs: 0,
+    spawnProcess: () => {
+      const attempt = (spawns += 1);
+      return fakeChild(async (message, peer) => {
+        if (message.method === 'initialize') return peer.reply(message, { agentInfo: { version: '1.5.27' }, agentCapabilities: {} });
+        if (message.method === 'session/new') return peer.reply(message, { sessionId: `s_attempt_${attempt}` });
+        if (message.method === 'session/set_model') {
+          if (attempt === 1) {
+            return peer.fail(message, { code: -32602, message: 'Unknown model ID: gemini-4-neon-high' });
+          }
+          return peer.reply(message, {});
+        }
+        if (message.method === 'session/set_config_option') {
+          return peer.fail(message, { code: -32602, message: 'Unknown model ID: gemini-4-neon' });
+        }
+        if (message.method === 'session/close') {
+          closedSessions.push(message.params?.sessionId);
+          return peer.reply(message, {});
+        }
+        if (message.method === 'session/prompt') {
+          peer.send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered' } } } });
+          return peer.reply(message, { stopReason: 'end_turn' });
+        }
+      });
+    },
+  });
+
+  let streamed = '';
+  const session = await harness.open({
+    cwd: testRoot,
+    model: { slug: 'gemini-4-neon', acpModelId: 'gemini-4-neon-high' },
+    effort: 'high',
+    onEvent: (event) => {
+      if (event?.type === 'text' && typeof event.delta === 'string') streamed += event.delta;
+    },
+  });
+  assert.equal(spawns, 2, 'recycles degraded first worker and retries on a fresh worker');
+  assert.deepEqual(closedSessions, ['s_attempt_1'], 'closes empty session on degraded worker before retrying');
+  assert.equal(session.sessionId, 's_attempt_2');
+  const res = await session.prompt('Say hi');
+  assert.equal(res.ok, true);
+  assert.equal(streamed, 'Recovered');
+  await session.close();
+});
+
 await test('P0-2 & P1-1: per-provider filtering, utility one-shot Antigravity exclusion, quota health, and R5 headless delegation', async () => {
   // Per-provider filtering in bot-harness-models.js
   const sampleModels = [

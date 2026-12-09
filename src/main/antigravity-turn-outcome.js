@@ -34,6 +34,9 @@ const BILLING_ACTION_HINT = /\b(?:billing|credits?|payment|invoice|subscription|
 const HTTPS_URL_CANDIDATE = /https:\/\/[^\s<>"'`\x00-\x1f\x7f\\]+/gi;
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
+const UNKNOWN_MODEL_CATALOG_ERROR =
+  /\bunknown model key\b[^\n]*\bmodel not found\b|\bunknown model(?:\s+id)?:/i;
+const TRANSIENT_NOT_FOUND_ENTITY = /^requested entity was not found\.?$/i;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s,\]]+)/;
 const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s,\]]|$)/;
 const RETRY_DELAY = /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s,\]]|$)/;
@@ -446,6 +449,16 @@ export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel
       retryable: false,
     };
   }
+  if (UNKNOWN_MODEL_CATALOG_ERROR.test(value)) {
+    return {
+      message: 'Antigravity temporarily lost this model from its catalog.',
+      brokenSession: false,
+      retryable: true,
+      recycleProcess: true,
+      code: 'unknown-model',
+      ...(reachedModel ? { resumeWith: 'continue' } : {}),
+    };
+  }
   const isHttp403 =
     (apiError && apiError[1] === '403') ||
     HTTP_403_MARKER.test(value) ||
@@ -480,6 +493,14 @@ export const antigravityFailureFromErrorText = (text, { stopReason, reachedModel
     };
   }
   if (httpStatus === '404' && !reachedModel) {
+    if (TRANSIENT_NOT_FOUND_ENTITY.test(message)) {
+      return {
+        message: `Antigravity: ${message} (${status}, HTTP 404).`,
+        brokenSession: false,
+        retryable: true,
+        resumeWith: 'retry',
+      };
+    }
     return {
       message: `Antigravity can't use this model: ${message || status}. Pick another Antigravity model.`,
       brokenSession: false,
