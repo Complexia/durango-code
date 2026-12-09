@@ -3,6 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { formatToolInput, stringifySummary } from './stream-adapters.js';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
+import {
+  meaningfulCommandLine,
+  summarizeAntigravityMetaTool,
+  unwrapAntigravityMcpCall,
+} from '../shared/antigravity-tools.js';
 
 // Antigravity subagents (agy 1.5's invoke_subagent tool). On ACP the launch is
 // an ordinary tool call that completes as soon as the child is spawned, with
@@ -313,17 +318,32 @@ export const handleAntigravitySubagentLine = (value, api, ctx) => {
         api.text(ctx.textSeen ? `\n\n${args.Message}` : args.Message);
         ctx.textSeen = true;
       }
-      const command = argText(args, ['commandline', 'command']);
-      const target = argText(args, ['path', 'absolutepath', 'targetfile', 'file_path', 'query', 'url']);
-      const summary = command || target || argText(args, ['toolsummary', 'message']);
       const key = `step-${value.step_index}-${index}`;
       ctx.openTools.push(key);
+      const mcpCall = unwrapAntigravityMcpCall({ toolName: name, rawInput: args });
+      if (mcpCall) {
+        api.activity({
+          key,
+          type: 'tool',
+          kind: 'other',
+          title: mcpCall.summary ? `${mcpCall.label} - ${stringifySummary(mcpCall.summary, 80)}` : mcpCall.label,
+          ...(mcpCall.summary ? { detail: mcpCall.summary } : {}),
+          input: formatToolInput(args),
+          status: 'running',
+        });
+        return;
+      }
+      const command = argText(args, ['commandline', 'command']);
+      const target = argText(args, ['path', 'absolutepath', 'targetfile', 'file_path', 'query', 'url']);
+      const metaSummary = !command && !target ? summarizeAntigravityMetaTool(name, args) : '';
+      const commandPreview = command ? meaningfulCommandLine(command) || argText(args, ['toolsummary']) || command : '';
+      const summary = commandPreview || target || metaSummary || argText(args, ['toolsummary', 'message']);
       api.activity({
         key,
         type: command ? 'command' : 'tool',
         ...(command ? { kind: 'execute' } : {}),
         title: summary ? `${antigravityToolLabel(name)} - ${stringifySummary(summary, 80)}` : antigravityToolLabel(name),
-        ...(command ? { detail: command } : target ? { detail: target } : {}),
+        ...(command ? { detail: command } : target ? { detail: target } : metaSummary ? { detail: metaSummary } : {}),
         input: formatToolInput(args),
         status: 'running',
       });

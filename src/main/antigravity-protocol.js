@@ -373,7 +373,31 @@ const isScheduleTool = (toolState) => {
   return name === 'schedule' || title === 'Run schedule' || title === 'Running schedule';
 };
 
+const isMcpTool = (toolState) => {
+  const name =
+    typeof toolState?.toolName === 'string'
+      ? toolState.toolName
+      : typeof toolState?.name === 'string'
+        ? toolState.name
+        : '';
+  if (name === 'call_mcp_tool' || name.startsWith('mcp_')) return true;
+  if (toolState?.mcpCall) return true;
+  const raw = toolState?.rawInput ?? toolState?.args;
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    typeof (raw.ServerName ?? raw.serverName ?? raw.server_name) === 'string' &&
+    typeof (raw.ToolName ?? raw.toolName ?? raw.tool_name) === 'string' &&
+    !(raw.CommandLine ?? raw.command ?? raw.commandLine ?? raw.command_line)
+  ) {
+    return true;
+  }
+  return false;
+};
+
 const isCommandTool = (toolState) => {
+  if (isMcpTool(toolState)) return false;
   const name =
     typeof toolState?.toolName === 'string'
       ? toolState.toolName

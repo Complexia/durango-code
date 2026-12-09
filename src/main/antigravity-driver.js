@@ -16,6 +16,11 @@ import {
 import { createWorkspaceBoundary } from './workspace-boundary.js';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
 import {
+  meaningfulCommandLine,
+  summarizeAntigravityMetaTool,
+  unwrapAntigravityMcpCall,
+} from '../shared/antigravity-tools.js';
+import {
   antigravityConversationWork,
   antigravitySnapshotDbIdentity,
   antigravityStepCursor,
@@ -575,9 +580,21 @@ export const createAntigravityAcpDriver = ({
   };
 
   const refreshToolPresentation = (state) => {
+    if (state.mcpCall && (state.mcpCall.serverName || state.mcpCall.toolName)) {
+      const mcpLabel = state.mcpCall.label;
+      if (state.mcpCall.summary) {
+        state.title = `${mcpLabel} - ${stringifySummary(state.mcpCall.summary, 80)}`;
+        state.detail = state.mcpCall.summary;
+      } else {
+        state.title = mcpLabel;
+        state.detail = undefined;
+      }
+      return;
+    }
     const label = antigravityToolLabel(state.toolName);
     if (state.kind === 'execute' && state.command) {
-      state.title = `Command - ${stringifySummary(state.command, 80)}`;
+      const commandPreview = meaningfulCommandLine(state.command) || state.summary || state.command;
+      state.title = `Command - ${stringifySummary(commandPreview, 80)}`;
       state.detail = state.command;
     } else if (state.filePath) {
       state.title = `${label} - ${stringifySummary(state.filePath, 80)}`;
@@ -587,6 +604,9 @@ export const createAntigravityAcpDriver = ({
       state.detail = state.query;
     } else if (state.subagentRole) {
       state.title = `Subagent - ${stringifySummary(state.subagentRole, 80)}`;
+    } else if (state.metaSummary) {
+      state.title = `${label} - ${stringifySummary(state.metaSummary, 80)}`;
+      state.detail = state.metaSummary;
     } else if (state.summary) {
       state.title = `${label} - ${stringifySummary(state.summary, 80)}`;
     } else {
@@ -659,6 +679,38 @@ export const createAntigravityAcpDriver = ({
       const sanitizedInput = sanitizeAntigravityToolPayload(rawInput);
       state.rawInput = sanitizedInput && typeof sanitizedInput === 'object' ? sanitizedInput : rawInput;
       state.input = formatToolInput(state.rawInput);
+    }
+
+    const unwrappedMcp = unwrapAntigravityMcpCall({
+      toolName: state.toolName,
+      rawInput: state.rawInput ?? rawInput,
+      meta: update._meta,
+    });
+    if (unwrappedMcp) {
+      state.mcpCall = {
+        serverName: unwrappedMcp.serverName || state.mcpCall?.serverName || '',
+        toolName: unwrappedMcp.toolName || state.mcpCall?.toolName || '',
+        arguments: unwrappedMcp.arguments ?? state.mcpCall?.arguments ?? null,
+        label:
+          unwrappedMcp.serverName || unwrappedMcp.toolName
+            ? unwrappedMcp.label
+            : state.mcpCall?.label || unwrappedMcp.label,
+        summary: unwrappedMcp.summary || state.mcpCall?.summary || '',
+      };
+    }
+
+    const isMcpCall =
+      Boolean(state.mcpCall) ||
+      state.toolName === 'call_mcp_tool' ||
+      (typeof state.toolName === 'string' && state.toolName.startsWith('mcp_')) ||
+      update._meta?.is_mcp_tool_call === true;
+    // agy tags lazy `call_mcp_tool` invocations with `kind: "execute"`, which
+    // would otherwise classify them as shell commands and background tasks.
+    if (isMcpCall && state.kind === 'execute') {
+      state.kind = 'other';
+    }
+
+    if (rawInput && typeof rawInput === 'object' && !state.mcpCall) {
       const command = pickField(rawInput, COMMAND_FIELDS);
       if (command) state.command = boundCommandLine(command);
       const filePath = pickField(rawInput, PATH_FIELDS);
@@ -667,6 +719,8 @@ export const createAntigravityAcpDriver = ({
       if (query) state.query = query;
       const summary = pickField(rawInput, ['toolSummary']);
       if (summary) state.summary = summary;
+      const metaSummary = summarizeAntigravityMetaTool(state.toolName, state.rawInput ?? rawInput);
+      if (metaSummary) state.metaSummary = metaSummary;
     }
     if (!state.filePath) {
       const location = (Array.isArray(update.locations) ? update.locations : []).find(
@@ -1359,6 +1413,10 @@ export const createAntigravityAcpDriver = ({
           readPreEditFile: (targetPath) => readAntigravityPreEditFile(targetPath, cwd),
         })?.patch ?? null;
     }
+    const mcpCall =
+      unwrapAntigravityMcpCall({ toolName, rawInput, meta: toolCall._meta }) ?? known?.mcpCall ?? null;
+    const toolDisplayLabel =
+      mcpCall && (mcpCall.serverName || mcpCall.toolName) ? mcpCall.label : antigravityToolLabel(toolName);
     const boundedDiff = diffPatch ? boundCommandText(diffPatch, TOOL_TEXT_LIMIT) : undefined;
     const title =
       (typeof toolCall.title === 'string' && toolCall.title.trim()) ||
@@ -1366,7 +1424,7 @@ export const createAntigravityAcpDriver = ({
         ? 'Antigravity wants to run a command'
         : resolvedFilePath
           ? `Antigravity wants to edit ${path.basename(resolvedFilePath)}`
-          : `Antigravity wants to use ${antigravityToolLabel(toolName)}`);
+          : `Antigravity wants to use ${toolDisplayLabel}`);
     const sanitized = sanitizeAntigravityToolPayload(rawInput);
     const inputText =
       sanitized && typeof sanitized === 'object' && Object.keys(sanitized).length
@@ -1478,6 +1536,14 @@ export const createAntigravityAcpDriver = ({
         syncRunningToolTracking(known);
         emitToolActivity(known, true);
       }
+      const approvalMcp =
+        unwrapAntigravityMcpCall({ toolName, rawInput: rawInput ?? known?.rawInput, meta: toolCall._meta }) ??
+        known?.mcpCall ??
+        null;
+      const approvalHeader =
+        approvalMcp && (approvalMcp.serverName || approvalMcp.toolName)
+          ? approvalMcp.label
+          : antigravityToolLabel(toolName);
       pendingUserInputs.set(message.id, {
         id: message.id,
         kind: 'permission-approval',
@@ -1489,7 +1555,7 @@ export const createAntigravityAcpDriver = ({
         questions: [
           {
             id: 'permission',
-            header: antigravityToolLabel(toolName),
+            header: approvalHeader,
             question: approval.title,
             allowCustom: false,
             options: [

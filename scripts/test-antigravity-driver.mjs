@@ -20,7 +20,9 @@ import {
   steerAntigravityRun,
 } from '../src/main/antigravity-driver.js';
 import {
+  antigravityCommandOutlivesPrompt,
   antigravityEditDiff,
+  antigravityToolOutlivesPrompt,
   closeAntigravitySession,
   extractAntigravityAutoReview,
   extractAntigravityContentDiff,
@@ -4527,6 +4529,246 @@ await check('fake: /btw aside isolation (steer blocked, cancel allowed, agent-tu
   assert.match(agentTurnsSrc, /trackAgentShutdown\(cleanupPromise\)/);
   assert.match(agentTurnsSrc, /forkedAsideSessionId\s*!==\s*input\.resumeSessionId/);
   assert.doesNotMatch(agentTurnsSrc, /await\s+killPromise;\s*await\s+removeAntigravitySessionFiles/);
+});
+
+await check('fake: call_mcp_tool unwrapping, background-command exclusion, strict gating, multiline commands, and meta-tool labels', async () => {
+  // 1. Background-command classifier never treats call_mcp_tool or mcp_* as outliving commands.
+  assert.equal(
+    antigravityCommandOutlivesPrompt({ toolName: 'call_mcp_tool', kind: 'execute', status: 'running' }),
+    false,
+    'call_mcp_tool with kind:execute is not an outliving command'
+  );
+  assert.equal(
+    antigravityToolOutlivesPrompt({ toolName: 'call_mcp_tool', kind: 'execute', status: 'running' }),
+    false,
+    'call_mcp_tool with kind:execute does not outlive prompt'
+  );
+  assert.equal(
+    antigravityCommandOutlivesPrompt({ toolName: 'mcp_orion_browser_run', kind: 'execute', status: 'running' }),
+    false
+  );
+  assert.equal(
+    antigravityCommandOutlivesPrompt({
+      kind: 'execute',
+      status: 'running',
+      rawInput: { ServerName: 'orion', ToolName: 'read_thread', Arguments: { thread_id: 't1' } },
+    }),
+    false
+  );
+  assert.equal(
+    antigravityCommandOutlivesPrompt({ toolName: 'run_command', kind: 'execute', status: 'running' }),
+    true,
+    'real run_command still outlives prompt'
+  );
+
+  // 2. Driver unwraps call_mcp_tool, summarizes meta-tools, and cleans multiline command titles.
+  const prompt = deferred();
+  const capturedApprovals = [];
+  const agent = fakeAgent({
+    accessMode: 'workspace-write',
+    respond: (method) => {
+      if (method === 'initialize') return { agentInfo: { name: 'agy', version: '1.5.16' }, agentCapabilities: {} };
+      if (method === 'session/new') return { sessionId: 'sess-mcp-unwrap' };
+      if (method === 'session/set_model') return {};
+      if (method === 'session/prompt') return prompt.promise;
+      return {};
+    },
+    onUserInput: (driver) => {
+      for (const req of driver.getUserInputs()) {
+        capturedApprovals.push(req);
+        driver.answerUserInput(req.requestId, { permission: ['Deny'] });
+      }
+    },
+  });
+  void agent.driver.start();
+  await tick(20);
+
+  // Lazy call_mcp_tool tagged with kind:'execute' arrives in two updates (first without rawInput).
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'mcp-1',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+  });
+  let act1 = agent.events.activities.get('mcp-1');
+  assert.equal(act1?.type, 'tool', 'call_mcp_tool never emits as command even before rawInput arrives');
+  assert.equal(act1?.kind, 'other');
+  assert.equal(act1?.title, 'MCP tool');
+
+  agent.notify({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'mcp-1',
+    kind: 'execute',
+    status: 'completed',
+    rawInput: {
+      ServerName: 'orion',
+      ToolName: 'read_thread',
+      Arguments: { thread_id: 'thr-42', query: 'Review Andromedus Dev' },
+    },
+  });
+  act1 = agent.events.activities.get('mcp-1');
+  assert.equal(act1?.type, 'tool');
+  assert.equal(act1?.kind, 'other');
+  assert.equal(act1?.title, 'Read thread · orion - Review Andromedus Dev');
+  assert.equal(act1?.detail, 'Review Andromedus Dev');
+
+  // Empty-argument call_mcp_tool renders clean label with no detail.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'mcp-2',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'completed',
+    rawInput: { ServerName: 'orion', ToolName: 'list_notes', Arguments: {} },
+  });
+  const act2 = agent.events.activities.get('mcp-2');
+  assert.equal(act2?.type, 'tool');
+  assert.equal(act2?.kind, 'other');
+  assert.equal(act2?.title, 'List notes · orion');
+  assert.equal(act2?.detail, undefined);
+
+  // Non-Orion call_mcp_tool still requires permission approval in workspace-write mode, with clean header/title.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'mcp-gh',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'Bug' } },
+  });
+  agent.ask('perm-gh', 'session/request_permission', {
+    toolCall: {
+      toolCallId: 'mcp-gh',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'github', ToolName: 'create_issue', Arguments: { title: 'Bug' } },
+    },
+    options: [
+      { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  // Orion preapproved call_mcp_tool still auto-approves.
+  agent.ask('perm-orion', 'session/request_permission', {
+    toolCall: {
+      toolCallId: 'mcp-1',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'orion', ToolName: 'read_thread', Arguments: { thread_id: 'thr-42' } },
+    },
+    options: [
+      { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'deny_1', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  await tick(20);
+  assert.equal(agent.answers.find((a) => a.id === 'perm-orion')?.result?.outcome?.optionId, 'allow_1');
+  assert.equal(agent.answers.find((a) => a.id === 'perm-gh')?.result?.outcome?.optionId, 'deny_1');
+  const ghPrompt = capturedApprovals.find((r) => r.requestId === 'perm-gh');
+  assert.equal(ghPrompt?.questions?.[0]?.header, 'Create issue · github');
+  assert.equal(ghPrompt?.approval?.title, 'Antigravity wants to use Create issue · github');
+
+  // Multiline brace shell command picks first meaningful line for title while keeping full detail.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'cmd-brace',
+    name: 'run_command',
+    kind: 'execute',
+    status: 'completed',
+    rawInput: {
+      CommandLine: '{\n  git status -s\n  git diff --stat\n}',
+      toolSummary: 'Check git status',
+    },
+  });
+  const braceAct = agent.events.activities.get('cmd-brace');
+  assert.equal(braceAct?.type, 'command');
+  assert.equal(braceAct?.title, 'Command - git status -s');
+  assert.equal(braceAct?.detail, '{\n  git status -s\n  git diff --stat\n}');
+
+  // Generic Antigravity meta-tools get concise context.
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'meta-task',
+    name: 'manage_task',
+    status: 'completed',
+    rawInput: { Action: 'status', TaskId: 'task-1' },
+  });
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'meta-sub',
+    name: 'manage_subagents',
+    status: 'completed',
+    rawInput: { Action: 'list' },
+  });
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'meta-sched',
+    name: 'schedule',
+    status: 'completed',
+    rawInput: { DurationSeconds: 90, Prompt: 'Check build status' },
+  });
+  agent.notify({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'meta-steps',
+    name: 'update_steps',
+    status: 'completed',
+    rawInput: {
+      steps: [
+        { title: 'Inspect code', status: 'done' },
+        { title: 'Fix renderer', status: 'in_progress' },
+        { title: 'Add tests', status: 'pending' },
+      ],
+    },
+  });
+  assert.equal(agent.events.activities.get('meta-task')?.title, 'Task - status');
+  assert.equal(agent.events.activities.get('meta-task')?.detail, 'status');
+  assert.equal(agent.events.activities.get('meta-sub')?.title, 'Subagents - list');
+  assert.equal(agent.events.activities.get('meta-sched')?.title, 'Schedule - 1m 30s · Check build status');
+  assert.equal(agent.events.activities.get('meta-steps')?.title, 'Steps - Fix renderer (1/3)');
+
+  prompt.resolve({ stopReason: 'end_turn' });
+  await tick(20);
+
+  // 3. Subagent transcript parser unwraps call_mcp_tool and summarizes meta-tools.
+  const childActivities = [];
+  const childCtx = {};
+  const childApi = {
+    prompt: () => {},
+    text: () => {},
+    stats: () => {},
+    metadata: () => {},
+    activity: (entry) => childActivities.push(entry),
+  };
+  handleAntigravitySubagentLine(
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      tool_calls: [
+        {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: '"orion"',
+            ToolName: '"read_note"',
+            Arguments: JSON.stringify({ path: 'roadmap.md' }),
+          },
+        },
+        {
+          name: 'manage_task',
+          args: { Action: '"kill"', TaskId: '"t-9"' },
+        },
+      ],
+    },
+    childApi,
+    childCtx
+  );
+  assert.equal(childActivities[0]?.type, 'tool');
+  assert.equal(childActivities[0]?.kind, 'other');
+  assert.equal(childActivities[0]?.title, 'Read note · orion - roadmap.md');
+  assert.equal(childActivities[0]?.detail, 'roadmap.md');
+  assert.equal(childActivities[1]?.type, 'tool');
+  assert.equal(childActivities[1]?.title, 'Task - kill');
+  assert.equal(childActivities[1]?.detail, 'kill');
 });
 
 if (process.env.AGY_LIVE === '1') {

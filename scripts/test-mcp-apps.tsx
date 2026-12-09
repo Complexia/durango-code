@@ -1270,4 +1270,33 @@ const chatHtml = renderToStaticMarkup(<ChatMessage message={finishedMessage} run
 assert.match(chatHtml, /data-testid="mcp-app-visual"/);
 assert.match(chatHtml, /All set\./);
 
+// Antigravity lazy `call_mcp_tool` wrapper unwraps ServerName/ToolName/Arguments.
+{
+  const { extractMcpAppFromAntigravityUpdate } = await import('../src/main/mcp-apps.js');
+  const skippedOrionWrapper = extractMcpAppFromAntigravityUpdate(
+    {
+      name: 'call_mcp_tool',
+      rawInput: { ServerName: 'orion', ToolName: 'call_app_tool', Arguments: { tool: 'x' } },
+      rawOutput: { _meta: { ui: { resourceUri: 'ui://orion/app' } }, content: [] },
+    },
+    { toolName: 'call_mcp_tool' }
+  );
+  assert.equal(skippedOrionWrapper, null, 'call_mcp_tool wrapping orion.call_app_tool is skipped');
+
+  const lazyApp = extractMcpAppFromAntigravityUpdate(
+    {
+      name: 'call_mcp_tool',
+      rawInput: { ServerName: 'weather', ToolName: 'get_forecast', Arguments: { city: 'Austin' } },
+      rawOutput: {
+        _meta: { ui: { resourceUri: 'ui://weather/forecast', title: 'Austin Forecast' } },
+        content: [{ type: 'text', text: '85F Sunny' }],
+      },
+    },
+    { toolName: 'call_mcp_tool' }
+  );
+  assert.equal(lazyApp?.serverName, 'weather');
+  assert.equal(lazyApp?.toolName, 'get_forecast');
+  assert.deepEqual(lazyApp?.toolInput, { city: 'Austin' });
+}
+
 console.log('MCP Apps (SEP-1865) unit tests passed');

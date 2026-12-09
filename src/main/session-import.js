@@ -6,6 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { antigravityToolLabel } from './antigravity-tool-labels.js';
 import {
+  meaningfulCommandLine,
+  summarizeAntigravityMetaTool,
+  unwrapAntigravityMcpCall,
+} from '../shared/antigravity-tools.js';
+import {
   DURANGO_ANTIGRAVITY_TEMP_PREFIXES,
   isSafeAntigravitySessionId,
 } from './antigravity-session-files.js';
@@ -1231,18 +1236,38 @@ const normalizeAntigravityToolArgs = (args) => {
 const antigravityToolActivity = (call) => {
   const name = typeof call?.name === 'string' ? call.name.trim() : '';
   const args = normalizeAntigravityToolArgs(call?.args);
+  const mcpCall = unwrapAntigravityMcpCall({ toolName: name, rawInput: args });
+  if (mcpCall) {
+    return {
+      type: 'tool',
+      kind: 'other',
+      title: mcpCall.summary ? `${mcpCall.label} - ${stringifySummary(mcpCall.summary, 80)}` : mcpCall.label,
+      ...(mcpCall.summary ? { detail: mcpCall.summary } : {}),
+      input: formatToolInput(args),
+    };
+  }
   if (name === 'run_command') {
     const command = args?.CommandLine ?? args?.command ?? args?.commandLine ?? '';
-    const summary = String(args?.toolSummary || command || 'Command');
+    const commandPreview = meaningfulCommandLine(command);
+    const summary = String(args?.toolSummary || commandPreview || command || 'Command');
     return {
       type: 'command',
       kind: 'execute',
       title: `Command - ${stringifySummary(summary, 80)}`,
-      detail: stringifySummary(command || summary),
+      detail: typeof command === 'string' && command.trim() ? command : stringifySummary(summary),
       input: formatToolInput(command || args),
     };
   }
   const label = antigravityToolLabel(name);
+  const metaSummary = summarizeAntigravityMetaTool(name, args);
+  if (metaSummary) {
+    return {
+      type: 'tool',
+      title: `${label} - ${stringifySummary(metaSummary, 80)}`,
+      detail: metaSummary,
+      input: formatToolInput(args),
+    };
+  }
   const candidate = activityFromCandidate({ name: name || 'tool', input: args });
   if (label && candidate) {
     return {

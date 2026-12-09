@@ -2,6 +2,13 @@ import React, { useCallback, useContext, useEffect, useLayoutEffect, useRef, use
 import { Bell, BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, CircleDashed, CircleX, Code2, Copy, FilePen, Globe, ListChecks, Search, Terminal, Wrench, X } from 'lucide-react';
 import { type AgentActivity, type AgentPlanEntry, type AgentVisual, type BtwExchange, type McpAppDescriptor, type Message, type ThreadGoal, type TurnTokenStats } from '../store';
 import { isSubagentReportActivity } from '../subagent-reports.js';
+import {
+  extractCommandFromJsonInput,
+  meaningfulCommandLine,
+  parseLegacyAntigravityMcpInput,
+  summarizeAntigravityMetaTool,
+  type UnwrappedAntigravityMcpCall,
+} from '../shared/antigravity-tools.js';
 import type { McpAppSendMessageResult } from './McpAppVisual';
 import { LazyMcpAppVisual } from './LazyMcpAppVisual';
 import { PaneErrorBoundary } from './PaneErrorBoundary';
@@ -31,7 +38,7 @@ export const AgentActivityIcon: React.FC<{ activity: AgentActivity }> = ({ activ
   if (activity.kind === 'fetch') return <Globe size={15} />;
   if (activity.kind === 'task') return <Bot size={15} />;
   if (activity.type === 'thought') return <Brain size={15} />;
-  if (activity.type === 'command' || activity.kind === 'execute') return <Terminal size={15} />;
+  if (isCommandActivity(activity)) return <Terminal size={15} />;
   if (activity.type === 'error') return <X size={15} />;
   if (activity.type === 'result') return <Check size={15} />;
   return <Wrench size={15} />;
@@ -462,11 +469,47 @@ export const liveThoughtPreview = (detail?: string) => {
 // read 2 files"), as in T3 Code's work log.
 export type ActivityAction = 'command' | 'edit' | 'read' | 'search' | 'web' | 'agent' | 'thought' | 'update' | 'other';
 
+const LEGACY_META_TITLE_TO_TOOL: Record<string, string> = {
+  Task: 'manage_task',
+  Subagents: 'manage_subagents',
+  Schedule: 'schedule',
+  Steps: 'update_steps',
+  Swarm: 'swarm',
+  Message: 'send_message',
+};
+
 const toolNameOf = (activity: AgentActivity) =>
   activity.title.startsWith('Tool - ') ? activity.title.slice('Tool - '.length).trim() : '';
 
-const isCommandActivity = (activity: AgentActivity) =>
+const hasRawCommandMarker = (activity: AgentActivity) =>
   activity.type === 'command' || activity.kind === 'execute' || activity.title.startsWith('Command - ');
+
+// Retroactively recognize already-persisted Antigravity `call_mcp_tool` steps
+// that were stored as `{ type: 'command', kind: 'execute', title: 'MCP tool' }`
+// with pretty-printed `{ ServerName, ToolName, Arguments }` JSON in `input`.
+const legacyMcpCallFor = (activity: AgentActivity): UnwrappedAntigravityMcpCall | null => {
+  const isBareMcpTitle = activity.title === 'MCP tool';
+  const isMcpTitle = isBareMcpTitle || activity.title.startsWith('MCP tool - ');
+  const isRawCmd = hasRawCommandMarker(activity);
+
+  if (isMcpTitle) {
+    const parsed = parseLegacyAntigravityMcpInput(activity.input);
+    if (parsed) return parsed;
+    if (isRawCmd || (isBareMcpTitle && !activity.detail?.trim())) {
+      return { serverName: '', toolName: '', arguments: null, label: 'MCP tool', summary: '' };
+    }
+    return null;
+  }
+
+  if (isRawCmd && !activity.detail?.trim() && activity.input?.trimStart().startsWith('{')) {
+    return parseLegacyAntigravityMcpInput(activity.input);
+  }
+
+  return null;
+};
+
+const isCommandActivity = (activity: AgentActivity) =>
+  !legacyMcpCallFor(activity) && hasRawCommandMarker(activity);
 
 export const activityAction = (activity: AgentActivity): ActivityAction => {
   if (activity.type === 'thought') return 'thought';
@@ -498,12 +541,43 @@ const humanToolName = (name: string) => {
   return `${tool.charAt(0).toUpperCase()}${tool.slice(1)} · ${mcp[1].replace(/^claude_ai_/, '').replace(/_/g, ' ')}`;
 };
 
+const commandLabelFor = (activity: AgentActivity): { text: string; code?: boolean } => {
+  const rawDetail = activity.detail ?? '';
+  const fromDetail = meaningfulCommandLine(rawDetail);
+  if (fromDetail) return { text: fromDetail, code: true };
+
+  const rawInput = activity.input?.trim() ?? '';
+  const jsonInput = rawInput.startsWith('{') ? extractCommandFromJsonInput(rawInput) : null;
+  if (jsonInput?.command) {
+    const fromJsonCmd = meaningfulCommandLine(jsonInput.command);
+    if (fromJsonCmd) return { text: fromJsonCmd, code: true };
+  }
+  if (jsonInput?.summary) {
+    return { text: jsonInput.summary };
+  }
+
+  if (rawInput && !rawInput.startsWith('{') && !rawInput.startsWith('[')) {
+    const fromInput = meaningfulCommandLine(rawInput);
+    if (fromInput) return { text: fromInput, code: true };
+  }
+
+  const strippedTitle = activity.title.replace(/^Command - /, '').trim();
+  const fromTitle = meaningfulCommandLine(strippedTitle);
+  if (fromTitle) return { text: fromTitle, code: true };
+
+  return { text: firstLine(rawDetail) || strippedTitle || 'Command', code: true };
+};
+
 /** One line saying what a step did. `code` marks a shell command, set in mono. */
 export const activityLabel = (activity: AgentActivity): { text: string; code?: boolean } => {
   const detail = firstLine(activity.detail ?? '');
   if (activity.type === 'thought') return { text: collapsedDetailPreview(activity) || 'Thought' };
+  const legacyMcp = legacyMcpCallFor(activity);
+  if (legacyMcp) {
+    return { text: legacyMcp.summary ? `${legacyMcp.label} · ${legacyMcp.summary}` : legacyMcp.label };
+  }
   if (isCommandActivity(activity)) {
-    return { text: detail || firstLine(activity.input ?? '') || activity.title.replace(/^Command - /, ''), code: true };
+    return commandLabelFor(activity);
   }
   const name = toolNameOf(activity);
   if (!name) {
@@ -515,13 +589,20 @@ export const activityLabel = (activity: AgentActivity): { text: string; code?: b
       const verb = /^Write\b/i.test(activity.title) ? 'Wrote' : 'Edited';
       return { text: `${verb} ${shortPath(detail)}` };
     }
-    if (detail && detail !== activity.title) {
+    if (detail && detail !== activity.title && !detail.startsWith('{') && !detail.startsWith('[')) {
       const sep = activity.title.indexOf(' - ');
       const titleTail = sep >= 0 ? activity.title.slice(sep + 3) : '';
       if (titleTail && detail.startsWith(titleTail)) {
         return { text: `${activity.title.slice(0, sep)} · ${detail}` };
       }
       return { text: `${activity.title} · ${detail}` };
+    }
+    if (!detail && activity.input?.trimStart().startsWith('{')) {
+      const metaTool = LEGACY_META_TITLE_TO_TOOL[activity.title];
+      if (metaTool) {
+        const metaSummary = summarizeAntigravityMetaTool(metaTool, activity.input);
+        if (metaSummary) return { text: `${activity.title} · ${metaSummary}` };
+      }
     }
     return { text: activity.title };
   }

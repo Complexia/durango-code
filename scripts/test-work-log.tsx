@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   activityAction,
   activityLabel,
+  AgentActivityCard,
   AgentPlanChecklist,
   buildAgentRunSegments,
   FloatingTasksCard,
@@ -769,5 +770,138 @@ if (process.env.WORK_LOG_PREVIEW) {
     `<!doctype html><html class="dark"><head><style>${css}</style><style>body{background:#121212;padding:32px 64px;font-family:Inter,system-ui,sans-serif;color:#e5e5e5;font-size:15px}.message{max-width:820px}h3{margin:24px 0 8px;font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#777}</style></head><body><div class="chat-container"><h3>Live long tool-only run (Antigravity)</h3>${agyLivePreview}<h3>Finished &amp; short live turns</h3>${doneHtml}${longTurn}</div></body></html>`
   );
 }
+
+// --- Retroactive legacy call_mcp_tool + multiline brace commands + meta-tool polish --------
+const legacyMcpReadThread = step('lm1', {
+  type: 'command',
+  kind: 'execute',
+  title: 'MCP tool',
+  input: JSON.stringify(
+    {
+      Arguments: { thread_id: 'thr-1', query: 'Review Andromedus Dev' },
+      ServerName: 'orion',
+      ToolName: 'read_thread',
+    },
+    null,
+    2
+  ),
+});
+const legacyMcpListNotes = step('lm2', {
+  type: 'command',
+  kind: 'execute',
+  title: 'MCP tool',
+  input: JSON.stringify({ Arguments: {}, ServerName: 'orion', ToolName: 'list_notes' }, null, 2),
+});
+const legacyMcpTruncated = step('lm3', {
+  type: 'command',
+  kind: 'execute',
+  title: 'MCP tool',
+  input: '{\n  "ServerName": "orion",\n  "ToolName": "create_note",\n  "Arguments": {\n    "content": "long text...\n…(2,000 characters hidden)…\n',
+});
+const legacyMcpFullyTruncated = step('lm4', {
+  type: 'command',
+  kind: 'execute',
+  title: 'MCP tool',
+  input: '{\n  "Arguments": {\n    "content": "very long text without trailing server name...\n…(4,000 characters hidden)…\n',
+});
+
+assert.deepEqual(activityLabel(legacyMcpReadThread), { text: 'Read thread · orion · Review Andromedus Dev' });
+assert.equal(activityAction(legacyMcpReadThread), 'other', 'legacy call_mcp_tool is not classified as a shell command');
+assert.deepEqual(activityLabel(legacyMcpListNotes), { text: 'List notes · orion' });
+assert.deepEqual(activityLabel(legacyMcpTruncated), { text: 'Create note · orion' });
+assert.equal(activityAction(legacyMcpTruncated), 'other');
+assert.deepEqual(activityLabel(legacyMcpFullyTruncated), { text: 'MCP tool' });
+assert.equal(activityAction(legacyMcpFullyTruncated), 'other');
+assert.equal(
+  summarizeActivities([legacyMcpReadThread, legacyMcpListNotes, legacyMcpTruncated, legacyMcpFullyTruncated]),
+  'Used 4 tools',
+  'legacy call_mcp_tool calls are counted as tools, not shell commands'
+);
+
+const legacyMcpHtml = renderToStaticMarkup(
+  <AgentActivityCard activities={[legacyMcpReadThread]} runStatus="done" runRunning={false} />
+);
+assert.match(legacyMcpHtml, /Read thread · orion · Review Andromedus Dev/);
+assert.doesNotMatch(legacyMcpHtml, /work-row-label code">\{</, 'never renders bare opening brace as command label');
+
+// Multiline shell commands starting with braces, parens, comments, or shell boilerplate.
+const braceCmd = step('mc1', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command - { git status -s }',
+  detail: '{\n  git status -s\n  git diff --stat\n}',
+});
+const parenCmd = step('mc2', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command - ( cd code )',
+  detail: '(\n  cd code\n  bun run typecheck\n)',
+});
+const boilerplateCmd = step('mc3', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command - set -euo pipefail',
+  detail: '#!/usr/bin/env bash\nset -euo pipefail\n# run lint\nbun run lint',
+});
+const summaryFallbackCmd = step('mc4', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command - {',
+  detail: '{\n  # setup only\n}',
+  input: JSON.stringify({ CommandLine: '{\n  # setup only\n}', toolSummary: 'Run setup block' }, null, 2),
+});
+const jsonInputCmd = step('mc5', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command',
+  input: JSON.stringify({ CommandLine: 'bun run test:work-log', WaitMsBeforeAsync: 5000 }, null, 2),
+});
+const opaqueJsonCmd = step('mc6', {
+  type: 'command',
+  kind: 'execute',
+  title: 'Command - Check build',
+  input: JSON.stringify({ foo: 'bar' }, null, 2),
+});
+
+assert.deepEqual(activityLabel(braceCmd), { text: 'git status -s', code: true });
+assert.deepEqual(activityLabel(parenCmd), { text: 'cd code', code: true });
+assert.deepEqual(activityLabel(boilerplateCmd), { text: 'bun run lint', code: true });
+assert.deepEqual(activityLabel(summaryFallbackCmd), { text: 'Run setup block' });
+assert.deepEqual(activityLabel(jsonInputCmd), { text: 'bun run test:work-log', code: true });
+assert.deepEqual(activityLabel(opaqueJsonCmd), { text: 'Check build', code: true });
+
+// Retroactive bare Antigravity meta-tool summaries in saved transcripts.
+assert.equal(
+  activityLabel(step('mt1', { title: 'Task', input: JSON.stringify({ Action: 'status', TaskId: 't1' }, null, 2) })).text,
+  'Task · status'
+);
+assert.equal(
+  activityLabel(step('mt2', { title: 'Subagents', input: JSON.stringify({ Action: 'list' }, null, 2) })).text,
+  'Subagents · list'
+);
+assert.equal(
+  activityLabel(
+    step('mt3', { title: 'Schedule', input: JSON.stringify({ DurationSeconds: 45, Prompt: 'Poll deploy' }, null, 2) })
+  ).text,
+  'Schedule · 45s · Poll deploy'
+);
+assert.equal(
+  activityLabel(
+    step('mt4', {
+      title: 'Steps',
+      input: JSON.stringify(
+        {
+          steps: [
+            { title: 'Plan', status: 'done' },
+            { title: 'Implement', status: 'in_progress' },
+          ],
+        },
+        null,
+        2
+      ),
+    })
+  ).text,
+  'Steps · Implement (1/2)'
+);
 
 console.log('work log tests passed');

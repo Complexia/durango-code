@@ -5,6 +5,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { shellPathSyncPromise } from './shell-env.js';
 import { redactSecrets } from './secret-requests.js';
+import { unwrapAntigravityMcpCall } from '../shared/antigravity-tools.js';
 import {
   buildMcpAppCsp,
   buildMcpAppDocumentHtml,
@@ -744,12 +745,18 @@ export const extractMcpAppFromAntigravityUpdate = (
   if (!isPlainRecord(update)) return existing;
   const effectiveName = (typeof update.name === 'string' && update.name) || toolName || '';
   const parsedName = parseMcpQualifiedToolName(effectiveName);
+  const inputRecord = isPlainRecord(rawInput) ? rawInput : isPlainRecord(update.rawInput) ? update.rawInput : null;
+  const wrappedCall =
+    effectiveName === 'call_mcp_tool' && inputRecord
+      ? unwrapAntigravityMcpCall({ toolName: effectiveName, rawInput: inputRecord, meta: update._meta })
+      : null;
 
   // Skip Orion's `call_app_tool` wrapper: mcp-bridge.js emits the MCP App
   // activity directly with full MCP metadata, avoiding duplicate cards.
   if (
     effectiveName === 'call_app_tool' ||
-    (parsedName?.serverName === 'orion' && parsedName?.toolName === 'call_app_tool')
+    (parsedName?.serverName === 'orion' && parsedName?.toolName === 'call_app_tool') ||
+    (wrappedCall?.serverName === 'orion' && wrappedCall?.toolName === 'call_app_tool')
   ) {
     return existing;
   }
@@ -758,15 +765,18 @@ export const extractMcpAppFromAntigravityUpdate = (
   const serverName =
     (typeof updateMeta?.mcp_server_name === 'string' && updateMeta.mcp_server_name.trim()) ||
     (typeof updateMeta?.serverName === 'string' && updateMeta.serverName.trim()) ||
+    wrappedCall?.serverName ||
     parsedName?.serverName ||
     existing?.serverName ||
     '';
   const resolvedToolName =
     (typeof updateMeta?.mcp_tool_name === 'string' && updateMeta.mcp_tool_name.trim()) ||
     (typeof updateMeta?.toolName === 'string' && updateMeta.toolName.trim()) ||
+    wrappedCall?.toolName ||
     parsedName?.toolName ||
     existing?.toolName ||
     effectiveName;
+  const effectiveToolInput = isPlainRecord(wrappedCall?.arguments) ? wrappedCall.arguments : inputRecord;
 
   const rawOutput = update.rawOutput;
   const outputCandidate = isPlainRecord(rawOutput)
@@ -787,7 +797,7 @@ export const extractMcpAppFromAntigravityUpdate = (
   const extracted = extractMcpAppFromToolResult(outputCandidate, {
     serverName,
     toolName: resolvedToolName,
-    toolInput: isPlainRecord(rawInput) ? rawInput : isPlainRecord(update.rawInput) ? update.rawInput : undefined,
+    toolInput: effectiveToolInput ?? undefined,
     meta: updateMeta,
     knownLookup,
     redact,
