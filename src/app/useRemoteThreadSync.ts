@@ -72,11 +72,18 @@ export type RemoteThreadSync = {
   /** The start failed (or a new one begins): forget the one marked. */
   clearStarted: (threadId: string) => void;
   /**
+   * A remote stopTurn is in flight for this thread: clear any active start
+   * grace and hold off stale "running" refreshes/listings until it settles.
+   */
+  markStopping: (threadId: string) => void;
+  /** The remote stopTurn settled: resume applying refreshes/listings. */
+  clearStopping: (threadId: string) => void;
+  /**
    * Refresh this thread soon (after a stop, say). `force` fetches it whole
    * even if that machine's copy didn't change (to undo a change shown here
-   * that didn't go through).
+   * that didn't go through). `immediate` skips the coalescing delay.
    */
-  refreshSoon: (threadId: string, options?: { force?: boolean }) => void;
+  refreshSoon: (threadId: string, options?: { force?: boolean; immediate?: boolean }) => void;
   /**
    * The user is likely to open this thread (its sidebar row is hovered):
    * read that machine's copy now, so it opens as it is there.
@@ -92,7 +99,11 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const timersRef = React.useRef(new Map<string, number>());
   const inflightRef = React.useRef(new Set<string>());
   const againRef = React.useRef(new Set<string>());
+  const immediateAgainRef = React.useRef(new Set<string>());
   const startedAtRef = React.useRef(new Map<string, number>());
+  // Mirrors whose stopTurn is in flight to that machine: stale pre-stop
+  // refreshes and listings must not flip them back to running meanwhile.
+  const stoppingRef = React.useRef(new Set<string>());
   // Mirrors whose just-started turn already ended there (its done event).
   const endedRef = React.useRef(new Set<string>());
   // The storedVersion of each mirror's last fetched copy: an unchanged thread
@@ -136,7 +147,11 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   const schedule = React.useCallback((threadId: string, delay = EVENT_REFRESH_DELAY_MS) => {
     if (!enabledRef.current) return;
     const timers = timersRef.current;
-    if (timers.has(threadId)) return;
+    if (timers.has(threadId)) {
+      if (delay > 0) return;
+      window.clearTimeout(timers.get(threadId));
+      timers.delete(threadId);
+    }
     timers.set(
       threadId,
       window.setTimeout(() => {
@@ -147,6 +162,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   }, []);
 
   refreshRef.current = async (threadId: string) => {
+    if (stoppingRef.current.has(threadId)) return;
     if (inflightRef.current.has(threadId)) {
       againRef.current.add(threadId);
       return;
@@ -164,8 +180,9 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         threadId: remote.threadId,
         ...(knownVersion ? { knownVersion } : {}),
       });
-      // Remote control turned off (or the app closing) meanwhile.
-      if (!enabledRef.current) return;
+      // Remote control turned off (or the app closing), or a remote Stop
+      // started while this fetch was in flight (this copy predates the stop).
+      if (!enabledRef.current || stoppingRef.current.has(threadId)) return;
       if (result?.ok && result.unchanged) {
         // Just started there and not saved yet: look again soon (for a while).
         const startedAt = startedAtRef.current.get(threadId);
@@ -335,8 +352,10 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
       // Unreachable for now: the next event or poll tries again.
     } finally {
       inflightRef.current.delete(threadId);
-      if (againRef.current.delete(threadId)) schedule(threadId);
-      else if (retrySoon) schedule(threadId, STARTING_POLL_MS);
+      const immediateAgain = immediateAgainRef.current.delete(threadId);
+      if (againRef.current.delete(threadId) || immediateAgain) {
+        schedule(threadId, immediateAgain ? 0 : EVENT_REFRESH_DELAY_MS);
+      } else if (retrySoon) schedule(threadId, STARTING_POLL_MS);
       // A fetch for a thread on screen held reading ahead back.
       if (!readingAheadRef.current.has(threadId)) pumpReadAheadRef.current();
     }
@@ -514,9 +533,9 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
           thread.remote.threadId === hostThreadId &&
           Boolean(store.transcripts[thread.id])
       );
-      // Not loaded here: it is read whole when opened.
+      // Not loaded here, or currently stopping: read whole on open / after stop.
       const transcript = mirror ? store.transcripts[mirror.id] : undefined;
-      if (!mirror || !transcript) return;
+      if (!mirror || !transcript || stoppingRef.current.has(mirror.id)) return;
       const live = liveRef.current.get(mirror.id);
       if (type === 'done' || type === 'error') {
         if (!live?.has(messageId)) return;
@@ -807,6 +826,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         skip: new Set([
           ...watchedRef.current.map((thread) => thread.id),
           ...startedAtRef.current.keys(),
+          ...stoppingRef.current,
           ...readingAhead,
         ]),
         dismissed: readDismissedRemoteThreads(machineId),
@@ -894,6 +914,7 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
   return React.useMemo(
     () => ({
       markStarted: (threadId: string) => {
+        stoppingRef.current.delete(threadId);
         startedAtRef.current.set(threadId, Date.now());
         schedule(threadId, STARTING_POLL_MS);
       },
@@ -901,9 +922,26 @@ export const useRemoteThreadSync = ({ enabled, threads, openThreadIds, machines 
         startedAtRef.current.delete(threadId);
         endedRef.current.delete(threadId);
       },
-      refreshSoon: (threadId: string, options?: { force?: boolean }) => {
+      markStopping: (threadId: string) => {
+        stoppingRef.current.add(threadId);
+        startedAtRef.current.delete(threadId);
+        endedRef.current.delete(threadId);
+        liveRef.current.delete(threadId);
+        const timer = timersRef.current.get(threadId);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timersRef.current.delete(threadId);
+        }
+      },
+      clearStopping: (threadId: string) => {
+        stoppingRef.current.delete(threadId);
+      },
+      refreshSoon: (threadId: string, options?: { force?: boolean; immediate?: boolean }) => {
         if (options?.force) versionsRef.current.delete(threadId);
-        schedule(threadId);
+        if (options?.immediate && inflightRef.current.has(threadId)) {
+          immediateAgainRef.current.add(threadId);
+        }
+        schedule(threadId, options?.immediate ? 0 : EVENT_REFRESH_DELAY_MS);
       },
       readAhead: (threadId: string) => {
         // Read a moment ago (or reading now): that copy is current enough.

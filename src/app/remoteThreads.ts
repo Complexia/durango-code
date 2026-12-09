@@ -391,3 +391,26 @@ export const keepStreamedMessages = (
   }
   return { messages, settled, predatesRun };
 };
+
+/**
+ * Whether a host's stopTurn error explicitly reports that no turn is running
+ * on that thread (already stopped or finished before the stop arrived), rather
+ * than a reachability or stop-execution failure.
+ */
+export const isRemoteTurnAlreadyStoppedError = (error: string | null | undefined): boolean =>
+  typeof error === 'string' && /^no running turn on that thread\.?$/i.test(error.trim());
+
+/**
+ * Classifies a remoteStopTurn response for the controller UI:
+ * - `stopped`: the host stopped the run or confirmed nothing is running there.
+ * - `failed`: the host could not be reached or failed to confirm the stop.
+ */
+export const classifyRemoteStopOutcome = (
+  result: { ok?: boolean; error?: string } | null | undefined
+): { kind: 'stopped' | 'failed'; alreadyStopped?: boolean; error?: string } => {
+  if (result?.ok) return { kind: 'stopped' };
+  if (isRemoteTurnAlreadyStoppedError(result?.error)) {
+    return { kind: 'stopped', alreadyStopped: true };
+  }
+  return { kind: 'failed', error: result?.error };
+};

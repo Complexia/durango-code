@@ -6,6 +6,8 @@
 import assert from 'node:assert/strict';
 import {
   adoptRemoteSettings,
+  classifyRemoteStopOutcome,
+  isRemoteTurnAlreadyStoppedError,
   keepStreamedMessages,
   mapRemoteAttachments,
   remoteTurnSettingsToSend,
@@ -316,6 +318,28 @@ console.log('ok  refreshes wait for a just-started turn and keep this machine’
   const many = Array.from({ length: 5 }, (_, index) => mirror(`m${index}`, { status: 'idle' }));
   assert.equal(remoteThreadsToReadAhead(many, new Map(), true, new Set(), 2).length, 2);
   console.log('ok  finished and waiting mirrors are read ahead, once per change');
+}
+
+{
+  // Host explicitly reporting "No running turn on that thread." means the host
+  // was reached and the thread is already idle — never a reachability error.
+  assert.equal(isRemoteTurnAlreadyStoppedError('No running turn on that thread.'), true);
+  assert.equal(isRemoteTurnAlreadyStoppedError('  no running turn on that thread  '), true);
+  assert.equal(isRemoteTurnAlreadyStoppedError('Disconnected.'), false);
+  assert.equal(isRemoteTurnAlreadyStoppedError('The host did not respond in time.'), false);
+  assert.equal(isRemoteTurnAlreadyStoppedError(undefined), false);
+
+  assert.deepEqual(classifyRemoteStopOutcome({ ok: true }), { kind: 'stopped' });
+  assert.deepEqual(classifyRemoteStopOutcome({ ok: false, error: 'No running turn on that thread.' }), {
+    kind: 'stopped',
+    alreadyStopped: true,
+  });
+  assert.deepEqual(classifyRemoteStopOutcome({ ok: false, error: 'Disconnected.' }), {
+    kind: 'failed',
+    error: 'Disconnected.',
+  });
+  assert.deepEqual(classifyRemoteStopOutcome(undefined), { kind: 'failed', error: undefined });
+  console.log('ok  remote stop outcome distinguishes already-stopped host replies from real failures');
 }
 
 console.log('All remote-threads tests passed.');

@@ -233,7 +233,12 @@ import {
 import { pendingInputCardText, recordBotThreadRequestResolution, startBotThreadRequestSync } from './app/botThreadRequests';
 import MachinePicker from './app/MachinePicker';
 import RemoteBranchPill from './app/RemoteBranchPill';
-import { dismissRemoteThread, remoteSettingsOf, remoteTurnSettingsToSend } from './app/remoteThreads';
+import {
+  classifyRemoteStopOutcome,
+  dismissRemoteThread,
+  remoteSettingsOf,
+  remoteTurnSettingsToSend,
+} from './app/remoteThreads';
 import {
   buildHandoverContinuePrompt,
   buildHandoverResumeContext,
@@ -984,6 +989,12 @@ const App: React.FC = () => {
   // Threads on another machine stopped here while their turn was still
   // starting there: stopped there once the start completes.
   const stopRemoteAfterStartRef = useRef(new Set<string>());
+  // In-flight remoteStopTurn promises per mirror thread: deduplicates repeat
+  // Stop clicks and lets an immediate follow-up Send wait for the stop to land.
+  const stoppingRemoteThreadsRef = useRef(new Map<string, Promise<void>>());
+  // In-flight host stopThreadTree promises per root thread: coalesces
+  // concurrent Stop commands arriving while process shutdown is still running.
+  const stoppingThreadTreesRef = useRef(new Map<string, Promise<boolean>>());
   // A steer reserves its thread synchronously, before linked-task refreshes or
   // transcript saves yield. This preserves submission order and prevents two
   // steers from consuming the same uninjected Board context.
@@ -7723,6 +7734,16 @@ const App: React.FC = () => {
     };
     let unsubscribeClaim: (() => void) | undefined;
     try {
+      // Wait for any in-flight remote Stop on this thread to finish on the host
+      // before sending a new turn, so the host doesn't reject it as still running.
+      const pendingStop = stoppingRemoteThreadsRef.current.get(threadId);
+      if (pendingStop) {
+        await pendingStop;
+        if (stopRemoteAfterStartRef.current.delete(threadId)) {
+          dropUserMessage();
+          return { ok: false, error: 'Cancelled.' };
+        }
+      }
       // @-mentioned threads: that machine reads its own (the mention is
       // pointed at its id there); this machine's and other machines' threads
       // can't be read there, so their newest page goes along as context.
@@ -7863,7 +7884,7 @@ const App: React.FC = () => {
             .catch(() => undefined)
             .finally(() => {
               remoteThreadSync.clearStarted(threadId);
-              remoteThreadSync.refreshSoon(threadId);
+              remoteThreadSync.refreshSoon(threadId, { force: true, immediate: true });
             });
         } else {
           // Started there now (the start may have taken a while): the grace
@@ -9111,124 +9132,159 @@ const App: React.FC = () => {
     spawnStoppedText: string;
     restoreRootQueueToComposer?: boolean;
   }): Promise<boolean> => {
-    if (!window.orion?.stopAgentTurn) return false;
-    const state = useOrionStore.getState();
-    const rootThread = state.threads.find((thread) => thread.id === rootThreadId);
-    if (!rootThread) return false;
-    const threadIds = descendantThreadIds(state.threads, rootThread.id);
-    for (const id of threadIds) {
-      stoppedPendingTurnGenRef.current.set(id, (stoppedPendingTurnGenRef.current.get(id) ?? 0) + 1);
-    }
-    // Turns its agent started on other machines (machine_run_agent) stop
-    // there, and their queued follow-ups go (or they'd start again once that
-    // machine reports them idle); their mirrors here keep the status that
-    // machine reports.
-    for (const candidate of state.threads) {
-      if (candidate.id === rootThread.id || !threadIds.has(candidate.id) || !candidate.remote) continue;
-      if ((candidate.queuedMessages?.length ?? 0) > 0) updateThread(candidate.id, { queuedMessages: [] });
-      const hostThreadId = candidate.remote.threadId;
-      if (candidate.status === 'running' && hostThreadId && window.orion?.remoteStopTurn) {
-        void window.orion
-          .remoteStopTurn({ machineId: candidate.remote.machineId, threadId: hostThreadId })
-          .catch(() => undefined)
-          .finally(() => remoteThreadSync.refreshSoon(candidate.id));
+    const inflightStop = stoppingThreadTreesRef.current.get(rootThreadId);
+    if (inflightStop) return inflightStop;
+    const runStop = (async (): Promise<boolean> => {
+      if (!window.orion?.stopAgentTurn) return false;
+      const state = useOrionStore.getState();
+      const rootThread = state.threads.find((thread) => thread.id === rootThreadId);
+      if (!rootThread) return false;
+      const threadIds = descendantThreadIds(state.threads, rootThread.id);
+      const hadPendingTurnStart = [...threadIds].some((id) => pendingTurnStartsRef.current.has(id));
+      for (const id of threadIds) {
+        stoppedPendingTurnGenRef.current.set(id, (stoppedPendingTurnGenRef.current.get(id) ?? 0) + 1);
       }
-    }
-    const stoppedThreads = state.threads.filter(
-      (candidate) => threadIds.has(candidate.id) && (candidate.id === rootThread.id || !candidate.remote)
-    );
-    const runsByThread = mergeSynchronouslyTrackedRuns(
-      activeRunsByThreadRef.current,
-      runOutputMessages.current
-    );
-    const runsToStop: Array<{ threadId: string; runId: string }> = [];
-    for (const candidate of stoppedThreads) {
-      const runId = runsByThread.get(candidate.id);
-      if (runId) runsToStop.push({ threadId: candidate.id, runId });
-    }
-    const hadPendingSubagentDelivery = [...threadIds].some(
-      (id) => subagentReportThreadsRef.current.has(id) || takingSubagentReportsRef.current.has(id)
-    );
-    // Invalidate pending/in-flight subagent report deliveries BEFORE the
-    // runsToStop early return: a report turn still awaiting transcript load or
-    // workspace setup has no runId yet and must still be cancelled by Stop.
-    clearPendingSubagentReports(threadIds);
-    if (runsToStop.length === 0) return hadPendingSubagentDelivery;
+      // Turns its agent started on other machines (machine_run_agent) stop
+      // there, and their queued follow-ups go (or they'd start again once that
+      // machine reports them idle); their mirrors here keep the status that
+      // machine reports.
+      for (const candidate of state.threads) {
+        if (candidate.id === rootThread.id || !threadIds.has(candidate.id) || !candidate.remote) continue;
+        if ((candidate.queuedMessages?.length ?? 0) > 0) updateThread(candidate.id, { queuedMessages: [] });
+        const hostThreadId = candidate.remote.threadId;
+        if (candidate.status === 'running' && hostThreadId && window.orion?.remoteStopTurn) {
+          void window.orion
+            .remoteStopTurn({ machineId: candidate.remote.machineId, threadId: hostThreadId })
+            .catch(() => undefined)
+            .finally(() => remoteThreadSync.refreshSoon(candidate.id));
+        }
+      }
+      const stoppedThreads = state.threads.filter(
+        (candidate) => threadIds.has(candidate.id) && (candidate.id === rootThread.id || !candidate.remote)
+      );
+      const runsByThread = mergeSynchronouslyTrackedRuns(
+        activeRunsByThreadRef.current,
+        runOutputMessages.current
+      );
+      const runsToStop: Array<{ threadId: string; runId: string }> = [];
+      for (const candidate of stoppedThreads) {
+        const runId = runsByThread.get(candidate.id);
+        if (runId) runsToStop.push({ threadId: candidate.id, runId });
+      }
+      const hadPendingSubagentDelivery = [...threadIds].some(
+        (id) => subagentReportThreadsRef.current.has(id) || takingSubagentReportsRef.current.has(id)
+      );
+      // Invalidate pending/in-flight subagent report deliveries BEFORE the
+      // runsToStop early return: a report turn still awaiting transcript load or
+      // workspace setup has no runId yet and must still be cancelled by Stop.
+      clearPendingSubagentReports(threadIds);
+      if (runsToStop.length === 0) {
+        if (hadPendingTurnStart) {
+          cancelPendingSteers(threadIds);
+          const queued = rootThread.queuedMessages ?? [];
+          if (queued.length > 0) {
+            updateThread(rootThread.id, { queuedMessages: [] });
+          }
+          if (restoreRootQueueToComposer && queued.length > 0) {
+            const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
+            if (restorable.length > 0) {
+              composerDraft.setText((current) => [...restorable.map((q) => q.text), current].filter(Boolean).join('\n\n'));
+              composerDraft.setAttachments((current) => [...restorable.flatMap((q) => q.attachments ?? []), ...current]);
+            }
+          }
+          for (const stoppedThread of stoppedThreads) {
+            if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
+            if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
+              updateThread(stoppedThread.id, { queuedMessages: [] });
+            }
+          }
+        }
+        return hadPendingSubagentDelivery || hadPendingTurnStart;
+      }
 
-    // Stop cancellation is synchronous with the user's action. Any steering
-    // refresh/save/IPC completion carrying an older generation must now exit
-    // without restoring its prompt to the queue.
-    cancelPendingSteers(threadIds);
-    // Stop means "halt everything": clear every queued follow-up before any
-    // active mapping is released, otherwise the queue-dispatch effect can
-    // immediately start another turn. A local button restores only the root
-    // queue to its visible composer; remote Stop has no local composer target
-    // and deliberately discards it along with descendant queues.
-    const queued = rootThread.queuedMessages ?? [];
-    if (queued.length > 0) {
-      updateThread(rootThread.id, { queuedMessages: [] });
-    }
-    if (restoreRootQueueToComposer && queued.length > 0) {
-      const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
-      if (restorable.length > 0) {
-        composerDraft.setText((current) => [...restorable.map((q) => q.text), current].filter(Boolean).join('\n\n'));
-        composerDraft.setAttachments((current) => [...restorable.flatMap((q) => q.attachments ?? []), ...current]);
+      // Stop cancellation is synchronous with the user's action. Any steering
+      // refresh/save/IPC completion carrying an older generation must now exit
+      // without restoring its prompt to the queue.
+      cancelPendingSteers(threadIds);
+      // Stop means "halt everything": clear every queued follow-up before any
+      // active mapping is released, otherwise the queue-dispatch effect can
+      // immediately start another turn. A local button restores only the root
+      // queue to its visible composer; remote Stop has no local composer target
+      // and deliberately discards it along with descendant queues.
+      const queued = rootThread.queuedMessages ?? [];
+      if (queued.length > 0) {
+        updateThread(rootThread.id, { queuedMessages: [] });
       }
-    }
-    const pendingSpawnIds: string[] = [];
+      if (restoreRootQueueToComposer && queued.length > 0) {
+        const restorable = queued.filter((q) => !(q.continuation && isLegacySubagentReportText(q.text)));
+        if (restorable.length > 0) {
+          composerDraft.setText((current) => [...restorable.map((q) => q.text), current].filter(Boolean).join('\n\n'));
+          composerDraft.setAttachments((current) => [...restorable.flatMap((q) => q.attachments ?? []), ...current]);
+        }
+      }
+      const pendingSpawnIds: string[] = [];
 
-    for (const stoppedThread of stoppedThreads) {
-      if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
-      if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
-        updateThread(stoppedThread.id, { queuedMessages: [] });
+      for (const stoppedThread of stoppedThreads) {
+        if (stoppedThread.status === 'running') updateThread(stoppedThread.id, { status: 'idle' });
+        if (stoppedThread.id !== rootThread.id && (stoppedThread.queuedMessages?.length ?? 0) > 0) {
+          updateThread(stoppedThread.id, { queuedMessages: [] });
+        }
+        if (stoppedThread.spawnId) {
+          updateThread(stoppedThread.id, { spawnId: undefined });
+          pendingSpawnIds.push(stoppedThread.spawnId);
+        }
+        const reportingSpawnId = reportingSubagentSpawnsRef.current.get(stoppedThread.id);
+        if (reportingSpawnId) {
+          reportingSubagentSpawnsRef.current.delete(stoppedThread.id);
+          if (!pendingSpawnIds.includes(reportingSpawnId)) pendingSpawnIds.push(reportingSpawnId);
+        }
       }
-      if (stoppedThread.spawnId) {
-        updateThread(stoppedThread.id, { spawnId: undefined });
-        pendingSpawnIds.push(stoppedThread.spawnId);
-      }
-      const reportingSpawnId = reportingSubagentSpawnsRef.current.get(stoppedThread.id);
-      if (reportingSpawnId) {
-        reportingSubagentSpawnsRef.current.delete(stoppedThread.id);
-        if (!pendingSpawnIds.includes(reportingSpawnId)) pendingSpawnIds.push(reportingSpawnId);
-      }
-    }
 
-    // Untrack and mark every run in the subtree stopped BEFORE the IPC calls:
-    // interrupted result events can otherwise race in and mark them Finished.
-    for (const { threadId: runThreadId, runId } of runsToStop) {
-      const tracked = runOutputMessages.current.get(runId);
-      runOutputMessages.current.delete(runId);
-      clearActiveRun(runId);
-      if (tracked) {
-        appendToThreadMessage(tracked.threadId, tracked.messageId, `\n\n${stoppedText}`);
-        updateThreadMessage(tracked.threadId, tracked.messageId, {
-          status: 'stopped',
-          completedAt: new Date().toISOString(),
-          statusText: stoppedText,
+      // Untrack and mark every run in the subtree stopped BEFORE the IPC calls:
+      // interrupted result events can otherwise race in and mark them Finished.
+      for (const { threadId: runThreadId, runId } of runsToStop) {
+        const tracked = runOutputMessages.current.get(runId);
+        runOutputMessages.current.delete(runId);
+        clearActiveRun(runId);
+        if (tracked) {
+          appendToThreadMessage(tracked.threadId, tracked.messageId, `\n\n${stoppedText}`);
+          updateThreadMessage(tracked.threadId, tracked.messageId, {
+            status: 'stopped',
+            completedAt: new Date().toISOString(),
+            statusText: stoppedText,
+          });
+        } else {
+          markUntrackedRunStopped(runThreadId, stoppedText);
+        }
+      }
+      flushChunkBuffers();
+
+      // Each Orion child is its own provider runtime, so terminate every active
+      // run and dispose every descendant before unblocking the parent's tool.
+      await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
+      await Promise.allSettled(
+        stoppedThreads
+          .filter((candidate) => candidate.id !== rootThread.id)
+          .map((candidate) => disposeThreadRuntime(candidate.id))
+      );
+      for (const spawnId of pendingSpawnIds) {
+        void window.orion?.reportSubagentResult?.({
+          spawnId,
+          ok: false,
+          stopped: true,
+          result: spawnStoppedText,
         });
-      } else {
-        markUntrackedRunStopped(runThreadId, stoppedText);
+      }
+      return true;
+    })();
+    stoppingThreadTreesRef.current.set(rootThreadId, runStop);
+    try {
+      return await runStop;
+    } finally {
+      if (stoppingThreadTreesRef.current.get(rootThreadId) === runStop) {
+        stoppingThreadTreesRef.current.delete(rootThreadId);
       }
     }
-    flushChunkBuffers();
-
-    // Each Orion child is its own provider runtime, so terminate every active
-    // run and dispose every descendant before unblocking the parent's tool.
-    await Promise.allSettled(runsToStop.map(({ runId }) => window.orion.stopAgentTurn(runId, { terminateBackground: true })));
-    await Promise.allSettled(
-      stoppedThreads
-        .filter((candidate) => candidate.id !== rootThread.id)
-        .map((candidate) => disposeThreadRuntime(candidate.id))
-    );
-    for (const spawnId of pendingSpawnIds) {
-      void window.orion?.reportSubagentResult?.({
-        spawnId,
-        ok: false,
-        stopped: true,
-        result: spawnStoppedText,
-      });
-    }
-    return true;
   };
 
   const stopActiveAgent = async () => {
@@ -9249,26 +9305,54 @@ const App: React.FC = () => {
       // arrives first would find nothing to stop).
       if (pendingTurnStartsRef.current.has(stoppedThreadId)) {
         stopRemoteAfterStartRef.current.add(stoppedThreadId);
+        remoteActiveRunsRef.current.delete(stoppedThreadId);
+        remoteThreadSync.clearStarted(stoppedThreadId);
         updateThread(stoppedThreadId, { status: 'idle' });
         return;
       }
+      // Already stopping this remote thread: avoid firing duplicate stopTurn
+      // requests that race with the in-flight stop on the host.
+      if (stoppingRemoteThreadsRef.current.has(stoppedThreadId)) return;
       if (!remote.threadId || !window.orion?.remoteStopTurn) {
+        remoteActiveRunsRef.current.delete(stoppedThreadId);
+        remoteThreadSync.clearStarted(stoppedThreadId);
         updateThread(stoppedThreadId, { status: 'idle' });
         return;
       }
-      const result = await window.orion
-        .remoteStopTurn({ machineId: remote.machineId, threadId: remote.threadId })
-        .catch((error: unknown) => ({ ok: false, error: error instanceof Error ? error.message : undefined }));
-      if (!result?.ok) {
-        // Unreachable (offline, unpaired, remote control off): don't leave the
-        // thread stuck as running here. The next refresh from that machine
-        // shows it running again if it still is.
-        updateThread(stoppedThreadId, { status: 'idle' });
-        toast.error(
-          `Could not reach ${remote.machineName} to stop the agent${result?.error ? ` (${result.error})` : ''}. Marked stopped here; it may still be running there.`
-        );
-      }
-      remoteThreadSync.refreshSoon(stoppedThreadId, { force: !result?.ok });
+      const hostThreadId = remote.threadId;
+      // Mark idle right away (like a local Stop) and suppress stale pre-stop
+      // "running" refreshes/listings while the host tears down and persists
+      // the stopped turn. Clearing start grace ensures stops within 15s of
+      // starting accept the host's idle copy immediately.
+      remoteActiveRunsRef.current.delete(stoppedThreadId);
+      remoteThreadSync.markStopping(stoppedThreadId);
+      updateThread(stoppedThreadId, { status: 'idle' });
+      const stopPromise = (async () => {
+        const result = await window.orion
+          .remoteStopTurn({ machineId: remote.machineId, threadId: hostThreadId })
+          .catch((error: unknown) => ({ ok: false, error: error instanceof Error ? error.message : undefined }));
+        const outcome = classifyRemoteStopOutcome(result);
+        if (outcome.kind === 'failed') {
+          // Unreachable or host failed to confirm: leave marked idle here; the
+          // next refresh from that machine shows it running again if it still is.
+          if (!pendingTurnStartsRef.current.has(stoppedThreadId)) {
+            updateThread(stoppedThreadId, { status: 'idle' });
+          }
+          toast.error(
+            `Could not stop the agent on ${remote.machineName}${outcome.error ? ` (${outcome.error})` : ''}. Marked stopped here; it may still be running there.`
+          );
+        }
+      })().finally(() => {
+        if (stoppingRemoteThreadsRef.current.get(stoppedThreadId) === stopPromise) {
+          stoppingRemoteThreadsRef.current.delete(stoppedThreadId);
+        }
+        remoteThreadSync.clearStopping(stoppedThreadId);
+        if (!pendingTurnStartsRef.current.has(stoppedThreadId)) {
+          remoteThreadSync.refreshSoon(stoppedThreadId, { force: true, immediate: true });
+        }
+      });
+      stoppingRemoteThreadsRef.current.set(stoppedThreadId, stopPromise);
+      await stopPromise;
       return;
     }
     if (!activeRunId || !selectedThreadId) return;
