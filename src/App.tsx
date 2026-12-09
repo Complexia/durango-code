@@ -3508,16 +3508,17 @@ const App: React.FC = () => {
   const remoteEngineReady = Boolean(remoteControlState && !remoteControlState.starting);
   // Why a remote thread's copy can't come from its machine now; undefined
   // while it can (connected, connecting) or the pairings are still loading.
-  const remoteMachineStatusById = useMemo(
-    () => new Map(remoteMachines.map((machine) => [machine.id, machine.status])),
+  const remoteMachineById = useMemo(
+    () => new Map(remoteMachines.map((machine) => [machine.id, machine])),
     [remoteMachines]
   );
   const remoteMachineUnreachableReason = (machineId: string): RemoteMachineUnreachable | undefined => {
     if (!remoteEngineReady) return undefined;
     if (!remoteControlSettings.enabled) return 'disabled';
-    const status = remoteMachineStatusById.get(machineId);
-    if (!status) return 'unpaired';
-    return status === 'offline' || status === 'error' ? 'offline' : undefined;
+    const machine = remoteMachineById.get(machineId);
+    if (!machine) return 'unpaired';
+    if (machine.status !== 'offline' && machine.status !== 'error') return undefined;
+    return machine.reason === 'signed_out' ? 'signed_out' : 'offline';
   };
   useEffect(() => {
     if (!storeHydrated || (remoteControlSettings.enabled && !remoteEngineReady)) return;

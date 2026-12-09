@@ -1081,10 +1081,12 @@ export type PaneChatRefs = {
 };
 
 /** Why a remote thread's machine can't send its copy now. */
-export type RemoteMachineUnreachable = 'offline' | 'unpaired' | 'disabled';
+export type RemoteMachineUnreachable = 'offline' | 'unpaired' | 'disabled' | 'signed_out';
 
 const remoteUnreachableNote = (reason: RemoteMachineUnreachable, machineName: string) =>
-  reason === 'disabled'
+  reason === 'signed_out'
+    ? `${machineName} is signed out of Durango Code. Sign in there to load this thread.`
+    : reason === 'disabled'
     ? `Remote control is off. Turn it on in Settings → Remote Control to load this thread from ${machineName}.`
     : reason === 'unpaired'
       ? `${machineName} isn't paired with this machine any more. Pair it again in Settings → Remote Control to load this thread.`

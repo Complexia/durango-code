@@ -144,6 +144,8 @@ export const remoteState = {
   reconcileQueue: Promise.resolve(),
   accountExpiryTimer: null,
   accountGeneration: 0,
+  /** Expiry (ms) of the account session applied last; a change for the same user is a renewal. */
+  accountExpiresAt: null,
   workspaceEventTimer: null,
   stateLoaded: false,
   // Terminal process-lifecycle guard. Once Electron begins quitting, no queued
@@ -738,6 +740,8 @@ const clientStatus = (machineId) => {
   return {
     status: session.lastError ? 'error' : 'offline',
     error: session.lastError,
+    // 'signed_out' | 'offline' when Durango's registry explains the failure.
+    reason: session.lastError ? session.lastErrorReason ?? null : null,
     protocolVersion: null,
     pqSuite: null,
   };
@@ -885,9 +889,18 @@ const applyAccountSession = (session) => {
   const expiresAt = hasExpiry ? Date.parse(session.expiresAt) : null;
   const validExpiry = !hasExpiry || (Number.isFinite(expiresAt) && expiresAt > Date.now());
   remoteState.currentUserId = session?.token && validExpiry ? session?.user?.id ?? null : null;
+  const previousExpiresAt = remoteState.accountExpiresAt;
+  remoteState.accountExpiresAt = remoteState.currentUserId ? expiresAt : null;
   if (remoteState.currentUserId && expiresAt !== null) scheduleAccountExpiry(expiresAt);
   else clearAccountExpiryTimer();
-  if (remoteState.currentUserId !== previousUserId) teardownForAccountChange();
+  if (remoteState.currentUserId !== previousUserId) {
+    teardownForAccountChange();
+  } else if (remoteState.currentUserId && expiresAt !== previousExpiresAt) {
+    // Renewed session: register again so Durango records the new expiry and
+    // keeps telling controllers this machine is signed in, not signed out.
+    remoteState.relayRegisteredFor = null;
+    if (remoteState.relayListener) void ensureRelayRegistration().catch(() => {});
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -1085,8 +1098,19 @@ export const reconcile = () => {
       }
       // The relay is held only while this machine is actually offering itself
       // to be controlled, over the internet, on a live account.
-      if (shouldListen && relayEnabled()) startRelayListener();
-      else stopRelayListener();
+      if (shouldListen && relayEnabled()) {
+        if (remoteState.relayListener) {
+          // If a post-renewal registration failed transiently while the socket
+          // stayed connected, retry it on the next reconcile.
+          if (remoteState.relayOnline && remoteState.relayRegisteredFor !== remoteState.currentUserId) {
+            void ensureRelayRegistration().catch(() => {});
+          }
+        } else {
+          startRelayListener();
+        }
+      } else {
+        stopRelayListener();
+      }
       if (!relayEnabled()) closeRelaySessions('Internet mode is off.');
       if (!remoteState.settings.enabled || !remoteState.currentUserId) {
         cancelOutboundPairingAttempts('Remote control is off.');

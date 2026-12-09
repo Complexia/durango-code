@@ -23,6 +23,7 @@ import {
 } from '../remote-crypto.js';
 import { sanitizeRemoteAntigravityHealth } from '../../remote-antigravity-health.js';
 import { EXEC_MAX_TIMEOUT_MS } from '../remote-exec.js';
+import { describeRelayHostUnavailable, sanitizeRelayHostStatus } from './unreachable-reason.js';
 import {
   createRelayTransport,
   createTcpTransport,
@@ -131,8 +132,13 @@ const clientSessionCanContinue = (machineId, session, machine, route = session.r
   );
 };
 
-const cancelledClientSessionError = () =>
-  new Error(remoteState.settings.enabled ? 'The remote session was cancelled.' : 'Remote control is disabled in Settings.');
+const cancelledClientSessionError = () => {
+  const error = new Error(
+    remoteState.settings.enabled ? 'The remote session was cancelled.' : 'Remote control is disabled in Settings.'
+  );
+  error.cancelled = true;
+  return error;
+};
 
 // ---------------------------------------------------------------------------
 // Route selection (controller side).
@@ -205,7 +211,15 @@ const connectFirstAddress = (addresses, port, timeoutMs, signal) =>
     }
   });
 
-const createControllerTransport = async (route, { host, port, machineId, machine }, signal) => {
+/** A failed connection's message and reason ('signed_out' | 'offline' | null). */
+const explainConnectFailure = (machine, error, hostStatus) => {
+  if (error?.cancelled) return { message: error.message, reason: null };
+  if (error?.unreachableReason) return { message: error.message, reason: error.unreachableReason };
+  const explained = describeRelayHostUnavailable(machine?.name, hostStatus);
+  return explained ?? { message: error?.message ?? String(error), reason: null };
+};
+
+const createControllerTransport = async (route, { host, port, machineId, machine, session }, signal) => {
   if (route === 'lan') {
     const candidates = lanCandidates(machine);
     const timeoutMs = Number.isFinite(remoteState.deps?.lanConnectTimeoutMs)
@@ -215,6 +229,7 @@ const createControllerTransport = async (route, { host, port, machineId, machine
     return { ...wrapTcpSocket(socket), kind: 'tcp' };
   }
   if (route !== 'relay') return createTcpTransport({ host, port });
+  if (session) session.relayHostStatus = null;
   // A controller ticket authorizes exactly one socket to exactly one machine.
   // It is not an account credential and is never shown to the peer.
   const issued = await remoteState.deps.mintRelayTicket({ role: 'controller', machineId, signal });
@@ -222,6 +237,16 @@ const createControllerTransport = async (route, { host, port, machineId, machine
   const ticket = typeof issued === 'string' ? issued : issued?.ticket;
   const relayUrl = typeof issued === 'string' ? remoteState.deps.getRelayUrl?.() : issued?.relayUrl;
   if (!ticket || !relayUrl) throw new Error('Durango Cloud returned invalid relay connection details.');
+  const hostStatus = sanitizeRelayHostStatus(typeof issued === 'string' ? null : issued?.host);
+  if (session) session.relayHostStatus = hostStatus;
+  // Signed out there: no relay socket can answer, so say so without dialing.
+  const unavailable = hostStatus?.signedOutAt ? describeRelayHostUnavailable(machine?.name, hostStatus) : null;
+  if (unavailable) {
+    const error = new Error(unavailable.message);
+    error.unreachableReason = unavailable.reason;
+    error.nonFallback = true;
+    throw error;
+  }
   return createRelayTransport({ relayUrl, ticket, machineId });
 };
 
@@ -1172,6 +1197,7 @@ const attemptClientRoute = async (route, routeSignal, machineId, session, machin
             port: machine.port,
             machineId: machine.id,
             machine,
+            session,
           },
           routeSignal
         ),
@@ -1393,6 +1419,8 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     ready: false,
     connecting: true,
     lastError: null,
+    lastErrorReason: null,
+    relayHostStatus: null,
     pending: new Map(), // reqId -> { resolve, reject, timer }
     connectPromise: null,
     route: null,
@@ -1415,7 +1443,9 @@ export const ensureClientSession = async (machineId, { transfer = false } = {}) 
     if (!connection) {
       session.connecting = false;
       session.connectPromise = null;
-      session.lastError = lastError?.message ?? String(lastError);
+      const explained = explainConnectFailure(machine, lastError, session.relayHostStatus);
+      session.lastError = explained.message;
+      session.lastErrorReason = explained.reason;
       publishState();
       throw new Error(`Could not reach ${machine.name}: ${session.lastError}`);
     }

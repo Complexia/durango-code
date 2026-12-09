@@ -587,7 +587,9 @@ const mintRelayTicket = async ({ role, machineId, signal }) => {
   } catch {
     throw new Error('Durango Cloud returned an invalid relay address.');
   }
-  return { ticket: data.ticket, relayUrl };
+  // A controller ticket also carries the host's registry status (online, last
+  // seen, signed out), which explains a failed connection in words.
+  return { ticket: data.ticket, relayUrl, ...(data?.host && typeof data.host === 'object' ? { host: data.host } : {}) };
 };
 
 const desktopAccountForRenderer = (session) => {
@@ -962,6 +964,10 @@ const migrateAccountUserId = async (previousUser, nextUser) => {
   }
 };
 
+// Coalesce concurrent session checks for the same token (e.g. renderer startup
+// + periodic recheck) so they share one request and cannot race on renewal.
+let inFlightSessionVerify = null;
+
 const verifyAccountSession = async () => {
   const session = await readAccountSession();
   if (!session?.token) return desktopAccountForRenderer(null);
@@ -971,41 +977,88 @@ const verifyAccountSession = async () => {
     return publishAccountState(null);
   }
 
-  try {
-    const response = await fetch(new URL('/api/desktop-auth/session', getDurangoWebUrl()), {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${session.token}`,
-      },
-    });
-
-    if (response.status === 401) {
-      await clearAccountSession({ preserveRepository: true });
-      return publishAccountState(null);
-    }
-
-    if (!response.ok) {
-      return desktopAccountForRenderer(session);
-    }
-
-    const data = await response.json();
-    const nextSession = {
-      token: session.token,
-      user: data.user ?? session.user,
-      expiresAt: data.expiresAt ?? session.expiresAt ?? null,
-    };
-    // Durango identity cutover: the same desktop session (same app user)
-    // now reports a different native Clerk id. Rebind pairings and the
-    // repository credential to it before anything compares ids, so users
-    // neither re-pair machines nor mint a second repository token.
-    await migrateAccountUserId(session.user, nextSession.user);
-    await writeAccountSession(nextSession);
-    void readRepositorySession().catch(() => {});
-    warmDurangoKey();
-    return publishAccountState(nextSession);
-  } catch {
-    return desktopAccountForRenderer(session);
+  if (inFlightSessionVerify?.token === session.token) {
+    return inFlightSessionVerify.promise;
   }
+
+  const run = (async () => {
+    try {
+      const response = await fetch(new URL('/api/desktop-auth/session', getDurangoWebUrl()), {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${session.token}`,
+        },
+      });
+
+      // Signed out, switched account or renewed meanwhile: this answer is about
+      // a session that is no longer current, so it must not clear or overwrite it.
+      const currentAfterFetch = await readAccountSession();
+      if (currentAfterFetch?.token !== session.token) {
+        return desktopAccountForRenderer(currentAfterFetch);
+      }
+
+      if (response.status === 401) {
+        await clearAccountSession({ preserveRepository: true });
+        return publishAccountState(null);
+      }
+
+      if (!response.ok) {
+        return desktopAccountForRenderer(session);
+      }
+
+      const data = await response.json();
+      const nextSession = {
+        // Durango renews sessions that are a week old (sliding 30 days): keep
+        // the fresh token so a machine left running is never signed out by age.
+        token: typeof data.token === 'string' && data.token ? data.token : session.token,
+        user: data.user ?? session.user,
+        expiresAt: data.expiresAt ?? session.expiresAt ?? null,
+      };
+      // Re-check before mutating pairings or writing the session in case the
+      // user signed out or switched accounts while the body was read.
+      const currentBeforeMigrate = await readAccountSession();
+      if (currentBeforeMigrate?.token !== session.token) {
+        return desktopAccountForRenderer(currentBeforeMigrate);
+      }
+      // Durango identity cutover: the same desktop session (same app user)
+      // now reports a different native Clerk id. Rebind pairings and the
+      // repository credential to it before anything compares ids, so users
+      // neither re-pair machines nor mint a second repository token.
+      await migrateAccountUserId(session.user, nextSession.user);
+      const currentBeforeWrite = await readAccountSession();
+      if (currentBeforeWrite?.token !== session.token) {
+        return desktopAccountForRenderer(currentBeforeWrite);
+      }
+      await writeAccountSession(nextSession);
+      void readRepositorySession().catch(() => {});
+      warmDurangoKey();
+      return publishAccountState(nextSession);
+    } catch {
+      const current = await readAccountSession().catch(() => session);
+      return desktopAccountForRenderer(current?.token === session.token ? session : current);
+    }
+  })();
+
+  const entry = { token: session.token, promise: run };
+  inFlightSessionVerify = entry;
+  try {
+    return await run;
+  } finally {
+    if (inFlightSessionVerify === entry) inFlightSessionVerify = null;
+  }
+};
+
+// Windows open rarely on an always-on machine (remote control, bots), so the
+// main process re-checks the session itself; that is also what renews it.
+const ACCOUNT_SESSION_RECHECK_MS = 6 * 60 * 60 * 1000;
+const recheckAccountSessionIfSignedIn = () =>
+  readAccountSession()
+    .then((session) => (session?.token ? verifyAccountSession() : null))
+    .catch(() => {});
+const scheduleAccountSessionRechecks = () => {
+  setInterval(() => {
+    void recheckAccountSessionIfSignedIn();
+  }, ACCOUNT_SESSION_RECHECK_MS).unref?.();
 };
 
 const buildDesktopAuthUrl = (state, codeChallenge) => {
@@ -2150,6 +2203,9 @@ app.whenReady().then(async () => {
       resumeWorkspaceSync();
       setOpenFileWatchersSuspended(false);
       handleRemoteControlSystemResume();
+      // A machine that slept for days/weeks may be close to session expiry on
+      // wake; verify/renew right away instead of waiting for the 6h interval.
+      void recheckAccountSessionIfSignedIn();
     });
 
     // Seed workspace sync, Durango dispatch, and deploy watcher from the
@@ -2214,6 +2270,7 @@ app.whenReady().then(async () => {
     });
 
     scheduleAppUpdateChecks();
+    scheduleAccountSessionRechecks();
   });
 }).catch((error) => {
   console.error('Fatal error during app startup:', error);

@@ -128,6 +128,7 @@
     "test:remote-antigravity-health": "node --no-warnings scripts/test-remote-antigravity-health.mjs",
     "test:machine-tools": "node scripts/run-electron-test.mjs scripts/test-machine-tools.mjs",
     "test:remote-relay": "node scripts/test-remote-relay.mjs",
+    "test:remote-unreachable-reason": "node --no-warnings scripts/test-remote-unreachable-reason.mjs",
     "test:remote-linked-files": "node --no-warnings scripts/test-remote-linked-files.mjs",
     "test:remote-view-races": "node --no-warnings --experimental-strip-types scripts/test-remote-view-races.mjs",
     "test:remote-threads": "bun scripts/test-remote-threads.ts && bun scripts/test-pending-remote-steers.ts && bun scripts/test-remote-thread-listing.ts && bun scripts/test-remote-thread-mentions.ts",

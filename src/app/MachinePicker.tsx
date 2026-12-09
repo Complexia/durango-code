@@ -17,12 +17,16 @@ import { resolvePendingHandoverTarget, type PendingHandoverTarget } from './thre
 // - When idle/finished: click any online machine in the list to stage the
 //   switch; the thread hands over when the user sends their next message.
 
-const statusLabel: Record<RemoteMachineEntry['status'], string> = {
+const statusLabels: Record<RemoteMachineEntry['status'], string> = {
   connected: 'Online',
   connecting: 'Connecting…',
   offline: 'Offline',
   error: 'Unreachable',
 };
+
+// The real reason when Durango knows it (its tooltip has the full sentence).
+const statusLabel = (machine: RemoteMachineEntry) =>
+  machine.reason === 'signed_out' ? 'Signed out' : machine.reason === 'offline' ? 'Offline' : statusLabels[machine.status];
 
 const machineTooltip = (
   machine: RemoteMachineEntry,
@@ -311,7 +315,7 @@ const MachinePicker = React.memo(function MachinePicker({
                   ) : (
                     <span className="machine-picker-hint">
                       <span className={`machine-status-dot ${machine.status}`} />
-                      {statusLabel[machine.status]}
+                      {statusLabel(machine)}
                     </span>
                   )}
                 </div>
@@ -343,7 +347,7 @@ const MachinePicker = React.memo(function MachinePicker({
                 <span className="truncate">{machine.name}</span>
                 <span className="machine-picker-hint">
                   <span className={`machine-status-dot ${machine.status}`} />
-                  {isActual && isRunning ? 'Running' : statusLabel[machine.status]}
+                  {isActual && isRunning ? 'Running' : statusLabel(machine)}
                 </span>
                 {selected && <Check size={13} />}
               </button>

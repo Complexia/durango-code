@@ -1065,6 +1065,8 @@ export type RemoteMachineEntry = {
   /** How the live session reaches it: the typed address, its local network, or the relay. */
   route?: 'direct' | 'lan' | 'relay' | null;
   error: string | null;
+  /** Why it can't be reached, when Durango knows: signed out of Durango Code there, or offline. */
+  reason?: 'signed_out' | 'offline' | null;
   /** Negotiated wire protocol version on the live session (2 = PQ-E2EE). */
   protocolVersion?: number | null;
   /** Active post-quantum key-exchange suite (e.g. 'X25519+ML-KEM-1024'). */

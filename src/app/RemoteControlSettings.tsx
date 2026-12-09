@@ -588,9 +588,11 @@ const RemoteControlSettings = React.memo(function RemoteControlSettings({
                         ? 'Connected'
                         : machine.status === 'connecting'
                           ? 'Connecting…'
-                          : machine.status === 'error'
-                            ? 'Error'
-                            : 'Offline'}
+                          : machine.reason === 'signed_out'
+                            ? 'Signed out'
+                            : machine.status === 'error' && machine.reason !== 'offline'
+                              ? 'Error'
+                              : 'Offline'}
                     </span>
                     {machine.status === 'connected' && (machine.protocolVersion === 2 || Boolean(machine.pqSuite)) && (
                       <span
