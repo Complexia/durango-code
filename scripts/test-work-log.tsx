@@ -16,7 +16,7 @@ import {
 } from '../src/app/activity';
 import { ActivityStreamBuffer } from '../src/app/activityBuffer';
 import { ChatMessage } from '../src/app/chat';
-import { buildEditedThreadContext } from '../src/app/promptContext';
+import { buildEditedThreadContext, workspaceRemovedResumeContext } from '../src/app/promptContext';
 import { createReasoningStream } from '../src/main/reasoning-stream.js';
 import { useOrionStore, type AgentActivity, type AgentPlanEntry, type Message } from '../src/store';
 import { subagentReportActivity } from '../src/subagent-reports.js';
@@ -89,6 +89,83 @@ assert.ok(
 const brokenContext = buildEditedThreadContext([reportRun], 'session-broken');
 assert.match(brokenContext, /Workspace Quick Wins Orchestrator/);
 assert.match(brokenContext, /All workstreams done\./);
+
+// Workspace removal carries conversation context into the next fresh session.
+const workspaceRemovedMessages: Message[] = [
+  { id: 'u-ws-1', role: 'user', content: 'Publish andromedus@0.2.2 when I get back', ts: '2026-12-08T14:09:39.000Z' },
+  {
+    id: 'a-ws-1',
+    role: 'agent',
+    kind: 'agent-run',
+    content: 'Ready to publish andromedus@0.2.2 whenever you return.',
+    ts: '2026-12-08T14:09:40.000Z',
+    startedAt: '2026-12-08T14:09:40.000Z',
+    completedAt: '2026-12-08T14:23:52.000Z',
+    status: 'done',
+  },
+];
+const workspaceRemovedCtx = buildEditedThreadContext(workspaceRemovedMessages, 'workspace-removed');
+assert.match(workspaceRemovedCtx, /previous Durango workspace was removed/);
+assert.match(workspaceRemovedCtx, /Publish andromedus@0\.2\.2 when I get back/);
+assert.match(workspaceRemovedCtx, /Ready to publish andromedus@0\.2\.2/);
+
+assert.ok(
+  workspaceRemovedResumeContext(
+    { durangoWorkspaceRemovedAt: '2026-12-08T15:39:44.095Z', agentSessionIds: undefined, pendingResumeContext: undefined },
+    workspaceRemovedMessages
+  )?.includes('Ready to publish andromedus@0.2.2'),
+  'turn-start fallback carries prior messages when workspace was removed without pendingResumeContext'
+);
+assert.equal(
+  workspaceRemovedResumeContext(
+    {
+      durangoWorkspaceRemovedAt: '2026-12-08T15:39:44.095Z',
+      agentSessionIds: { antigravity: 'fresh-session-id' },
+      pendingResumeContext: undefined,
+    },
+    workspaceRemovedMessages
+  ),
+  null,
+  'turn-start fallback stops once a new provider session is bound'
+);
+assert.equal(
+  workspaceRemovedResumeContext(
+    {
+      durangoWorkspaceRemovedAt: '2026-12-08T15:39:44.095Z',
+      agentSessionIds: undefined,
+      pendingResumeContext: workspaceRemovedCtx,
+    },
+    workspaceRemovedMessages
+  ),
+  null,
+  'turn-start fallback yields when pendingResumeContext is already present'
+);
+assert.equal(
+  workspaceRemovedResumeContext(
+    { durangoWorkspaceRemovedAt: '2026-12-08T15:39:44.095Z', agentSessionIds: undefined, pendingResumeContext: undefined },
+    [
+      ...workspaceRemovedMessages,
+      {
+        id: 'a-ws-2',
+        role: 'agent',
+        kind: 'agent-run',
+        content: 'Post-removal run',
+        ts: '2026-12-08T22:23:23.248Z',
+        startedAt: '2026-12-08T22:23:23.741Z',
+        status: 'done',
+      },
+    ]
+  ),
+  null,
+  'turn-start fallback does not re-inject after a post-removal agent run already started'
+);
+assert.equal(
+  workspaceRemovedResumeContext(
+    { durangoWorkspaceRemovedAt: undefined, agentSessionIds: undefined, pendingResumeContext: undefined },
+    workspaceRemovedMessages
+  ),
+  null
+);
 // ACP drivers (Antigravity, Kimi, Grok) emit `kind` + `"Edit file - <path>"` instead of `"Tool - Edit"`.
 assert.equal(
   activityLabel(

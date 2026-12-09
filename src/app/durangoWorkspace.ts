@@ -161,3 +161,52 @@ export const detachThreadDurangoWorkspace = (
     durangoWorkspaces: nextList,
   };
 };
+
+/**
+ * Builds the thread update patch for detaching `removedPath`. When removing a
+ * primary app-managed (`!adopted`) workspace, `agentSessionIds` are cleared so
+ * the next turn starts cleanly in the project or a new workspace, while
+ * preserving `pendingResumeContext` (existing or freshly built from the
+ * thread's transcript) so conversation history is not lost.
+ */
+export const buildDetachedWorkspaceThreadPatch = ({
+  thread,
+  removedPath,
+  removedAt,
+  resumeContext,
+}: {
+  thread: Pick<Thread, 'durangoWorkspace' | 'durangoWorkspaces' | 'pendingResumeContext'>;
+  removedPath: string;
+  removedAt: string;
+  resumeContext?: string | null;
+}): { changed: false } | { changed: true; removedWasPrimaryNonAdopted: boolean; patch: Partial<Thread> } => {
+  const detached = detachThreadDurangoWorkspace(thread, removedPath);
+  if (!detached.changed) return { changed: false };
+  if (!detached.removedWasPrimaryNonAdopted) {
+    return {
+      changed: true,
+      removedWasPrimaryNonAdopted: false,
+      patch: {
+        durangoWorkspace: detached.durangoWorkspace,
+        durangoWorkspaces: detached.durangoWorkspaces,
+      },
+    };
+  }
+  const preservedResumeContext = thread.pendingResumeContext?.trim()
+    ? thread.pendingResumeContext
+    : resumeContext?.trim()
+      ? resumeContext
+      : undefined;
+  return {
+    changed: true,
+    removedWasPrimaryNonAdopted: true,
+    patch: {
+      durangoWorkspace: detached.durangoWorkspace,
+      durangoWorkspaces: detached.durangoWorkspaces,
+      durangoWorkspaceRemovedAt: removedAt,
+      agentSessionIds: undefined,
+      pendingForkProviders: undefined,
+      ...(preservedResumeContext ? { pendingResumeContext: preservedResumeContext } : {}),
+    },
+  };
+};

@@ -281,8 +281,10 @@ import {
   resolveScopedInstructions,
   retargetThreadMention,
   threadMentionToken,
+  workspaceRemovedResumeContext,
 } from './app/promptContext';
 import {
+  buildDetachedWorkspaceThreadPatch,
   detachThreadDurangoWorkspace,
   durangoWorkspaceName,
   managedThreadDurangoWorkspace,
@@ -405,6 +407,7 @@ import {
   WORKSPACE_SWEEP_GRACE_MS,
   WORKSPACE_SWEEP_IDLE_DAYS,
   releaseMissingDurangoWorkspaces,
+  resolveWorkspaceRemovedResumeContext,
   syncAgentWorkspace,
   getStoredThreadTitle,
   descendantThreadIds,
@@ -3203,25 +3206,24 @@ const App: React.FC = () => {
           return;
         }
         const removedAt = new Date().toISOString();
-        const latestThreads = useOrionStore.getState().threads;
         for (const thread of sharing) {
-          const liveThread = latestThreads.find((candidate) => candidate.id === thread.id) ?? thread;
-          const detached = detachThreadDurangoWorkspace(liveThread, workspace.path);
+          const currentThread =
+            useOrionStore.getState().threads.find((candidate) => candidate.id === thread.id) ?? thread;
+          const detached = detachThreadDurangoWorkspace(currentThread, workspace.path);
           if (!detached.changed) continue;
-          if (!detached.removedWasPrimaryNonAdopted) {
-            updateThread(thread.id, {
-              durangoWorkspace: detached.durangoWorkspace,
-              durangoWorkspaces: detached.durangoWorkspaces,
-            });
-          } else {
-            updateThread(thread.id, {
-              durangoWorkspace: detached.durangoWorkspace,
-              durangoWorkspaces: detached.durangoWorkspaces,
-              durangoWorkspaceRemovedAt: removedAt,
-              agentSessionIds: undefined,
-              pendingForkProviders: undefined,
-            });
-          }
+          const resumeContext = detached.removedWasPrimaryNonAdopted
+            ? await resolveWorkspaceRemovedResumeContext(currentThread)
+            : undefined;
+          const liveThread =
+            useOrionStore.getState().threads.find((candidate) => candidate.id === thread.id) ?? currentThread;
+          const update = buildDetachedWorkspaceThreadPatch({
+            thread: liveThread,
+            removedPath: workspace.path,
+            removedAt,
+            resumeContext,
+          });
+          if (!update.changed) continue;
+          updateThread(liveThread.id, update.patch);
         }
         await flushOrionThreadsSave();
         toast.success(`Removed Durango workspace ${workspace.name}`);
@@ -5546,9 +5548,11 @@ const App: React.FC = () => {
       // fresh session gets the conversation kept before it, which already
       // covers what an inherited child would carry. Cleared once the run
       // has started, so a failed start keeps it for the retry.
-      const resumeContext = thread.pendingResumeContext;
+      const priorLoadedMessages = loadedMessages(threadId) ?? [];
+      const resumeContext =
+        thread.pendingResumeContext || workspaceRemovedResumeContext(thread, priorLoadedMessages);
       if (resumeContext) addAgentContext(resumeContext);
-      else addAgentContext(inheritedSubagentResumeContext(thread, loadedMessages(threadId) ?? [], providerId));
+      else addAgentContext(inheritedSubagentResumeContext(thread, priorLoadedMessages, providerId));
       // @-model mentions in the user's original text: tell the agent which
       // models were referenced so it can delegate to them. Works on any
       // thread, not just Orion ones.

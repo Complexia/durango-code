@@ -68,7 +68,11 @@ export const buildReviewThreadContext = (_thread: Record<string, unknown>, messa
 // messages travel as context on that fresh session's first turn, newest
 // first within the limit, the way T3 Code replays an Antigravity thread.
 export const EDITED_THREAD_CONTEXT_MAX_CHARS = 80_000;
-export const buildEditedThreadContext = (messages: Message[], reason: 'edited' | 'session-broken' = 'edited') => {
+export type FreshSessionContextReason = 'edited' | 'session-broken' | 'workspace-removed';
+export const buildEditedThreadContext = (
+  messages: Message[],
+  reason: FreshSessionContextReason = 'edited'
+) => {
   const entries = messages.flatMap((message) => {
     if (message.role !== 'user' && message.role !== 'agent') return [];
     const role = message.role === 'user' ? 'User' : 'Assistant';
@@ -96,16 +100,48 @@ export const buildEditedThreadContext = (messages: Message[], reason: 'edited' |
     selected.unshift(entry);
     selectedChars += separatorChars + entry.length;
   }
-  return [
-    '[Orion thread context]',
+  const preamble =
     reason === 'edited'
       ? 'The user edited an earlier message, so this is a fresh session. These are the messages of this thread before the edited one; continue the conversation from them. Work already done in the workspace (file changes, commands) stays as it is.'
-      : "The previous session of this thread could not continue, so this is a fresh session. These are the thread's messages so far; continue the conversation from them. Work already done in the workspace (file changes, commands) stays as it is.",
+      : reason === 'workspace-removed'
+        ? "This thread's previous Durango workspace was removed, so this is a fresh session. These are the thread's messages so far; continue the conversation from them. Any committed or landed work stays in the repository."
+        : "The previous session of this thread could not continue, so this is a fresh session. These are the thread's messages so far; continue the conversation from them. Work already done in the workspace (file changes, commands) stays as it is.";
+  return [
+    '[Orion thread context]',
+    preamble,
     ...(truncated ? ['Earlier messages were omitted to fit the context limit.'] : []),
     '',
     selected.join('\n\n---\n\n'),
     '[/Orion thread context]',
   ].join('\n');
+};
+
+/**
+ * Fallback resume context for a thread whose primary Durango workspace was
+ * previously removed (clearing `agentSessionIds`) when `pendingResumeContext`
+ * was not populated — e.g. from an earlier release or if loading the transcript
+ * failed during a background sweep. Stops firing once any fresh session or
+ * post-removal agent run exists.
+ */
+export const workspaceRemovedResumeContext = (
+  thread: Pick<Thread, 'durangoWorkspaceRemovedAt' | 'agentSessionIds' | 'pendingResumeContext'>,
+  messages: Message[]
+): string | null => {
+  if (!thread.durangoWorkspaceRemovedAt) return null;
+  if (thread.pendingResumeContext?.trim()) return null;
+  if (Object.values(thread.agentSessionIds ?? {}).some(Boolean)) return null;
+  const removedAtMs = Date.parse(thread.durangoWorkspaceRemovedAt);
+  if (
+    Number.isFinite(removedAtMs) &&
+    messages.some((message) => {
+      if (message.role !== 'agent' || message.kind !== 'agent-run') return false;
+      const startedMs = Date.parse(message.startedAt ?? message.ts);
+      return Number.isFinite(startedMs) && startedMs > removedAtMs;
+    })
+  ) {
+    return null;
+  }
+  return buildEditedThreadContext(messages, 'workspace-removed') || null;
 };
 
 export const accessModeOptions: Array<{

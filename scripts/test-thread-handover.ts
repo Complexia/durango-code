@@ -10,6 +10,8 @@ import {
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
+  needsDurangoHandoverWorkspace,
+  resolveHandoverWorkspaceNameHint,
   sanitizeHandoverRelativePath,
   sanitizeHandoverWorkspaceName,
 } from '../src/main/thread-handover-git.js';
@@ -43,6 +45,38 @@ const run = async () => {
     assert.equal(sanitizeHandoverRelativePath('.git/config'), null);
     assert.equal(sanitizeHandoverRelativePath('a/\0/b'), null);
     assert.equal(sanitizeHandoverWorkspaceName('feat/My Branch_123'), 'feat-my-branch-123');
+    assert.equal(
+      resolveHandoverWorkspaceNameHint({ durangoWorkspaceName: null, branch: 'main', title: 'Andromedus dev' }),
+      'Andromedus dev'
+    );
+    assert.equal(
+      resolveHandoverWorkspaceNameHint({ durangoWorkspaceName: 'my-ws', branch: 'main', title: 'Andromedus dev' }),
+      'my-ws'
+    );
+    assert.equal(
+      resolveHandoverWorkspaceNameHint({ durangoWorkspaceName: null, branch: 'feat/demo', title: 'Andromedus dev' }),
+      'feat/demo'
+    );
+    assert.equal(
+      needsDurangoHandoverWorkspace({ branch: 'main', dirty: false, unpushedCount: 0, untrackedFiles: [] }, 'main'),
+      false
+    );
+    assert.equal(
+      needsDurangoHandoverWorkspace({ branch: null, dirty: false, unpushedCount: 0, untrackedFiles: [] }, 'main'),
+      false
+    );
+    assert.equal(
+      needsDurangoHandoverWorkspace({ branch: 'main', dirty: true, unpushedCount: 0, untrackedFiles: [] }, 'main'),
+      true
+    );
+    assert.equal(
+      needsDurangoHandoverWorkspace({ branch: 'main', dirty: false, unpushedCount: 1, untrackedFiles: [] }, 'main'),
+      true
+    );
+    assert.equal(
+      needsDurangoHandoverWorkspace({ branch: 'feat/demo', dirty: false, unpushedCount: 0, untrackedFiles: [] }, 'main'),
+      true
+    );
 
     // 2. Full git handover round-trip: bare origin -> source clone & target clone
     const bareOrigin = path.join(tmpRoot, 'origin.git');
@@ -196,6 +230,117 @@ const run = async () => {
     assert.equal(durangoApplied.workingDir, durangoWsDir);
     assert.equal((await git(durangoWsDir, ['rev-parse', 'HEAD'])).stdout.trim(), sourceHead);
     assert.equal(await fs.readFile(path.join(durangoBase, 'UNTOUCHED.txt'), 'utf8'), 'keep me\n');
+
+    // 5b. Clean main handover on a Durango repo skips cutting a throwaway workspace and leaves base untouched
+    const cleanMainSource = path.join(tmpRoot, 'clean-main-source');
+    await execFileAsync('git', ['clone', bareOrigin, cleanMainSource]);
+    const cleanMainCaptured = await captureGitHandoverState(cleanMainSource);
+    assert.ok(cleanMainCaptured);
+    assert.equal(cleanMainCaptured.branch, 'main');
+    assert.equal(cleanMainCaptured.dirty, false);
+    assert.equal(cleanMainCaptured.unpushedCount, 0);
+
+    // Advance durangoBase on main by a commit so we verify clean-main handover never runs git checkout against it
+    await git(durangoBase, ['config', 'user.email', 'test@example.com']);
+    await git(durangoBase, ['config', 'user.name', 'Test User']);
+    await fs.writeFile(path.join(durangoBase, 'NEWER.txt'), 'newer main commit\n');
+    await git(durangoBase, ['add', 'NEWER.txt']);
+    await git(durangoBase, ['commit', '-m', 'newer base main commit']);
+    const durangoBaseHead = (await git(durangoBase, ['rev-parse', 'HEAD'])).stdout.trim();
+    assert.notEqual(durangoBaseHead, cleanMainCaptured.headSha);
+
+    let cleanMainWsCreated = false;
+    const cleanMainApplied = await applyGitHandoverState(durangoBase, cleanMainCaptured, {
+      inspectDurangoProject: async () => ({ eligible: true }),
+      createDurangoWorkspace: async () => {
+        cleanMainWsCreated = true;
+        throw new Error('should not create a workspace for a clean main handover');
+      },
+      workspaceNameHint: 'Andromedus dev',
+    });
+    assert.equal(cleanMainApplied.ok, true, cleanMainApplied.error);
+    assert.equal(cleanMainWsCreated, false, 'clean main handover must not create a Durango workspace');
+    assert.equal(cleanMainApplied.durangoWorkspace, null);
+    assert.equal(cleanMainApplied.workingDir, durangoBase);
+    assert.equal(cleanMainApplied.branch, 'main');
+    assert.equal(
+      (await git(durangoBase, ['rev-parse', 'HEAD'])).stdout.trim(),
+      durangoBaseHead,
+      'clean main handover must not mutate base checkout HEAD'
+    );
+
+    // 5c. Dirty main handover on a Durango repo cuts an isolated worktree and detaches cleanly when main is already checked out in base
+    await fs.writeFile(path.join(cleanMainSource, 'app.ts'), 'export const v = 99;\n');
+    const dirtyMainCaptured = await captureGitHandoverState(cleanMainSource);
+    assert.ok(dirtyMainCaptured);
+    assert.equal(dirtyMainCaptured.branch, 'main');
+    assert.equal(dirtyMainCaptured.dirty, true);
+
+    const durangoWorktreeDir = path.join(tmpRoot, 'durango-worktree-dirty-main');
+    let dirtyMainWsName = '';
+    const dirtyMainApplied = await applyGitHandoverState(durangoBase, dirtyMainCaptured, {
+      inspectDurangoProject: async () => ({ eligible: true }),
+      createDurangoWorkspace: async ({ name }) => {
+        dirtyMainWsName = name;
+        await git(durangoBase, ['worktree', 'add', '--detach', durangoWorktreeDir, 'HEAD']);
+        return {
+          ok: true,
+          workspace: { name, path: durangoWorktreeDir, workingDir: durangoWorktreeDir, repoRoot: durangoBase },
+        };
+      },
+      workspaceNameHint: resolveHandoverWorkspaceNameHint({
+        durangoWorkspaceName: null,
+        branch: dirtyMainCaptured.branch,
+        title: 'Andromedus dev',
+      }),
+    });
+    assert.equal(dirtyMainApplied.ok, true, dirtyMainApplied.error);
+    assert.equal(dirtyMainWsName, 'andromedus-dev');
+    assert.equal(dirtyMainApplied.workingDir, durangoWorktreeDir);
+    assert.equal(dirtyMainApplied.warnings.length, 0, `unexpected warnings: ${dirtyMainApplied.warnings.join('; ')}`);
+    assert.equal((await git(durangoWorktreeDir, ['rev-parse', 'HEAD'])).stdout.trim(), dirtyMainCaptured.headSha);
+    assert.equal(await fs.readFile(path.join(durangoWorktreeDir, 'app.ts'), 'utf8'), 'export const v = 99;\n');
+    assert.equal(await fs.readFile(path.join(durangoBase, 'app.ts'), 'utf8'), 'export const v = 1;\n');
+
+    // 5d. Clean pushed feature branch handover on a Durango repo still isolates into a workspace
+    const featureOriginSource = path.join(tmpRoot, 'feature-pushed-source');
+    await execFileAsync('git', ['clone', bareOrigin, featureOriginSource]);
+    await git(featureOriginSource, ['config', 'user.email', 'test@example.com']);
+    await git(featureOriginSource, ['config', 'user.name', 'Test User']);
+    await git(featureOriginSource, ['checkout', '-b', 'feat/clean-pushed']);
+    await fs.writeFile(path.join(featureOriginSource, 'pushed.txt'), 'pushed\n');
+    await git(featureOriginSource, ['add', 'pushed.txt']);
+    await git(featureOriginSource, ['commit', '-m', 'pushed feature commit']);
+    await git(featureOriginSource, ['push', '-u', 'origin', 'feat/clean-pushed']);
+    const cleanFeatureCaptured = await captureGitHandoverState(featureOriginSource);
+    assert.ok(cleanFeatureCaptured);
+    assert.equal(cleanFeatureCaptured.dirty, false);
+    assert.equal(cleanFeatureCaptured.unpushedCount, 0);
+    assert.equal(cleanFeatureCaptured.branch, 'feat/clean-pushed');
+
+    const durangoFeatureWs = path.join(tmpRoot, 'durango-ws-clean-feature');
+    await execFileAsync('git', ['clone', bareOrigin, durangoFeatureWs]);
+    let cleanFeatureWsName = '';
+    const cleanFeatureApplied = await applyGitHandoverState(durangoBase, cleanFeatureCaptured, {
+      inspectDurangoProject: async () => ({ eligible: true }),
+      createDurangoWorkspace: async ({ name }) => {
+        cleanFeatureWsName = name;
+        return {
+          ok: true,
+          workspace: { name, path: durangoFeatureWs, workingDir: durangoFeatureWs, repoRoot: durangoBase },
+        };
+      },
+      workspaceNameHint: resolveHandoverWorkspaceNameHint({
+        durangoWorkspaceName: null,
+        branch: cleanFeatureCaptured.branch,
+        title: 'Clean feature',
+      }),
+    });
+    assert.equal(cleanFeatureApplied.ok, true, cleanFeatureApplied.error);
+    assert.equal(cleanFeatureWsName, 'feat-clean-pushed');
+    assert.equal(cleanFeatureApplied.branch, 'feat/clean-pushed');
+    assert.equal((await git(durangoFeatureWs, ['branch', '--show-current'])).stdout.trim(), 'feat/clean-pushed');
+    assert.equal((await git(durangoBase, ['branch', '--show-current'])).stdout.trim(), 'main');
 
     // 6. Pure threadHandover helpers
     const rawMessages = [

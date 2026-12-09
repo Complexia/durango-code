@@ -77,6 +77,51 @@ export const sanitizeHandoverWorkspaceName = (hint) => {
   return cleaned || `handover-${crypto.randomBytes(3).toString('hex')}`;
 };
 
+const isDefaultBranchName = (name) => name === 'main' || name === 'master';
+
+/**
+ * Picks a readable workspace name hint when a Durango handover needs an
+ * isolated workspace, avoiding generic `main`/`master` names when a thread
+ * title is available.
+ */
+export const resolveHandoverWorkspaceNameHint = ({ durangoWorkspaceName, branch, title } = {}) => {
+  const ws = typeof durangoWorkspaceName === 'string' ? durangoWorkspaceName.trim() : '';
+  if (ws && !isDefaultBranchName(ws)) return ws;
+  const br = typeof branch === 'string' ? branch.trim() : '';
+  if (br && !isDefaultBranchName(br)) return br;
+  const threadTitle = typeof title === 'string' ? title.trim() : '';
+  if (threadTitle) return threadTitle;
+  return ws || br || 'handover';
+};
+
+/**
+ * Returns whether handing over `gitState` into a Durango repository requires
+ * cutting an isolated workspace. Clean handovers on the base checkout's branch
+ * (e.g. `main` with no dirty diff, untracked files, or unpushed commits) stay
+ * directly on the untouched base checkout so the thread does not get bound to a
+ * throwaway app-managed workspace.
+ */
+export const needsDurangoHandoverWorkspace = (gitState, currentBaseBranch = null) => {
+  if (!gitState) return false;
+  const hasGitMutation = Boolean(
+    gitState.stagedPatch ||
+      gitState.unstagedPatch ||
+      (Array.isArray(gitState.untrackedFiles) && gitState.untrackedFiles.length > 0) ||
+      gitState.bundleBase64 ||
+      gitState.dirty ||
+      (Number(gitState.unpushedCount) || 0) > 0
+  );
+  if (hasGitMutation) return true;
+  const incomingBranch =
+    typeof gitState.branch === 'string' && gitState.branch.trim() ? gitState.branch.trim() : null;
+  const baseBranch =
+    typeof currentBaseBranch === 'string' && currentBaseBranch.trim() ? currentBaseBranch.trim() : null;
+  if (incomingBranch && incomingBranch !== baseBranch) {
+    if (baseBranch || !isDefaultBranchName(incomingBranch)) return true;
+  }
+  return false;
+};
+
 /**
  * Captures the branch, unpushed commits (as a git bundle), staged diff,
  * unstaged diff, and untracked non-ignored files from `workingDir`.
@@ -269,7 +314,9 @@ export const checkGitHandoverTarget = async (
   if (typeof inspectDurangoProject === 'function') {
     const info = await inspectDurangoProject(projectPath).catch(() => null);
     if (info?.eligible) {
-      // Durango repos always get a fresh isolated workspace on handover.
+      // Durango repos never mutate the shared base checkout: clean base-branch
+      // handovers stay on the project checkout untouched, while dirty or
+      // non-base-branch handovers cut a fresh isolated workspace.
       return { ok: true, isDurangoRepo: true, isGitRepo: true };
     }
   }
@@ -322,10 +369,30 @@ export const applyGitHandoverState = async (
   let workingDir = projectPath;
   let durangoWorkspace = null;
 
-  // Durango repos must never mutate the shared base checkout: cut an isolated workspace.
+  // Durango repos must never mutate the shared base checkout: only cut an
+  // isolated workspace when there are local git mutations or a non-base branch
+  // to transfer. Clean handovers on the base branch stay directly on the
+  // project checkout without creating a throwaway workspace or running git
+  // mutations against the shared checkout.
   if (typeof inspectDurangoProject === 'function' && typeof createDurangoWorkspace === 'function') {
     const info = await inspectDurangoProject(projectPath).catch(() => null);
     if (info?.eligible) {
+      let baseBranch = null;
+      try {
+        const baseGitRoot = await getGitRoot(projectPath);
+        baseBranch = await getCurrentGitBranch(baseGitRoot).catch(() => null);
+      } catch {
+        baseBranch = null;
+      }
+      if (!needsDurangoHandoverWorkspace(gitState, baseBranch)) {
+        return {
+          ok: true,
+          workingDir: projectPath,
+          branch: baseBranch ?? gitState.branch ?? null,
+          durangoWorkspace: null,
+          warnings,
+        };
+      }
       const wsName = sanitizeHandoverWorkspaceName(workspaceNameHint || gitState.branch || 'handover');
       const created = await createDurangoWorkspace({
         projectPath,
@@ -423,7 +490,19 @@ export const applyGitHandoverState = async (
         await git(gitRoot, ['checkout', '-B', targetBranch, gitState.headSha], { timeout: GIT_TIMEOUT_MS });
         effectiveBranch = targetBranch;
       } catch (error) {
-        warnings.push(`Could not check out branch "${targetBranch}": ${error?.message ?? String(error)}`);
+        const errText = `${error?.stderr ?? ''} ${error?.message ?? ''}`;
+        if (durangoWorkspace && /already used by worktree|already checked out/i.test(errText)) {
+          try {
+            await git(gitRoot, ['checkout', '--detach', gitState.headSha], { timeout: GIT_TIMEOUT_MS });
+            effectiveBranch = null;
+          } catch (detachError) {
+            warnings.push(
+              `Could not check out commit ${gitState.headSha.slice(0, 7)}: ${detachError?.message ?? String(detachError)}`
+            );
+          }
+        } else {
+          warnings.push(`Could not check out branch "${targetBranch}": ${error?.message ?? String(error)}`);
+        }
       }
     } else {
       try {

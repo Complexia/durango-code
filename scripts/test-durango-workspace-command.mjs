@@ -6,6 +6,7 @@ import {
   workspaceNameFromWsArgs,
 } from '../src/app/durangoWorkspaceCommand.ts';
 import {
+  buildDetachedWorkspaceThreadPatch,
   detachThreadDurangoWorkspace,
   managedThreadDurangoWorkspace,
   mergeThreadDurangoWorkspaces,
@@ -287,5 +288,55 @@ assert.equal(detachedLast.changed, true);
 assert.equal(detachedLast.removedWasPrimaryNonAdopted, false);
 assert.equal(detachedLast.durangoWorkspace, undefined);
 assert.equal(detachedLast.durangoWorkspaces, undefined);
+
+// Detaching a primary non-adopted workspace clears sessions AND carries resume context.
+const removedResumeCtx =
+  '[Orion thread context]\nThis thread\'s previous Durango workspace was removed, so this is a fresh session.\n\nUser:\nPublish andromedus@0.2.2 when I get back\n[/Orion thread context]';
+
+const primaryPatch = buildDetachedWorkspaceThreadPatch({
+  thread: { durangoWorkspace: wsA, durangoWorkspaces: [wsA, wsB] },
+  removedPath: '/tmp/ws/a',
+  removedAt: '2026-12-08T15:39:44.095Z',
+  resumeContext: removedResumeCtx,
+});
+assert.equal(primaryPatch.changed, true);
+assert.equal(primaryPatch.removedWasPrimaryNonAdopted, true);
+assert.equal(primaryPatch.patch.durangoWorkspace, undefined);
+assert.deepEqual(primaryPatch.patch.durangoWorkspaces?.map((w) => w.name), ['ws-b']);
+assert.equal(primaryPatch.patch.durangoWorkspaceRemovedAt, '2026-12-08T15:39:44.095Z');
+assert.equal(primaryPatch.patch.agentSessionIds, undefined);
+assert.equal(primaryPatch.patch.pendingForkProviders, undefined);
+assert.equal(primaryPatch.patch.pendingResumeContext, removedResumeCtx);
+
+// Existing pendingResumeContext (e.g. from an earlier handover) is preserved instead of overwritten.
+const preservedPatch = buildDetachedWorkspaceThreadPatch({
+  thread: {
+    durangoWorkspace: wsA,
+    durangoWorkspaces: [wsA],
+    pendingResumeContext: '[Orion thread handover]\nExisting handover summary',
+  },
+  removedPath: '/tmp/ws/a',
+  removedAt: '2026-12-08T15:39:44.095Z',
+  resumeContext: removedResumeCtx,
+});
+assert.equal(preservedPatch.changed, true);
+assert.equal(
+  preservedPatch.patch.pendingResumeContext,
+  '[Orion thread handover]\nExisting handover summary',
+  'preserves existing pendingResumeContext on primary workspace removal'
+);
+
+// Detaching an adopted workspace never wipes sessions or sets durangoWorkspaceRemovedAt.
+const adoptedPatch = buildDetachedWorkspaceThreadPatch({
+  thread: { durangoWorkspace: wsB, durangoWorkspaces: [wsB] },
+  removedPath: '/tmp/ws/b',
+  removedAt: '2026-12-08T15:39:44.095Z',
+  resumeContext: removedResumeCtx,
+});
+assert.equal(adoptedPatch.changed, true);
+assert.equal(adoptedPatch.removedWasPrimaryNonAdopted, false);
+assert.equal('agentSessionIds' in adoptedPatch.patch, false);
+assert.equal('durangoWorkspaceRemovedAt' in adoptedPatch.patch, false);
+assert.equal('pendingResumeContext' in adoptedPatch.patch, false);
 
 console.log('Durango workspace command parser tests passed');

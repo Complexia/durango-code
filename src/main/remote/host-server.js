@@ -83,6 +83,7 @@ import {
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
+  resolveHandoverWorkspaceNameHint,
 } from '../thread-handover-git.js';
 
 // ---------------------------------------------------------------------------
@@ -1672,7 +1673,11 @@ const executeHandoverImport = async (session, { projectId, compressed, autoConti
     appliedGit = await applyGitHandoverState(project.path, bundle.git, {
       inspectDurangoProject: remoteState.deps?.inspectDurangoWorkspaceProject ?? null,
       createDurangoWorkspace: remoteState.deps?.createDurangoWorkspace ?? null,
-      workspaceNameHint: bundle.thread?.durangoWorkspaceName || bundle.git?.branch || bundle.thread?.title,
+      workspaceNameHint: resolveHandoverWorkspaceNameHint({
+        durangoWorkspaceName: bundle.thread?.durangoWorkspaceName,
+        branch: bundle.git?.branch,
+        title: bundle.thread?.title,
+      }),
     });
     if (!appliedGit.ok) {
       return { ok: false, error: appliedGit.error ?? 'Could not apply git state on the target machine.' };

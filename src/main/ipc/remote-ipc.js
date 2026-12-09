@@ -10,6 +10,7 @@ import {
   checkGitHandoverTarget,
   decodeHandoverBundle,
   encodeHandoverBundle,
+  resolveHandoverWorkspaceNameHint,
 } from '../thread-handover-git.js';
 import { cancelRemotePairing, configureRemoteControl, connectRemoteMachine, deregisterRelayMachine, disconnectRemoteMachine, fetchRemoteSnapshot, fetchRemoteThread, getRemoteControlState, claimRemoteCommand, pairWithRemoteHost, removeRemoteMachine, resolveRemoteCommand, revokeRemoteDevice, runRemoteTurn, checkoutRemoteSource, fetchRemoteAttachment, fetchRemoteLinkedFile, prepareRemoteAttachmentUpload, cancelRemoteAttachmentUpload, listRemoteAttachmentUploads, fetchRemoteThreadGit, listRemoteQuestions, answerRemoteQuestion, remoteUserAction, setRemoteThreadState, followRemoteThreads, startRemotePairing, retryRemoteTurn, stopRemoteTurn, steerRemoteTurn, listRemoteSkills, setRemoteSkillEnabled, pushSkillToRemote, handoverPreflightRemote, handoverExportFromRemote, handoverImportToRemote, handoverFinalizeRemote } from '../remote-control.js';
 import { remoteThreadSpawner } from '../machine-tools.js';
@@ -337,7 +338,11 @@ export function registerRemoteIpc({
         appliedGit = await applyGitHandoverState(localProjectPath, bundle.git, {
           inspectDurangoProject: inspectDurangoWorkspaceProject,
           createDurangoWorkspace,
-          workspaceNameHint: bundle.thread?.durangoWorkspaceName || bundle.git?.branch || bundle.thread?.title,
+          workspaceNameHint: resolveHandoverWorkspaceNameHint({
+            durangoWorkspaceName: bundle.thread?.durangoWorkspaceName,
+            branch: bundle.git?.branch,
+            title: bundle.thread?.title,
+          }),
           threadId: typeof input.localThreadId === 'string' ? input.localThreadId : undefined,
         });
         if (!appliedGit.ok) return appliedGit;

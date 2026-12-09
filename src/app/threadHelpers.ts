@@ -16,12 +16,14 @@ import { workspaceCommandsFromActivities } from './durangoWorkspaceCommand';
 import type { PendingTurn } from './pendingTurns';
 import { pendingUserActions } from './threadLists';
 import {
+  buildDetachedWorkspaceThreadPatch,
   detachThreadDurangoWorkspace,
   managedThreadDurangoWorkspace,
   mergeThreadDurangoWorkspaces,
   normalizeWorkspacePath,
   threadDurangoWorkspaces,
 } from './durangoWorkspace';
+import { buildEditedThreadContext } from './promptContext';
 
 export const normalizeRepositoryPath = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '');
 
@@ -183,13 +185,34 @@ export const WORKSPACE_SWEEP_GRACE_MS = 60 * 60_000;
 export const WORKSPACE_SWEEP_IDLE_DAYS = 3;
 
 /**
+ * Builds (or preserves) the resume context carried into the next fresh session
+ * when a thread's primary app-managed Durango workspace is removed. Loads the
+ * transcript from disk on demand so background sweeps on unselected threads do
+ * not silently discard conversation history.
+ */
+export const resolveWorkspaceRemovedResumeContext = async (
+  thread: Pick<Thread, 'id' | 'pendingResumeContext' | 'summary'>
+): Promise<string | undefined> => {
+  if (thread.pendingResumeContext?.trim()) return thread.pendingResumeContext;
+  const cached = loadedMessages(thread.id);
+  const messages =
+    cached && cached.length > 0
+      ? cached
+      : thread.summary.messageCount > 0
+        ? await loadThreadMessages(thread.id)
+        : null;
+  if (!messages || messages.length === 0) return undefined;
+  return buildEditedThreadContext(messages, 'workspace-removed') || undefined;
+};
+
+/**
  * Threads whose workspace directory is gone (the agent ran `ws rm`, or it was
  * removed outside the app) stop pointing at it, so the composer shows the
  * remaining workspaces or the project's own branch again. An adopted workspace
  * was never the run directory, so it is simply detached; a primary workspace
  * the app made held the thread's sessions, so they go too and the next message
- * starts over, as after Remove workspace. Those wait while an agent is still
- * running inside it.
+ * starts a fresh session carrying the thread's conversation context, as after
+ * Remove workspace. Those wait while an agent is still running inside it.
  */
 export const releaseMissingDurangoWorkspaces = async (paths?: string[]) => {
   const filterSet = paths ? new Set(paths.map(normalizeWorkspacePath)) : null;
@@ -223,22 +246,30 @@ export const releaseMissingDurangoWorkspaces = async (paths?: string[]) => {
     for (const thread of sharing) {
       const detached = detachThreadDurangoWorkspace(thread, missingPath);
       if (!detached.changed) continue;
-      released = true;
       if (!detached.removedWasPrimaryNonAdopted) {
+        released = true;
         state.updateThread(thread.id, {
           durangoWorkspace: detached.durangoWorkspace,
           durangoWorkspaces: detached.durangoWorkspaces,
         });
         continue;
       }
-      void window.orion.disposeAgentThread?.(thread.id);
-      state.updateThread(thread.id, {
-        durangoWorkspace: detached.durangoWorkspace,
-        durangoWorkspaces: detached.durangoWorkspaces,
-        durangoWorkspaceRemovedAt: removedAt,
-        agentSessionIds: undefined,
-        pendingForkProviders: undefined,
+      const resumeContext = await resolveWorkspaceRemovedResumeContext(thread);
+      const latestState = useOrionStore.getState();
+      const liveThread = latestState.threads.find((candidate) => candidate.id === thread.id);
+      if (!liveThread || liveThread.status === 'running') continue;
+      const update = buildDetachedWorkspaceThreadPatch({
+        thread: liveThread,
+        removedPath: missingPath,
+        removedAt,
+        resumeContext,
       });
+      if (!update.changed) continue;
+      released = true;
+      if (update.removedWasPrimaryNonAdopted) {
+        void window.orion.disposeAgentThread?.(liveThread.id);
+      }
+      latestState.updateThread(liveThread.id, update.patch);
     }
   }
   if (released) await flushOrionThreadsSave();
