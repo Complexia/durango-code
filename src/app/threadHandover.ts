@@ -62,6 +62,7 @@ export type HandoverGitSummary = {
   workspaceName?: string | null;
   workspacePath?: string | null;
   sourceWorkspacePath?: string | null;
+  depsPending?: boolean;
   extraWorkspaces?: HandoverExtraWorkspaceSummary[];
 };
 
@@ -253,6 +254,11 @@ export const buildHandoverResumeContext = (
       return `- ${ws.name}: ${ws.path}${origin}${changes}`;
     });
     gitLines.push(`Additional transferred workspaces:\n${lines.join('\n')}`);
+  }
+  if (gitSummary?.depsPending) {
+    gitLines.push(
+      'Dependencies are being cloned into this workspace in the background (atomic swap); if an immediate test or build reports a missing package, wait a few seconds or run `durango-code ws deps`.'
+    );
   }
   if (warnings.length > 0) {
     gitLines.push(`Transfer notes: ${warnings.join(' ')}`);

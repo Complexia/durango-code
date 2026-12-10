@@ -538,6 +538,8 @@ const run = async () => {
     await execFileAsync('git', ['clone', bareOrigin, targetAdoptedBase]);
     let receivedTargetName = '';
     let receivedTargets: string[] | undefined;
+    let receivedFast: boolean | undefined;
+    let receivedFrom: string | undefined;
     const appliedAdopted = await applyHandoverGitBundle(
       targetAdoptedBase,
       {
@@ -548,12 +550,16 @@ const run = async () => {
       },
       {
         inspectDurangoProject: async () => ({ eligible: true, baseRoot: targetAdoptedBase }),
-        createDurangoWorkspace: async ({ name, targets }) => {
+        createDurangoWorkspace: async ({ name, targets, fast, from }) => {
           receivedTargetName = name;
           receivedTargets = targets;
+          receivedFast = fast;
+          receivedFrom = from;
           await git(targetAdoptedBase, ['worktree', 'add', '--detach', targetAdoptedWs, 'HEAD']);
           return {
             ok: true,
+            claimedFromSpare: true,
+            depsPending: false,
             workspace: {
               name,
               path: targetAdoptedWs,
@@ -571,11 +577,14 @@ const run = async () => {
     assert.equal(appliedAdopted.ok, true, appliedAdopted.error);
     assert.equal(receivedTargetName, 'feat-iap');
     assert.deepEqual(receivedTargets, ['api', 'web', 'mobile']);
+    assert.equal(receivedFast, true, 'handover should request fast warm-spare / lazy-deps workspace creation');
+    assert.equal(receivedFrom, capturedAdopted.git.headSha, 'handover should pass local headSha via --from to skip remote sync');
     assert.equal(await fs.readFile(path.join(targetAdoptedWs, 'app.ts'), 'utf8'), 'export const v = 42;\n');
     assert.equal(await fs.readFile(path.join(targetAdoptedWs, 'iap.swift'), 'utf8'), 'import StoreKit\n');
     assert.equal(appliedAdopted.gitSummary?.workspaceName, 'feat-iap');
     assert.equal(appliedAdopted.gitSummary?.workspacePath, targetAdoptedWs);
     assert.equal(appliedAdopted.gitSummary?.sourceWorkspacePath, adoptedWs);
+    assert.equal(appliedAdopted.gitSummary?.depsPending, undefined);
 
     // Explicit clean Durango workspace (fromDurangoWorkspace: true) still cuts a workspace on target
     assert.equal(
@@ -700,6 +709,14 @@ const run = async () => {
       wsNote,
       'Handed over from MacBook Air to workstation · workspace feat-iap · 15 uncommitted changes.'
     );
+
+    const lazyDepsCtx = buildHandoverResumeContext(qaMessages, {
+      sourceMachineName: 'MacBook Air',
+      targetMachineName: 'workstation',
+      wasRunning: true,
+      gitSummary: { workspaceName: 'feat-iap', dirty: true, changedFileCount: 2, depsPending: true },
+    });
+    assert.ok(lazyDepsCtx.includes('Dependencies are being cloned into this workspace in the background'));
 
     console.log('test-thread-handover: all assertions passed');
   } finally {

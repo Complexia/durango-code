@@ -384,10 +384,158 @@ export const cliSupportsWorkspaceSync = (version) => semverAtLeast(version, 0, 1
 /** `ws seed` was introduced in `durango-code >= 0.14.0` (defaults to `true` when unknown/dev). */
 export const cliSupportsWorkspaceSeeds = (version) => semverAtLeast(version, 0, 14, 0);
 
+/** `ws warm` and `ws new --lazy-deps` were introduced in `durango-code >= 0.17.0` (defaults to `true` when unknown/dev). */
+export const cliSupportsWorkspaceWarm = (version) => semverAtLeast(version, 0, 17, 0);
+
 const landRuns = new Map(); // canonical workspace path (or `change:<id>`) -> { promise, startedAt }
 const syncRuns = new Map(); // canonical workspace path -> { promise, startedAt }
 const seedRuns = new Map(); // canonical repo/seed key -> { promise, startedAt }
 const serveRuns = new Map(); // workspace path -> { child, queued }
+const warmRuns = new Map(); // canonical baseRoot -> Promise<...>
+const warmLastFinishedAt = new Map(); // canonical baseRoot -> timestamp ms
+const warmTimers = new Map(); // canonical baseRoot -> Timeout
+const depsRuns = new Map(); // canonical workspace path -> Promise<...>
+
+const WARM_COOLDOWN_MS = 15_000;
+const WARM_REPLENISH_DELAY_MS = 2_000;
+
+/**
+ * Ensures a pre-warmed spare workspace exists for `projectPath` (`ws warm`)
+ * so subsequent `ws new` and machine handovers claim a ready worktree with
+ * cloned dependencies in under a second. Deduplicated per repository and safe
+ * to invoke fire-and-forget on older bundled CLIs.
+ */
+export const warmDurangoWorkspaceSpare = async ({
+  projectPath,
+  count = 1,
+  targets,
+  env,
+  cliRunner = runBundledCli,
+  cliVersion,
+  force = false,
+} = {}) => {
+  const supportsWarm =
+    cliVersion !== undefined
+      ? cliSupportsWorkspaceWarm(cliVersion)
+      : cliRunner !== runBundledCli
+        ? true
+        : cliSupportsWorkspaceWarm(bundledCliVersion());
+  if (!supportsWarm) return { ok: false, unsupported: true };
+  const project = await inspectDurangoWorkspaceProject(projectPath);
+  if (!project.eligible) return { ok: false, error: 'Not a Durango workspace repository.' };
+  const key = project.baseRoot;
+  const existing = warmRuns.get(key);
+  if (existing) return existing;
+  if (!force) {
+    const lastAt = warmLastFinishedAt.get(key) ?? 0;
+    if (Date.now() - lastAt < WARM_COOLDOWN_MS) return { ok: true, skipped: true };
+  }
+  const normalizedTargets = Array.isArray(targets)
+    ? [...new Set(targets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()))]
+    : [];
+  const args = [
+    'ws',
+    'warm',
+    '--repo',
+    project.baseRoot,
+    '--count',
+    String(Math.max(1, Math.min(4, Math.floor(count || 1)))),
+    ...(normalizedTargets.length > 0 ? ['--target', normalizedTargets.join(',')] : []),
+    '--json',
+  ];
+  const promise = (async () => {
+    try {
+      const result = await cliRunner(args, {
+        cwd: project.baseRoot,
+        env,
+        timeout: WS_NEW_TIMEOUT_MS,
+      });
+      if (result.json?.ok) {
+        return {
+          ok: true,
+          spares: Array.isArray(result.json.spares) ? result.json.spares : [],
+          created: Number(result.json.created) || 0,
+          refreshed: Number(result.json.refreshed) || 0,
+        };
+      }
+      const errText = bundledCliError(result, 'durango-code ws warm failed.');
+      if (/Unknown ws command:\s*warm/i.test(errText)) {
+        return { ok: false, unsupported: true };
+      }
+      return { ok: false, error: errText };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      warmRuns.delete(key);
+      warmLastFinishedAt.set(key, Date.now());
+    }
+  })();
+  warmRuns.set(key, promise);
+  return promise;
+};
+
+/** Schedules a debounced background spare-pool replenishment for `projectPath`. */
+export const scheduleWarmDurangoWorkspaceSpare = (projectPath, options = {}) => {
+  if (typeof projectPath !== 'string' || !projectPath.trim()) return;
+  const key = realpath(projectPath);
+  const existingTimer = warmTimers.get(key);
+  if (existingTimer) clearTimeout(existingTimer);
+  const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, options.delayMs) : WARM_REPLENISH_DELAY_MS;
+  const timer = setTimeout(() => {
+    warmTimers.delete(key);
+    void warmDurangoWorkspaceSpare({ projectPath, ...options, force: true }).catch(() => {});
+  }, delayMs);
+  timer.unref?.();
+  warmTimers.set(key, timer);
+};
+
+/**
+ * Materializes dependencies into an existing workspace (`ws deps`) in the
+ * background after a cold-pool `--lazy-deps` workspace creation. Deduplicated
+ * per canonical workspace path.
+ */
+export const materializeDurangoWorkspaceDeps = async ({
+  path: workspacePath,
+  name,
+  repo,
+  targets,
+  env,
+  cliRunner = runBundledCli,
+} = {}) => {
+  if (typeof name !== 'string' || !name) return { ok: false, error: 'Missing workspace name.' };
+  const key = typeof workspacePath === 'string' && workspacePath ? realpath(workspacePath) : name;
+  const existing = depsRuns.get(key);
+  if (existing) return existing;
+  const normalizedTargets = Array.isArray(targets)
+    ? [...new Set(targets.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()))]
+    : [];
+  const cwd = typeof workspacePath === 'string' && workspacePath && existsSync(workspacePath)
+    ? workspacePath
+    : typeof repo === 'string' && repo && existsSync(repo)
+      ? repo
+      : undefined;
+  const args = [
+    'ws',
+    'deps',
+    name,
+    ...(typeof repo === 'string' && repo ? ['--repo', repo] : []),
+    ...(normalizedTargets.length > 0 ? ['--target', normalizedTargets.join(',')] : ['--all']),
+    '--json',
+  ];
+  const promise = (async () => {
+    try {
+      const result = await cliRunner(args, { cwd, env, timeout: WS_NEW_TIMEOUT_MS });
+      if (result.json?.ok) return { ok: true, clones: result.json.clones ?? [] };
+      return { ok: false, error: bundledCliError(result, 'durango-code ws deps failed.') };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      depsRuns.delete(key);
+    }
+  })();
+  depsRuns.set(key, promise);
+  return promise;
+};
 
 /**
  * `ws new` from the project's base checkout. A name taken by an earlier
@@ -401,6 +549,9 @@ export const createDurangoWorkspace = async ({
   name,
   threadId,
   targets: explicitTargets,
+  from,
+  fast = false,
+  replenishSpare,
   env,
   cliRunner = runBundledCli,
   cliVersion,
@@ -416,23 +567,34 @@ export const createDurangoWorkspace = async ({
     normalizedExplicitTargets.length > 0
       ? normalizedExplicitTargets
       : inferDurangoTargetsForDir(project.baseRoot, project.relativeDir);
+  const resolvedVersion = cliVersion !== undefined ? cliVersion : cliRunner !== runBundledCli ? undefined : bundledCliVersion();
   const supportsTargets =
     cliVersion !== undefined
       ? cliSupportsWorkspaceTargets(cliVersion)
       : cliRunner !== runBundledCli
         ? true
-        : cliSupportsWorkspaceTargets(bundledCliVersion());
+        : cliSupportsWorkspaceTargets(resolvedVersion);
+  const supportsWarm =
+    cliVersion !== undefined
+      ? cliSupportsWorkspaceWarm(cliVersion)
+      : cliRunner !== runBundledCli
+        ? true
+        : cliSupportsWorkspaceWarm(resolvedVersion);
+  const fromRev = typeof from === 'string' && from.trim() ? from.trim() : null;
   let includeTargets = targets.length > 0 && supportsTargets;
+  let includeLazyDeps = Boolean(fast) && supportsWarm;
   let lastError = null;
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const candidate = attempt === 0 ? name : `${name.slice(0, 45)}-${attempt + 1}`;
-    const buildArgs = (withTargets) => [
+    const buildArgs = (withTargets, withLazyDeps) => [
       'ws',
       'new',
       candidate,
       '--repo',
       project.baseRoot,
+      ...(fromRev ? ['--from', fromRev] : []),
       ...(withTargets && targets.length > 0 ? ['--target', targets.join(',')] : []),
+      ...(withLazyDeps ? ['--lazy-deps'] : []),
       '--json',
     ];
     const runOpts = {
@@ -440,21 +602,48 @@ export const createDurangoWorkspace = async ({
       env: typeof threadId === 'string' && threadId ? { ...env, DURANGO_THREAD_ID: threadId } : env,
       timeout: WS_NEW_TIMEOUT_MS,
     };
-    let result = await cliRunner(buildArgs(includeTargets), runOpts);
-    if (includeTargets && !(result.json?.ok && result.json.workspace)) {
+    let result = await cliRunner(buildArgs(includeTargets, includeLazyDeps), runOpts);
+    for (let fallbackStep = 0; fallbackStep < 2 && !(result.json?.ok && result.json.workspace); fallbackStep += 1) {
       const errText = bundledCliError(result, '');
-      if (/Unknown option '--target'|unknown target|no target/i.test(errText)) {
-        includeTargets = false;
-        result = await cliRunner(buildArgs(false), runOpts);
+      if (includeLazyDeps && /Unknown option '--lazy-deps'/i.test(errText)) {
+        includeLazyDeps = false;
+        result = await cliRunner(buildArgs(includeTargets, false), runOpts);
+        continue;
       }
+      if (includeTargets && /Unknown option '--target'|unknown target|no target/i.test(errText)) {
+        includeTargets = false;
+        result = await cliRunner(buildArgs(false, includeLazyDeps), runOpts);
+        continue;
+      }
+      break;
     }
     if (result.json?.ok && result.json.workspace) {
+      const workspace = workspaceFromCli(result.json.workspace, project.relativeDir);
+      const depsPending = result.json.depsPending === true;
+      const claimedFromSpare = result.json.claimedFromSpare === true;
+      if (depsPending) {
+        void materializeDurangoWorkspaceDeps({
+          path: workspace.path,
+          name: workspace.name,
+          repo: project.baseRoot,
+          targets: includeTargets ? targets : [],
+          env,
+          cliRunner,
+        }).catch(() => {});
+      }
+      const shouldReplenish =
+        replenishSpare !== undefined ? Boolean(replenishSpare) : cliRunner === runBundledCli && supportsWarm;
+      if (shouldReplenish && (claimedFromSpare || fast)) {
+        scheduleWarmDurangoWorkspaceSpare(project.baseRoot, { env, cliRunner, cliVersion });
+      }
       return {
         ok: true,
-        workspace: workspaceFromCli(result.json.workspace, project.relativeDir),
+        workspace,
         failedClones: (result.json.clones ?? []).filter((clone) => !clone.ok).map((clone) => clone.path),
         hints: result.json.hints ?? [],
         configErrors: result.json.configErrors ?? [],
+        claimedFromSpare,
+        depsPending,
       };
     }
     lastError = bundledCliError(result, 'durango-code ws new failed.');
@@ -473,6 +662,7 @@ export const findDurangoWorkspace = async ({ projectPath, name }) => {
   if (!project.eligible) return { ok: true, workspace: null };
   const entry = readWorkspaceRegistry().find(
     (workspace) =>
+      workspace?.spare !== true &&
       workspace?.name === name &&
       typeof workspace.path === 'string' &&
       existsSync(workspace.path) &&
@@ -492,6 +682,7 @@ export const listThreadDurangoWorkspaces = ({ threadId, projectPath } = {}) => {
   const seen = new Set();
   const workspaces = [];
   for (const entry of readWorkspaceRegistry()) {
+    if (entry?.spare === true) continue;
     if (entry?.threadId !== threadId) continue;
     if (typeof entry.path !== 'string' || !entry.path || !existsSync(entry.path)) continue;
     const canonicalPath = realpath(entry.path);
@@ -1377,7 +1568,13 @@ export const listDurangoWorkspaces = async ({ includeSizes = false, sizeRunner }
   const registry = readWorkspaceRegistry();
   const slots = readWorkspaceServerSlots();
   const validEntries = registry.filter(
-    (entry) => entry && typeof entry.name === 'string' && entry.name && typeof entry.path === 'string' && entry.path
+    (entry) =>
+      entry &&
+      entry.spare !== true &&
+      typeof entry.name === 'string' &&
+      entry.name &&
+      typeof entry.path === 'string' &&
+      entry.path
   );
   if (validEntries.length === 0) return { ok: true, workspaces: [] };
 

@@ -740,6 +740,8 @@ export const applyGitHandoverState = async (
 
   let workingDir = projectPath;
   let durangoWorkspace = null;
+  let claimedFromSpare = false;
+  let depsPending = false;
 
   // Durango repos must never mutate the shared base checkout: only cut an
   // isolated workspace when there are local git mutations, a non-base branch,
@@ -750,9 +752,13 @@ export const applyGitHandoverState = async (
     const info = await inspectDurangoProject(projectPath).catch(() => null);
     if (info?.eligible) {
       let baseBranch = null;
+      let headExistsInBase = false;
       try {
         const baseGitRoot = await getGitRoot(projectPath);
-        baseBranch = await getCurrentGitBranch(baseGitRoot).catch(() => null);
+        [baseBranch, headExistsInBase] = await Promise.all([
+          getCurrentGitBranch(baseGitRoot).catch(() => null),
+          gitState.headSha ? gitCommitExists(baseGitRoot, gitState.headSha) : Promise.resolve(false),
+        ]);
       } catch {
         baseBranch = null;
       }
@@ -775,9 +781,14 @@ export const applyGitHandoverState = async (
         : Array.isArray(gitState.sourceWorkspaceTargets) && gitState.sourceWorkspaceTargets.length > 0
           ? gitState.sourceWorkspaceTargets
           : undefined;
+      // Pass `--from <headSha>` (when local) or `--from HEAD` so `ws new` skips
+      // the redundant network `syncBaseToMain` round-trip, and `fast: true` so
+      // it claims a pre-warmed spare (<1s) or falls back to lazy background deps.
       const created = await createDurangoWorkspace({
         projectPath,
         name: wsName,
+        from: headExistsInBase && gitState.headSha ? gitState.headSha : 'HEAD',
+        fast: true,
         ...(effectiveTargets ? { targets: effectiveTargets } : {}),
         ...(threadId ? { threadId } : {}),
       });
@@ -788,6 +799,8 @@ export const applyGitHandoverState = async (
         };
       }
       durangoWorkspace = created.workspace;
+      claimedFromSpare = Boolean(created.claimedFromSpare);
+      depsPending = Boolean(created.depsPending);
       workingDir = created.workspace.workingDir || created.workspace.path;
     }
   }
@@ -972,6 +985,8 @@ export const applyGitHandoverState = async (
     workingDir,
     branch: effectiveBranch,
     durangoWorkspace,
+    claimedFromSpare,
+    depsPending,
     sourceWorkspacePath: gitState.sourceWorkspacePath ?? null,
     changedFiles: Array.isArray(gitState.changedFiles) ? gitState.changedFiles : [],
     warnings,
@@ -1053,6 +1068,7 @@ export const applyHandoverGitBundle = async (
           ? primaryResult.durangoWorkspace.workingDir || primaryResult.durangoWorkspace.path
           : null,
         ...(primaryResult.sourceWorkspacePath ? { sourceWorkspacePath: primaryResult.sourceWorkspacePath } : {}),
+        ...(primaryResult.depsPending ? { depsPending: true } : {}),
         ...(extraWorkspaceSummaries.length > 0 ? { extraWorkspaces: extraWorkspaceSummaries } : {}),
       }
     : null;

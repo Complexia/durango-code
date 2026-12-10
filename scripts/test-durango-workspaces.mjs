@@ -1124,6 +1124,128 @@ try {
     assert.equal(duplicateExited, false, 'symlink alias reused canonical serveRuns entry');
   }
 
+  // --- Warm spare pool & fast handover lazy-deps integration -----------------
+  {
+    assert.equal(workspaces.cliSupportsWorkspaceWarm('0.16.0'), false);
+    assert.equal(workspaces.cliSupportsWorkspaceWarm('0.17.0'), true);
+    assert.equal(workspaces.cliSupportsWorkspaceWarm(null), true);
+
+    const calls = [];
+    const lazyWsDir = path.join(testRoot, 'ws-fast-lazy');
+    await fs.mkdir(lazyWsDir, { recursive: true });
+    const fastCreated = await workspaces.createDurangoWorkspace({
+      projectPath: repo,
+      name: 'fast-handover',
+      from: 'HEAD',
+      fast: true,
+      targets: ['web'],
+      replenishSpare: false,
+      cliVersion: '0.17.0',
+      cliRunner: async (args) => {
+        calls.push(args);
+        if (args[1] === 'new') {
+          return {
+            code: 0,
+            stdout: '',
+            stderr: '',
+            json: {
+              ok: true,
+              depsPending: true,
+              claimedFromSpare: false,
+              workspace: {
+                name: 'fast-handover',
+                path: lazyWsDir,
+                repo,
+                portBase: 3500,
+                portBlock: 10,
+                createdAt: '2026-01-01T00:00:00.000Z',
+                targets: ['web'],
+              },
+              clones: [],
+              hints: [],
+              configErrors: [],
+            },
+          };
+        }
+        return { code: 0, stdout: '', stderr: '', json: { ok: true, clones: [] } };
+      },
+    });
+    assert.equal(fastCreated.ok, true);
+    assert.equal(fastCreated.depsPending, true);
+    assert.equal(fastCreated.claimedFromSpare, false);
+    // Wait a tick for the fire-and-forget background `ws deps` call to run.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(calls[0].includes('--lazy-deps'), 'fast workspace creation passes --lazy-deps');
+    assert.ok(calls[0].includes('--from') && calls[0].includes('HEAD'), 'passes --from');
+    assert.ok(
+      calls.some((args) => args[0] === 'ws' && args[1] === 'deps' && args[2] === 'fast-handover'),
+      'cold-pool depsPending triggers background ws deps'
+    );
+
+    // Older CLI without --lazy-deps retries cleanly without it.
+    const legacyCalls = [];
+    const legacyCreated = await workspaces.createDurangoWorkspace({
+      projectPath: repo,
+      name: 'legacy-handover',
+      fast: true,
+      replenishSpare: false,
+      cliVersion: '0.17.0',
+      cliRunner: async (args) => {
+        legacyCalls.push(args);
+        if (args.includes('--lazy-deps')) {
+          return { code: 1, stdout: '', stderr: "Unknown option '--lazy-deps'", json: null };
+        }
+        return {
+          code: 0,
+          stdout: '',
+          stderr: '',
+          json: {
+            ok: true,
+            workspace: {
+              name: 'legacy-handover',
+              path: lazyWsDir,
+              repo,
+              portBase: 3510,
+              portBlock: 10,
+              createdAt: '2026-01-01T00:00:00.000Z',
+            },
+            clones: [],
+            hints: [],
+            configErrors: [],
+          },
+        };
+      },
+    });
+    assert.equal(legacyCreated.ok, true);
+    assert.equal(legacyCalls.length, 2);
+    assert.equal(legacyCalls[1].includes('--lazy-deps'), false);
+
+    // warmDurangoWorkspaceSpare invokes `ws warm` and respects cliVersion gating.
+    const unsupportedWarm = await workspaces.warmDurangoWorkspaceSpare({
+      projectPath: repo,
+      cliVersion: '0.15.0',
+      cliRunner: async () => {
+        throw new Error('must not invoke ws warm on <0.17.0');
+      },
+    });
+    assert.equal(unsupportedWarm.unsupported, true);
+
+    const warmArgs = [];
+    const warmOk = await workspaces.warmDurangoWorkspaceSpare({
+      projectPath: repo,
+      cliVersion: '0.17.0',
+      force: true,
+      cliRunner: async (args) => {
+        warmArgs.push(args);
+        return { code: 0, stdout: '', stderr: '', json: { ok: true, spares: [{ name: 'warm-spare-1' }], created: 1, refreshed: 0 } };
+      },
+    });
+    assert.equal(warmOk.ok, true);
+    assert.equal(warmOk.created, 1);
+    assert.equal(warmArgs[0][0], 'ws');
+    assert.equal(warmArgs[0][1], 'warm');
+  }
+
   // Cleanup M4 test workspaces
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-1', repo, force: true })).ok, true);
   assert.equal((await workspaces.removeDurangoWorkspace({ name: 'm4-worker-2', repo, force: true })).ok, true);

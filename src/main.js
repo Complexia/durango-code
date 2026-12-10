@@ -123,6 +123,7 @@ import {
   inspectDurangoWorkspaceProject,
   listThreadDurangoWorkspaces,
   lookupDurangoWorkspaceTargets,
+  warmDurangoWorkspaceSpare,
 } from './main/durango-workspaces.js';
 import { configureMachineTools } from './main/machine-tools.js';
 import { createAntigravityHealthCollector } from './main/remote-antigravity-health.js';
@@ -2032,6 +2033,26 @@ app.whenReady().then(async () => {
   });
   // read_thread reads threads of other machines from them.
   void remoteControlReady.then(() => setThreadReaderRemoteFetch(fetchRemoteThread));
+  // Quietly pre-warm 1 spare workspace per eligible Durango project shortly after
+  // startup so machine handovers and new workspaces claim in ~1s instead of
+  // waiting for on-demand dependency clones.
+  const warmSpareStartupTimer = setTimeout(() => {
+    void (async () => {
+      try {
+        const persisted = (await readPersistedStoreState?.()) ?? {};
+        const projects = Array.isArray(persisted.projects) ? persisted.projects : [];
+        let warmed = 0;
+        for (const project of projects) {
+          if (warmed >= 3) break;
+          if (!project?.path || typeof project.path !== 'string') continue;
+          const res = await warmDurangoWorkspaceSpare({ projectPath: project.path }).catch(() => null);
+          if (res?.unsupported) break;
+          if (res?.ok) warmed += 1;
+        }
+      } catch {}
+    })();
+  }, 15_000);
+  warmSpareStartupTimer.unref?.();
   // Agents reach the user's other machines through it (machine-tools.js).
   configureMachineTools({
     ready: remoteControlReady,
